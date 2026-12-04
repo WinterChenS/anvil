@@ -58,6 +58,7 @@ import {
   type PermissionMode,
   type PiImage,
   type SessionEvent,
+  setSessionModel,
   type ThinkingLevel,
   type UiAnswer,
   type UiRequest,
@@ -1006,7 +1007,9 @@ export default function ChatPage() {
     const agent = live.agents.find((item) => item.slug === slug)
     return agent && !agent.isDefault ? agent : null
   }, [liveSession?.agentId, live.agents])
-  const speakerName = sessionAgent?.name || liveSession?.runtimeId || ''
+  // Pi is bundled now: a bare runtime id on an assistant bubble is noise.
+  // The agent's own name still shows when the reader picked one.
+  const speakerName = sessionAgent?.name || t('chat.live.assistant')
   // The ring follows the model the next turn will use, including an agent
   // choice (an agent is a model plus its settings). pi's own number, when a
   // session has one, supplies the occupancy.
@@ -1502,16 +1505,25 @@ export default function ChatPage() {
     setHistoryOpen(false)
   }
 
-  // A session is opened on one runtime+model pair; switching the picker cannot
-  // retarget a conversation the runtime already holds. Start a new one, and say
-  // so, instead of letting the next turn silently use the old pair.
+  // The picker now retargets the open conversation: the next turn is spawned
+  // with the new model, but the transcript, id and native session stay put.
+  // A running turn is left alone — its model was decided when it started.
   const chooseModel = (choice: ModelChoice) => {
+    const session = live.current?.session
     live.chooseModel(choice)
-    if (live.current && !live.running) {
-      live.startNew()
-      history.startNew()
-      setNotice(t('chat.live.modelChanged'))
-    }
+    if (!session || live.running || choice.runtimeId !== session.runtimeId) return
+    void setSessionModel(session.id, choice.modelId)
+      .then(() => {
+        void live.refresh()
+        showToast(t('chat.live.modelChanged'))
+      })
+      .catch((cause: unknown) =>
+        showToast(
+          t('chat.live.modelChangedFailed', {
+            message: cause instanceof Error ? cause.message : String(cause),
+          }),
+        ),
+      )
   }
 
   const renameHistorySession = (id: string, title: string) => {
@@ -1629,12 +1641,6 @@ export default function ChatPage() {
                   <Icon name="folder" size={10} />
                   {basename(liveSession.projectPath) || t('chat.live.localProject')}
                 </span>
-                <span className="sep">/</span>
-                <span>{speakerName}</span>
-                <span className="sep">/</span>
-                <span className="mono">{liveSession.model}</span>
-                <span className="sep">/</span>
-                <span className="mono">{liveSession.status}</span>
               </>
             ) : (
               <span>{live.status === 'unavailable' ? t('chat.normal.subtitle') : t('chat.live.title')}</span>

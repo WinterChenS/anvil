@@ -1597,6 +1597,10 @@ export function useChatSession({
       )
       let failure: string | null = null
       let outcome: TurnFailure | null = null
+      // A stop is not a failed turn: the reader asked for the partial work to
+      // stay on screen. The runtime keeps the text it already produced and so
+      // must this page.
+      let stopped = false
       try {
         // No page-level deadline. A turn ends when the runtime says so — a long
         // run that reads files, runs commands and reasons in between is work,
@@ -1607,7 +1611,7 @@ export function useChatSession({
           failure = report.error ?? 'the turn failed'
           outcome = { kind: 'failed', message: failure }
         } else if (report?.status === 'aborted') {
-          outcome = { kind: 'failed', message: 'the turn was stopped' }
+          stopped = true
         }
       } catch (cause) {
         failure = describeSessionError(cause)
@@ -1631,9 +1635,12 @@ export function useChatSession({
         // Keep the cache current even while another conversation is on screen.
         writeDetail(sessionId, detail)
         // The streamed rows are now in the ledger as one message. Drop them so
-        // a later switch does not draw the answer twice.
-        timelines.current.delete(sessionId)
-        if (visibleSession.current === sessionId) setTurnEvents([])
+        // a later switch does not draw the answer twice — except after a stop,
+        // where the partial answer is exactly what the reader wants kept.
+        if (!stopped) {
+          timelines.current.delete(sessionId)
+          if (visibleSession.current === sessionId) setTurnEvents([])
+        }
         if (ownsView()) {
           // Land the finished ledger and the end of the streaming state in the
           // same batch. Clearing the live turn only after the IPC reads below

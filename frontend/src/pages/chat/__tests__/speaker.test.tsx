@@ -184,14 +184,14 @@ describe('who answers the turn', () => {
     // The agent speaks under its own name, not under the runtime.
     expect(screen.getByTestId('chat-speaker-name')).toHaveTextContent('迁移工程师')
     expect(screen.getByTestId('chat-speaker-badge')).toHaveTextContent('迁')
-    expect(screen.getByTestId('chat-speaker-name')).not.toHaveTextContent('pi')
+    expect(screen.getByTestId('chat-speaker-name')).not.toHaveTextContent('助手')
   })
 
   it('shows the runtime when the session runs a plain model', async () => {
     installHost({ agentId: '' })
     await mountAndAnswer()
-    expect(screen.getByTestId('chat-speaker-name')).toHaveTextContent('pi')
-    expect(screen.getByTestId('chat-speaker-badge')).toHaveTextContent('p')
+    expect(screen.getByTestId('chat-speaker-name')).toHaveTextContent('助手')
+    expect(screen.getByTestId('chat-speaker-badge')).toHaveTextContent('助')
   })
 
   it('shows the runtime when the session runs the built-in default agent', async () => {
@@ -199,6 +199,6 @@ describe('who answers the turn', () => {
     // its own, so it reads like any other model choice.
     installHost({ agentId: 'default' })
     await mountAndAnswer()
-    expect(screen.getByTestId('chat-speaker-name')).toHaveTextContent('pi')
+    expect(screen.getByTestId('chat-speaker-name')).toHaveTextContent('助手')
   })
 })

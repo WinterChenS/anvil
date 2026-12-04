@@ -562,6 +562,11 @@ export function renameSession(sessionId: string, title: string): Promise<void> {
   return hostCall<void>('session_rename', { sessionId, title })
 }
 
+/** Retarget an existing session to a new model without starting a new one. */
+export function setSessionModel(sessionId: string, model: string): Promise<void> {
+  return hostCall<void>('session_set_model', { sessionId, model })
+}
+
 export function pinSession(sessionId: string, pinned: boolean): Promise<void> {
   return hostCall<void>('session_pin', { sessionId, pinned })
 }

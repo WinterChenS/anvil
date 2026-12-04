@@ -100,10 +100,7 @@ export default function ChatHistoryPanel({
     .map<Session>((session) => ({
       id: session.id,
       title: session.title,
-      meta: t('chat.live.sessionMeta', {
-        runtime: session.runtimeId,
-        count: session.messageCount,
-      }),
+      meta: t('chat.live.sessionMeta', { count: session.messageCount }),
       pinned: session.pinned,
       archived: session.archived,
       projectPath: session.projectPath,

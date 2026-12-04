@@ -292,6 +292,16 @@ impl Store {
         expect_one(changed, "session", id)
     }
 
+    /// Retarget a session to another model of the same runtime. The runtime's
+    /// own transcript stays; every later turn is spawned with this model.
+    pub fn set_model(&mut self, id: &str, model: &str, at: &str) -> Result<()> {
+        let changed = self.connection.execute(
+            "UPDATE sessions SET model = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, model, at],
+        )?;
+        expect_one(changed, "session", id)
+    }
+
     pub fn set_status(&mut self, id: &str, status: SessionStatus, at: &str) -> Result<()> {
         let changed = self.connection.execute(
             "UPDATE sessions SET status = ?2, updated_at = ?3 WHERE id = ?1",

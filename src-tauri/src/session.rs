@@ -1031,6 +1031,20 @@ pub async fn file_preview(
 }
 
 /// Rename a session.
+/// Change the model an existing conversation uses from the next turn on.
+#[tauri::command]
+pub async fn session_set_model(
+    state: State<'_, SessionState>,
+    session_id: String,
+    model: String,
+) -> Result<SessionSummary, String> {
+    state.with_writer(|service| {
+        service
+            .set_model(&session_id, &model)
+            .map_err(|error| error.to_wire().to_string())
+    })
+}
+
 #[tauri::command]
 pub async fn session_rename(
     state: State<'_, SessionState>,

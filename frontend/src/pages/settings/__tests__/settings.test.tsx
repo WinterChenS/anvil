@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -215,7 +215,6 @@ describe('settings runtime extensions', () => {
     installedDigest: 'aaaa',
     sourceDigest: 'aaaa',
   }
-  const stale = { ...installed, updateAvailable: true, sourceDigest: 'bbbb' }
 
   function installRuntimeHost(status: typeof missing = missing) {
     const calls: string[] = []
@@ -261,6 +260,14 @@ describe('settings runtime extensions', () => {
         if (command === 'pi_subagent_status') return status
         if (command === 'pi_subagent_install') return { written: 6, skipped: 0, status: installed }
         if (command === 'pi_subagent_update') return { written: 2, skipped: 3, status: installed }
+        if (command === 'shell_state') return {
+          path: 'C:////Program Files\\Git\\bin\\bash.exe',
+          options: [
+            { id: 'git-bash-pf', label: 'Git Bash', path: 'C:////Program Files\\Git\\bin\\bash.exe', available: true, recommended: true, detail: null },
+            { id: 'wsl', label: 'WSL Bash', path: 'C:////Windows////System32////bash.exe', available: false, recommended: false, detail: 'no WSL distribution is installed' },
+          ],
+        }
+        if (command === 'shell_set') return null
         if (command === 'session_list') return { sessions: [], total: 0 }
         if (command === 'session_projects') return []
         return null
@@ -275,40 +282,26 @@ describe('settings runtime extensions', () => {
     delete (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__
   })
 
-  it('offers the pi subagent install on the runtime page, not only in a conversation', async () => {
+  it('offers only shells that actually exist, and never auto-selects broken WSL', async () => {
+    installRuntimeHost()
+    renderAt('/settings#runtime')
+    const select = await screen.findByTestId('settings-shell-select')
+    const options = Array.from(select.querySelectorAll('option')).map((option) => option.textContent ?? '')
+    expect(options).toHaveLength(2)
+    expect(options[0]).toContain('自动')
+    expect(options[1]).toContain('Git Bash')
+    // WSL has no distribution here, so it is not offered at all.
+    expect(options.join(' ')).not.toContain('WSL')
+  })
+
+  it('installs the subagent at startup, so the runtime page has no install card', async () => {
     const calls = installRuntimeHost()
-    const user = userEvent.setup()
     renderAt('/settings#runtime')
-
-    const card = await screen.findByTestId('settings-extensions')
-    const row = within(card).getByTestId('catalog-subagent')
-    expect(within(row).getByTestId('catalog-subagent-state')).toHaveTextContent('未安装')
-
-    await user.click(within(row).getByTestId('catalog-subagent-install'))
-
-    await waitFor(() => expect(calls).toContain('pi_subagent_install'))
-    await waitFor(() =>
-      expect(within(row).getByTestId('catalog-subagent-state')).toHaveTextContent('已安装'),
-    )
-    expect(screen.getByTestId('settings-notice')).toHaveTextContent('已安装 subagent 扩展')
+    await screen.findByTestId('settings-runtime')
+    // Delegation ships with the bundled runtime: the host installs it before
+    // the page opens, and the runtime page no longer offers to manage it.
+    expect(screen.queryByTestId('settings-extensions')).not.toBeInTheDocument()
+    expect(calls).not.toContain('pi_subagent_install')
   })
 
-  it('offers an update only when the installed copy is behind the pi package', async () => {
-    const calls = installRuntimeHost(stale)
-    const user = userEvent.setup()
-    renderAt('/settings#runtime')
-
-    const card = await screen.findByTestId('settings-extensions')
-    const row = within(card).getByTestId('catalog-subagent')
-    await waitFor(() =>
-      expect(within(row).getByTestId('catalog-subagent-state')).toHaveTextContent('可更新'),
-    )
-
-    await user.click(within(row).getByTestId('catalog-subagent-update'))
-    await waitFor(() => expect(calls).toContain('pi_subagent_update'))
-    await waitFor(() =>
-      expect(within(row).getByTestId('catalog-subagent-state')).toHaveTextContent('已安装'),
-    )
-    expect(screen.getByTestId('settings-notice')).toHaveTextContent('扩展已更新')
-  })
 })

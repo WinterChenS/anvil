@@ -185,7 +185,10 @@ export function CatalogRuntimeTable({
   }, [installLog])
 
   const snapshot = override ?? view.snapshot
-  const runtimes = snapshot?.runtimes ?? []
+  // Pi ships inside Anvil now. There is nothing to install, probe or update
+  // from this table, so showing its row only invites the reader to manage a
+  // runtime the app owns.
+  const runtimes = (snapshot?.runtimes ?? []).filter((row) => row.runtimeId !== 'pi')
   if (view.status !== 'ready' && !override) return null
   if (runtimes.length === 0) {
     return <p className="cat-empty" data-testid="catalog-runtimes-empty">{t('catalog.runtimes.empty')}</p>

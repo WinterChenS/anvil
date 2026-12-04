@@ -116,6 +116,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::session::session_steer,
             crate::session::session_context,
             crate::session::session_rename,
+            crate::session::session_set_model,
             crate::session::file_preview,
             crate::browser::browser_open,
             crate::browser::browser_bounds,
@@ -153,6 +154,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::extensions::pi_extensions,
             crate::extensions::pi_subagent_install,
             crate::extensions::pi_subagent_update,
+            crate::shell::shell_state,
+            crate::shell::shell_set,
             crate::schedules::schedule_overview,
             crate::schedules::schedule_save,
             crate::schedules::schedule_delete,
@@ -319,6 +322,37 @@ fn start_bundled_runtime(app: &tauri::App) {
                 "pi: bundled runtime unavailable at {}: {error}",
                 crate::bundled::describe_location(&handle)
             ));
+        }
+    }
+
+    // A machine with no WSL distribution must never hand pi the System32
+    // bash.exe it finds on PATH; pick a shell that is actually installed.
+    if let Some(bundle) = app.state::<CatalogState>().bundled_pi() {
+        match crate::shell::auto_apply(&bundle) {
+            Ok(Some(path)) => host.config.log.info(&format!("shell: auto-selected {path}")),
+            Ok(None) => {}
+            Err(error) => host.config.log.info(&format!("shell: could not auto-select: {error}")),
+        }
+    }
+
+    // Delegation is part of the shipped runtime, not an optional plugin the
+    // reader has to discover in settings. Install it once when this build first
+    // sees a profile; `install_pi_subagent` is idempotent and leaves agent and
+    // prompt files the user edited alone.
+    {
+        use anvil_session::extensions::{install_pi_subagent, pi_subagent_status};
+        let before = pi_subagent_status();
+        if !before.installed && before.can_install {
+            match install_pi_subagent() {
+                Ok(report) => host.config.log.info(&format!(
+                    "pi: installed the bundled subagent extension ({} agent(s), {} prompt(s))",
+                    report.status.agents, report.status.prompts
+                )),
+                Err(error) => host.config.log.info(&format!(
+                    "pi: could not install the bundled subagent extension: {}",
+                    error.to_wire()
+                )),
+            }
         }
     }
 

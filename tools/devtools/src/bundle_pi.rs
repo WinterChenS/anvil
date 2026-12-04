@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 use crate::gate::{EXIT_ASSERTION, EXIT_INCOMPLETE, EXIT_PASS};
 
 /// Node release the installers carry. Matches `engines.node` in
-/// `src-tauri/runtime-pi/package.json` — Pi 1.6.0 needs `>=22.19.0`, and a
+/// `src-tauri/runtime-pi/package.json` — Pi 1.8.0 needs `>=22.19.0`, and a
 /// single pinned build keeps every platform on the same interpreter.
 pub const NODE_VERSION: &str = "24.16.0";
 
@@ -1034,7 +1034,7 @@ mod tests {
         );
         write_file(
             &root.join(&layout.package_dir).join("package.json"),
-            br#"{"name":"@earendil-works/pi-coding-agent","version":"1.6.0","license":"MIT"}"#,
+            br#"{"name":"@earendil-works/pi-coding-agent","version":"1.8.0","license":"MIT"}"#,
         );
         write_file(&root.join(&layout.cli), b"// cli");
         write_file(&root.join(&layout.pi_ai), b"export {}");
@@ -1068,7 +1068,7 @@ mod tests {
         let manifest = verify_tree(&root, win()).expect("complete tree must pass");
         assert_eq!(manifest.target, "win-x64");
         assert_eq!(manifest.node_version, NODE_VERSION);
-        assert_eq!(manifest.pi_version, "1.6.0");
+        assert_eq!(manifest.pi_version, "1.8.0");
         assert_eq!(
             manifest.cli,
             "pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
@@ -1163,7 +1163,7 @@ mod tests {
     #[test]
     fn the_pinned_version_comes_from_the_lockfile() {
         let pinned = pinned_pi_version().expect("lockfile must pin pi");
-        assert_eq!(pinned, "1.6.0");
+        assert_eq!(pinned, "1.8.0");
     }
 
     /// A release job re-checks the tree it just staged. The build stamp moves

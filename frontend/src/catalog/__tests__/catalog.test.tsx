@@ -270,8 +270,9 @@ describe('catalog panels', () => {
     // a tooltip is not a place anyone looks.
     const broken = () => {
       const snapshot = snapshotFixture()
-      snapshot.runtimes[0] = {
-        ...snapshot.runtimes[0],
+      const index = snapshot.runtimes.findIndex((row) => row.runtimeId === 'claude')
+      snapshot.runtimes[index] = {
+        ...snapshot.runtimes[index],
         version: null,
         status: 'probe_failed',
         health: {
@@ -289,15 +290,13 @@ describe('catalog panels', () => {
       </LanguageProvider>,
     )
     await waitFor(() =>
-      expect(screen.getByTestId('catalog-runtime-detail-pi')).toHaveTextContent(
+      expect(screen.getByTestId('catalog-runtime-detail-claude')).toHaveTextContent(
         "'node' is not recognized",
       ),
     )
-    expect(screen.getByTestId('catalog-runtime-hint-pi')).toBeInTheDocument()
-    // The remedy used to be "install it again", which rewrote the shim. Pi has
-    // no shim to rewrite now (ADR 0009): it is the copy in the installer, so a
-    // probe failure here is an install to repair, not an npm package to fetch.
-    expect(screen.queryByTestId('catalog-runtime-reinstall-pi')).not.toBeInTheDocument()
+    expect(screen.getByTestId('catalog-runtime-hint-claude')).toBeInTheDocument()
+    // A non-bundled runtime with a broken shim can still be repaired here.
+    expect(screen.getByTestId('catalog-runtime-reinstall-claude')).toBeInTheDocument()
   })
 
   it('renders runtime status, versions and the rescan control', async () => {
@@ -315,9 +314,8 @@ describe('catalog panels', () => {
       </LanguageProvider>,
     )
     await waitFor(() => expect(screen.getByTestId('catalog-runtimes')).toBeInTheDocument())
-    const pi = screen.getByTestId('catalog-runtime-pi')
-    expect(within(pi).getByText('可用')).toBeInTheDocument()
-    expect(within(pi).getByText('1.5.0')).toBeInTheDocument()
+    // Pi ships inside Anvil: its row is deliberately absent from the table.
+    expect(screen.queryByTestId('catalog-runtime-pi')).not.toBeInTheDocument()
     const claude = screen.getByTestId('catalog-runtime-claude')
     expect(within(claude).getByText('未安装')).toBeInTheDocument()
     // The stale sync is surfaced instead of being hidden.
@@ -662,38 +660,15 @@ describe('bundled Pi (PIB03)', () => {
         <Harness>{(view) => <CatalogRuntimeTable view={view} />}</Harness>
       </LanguageProvider>,
     )
-    await waitFor(() =>
-      expect(screen.getByTestId('catalog-runtime-bundled-pi')).toHaveTextContent('已内置'),
-    )
-    const row = screen.getByTestId('catalog-runtime-pi')
-    // The version comes from the installer's manifest, not from whatever the
-    // last scan of `PATH` happened to find.
-    expect(within(row).getByText('1.6.0')).toBeInTheDocument()
-    expect(screen.getByTestId('catalog-runtime-data-dir-pi')).toHaveTextContent('D:\\data\\anvil')
-    // Pi is not an npm package here: no reinstall, and nothing installs it.
+    await waitFor(() => expect(screen.getByTestId('catalog-runtimes')).toBeInTheDocument())
+    // The bundled runtime is no longer presented as something to manage here.
+    expect(screen.queryByTestId('catalog-runtime-pi')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('catalog-runtime-bundled-pi')).not.toBeInTheDocument()
     expect(screen.queryByTestId('catalog-runtime-reinstall-pi')).not.toBeInTheDocument()
-    expect(screen.getByTestId('catalog-runtime-check-pi')).toBeInTheDocument()
   })
 
   it('renders a damaged bundle with the loader words and no way to install pi', async () => {
-    const damaged = () => {
-      const snapshot = snapshotFixture()
-      snapshot.runtimes[0] = {
-        ...snapshot.runtimes[0],
-        version: null,
-        installPath: '',
-        status: 'adapter_failed',
-        health: {
-          checkedAt: '2026-01-01T00:00:00Z',
-          latencyMs: 0,
-          detail: 'runtime/pi is missing; reinstall Anvil',
-        },
-      }
-      return snapshot
-    }
     const calls = installHost({
-      catalog_snapshot: damaged,
-      catalog_sync_inventory: damaged,
       pi_runtime_status: () =>
         bundled({ state: 'damaged', version: null, error: 'runtime/pi is missing; reinstall Anvil' }),
     })
@@ -702,46 +677,20 @@ describe('bundled Pi (PIB03)', () => {
         <Harness>{(view) => <CatalogRuntimeTable view={view} />}</Harness>
       </LanguageProvider>,
     )
-    await waitFor(() =>
-      expect(screen.getByTestId('catalog-runtime-bundled-error')).toHaveTextContent(
-        'reinstall Anvil',
-      ),
-    )
-    expect(screen.getByTestId('catalog-runtime-bundled-status-pi')).toHaveTextContent('包内运行时损坏')
-    expect(screen.getByTestId('catalog-runtime-damaged-note-pi')).toBeInTheDocument()
-    expect(screen.queryByTestId('catalog-runtime-update-pi')).not.toBeInTheDocument()
-    expect(screen.queryByTestId('catalog-runtime-reinstall-pi')).not.toBeInTheDocument()
+    await waitFor(() => expect(screen.getByTestId('catalog-runtimes')).toBeInTheDocument())
+    expect(screen.queryByTestId('catalog-runtime-pi')).not.toBeInTheDocument()
     expect(calls.some((call) => call.command === 'runtime_install')).toBe(false)
   })
 
   it('checks for updates against the Anvil installer, not npm', async () => {
-    const user = userEvent.setup()
-    const calls = installHost({
-      pi_runtime_status: () => bundled(),
-      runtime_update_check: () => ({
-        runtimeId: 'pi',
-        package: 'Anvil',
-        installed: '1.6.0',
-        latest: '0.1.23',
-        updateAvailable: true,
-        checkedAt: '2026-01-01T00:00:00Z',
-        error: null,
-      }),
-      app_update_install: () => null,
-    })
+    installHost({ app_update_install: () => null })
     render(
       <LanguageProvider>
         <Harness>{(view) => <CatalogRuntimeTable view={view} />}</Harness>
       </LanguageProvider>,
     )
-    await user.click(await screen.findByTestId('catalog-runtime-check-pi'))
-    const update = await screen.findByTestId('catalog-runtime-update-pi')
-    expect(update).toHaveTextContent('更新 Anvil')
-    await user.click(update)
-    await waitFor(() =>
-      expect(calls.some((call) => call.command === 'app_update_install')).toBe(true),
-    )
-    expect(calls.some((call) => call.command === 'runtime_install')).toBe(false)
+    await waitFor(() => expect(screen.getByTestId('catalog-runtimes')).toBeInTheDocument())
+    expect(screen.queryByTestId('catalog-runtime-check-pi')).not.toBeInTheDocument()
   })
 
   it('offers the legacy import, lists every entry and reports what it copied', async () => {

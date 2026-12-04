@@ -1351,6 +1351,26 @@ impl SessionService {
         })
     }
 
+    /// Change the model an idle conversation uses for its next turn.
+    ///
+    /// The conversation keeps its id, its transcript and its native session:
+    /// a model picker is a setting on the turn, not a reason to throw away the
+    /// conversation the reader was in the middle of.
+    pub fn set_model(&mut self, session_id: &str, model: &str) -> Result<SessionSummary> {
+        let summary = self.store.session(session_id)?;
+        if summary.status == SessionStatus::Running {
+            return Err(Error::Rejected(format!(
+                "session {session_id:?} has a run in flight"
+            )));
+        }
+        let model = model.trim();
+        if model.is_empty() {
+            return Err(Error::Rejected("a model must be named".into()));
+        }
+        self.store.set_model(session_id, model, &now_rfc3339())?;
+        self.store.session(session_id)
+    }
+
     pub fn rename(&mut self, session_id: &str, title: &str) -> Result<()> {
         if title.trim().is_empty() {
             return Err(Error::Rejected("a session title must not be empty".into()));
@@ -2218,6 +2238,11 @@ mod tests {
         let session = service.open(&spec).expect("open");
         let outcome = service.send(&session.id, "go").expect("send");
         assert_eq!(outcome.run.status, RunStatus::Aborted);
+        assert_eq!(
+            outcome.message.map(|message| message.text).as_deref(),
+            Some("before"),
+            "text the reader already saw must survive a stop"
+        );
         let events = service.events(&session.id).expect("events");
         let deltas: Vec<&str> = events
             .iter()
@@ -2273,6 +2298,22 @@ mod tests {
             second.message.map(|message| message.text),
             Some("echo:and again".to_string())
         );
+    }
+
+    #[test]
+    fn changing_the_model_keeps_the_conversation() {
+        let mut service = service();
+        let session = service.open(&spec()).expect("open");
+        service.send(&session.id, "first question").expect("send");
+
+        let changed = service
+            .set_model(&session.id, "another/model")
+            .expect("set model");
+        assert_eq!(changed.id, session.id);
+        assert_eq!(changed.model, "another/model");
+        let detail = service.detail(&session.id).expect("detail");
+        assert_eq!(detail.session.id, session.id);
+        assert_eq!(detail.messages.len(), 2, "the transcript is untouched");
     }
 
     #[test]
