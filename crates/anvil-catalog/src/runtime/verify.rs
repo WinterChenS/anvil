@@ -233,7 +233,7 @@ fn model_ids(body: &str) -> Vec<String> {
         }
         out.push(id.to_string());
     };
-    let mut read_items = |items: &[serde_json::Value], add: &mut dyn FnMut(&str)| {
+    let read_items = |items: &[serde_json::Value], add: &mut dyn FnMut(&str)| {
         for item in items {
             if let Some(id) = item.as_str() {
                 add(id);
@@ -351,7 +351,7 @@ pub fn anthropic_messages(
     if matches!(response.status, 401 | 403)
         && let Some(credential) = credential
     {
-        let mut retry = vec![
+        let retry = vec![
             ("content-type".to_string(), "application/json".to_string()),
             ("anthropic-version".to_string(), "2023-06-01".to_string()),
             (
