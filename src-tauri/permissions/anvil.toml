@@ -502,16 +502,6 @@ description = "Allows copying the new items of an old ~/.pi install into the Anv
 commands.allow = ["pi_import_run"]
 
 [[permission]]
-identifier = "allow-shell-state"
-description = "Allows reading the available shells and pi's current shellPath."
-commands.allow = ["shell_state"]
-
-[[permission]]
-identifier = "allow-shell-set"
-description = "Allows choosing the shell pi uses for its bash tool."
-commands.allow = ["shell_set"]
-
-[[permission]]
 identifier = "allow-session-set-model"
 description = "Allows changing the model of the open conversation."
 commands.allow = ["session_set_model"]

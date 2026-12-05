@@ -263,14 +263,6 @@ describe('settings runtime extensions', () => {
         if (command === 'pi_subagent_status') return status
         if (command === 'pi_subagent_install') return { written: 6, skipped: 0, status: installed }
         if (command === 'pi_subagent_update') return { written: 2, skipped: 3, status: installed }
-        if (command === 'shell_state') return {
-          path: 'C:////Program Files\\Git\\bin\\bash.exe',
-          options: [
-            { id: 'git-bash-pf', label: 'Git Bash', path: 'C:////Program Files\\Git\\bin\\bash.exe', available: true, recommended: true, detail: null },
-            { id: 'wsl', label: 'WSL Bash', path: 'C:////Windows////System32////bash.exe', available: false, recommended: false, detail: 'no WSL distribution is installed' },
-          ],
-        }
-        if (command === 'shell_set') return null
         if (command === 'session_list') return { sessions: [], total: 0 }
         if (command === 'session_projects') return []
         return null
@@ -285,16 +277,14 @@ describe('settings runtime extensions', () => {
     delete (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__
   })
 
-  it('offers only shells that actually exist, and never auto-selects broken WSL', async () => {
-    installRuntimeHost()
+  it('has no shell picker: the interpreter is resolved when a command runs', async () => {
+    const calls = installRuntimeHost()
     renderAt('/settings#runtime')
-    const select = await screen.findByTestId('settings-shell-select')
-    const options = Array.from(select.querySelectorAll('option')).map((option) => option.textContent ?? '')
-    expect(options).toHaveLength(2)
-    expect(options[0]).toContain('自动')
-    expect(options[1]).toContain('Git Bash')
-    // WSL has no distribution here, so it is not offered at all.
-    expect(options.join(' ')).not.toContain('WSL')
+    await screen.findByTestId('settings-runtime')
+    // No shellPath to configure means no control here and no host reads for it.
+    expect(screen.queryByTestId('settings-shell-select')).not.toBeInTheDocument()
+    expect(calls).not.toContain('shell_state')
+    expect(calls).not.toContain('shell_set')
   })
 
   it('installs the subagent at startup, so the runtime page has no install card', async () => {

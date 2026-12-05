@@ -39,7 +39,6 @@ import {
   CatalogSummary,
   PiLegacyImport,
 } from '../../catalog/CatalogPanels'
-import { shellSet, shellState, type ShellState } from '../../catalog/client'
 
 type SectionId = 'general' | 'models' | 'runtime' | 'observability' | 'memory' | 'security'
 type ObsTab = 'usage' | 'traces' | 'executions'
@@ -434,50 +433,6 @@ function ModelsPanel({ sample, onNotice }: { sample: boolean; onNotice: (message
   )
 }
 
-function ShellCard({ onNotice }: { onNotice: (message: string) => void }) {
-  const { t } = useI18n()
-  const [state, setState] = useState<ShellState | null>(null)
-  useEffect(() => {
-    let alive = true
-    shellState()
-      .then((next) => { if (alive) setState(next) })
-      .catch(() => { if (alive) setState(null) })
-    return () => { alive = false }
-  }, [])
-  const options = state?.options.filter((option) => option.available) ?? []
-  const change = (path: string) => {
-    void shellSet(path === '' ? null : path)
-      .then((next) => {
-        setState(next)
-        if (path === '') onNotice(t('settings.shell.auto'))
-      })
-      .catch((cause) =>
-        onNotice(t('settings.shell.failed', { message: cause instanceof Error ? cause.message : String(cause) })),
-      )
-  }
-  return (
-    <Card title={t('settings.shell.title')} sub={t('settings.shell.sub')} testId="settings-shell">
-      <div className="st-rows">
-        <SettingRow title={t('settings.shell.title')} sub={t('settings.shell.sub')}>
-          <select
-            className="st-select"
-            aria-label={t('settings.shell.title')}
-            data-testid="settings-shell-select"
-            disabled={!state}
-            value={state?.path ?? ''}
-            onChange={(event) => change(event.target.value)}
-          >
-            <option value="">{t('settings.shell.auto')}</option>
-            {options.map((option) => (
-              <option key={option.id} value={option.path}>{option.label} · {option.path}</option>
-            ))}
-          </select>
-        </SettingRow>
-      </div>
-    </Card>
-  )
-}
-
 function RuntimePanel({ sample, onNotice }: { sample: boolean; onNotice: (message: string) => void }) {
   const { t } = useI18n()
   const catalog = useCatalog(!sample)
@@ -486,7 +441,6 @@ function RuntimePanel({ sample, onNotice }: { sample: boolean; onNotice: (messag
 
   return (
     <div className="st-stack">
-      {sample ? null : <ShellCard onNotice={onNotice} />}
       <Card
         title={t('settings.runtime.title')}
         sub={t('settings.runtime.sub')}

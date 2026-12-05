@@ -12,6 +12,10 @@ export default defineConfig({
   server: {
     port: 5173,
     strictPort: true,
+    // The Pi tool-chain sources live outside this app (they are installed into
+    // Pi's agent directory by the host), but their resolver is unit-tested
+    // here. Reading them is a dev-server concern only.
+    fs: { allow: ['..'] },
   },
   test: {
     // jsdom + 16 React test files can exhaust the default forked worker pool

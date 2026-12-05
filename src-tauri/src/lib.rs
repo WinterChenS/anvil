@@ -45,7 +45,6 @@ pub mod pi_import;
 pub mod prefs;
 pub mod runtimes;
 pub mod session;
-pub mod shell;
 pub mod state;
 pub mod schedules;
 pub mod updater;

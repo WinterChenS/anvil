@@ -31,6 +31,7 @@ pub mod preview;
 pub mod rail;
 pub mod schedule;
 pub mod service;
+pub mod settings;
 pub mod store;
 pub mod subagent;
 pub mod subagents;

@@ -757,27 +757,3 @@ export function installAppUpdate(): Promise<void> {
   return hostCall<void>('app_update_install')
 }
 
-/** A shell pi can use for its `bash` tool. */
-export interface ShellOption {
-  id: string
-  label: string
-  path: string
-  available: boolean
-  recommended: boolean
-  detail: string | null
-}
-
-/** The current `shellPath` in pi's settings; empty means pi's own default. */
-export interface ShellState {
-  path: string
-  options: ShellOption[]
-}
-
-export function shellState(): Promise<ShellState> {
-  return hostCall<ShellState>('shell_state')
-}
-
-/** `null` clears the choice and lets pi pick again. */
-export function shellSet(path: string | null): Promise<ShellState> {
-  return hostCall<ShellState>('shell_set', { path })
-}

@@ -714,6 +714,74 @@ pub fn update_pi_subagent() -> Result<PiSubagentInstall> {
     install_pi_subagent()
 }
 
+/// Directory name of the shell tool extension this build installs.
+pub const SHELL_EXTENSION_NAME: &str = "anvil-shell";
+
+/// Sources copied into the agent directory.
+///
+/// Embedded rather than read from the frontend bundle: the extension runs
+/// inside pi, and an install that only half-arrived would leave pi loading an
+/// `index.ts` whose `./resolver.ts` is missing.
+const SHELL_EXTENSION_SOURCES: &[(&str, &str)] = &[
+    (
+        "index.ts",
+        include_str!("../../../src-tauri/assets/pi-shell/index.ts"),
+    ),
+    (
+        "resolver.ts",
+        include_str!("../../../src-tauri/assets/pi-shell/resolver.ts"),
+    ),
+];
+
+/// What one install actually wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellExtensionInstall {
+    /// `<agent-dir>/extensions/anvil-shell`; shown so the reader can open it.
+    pub dir: String,
+    /// Files written; zero means the installed copy was already current.
+    pub written: usize,
+}
+
+/// Install (or update) the extension that resolves the shell at command time.
+///
+/// This replaces the old `shellPath` setting: no user configuration points at
+/// an interpreter, so an interpreter that moves or disappears is re-resolved
+/// instead of failing every command.
+pub fn install_shell_extension() -> Result<ShellExtensionInstall> {
+    let agent = agent_dir().ok_or_else(|| {
+        Error::NotFound(
+            "cannot resolve pi's agent directory: neither PI_CODING_AGENT_DIR nor HOME is set"
+                .to_string(),
+        )
+    })?;
+    install_shell_extension_into(&agent)
+}
+
+/// The pure half: write the embedded sources under an explicit agent directory.
+fn install_shell_extension_into(agent: &Path) -> Result<ShellExtensionInstall> {
+    let dir = agent.join("extensions").join(SHELL_EXTENSION_NAME);
+    std::fs::create_dir_all(&dir)?;
+    let mut written = 0;
+    for (name, body) in SHELL_EXTENSION_SOURCES {
+        let path = dir.join(name);
+        if std::fs::read_to_string(&path)
+            .ok()
+            .as_deref()
+            == Some(*body)
+        {
+            continue;
+        }
+        std::fs::write(&path, body)?;
+        written += 1;
+    }
+    Ok(ShellExtensionInstall {
+        dir: display_path(&dir),
+        written,
+    })
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1097,5 +1165,27 @@ mod tests {
         let hollow = root.join("hollow");
         std::fs::create_dir_all(hollow.join("extensions/subagent")).expect("dir");
         assert!(!has_extension(&extensions_at(&hollow), "subagent"));
+    }
+
+    #[test]
+    fn the_shell_extension_is_written_once_and_then_left_alone() {
+        let root = temp_root("shell-extension");
+        let first = install_shell_extension_into(&root).expect("install");
+        assert_eq!(first.written, SHELL_EXTENSION_SOURCES.len(), "{first:?}");
+        let entry = root.join("extensions/anvil-shell/index.ts");
+        assert!(entry.is_file());
+        assert!(root.join("extensions/anvil-shell/resolver.ts").is_file());
+        // Pi's agent-directory scanner sees it as an active directory extension.
+        assert!(has_extension(&extensions_at(&root), SHELL_EXTENSION_NAME));
+
+        let second = install_shell_extension_into(&root).expect("reinstall");
+        assert_eq!(second.written, 0, "an unchanged copy must not be rewritten");
+
+        // The extension belongs to this build, not the reader: a stale copy is
+        // replaced so a fixed resolver actually reaches the machine.
+        std::fs::write(&entry, "// stale\n").expect("edit");
+        let third = install_shell_extension_into(&root).expect("update");
+        assert_eq!(third.written, 1);
+        assert!(std::fs::read_to_string(&entry).expect("read").contains("anvil-shell"));
     }
 }

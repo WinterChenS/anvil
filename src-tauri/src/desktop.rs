@@ -154,8 +154,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::extensions::pi_extensions,
             crate::extensions::pi_subagent_install,
             crate::extensions::pi_subagent_update,
-            crate::shell::shell_state,
-            crate::shell::shell_set,
             crate::schedules::schedule_overview,
             crate::schedules::schedule_save,
             crate::schedules::schedule_delete,
@@ -325,13 +323,40 @@ fn start_bundled_runtime(app: &tauri::App) {
         }
     }
 
-    // A machine with no WSL distribution must never hand pi the System32
-    // bash.exe it finds on PATH; pick a shell that is actually installed.
+    // `shellPath` is retired. A path written at startup is a promise the
+    // machine can break (an interpreter moves, the Windows Store `bash.exe`
+    // alias starts WSL and fails); the shell is now resolved when a command
+    // runs. Remove the leftover key once, preserving the rest of the profile.
     if let Some(bundle) = app.state::<CatalogState>().bundled_pi() {
-        match crate::shell::auto_apply(&bundle) {
-            Ok(Some(path)) => host.config.log.info(&format!("shell: auto-selected {path}")),
-            Ok(None) => {}
-            Err(error) => host.config.log.info(&format!("shell: could not auto-select: {error}")),
+        let settings = bundle.agent_dir.join("settings.json");
+        match anvil_session::settings::retire_shell_path(&settings) {
+            Ok(true) => host
+                .config
+                .log
+                .info("shell: removed the retired shellPath setting"),
+            Ok(false) => {}
+            Err(error) => host
+                .config
+                .log
+                .info(&format!("shell: could not retire shellPath: {error}")),
+        }
+    }
+
+    // The tool that runs commands is part of the shipped runtime. It resolves
+    // the interpreter at command time; installing it is also what makes
+    // `shellPath` disappear from pi's settings for good.
+    {
+        use anvil_session::extensions::install_shell_extension;
+        match install_shell_extension() {
+            Ok(report) if report.written > 0 => host.config.log.info(&format!(
+                "shell: installed the runtime shell extension ({} file(s) in {})",
+                report.written, report.dir
+            )),
+            Ok(_) => {}
+            Err(error) => host.config.log.info(&format!(
+                "shell: could not install the runtime shell extension: {}",
+                error.to_wire()
+            )),
         }
     }
 
