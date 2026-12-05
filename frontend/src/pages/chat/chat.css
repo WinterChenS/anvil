@@ -1088,7 +1088,7 @@ button.chat-badge:hover {
   border: 1px solid var(--border);
   border-radius: var(--r-md);
   background: var(--surface);
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--shadow-md);
 }
 
 .chat-subagent-popover-head {
@@ -5448,7 +5448,7 @@ body.is-resizing-rail * {
 /* A generous hit area whose visible mark stays a 3px bar. */
 .chat-minimap-item {
   display: flex;
-  width: 34px;
+  width: 26px;
   align-items: center;
   justify-content: flex-end;
   padding: 0;
@@ -5507,10 +5507,10 @@ body.is-resizing-rail * {
    opened it. */
 .chat-minimap-preview {
   position: absolute;
-  right: calc(100% + 10px);
-  width: 236px;
-  max-height: 220px;
-  padding: var(--space-5) var(--space-6);
+  right: calc(100% + 8px);
+  width: 204px;
+  max-height: 180px;
+  padding: var(--space-4) var(--space-5);
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: var(--r-md);
@@ -5555,11 +5555,11 @@ body.is-resizing-rail * {
   margin: var(--space-2) 0 0;
   overflow: hidden;
   color: var(--fg);
-  font-size: var(--text-sm);
+  font-size: var(--text-xs-plus);
   line-height: 1.55;
   overflow-wrap: anywhere;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 4;
+  -webkit-line-clamp: 3;
 }
 
 /* The rail is a convenience, not the only way to navigate: on a window too

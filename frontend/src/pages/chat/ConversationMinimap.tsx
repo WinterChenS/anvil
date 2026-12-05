@@ -34,8 +34,8 @@ export interface ConversationMinimapProps {
 /** A single round is not worth a navigation rail. */
 const MIN_TURNS = 2
 /** Unmagnified bar width; the dock effect grows it to `BASE_WIDTH * MAX_SCALE`. */
-const BASE_WIDTH = 18
-const MAX_SCALE = 1.85
+const BASE_WIDTH = 13
+const MAX_SCALE = 1.9
 /** How quickly the magnification falls off with distance, in pixels. */
 const SIGMA = 26
 /** Distance from the top of the viewport that counts as "reading this turn". */
@@ -144,10 +144,10 @@ export function ConversationMinimap({
 
   // Geometry. `slot` is the vertical pitch; bars never re-flow when one of
   // them grows, so the dock effect does not push its neighbours around.
-  const strip = Math.max(48, Math.min((viewportHeight || 320) * 0.62, maxHeight))
-  const slot = Math.max(3, Math.min(14, strip / count))
-  const gap = Math.max(1, Math.min(6, slot * 0.42))
-  const barHeight = Math.max(1.5, Math.min(4, slot - gap))
+  const strip = Math.max(40, Math.min((viewportHeight || 320) * 0.58, maxHeight))
+  const slot = Math.max(2.5, Math.min(11, strip / count))
+  const gap = Math.max(0.9, Math.min(5, slot * 0.42))
+  const barHeight = Math.max(1.2, Math.min(3, slot - gap))
 
   const scaleAt = (index: number) => {
     if (pointerY === null) return 1

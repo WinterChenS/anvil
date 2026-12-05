@@ -108,9 +108,12 @@ describe('conversation minimap geometry', () => {
     render(<MinimapHarness turns={fiveTurns} />)
     const rail = await screen.findByTestId('chat-minimap')
     const track = rail.querySelector('.chat-minimap-track') as HTMLElement
-    track.getBoundingClientRect = () => rect(0, 70)
-    // Pointer at the centre of the third bar (each slot is 14px).
-    fireEvent.pointerMove(rail, { clientY: 35 })
+    // Five rounds share the track evenly; use the pitch the component wrote
+    // rather than assuming a size that is free to change.
+    const pitch = Number.parseFloat(track.style.height) / 5
+    track.getBoundingClientRect = () => rect(0, pitch * 5)
+    // Pointer at the centre of the third bar.
+    fireEvent.pointerMove(rail, { clientY: pitch * 2.5 })
     const widths = Array.from(rail.querySelectorAll<HTMLElement>('.chat-minimap-bar')).map(
       (bar) => Number.parseFloat(bar.style.width),
     )
