@@ -1003,20 +1003,20 @@ export default function ChatPage() {
   // to the bottom.
   const blankPage = liveReady && liveSession === null
   // Who is speaking. A session opened with a saved agent answers under that
-  // agent's own name; a session running a plain model answers as the runtime
-  // ("pi"). The session row remembers the agent *slug* it was opened with, so a
+  // agent's own name; a session running a plain model answers as Anvil. The
+  // session row remembers the agent *slug* it was opened with, so a
   // conversation resumed days later still shows the right name. The built-in
   // default agent is derived from the default model and has no persona of its
-  // own, so it reads as "pi" like any other model choice.
+  // own; a session running it is the product speaking, not an agent.
   const sessionAgent = useMemo(() => {
     const slug = liveSession?.agentId
     if (!slug) return null
     const agent = live.agents.find((item) => item.slug === slug)
     return agent && !agent.isDefault ? agent : null
   }, [liveSession?.agentId, live.agents])
-  // Pi is bundled now: a bare runtime id on an assistant bubble is noise.
-  // The agent's own name still shows when the reader picked one.
-  const speakerName = sessionAgent?.name || t('chat.live.assistant')
+  // Named agent when the conversation uses one, the product otherwise. "Anvil"
+  // is a brand name, not copy: it is the same word in every language.
+  const speakerName = sessionAgent?.name || 'Anvil'
   // The ring follows the model the next turn will use, including an agent
   // choice (an agent is a model plus its settings). pi's own number, when a
   // session has one, supplies the occupancy.

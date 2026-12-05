@@ -184,25 +184,26 @@ describe('who answers the turn', () => {
     // The agent speaks under its own name, not under the runtime.
     expect(screen.getByTestId('chat-speaker-name')).toHaveTextContent('迁移工程师')
     expect(screen.getByTestId('chat-speaker-badge')).toHaveTextContent('迁')
-    expect(screen.getByTestId('chat-speaker-name')).not.toHaveTextContent('助手')
+    expect(screen.getByTestId('chat-speaker-name')).not.toHaveTextContent('Anvil')
     // Stored as UTC, shown on the reader's own clock: no zone setting involved.
     const stamps = screen.getAllByTestId('chat-message-time')
     expect(stamps.length).toBeGreaterThanOrEqual(2)
     for (const stamp of stamps) expect(stamp.textContent).toMatch(/\d{1,2}:\d{2}/)
   })
 
-  it('shows the runtime when the session runs a plain model', async () => {
+  it('signs as Anvil when the session runs a plain model', async () => {
     installHost({ agentId: '' })
     await mountAndAnswer()
-    expect(screen.getByTestId('chat-speaker-name')).toHaveTextContent('助手')
-    expect(screen.getByTestId('chat-speaker-badge')).toHaveTextContent('助')
+    expect(screen.getByTestId('chat-speaker-name')).toHaveTextContent('Anvil')
+    expect(screen.getByTestId('chat-speaker-badge')).toHaveTextContent('A')
   })
 
-  it('shows the runtime when the session runs the built-in default agent', async () => {
+  it('signs as Anvil when the session runs the built-in default agent', async () => {
     // The default agent is derived from the default model and has no persona of
-    // its own, so it reads like any other model choice.
+    // its own, so the product, not an agent, is speaking.
     installHost({ agentId: 'default' })
     await mountAndAnswer()
-    expect(screen.getByTestId('chat-speaker-name')).toHaveTextContent('助手')
+    expect(screen.getByTestId('chat-speaker-name')).toHaveTextContent('Anvil')
+    expect(screen.getByTestId('chat-speaker-name')).not.toHaveTextContent('Default Agent')
   })
 })
