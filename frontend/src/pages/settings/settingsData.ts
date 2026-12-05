@@ -128,5 +128,4 @@ export const samplePermissions = [
 
 export const modelRouteModels = ['gpt-5.1', 'claude-sonnet-4.5', 'gemini-3-pro']
 export const fastRouteModels = ['claude-haiku-4.5', 'gpt-5-mini', 'gemini-3-flash']
-export const timezones = ['Asia/Shanghai · UTC+8', 'UTC', 'America/Los_Angeles']
 export const replyLanguageKeys = ['settings.general.reply.zh', 'settings.general.reply.en']

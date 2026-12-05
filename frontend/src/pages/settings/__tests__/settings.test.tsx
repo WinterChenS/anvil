@@ -49,6 +49,9 @@ describe('settings sections', () => {
     expect(screen.getByTestId('settings-notifications-empty')).toHaveTextContent('通知通道尚未接入（G1）')
     expect(screen.getByLabelText('本地工作区名称')).toBeDisabled()
     expect(screen.queryByTestId('settings-provider-row')).toBeNull()
+    // Time follows the machine; a second clock to configure was only a place
+    // for the two to disagree.
+    expect(screen.queryByLabelText('默认时区')).toBeNull()
   })
 
   it('navigates between sections and updates the URL hash', async () => {

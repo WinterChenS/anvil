@@ -185,6 +185,10 @@ describe('who answers the turn', () => {
     expect(screen.getByTestId('chat-speaker-name')).toHaveTextContent('迁移工程师')
     expect(screen.getByTestId('chat-speaker-badge')).toHaveTextContent('迁')
     expect(screen.getByTestId('chat-speaker-name')).not.toHaveTextContent('助手')
+    // Stored as UTC, shown on the reader's own clock: no zone setting involved.
+    const stamps = screen.getAllByTestId('chat-message-time')
+    expect(stamps.length).toBeGreaterThanOrEqual(2)
+    for (const stamp of stamps) expect(stamp.textContent).toMatch(/\d{1,2}:\d{2}/)
   })
 
   it('shows the runtime when the session runs a plain model', async () => {

@@ -28,7 +28,6 @@ import {
   sampleUsage,
   sampleUsageBars,
   sampleUsageChart,
-  timezones,
   useSettingsSample,
 } from './settingsData'
 import './settings.css'
@@ -275,11 +274,6 @@ function GeneralPanel({
           <SettingRow title={t('settings.general.replyLanguage')} sub={t('settings.general.replyLanguageSub')}>
             <select className="st-select" aria-label={t('settings.general.replyLanguage')} disabled={!sample}>
               {replyLanguageKeys.map((key) => <option key={key}>{t(key as MessageKey)}</option>)}
-            </select>
-          </SettingRow>
-          <SettingRow title={t('settings.general.timezone')} sub={t('settings.general.timezoneSub')}>
-            <select className="st-select" aria-label={t('settings.general.timezone')} disabled={!sample}>
-              {timezones.map((value) => <option key={value}>{value}</option>)}
             </select>
           </SettingRow>
           <SettingRow title={t('settings.general.autoArchive')} sub={t('settings.general.autoArchiveSub')}>

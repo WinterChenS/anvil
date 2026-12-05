@@ -5396,3 +5396,190 @@ body.is-resizing-rail * {
   flex-direction: column;
   overflow: hidden;
 }
+
+/* ---------- message time ---------- */
+
+.chat-msg-time {
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- conversation minimap ---------- */
+
+/* Holds the scroll area and the floating rail, so the rail can be centred on
+   the transcript without entering the scroll box (and without taking width
+   away from the messages). */
+.chat-thread-viewport {
+  position: relative;
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+}
+
+/* The welcome state centres the composer by giving the (empty) transcript no
+   height at all. */
+.chat-thread-col.is-blank .chat-thread-viewport {
+  flex: 0 0 auto;
+}
+
+.chat-minimap {
+  position: absolute;
+  top: 50%;
+  /* Clear of the transcript's own scrollbar: the rail floats over the pane,
+     and a bar sitting on the scrollbar is a bar nobody can grab. */
+  right: 22px;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  transform: translateY(-50%);
+  pointer-events: none;
+  user-select: none;
+}
+
+.chat-minimap-track {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  pointer-events: auto;
+}
+
+/* A generous hit area whose visible mark stays a 3px bar. */
+.chat-minimap-item {
+  display: flex;
+  width: 34px;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.chat-minimap-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--r-xs);
+}
+
+.chat-minimap-bar {
+  display: block;
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--fg) 16%, transparent);
+  opacity: 0.72;
+  /* Width and height are written per frame from the pointer distance; the
+     transition is what turns those steps into the dock's glide. */
+  transition:
+    width 120ms ease-out,
+    height 120ms ease-out,
+    background-color 120ms ease-out,
+    opacity 140ms ease-out;
+}
+
+.chat-minimap-item.is-active .chat-minimap-bar {
+  background: var(--accent);
+  opacity: 1;
+}
+
+.chat-minimap-item.is-hovered:not(.is-active) .chat-minimap-bar {
+  background: color-mix(in oklab, var(--fg) 48%, transparent);
+  opacity: 1;
+}
+
+.chat-minimap-item.is-streaming .chat-minimap-bar {
+  background: var(--accent);
+  animation: chat-minimap-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes chat-minimap-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+/* The preview is a floating card to the left of the rail, anchored to the
+   hovered bar. It never takes pointer events, so it cannot eat the hover that
+   opened it. */
+.chat-minimap-preview {
+  position: absolute;
+  right: calc(100% + 10px);
+  width: 236px;
+  max-height: 220px;
+  padding: var(--space-5) var(--space-6);
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  transform: translateY(-50%);
+  pointer-events: none;
+  animation: chat-minimap-preview-in 130ms var(--ease-standard);
+}
+
+@keyframes chat-minimap-preview-in {
+  from {
+    opacity: 0;
+    transform: translate(4px, -50%);
+  }
+  to {
+    opacity: 1;
+    transform: translate(0, -50%);
+  }
+}
+
+.chat-minimap-preview-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+.chat-minimap-preview-head .mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-minimap-live {
+  margin-left: auto;
+  color: var(--accent);
+}
+
+.chat-minimap-preview p {
+  display: -webkit-box;
+  margin: var(--space-2) 0 0;
+  overflow: hidden;
+  color: var(--fg);
+  font-size: var(--text-sm);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+}
+
+/* The rail is a convenience, not the only way to navigate: on a window too
+   narrow for a margin it would sit on the text. */
+@media (max-width: 860px) {
+  .chat-minimap {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-minimap-bar {
+    transition: none;
+  }
+
+  .chat-minimap-item.is-streaming .chat-minimap-bar {
+    animation: none;
+  }
+
+  .chat-minimap-preview {
+    animation: none;
+  }
+}

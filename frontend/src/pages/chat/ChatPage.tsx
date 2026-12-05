@@ -81,6 +81,8 @@ import ChatRail, { type RailTab } from './ChatRail'
 import { sampleChat, useChatSample, type ChatProse, type ChatTool, type SampleMessage } from './sampleData'
 import { useChatHistory } from '../../chat/ChatHistoryProvider'
 import { Markdown } from './Markdown'
+import { chatClock, chatStamp } from './time'
+import { ConversationMinimap, type MinimapTurn } from './ConversationMinimap'
 import {
   chipEditPosition,
   InlineDraft,
@@ -245,6 +247,11 @@ function writeRailWidth(width: number) {
   } catch {
     /* the width simply will not be remembered */
   }
+}
+
+/** Stable anchor for one user+assistant round: the run, or the message. */
+function turnId(message: { id: string; runId?: string }): string {
+  return `turn-${message.runId ?? message.id}`
 }
 
 function basename(path: string): string {
@@ -1044,6 +1051,37 @@ export default function ChatPage() {
       !(message.role === 'assistant' && message.runId && streamingRunIds.has(message.runId)),
   )
 
+  // The rail mirrors the transcript the page draws: one bar per round, in
+  // order. The preview is the reader's own question, and the clock is local.
+  const minimapTurns = useMemo<MinimapTurn[]>(() => {
+    if (sample) {
+      return sampleChat.messages
+        .filter((message): message is Extract<SampleMessage, { kind: 'user' }> => message.kind === 'user')
+        .map((message) => ({
+          id: `sample-${message.id}`,
+          title: message.text,
+          time: message.time,
+        }))
+    }
+    const seen = new Set<string>()
+    const turns: MinimapTurn[] = []
+    for (const message of visibleMessages) {
+      if (message.role !== 'user') continue
+      const id = turnId(message)
+      if (seen.has(id)) continue
+      seen.add(id)
+      turns.push({
+        id,
+        title: message.text,
+        time: chatClock(message.createdAt),
+      })
+    }
+    // While a turn is producing tokens its bar breathes, so the rail says the
+    // answer is arriving even before the ledger has a row for it.
+    if (turns.length > 0 && live.running) turns[turns.length - 1].streaming = true
+    return turns
+  }, [sample, visibleMessages, live.running])
+
   // The divider that says "compacting" is a placeholder: it holds the spot at
   // the end of the transcript and, when the ledger gains the outcome row, the
   // same spot shows the result. Without this the placeholder and the stored
@@ -1741,6 +1779,9 @@ export default function ChatPage() {
         style={{ '--rail-w': `${railWidth}px` } as React.CSSProperties}
       >
         <div className={`chat-thread-col${blankPage ? ' is-blank' : ''}`}>
+          {/* The transcript keeps its own scroll box; the rail floats beside
+              it inside this wrapper so it can centre without scrolling. */}
+          <div className="chat-thread-viewport">
           <div
             className="chat-thread"
             data-testid="chat-thread"
@@ -1809,6 +1850,7 @@ export default function ChatPage() {
                       className={`chat-msg chat-msg-user${focusRing(message.runId)}`}
                       data-testid="chat-message-user"
                       data-run={message.runId}
+                      data-turn-anchor={turnId(message)}
                       key={message.id}
                     >
                       <ContextChips meta={message.meta} />
@@ -1817,6 +1859,15 @@ export default function ChatPage() {
                           <div className="chat-bubble">{message.text}</div>
                         </div>
                         <CopyButton text={message.text} role="user" />
+                      </div>
+                      {/* The clock is the reader's own: no zone to configure. */}
+                      <div className="chat-msg-meta" data-testid="chat-message-time">
+                        <time
+                          dateTime={message.createdAt}
+                          title={chatStamp(message.createdAt)}
+                        >
+                          {chatClock(message.createdAt)}
+                        </time>
                       </div>
                     </article>
                   ) : message.meta && (message.meta as { compacted?: boolean }).compacted ? (
@@ -1872,6 +1923,14 @@ export default function ChatPage() {
                         <span className="chat-agent-name" data-testid="chat-speaker-name">
                           {speakerName}
                         </span>
+                        <time
+                          className="chat-msg-time"
+                          data-testid="chat-message-time"
+                          dateTime={message.createdAt}
+                          title={chatStamp(message.createdAt)}
+                        >
+                          {chatClock(message.createdAt)}
+                        </time>
                       </div>
                       <div className="chat-body-with-copy chat-body-agent">
                         {message.runId && partsWithAnswer[message.runId]?.length ? (
@@ -1962,6 +2021,8 @@ export default function ChatPage() {
                 <p>{t('chat.live.emptyBody')}</p>
               </div>
             )}
+          </div>
+          <ConversationMinimap turns={minimapTurns} containerRef={threadRef} />
           </div>
 
           {!sample && activeRuntime === 'pi' && subagent && !subagent.installed ? (
@@ -2219,7 +2280,11 @@ function MessageView({
   const { t } = useI18n()
   if (message.kind === 'user') {
     return (
-      <article className="chat-msg chat-msg-user" data-testid="chat-message-user">
+      <article
+        className="chat-msg chat-msg-user"
+        data-testid="chat-message-user"
+        data-turn-anchor={`sample-${message.id}`}
+      >
         <div className="chat-bubble">{message.text}</div>
         <div className="chat-msg-meta">
           <span>{message.author}</span>
