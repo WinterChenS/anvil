@@ -172,7 +172,7 @@ gate 报告末尾的目标汇总是诊断视图，不是另一个通过口径：
 | UI13 | U07 | NATIVE | 键盘、焦点、accessible name、风险提示和 WCAG AA 对比度通过；built Wails 真机证据绑定 API/DB oracle |
 | SES01 | C06 | HOST | 会话目录改名/置顶/归档/删除走 CAS，并发写只有一个成功；分页稳定，重启后一致；删除不删产物；普通会话在 scratch 工作区且无用户目录访问 |
 | SES02 | C06 | ALL | 附件由 Go 解析真实路径；工作区外、symlink/junction 逃逸和 policy 拒绝的项逐项返回原因，run 上的引用不可变 |
-| SES03 | C06 | ALL | HTML/Markdown/JSON 导出与 Pi transcript 一致；HTML 转义且不含脚本；导出中 sentinel 秘密命中 0 |
+| SES03 | C06 | ALL | HTML/Markdown/JSON 导出与 Pi transcript 一致（含思考与工具调用）；HTML 转义且不含脚本；默认导出（未勾选工具原始输出）中 sentinel 秘密命中 0 |
 | SRCH01 | U01 | HOST | 全局搜索索引覆盖会话、Agent/Profile、Skill、产物，重启可重建；少于 3 字符返回 QueryTooShort，未建索引返回 unavailable；已删除和其它工作区的结果不出现 |
 | I18N01 | U00 | HOST | zh-CN/en-US key 集合完全一致，缺 key、废弃 key和生产组件硬编码产品文案使静态检查失败 |
 | I18N02 | U00/U07 | NATIVE | 切换语言即时更新静态/动态客户端文案并持久化；用户/模型/工具原文不被翻译 |

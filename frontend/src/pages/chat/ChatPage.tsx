@@ -966,17 +966,17 @@ export default function ChatPage() {
   // One export, with the overwrite confirm the store requires: the host refuses
   // to replace a file until the person says so, and the dialog stays open with
   // the reason when it fails.
-  const runExport = async ({ format, includeTools }: ExportRequest) => {
-    const done = (path: string) => {
+  const runExport = async ({ format, includeTools, includeThinking }: ExportRequest) => {
+    const done = (path: string, fileName: string, bytes: number) => {
       const message = t('chat.export.saved', { path })
       // The file is written under the app's data dir — without a visible path
       // the reader cannot find it and the action looks like it did nothing.
       showToast(message)
-      return { ok: true, message }
+      return { ok: true, message, path, fileName, bytes }
     }
     try {
-      const report = await live.exportSession(format, includeTools)
-      return done(report.path)
+      const report = await live.exportSession(format, { includeTools, includeThinking })
+      return done(report.path, report.fileName, report.bytes)
     } catch (cause) {
       const message = describeSessionError(cause)
       if (!message.includes('already exists')) return { ok: false, message }
@@ -984,8 +984,12 @@ export default function ChatPage() {
         typeof window.confirm === 'function' ? window.confirm(t('chat.export.overwrite')) : false
       if (!confirmed) return { ok: false, message: t('chat.export.cancelled') }
       try {
-        const report = await live.exportSession(format, includeTools, true)
-        return done(report.path)
+        const report = await live.exportSession(format, {
+          includeTools,
+          includeThinking,
+          overwrite: true,
+        })
+        return done(report.path, report.fileName, report.bytes)
       } catch (retry) {
         return { ok: false, message: describeSessionError(retry) }
       }

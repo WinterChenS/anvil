@@ -967,6 +967,7 @@ pub async fn session_export(
     session_id: String,
     format: String,
     include_tools: Option<bool>,
+    include_thinking: Option<bool>,
     overwrite: Option<bool>,
 ) -> Result<ExportReport, String> {
     let format = ExportFormat::from_label(&format)
@@ -974,6 +975,8 @@ pub async fn session_export(
     let options = ExportOptions {
         format,
         include_tools: include_tools.unwrap_or(false),
+        // Reasoning is part of the conversation; only an explicit "no" drops it.
+        include_thinking: include_thinking.unwrap_or(true),
         overwrite: overwrite.unwrap_or(false),
     };
     let root = state.export_dir();

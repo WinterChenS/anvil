@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useChatHistory } from '../../chat/ChatHistoryProvider'
 import { useI18n } from '../../i18n/LanguageProvider'
 import type { MessageKey } from '../../i18n/catalogue'
 import Icon from '../../shell/Icon'
@@ -104,6 +105,10 @@ function labelOf(state: string): RunLabel {
 
 export default function SchedulesPage() {
   const { t, language } = useI18n()
+  // A manual run opens a conversation of its own. The sidebar owns that list,
+  // so it has to be told: otherwise the run is invisible there until the next
+  // route change, which reads as "nothing happened".
+  const history = useChatHistory()
   const sample = useSchedulesSample()
   const host = hasScheduleHost()
   const catalog = useCatalog(!sample && host)
@@ -355,6 +360,10 @@ export default function SchedulesPage() {
     } catch (error) {
       announce(t('schedules.notice.runFailed', { message: error instanceof Error ? error.message : String(error) }))
     } finally {
+      // The run wrote a session (or tried to). Either way the sidebar's list is
+      // stale now, and refreshing it is what makes the new conversation appear
+      // the moment the button reports back.
+      await history.refresh().catch(() => undefined)
       setBusy('')
     }
   }

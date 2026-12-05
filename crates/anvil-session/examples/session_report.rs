@@ -329,6 +329,7 @@ fn export_action(
     let quiet = |format: ExportFormat| ExportOptions {
         format,
         include_tools: false,
+        include_thinking: true,
         overwrite: false,
     };
 
@@ -369,6 +370,7 @@ fn export_action(
             &ExportOptions {
                 format: ExportFormat::Html,
                 include_tools: false,
+                include_thinking: true,
                 overwrite: true,
             },
         )
@@ -392,6 +394,7 @@ fn export_action(
         &ExportOptions {
             format: ExportFormat::Html,
             include_tools: false,
+            include_thinking: true,
             overwrite: true,
         },
     );
@@ -406,6 +409,7 @@ fn export_action(
             &ExportOptions {
                 format: ExportFormat::Json,
                 include_tools: true,
+                include_thinking: true,
                 overwrite: true,
             },
         )

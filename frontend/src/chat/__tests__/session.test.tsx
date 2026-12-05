@@ -2382,13 +2382,30 @@ describe('chat export', () => {
       sessionId: 'pi-1',
       format: 'markdown',
       includeTools: false,
+      includeThinking: true,
       overwrite: false,
     })
-    // The path is what the user needs; the dialog closes on success and a
-    // visible toast reports where the file went (the notice is sr-only).
+    // The path is what the user needs: the toast names it, and the dialog keeps
+    // it on screen with a way into the folder instead of closing.
     await waitFor(() => expect(screen.getByTestId('chat-notice')).toHaveTextContent('D:/data/exports/weekly.md'))
     expect(screen.getByTestId('chat-toast')).toHaveTextContent('D:/data/exports/weekly.md')
-    expect(screen.queryByRole('dialog', { name: '导出会话' })).toBeNull()
+    expect(screen.getByTestId('chat-export-done')).toHaveTextContent('D:/data/exports/weekly.md')
+    await userEvent.click(screen.getByRole('button', { name: '完成' }))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '导出会话' })).toBeNull())
+  })
+
+  it('passes the thinking opt-out through to the host', async () => {
+    const host = installExportHost()
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+    const dialog = await openExportDialog()
+    await userEvent.click(within(dialog).getByLabelText(/包含思考摘要/))
+    await userEvent.click(within(dialog).getByRole('button', { name: '导出到本机' }))
+    await waitFor(() => expect(host.seen).toHaveLength(1))
+    expect(host.seen[0]).toMatchObject({ includeThinking: false })
   })
 
   it('asks before replacing a file and sends the confirm only after a yes', async () => {
@@ -2423,6 +2440,9 @@ describe('chat export', () => {
     await waitFor(() => expect(confirm).toHaveBeenCalled())
     expect(host.seen).toHaveLength(1)
     expect(screen.getByTestId('chat-notice')).toHaveTextContent('已取消')
+    // The refusal is visible where the choice was made, not only in the
+    // screen-reader notice.
+    expect(screen.getByTestId('chat-export-error')).toHaveTextContent('已取消')
     confirm.mockRestore()
   })
 })

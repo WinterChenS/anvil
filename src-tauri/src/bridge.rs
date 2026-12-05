@@ -168,42 +168,74 @@ fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> String {
         .to_string();
     let params = parsed.get("params").cloned().unwrap_or(Value::Null);
     let result = match method.as_str() {
-        // Opening and moving the pane are the app's business, not the page's.
-        "open" => {
+        // Opening the pane is the app's business; navigating a pane that is
+        // already open belongs to the page, because only the page can say what
+        // it is about to do before it leaves.
+        "open" | "navigate" => {
             let url = params
                 .get("url")
                 .and_then(Value::as_str)
                 .unwrap_or("about:blank");
-            browser.open(app, url).map(|()| {
-                show_pane(app, url);
-                json!({ "url": url })
-            })
+            if browser.is_open() {
+                // The address is vetted here, then handed to the page as a
+                // normalised http(s) URL — the page must not navigate to
+                // whatever a tool happened to pass.
+                match crate::browser::parse_url(url) {
+                    Ok(parsed) => {
+                        let target = parsed.to_string();
+                        // Fire-and-forget: the page draws the caption and then
+                        // leaves, so waiting for an answer would wait for a
+                        // document that no longer exists.
+                        let params = serde_json::to_string(&json!({ "url": target }))
+                            .unwrap_or_else(|_| "{}".to_string());
+                        let literal = serde_json::to_string(&target)
+                            .unwrap_or_else(|_| "\"about:blank\"".to_string());
+                        let script = format!(
+                            "window.__anvilBrowser ? window.__anvilBrowser.run(0, 'navigate', {params}) : (location.href = {literal})"
+                        );
+                        browser.run_script(&script).map(|()| {
+                            show_pane(app, &target);
+                            json!({ "url": target })
+                        })
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                browser.open(app, url).map(|()| {
+                    show_pane(app, url);
+                    json!({ "url": url })
+                })
+            }
         }
         "close" => browser.close().map(|()| json!(true)),
-        "navigate" => {
-            let url = params
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or("about:blank");
-            browser.open(app, url).map(|()| {
-                show_pane(app, url);
-                json!({ "url": url })
-            })
-        }
         // The picture of the page: what the DOM cannot say — that the layout
         // broke, that a banner covers the button, that the page is blank.
+        // The caption is drawn first so a page that is being captured shows the
+        // same pointer the reader has been watching all along.
         "screenshot" => {
             let target = params.get("path").and_then(Value::as_str);
+            let hint = json!({ "label": "截取页面" });
+            let script = format!(
+                "window.__anvilBrowser && window.__anvilBrowser.run(0, 'hint', {hint})"
+            );
+            let _ = browser.run_script(&script);
+            std::thread::sleep(std::time::Duration::from_millis(90));
             browser.capture(target)
         }
+        // Fire and forget: the page that draws the caption is the page that is
+        // about to go away, so waiting for an answer would wait for nothing.
         "back" | "forward" | "reload" => {
-            let script = match method.as_str() {
-                "back" => "history.back()",
-                "forward" => "history.forward()",
-                _ => "location.reload()",
-            };
+            let script = format!(
+                "window.__anvilBrowser ? window.__anvilBrowser.act({verb}) : {fallback}",
+                verb = serde_json::to_string(&method).unwrap_or_else(|_| "\"reload\"".to_string()),
+                fallback = match method.as_str() {
+                    "back" => "history.back()",
+                    "forward" => "history.forward()",
+                    _ => "location.reload()",
+                }
+            );
             browser
-                .run_script(script)
+                .run_script(&script)
                 .map(|()| json!({ "done": method }))
         }
         _ => browser.call(&method, &params),

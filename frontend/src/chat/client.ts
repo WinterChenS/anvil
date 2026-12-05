@@ -452,14 +452,25 @@ export function approveRequest(
 export function exportConversation(
   sessionId: string,
   format: 'html' | 'markdown' | 'json',
-  options: { includeTools?: boolean; overwrite?: boolean } = {},
+  options: { includeTools?: boolean; includeThinking?: boolean; overwrite?: boolean } = {},
 ): Promise<ExportReport> {
   return hostCall<ExportReport>('session_export', {
     sessionId,
     format,
     includeTools: options.includeTools ?? false,
+    includeThinking: options.includeThinking ?? true,
     overwrite: options.overwrite ?? false,
   })
+}
+
+/**
+ * Show an exported file in the system file manager.
+ *
+ * The export lands under the app's own data folder, which is honest but hard to
+ * find; the reveal is how the success message stops being just a path.
+ */
+export function revealExportedFile(path: string): Promise<void> {
+  return hostCall<void>('library_reveal', { path })
 }
 
 /** The right rail's four panes, derived from the session's own ledger. */

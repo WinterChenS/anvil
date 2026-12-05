@@ -530,6 +530,7 @@ impl Browser {
             .get_window("main")
             .ok_or_else(|| "main window is gone".to_string())?;
         let script = page_runtime(self.port());
+        let boot = script.clone();
         let (px, py, pw, ph) = placement(x, y, w, h);
         let webview = window
             .add_child(
@@ -537,7 +538,18 @@ impl Browser {
                     "anvil-browser",
                     tauri::WebviewUrl::External(parse_url(url)?),
                 )
-                .initialization_script(&script),
+                .initialization_script(&script)
+                // The same runtime again once a load finishes. The
+                // initialization script is what normally installs it, but a
+                // page that starts on `about:blank` and is replaced by the real
+                // document is exactly where an injection can race the commit —
+                // and a runtime that is not there is a pointer that never
+                // appears. The script returns immediately when already present.
+                .on_page_load(move |webview, payload| {
+                    if payload.event() == tauri::webview::PageLoadEvent::Finished {
+                        let _ = webview.eval(&boot);
+                    }
+                }),
                 LogicalPosition::new(px, py),
                 LogicalSize::new(pw, ph),
             )
@@ -871,7 +883,7 @@ impl Browser {
     }
 }
 
-fn parse_url(url: &str) -> Result<tauri::Url, String> {
+pub(crate) fn parse_url(url: &str) -> Result<tauri::Url, String> {
     let trimmed = url.trim();
     let candidate = if trimmed.contains("://") {
         trimmed.to_string()
@@ -963,6 +975,7 @@ fn page_runtime(port: u16) -> String {
     return rows;
   }}
   var actionRoot = null, actionArrow = null, actionPath = null, actionBubble = null, actionTimer = null;
+  var actionRipple = null, actionPlaced = false;
   function ensureActionUi() {{
     if (actionRoot && document.documentElement.contains(actionRoot)) return;
     actionRoot = document.createElement('div');
@@ -970,17 +983,38 @@ fn page_runtime(port: u16) -> String {
     actionRoot.setAttribute('data-anvil-ui', '1');
     actionRoot.style.cssText = 'all:initial;position:fixed;left:0;top:0;z-index:2147483647;pointer-events:none;opacity:0;transition:opacity .12s ease';
     actionArrow = document.createElement('div');
-    actionArrow.style.cssText = 'all:initial;position:absolute;left:0;top:0;width:20px;height:20px;transition:transform .34s cubic-bezier(.22,.7,.2,1)';
+    actionArrow.id = '__anvil_arrow';
+    actionArrow.style.cssText = 'all:initial;position:absolute;left:0;top:0;width:22px;height:22px;filter:drop-shadow(0 2px 5px rgba(0,0,0,.35));transition:transform .34s cubic-bezier(.22,.7,.2,1)';
     // A dark arrow with a light outline: it has to read on a white page and on
-    // a black one, and the outline is what buys that.
-    actionArrow.innerHTML = '<svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M3.4 2.2 L3.4 15.6 L7.6 11.5 L10.6 17.7 L12.9 16.6 L10 10.6 L15.6 10.6 Z" fill="#141416" stroke="#ffffff" stroke-width="1.7" stroke-linejoin="round"/></svg>';
+    // a black one, and the outline is what buys that. The drop shadow keeps it
+    // visible over busy photography, where a flat arrow disappears.
+    actionArrow.innerHTML = '<svg width="22" height="22" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M3.4 2.2 L3.4 15.6 L7.6 11.5 L10.6 17.7 L12.9 16.6 L10 10.6 L15.6 10.6 Z" fill="#141416" stroke="#ffffff" stroke-width="1.7" stroke-linejoin="round"/></svg>';
     actionPath = actionArrow.querySelector('path');
+    // The ripple answers "did it land here?" even when the page reacts slower
+    // than the eye. It is animated through the Web Animations API so no style
+    // sheet (which a page's CSP could block) is needed.
+    actionRipple = document.createElement('div');
+    actionRipple.id = '__anvil_ripple';
+    actionRipple.style.cssText = 'all:initial;position:absolute;left:0;top:0;width:22px;height:22px;border-radius:999px;border:2px solid rgba(59,110,245,.9);opacity:0;pointer-events:none';
     actionBubble = document.createElement('div');
+    actionBubble.id = '__anvil_bubble';
     // A capsule, not a card: one short line, read at a glance, then gone.
-    actionBubble.style.cssText = 'all:initial;position:absolute;left:0;top:0;max-width:300px;padding:5px 12px;border-radius:999px;background:rgba(22,22,24,.86);color:#ffffff;font:12.5px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;letter-spacing:.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-shadow:0 0 0 1px rgba(255,255,255,.14),0 3px 14px rgba(0,0,0,.45);transition:transform .34s cubic-bezier(.22,.7,.2,1)';
+    actionBubble.style.cssText = 'all:initial;position:absolute;left:0;top:0;max-width:320px;padding:6px 12px;border-radius:999px;background:rgba(22,22,24,.88);color:#ffffff;font:12.5px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;letter-spacing:.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-shadow:0 0 0 1px rgba(255,255,255,.16),0 4px 16px rgba(0,0,0,.45);transition:transform .34s cubic-bezier(.22,.7,.2,1)';
+    actionRoot.appendChild(actionRipple);
     actionRoot.appendChild(actionArrow);
     actionRoot.appendChild(actionBubble);
     (document.body || document.documentElement).appendChild(actionRoot);
+  }}
+  function rippleAt(x, y) {{
+    if (!actionRipple) return;
+    var from = 'translate(' + Math.round(x - 11) + 'px,' + Math.round(y - 11) + 'px) scale(.35)';
+    var to = 'translate(' + Math.round(x - 11) + 'px,' + Math.round(y - 11) + 'px) scale(2.1)';
+    try {{
+      actionRipple.animate(
+        [{{ transform: from, opacity: .9 }}, {{ transform: to, opacity: 0 }}],
+        {{ duration: 560, easing: 'cubic-bezier(.22,.7,.2,1)' }}
+      );
+    }} catch (error) {{ actionRipple.style.opacity = '0'; }}
   }}
   function clip(text, limit) {{
     var value = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
@@ -1015,18 +1049,24 @@ fn page_runtime(port: u16) -> String {
     }}
     return false;
   }}
-  // Where the agent is about to act, said in one short line. It is drawn inside
-  // the page because that is the only layer above the native view: the app's own
+  // Where the agent is acting, said in one short line. It is drawn inside the
+  // page because that is the only layer above the native view: the app's own
   // DOM sits underneath it.
-  function showAction(x, y, label) {{
+  //
+  // `options.hold` is how long the label stays after the action settles, and
+  // `options.ripple` marks the exact point a click landed on.
+  function showAction(x, y, label, options) {{
     ensureActionUi();
+    options = options || {{}};
+    // The first appearance is a jump, not a glide from the page's corner.
+    if (!actionPlaced) actionArrow.style.transition = 'none';
     actionBubble.textContent = label;
     var w = actionBubble.offsetWidth, h = actionBubble.offsetHeight;
     // Beside the pointer, its middle a little below the tip — the shape the
     // reference puts on screen.
-    var bx = x + 14, by = y + 8;
-    if (bx + w > window.innerWidth - 8) bx = x - w - 10;
-    if (by + h > window.innerHeight - 8) by = y - h - 6;
+    var bx = x + 15, by = y + 9;
+    if (bx + w > window.innerWidth - 8) bx = x - w - 12;
+    if (by + h > window.innerHeight - 8) by = y - h - 8;
     if (actionPath) {{
       var dark = underIsDark(x, y);
       actionPath.setAttribute('fill', dark ? '#ffffff' : '#141416');
@@ -1035,8 +1075,29 @@ fn page_runtime(port: u16) -> String {
     actionRoot.style.opacity = '1';
     actionArrow.style.transform = 'translate(' + Math.round(x) + 'px,' + Math.round(y) + 'px)';
     actionBubble.style.transform = 'translate(' + Math.round(bx) + 'px,' + Math.round(by) + 'px)';
+    if (!actionPlaced) {{
+      actionPlaced = true;
+      window.requestAnimationFrame(function () {{
+        if (actionArrow) actionArrow.style.transition = 'transform .34s cubic-bezier(.22,.7,.2,1)';
+      }});
+    }}
+    if (options.ripple) rippleAt(x, y);
     if (actionTimer) clearTimeout(actionTimer);
-    actionTimer = setTimeout(function () {{ if (actionRoot) actionRoot.style.opacity = '0'; }}, 2400);
+    actionTimer = setTimeout(function () {{
+      if (actionRoot) actionRoot.style.opacity = '0';
+    }}, Number(options.hold || 3200));
+  }}
+  // Navigation verbs are said first, then performed: the page that would draw
+  // the label is gone the moment it navigates, so the label has to come first.
+  function actWithHint(verb, label) {{
+    showAction(window.innerWidth / 2, 56, label, {{ hold: 2400 }});
+    window.setTimeout(function () {{
+      try {{
+        if (verb === 'back') history.back();
+        else if (verb === 'forward') history.forward();
+        else if (verb === 'reload') location.reload();
+      }} catch (error) {{ /* a frame that refuses to move */ }}
+    }}, 380);
   }}
   // Let the pointer arrive before the page reacts: long enough to read as a
   // movement, short enough that a run of steps does not feel stuck.
@@ -1197,6 +1258,10 @@ fn page_runtime(port: u16) -> String {
   window.addEventListener('resize', closeContext);
 
   window.__anvilBrowser = {{
+    act: function (verb) {{
+      var labels = {{ back: '返回上一页', forward: '前进一页', reload: '重新加载' }};
+      actWithHint(verb, labels[verb] || '操作');
+    }},
     run: function (id, method, params) {{
       var out;
       try {{
@@ -1239,11 +1304,18 @@ fn page_runtime(port: u16) -> String {
         }} else if (method === 'snapshot') {{
           out.value = snapshot(params.limit || 80);
         }} else if (method === 'click') {{
-          var target = pick(params);
+          // A point is a real instruction too: some targets have no selector
+          // and no text worth matching.
+          var target = null;
+          var cx = typeof params.x === 'number' ? Number(params.x) : null;
+          var cy = typeof params.y === 'number' ? Number(params.y) : null;
+          if (cx !== null && cy !== null) target = document.elementFromPoint(cx, cy);
+          if (!target) target = pick(params);
           if (!target) throw new Error('nothing matches ' + JSON.stringify(params));
           target.scrollIntoView({{ block: 'center' }});
           var box = target.getBoundingClientRect();
-          showAction(box.left + box.width / 2, box.top + box.height / 2, '点击「' + shortOf(target) + '」');
+          if (cx === null) {{ cx = box.left + box.width / 2; cy = box.top + box.height / 2; }}
+          showAction(cx, cy, '点击「' + shortOf(target) + '」', {{ ripple: true }});
           return actLater(id, function () {{ target.click(); return describe(target); }});
         }} else if (method === 'fill') {{
           var field = pick(params);
@@ -1260,7 +1332,8 @@ fn page_runtime(port: u16) -> String {
           showAction(
             keyBox ? keyBox.left + keyBox.width / 2 : window.innerWidth / 2,
             keyBox ? keyBox.top + keyBox.height / 2 : window.innerHeight / 2,
-            '按下 ' + key
+            '按下 ' + key,
+            {{ ripple: true }}
           );
           return actLater(id, function () {{
             keyOn.dispatchEvent(new KeyboardEvent('keydown', {{ key: key, bubbles: true }}));
@@ -1273,7 +1346,27 @@ fn page_runtime(port: u16) -> String {
           return actLater(id, function () {{ window.scrollBy(0, dy); return Math.round(window.scrollY); }});
         }} else if (method === 'wait') {{
           var ms = Math.min(Number(params.ms || 500), 5000);
+          showAction(window.innerWidth / 2, window.innerHeight / 2, '等待 ' + ms + 'ms', {{ hold: ms + 900 }});
           return setTimeout(function () {{ post({{ id: id, ok: true, value: ms }}); }}, ms);
+        }} else if (method === 'hint') {{
+          // A label with no action: screenshots and other host-side steps.
+          var hx = typeof params.x === 'number' ? Number(params.x) : window.innerWidth / 2;
+          var hy = typeof params.y === 'number' ? Number(params.y) : window.innerHeight / 2;
+          showAction(hx, hy, String(params.label || '操作'), {{ hold: Number(params.hold || 2200), ripple: !!params.ripple }});
+          out.value = true;
+        }} else if (method === 'navigate') {{
+          var navUrl = String(params.url || '');
+          var shown = navUrl;
+          try {{ shown = new URL(navUrl).host || navUrl; }} catch (error) {{ shown = navUrl; }}
+          showAction(window.innerWidth / 2, 56, '打开 ' + shown, {{ hold: 2400 }});
+          out.value = {{ url: navUrl }};
+          // Reply first, then leave: a navigated page cannot answer.
+          window.setTimeout(function () {{ try {{ location.href = navUrl; }} catch (error) {{}} }}, 380);
+        }} else if (method === 'act') {{
+          var verb = String(params.verb || '');
+          var labels = {{ back: '返回上一页', forward: '前进一页', reload: '重新加载' }};
+          actWithHint(verb, labels[verb] || '操作');
+          out.value = verb;
         }} else {{
           throw new Error('unknown method: ' + method);
         }}

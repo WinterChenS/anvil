@@ -52,6 +52,9 @@ describe('settings sections', () => {
     // Time follows the machine; a second clock to configure was only a place
     // for the two to disagree.
     expect(screen.queryByLabelText('默认时区')).toBeNull()
+    // The model answers in whatever language the conversation is in; a second
+    // language control here only invited the two to disagree.
+    expect(screen.queryByLabelText('Agent 默认回复语言')).toBeNull()
   })
 
   it('navigates between sections and updates the URL hash', async () => {

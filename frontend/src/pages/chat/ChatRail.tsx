@@ -641,13 +641,15 @@ function LiveBrowser({
     let frame = 0
     const measure = () => {
       const box = viewRef.current?.getBoundingClientRect()
+      // The grip belongs to the app, not to the page: a child webview placed
+      // over it would swallow every drag below the address bar.
       const rect =
-        !box || box.width < 2 || box.height < 2
+        !box || box.width < 2 + RAIL_GRIP || box.height < 2
           ? { x: 0, y: 0, w: 0, h: 0 }
           : {
-              x: Math.round(box.left),
+              x: Math.round(box.left) + RAIL_GRIP,
               y: Math.round(box.top),
-              w: Math.round(box.width),
+              w: Math.round(box.width) - RAIL_GRIP,
               h: Math.round(box.height),
             }
       return { rect, key: `${rect.x}:${rect.y}:${rect.w}:${rect.h}` }
@@ -889,6 +891,13 @@ function RailResizer({ width, onResize }: { width: number; onResize: (width: num
 
 /** Narrowest a spreadsheet still reads in. */
 const MIN_RAIL_WIDTH = 300
+/** Widest the pane may grow; the conversation still needs room to talk. */
 const MAX_RAIL_WIDTH = 760
 /** One arrow-key press. */
 const KEY_STEP = 24
+/**
+ * The pane's left edge is the resize grip. A native page is placed exactly on
+ * the rect it is given, so the rect starts this far in and the page cannot sit
+ * on top of the one strip the reader needs to grab.
+ */
+const RAIL_GRIP = 8

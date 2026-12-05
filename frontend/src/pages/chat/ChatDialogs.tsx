@@ -3,12 +3,20 @@ import { useChatHistory } from '../../chat/ChatHistoryProvider'
 import { useI18n } from '../../i18n/LanguageProvider'
 import Icon from '../../shell/Icon'
 import { useWorkspace, workspaceName } from '../../workspace/WorkspaceProvider'
+import { revealExportedFile } from '../../chat/client'
 import { sampleChat } from './sampleData'
 
 export type ChatDialogKind = 'project' | 'export' | 'thread' | 'thil' | 'trust' | null
 
 /** What the export dialog asks the page to do. */
-export type ExportRequest = { format: 'html' | 'markdown' | 'json'; includeTools: boolean }
+export type ExportRequest = {
+  format: 'html' | 'markdown' | 'json'
+  includeTools: boolean
+  includeThinking: boolean
+}
+
+/** A finished export, kept on screen so its path is findable. */
+export type ExportSaved = { path: string; fileName: string; bytes: number }
 
 export default function ChatDialogs({
   kind,
@@ -24,7 +32,9 @@ export default function ChatDialogs({
   /** Prototype mode: the project panel keeps its fixture data. */
   sample?: boolean
   /** Absent in sample mode: the prototype has nothing to export. */
-  onExport?: (request: ExportRequest) => Promise<{ ok: boolean; message: string }>
+  onExport?: (
+    request: ExportRequest,
+  ) => Promise<{ ok: boolean; message: string } & Partial<ExportSaved>>
   /** Only called from the trust warning, after the reader says yes. */
   onConfirmTrust?: () => void
 }) {
@@ -34,6 +44,20 @@ export default function ChatDialogs({
   const [format, setFormat] = useState('html')
   const [includeThinking, setIncludeThinking] = useState(true)
   const [includeTools, setIncludeTools] = useState(false)
+  // A finished export stays on screen: the file lands in the app's data folder,
+  // and a path in a toast that vanishes is not somewhere a reader can go.
+  const [saved, setSaved] = useState<ExportSaved | null>(null)
+  const [exporting, setExporting] = useState(false)
+  // Failures used to land only in the screen-reader notice, so an export that
+  // was refused looked like a button that did nothing.
+  const [exportError, setExportError] = useState('')
+
+  useEffect(() => {
+    if (kind === 'export') return
+    setSaved(null)
+    setExporting(false)
+    setExportError('')
+  }, [kind])
 
   useEffect(() => {
     if (!kind) return
@@ -118,74 +142,150 @@ export default function ChatDialogs({
                 <Icon name="x" size={14} />
               </button>
             </div>
-            <div className="chat-dialog-body chat-stack">
-              <label className="chat-field">
-                <span className="chat-field-label">{t('chat.export.format')}</span>
-                <select value={format} onChange={(event) => setFormat(event.target.value)} aria-label={t('chat.export.format')}>
-                  <option value="html">{t('chat.export.html')}</option>
-                  <option value="markdown">{t('chat.export.markdown')}</option>
-                  <option value="json">{t('chat.export.json')}</option>
-                </select>
-              </label>
-              <label className="chat-check-row">
-                <input type="checkbox" checked={includeThinking} onChange={(event) => setIncludeThinking(event.target.checked)} />
-                <span>
-                  <b>{t('chat.export.includeThinking')}</b>
-                  <small>{t('chat.export.includeThinkingDesc')}</small>
-                </span>
-              </label>
-              <label className="chat-check-row">
-                <input type="checkbox" checked={includeTools} onChange={(event) => setIncludeTools(event.target.checked)} />
-                <span>
-                  <b>{t('chat.export.includeToolOutput')}</b>
-                  <small>{t('chat.export.includeToolOutputDesc')}</small>
-                </span>
-              </label>
-              <details className="chat-disclosure">
-                <summary>
-                  <Icon name="external" size={13} />
-                  <span>{t('chat.export.cloudShare')}</span>
-                  <span className="chat-badge">{t('chat.export.optional')}</span>
-                </summary>
-                <div>
-                  <p>{t('chat.export.cloudShareDesc')}</p>
-                  <label className="chat-check-row">
-                    <input type="checkbox" />
-                    <span>{t('chat.export.confirmUpload')}</span>
-                  </label>
-                  <button type="button" className="chat-btn chat-btn-sm" disabled title={t('chat.action.unavailable')}>
-                    {t('chat.export.createLink')}
+            {saved ? (
+              <>
+                <div className="chat-dialog-body chat-stack">
+                  <div className="chat-export-done" data-testid="chat-export-done">
+                    <span className="chat-export-done-icon" aria-hidden="true">
+                      <Icon name="check" size={16} />
+                    </span>
+                    <div>
+                      <b>{t('chat.export.doneTitle')}</b>
+                      <small className="mono">{saved.path}</small>
+                    </div>
+                  </div>
+                  <p className="chat-export-hint">{t('chat.export.doneHint', { name: saved.fileName })}</p>
+                </div>
+                <div className="chat-dialog-foot">
+                  <button
+                    type="button"
+                    className="chat-btn"
+                    onClick={() => {
+                      void revealExportedFile(saved.path).catch((cause: unknown) => {
+                        onNotice(
+                          t('chat.export.revealFailed', {
+                            message: cause instanceof Error ? cause.message : String(cause),
+                          }),
+                        )
+                      })
+                    }}
+                  >
+                    <Icon name="external" size={12} />
+                    {t('chat.export.reveal')}
+                  </button>
+                  <button type="button" className="chat-btn chat-btn-primary" onClick={onClose}>
+                    {t('chat.export.done')}
                   </button>
                 </div>
-              </details>
-            </div>
-            <div className="chat-dialog-foot">
-              <button type="button" className="chat-btn" onClick={onClose}>
-                {t('chat.export.cancel')}
-              </button>
-              <button
-                type="button"
-                className="chat-btn chat-btn-primary"
-                onClick={() => {
-                  if (!onExport) {
-                    onNotice(t('chat.export.notice'))
-                    return
-                  }
-                  void onExport({
-                    format: format as 'html' | 'markdown' | 'json',
-                    includeTools,
-                  }).then((result) => {
-                    // A failed export keeps the dialog open with the reason in
-                    // the notice; a successful one closes and reports the path.
-                    onNotice(result.message)
-                    if (result.ok) onClose()
-                  })
-                }}
-              >
-                <Icon name="download" size={12} />
-                {t('chat.export.local')}
-              </button>
-            </div>
+              </>
+            ) : (
+              <>
+                <div className="chat-dialog-body chat-stack">
+                  {exportError ? (
+                    <p className="chat-export-error" role="alert" data-testid="chat-export-error">
+                      {exportError}
+                    </p>
+                  ) : null}
+                  <label className="chat-field">
+                    <span className="chat-field-label">{t('chat.export.format')}</span>
+                    <select
+                      value={format}
+                      onChange={(event) => setFormat(event.target.value)}
+                      aria-label={t('chat.export.format')}
+                    >
+                      <option value="html">{t('chat.export.html')}</option>
+                      <option value="markdown">{t('chat.export.markdown')}</option>
+                      <option value="json">{t('chat.export.json')}</option>
+                    </select>
+                  </label>
+                  <label className="chat-check-row">
+                    <input
+                      type="checkbox"
+                      checked={includeThinking}
+                      onChange={(event) => setIncludeThinking(event.target.checked)}
+                    />
+                    <span>
+                      <b>{t('chat.export.includeThinking')}</b>
+                      <small>{t('chat.export.includeThinkingDesc')}</small>
+                    </span>
+                  </label>
+                  <label className="chat-check-row">
+                    <input
+                      type="checkbox"
+                      checked={includeTools}
+                      onChange={(event) => setIncludeTools(event.target.checked)}
+                    />
+                    <span>
+                      <b>{t('chat.export.includeToolOutput')}</b>
+                      <small>{t('chat.export.includeToolOutputDesc')}</small>
+                    </span>
+                  </label>
+                  <details className="chat-disclosure">
+                    <summary>
+                      <Icon name="external" size={13} />
+                      <span>{t('chat.export.cloudShare')}</span>
+                      <span className="chat-badge">{t('chat.export.optional')}</span>
+                    </summary>
+                    <div>
+                      <p>{t('chat.export.cloudShareDesc')}</p>
+                      <label className="chat-check-row">
+                        <input type="checkbox" />
+                        <span>{t('chat.export.confirmUpload')}</span>
+                      </label>
+                      <button type="button" className="chat-btn chat-btn-sm" disabled title={t('chat.action.unavailable')}>
+                        {t('chat.export.createLink')}
+                      </button>
+                    </div>
+                  </details>
+                </div>
+                <div className="chat-dialog-foot">
+                  <button type="button" className="chat-btn" onClick={onClose}>
+                    {t('chat.export.cancel')}
+                  </button>
+                  <button
+                    type="button"
+                    className="chat-btn chat-btn-primary"
+                    disabled={exporting}
+                    onClick={() => {
+                      if (!onExport) {
+                        onNotice(t('chat.export.notice'))
+                        return
+                      }
+                      setExporting(true)
+                      setExportError('')
+                      void onExport({
+                        format: format as 'html' | 'markdown' | 'json',
+                        includeTools,
+                        includeThinking,
+                      })
+                        .then((result) => {
+                          // A failed export keeps the dialog open with the reason
+                          // in the notice; a successful one shows where the file
+                          // went, with a way to open that folder.
+                          onNotice(result.message)
+                          if (!result.ok) {
+                            setExportError(result.message)
+                            return
+                          }
+                          if (result.path) {
+                            setSaved({
+                              path: result.path,
+                              fileName: result.fileName ?? '',
+                              bytes: result.bytes ?? 0,
+                            })
+                          } else {
+                            onClose()
+                          }
+                        })
+                        .finally(() => setExporting(false))
+                    }}
+                  >
+                    <Icon name="download" size={12} />
+                    {t('chat.export.local')}
+                  </button>
+                </div>
+              </>
+            )}
           </>
         ) : null}
 

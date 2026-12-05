@@ -254,6 +254,8 @@ describe('schedules read the ledger and write through the host', () => {
       schedule_overview: scheduleView,
       schedule_toggle: { ...scheduleView.schedules[0], enabled: false },
       schedule_run_now: { sessionId: 'sess-9', runId: 'run-9', status: 'success', error: null },
+      session_list: { sessions: [], projects: [], nextCursor: null },
+      session_projects: [],
     })
     renderAt('/schedules')
     await waitFor(() => expect(screen.getAllByTestId('schedule-row')).toHaveLength(1))
@@ -262,8 +264,14 @@ describe('schedules read the ledger and write through the host', () => {
     const toggle = calls.find((call) => call.command === 'schedule_toggle')
     expect(toggle?.args).toMatchObject({ id: 'sch-1', enabled: false })
 
+    const listsBefore = calls.filter((call) => call.command === 'session_list').length
     await user.click(screen.getByRole('button', { name: '立即运行' }))
     await waitFor(() => expect(calls.some((call) => call.command === 'schedule_run_now')).toBe(true))
+    // The run opens a conversation; the sidebar has to hear about it now, not
+    // on the next route change.
+    await waitFor(() =>
+      expect(calls.filter((call) => call.command === 'session_list').length).toBeGreaterThan(listsBefore),
+    )
   })
 })
 

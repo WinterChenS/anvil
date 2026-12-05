@@ -207,8 +207,7 @@ export interface ChatSessionView {
   /** Write the conversation out; `overwrite` is the caller's explicit yes. */
   exportSession: (
     format: 'html' | 'markdown' | 'json',
-    includeTools: boolean,
-    overwrite?: boolean,
+    options?: { includeTools?: boolean; includeThinking?: boolean; overwrite?: boolean },
   ) => Promise<ExportReport>
   abort: () => Promise<boolean>
   refresh: () => Promise<void>
@@ -1675,12 +1674,11 @@ export function useChatSession({
   const exportSession = useCallback(
     async (
       format: 'html' | 'markdown' | 'json',
-      includeTools: boolean,
-      overwrite = false,
+      options: { includeTools?: boolean; includeThinking?: boolean; overwrite?: boolean } = {},
     ): Promise<ExportReport> => {
       const sessionId = current?.session.id
       if (!sessionId) throw new Error('there is no conversation to export yet')
-      return exportConversation(sessionId, format, { includeTools, overwrite })
+      return exportConversation(sessionId, format, options)
     },
     [current],
   )
