@@ -5643,3 +5643,31 @@ body.is-resizing-rail * {
   font-size: var(--text-xs-plus);
   line-height: 1.55;
 }
+
+/* A just-sent question rises the last few pixels into place. The transcript
+   scroll itself is animated too; this is the part that makes the bubble look
+   like it arrived instead of appearing.
+
+   The bubble, not the article: a transform on the article moves its measured
+   rect, and the lift's target is measured in the same commit — the scroll would
+   overshoot by exactly the distance the bubble travels. */
+.chat-msg-user[data-fresh='true'] .chat-bubble {
+  animation: chat-msg-rise 300ms var(--ease-standard);
+}
+
+@keyframes chat-msg-rise {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-msg-user[data-fresh='true'] .chat-bubble {
+    animation: none;
+  }
+}

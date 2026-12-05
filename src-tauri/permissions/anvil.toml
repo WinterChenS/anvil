@@ -329,6 +329,11 @@ description = "Allows removing the credential pi stored for one provider."
 commands.allow = ["pi_provider_logout"]
 
 [[permission]]
+identifier = "allow-pi-provider-models-fetch"
+description = "Allows asking a provider for its model list before a custom provider is saved."
+commands.allow = ["pi_provider_models_fetch"]
+
+[[permission]]
 identifier = "allow-pi-provider-custom-save"
 description = "Allows adding a custom provider (or overriding a built-in provider's endpoint) in pi's models.json."
 commands.allow = ["pi_provider_custom_save"]

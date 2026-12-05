@@ -270,6 +270,74 @@ describe('provider accounts panel', () => {
     expect(host.calls.some((entry) => entry.command === 'pi_provider_custom_save')).toBe(false)
   })
 
+  it('merges a fetched model list with the ids already typed', async () => {
+    const host = installHost({
+      pi_provider_models_fetch: () => ({
+        models: ['gpt-5.6-sol', 'qwen3-coder', 'deepseek-v4'],
+        attempts: [
+          { label: 'bearer', url: 'http://10.0.0.2:8080/v1/models', status: 200, models: 3, detail: null },
+        ],
+      }),
+    })
+    const user = userEvent.setup()
+    render(
+      <LanguageProvider>
+        <CatalogProvidersPanel />
+      </LanguageProvider>,
+    )
+
+    await user.click(await screen.findByTestId('catalog-providers-custom'))
+    const dialog = await screen.findByTestId('provider-custom-dialog')
+    await user.type(within(dialog).getByLabelText('端点地址'), 'http://10.0.0.2:8080/v1')
+    await user.type(within(dialog).getByLabelText('模型 ID'), 'my-internal-model')
+    await user.type(within(dialog).getByLabelText('API Key（可选）'), 'sk-local')
+    await user.click(within(dialog).getByTestId('provider-custom-sync'))
+
+    await waitFor(() =>
+      expect(host.calls.some((entry) => entry.command === 'pi_provider_models_fetch')).toBe(true),
+    )
+    const call = host.calls.find((entry) => entry.command === 'pi_provider_models_fetch')
+    expect(call?.args).toMatchObject({
+      draft: {
+        baseUrl: 'http://10.0.0.2:8080/v1',
+        api: 'openai-completions',
+        apiKey: 'sk-local',
+      },
+    })
+    // The typed id stays first; the fetched ids are appended without duplicates.
+    await waitFor(() =>
+      expect((within(dialog).getByLabelText('模型 ID') as HTMLTextAreaElement).value).toBe(
+        'my-internal-model\ngpt-5.6-sol\nqwen3-coder\ndeepseek-v4',
+      ),
+    )
+    expect(within(dialog).getByTestId('provider-custom-sync-note')).toHaveTextContent('已获取 3 个模型')
+  })
+
+  it('reports what the sync tried when the provider lists nothing', async () => {
+    installHost({
+      pi_provider_models_fetch: () => ({
+        models: [],
+        attempts: [
+          { label: 'bearer', url: 'http://10.0.0.2/models', status: 401, models: 0, detail: 'credential rejected' },
+        ],
+      }),
+    })
+    const user = userEvent.setup()
+    render(
+      <LanguageProvider>
+        <CatalogProvidersPanel />
+      </LanguageProvider>,
+    )
+
+    await user.click(await screen.findByTestId('catalog-providers-custom'))
+    const dialog = await screen.findByTestId('provider-custom-dialog')
+    await user.type(within(dialog).getByLabelText('端点地址'), 'http://10.0.0.2')
+    await user.click(within(dialog).getByTestId('provider-custom-sync'))
+    const error = await within(dialog).findByTestId('provider-custom-sync-error')
+    expect(error).toHaveTextContent('没有获取到模型')
+    expect(error).toHaveTextContent('credential rejected')
+  })
+
   it('follows a browser sign-in through the host event stream', async () => {
     const host = installHost()
     const user = userEvent.setup()

@@ -450,12 +450,36 @@ impl RuntimeAdapter for PiAdapter {
         credential: Option<&str>,
     ) -> Option<Result<ModelVerification>> {
         let endpoint = model.endpoint.clone()?;
-        Some(verify::openai_chat(
-            &endpoint,
-            &model.model_id,
-            credential,
-            context.timeout,
-        ))
+        // The protocol decides what a one-token request looks like. Treating
+        // every endpoint as OpenAI-compatible is what reported an
+        // Anthropic-style gateway as "credential rejected": the key was fine,
+        // the request was not something that endpoint speaks.
+        Some(match model.protocol.as_deref().unwrap_or_default() {
+            "anthropic-messages" => verify::anthropic_messages(
+                &endpoint,
+                &model.model_id,
+                credential,
+                context.timeout,
+            ),
+            "openai-responses" => verify::openai_responses(
+                &endpoint,
+                &model.model_id,
+                credential,
+                context.timeout,
+            ),
+            "google-generative-ai" | "google-vertex" => verify::google_generate(
+                &endpoint,
+                &model.model_id,
+                credential,
+                context.timeout,
+            ),
+            _ => verify::openai_chat(
+                &endpoint,
+                &model.model_id,
+                credential,
+                context.timeout,
+            ),
+        })
     }
 
     fn unavailable_reason(&self) -> Option<&str> {

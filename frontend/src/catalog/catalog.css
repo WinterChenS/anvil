@@ -848,3 +848,22 @@
 .cat-import-list li[data-state='unsupported'] .cat-sub {
   color: var(--muted);
 }
+
+/* The model-list sync sits beside the ids it appends to, not inside their
+   label: a button inside a label activates the textarea. */
+.cat-sync-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin-top: var(--space-2);
+}
+
+.cat-sync-row .cat-sub {
+  flex: 1;
+  margin: 0;
+}
+
+.cat-notice.is-ok {
+  background: var(--success-soft);
+  color: var(--success);
+}

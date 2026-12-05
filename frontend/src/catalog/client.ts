@@ -427,6 +427,36 @@ export function saveCustomProvider(draft: CustomProviderDraft): Promise<Provider
   return hostCall<ProviderSnapshot>('pi_provider_custom_save', { draft })
 }
 
+/** One address a model-list sync tried, and what came back. */
+export interface ModelProbeAttempt {
+  label: string
+  url: string
+  status: number | null
+  models: number
+  detail: string | null
+}
+
+/** What a model-list sync found, plus everything it tried. */
+export interface ModelProbeReport {
+  models: string[]
+  attempts: ModelProbeAttempt[]
+}
+
+/**
+ * Ask a provider which models it serves, before it is saved.
+ *
+ * The host tries the common API shapes in order (OpenAI / Anthropic / Gemini,
+ * header and query keys), so a gateway with an unusual auth header still lists
+ * its models.
+ */
+export function fetchProviderModels(draft: {
+  baseUrl: string
+  api?: string
+  apiKey?: string
+}): Promise<ModelProbeReport> {
+  return hostCall<ModelProbeReport>('pi_provider_models_fetch', { draft })
+}
+
 /** Remove a custom provider from models.json. */
 export function removeCustomProvider(providerId: string): Promise<ProviderSnapshot> {
   return hostCall<ProviderSnapshot>('pi_provider_custom_remove', { providerId })

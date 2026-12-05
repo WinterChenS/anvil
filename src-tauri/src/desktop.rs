@@ -100,6 +100,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::pi_auth::pi_providers,
             crate::pi_auth::pi_provider_set_key,
             crate::pi_auth::pi_provider_logout,
+            crate::pi_auth::pi_provider_models_fetch,
             crate::pi_auth::pi_provider_custom_save,
             crate::pi_auth::pi_provider_custom_remove,
             crate::pi_auth::pi_provider_login,

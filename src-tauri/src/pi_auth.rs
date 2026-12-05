@@ -324,6 +324,38 @@ pub async fn pi_provider_custom_save(
     Ok(providers::snapshot(&home))
 }
 
+/// What the model-sync button sends: enough to ask, no more.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderProbeDraft {
+    pub base_url: String,
+    #[serde(default)]
+    pub api: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+/// Ask a provider for its model list, for the custom-provider form.
+///
+/// The draft is the form's state, not a saved provider: the reader may sync
+/// before saving, and a failed sync must not write anything.
+#[tauri::command]
+pub async fn pi_provider_models_fetch(
+    draft: ProviderProbeDraft,
+) -> Result<anvil_catalog::runtime::verify::ModelProbeReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        anvil_catalog::runtime::verify::list_models(
+            &draft.base_url,
+            draft.api.as_deref().unwrap_or_default(),
+            draft.api_key.as_deref(),
+            Duration::from_secs(6),
+        )
+        .map_err(|error| error.to_wire())
+    })
+    .await
+    .map_err(|error| format!("model list: the probe ended unexpectedly: {error}"))?
+}
+
 /// Remove a custom provider from `models.json`.
 #[tauri::command]
 pub async fn pi_provider_custom_remove(

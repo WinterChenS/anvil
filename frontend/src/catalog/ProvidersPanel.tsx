@@ -15,6 +15,7 @@ import { invokeHost, listenHost } from '../host/tauri'
 import {
   PROVIDER_LOGIN_EVENT,
   cancelProviderLogin,
+  fetchProviderModels,
   loadProviders,
   logoutProvider,
   removeCustomProvider,
@@ -734,6 +735,53 @@ function CustomProviderDialog({
   const [apiKey, setApiKey] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [syncing, setSyncing] = useState(false)
+  const [syncNote, setSyncNote] = useState('')
+  const [syncError, setSyncError] = useState('')
+
+  // Fetch the provider's own list and merge it into the textarea. What the
+  // reader typed is never removed: the fetch adds ids, it does not define the
+  // set. The host tries the common API shapes in order, so an unusual auth
+  // header or a Gemini-style path still answers.
+  const syncModels = async () => {
+    if (!baseUrl.trim()) {
+      setSyncError(t('catalog.providers.syncNeedsUrl'))
+      return
+    }
+    setSyncing(true)
+    setSyncNote('')
+    setSyncError('')
+    try {
+      const report = await fetchProviderModels({
+        baseUrl: baseUrl.trim(),
+        api,
+        apiKey: apiKey.trim() || undefined,
+      })
+      if (report.models.length === 0) {
+        const detail = report.attempts
+          .filter((attempt) => attempt.detail)
+          .slice(0, 3)
+          .map((attempt) => `${attempt.label}: ${attempt.detail}`)
+          .join(' · ')
+        setSyncError(t('catalog.providers.syncEmpty', { detail: detail || '—' }))
+        return
+      }
+      const typed = models
+        .split(/[\n,]+/)
+        .map((item) => item.trim())
+        .filter(Boolean)
+      const merged = [...typed]
+      for (const id of report.models) {
+        if (!merged.includes(id)) merged.push(id)
+      }
+      setModels(merged.join('\n'))
+      setSyncNote(t('catalog.providers.syncDone', { count: report.models.length }))
+    } catch (cause) {
+      setSyncError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setSyncing(false)
+    }
+  }
 
   const save = async () => {
     if (!id.trim() || !baseUrl.trim()) {
@@ -835,17 +883,41 @@ function CustomProviderDialog({
             ))}
           </select>
         </label>
-        <label>
-          <span>{t('catalog.providers.customModels')}</span>
-          <textarea
-            value={models}
-            rows={3}
-            aria-label={t('catalog.providers.customModels')}
-            placeholder={'gpt-5.6-sol\nqwen3-coder'}
-            onChange={(event) => setModels(event.target.value)}
-          />
-          <small className="cat-sub">{t('catalog.providers.customModelsHint')}</small>
-        </label>
+        <div>
+          <label>
+            <span>{t('catalog.providers.customModels')}</span>
+            <textarea
+              value={models}
+              rows={4}
+              aria-label={t('catalog.providers.customModels')}
+              placeholder={'gpt-5.6-sol\nqwen3-coder'}
+              onChange={(event) => setModels(event.target.value)}
+            />
+            <small className="cat-sub">{t('catalog.providers.customModelsHint')}</small>
+          </label>
+          <div className="cat-sync-row">
+            <button
+              type="button"
+              className="cat-btn"
+              data-testid="provider-custom-sync"
+              disabled={syncing || !baseUrl.trim()}
+              onClick={() => void syncModels()}
+            >
+              {syncing ? t('catalog.providers.syncing') : t('catalog.providers.syncModels')}
+            </button>
+            <small className="cat-sub">{t('catalog.providers.syncHint')}</small>
+          </div>
+          {syncNote && (
+            <p className="cat-notice is-ok" data-testid="provider-custom-sync-note">
+              {syncNote}
+            </p>
+          )}
+          {syncError && (
+            <p className="cat-notice is-warn" data-testid="provider-custom-sync-error">
+              {syncError}
+            </p>
+          )}
+        </div>
         <label>
           <span>{t('catalog.providers.customKey')}</span>
           <input

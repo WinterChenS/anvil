@@ -684,6 +684,15 @@ export default function ChatPage() {
   const skipFollowRef = useRef(false)
   const lastUserIdRef = useRef<string | null>(null)
   const ignoreScrollUntilRef = useRef(0)
+  // While a sent message is rising into place the follow effect leaves the
+  // scroller alone: a token arriving mid-animation would otherwise snap it to
+  // the destination and turn the lift back into a jump.
+  const liftUntilRef = useRef(0)
+  // The bubble that was just sent, for the one-shot rise animation. State, not
+  // a class toggled behind React's back: the next render would drop that class
+  // halfway through the animation.
+  const [freshId, setFreshId] = useState<string | null>(null)
+  const freshTimer = useRef<number | null>(null)
   /**
    * The ring that marks the turn the rail jumped to.
    *
@@ -1199,9 +1208,56 @@ export default function ChatPage() {
     // The scroll event from our own placement can arrive after the next turn
     // has already re-armed the follow. Ignore reader-intent events briefly.
     ignoreScrollUntilRef.current = Date.now() + 600
-    expectedScrollRef.current = topOffsetFor(node, last)
-    node.scrollTop = expectedScrollRef.current
+    const target = topOffsetFor(node, last)
+    expectedScrollRef.current = target
+    // The lift is the one scroll worth watching: the new question travels up
+    // into its place, and the answer grows below it. An instant write reads as
+    // a flash, which is what "it just jumped" looks like.
+    //
+    // Driven frame by frame rather than by `behavior: 'smooth'`: the target is
+    // re-measured every frame, so the tail spacer resizing (or the streaming
+    // placeholder appearing) retargets the motion instead of clamping
+    // `scrollTop` under it — which is the snap this is here to remove.
+    const reduced =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    if (reduced || typeof window.requestAnimationFrame !== 'function') {
+      node.scrollTop = target
+    } else {
+      const from = node.scrollTop
+      const started = performance.now()
+      const duration = 320
+      liftUntilRef.current = started + duration + 60
+      const step = (now: number) => {
+        const thread = threadRef.current
+        if (!thread || !followRef.current) return
+        const bubbles = thread.querySelectorAll<HTMLElement>('[data-testid="chat-message-user"]')
+        const bubble = bubbles[bubbles.length - 1]
+        if (!bubble) return
+        const next = topOffsetFor(thread, bubble)
+        const progress = Math.min(1, (now - started) / duration)
+        // Ease out: quick off the mark, settling into place.
+        const eased = 1 - Math.pow(1 - progress, 3)
+        const value = from + (next - from) * eased
+        expectedScrollRef.current = value
+        thread.scrollTop = value
+        if (progress < 1) window.requestAnimationFrame(step)
+      }
+      window.requestAnimationFrame(step)
+    }
+    if (lastUser) {
+      setFreshId(lastUser.id)
+      if (freshTimer.current) window.clearTimeout(freshTimer.current)
+      freshTimer.current = window.setTimeout(() => setFreshId(null), 420)
+    }
   }, [lastUserKey])
+
+  useEffect(
+    () => () => {
+      if (freshTimer.current) window.clearTimeout(freshTimer.current)
+    },
+    [],
+  )
 
   // No dependency list on purpose: a delta, a tool card or a rail update can
   // each change the height. Only a running turn we are still following moves.
@@ -1211,6 +1267,7 @@ export default function ChatPage() {
       skipFollowRef.current = false
       return
     }
+    if (Date.now() < liftUntilRef.current) return
     const node = threadRef.current
     if (!node) return
     const bottom = bottomOffset(node)
@@ -1855,6 +1912,7 @@ export default function ChatPage() {
                       data-testid="chat-message-user"
                       data-run={message.runId}
                       data-turn-anchor={turnId(message)}
+                      data-fresh={message.id === freshId ? 'true' : undefined}
                       key={message.id}
                     >
                       <ContextChips meta={message.meta} />
