@@ -688,6 +688,9 @@ export default function ChatPage() {
   // scroller alone: a token arriving mid-animation would otherwise snap it to
   // the destination and turn the lift back into a jump.
   const liftUntilRef = useRef(0)
+  // Bumped when a conversation opens or another message is sent: a lift that is
+  // still running belongs to the transcript it started in.
+  const liftToken = useRef(0)
   // The bubble that was just sent, for the one-shot rise animation. State, not
   // a class toggled behind React's back: the next render would drop that class
   // halfway through the animation.
@@ -1163,6 +1166,7 @@ export default function ChatPage() {
     // thread's height would place the scroll in the wrong column.
     if (live.current?.session.id !== currentId) return
     placedIdRef.current = currentId
+    liftToken.current += 1
     followRef.current = true
     skipFollowRef.current = true
     // Seed the signature from the messages already in the thread, so the next
@@ -1227,10 +1231,11 @@ export default function ChatPage() {
       const from = node.scrollTop
       const started = performance.now()
       const duration = 320
+      const token = ++liftToken.current
       liftUntilRef.current = started + duration + 60
       const step = (now: number) => {
         const thread = threadRef.current
-        if (!thread || !followRef.current) return
+        if (!thread || !followRef.current || liftToken.current !== token) return
         const bubbles = thread.querySelectorAll<HTMLElement>('[data-testid="chat-message-user"]')
         const bubble = bubbles[bubbles.length - 1]
         if (!bubble) return
