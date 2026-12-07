@@ -28,7 +28,7 @@ import type { MessageKey } from '../../i18n/catalogue'
 import Icon from '../../shell/Icon'
 import AgentAvatar from '../../shell/AgentAvatar'
 import { ROUTES_BY_ID } from '../../shell/routes'
-import { PREF_SHOW_TIMELINE, useBoolPreference, useSendShortcut } from '../../preferences/flags'
+import { PREF_SHOW_TIMELINE, PREF_SHOW_USAGE, useBoolPreference, useSendShortcut } from '../../preferences/flags'
 import { useCatalog } from '../../catalog/useCatalog'
 import {
   installPiSubagent,
@@ -573,6 +573,8 @@ export default function ChatPage() {
   // Off by default: a plain question/answer turn has no execution steps worth
   // a card. Settings → General can turn it back on for tool-heavy runs.
   const [showTimeline] = useBoolPreference(PREF_SHOW_TIMELINE, false)
+  // Token counts are useful, but not everyone wants a number under every reply.
+  const [showUsage] = useBoolPreference(PREF_SHOW_USAGE, true)
   // The agent the composer picked. Declared before the hook so the hook can
   // pass it to `session_open` and the host can apply the saved persona.
   const [pickedAgent, setPickedAgent] = useState(() =>
@@ -2056,7 +2058,7 @@ export default function ChatPage() {
                           ))}
                         </div>
                       ) : null}
-                      {message.runId && usageByRun[message.runId] ? (
+                      {showUsage && message.runId && usageByRun[message.runId] ? (
                         <div className="chat-msg-meta">
                           <UsageLine usage={usageByRun[message.runId]} />
                         </div>
@@ -2066,6 +2068,7 @@ export default function ChatPage() {
                 )}
                 <LiveTurnTimeline
                   showTimeline={showTimeline}
+                  showUsage={showUsage}
                   events={live.turnEvents}
                   parts={liveParts}
                   pending={live.pending}
@@ -4185,6 +4188,7 @@ function ContextChips({ meta }: { meta?: Record<string, unknown> }) {
  */
 function LiveTurnTimeline({
   showTimeline,
+  showUsage,
   events,
   parts,
   pending,
@@ -4200,6 +4204,7 @@ function LiveTurnTimeline({
   onRetry,
 }: {
   showTimeline: boolean
+  showUsage: boolean
   events: SessionEvent[]
   parts: TurnPart[]
   pending: ApprovalRequest | null
@@ -4320,7 +4325,7 @@ function LiveTurnTimeline({
           ) : null}
           <div className="chat-msg-meta">
             <span>{t('chat.live.elapsed', { seconds: elapsed })}</span>
-            {usage ? (
+            {showUsage && usage ? (
               <span>
                 {' · '}
                 <UsageLine usage={usage} />

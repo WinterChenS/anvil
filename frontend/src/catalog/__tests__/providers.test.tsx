@@ -220,7 +220,7 @@ describe('provider accounts panel', () => {
     expect(host.calls.some((entry) => entry.command === 'pi_provider_set_key')).toBe(false)
   })
 
-  it('submits a custom provider with one model per line', async () => {
+  it('submits a custom provider with the model ids as chips', async () => {
     const host = installHost()
     const user = userEvent.setup()
     render(
@@ -288,8 +288,9 @@ describe('provider accounts panel', () => {
 
     await user.click(await screen.findByTestId('catalog-providers-custom'))
     const dialog = await screen.findByTestId('provider-custom-dialog')
+    await user.type(within(dialog).getByLabelText('供应商 ID'), 'intranet')
     await user.type(within(dialog).getByLabelText('端点地址'), 'http://10.0.0.2:8080/v1')
-    await user.type(within(dialog).getByLabelText('模型 ID'), 'my-internal-model')
+    await user.type(within(dialog).getByLabelText('模型 ID'), 'my-internal-model{enter}')
     await user.type(within(dialog).getByLabelText('API Key（可选）'), 'sk-local')
     await user.click(within(dialog).getByTestId('provider-custom-sync'))
 
@@ -304,13 +305,61 @@ describe('provider accounts panel', () => {
         apiKey: 'sk-local',
       },
     })
-    // The typed id stays first; the fetched ids are appended without duplicates.
-    await waitFor(() =>
-      expect((within(dialog).getByLabelText('模型 ID') as HTMLTextAreaElement).value).toBe(
-        'my-internal-model\ngpt-5.6-sol\nqwen3-coder\ndeepseek-v4',
-      ),
-    )
+
+    // A sync offers a checklist; nothing lands in the field until the reader
+    // says so. All three are new, so all three start checked.
+    const picker = await within(dialog).findByTestId('provider-custom-model-picker')
     expect(within(dialog).getByTestId('provider-custom-sync-note')).toHaveTextContent('已获取 3 个模型')
+    expect(within(picker).getByText('gpt-5.6-sol')).toBeTruthy()
+    expect(within(picker).getByText('qwen3-coder')).toBeTruthy()
+    expect(within(picker).getByText('deepseek-v4')).toBeTruthy()
+    await user.click(within(picker).getByTestId('provider-custom-models-add'))
+
+    const field = within(dialog).getByTestId('provider-custom-models')
+    expect(field).toHaveTextContent('my-internal-model')
+    expect(field).toHaveTextContent('gpt-5.6-sol')
+    expect(field).toHaveTextContent('deepseek-v4')
+    expect(within(dialog).queryByTestId('provider-custom-model-picker')).toBeNull()
+
+    await user.click(within(dialog).getByTestId('provider-custom-save'))
+    await waitFor(() => {
+      const saved = host.calls.find((entry) => entry.command === 'pi_provider_custom_save')
+      expect(saved?.args).toMatchObject({
+        draft: {
+          models: ['my-internal-model', 'gpt-5.6-sol', 'qwen3-coder', 'deepseek-v4'],
+        },
+      })
+    })
+  })
+
+  it('marks a fetched id the reader already added instead of adding it twice', async () => {
+    installHost({
+      pi_provider_models_fetch: () => ({
+        models: ['qwen3-coder', 'gpt-5.6-sol'],
+        attempts: [],
+      }),
+    })
+    const user = userEvent.setup()
+    render(
+      <LanguageProvider>
+        <CatalogProvidersPanel />
+      </LanguageProvider>,
+    )
+
+    await user.click(await screen.findByTestId('catalog-providers-custom'))
+    const dialog = await screen.findByTestId('provider-custom-dialog')
+    await user.type(within(dialog).getByLabelText('端点地址'), 'http://10.0.0.2:8080/v1')
+    await user.type(within(dialog).getByLabelText('模型 ID'), 'qwen3-coder{enter}')
+    await user.click(within(dialog).getByTestId('provider-custom-sync'))
+
+    const picker = await within(dialog).findByTestId('provider-custom-model-picker')
+    const row = within(picker).getByText('qwen3-coder').closest('label') as HTMLElement
+    expect(row).toHaveTextContent('已添加')
+    expect(within(row).getByRole('checkbox')).toBeDisabled()
+    // Only the one new id is offered, so the add button counts one.
+    expect(within(picker).getByTestId('provider-custom-models-add')).toHaveTextContent(
+      '添加选中的 1 个',
+    )
   })
 
   it('reports what the sync tried when the provider lists nothing', async () => {
@@ -387,6 +436,46 @@ describe('provider accounts panel', () => {
       expect(within(dialog).getByTestId('provider-login-done')).toHaveTextContent(
         'Anthropic 已登录',
       ),
+    )
+  })
+
+  it('keeps a sign-in event that arrives before the command returns', async () => {
+    // node loads pi's provider catalogue before the spawn call can answer, so
+    // the authorization URL can beat the session id to the page. It used to be
+    // dropped, and the dialog sat on "starting" while the browser never opened.
+    const overrides: Record<string, (args?: Record<string, unknown>) => unknown> = {}
+    const host = installHost(overrides)
+    overrides.pi_provider_login = () => {
+      host.emit({
+        sessionId: 'session-1',
+        providerId: 'anthropic',
+        kind: 'auth_url',
+        url: 'https://claude.ai/oauth/authorize?early=1',
+        instructions: 'Complete login in your browser',
+        options: [],
+      })
+      return 'session-1'
+    }
+    const user = userEvent.setup()
+    render(
+      <LanguageProvider>
+        <CatalogProvidersPanel />
+      </LanguageProvider>,
+    )
+
+    await user.click(await screen.findByTestId('provider-login-anthropic'))
+    const dialog = await screen.findByTestId('provider-login-dialog')
+    await waitFor(() =>
+      expect(within(dialog).getByTestId('provider-login-open')).toBeTruthy(),
+    )
+    await waitFor(() =>
+      expect(
+        host.calls.some(
+          (entry) =>
+            entry.command === 'open_external' &&
+            entry.args?.url === 'https://claude.ai/oauth/authorize?early=1',
+        ),
+      ).toBe(true),
     )
   })
 

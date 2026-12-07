@@ -337,9 +337,10 @@ describe('catalog panels', () => {
     expect(within(custom).getByText('自定义')).toBeInTheDocument()
     expect(within(custom).getByText('默认')).toBeInTheDocument()
     expect(within(custom).getByText('已存凭据')).toBeInTheDocument()
-    // Only a verified, non-default model can be promoted.
+    // Verification is not a gate: a model can be made the default before it has
+    // been checked, and the first turn reports whatever the provider says.
     const promote = within(discovered).getByRole('button', { name: '设为默认' })
-    expect(promote).toBeDisabled()
+    expect(promote).not.toBeDisabled()
   })
 
   it('syncs the open runtime and keeps the rows on screen while it runs', async () => {

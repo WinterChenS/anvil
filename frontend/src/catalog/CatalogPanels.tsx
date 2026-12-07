@@ -960,9 +960,13 @@ export function CatalogModelsPanel({ view }: { view: CatalogView }) {  const { t
                       {model.endpoint && <span className="cat-sub mono" title={model.endpoint}>{model.endpoint}</span>}
                     </td>
                     <td>
-                      {model.isDefault ? (
+                      {model.isDefault && (
                         <span className="cat-badge is-accent"><i />{t('catalog.models.default')}</span>
-                      ) : model.verified ? (
+                      )}
+                      {/* Shown beside the default mark: a model can now be made
+                          default before it was ever checked, and hiding that
+                          would make an unproven default look settled. */}
+                      {model.verified ? (
                         <span className="cat-badge is-success"><i />{t('catalog.models.verified')}</span>
                       ) : (
                         <span className="cat-badge"><i />{t('catalog.models.unverified')}</span>
@@ -994,7 +998,7 @@ export function CatalogModelsPanel({ view }: { view: CatalogView }) {  const { t
                       <button
                         type="button"
                         className="cat-btn"
-                        disabled={!model.verified || model.isDefault || busy.startsWith('default:')}
+                        disabled={model.isDefault || busy.startsWith('default:')}
                         onClick={() => void makeDefault(model)}
                       >
                         {t('catalog.models.makeDefault')}

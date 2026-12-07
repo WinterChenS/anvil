@@ -10,6 +10,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useI18n } from '../i18n/LanguageProvider'
+import Icon from '../shell/Icon'
 import type { MessageKey } from '../i18n'
 import { invokeHost, listenHost } from '../host/tauri'
 import {
@@ -132,6 +133,15 @@ export function CatalogProvidersPanel({ onChanged }: { onChanged?: () => void })
   const [customOpen, setCustomOpen] = useState(false)
   const [login, setLogin] = useState<LoginState | null>(null)
   const openedUrl = useRef('')
+  const loginOff = useRef<(() => void) | null>(null)
+
+  const stopListening = useCallback(() => {
+    loginOff.current?.()
+    loginOff.current = null
+  }, [])
+
+  // A dialog that unmounts mid-flow must not leave a listener behind.
+  useEffect(() => stopListening, [stopListening])
 
   const reload = useCallback(async () => {
     try {
@@ -149,38 +159,9 @@ export function CatalogProvidersPanel({ onChanged }: { onChanged?: () => void })
     void reload()
   }, [reload])
 
-  // One listener for the sign-in in flight. Re-subscribed per session so a
-  // closed dialog cannot receive another provider's events.
-  useEffect(() => {
-    const sessionId = login?.sessionId
-    if (!sessionId) return
-    let disposed = false
-    let unlisten: (() => void) | null = null
-    void listenHost<ProviderLoginEvent>(PROVIDER_LOGIN_EVENT, (event) => {
-      if (!event || event.sessionId !== sessionId) return
-      if (event.kind === 'auth_url' && event.url && openedUrl.current !== event.url) {
-        openedUrl.current = event.url
-        // pi's CLI opens the browser itself; here the page owns that decision.
-        void invokeHost('open_external', { url: event.url }).catch(() => undefined)
-      }
-      setLogin((current) => (current ? reduceLogin(current, event) : current))
-      if (event.kind === 'done') {
-        void reload()
-        onChanged?.()
-      }
-    })
-      .then((off) => {
-        if (disposed) off()
-        else unlisten = off
-      })
-      .catch(() => undefined)
-    return () => {
-      disposed = true
-      unlisten?.()
-    }
-    // A session id is the whole identity of a sign-in.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [login?.sessionId])
+  // One listener for the sign-in in flight. It is opened by `startLogin` before
+  // the helper starts, because the helper's first prompt can arrive before the
+  // command that spawns it has even returned.
 
   const accounts = snapshot?.accounts ?? []
   const connected = accounts.filter((account) => account.credential).length
@@ -192,7 +173,39 @@ export function CatalogProvidersPanel({ onChanged }: { onChanged?: () => void })
   const startLogin = async (account: ProviderAccount) => {
     setNotice('')
     setBusy(`login:${account.id}`)
+    stopListening()
     openedUrl.current = ''
+    // The helper emits its first prompt as soon as node has loaded pi, which can
+    // be before this function has the session id the events are keyed by. Park
+    // anything that arrives early and replay it once the id is known; dropping
+    // it left the dialog spinning while the sign-in waited for an answer.
+    const early: ProviderLoginEvent[] = []
+    let sessionId: string | null = null
+    const apply = (event: ProviderLoginEvent) => {
+      if (event.kind === 'auth_url' && event.url && openedUrl.current !== event.url) {
+        openedUrl.current = event.url
+        // pi's CLI opens the browser itself; here the page owns that decision.
+        void invokeHost('open_external', { url: event.url }).catch(() => undefined)
+      }
+      setLogin((current) => (current ? reduceLogin(current, event) : current))
+      if (event.kind === 'done') {
+        void reload()
+        onChanged?.()
+      }
+    }
+    try {
+      loginOff.current = await listenHost<ProviderLoginEvent>(PROVIDER_LOGIN_EVENT, (event) => {
+        if (!event || event.providerId !== account.id) return
+        if (sessionId === null) {
+          early.push(event)
+          return
+        }
+        if (event.sessionId !== sessionId) return
+        apply(event)
+      })
+    } catch {
+      loginOff.current = null
+    }
     setLogin({
       provider: account,
       sessionId: null,
@@ -205,12 +218,16 @@ export function CatalogProvidersPanel({ onChanged }: { onChanged?: () => void })
       message: null,
     })
     try {
-      const sessionId = await startProviderLogin(account.id)
+      const id = await startProviderLogin(account.id)
+      sessionId = id
       setLogin((current) =>
         current && current.provider.id === account.id
-          ? { ...current, sessionId, status: 'waiting' }
+          ? { ...current, sessionId: id, status: current.prompt ? current.status : 'waiting' }
           : current,
       )
+      for (const event of early.splice(0)) {
+        if (event.sessionId === id) apply(event)
+      }
     } catch (cause) {
       setLogin((current) =>
         current
@@ -252,6 +269,7 @@ export function CatalogProvidersPanel({ onChanged }: { onChanged?: () => void })
   const closeLogin = async () => {
     const sessionId = login?.sessionId
     setLogin(null)
+    stopListening()
     if (sessionId) await cancelProviderLogin(sessionId).catch(() => undefined)
   }
 
@@ -717,6 +735,14 @@ function KeyDialog({
   )
 }
 
+/** Model ids arrive one per line or comma separated; blanks are noise. */
+function splitModelIds(text: string): string[] {
+  return text
+    .split(/[\n,]+/)
+    .map((value) => value.trim())
+    .filter(Boolean)
+}
+
 function CustomProviderDialog({
   apis,
   onClose,
@@ -731,7 +757,9 @@ function CustomProviderDialog({
   const [name, setName] = useState('')
   const [baseUrl, setBaseUrl] = useState('')
   const [api, setApi] = useState(apis[0] ?? 'openai-completions')
-  const [models, setModels] = useState('')
+  const [models, setModels] = useState<string[]>([])
+  const [draft, setDraft] = useState('')
+  const [options, setOptions] = useState<Array<{ id: string; checked: boolean }> | null>(null)
   const [apiKey, setApiKey] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -739,18 +767,40 @@ function CustomProviderDialog({
   const [syncNote, setSyncNote] = useState('')
   const [syncError, setSyncError] = useState('')
 
-  // Fetch the provider's own list and merge it into the textarea. What the
-  // reader typed is never removed: the fetch adds ids, it does not define the
-  // set. The host tries the common API shapes in order, so an unusual auth
-  // header or a Gemini-style path still answers.
+  // Ids are chips, not lines of text: a fetched list can be long, and typing
+  // into a textarea that something else rewrites is how the old form felt.
+  const addIds = (ids: string[]) => {
+    setModels((current) => {
+      const next = [...current]
+      for (const id of ids) {
+        const value = id.trim()
+        if (value && !next.includes(value)) next.push(value)
+      }
+      return next
+    })
+  }
+
+  const commitDraft = () => {
+    const ids = splitModelIds(draft)
+    if (ids.length === 0) return
+    addIds(ids)
+    setDraft('')
+  }
+
+  // Fetch the provider's own list and offer it as a checklist. Nothing is
+  // added until the reader picks: a gateway can report hundreds of aliases run
+  // the first time. The host tries the common API shapes in order, so an
+  // unusual auth header or a Gemini-style path still answers.
   const syncModels = async () => {
     if (!baseUrl.trim()) {
       setSyncError(t('catalog.providers.syncNeedsUrl'))
       return
     }
+    commitDraft()
     setSyncing(true)
     setSyncNote('')
     setSyncError('')
+    setOptions(null)
     try {
       const report = await fetchProviderModels({
         baseUrl: baseUrl.trim(),
@@ -766,16 +816,14 @@ function CustomProviderDialog({
         setSyncError(t('catalog.providers.syncEmpty', { detail: detail || '—' }))
         return
       }
-      const typed = models
-        .split(/[\n,]+/)
-        .map((item) => item.trim())
-        .filter(Boolean)
-      const merged = [...typed]
-      for (const id of report.models) {
-        if (!merged.includes(id)) merged.push(id)
+      const unique = [...new Set(report.models.map((id) => id.trim()).filter(Boolean))]
+      const fresh = unique.filter((id) => !models.includes(id))
+      if (fresh.length === 0) {
+        setSyncNote(t('catalog.providers.syncNoNew', { count: unique.length }))
+        return
       }
-      setModels(merged.join('\n'))
-      setSyncNote(t('catalog.providers.syncDone', { count: report.models.length }))
+      setOptions(unique.map((id) => ({ id, checked: fresh.includes(id) })))
+      setSyncNote(t('catalog.providers.syncDone', { count: unique.length }))
     } catch (cause) {
       setSyncError(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -783,15 +831,31 @@ function CustomProviderDialog({
     }
   }
 
+  const addChecked = () => {
+    if (!options) return
+    const picked = options
+      .filter((option) => option.checked && !models.includes(option.id))
+      .map((option) => option.id)
+    addIds(picked)
+    setOptions(null)
+    setSyncNote(t('catalog.providers.modelsAdded', { count: picked.length }))
+  }
+
+  const pickedCount = options?.filter(
+    (option) => option.checked && !models.includes(option.id),
+  ).length ?? 0
+
   const save = async () => {
     if (!id.trim() || !baseUrl.trim()) {
       setError(t('catalog.providers.customRequired'))
       return
     }
-    const list = models
-      .split(/[\n,]+/)
-      .map((item) => item.trim())
-      .filter(Boolean)
+    // What is still in the input counts too: pressing save should not need a
+    // second Enter first.
+    const list = [...models]
+    for (const id of splitModelIds(draft)) {
+      if (!list.includes(id)) list.push(id)
+    }
     if (list.length === 0) {
       setError(t('catalog.providers.customModelsRequired'))
       return
@@ -884,17 +948,48 @@ function CustomProviderDialog({
           </select>
         </label>
         <div>
-          <label>
+          <div className="cat-model-field-label">
             <span>{t('catalog.providers.customModels')}</span>
-            <textarea
-              value={models}
-              rows={4}
+          </div>
+          <div className="cat-model-field" data-testid="provider-custom-models">
+            {models.map((model) => (
+              <span className="cat-model-chip" key={model}>
+                <span className="mono">{model}</span>
+                <button
+                  type="button"
+                  className="cat-model-chip-x"
+                  aria-label={t('catalog.providers.modelsRemove', { model })}
+                  onClick={() =>
+                    setModels((current) => current.filter((entry) => entry !== model))
+                  }
+                >
+                  <Icon name="x" size={9} />
+                </button>
+              </span>
+            ))}
+            <input
+              className="cat-model-input"
+              value={draft}
               aria-label={t('catalog.providers.customModels')}
-              placeholder={'gpt-5.6-sol\nqwen3-coder'}
-              onChange={(event) => setModels(event.target.value)}
+              placeholder={
+                models.length === 0 ? t('catalog.providers.modelsPlaceholder') : undefined
+              }
+              onChange={(event) => setDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' || event.key === ',') {
+                  event.preventDefault()
+                  commitDraft()
+                }
+                // Backspace in an empty box takes the last chip back, so a model
+                // does not need a mouse to remove.
+                if (event.key === 'Backspace' && draft === '' && models.length > 0) {
+                  setModels((current) => current.slice(0, -1))
+                }
+              }}
+              onBlur={commitDraft}
             />
-            <small className="cat-sub">{t('catalog.providers.customModelsHint')}</small>
-          </label>
+          </div>
+          <small className="cat-sub">{t('catalog.providers.customModelsHint')}</small>
           <div className="cat-sync-row">
             <button
               type="button"
@@ -907,6 +1002,77 @@ function CustomProviderDialog({
             </button>
             <small className="cat-sub">{t('catalog.providers.syncHint')}</small>
           </div>
+          {options && (
+            <div className="cat-model-picker" data-testid="provider-custom-model-picker">
+              <div className="cat-model-picker-head">
+                <span>{t('catalog.providers.modelsPick')}</span>
+                <span className="cat-model-picker-actions">
+                  <button
+                    type="button"
+                    className="cat-btn"
+                    onClick={() =>
+                      setOptions((current) =>
+                        current ? current.map((entry) => ({ ...entry, checked: true })) : current,
+                      )
+                    }
+                  >
+                    {t('catalog.providers.modelsSelectAll')}
+                  </button>
+                  <button
+                    type="button"
+                    className="cat-btn"
+                    onClick={() =>
+                      setOptions((current) =>
+                        current ? current.map((entry) => ({ ...entry, checked: false })) : current,
+                      )
+                    }
+                  >
+                    {t('catalog.providers.modelsSelectNone')}
+                  </button>
+                </span>
+              </div>
+              <ul className="cat-model-picker-list">
+                {options.map((option) => {
+                  const added = models.includes(option.id)
+                  return (
+                    <li key={option.id}>
+                      <label className={added ? 'is-added' : undefined}>
+                        <input
+                          type="checkbox"
+                          checked={added || option.checked}
+                          disabled={added}
+                          onChange={() =>
+                            setOptions((current) =>
+                              current
+                                ? current.map((entry) =>
+                                    entry.id === option.id
+                                      ? { ...entry, checked: !entry.checked }
+                                      : entry,
+                                  )
+                                : current,
+                            )
+                          }
+                        />
+                        <span className="mono">{option.id}</span>
+                        {added && <small>{t('catalog.providers.modelsAlready')}</small>}
+                      </label>
+                    </li>
+                  )
+                })}
+              </ul>
+              <div className="cat-model-picker-foot">
+                <button
+                  type="button"
+                  className="cat-btn cat-btn-primary"
+                  data-testid="provider-custom-models-add"
+                  disabled={pickedCount === 0}
+                  onClick={addChecked}
+                >
+                  {t('catalog.providers.modelsAdd', { count: pickedCount })}
+                </button>
+              </div>
+            </div>
+          )}
           {syncNote && (
             <p className="cat-notice is-ok" data-testid="provider-custom-sync-note">
               {syncNote}

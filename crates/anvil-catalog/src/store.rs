@@ -119,7 +119,7 @@ impl Store {
                 verified INTEGER NOT NULL DEFAULT 0,
                 verified_at TEXT,
                 is_default INTEGER NOT NULL DEFAULT 0,
-                enabled INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1,
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (runtime_id, model_id)
             );
@@ -204,7 +204,7 @@ impl Store {
         )?;
         // `CREATE TABLE IF NOT EXISTS` never adds a column to a database that
         // already exists, and the catalog has lived on user machines since G1.
-        self.add_column_if_missing("models", "enabled", "INTEGER NOT NULL DEFAULT 0")?;
+        self.add_column_if_missing("models", "enabled", "INTEGER NOT NULL DEFAULT 1")?;
         // A probe's tool list is what makes a connector page say "12 actions"
         // instead of guessing; databases from before that column just have none.
         self.add_column_if_missing("mcp", "tools", "TEXT NOT NULL DEFAULT '[]'")?;
@@ -495,7 +495,7 @@ impl Store {
                 "INSERT INTO models (
                     runtime_id, model_id, display_name, origin, protocol, endpoint,
                     credential_ref, verified, verified_at, is_default, enabled, updated_at
-                 ) VALUES (?1, ?2, ?3, 'discovered', ?4, ?5, NULL, 0, NULL, 0, 0, ?6)
+                 ) VALUES (?1, ?2, ?3, 'discovered', ?4, ?5, NULL, 0, NULL, 0, 1, ?6)
                  ON CONFLICT(runtime_id, model_id) DO UPDATE SET
                     display_name = excluded.display_name,
                     -- The endpoint is what a model check posts to; dropping it
@@ -840,10 +840,13 @@ impl Store {
         Ok(seeded.is_some())
     }
 
-    /// Switch one model on as this runtime's first pick and note the seeding.
+    /// Note this runtime's first pick, and record the proof that came with it.
     ///
     /// The caller decides *which* model (it may have proven one answers, see
-    /// `Service::seed_picker`); the store only records the decision.
+    /// `Service::seed_picker`); the store only records the decision. Discovery
+    /// already leaves every model switched on, so the switch itself is a
+    /// no-op on a fresh catalog — but a probe that answered still has to be
+    /// written down, or the page would keep showing the model as unverified.
     pub fn seed_picker(
         &self,
         runtime_id: &str,
@@ -851,24 +854,36 @@ impl Store {
         verified: bool,
         now: &str,
     ) -> Result<()> {
+        let exists: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT 1 FROM models WHERE runtime_id = ?1 AND model_id = ?2",
+                params![runtime_id, model_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(crate::error::Error::NotFound(format!(
+                "model {runtime_id}/{model_id} is not in the catalog"
+            )));
+        }
         let enabled: i64 = self.connection.query_row(
             "SELECT COUNT(*) FROM models WHERE runtime_id = ?1 AND enabled = 1",
             params![runtime_id],
             |row| row.get(0),
         )?;
         if enabled == 0 {
-            let changed = self.connection.execute(
-                "UPDATE models SET enabled = 1,
-                    verified = CASE WHEN ?3 THEN 1 ELSE verified END,
-                    verified_at = CASE WHEN ?3 THEN ?4 ELSE verified_at END
-                 WHERE runtime_id = ?1 AND model_id = ?2",
-                params![runtime_id, model_id, i64::from(verified), now],
+            self.connection.execute(
+                "UPDATE models SET enabled = 1 WHERE runtime_id = ?1 AND model_id = ?2",
+                params![runtime_id, model_id],
             )?;
-            if changed == 0 {
-                return Err(crate::error::Error::NotFound(format!(
-                    "model {runtime_id}/{model_id} is not in the catalog"
-                )));
-            }
+        }
+        if verified {
+            self.connection.execute(
+                "UPDATE models SET verified = 1, verified_at = ?3
+                 WHERE runtime_id = ?1 AND model_id = ?2",
+                params![runtime_id, model_id, now],
+            )?;
         }
         self.connection.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
@@ -1413,27 +1428,26 @@ impl Store {
     }
 
     /// Make one verified model the default. Exactly one row stays default.
+    /// Pick the default model for the chat picker.
+    ///
+    /// Verification is not a gate here: a model is often made default *before*
+    /// it has been checked, and a check costs a live request. The page keeps the
+    /// verify button, but whether a model may be chosen must not depend on it —
+    /// an unusable default fails at the first turn with the provider's own error,
+    /// which is more informative than a disabled button.
     pub fn set_default_model(&mut self, runtime_id: &str, model_id: &str) -> Result<()> {
-        let verified: Option<i64> = self
+        let exists: Option<i64> = self
             .connection
             .query_row(
-                "SELECT verified FROM models WHERE runtime_id = ?1 AND model_id = ?2",
+                "SELECT 1 FROM models WHERE runtime_id = ?1 AND model_id = ?2",
                 params![runtime_id, model_id],
                 |row| row.get(0),
             )
             .optional()?;
-        match verified {
-            None => {
-                return Err(Error::NotFound(format!(
-                    "model {model_id:?} for {runtime_id}"
-                )));
-            }
-            Some(0) => {
-                return Err(Error::Rejected(format!(
-                    "model {model_id:?} has not been verified against {runtime_id}"
-                )));
-            }
-            Some(_) => {}
+        if exists.is_none() {
+            return Err(Error::NotFound(format!(
+                "model {model_id:?} for {runtime_id}"
+            )));
         }
         let transaction = self.connection.transaction()?;
         transaction.execute("UPDATE models SET is_default = 0 WHERE is_default = 1", [])?;

@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anvil_catalog::providers::{self, CustomProviderDraft, ProviderSnapshot};
+use anvil_catalog::runtime::process::hide_console;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
@@ -192,6 +193,45 @@ fn helper_path(state: &CatalogState) -> Result<PathBuf, String> {
 fn emit(app: &AppHandle, event: &LoginEvent) {
     let _ = app.emit(PI_LOGIN_EVENT, event);
 }
+
+/// The prompt id of a method picker that offers pi's browser sign-in.
+///
+/// Anthropic, OpenAI Codex and the gateway providers all open with the same
+/// question — browser, or a headless code/device flow — and all of them call the
+/// browser answer `browser`. A desktop install always has a browser, and the
+/// alternative exists for machines that do not, so the menu is answered here and
+/// the click goes straight to the authorization page. Anything else is left for
+/// the reader to choose.
+fn browser_method(value: &Value) -> Option<&str> {
+    if value.get("kind").and_then(Value::as_str) != Some("select") {
+        return None;
+    }
+    let id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    let options = value.get("options").and_then(Value::as_array)?;
+    let browser = options
+        .iter()
+        .any(|option| option.get("id").and_then(Value::as_str) == Some("browser"));
+    browser.then_some(id)
+}
+
+/// Write one answer into the helper's stdin. `false` means the pipe is gone.
+fn answer(stdin: &Arc<Mutex<Option<ChildStdin>>>, id: &str, value: &str) -> bool {
+    let Ok(mut slot) = stdin.lock() else {
+        return false;
+    };
+    let Some(handle) = slot.as_mut() else {
+        return false;
+    };
+    let line = serde_json::json!({ "id": id, "value": value }).to_string();
+    handle
+        .write_all(format!("{line}\n").as_bytes())
+        .and_then(|_| handle.flush())
+        .is_ok()
+}
+
 
 /// Turn one helper message into the event the page understands.
 fn notify_event(session_id: &str, provider_id: &str, value: &Value) -> Option<LoginEvent> {
@@ -402,6 +442,9 @@ pub async fn pi_provider_login(
     }
     let node = bundle.node.clone();
     let helper = helper_path(&state)?;
+    // ChatGPT's sign-in requires `urn:uuid:<device id>` for this installation;
+    // without it pi throws before it can even build the authorization URL.
+    let device_id = anvil_catalog::runtime::bundled::ensure_device_id(&bundle)?;
 
     let mut command = Command::new(&node);
     command
@@ -410,6 +453,10 @@ pub async fn pi_provider_login(
         .arg(&module)
         .arg("--provider")
         .arg(&provider_id)
+        .arg("--device-id")
+        .arg(&device_id)
+        .arg("--agent-name")
+        .arg("Anvil")
         .env("NO_COLOR", "1")
         // The helper writes nothing, but it imports pi-ai, which resolves its
         // package from the module path it is given; `PI_CODING_AGENT_DIR` keeps
@@ -417,7 +464,10 @@ pub async fn pi_provider_login(
         .env("PI_CODING_AGENT_DIR", &bundle.agent_dir)
         .env_remove("NODE_PATH")
         .env_remove("NODE_OPTIONS");
-    // A GUI process has no console; keep the helper from waiting on one.
+    // A GUI process has no console; keep the helper from waiting on one — and
+    // keep the reader from seeing a black node window cover the app while the
+    // page says it is still starting.
+    hide_console(&mut command);
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -469,6 +519,7 @@ pub async fn pi_provider_login(
     }
 
     if let Some(stream) = stdout {
+        let stdin_for_out = Arc::clone(&stdin_slot);
         std::thread::spawn(move || {
             let mut credential: Option<Value> = None;
             let mut failure: Option<String> = None;
@@ -498,6 +549,14 @@ pub async fn pi_provider_login(
                         );
                     }
                     Some("prompt") => {
+                        // Method pickers default to the browser; answering here
+                        // is what turns "sign in" into a browser visit instead
+                        // of a menu the reader has to decode first.
+                        if let Some(id) = browser_method(&value) {
+                            if answer(&stdin_for_out, id, "browser") {
+                                continue;
+                            }
+                        }
                         emit(
                             &app_for_out,
                             &prompt_event(&session_for_out, &provider_for_out, &value),
@@ -640,6 +699,14 @@ mod tests {
     fn the_helper_is_compiled_in_and_looks_like_the_protocol_it_speaks() {
         assert!(HELPER.contains("builtinProviders"), "helper loads pi's catalogue");
         assert!(HELPER.contains("--provider"), "helper takes a provider id");
+        assert!(
+            HELPER.contains("--device-id"),
+            "helper takes the installation's device id (ChatGPT refuses without one)"
+        );
+        assert!(
+            HELPER.contains("getDeviceId"),
+            "the device id must reach pi's login options"
+        );
         assert!(
             HELPER.contains("type: 'credential'"),
             "the credential leaves the helper on stdout"

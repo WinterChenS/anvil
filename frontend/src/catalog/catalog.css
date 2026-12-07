@@ -738,6 +738,166 @@
   outline: none;
 }
 
+/* Model ids as removable chips inside an input-shaped field.
+   A textarea could show the list, but every sync rewrote it — typing and being
+   overwritten by a machine is what made the old form feel wrong. Each id is its
+   own token here: added one at a time, removed one at a time. */
+.cat-model-field-label {
+  margin-bottom: var(--space-2);
+  font-size: var(--text-xs);
+  color: var(--fg-2);
+}
+
+.cat-model-field {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 38px;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-xs);
+  background: var(--surface);
+  transition: border-color 0.12s ease;
+}
+
+.cat-model-field:focus-within {
+  border-color: var(--accent);
+}
+
+.cat-model-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  max-width: 100%;
+  padding: 1px 3px 1px var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-xs);
+  background: var(--surface-2);
+  font-size: var(--text-2xs);
+  color: var(--fg);
+}
+
+.cat-model-chip > .mono {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cat-model-chip-x {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.cat-model-chip-x:hover {
+  background: var(--surface-3);
+  color: var(--fg);
+}
+
+/* A bare input inside the field: its own border would make a box in a box.
+   The two-class selector keeps it above `.cat-form-stack input`, which gives
+   every other field in this dialog a border and a 30px height. */
+.cat-model-field > .cat-model-input {
+  flex: 1 1 140px;
+  min-width: 120px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font-size: var(--text-sm);
+}
+
+.cat-model-picker {
+  margin-top: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.cat-model-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: var(--text-xs);
+  color: var(--fg-2);
+}
+
+.cat-model-picker-actions {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.cat-model-picker-list {
+  max-height: 190px;
+  margin: 0;
+  padding: var(--space-2);
+  overflow-y: auto;
+  list-style: none;
+}
+
+.cat-model-picker-list label {
+  display: flex;
+  /* Row on purpose: `.cat-form-stack label` is a column (a field with its
+     hint), and a checkbox above its own text is not a list row. */
+  flex-direction: row;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--r-xs);
+  font-size: var(--text-xs);
+  color: var(--fg);
+  cursor: pointer;
+}
+
+.cat-model-picker-list label:hover {
+  background: var(--surface-2);
+}
+
+.cat-model-picker-list label.is-added {
+  color: var(--muted);
+  cursor: default;
+}
+
+/* Checkboxes are not text fields: `.cat-form-stack input` would give them a
+   border, a 30px height and the panel's background. */
+.cat-model-picker-list input {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  accent-color: var(--accent);
+  cursor: inherit;
+}
+
+.cat-model-picker-list small {
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+.cat-model-picker-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--border);
+}
+
 /* Sign-in transcript. */
 .cat-login {
   display: flex;

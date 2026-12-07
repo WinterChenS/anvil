@@ -27,6 +27,10 @@ function argOf(name) {
 
 const modulePath = argOf('--module')
 const providerId = argOf('--provider')
+// OpenAI's ChatGPT flow identifies the installation by a UUID and refuses to
+// start without one; the host owns that id so it stays stable across logins.
+const deviceId = argOf('--device-id')
+const agentName = argOf('--agent-name')
 
 /** One event line on stdout. Anything else would corrupt the protocol. */
 function send(payload) {
@@ -116,9 +120,13 @@ async function main() {
 
   let credential
   try {
-    // `{}` rather than no argument: some flows read login options (device id,
-    // agent name) and dereference the object without guarding it.
-    credential = await oauth.login(interaction, {})
+    // An object rather than no argument: some flows read login options (device
+    // id, agent name) and dereference it without guarding. `agentName` is only
+    // the hint the consent page shows; `getDeviceId` is what ChatGPT requires.
+    credential = await oauth.login(interaction, {
+      getDeviceId: deviceId ? () => deviceId : undefined,
+      agentName,
+    })
   } catch (error) {
     if (controller.signal.aborted) {
       process.exit(2)

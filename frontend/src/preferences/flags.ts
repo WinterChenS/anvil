@@ -7,6 +7,8 @@ import { useCallback, useEffect, useState } from 'react'
 
 /** Show the turn-timeline card in chat. Off by default. */
 export const PREF_SHOW_TIMELINE = 'anvil.chat.showTimeline'
+/** Show the per-message token counts in chat. On by default. */
+export const PREF_SHOW_USAGE = 'anvil.chat.showUsage'
 /** Poll local skills/tools/MCP declarations in the background. On by default. */
 export const PREF_AUTO_SYNC = 'anvil.catalog.autoSync'
 /**

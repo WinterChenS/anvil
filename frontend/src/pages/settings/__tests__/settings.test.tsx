@@ -96,6 +96,17 @@ describe('settings sections', () => {
     expect(screen.getByTestId('settings-notifications-empty')).toHaveTextContent('Notification channels are not connected')
   })
 
+  it('lets the reader hide the token counts under each reply', async () => {
+    const user = userEvent.setup()
+    renderAt('/settings')
+    const toggle = screen.getByTestId('settings-show-usage')
+    expect(toggle).toHaveAttribute('aria-checked', 'true')
+    await user.click(toggle)
+    expect(toggle).toHaveAttribute('aria-checked', 'false')
+    // The chat page reads the same key, so the choice survives a navigation.
+    expect(window.localStorage.getItem('anvil.chat.showUsage')).toBe('0')
+  })
+
   it('applies settings immediately, so there is no save button', () => {
     renderAt('/settings')
     // Every control writes its preference on change; a page-level save would

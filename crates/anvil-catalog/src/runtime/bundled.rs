@@ -439,6 +439,66 @@ fn same_path(left: &str, right: &str) -> bool {
     }
 }
 
+/// The UUID this installation presents to providers that ask for one.
+///
+/// OpenAI's ChatGPT sign-in refuses to start without a device id
+/// (`ext_agent_host_id: urn:uuid:…`), and pi's own CLI reads it from
+/// `settings.json` under `deviceId`. Anvil hands pi its own data directory, so
+/// the same key is the right home here: one installation, one id, and the pi
+/// CLI would reuse it if it were ever pointed at this directory.
+///
+/// Read-modify-write like [`ensure_skill_root`]: an existing valid id is
+/// returned untouched, other settings are preserved, and a file Anvil cannot
+/// understand is reported instead of replaced.
+pub fn ensure_device_id(bundle: &BundledPi) -> Result<String, String> {
+    let settings_path = bundle.agent_dir.join("settings.json");
+    let existing = std::fs::read_to_string(&settings_path).ok();
+    let mut settings: serde_json::Value = match &existing {
+        Some(text) if !text.trim().is_empty() => serde_json::from_str(text).map_err(|error| {
+            format!(
+                "{} does not parse ({error}); fix or move it before Anvil can sign in",
+                settings_path.display()
+            )
+        })?,
+        _ => serde_json::json!({}),
+    };
+    if !settings.is_object() {
+        return Err(format!(
+            "{} is not a JSON object; Anvil will not rewrite it",
+            settings_path.display()
+        ));
+    }
+    if let Some(id) = settings.get("deviceId").and_then(serde_json::Value::as_str) {
+        if is_uuid(id) {
+            return Ok(id.to_string());
+        }
+    }
+    // A malformed value is replaced: pi's own getOrCreateDeviceId does the same,
+    // and a login that cannot start is worse than a new installation id.
+    let id = uuid::Uuid::new_v4().to_string();
+    settings["deviceId"] = serde_json::Value::String(id.clone());
+    let body = serde_json::to_string_pretty(&settings).map_err(|error| error.to_string())?;
+    if let Some(parent) = settings_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let temporary = settings_path.with_extension("json.tmp");
+    std::fs::write(&temporary, format!("{body}\n"))
+        .map_err(|error| format!("write {}: {error}", temporary.display()))?;
+    std::fs::rename(&temporary, &settings_path)
+        .map_err(|error| format!("replace {}: {error}", settings_path.display()))?;
+    Ok(id)
+}
+
+fn is_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => *byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+
 static ACTIVE: RwLock<Option<Arc<BundledPi>>> = RwLock::new(None);
 
 /// Install the bundle as this process's pi runtime.
@@ -778,6 +838,78 @@ mod tests {
             std::fs::read_to_string(data.join("settings.json")).expect("read"),
             "{not json"
         );
+    }
+
+    /// ChatGPT's sign-in needs a device id before it can build the authorization
+    /// URL. It has to be created once, kept, and reused — a new id every login
+    /// would register a new installation with OpenAI each time.
+    #[test]
+    fn the_device_id_is_created_once_and_reused() {
+        let root = scratch("device-id");
+        stage(&root);
+        write_manifest(&root, &good_manifest());
+        let data = root.join("data");
+        let bundle = BundledPi::from_dir(&root, &data).expect("valid bundle");
+
+        let first = ensure_device_id(&bundle).expect("create");
+        assert!(is_uuid(&first), "{first}");
+        let text = std::fs::read_to_string(data.join("settings.json")).expect("read");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("parse");
+        assert_eq!(value["deviceId"], first);
+
+        assert_eq!(ensure_device_id(&bundle).expect("reuse"), first);
+        assert_eq!(
+            std::fs::read_to_string(data.join("settings.json")).expect("read"),
+            text,
+            "a second login must not rewrite the file"
+        );
+    }
+
+    /// An id pi already wrote, and every other setting, must come back
+    /// untouched: the file belongs to the runtime, not to this one feature.
+    #[test]
+    fn an_existing_device_id_is_used_as_it_is() {
+        let root = scratch("device-id-existing");
+        stage(&root);
+        write_manifest(&root, &good_manifest());
+        let data = root.join("data");
+        let bundle = BundledPi::from_dir(&root, &data).expect("valid bundle");
+        std::fs::create_dir_all(&data).expect("data dir");
+        let original = r#"{"deviceId":"3f0c4a52-7d1e-4a3a-9d1f-6a2b9c8d5e10","defaultModel":"m","skills":[]}"#;
+        std::fs::write(data.join("settings.json"), original).expect("settings");
+
+        assert_eq!(
+            ensure_device_id(&bundle).expect("read"),
+            "3f0c4a52-7d1e-4a3a-9d1f-6a2b9c8d5e10"
+        );
+        assert_eq!(
+            std::fs::read_to_string(data.join("settings.json")).expect("read"),
+            original
+        );
+    }
+
+    /// A value that is not a UUID would make OpenAI reject the login, so it is
+    /// replaced — but the rest of the file still survives.
+    #[test]
+    fn a_malformed_device_id_is_replaced_without_losing_settings() {
+        let root = scratch("device-id-broken");
+        stage(&root);
+        write_manifest(&root, &good_manifest());
+        let data = root.join("data");
+        let bundle = BundledPi::from_dir(&root, &data).expect("valid bundle");
+        std::fs::create_dir_all(&data).expect("data dir");
+        std::fs::write(
+            data.join("settings.json"),
+            br#"{"deviceId":"not-a-uuid","defaultModel":"m"}"#,
+        )
+        .expect("settings");
+
+        let id = ensure_device_id(&bundle).expect("replace");
+        assert!(is_uuid(&id), "{id}");
+        let text = std::fs::read_to_string(data.join("settings.json")).expect("read");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("parse");
+        assert_eq!(value["defaultModel"], "m", "other settings are kept");
+        assert_eq!(value["deviceId"], id);
     }
 
     #[test]

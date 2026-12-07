@@ -31,7 +31,7 @@ import {
 } from './settingsData'
 import './settings.css'
 import { useCatalog } from '../../catalog/useCatalog'
-import { PREF_AUDIT_MASK, PREF_AUTO_SYNC, PREF_SHOW_TIMELINE, useBoolPreference, useSendShortcut, type SendShortcut } from '../../preferences/flags'
+import { PREF_AUDIT_MASK, PREF_AUTO_SYNC, PREF_SHOW_TIMELINE, PREF_SHOW_USAGE, useBoolPreference, useSendShortcut, type SendShortcut } from '../../preferences/flags'
 import {
   CatalogModelsPanel,
   CatalogRuntimeTable,
@@ -157,6 +157,7 @@ export default function SettingsPage() {
 function BehaviourCard() {
   const { t } = useI18n()
   const [showTimeline, setShowTimeline] = useBoolPreference(PREF_SHOW_TIMELINE, false)
+  const [showUsage, setShowUsage] = useBoolPreference(PREF_SHOW_USAGE, true)
   const [autoSync, setAutoSync] = useBoolPreference(PREF_AUTO_SYNC, true)
   const [sendShortcut, setSendShortcut] = useSendShortcut()
   return (
@@ -176,6 +177,14 @@ function BehaviourCard() {
             <option value="enter">{t('settings.behaviour.sendShortcut.enter')}</option>
             <option value="ctrl-enter">{t('settings.behaviour.sendShortcut.ctrlEnter')}</option>
           </select>
+        </SettingRow>
+        <SettingRow title={t('settings.behaviour.usage')} sub={t('settings.behaviour.usageSub')}>
+          <PrefSwitch
+            checked={showUsage}
+            label={t('settings.behaviour.usage')}
+            testId="settings-show-usage"
+            onChange={() => setShowUsage(!showUsage)}
+          />
         </SettingRow>
         <SettingRow title={t('settings.behaviour.timeline')} sub={t('settings.behaviour.timelineSub')}>
           <PrefSwitch

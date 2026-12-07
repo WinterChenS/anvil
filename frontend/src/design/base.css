@@ -69,6 +69,40 @@ textarea {
   color: inherit;
 }
 
+/* --------------------------------------------------------------------------
+   Native <select> chrome
+   WebView2 paints the arrow with the OS palette — a grey square inside a card
+   whose border, radius and colours were all designed. Draw the chevron here
+   instead; the popup itself follows the theme because :root sets colour-scheme.
+   The two :not()s are load-bearing: they lift this rule above every per-page
+   `... select` rule (all of which use a `background` shorthand) without a
+   single `!important`.
+   -------------------------------------------------------------------------- */
+select:not([multiple]):not([size]) {
+  appearance: none;
+  padding-right: 26px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6' fill='none'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%236f7887' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 10px 6px;
+  cursor: pointer;
+}
+
+[data-theme='dark'] select:not([multiple]):not([size]) {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6' fill='none'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%239aa3b2' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
+select:not([multiple]):not([size]):disabled {
+  cursor: not-allowed;
+}
+
+/* Where the engine honours option colours, the popup stops showing a white
+   strip in dark mode. */
+option {
+  background: var(--surface);
+  color: var(--fg);
+}
+
 ul,
 ol {
   margin: 0;

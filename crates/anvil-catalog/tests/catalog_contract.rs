@@ -458,10 +458,11 @@ fn unknown_adapter_travels_the_whole_pipeline() {
     );
 }
 
+/// Startup is what the runtime page waits on, so it must not depend on a
+/// gateway: discovery already leaves both models pickable, and the startup seed
+/// records the pick without asking either of them for a token.
 #[test]
 fn the_startup_seed_never_asks_a_model_for_a_token() {
-    // Startup is what the runtime page waits on, so it must not depend on a
-    // gateway: the first pick comes from disk and nothing is verified.
     let home = TempHome::new("local-seed");
     let executable = home.touch("bin/scripted.exe");
     let adapter = ScriptedAdapter::new("scripted")
@@ -485,9 +486,11 @@ fn the_startup_seed_never_asks_a_model_for_a_token() {
         .filter(|model| model.enabled)
         .map(|model| model.model_id.as_str())
         .collect();
-    // Exactly one pick, and a deterministic one: the lowest id when nothing is
-    // verified yet.
-    assert_eq!(enabled, vec!["a-model"]);
+    assert_eq!(enabled, vec!["a-model", "b-model"]);
+    assert!(
+        snapshot.models.iter().all(|model| !model.verified),
+        "startup must not record a proof it never asked for"
+    );
     assert_eq!(
         probes.load(Ordering::SeqCst),
         0,
@@ -514,13 +517,10 @@ fn an_explicit_sync_still_proves_the_seed() {
     let snapshot = service.snapshot().expect("snapshot");
 
     assert!(probes.load(Ordering::SeqCst) > 0);
-    let seeded = snapshot
-        .models
-        .iter()
-        .find(|model| model.enabled)
-        .expect("one seeded model");
+    // The model that answered is recorded as verified even though discovery had
+    // already switched it on — the proof is the point of the pass.
     assert!(
-        seeded.verified,
+        snapshot.models.iter().any(|model| model.verified),
         "a model that answered is recorded as verified"
     );
 }
@@ -680,10 +680,11 @@ fn custom_model_cannot_be_duplicated_or_defaulted_before_verification() {
         .expect_err("duplicate");
     assert_eq!(duplicate.code(), "rejected");
 
-    let default = service
+    // Verification is not a precondition for choosing a model: the button stays
+    // available and the first turn reports whatever the provider says.
+    service
         .set_default_model("demo", "custom-1")
-        .expect_err("unverified");
-    assert_eq!(default.code(), "rejected");
+        .expect("an unverified model may be the default");
 
     // A model the adapter declares unsupported is refused outright.
     let unsupported = service
@@ -1031,12 +1032,11 @@ fn snapshot_lists_every_declared_runtime_even_when_nothing_is_installed() {
     assert!(snapshot.runtimes[0].install_path.is_empty());
 }
 
-/// Discovery reports what the machine has; the picker offers what the user
-/// turned on. Without this the chat composer listed every model of every
-/// installed runtime, which is a dump of the machine's config rather than a
-/// choice.
+/// Discovery reports what the machine has, and everything it reports is usable
+/// straight away: a fresh model must not wait for a verification pass the
+/// reader never asked for. Turning one off is still a switch the store honours.
 #[test]
-fn a_discovered_model_stays_out_of_the_picker_until_it_is_enabled() {
+fn a_discovered_model_is_in_the_picker_from_the_start() {
     let mut store = Store::open_in_memory().expect("store");
     let at = clock::now_rfc3339();
     store
@@ -1046,13 +1046,13 @@ fn a_discovered_model_stays_out_of_the_picker_until_it_is_enabled() {
     let discovered = store.models().expect("models");
     assert_eq!(discovered.len(), 2);
     assert!(
-        discovered.iter().all(|row| !row.enabled),
-        "discovery must not turn a model on"
+        discovered.iter().all(|row| row.enabled),
+        "discovery must leave every model pickable"
     );
 
     store
-        .set_model_enabled("pi", "alpha", true)
-        .expect("enable");
+        .set_model_enabled("pi", "alpha", false)
+        .expect("disable");
     let after = store.models().expect("models");
     let alpha = after
         .iter()
@@ -1062,8 +1062,8 @@ fn a_discovered_model_stays_out_of_the_picker_until_it_is_enabled() {
         .iter()
         .find(|row| row.model_id == "beta")
         .expect("beta");
-    assert!(alpha.enabled);
-    assert!(!beta.enabled);
+    assert!(!alpha.enabled);
+    assert!(beta.enabled);
 
     let unknown = store
         .set_model_enabled("pi", "missing", true)
@@ -1200,7 +1200,11 @@ fn the_default_agent_adopts_the_enabled_model_before_a_default_exists() {
     store
         .replace_models("pi", &[model("pi", "alpha"), model("pi", "beta")], &at)
         .expect("discover");
-    store.set_model_enabled("pi", "beta", true).expect("enable");
+    // Discovery leaves both on, so the choice falls to the id. Switching one off
+    // is what makes the built-in agent prefer the other.
+    store
+        .set_model_enabled("pi", "alpha", false)
+        .expect("disable alpha");
 
     store.ensure_default_agent(&at).expect("default agent");
     let agents = store.agents().expect("agents");
@@ -1244,13 +1248,13 @@ fn discovered_models_keep_their_endpoint() {
 /// switches with it, and it must still drop models the runtime stopped
 /// reporting.
 #[test]
-fn a_rescan_keeps_the_models_the_user_switched_on() {
+fn a_rescan_keeps_the_models_the_user_switched_off() {
     let mut store = Store::open_in_memory().expect("store");
     let at = clock::now_rfc3339();
     store
         .replace_models("pi", &[model("pi", "alpha"), model("pi", "beta")], &at)
         .expect("discover");
-    store.set_model_enabled("pi", "beta", true).expect("enable");
+    store.set_model_enabled("pi", "beta", false).expect("disable");
 
     store
         .replace_models(
@@ -1272,8 +1276,8 @@ fn a_rescan_keeps_the_models_the_user_switched_on() {
         .iter()
         .find(|row| row.model_id == "gamma")
         .expect("gamma");
-    assert!(beta.enabled, "a rescan disabled a model the user turned on");
-    assert!(!gamma.enabled, "a new model must not switch itself on");
+    assert!(!beta.enabled, "a rescan turned a model the user switched off back on");
+    assert!(gamma.enabled, "a new model arrives switched on");
 
     store
         .replace_models("pi", &[model("pi", "alpha")], &at)
@@ -1283,10 +1287,10 @@ fn a_rescan_keeps_the_models_the_user_switched_on() {
     assert_eq!(kept[0].model_id, "alpha");
 }
 
-/// A fresh catalog must not open chat with a dead composer, and must not offer
-/// every model the machine happens to have. One per runtime, then stop.
+/// The scan marker is recorded once per runtime, and a later rescan must not
+/// switch back on a model the user turned off while recording it.
 #[test]
-fn the_picker_is_seeded_with_one_model_per_runtime_exactly_once() {
+fn the_picker_scan_is_recorded_once_per_runtime() {
     let mut store = Store::open_in_memory().expect("store");
     let at = clock::now_rfc3339();
     store
@@ -1296,8 +1300,8 @@ fn the_picker_is_seeded_with_one_model_per_runtime_exactly_once() {
         .replace_models("codex", &[model("codex", "omega")], &at)
         .expect("discover codex");
 
-    assert!(store.seed_picker_once("pi").expect("seed pi"));
-    assert!(store.seed_picker_once("codex").expect("seed codex"));
+    assert!(store.seed_picker_once("pi").expect("first scan"));
+    assert!(store.seed_picker_once("codex").expect("first scan"));
     let enabled: Vec<String> = store
         .models()
         .expect("models")
@@ -1305,9 +1309,11 @@ fn the_picker_is_seeded_with_one_model_per_runtime_exactly_once() {
         .filter(|row| row.enabled)
         .map(|row| format!("{}/{}", row.runtime_id, row.model_id))
         .collect();
-    assert_eq!(enabled, vec!["codex/omega", "pi/alpha"]);
+    assert_eq!(enabled, vec!["codex/omega", "pi/alpha", "pi/beta"]);
 
-    // A later rescan that finds more models must not silently enable them.
+    store
+        .set_model_enabled("pi", "beta", false)
+        .expect("disable beta");
     store
         .replace_models(
             "pi",
@@ -1319,7 +1325,7 @@ fn the_picker_is_seeded_with_one_model_per_runtime_exactly_once() {
             &at,
         )
         .expect("rediscover");
-    assert!(!store.seed_picker_once("pi").expect("second seed"));
+    assert!(!store.seed_picker_once("pi").expect("second scan"));
     let still_on: Vec<String> = store
         .models()
         .expect("models")
@@ -1327,9 +1333,10 @@ fn the_picker_is_seeded_with_one_model_per_runtime_exactly_once() {
         .filter(|row| row.enabled)
         .map(|row| row.model_id)
         .collect();
-    assert!(!still_on.contains(&"gamma".to_string()));
-    // The model the user had switched on must survive the rescan; a blanket
-    // delete used to empty the picker on every sync.
+    // The model the user had switched off must survive the rescan; the new one
+    // arrives on like every other discovered model.
+    assert!(!still_on.contains(&"beta".to_string()));
+    assert!(still_on.contains(&"gamma".to_string()));
     assert!(still_on.contains(&"alpha".to_string()));
 }
 
