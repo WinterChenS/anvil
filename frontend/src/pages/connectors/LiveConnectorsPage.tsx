@@ -178,6 +178,9 @@ export default function LiveConnectorsPage() {
 
   const openForm = (element: HTMLElement | null, kind: string, connector: ConnectorRecord | null) => {
     trigger.current = element
+    // One modal at a time: leaving the detail dialog mounted would paint it
+    // over the edit form (same backdrop z-index, later in the DOM).
+    setDetail(null)
     setProbe(null)
     setForm({ kind, connector })
   }
@@ -571,7 +574,7 @@ export default function LiveConnectorsPage() {
           busy={busy === detail.id}
           onClose={close}
           onProbe={() => void runProbe(detail)}
-          onEdit={(element) => openForm(element, detail.kind, detail)}
+          onEdit={() => openForm(trigger.current, detail.kind, detail)}
           onToggle={() => void onToggle(detail)}
           onDelete={() => void onDelete(detail)}
         />

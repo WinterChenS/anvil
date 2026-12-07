@@ -352,4 +352,20 @@ describe('connectors are services with their own tools', () => {
     expect(screen.getByTestId('connector-activity')).toHaveTextContent('调用失败')
     expect(calls.some((call) => call.command === 'connectors_overview')).toBe(true)
   })
+
+  it('replaces the detail dialog with the edit form', async () => {
+    const user = userEvent.setup()
+    installHost({ connectors_overview: connectorView })
+    renderAt('/connectors')
+    await waitFor(() => expect(screen.getAllByTestId('connector-card')).toHaveLength(1))
+    await user.click(screen.getByTestId('connector-action-cn-1'))
+
+    const detail = await screen.findByRole('dialog', { name: '工作邮箱' })
+    await user.click(within(detail).getByTestId('connector-edit'))
+
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '工作邮箱' })).toBeNull())
+    const form = screen.getByRole('dialog', { name: '编辑连接器' })
+    expect(screen.getAllByRole('dialog')).toHaveLength(1)
+    expect(within(form).getByTestId('connector-form-name')).toHaveValue('工作邮箱')
+  })
 })

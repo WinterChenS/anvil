@@ -21,7 +21,7 @@ type Props = {
   onClose: () => void
   onSave?: (draft: ConnectorDraft) => Promise<void>
   onProbe?: () => void
-  onEdit?: (element: HTMLElement) => void
+  onEdit?: () => void
   onToggle?: () => void
   onDelete?: () => void
 }
@@ -269,7 +269,7 @@ export function LiveConnectorDialog({
                   type="button"
                   className="cx-btn"
                   data-testid="connector-edit"
-                  onClick={(event) => onEdit?.(event.currentTarget)}
+                  onClick={() => onEdit?.()}
                 >
                   {t('connectors.action.edit')}
                 </button>
