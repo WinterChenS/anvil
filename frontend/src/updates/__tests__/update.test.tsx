@@ -58,7 +58,7 @@ const newer: UpdateCheck = {
   },
   installable: true,
   reason: null,
-  releaseUrl: 'https://github.com/WinterChenS/my-agent-go/releases/latest',
+  releaseUrl: 'https://github.com/WinterChenS/anvil/releases/latest',
 }
 
 beforeEach(() => {
@@ -99,7 +99,7 @@ describe('app update', () => {
     expect(screen.queryByTestId('update-install')).toBeNull()
     await userEvent.click(download)
     expect(invokeHost).toHaveBeenCalledWith('open_external', {
-      url: 'https://github.com/WinterChenS/my-agent-go/releases/latest',
+      url: 'https://github.com/WinterChenS/anvil/releases/latest',
     })
   })
 

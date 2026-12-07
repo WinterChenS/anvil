@@ -28,7 +28,7 @@ use tauri_plugin_updater::UpdaterExt;
 pub const UPDATE_EVENT: &str = "anvil://app-update";
 
 /// Where a build that cannot replace itself can send the reader.
-pub const RELEASES_URL: &str = "https://github.com/WinterChenS/my-agent-go/releases/latest";
+pub const RELEASES_URL: &str = "https://github.com/WinterChenS/anvil/releases/latest";
 
 /// How often download progress reaches the page.
 ///
