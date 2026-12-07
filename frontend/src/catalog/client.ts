@@ -5,6 +5,7 @@
 // their honest empty state instead of inventing runtimes.
 
 import { invokeHost, isTauriHost } from '../host/tauri'
+import { BOT_AVATARS } from '../shell/avatars'
 
 export interface CatalogCapabilities {
   models: string
@@ -58,6 +59,8 @@ export interface CatalogModel {
 export interface CatalogAgent {
   id: string
   name: string
+  /** Built-in avatar id; `anvil` for the product, one of AGENT_AVATARS otherwise. */
+  avatar: string
   slug: string
   description: string
   runtimeId: string
@@ -88,6 +91,9 @@ export type CatalogAgentDraft = Omit<CatalogAgent, 'id' | 'isDefault' | 'updated
   id?: string
 }
 
+/** Built-in avatars an agent can pick. `anvil` is reserved for the product. */
+export const AGENT_AVATARS = BOT_AVATARS
+
 /** Tool names pi exposes; the page labels them with the prototype's copy. */
 export const BUILTIN_TOOLS = ['read', 'write', 'edit', 'bash', 'grep', 'find', 'ls'] as const
 
@@ -95,6 +101,7 @@ export const BUILTIN_TOOLS = ['read', 'write', 'edit', 'bash', 'grep', 'find', '
 export function blankAgentDraft(): CatalogAgentDraft {
   return {
     name: '',
+    avatar: 'bot-1',
     slug: '',
     description: '',
     runtimeId: '',
@@ -129,6 +136,7 @@ export function normalizeAgent(raw: CatalogAgent): CatalogAgent {
   return {
     id: raw.id,
     name: raw.name ?? '',
+    avatar: raw.avatar ?? base.avatar,
     slug: raw.slug ?? raw.id,
     description: raw.description ?? '',
     runtimeId: raw.runtimeId ?? '',

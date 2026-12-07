@@ -52,6 +52,8 @@ export interface RailLive {
     close: () => void
     action: (method: 'back' | 'forward' | 'reload') => void
     bounds: (rect: { x: number; y: number; w: number; h: number }) => void
+    /** Move the page by `dy` pixels, for a wheel the app received instead. */
+    scroll: (dy: number) => void
   }
   /** The address the pane holds, for the address bar. */
   browserUrl?: string
@@ -701,8 +703,41 @@ function LiveBrowser({
     }
   }, [browser, framed])
 
-  const openUrl = (raw: string) => {
-    const url = raw.trim()
+  // A wheel goes to whichever window holds focus, not to the one under the
+  // cursor. The app's composer usually holds it, so a wheel over the pane
+  // reached the app, found nothing to scroll, and the page stood still. Hand
+  // the gesture to the page instead. A page that already has focus swallows the
+  // wheel itself, so this listener never sees it and nothing moves twice.
+  useEffect(() => {
+    if (framed || !browser) return
+    const host = viewRef.current
+    if (!host) return
+    let pending = 0
+    let frame = 0
+    const flush = () => {
+      frame = 0
+      if (!pending) return
+      const dy = pending
+      pending = 0
+      browser.scroll(dy)
+    }
+    const onWheel = (event: WheelEvent) => {
+      // Pinch-zoom and horizontal pans belong to the page's own chrome.
+      if (event.ctrlKey || !event.deltaY) return
+      event.preventDefault()
+      const step =
+        event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? Math.round(window.innerHeight * 0.9) : 1
+      pending += event.deltaY * step
+      if (!frame) frame = requestAnimationFrame(flush)
+    }
+    host.addEventListener('wheel', onWheel, { passive: false })
+    return () => {
+      host.removeEventListener('wheel', onWheel)
+      if (frame) cancelAnimationFrame(frame)
+    }
+  }, [browser, framed])
+
+  const openUrl = (raw: string) => {    const url = raw.trim()
     if (!url || !browser) return
     setShowLocal(false)
     browser.open(url)
@@ -843,9 +878,12 @@ function RailResizer({ width, onResize }: { width: number; onResize: (width: num
   const [dragging, setDragging] = useState(false)
 
   const emit = (width: number) => {
-    // Wide enough for a spreadsheet, never wider than the conversation it is
-    // supposed to sit beside.
-    const max = Math.max(MIN_RAIL_WIDTH, Math.min(MAX_RAIL_WIDTH, Math.round(window.innerWidth * 0.7)))
+    // The pane may grow until the conversation beside it is down to a readable
+    // minimum. Older builds stopped at 760px (and 70% of the window), which
+    // felt like the drag was fighting the user on a wide monitor. Now the only
+    // limit is leaving the conversation a column to speak in.
+    const conversationMin = Math.max(MIN_CONVERSATION_WIDTH, Math.round(window.innerWidth * MIN_CONVERSATION_RATIO))
+    const max = Math.max(MIN_RAIL_WIDTH, window.innerWidth - conversationMin)
     onResize(Math.min(max, Math.max(MIN_RAIL_WIDTH, Math.round(width))))
   }
 
@@ -891,8 +929,10 @@ function RailResizer({ width, onResize }: { width: number; onResize: (width: num
 
 /** Narrowest a spreadsheet still reads in. */
 const MIN_RAIL_WIDTH = 300
-/** Widest the pane may grow; the conversation still needs room to talk. */
-const MAX_RAIL_WIDTH = 760
+/** The conversation keeps at least this much room, so the pane cannot swallow it. */
+const MIN_CONVERSATION_WIDTH = 360
+/** ...and at least this share of the window on very wide monitors. */
+const MIN_CONVERSATION_RATIO = 0.18
 /** One arrow-key press. */
 const KEY_STEP = 24
 /**

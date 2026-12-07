@@ -7,7 +7,7 @@ import { isTauriHost } from '../host/tauri'
 import { subscribeUpdates, updateSnapshot } from '../updates/store'
 import { useI18n } from '../i18n/LanguageProvider'
 import Icon from './Icon'
-import { PRIMARY_ROUTES } from './routes'
+import { PRIMARY_ROUTES, routeIcon } from './routes'
 import ToolsMenu from './ToolsMenu'
 import { SHELL_SAMPLE_FIXTURE, useShellSample } from './sampleNavigation'
 
@@ -63,8 +63,9 @@ export default function Sidebar({
       </Link>
 
       {/* Search lives here now that the topbar is gone. It keeps the nav row's
-          shape so it reads as part of the sidebar rather than a floating icon,
-          and the shortcut is the fast path for anyone who never clicks it. */}
+          shape so it reads as part of the sidebar rather than a floating icon.
+          Ctrl/Cmd+K still opens it from anywhere; the hint is deliberately not
+          drawn — it crowded the row and read as chrome next to the nav items. */}
       <button
         type="button"
         id="sidebar-search"
@@ -75,7 +76,6 @@ export default function Sidebar({
       >
         <Icon name="search" size={15} />
         <span>{t('topbar.search')}</span>
-        <kbd className="nav-kbd">{navigator.platform.toLowerCase().includes('mac') ? '⌘K' : 'Ctrl K'}</kbd>
       </button>
 
       <div className="nav-group">
@@ -94,7 +94,7 @@ export default function Sidebar({
               data-route-path={route.path}
               data-group={route.group}
             >
-              <Icon name={route.id} size={15} />
+              <Icon name={routeIcon(route)} size={15} />
               <span>{t(route.navKey)}</span>
               {count === null ? null : (
                 <span className="nav-count" data-testid="nav-count-chat">

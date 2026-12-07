@@ -1,4 +1,4 @@
-import { useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { useI18n } from '../../i18n/LanguageProvider'
 import type { MessageKey } from '../../i18n/catalogue'
 import Icon from '../../shell/Icon'
@@ -39,6 +39,18 @@ export default function SkillsPage() {
   const [building, setBuilding] = useState(false)
   const [busy, setBusy] = useState(false)
   const dialogTrigger = useRef<HTMLElement | null>(null)
+
+  // A skill the agent installs while this page is open lands on disk with no
+  // event of its own. The catalog's shared poll runs every five minutes, which
+  // is right for a background window and too slow for "install it, then look".
+  useEffect(() => {
+    if (sample || catalog.status !== 'ready') return
+    const tick = () => {
+      if (!document.hidden) void catalog.syncInventory()
+    }
+    const timer = window.setInterval(tick, 15_000)
+    return () => window.clearInterval(timer)
+  }, [sample, catalog.status, catalog.syncInventory])
 
   const records = sample ? (tab === 'installed' ? installedSkills : tab === 'market' ? marketSkills : draftSkills) : []
   const normalized = query.trim().toLowerCase()

@@ -359,6 +359,11 @@ pub const DEFAULT_TOOLS: [&str; 8] = [
 pub struct AgentRecord {
     pub id: String,
     pub name: String,
+    /// Built-in avatar id shown beside this agent's name: `anvil` for the
+    /// product, `bot-1`…`bot-6` for the bundled bot portraits. Empty falls back
+    /// to the first letter of the name for old rows.
+    #[serde(default)]
+    pub avatar: String,
     /// Stable identifier the user types; unique across agents.
     pub slug: String,
     pub description: String,
@@ -405,6 +410,7 @@ impl AgentRecord {
         Self {
             id: String::new(),
             name: String::new(),
+            avatar: "bot-1".to_string(),
             slug: String::new(),
             description: String::new(),
             runtime_id: String::new(),
@@ -488,6 +494,8 @@ impl AgentRecord {
 pub struct AgentDraft {
     pub id: Option<String>,
     pub name: String,
+    #[serde(default)]
+    pub avatar: String,
     pub slug: String,
     pub description: String,
     pub runtime_id: String,

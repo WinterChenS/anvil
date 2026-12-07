@@ -6,7 +6,7 @@
 // silently: an iframe that is never rendered, or a `bounds` report that still
 // fires and ends up moving a native view that does not exist.
 
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { RailView } from '../../../chat/client'
@@ -46,7 +46,7 @@ function renderPane(url: string, bounds = vi.fn()) {
     view: emptyView(),
     running: false,
     browserUrl: url,
-    browser: { open: vi.fn(), close: vi.fn(), action: vi.fn(), bounds },
+    browser: { open: vi.fn(), close: vi.fn(), action: vi.fn(), bounds, scroll: vi.fn() },
     onTurn: () => undefined,
   }
   render(
@@ -83,6 +83,41 @@ describe('chat pane browser', () => {
     expect(screen.getByTestId('chat-browser-reload')).toBeInTheDocument()
     // The pane reports where it is, timestamp and size included.
     expect(bounds).toHaveBeenCalled()
+  })
+
+  it('hands a wheel the app received to the page, once, on the next frame', async () => {
+    const scroll = vi.fn()
+    const bounds = vi.fn()
+    const live = {
+      view: emptyView(),
+      running: false,
+      browserUrl: 'https://example.com/report',
+      browser: { open: vi.fn(), close: vi.fn(), action: vi.fn(), bounds, scroll },
+      onTurn: () => undefined,
+    } as unknown as RailLive
+    render(
+      <LanguageProvider environment={environment}>
+        <ChatRail
+          sample={false}
+          live={live}
+          open
+          tab="browser"
+          onTab={() => undefined}
+          onClose={() => undefined}
+          onNotice={() => undefined}
+          onResize={() => undefined}
+          width={420}
+        />
+      </LanguageProvider>,
+    )
+
+    const pane = screen.getByTestId('chat-browser-view')
+    // Two notches before the next frame are one scroll: a wheel that lands on
+    // the app must not become a burst of IPC round trips.
+    pane.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true, cancelable: true }))
+    pane.dispatchEvent(new WheelEvent('wheel', { deltaY: 60, bubbles: true, cancelable: true }))
+    await waitFor(() => expect(scroll).toHaveBeenCalledTimes(1))
+    expect(scroll).toHaveBeenCalledWith(180)
   })
 
   it('embeds the page in a frame when the host cannot place a view', async () => {

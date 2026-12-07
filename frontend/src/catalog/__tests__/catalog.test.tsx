@@ -554,7 +554,7 @@ describe("pi's subagent extension on the runtime page", () => {
       expect(within(row).getByTestId('catalog-subagent-state')).toHaveTextContent('已安装'),
     )
     expect(within(row).queryByTestId('catalog-subagent-install')).toBeNull()
-    expect(row).toHaveTextContent('4 个 agent、3 个工作流')
+    expect(row).toHaveTextContent('4 个 bot、3 个工作流')
     expect(notices).toContain('已安装 subagent 扩展（4 个可用子代理）。')
   })
 

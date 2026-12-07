@@ -12,6 +12,7 @@ import { useNavigate } from 'react-router-dom'
 import { useI18n } from '../../i18n/LanguageProvider'
 import type { MessageKey } from '../../i18n/catalogue'
 import {
+  AGENT_AVATARS,
   agentToDraft,
   blankAgentDraft,
   deleteCatalogAgent,
@@ -30,6 +31,7 @@ import {
 } from '../../catalog/client'
 import { useCatalog } from '../../catalog/useCatalog'
 import Icon from '../../shell/Icon'
+import AgentAvatar from '../../shell/AgentAvatar'
 import { ROUTES_BY_ID } from '../../shell/routes'
 import './agents.css'
 
@@ -463,7 +465,7 @@ export default function AgentsLive() {
             {draft ? (
               <>
                 <div className="agents-hero">
-                  <span className="agents-badge agents-hero-badge">{draft.name.slice(0, 1) || 'A'}</span>
+                  <span className="agents-badge agents-hero-badge"><AgentAvatar avatar={draft.avatar || 'bot-1'} name={draft.name} size={18} /></span>
                   <div className="agents-hero-main">
                     <h2>{draft.name || t('agents.live.new')}</h2>
                     <p>{draft.description || t('agents.form.description')}</p>
@@ -588,7 +590,7 @@ function AgentRow({
       aria-pressed={active}
       onClick={onSelect}
     >
-      <span className={`agents-badge${agent.enabled ? ' is-ready' : ''}`}>{agent.name.slice(0, 1) || 'A'}</span>
+      <span className={`agents-badge${agent.enabled ? ' is-ready' : ''}`}><AgentAvatar avatar={agent.avatar || 'bot-1'} name={agent.name} size={15} /></span>
       <span className="agents-item-main">
         <span className="agents-item-name">
           {agent.name}
@@ -638,6 +640,25 @@ function BasicPanel({
             onChange={(event) => patch({ slug: event.target.value })}
           />
         </label>
+        <div className="agents-field agents-field-wide" data-testid="agent-field-avatar">
+          <span>{t('agents.form.avatar')}</span>
+          <div className="agents-avatar-picker">
+            {AGENT_AVATARS.map((id) => (
+              <button
+                type="button"
+                key={id}
+                className={`agents-avatar-option${(draft.avatar || 'bot-1') === id ? ' is-active' : ''}`}
+                aria-label={t(`agents.avatar.${id}` as MessageKey)}
+                title={t(`agents.avatar.${id}` as MessageKey)}
+                aria-pressed={(draft.avatar || 'bot-1') === id}
+                onClick={() => patch({ avatar: id })}
+              >
+                <AgentAvatar avatar={id} name={id} size={32} />
+              </button>
+            ))}
+          </div>
+          <small className="agents-hint">{t('agents.form.avatarHint')}</small>
+        </div>
       </div>
       <label className="agents-field">
         <span>{t('agents.form.description')}</span>

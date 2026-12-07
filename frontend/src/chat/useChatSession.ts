@@ -92,6 +92,7 @@ export interface ModelChoice {
 export interface AgentChoice {
   id: string
   name: string
+  avatar: string
   /** Stable identifier the user typed; this is what a session row remembers. */
   slug: string
   runtimeId: string
@@ -268,6 +269,7 @@ function toAgentChoices(agents: CatalogAgent[] | undefined): AgentChoice[] {
   return (agents ?? []).map((agent) => ({
     id: agent.id,
     name: agent.name,
+    avatar: agent.avatar,
     slug: agent.slug,
     runtimeId: agent.runtimeId,
     modelId: agent.modelId,

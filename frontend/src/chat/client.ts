@@ -628,6 +628,17 @@ export function browserAction(method: 'back' | 'forward' | 'reload'): Promise<vo
   return hostCall<void>('browser_action', { method })
 }
 
+/**
+ * Scroll the pane's page by `dy` CSS pixels.
+ *
+ * A wheel goes to the focused window, not the one under the cursor, so a pane
+ * whose page never took focus has to forward the gesture. See `browser_scroll`
+ * on the host.
+ */
+export function browserScroll(dy: number): Promise<void> {
+  return hostCall<void>('browser_scroll', { dy })
+}
+
 // ---- observability / audit -------------------------------------------------
 
 /** One day's token totals, straight from `usage` events in the ledger. */

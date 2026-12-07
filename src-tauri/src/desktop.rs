@@ -124,6 +124,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::browser::browser_close,
             crate::browser::browser_status,
             crate::browser::browser_action,
+            crate::browser::browser_scroll,
             crate::session::session_pin,
             crate::session::session_archive,
             crate::session::session_delete,
@@ -175,6 +176,22 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::skills::skill_remove
         ])
         .setup(|app| {
+            // History rows used to inherit the persona's name, so one agent's
+            // chats all read the same. Rename them after their opening question
+            // before the first paint, or the sidebar shows the old list again.
+            match crate::session::repair_persona_titles(&app.state::<SessionState>()) {
+                Ok(0) => {}
+                Ok(count) => app
+                    .state::<HostState>()
+                    .config
+                    .log
+                    .info(&format!("titles: renamed {count} persona-named chat(s)")),
+                Err(error) => app
+                    .state::<HostState>()
+                    .config
+                    .log
+                    .info(&format!("titles: {error}")),
+            }
             create_main_window(app)?;
             start_bundled_runtime(app);
             // A provider sign-in waits on a browser, not on the window. Closing
@@ -259,6 +276,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .run(|handle, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 handle.state::<HostState>().stop();
+                // A running turn owns a pi `node.exe` under the data directory;
+                // leave it alive and the next installer cannot overwrite the
+                // runtime ("Error opening file for writing"). Ask every session
+                // to stop before the process goes away.
+                handle.state::<SessionState>().shutdown();
             }
         });
 

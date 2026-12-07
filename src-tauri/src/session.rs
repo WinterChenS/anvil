@@ -483,6 +483,29 @@ impl SessionState {
             .unwrap_or(false))
     }
 
+    /// Ask every in-flight run to stop, cooperatively.
+    ///
+    /// Called on `RunEvent::Exit`. This must not call `ensure()`: shutdown can
+    /// happen before the service ever opened (a window closed on the welcome
+    /// screen), and forcing a SQLite open during teardown only adds a path that
+    /// can panic. A not-yet-initialised `cancels` slot simply means nothing was
+    /// running to stop.
+    pub fn shutdown(&self) {
+        let count = self
+            .cancels
+            .lock()
+            .map(|guard| {
+                guard
+                    .as_ref()
+                    .map(|cancels| cancels.cancel_all())
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        if count > 0 {
+            eprintln!("anvil: session: asked {count} running run(s) to stop");
+        }
+    }
+
     /// Directories the catalog currently lists as skill roots.
     ///
     /// A missing or not-yet-scanned catalog simply yields no roots: the chat
@@ -721,7 +744,24 @@ cron 为五段式：分 时 日 月 周（例：`0 9 * * 1-5` 工作日 9:00，`
   node ~/.anvil/bin/anvil-memory.mjs list
   node ~/.anvil/bin/anvil-memory.mjs forget '{"id":"mem-…"}'
 
-kind 取 preference（偏好）/ fact（事实）/ constraint（约束）/ workflow（习惯）。只记用户明确要求保留的内容，一条一句话；不要自己推测着往里写，也不要替用户记录聊天里顺口提到的琐事。写进记忆库的东西会出现在「设置 → 记忆」，并且从下一轮开始每轮都会带上。用户说「忘掉…」时先 list 找到 id 再 forget，不要凭记忆猜 id。"##;
+kind 取 preference（偏好）/ fact（事实）/ constraint（约束）/ workflow（习惯）。只记用户明确要求保留的内容，一条一句话；不要自己推测着往里写，也不要替用户记录聊天里顺口提到的琐事。写进记忆库的东西会出现在「设置 → 记忆」，并且从下一轮开始每轮都会带上。用户说「忘掉…」时先 list 找到 id 再 forget，不要凭记忆猜 id。
+
+## 技能（Skills）
+
+用户说「帮我安装 / 新建一个技能」时，文件必须落在应用读取的那个目录，否则「技能」页看不到：
+
+  <ANVIL_SKILL_ROOT>/<小写短横线名>/SKILL.md
+
+目录由环境变量 `ANVIL_SKILL_ROOT` 给出（bash 里是 `$ANVIL_SKILL_ROOT`，PowerShell 里是 `$env:ANVIL_SKILL_ROOT`；默认 `C:\Users\<用户>\.anvil\skill`）。每个技能一个文件夹，`SKILL.md` 开头必须是 YAML frontmatter：
+
+  ---
+  name: pdf-report
+  description: 把数据整理成带图表的 PDF 报告
+  ---
+
+name 只能是小写字母、数字和连字符，且与文件夹同名。用户给的是压缩包或仓库时，解压 / 克隆后把含 `SKILL.md` 的那一层复制到 `<ANVIL_SKILL_ROOT>/<name>/`，不要多套一层目录。
+
+不要写到 `~/.pi/skills`、项目的 `.pi/skills` 或 `.claude/skills`：那些位置不会出现在「技能」页，模型也未必读得到。写完告诉用户技能名和落盘路径，列表会在用户打开「技能」页时刷新。"##;
 
 /// Append the app's own instructions after whatever the persona says.
 ///
@@ -804,9 +844,11 @@ fn spec_for_agent(
         runtime_id: agent.runtime_id,
         model: agent.model_id,
         cwd,
-        title: title
-            .filter(|value| !value.trim().is_empty())
-            .or(Some(agent.name)),
+        // The agent's name is not the conversation's name. A history row is
+        // named after the question that opened it, exactly like a chat started
+        // from the model picker; naming it after the persona made every row of
+        // the same agent look identical in the sidebar.
+        title,
         native_id: None,
         agent_id: agent.slug,
         thinking: agent.thinking,
@@ -818,10 +860,60 @@ fn spec_for_agent(
     }
 }
 
+/// Name conversations that older builds titled after their persona.
+///
+/// A history row used to inherit the agent's name, so one agent's chats were
+/// indistinguishable in the sidebar. This renames those rows after the question
+/// that opened them. Only rows whose title still equals the *current* name of
+/// the agent they are bound to are touched, and only when the user actually said
+/// something — a title typed by hand is not the fingerprint this looks for.
+///
+/// Runs once per launch, before the window loads: it is idempotent, and after
+/// the first pass no row matches any more.
+pub fn repair_persona_titles(session: &SessionState) -> Result<usize, String> {
+    let catalog = anvil_catalog::Store::open(session.catalog_database()).map_err(|error| {
+        format!(
+            "titles: open catalog {}: {error}",
+            session.catalog_database().display()
+        )
+    })?;
+    let agents = catalog
+        .agents()
+        .map_err(|error| format!("titles: read agents: {error}"))?;
+    let mut ledger = anvil_session::Store::open(session.database()).map_err(|error| {
+        format!("titles: open ledger {}: {error}", session.database().display())
+    })?;
+    let now = anvil_session::clock::rfc3339(anvil_session::clock::unix_now());
+    let mut renamed = 0;
+    for agent in agents {
+        let name = agent.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let rows = ledger
+            .sessions_titled(name)
+            .map_err(|error| error.to_wire().to_string())?;
+        for (id, bound, prompt) in rows {
+            // Same words, different agent: the title was not this persona's.
+            if bound != agent.slug || prompt.trim().is_empty() {
+                continue;
+            }
+            let title = anvil_session::service::title_from_prompt(&prompt);
+            if title.trim().is_empty() || title == name {
+                continue;
+            }
+            ledger
+                .rename_session(&id, &title, &now)
+                .map_err(|error| error.to_wire().to_string())?;
+            renamed += 1;
+        }
+    }
+    Ok(renamed)
+}
+
 /// Run records of one agent, read from the ledger (never sample data).
 #[tauri::command]
-pub async fn agent_runs(
-    state: State<'_, SessionState>,
+pub async fn agent_runs(    state: State<'_, SessionState>,
     agent_id: String,
     slug: Option<String>,
     limit: Option<usize>,
@@ -1243,7 +1335,8 @@ mod tests {
             "## 子 agent（委派）\n\n- `scout` — Fast recon\n",
         );
         assert_eq!(spec.agent_id, "migration-engineer");
-        assert_eq!(spec.title.as_deref(), Some("迁移工程师"));
+        // No title: the ledger names the conversation after its first prompt.
+        assert_eq!(spec.title, None);
         assert_eq!(spec.thinking, "high");
         assert_eq!(spec.system_prompt, "你是迁移工程师");
         // The persona's digest stays first; the roster and then the app's own

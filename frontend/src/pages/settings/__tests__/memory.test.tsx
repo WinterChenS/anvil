@@ -124,7 +124,7 @@ describe('设置 → 记忆', () => {
     await waitFor(() => expect(within(panel).getAllByTestId('memory-row')).toHaveLength(2))
     expect(within(panel).getByTestId('memory-tab-user')).toHaveTextContent('长期记忆 2')
     expect(within(panel).getByTestId('memory-tab-session')).toHaveTextContent('会话记忆 1')
-    expect(panel).toHaveTextContent('每轮都会带给 Agent')
+    expect(panel).toHaveTextContent('每轮都会带给 Bot')
 
     // The session row is a record, not an input: switching tabs shows it, and
     // the compose box only exists on the long-term tab.

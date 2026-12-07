@@ -213,7 +213,12 @@ function installHost(responses: Record<string, unknown>) {
     invoke: async (command: string, args?: Record<string, unknown>) => {
       calls.push({ command, args })
       if (command === 'catalog_snapshot') return emptyCatalog
-      if (command in responses) return responses[command]
+      if (command in responses) {
+        const response = responses[command]
+        // A function stands for work that is still in flight: the caller can
+        // hold the promise and assert what the page shows meanwhile.
+        return typeof response === 'function' ? await (response as () => unknown)() : response
+      }
       return null
     },
   }
@@ -272,6 +277,33 @@ describe('schedules read the ledger and write through the host', () => {
     await waitFor(() =>
       expect(calls.filter((call) => call.command === 'session_list').length).toBeGreaterThan(listsBefore),
     )
+  })
+
+  it('shows a spinner, not just a dead button, while a run is in flight', async () => {
+    const user = userEvent.setup()
+    let finishRun: (report: unknown) => void = () => undefined
+    const running = new Promise((resolve) => {
+      finishRun = resolve
+    })
+    installHost({
+      schedule_overview: scheduleView,
+      schedule_run_now: () => running,
+      session_list: { sessions: [], projects: [], nextCursor: null },
+      session_projects: [],
+    })
+    renderAt('/schedules')
+    await waitFor(() => expect(screen.getAllByTestId('schedule-row')).toHaveLength(1))
+    await user.click(screen.getByRole('button', { name: '立即运行' }))
+
+    // The host has not answered yet: the button must say it is working, not
+    // merely refuse clicks with a dimmed label.
+    const busy = await screen.findByRole('button', { name: '运行中…' })
+    expect(busy).toBeDisabled()
+    expect(busy).toHaveAttribute('aria-busy', 'true')
+    expect(busy.querySelector('.sc-spinner')).not.toBeNull()
+
+    finishRun({ sessionId: 'sess-9', runId: 'run-9', status: 'success', error: null })
+    await waitFor(() => expect(screen.getByRole('button', { name: '立即运行' })).toBeEnabled())
   })
 })
 

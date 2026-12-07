@@ -172,7 +172,7 @@ describe('the workbench renders real ledger data', () => {
     expect(cell).toHaveAttribute('data-level', '2')
     await user.hover(cell)
     const tooltip = screen.getByRole('tooltip')
-    expect(tooltip.textContent).toContain('完成 5 次 Agent 工作')
+    expect(tooltip.textContent).toContain('完成 5 次 Bot 工作')
     expect(tooltip.textContent).toContain('完成回合 2 · 工具执行 3')
     await user.unhover(cell)
     expect(screen.queryByRole('tooltip')).toBeNull()
@@ -183,7 +183,7 @@ describe('the workbench renders real ledger data', () => {
     const user = userEvent.setup()
     renderAt()
     await waitFor(() => expect(calls.some((call) => call.command === 'workbench_overview')).toBe(true))
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Agent 工作活跃度' }), '12')
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Bot 工作活跃度' }), '12')
     await waitFor(() =>
       expect(calls.some((call) => call.command === 'workbench_overview' && call.args?.weeks === 12)).toBe(true),
     )
@@ -210,7 +210,7 @@ describe('the workbench renders real ledger data', () => {
     installHost()
     renderAt()
     await waitFor(() => expect(screen.getByTestId('workbench-page').getAttribute('data-workbench-mode')).toBe('live'))
-    expect(screen.getByText('还没有定时任务；也可以直接让 Agent 用一句话创建')).toBeInTheDocument()
+    expect(screen.getByText('还没有定时任务；也可以直接让 Bot 用一句话创建')).toBeInTheDocument()
     expect(screen.getByText('未接入')).toBeInTheDocument()
     expect(screen.getByText('未配置')).toBeInTheDocument()
     expect(screen.getByText('pi 1.5.0 · 1/2 可用')).toBeInTheDocument()
@@ -251,7 +251,7 @@ describe('the workbench renders real ledger data', () => {
     await waitFor(() => expect(screen.getByTestId('workbench-page').getAttribute('data-workbench-mode')).toBe('live'))
     expect(screen.getByText('还没有会话，新建一个开始')).toBeInTheDocument()
     expect(screen.getByText('最近的会话还没有写出文件')).toBeInTheDocument()
-    expect(screen.getByText('尚未配置 Agent')).toBeInTheDocument()
+    expect(screen.getByText('尚未配置 Bot')).toBeInTheDocument()
     expect(screen.queryByText('迁移工程师')).toBeNull()
   })
 

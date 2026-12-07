@@ -83,13 +83,6 @@
   color: var(--border-strong);
 }
 
-.chat-project-mark {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  color: var(--fg-2);
-}
-
 .chat-head-actions {
   display: flex;
   align-items: center;
@@ -280,7 +273,10 @@ button.chat-badge:hover {
   min-height: 0;
   overflow-x: hidden;
   overflow-y: auto;
-  padding: var(--space-11) 0 var(--space-4);
+  /* The bottom pad is the last line's breathing room: at the old 16px the
+     final card sat flush against the composer and looked clipped even when the
+     scroller was already at its end. */
+  padding: var(--space-11) 0 var(--space-8);
 }
 
 .chat-thread-inner {
@@ -494,13 +490,16 @@ button.chat-badge:hover {
 .chat-agent-badge {
   display: grid;
   place-items: center;
-  width: 22px;
-  height: 22px;
+  /* A portrait needs room to be a face: at 22px the six bot avatars all read
+     as coloured noise, which is why the header grew. The letter fallback keeps
+     the same optical size because its font scales with the tile. */
+  width: 30px;
+  height: 30px;
   flex: none;
   border-radius: var(--r-sm);
   background: var(--fg);
   color: var(--bg);
-  font-size: var(--text-2xs);
+  font-size: var(--text-sm);
   font-weight: 650;
 }
 
@@ -1291,13 +1290,61 @@ button.chat-badge:hover {
 
 /* A message the reader sent into a running turn. */
 .chat-steer-note {
+  position: relative;
   align-self: flex-end;
   max-width: 78%;
   margin: var(--space-4) 0;
   padding: var(--space-3) var(--space-5);
-  border: 1px dashed color-mix(in oklab, var(--accent) 45%, var(--border));
+  border: 1px solid color-mix(in oklab, var(--accent) 45%, var(--border));
   border-radius: var(--r-md);
   background: color-mix(in oklab, var(--accent) 7%, var(--surface));
+  transition:
+    border-color var(--motion-slow, 240ms) var(--ease-standard, ease),
+    background var(--motion-slow, 240ms) var(--ease-standard, ease);
+}
+
+/* The dashed outline the page already had, but travelling: four 1px lines of
+   dashes whose background position slides along the edge. It is a pseudo
+   element so neither the border width nor the text metrics change when the
+   turn picks the message up; only its opacity crossfades. */
+.chat-steer-note::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  pointer-events: none;
+  background:
+    repeating-linear-gradient(90deg, var(--accent) 0 6px, transparent 6px 12px) 0 0 / 100% 1px no-repeat,
+    repeating-linear-gradient(90deg, var(--accent) 0 6px, transparent 6px 12px) 0 100% / 100% 1px no-repeat,
+    repeating-linear-gradient(0deg, var(--accent) 0 6px, transparent 6px 12px) 0 0 / 1px 100% no-repeat,
+    repeating-linear-gradient(0deg, var(--accent) 0 6px, transparent 6px 12px) 100% 0 / 1px 100% no-repeat;
+  opacity: 0;
+  transition: opacity var(--motion-slow, 240ms) var(--ease-standard, ease);
+}
+
+.chat-steer-note[data-state='waiting'] {
+  border-color: transparent;
+  background: color-mix(in oklab, var(--accent) 5%, var(--surface));
+}
+
+.chat-steer-note[data-state='waiting']::after {
+  opacity: 1;
+  animation: chat-steer-march 1.1s linear infinite;
+}
+
+@keyframes chat-steer-march {
+  from {
+    background-position: 0 0, 0 100%, 0 0, 100% 0;
+  }
+  to {
+    background-position: 12px 0, -12px 100%, 0 12px, 100% -12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-steer-note[data-state='waiting']::after {
+    animation: none;
+  }
 }
 
 .chat-steer-note span {
@@ -2788,10 +2835,19 @@ button.chat-badge:hover {
   gap: 2px;
 }
 .chat-menu-option-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
   overflow: hidden;
   color: inherit;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* The avatar sits in a menu row, so it must not inherit the badge's contrast:
+   it is a small tile on the menu's own surface. */
+.chat-menu-option-avatar {
+  color: var(--fg-2);
+  background: var(--surface-3);
 }
 .chat-menu-option-detail {
   overflow: hidden;

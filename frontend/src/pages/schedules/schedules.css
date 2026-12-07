@@ -83,6 +83,37 @@
   font-size: var(--text-xs-plus);
 }
 
+/* A run in flight. The button is disabled while the host works, but it must
+   still say *why* it ignores clicks: a dimmed "Run now" reads as broken. */
+.sc-btn[aria-busy='true'] {
+  opacity: 1;
+  color: var(--fg-2);
+  cursor: progress;
+}
+
+.sc-spinner {
+  width: 11px;
+  height: 11px;
+  flex: none;
+  border: 1.6px solid color-mix(in oklab, currentColor 28%, transparent);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: sc-spin 720ms linear infinite;
+}
+
+@keyframes sc-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Motion-sensitive readers still get the state, just without the whirr. */
+@media (prefers-reduced-motion: reduce) {
+  .sc-spinner {
+    animation-duration: 2.4s;
+  }
+}
+
 .sc-btn-ghost {
   border-color: transparent;
   background: transparent;

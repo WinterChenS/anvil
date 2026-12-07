@@ -100,6 +100,40 @@ impl PiAdapter {
         }
     }
 
+    /// Every directory that may hold this runtime's skills.
+    ///
+    /// The registered root is what Anvil writes to (`<dataDir>/skill` for the
+    /// bundled runtime). pi's own default is `<agentDir>/skills`, and an agent
+    /// asked to "install a skill" writes there unless it was told otherwise —
+    /// that mismatch is why an installed skill could exist on disk and still be
+    /// missing from the skills page.
+    ///
+    /// Only directories this runtime actually reads are listed. The system pi's
+    /// own folders are deliberately absent: under the bundled runtime
+    /// `PI_CODING_AGENT_DIR` moves pi away from them, and scanning them anyway
+    /// listed the same openspec skills twice.
+    fn skill_roots(&self, home: &Path, runtime_id: &str) -> Vec<skills::SkillRoot> {
+        let paths = [
+            self.skills_root_for(home),
+            self.agent_dir(home).join("skills"),
+        ];
+
+        let mut seen: Vec<String> = Vec::new();
+        let mut roots = Vec::new();
+        for path in paths {
+            let key = std::fs::canonicalize(&path)
+                .unwrap_or_else(|_| path.clone())
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            roots.push(skills::SkillRoot::new(runtime_id, "pi", path));
+        }
+        roots
+    }
+
     fn models_file(agent_dir: &Path) -> PathBuf {
         agent_dir.join("models.json")
     }
@@ -430,11 +464,7 @@ impl RuntimeAdapter for PiAdapter {
         match kind {
             InventoryKind::Models => Some(Self::read_models(&agent_dir).map(Inventory::Models)),
             InventoryKind::Skills => {
-                let roots = [skills::SkillRoot::new(
-                    &registration.runtime_id,
-                    "pi",
-                    self.skills_root_for(&context.home),
-                )];
+                let roots = self.skill_roots(&context.home, &registration.runtime_id);
                 Some(skills::scan(&roots, &crate::clock::now_rfc3339()).map(Inventory::Skills))
             }
             InventoryKind::Mcp => Some(Self::read_mcp(&agent_dir).map(Inventory::Mcp)),
@@ -502,6 +532,39 @@ mod tests {
     use crate::runtime::adapter::RuntimeAdapter;
     use std::fs;
     use std::path::PathBuf;
+
+    /// A skill installed by the agent itself lands in pi's own directory, not
+    /// in the one Anvil writes to. Both have to be scanned, or "installed" and
+    /// "visible" disagree.
+    #[test]
+    fn both_pi_skill_locations_are_scanned() {
+        let home = scratch("skill-roots");
+        fs::create_dir_all(&home).expect("home");
+        let adapter = PiAdapter::system();
+        let roots = adapter.skill_roots(&home, "pi");
+        let paths: Vec<String> = roots
+            .iter()
+            .map(|root| root.path.to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert!(
+            paths.iter().any(|path| path.ends_with("/.pi/skills")),
+            "the registered system root: {paths:?}"
+        );
+        // pi's own default follows PI_CODING_AGENT_DIR, so compare against the
+        // directory this adapter resolved instead of a hard-coded spelling.
+        let own = adapter
+            .agent_dir(&home)
+            .join("skills")
+            .to_string_lossy()
+            .replace('\\', "/");
+        assert!(
+            paths.iter().any(|path| path == &own),
+            "pi's own default root {own}: {paths:?}"
+        );
+        let unique: std::collections::HashSet<&String> = paths.iter().collect();
+        assert_eq!(unique.len(), paths.len(), "no root is scanned twice: {paths:?}");
+        let _ = fs::remove_dir_all(&home);
+    }
 
     /// The tests run the system adapter, whose agent directory is
     /// `<home>/.pi/agent`.

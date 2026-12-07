@@ -28,7 +28,7 @@ const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
 const expected = [
   ['index.html', '/', '工作台', 'launcher-overview'],
   ['chat.html', '/chat', '对话', 'screen'],
-  ['agents.html', '/agents', 'Agent', 'screen'],
+  ['agents.html', '/agents', 'Bot', 'screen'],
   ['library.html', '/library', '资源库', 'screen'],
   ['skills.html', '/skills', 'Skill', 'screen'],
   ['mcp.html', '/mcp', 'MCP', 'screen'],
@@ -80,7 +80,7 @@ describe('shell routes', () => {
   })
 
   it('keeps the prototype navigation grouping', () => {
-    expect(PRIMARY_ROUTES.map((route) => route.navLabel)).toEqual(['工作台', '对话', 'Agent'])
+    expect(PRIMARY_ROUTES.map((route) => route.navLabel)).toEqual(['工作台', '对话', 'Bot'])
     expect(TOOL_ROUTES.map((route) => route.navLabel)).toEqual([
       '资源库',
       'Skill',

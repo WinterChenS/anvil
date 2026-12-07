@@ -140,6 +140,22 @@ export function ConversationMinimap({
     }
   }, [containerRef, signature])
 
+  // The rail floats over the transcript's right edge, scrollbar gutter included.
+  // A wheel that lands there has to move the conversation: without this the
+  // edge is a dead zone, and a long answer reads as "it will not scroll".
+  useEffect(() => {
+    const rail = listRef.current
+    const scroller = containerRef.current
+    if (!rail || !scroller) return
+    const onWheel = (event: WheelEvent) => {
+      if (event.deltaY === 0) return
+      scroller.scrollTop += event.deltaY
+      event.preventDefault()
+    }
+    rail.addEventListener('wheel', onWheel, { passive: false })
+    return () => rail.removeEventListener('wheel', onWheel)
+  }, [containerRef, signature])
+
   if (count < MIN_TURNS) return null
 
   // Geometry. `slot` is the vertical pitch; bars never re-flow when one of

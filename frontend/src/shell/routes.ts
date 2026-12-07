@@ -41,6 +41,31 @@ export const SHELL_ROUTES: readonly ShellRoute[] = data.screens as ShellRoute[]
 export const PRIMARY_ROUTES = SHELL_ROUTES.filter((route) => route.group === 'primary')
 export const TOOL_ROUTES = SHELL_ROUTES.filter((route) => route.group === 'tools')
 
+/**
+ * The glyph each section wears in the sidebar.
+ *
+ * Route ids are file/URL names (`workbench`, `mcp`), not icon names, so asking
+ * `Icon` for one by id fell through to its default and gave five sections the
+ * same grid. This map is the one place that decides the picture, and a new
+ * route that forgets to appear here still gets a distinct-enough fallback.
+ */
+export const ROUTE_ICONS: Record<string, string> = {
+  workbench: 'grid',
+  chat: 'message',
+  agents: 'bot',
+  library: 'folder',
+  skills: 'puzzle',
+  mcp: 'plug',
+  connectors: 'link',
+  schedules: 'clock',
+  settings: 'settings',
+}
+
+/** The icon for a route, never the same guess for every unlisted id. */
+export function routeIcon(route: { id: string }): string {
+  return ROUTE_ICONS[route.id] ?? 'grid'
+}
+
 export const WORKBENCH_ROUTE = SHELL_ROUTES[0]
 
 export const ROUTES_BY_PATH = new Map(SHELL_ROUTES.map((route) => [route.path, route]))

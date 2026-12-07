@@ -24,7 +24,7 @@ use crate::model::{
     RuntimeStatus, SkillRecord, SyncOutcome, ToolRecord,
 };
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// Id of the agent derived from the catalog's default model. It has no row: the
 /// service synthesises it, so it can never point at a model that is gone.
@@ -126,6 +126,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS agents (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
+                avatar TEXT NOT NULL DEFAULT 'bot-1',
                 runtime_id TEXT NOT NULL,
                 model_id TEXT NOT NULL,
                 is_default INTEGER NOT NULL DEFAULT 0,
@@ -215,6 +216,7 @@ impl Store {
         // column is added here so a catalog written by an older build opens with
         // the defaults the page shows, not with a failed read.
         for (column, ddl) in [
+            ("avatar", "TEXT NOT NULL DEFAULT 'bot-1'"),
             ("slug", "TEXT NOT NULL DEFAULT ''"),
             ("description", "TEXT NOT NULL DEFAULT ''"),
             ("thinking", "TEXT NOT NULL DEFAULT 'medium'"),
@@ -924,7 +926,7 @@ impl Store {
     /// row derived from the default model gave them nothing to edit.
     pub fn agents(&self) -> Result<Vec<AgentRecord>> {
         let mut statement = self.connection.prepare(
-            "SELECT id, name, slug, description, runtime_id, model_id, is_default, thinking,
+            "SELECT id, name, avatar, slug, description, runtime_id, model_id, is_default, thinking,
                     context_window, memory, auto_compact, system_prompt, tools, skills,
                     permission, writable_dirs, command_allowlist, network, confirm_dangerous,
                     group_kind, delegated_from, delegation_policy, concurrency, enabled,
@@ -938,7 +940,7 @@ impl Store {
     /// One agent by id, for the host when it opens a session.
     pub fn agent(&self, id: &str) -> Result<Option<AgentRecord>> {
         let mut statement = self.connection.prepare(
-            "SELECT id, name, slug, description, runtime_id, model_id, is_default, thinking,
+            "SELECT id, name, avatar, slug, description, runtime_id, model_id, is_default, thinking,
                     context_window, memory, auto_compact, system_prompt, tools, skills,
                     permission, writable_dirs, command_allowlist, network, confirm_dangerous,
                     group_kind, delegated_from, delegation_policy, concurrency, enabled,
@@ -974,8 +976,8 @@ impl Store {
             .optional()?;
         let (runtime_id, model_id) = binding.unwrap_or_default();
         self.connection.execute(
-            "INSERT INTO agents (id, name, slug, runtime_id, model_id, is_default, updated_at)
-             VALUES (?1, 'Default Agent', ?1, ?2, ?3, 1, ?4)
+            "INSERT INTO agents (id, name, avatar, slug, runtime_id, model_id, is_default, updated_at)
+             VALUES (?1, 'Default Agent', 'anvil', ?1, ?2, ?3, 1, ?4)
              ON CONFLICT(id) DO NOTHING",
             params![DEFAULT_AGENT_ID, runtime_id, model_id, now],
         )?;
@@ -1132,16 +1134,17 @@ impl Store {
         let is_default = id == DEFAULT_AGENT_ID;
         self.connection.execute(
             "INSERT INTO agents (
-                id, name, slug, description, runtime_id, model_id, is_default, thinking,
+                id, name, avatar, slug, description, runtime_id, model_id, is_default, thinking,
                 context_window, memory, auto_compact, system_prompt, tools, skills,
                 permission, writable_dirs, command_allowlist, network, confirm_dangerous,
                 group_kind, delegated_from, delegation_policy, concurrency, enabled, updated_at
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-                ?19, ?20, ?21, ?22, ?23, ?24, ?25
+                ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26
              )
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
+                avatar = excluded.avatar,
                 slug = excluded.slug,
                 description = excluded.description,
                 runtime_id = excluded.runtime_id,
@@ -1167,6 +1170,7 @@ impl Store {
             params![
                 id,
                 name,
+                if draft.avatar.trim().is_empty() { "bot-1" } else { draft.avatar.trim() },
                 slug,
                 draft.description.trim(),
                 draft.runtime_id,
@@ -1796,38 +1800,42 @@ fn agent_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRecord> {
     Ok(AgentRecord {
         id: row.get(0)?,
         name: row.get(1)?,
-        slug: row.get(2)?,
-        description: row.get(3)?,
-        runtime_id: row.get(4)?,
-        model_id: row.get(5)?,
-        is_default: row.get::<_, i64>(6)? != 0,
-        thinking: row.get(7)?,
-        context_window: row.get(8)?,
-        memory: row.get::<_, i64>(9)? != 0,
-        auto_compact: row.get::<_, i64>(10)? != 0,
-        system_prompt: row.get(11)?,
+        avatar: {
+            let value: String = row.get(2)?;
+            if value.is_empty() { "bot-1".to_string() } else { value }
+        },
+        slug: row.get(3)?,
+        description: row.get(4)?,
+        runtime_id: row.get(5)?,
+        model_id: row.get(6)?,
+        is_default: row.get::<_, i64>(7)? != 0,
+        thinking: row.get(8)?,
+        context_window: row.get(9)?,
+        memory: row.get::<_, i64>(10)? != 0,
+        auto_compact: row.get::<_, i64>(11)? != 0,
+        system_prompt: row.get(12)?,
         tools: {
-            let raw: String = row.get(12)?;
+            let raw: String = row.get(13)?;
             // A row saved before tools existed gets the full default set,
             // delegation included: otherwise an existing install could never
             // delegate without editing the agent first.
             decode_names(&raw, &crate::model::DEFAULT_TOOLS)
         },
         skills: {
-            let raw: String = row.get(13)?;
+            let raw: String = row.get(14)?;
             decode_names(&raw, &[])
         },
-        permission: row.get(14)?,
-        writable_dirs: row.get(15)?,
-        command_allowlist: row.get(16)?,
-        network: row.get::<_, i64>(17)? != 0,
-        confirm_dangerous: row.get::<_, i64>(18)? != 0,
-        group_kind: row.get(19)?,
-        delegated_from: row.get(20)?,
-        delegation_policy: row.get(21)?,
-        concurrency: row.get::<_, i64>(22)? as u32,
-        enabled: row.get::<_, i64>(23)? != 0,
-        updated_at: row.get(24)?,
+        permission: row.get(15)?,
+        writable_dirs: row.get(16)?,
+        command_allowlist: row.get(17)?,
+        network: row.get::<_, i64>(18)? != 0,
+        confirm_dangerous: row.get::<_, i64>(19)? != 0,
+        group_kind: row.get(20)?,
+        delegated_from: row.get(21)?,
+        delegation_policy: row.get(22)?,
+        concurrency: row.get::<_, i64>(23)? as u32,
+        enabled: row.get::<_, i64>(24)? != 0,
+        updated_at: row.get(25)?,
     })
 }
 

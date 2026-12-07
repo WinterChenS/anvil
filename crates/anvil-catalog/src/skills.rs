@@ -60,6 +60,20 @@ pub fn scan(roots: &[SkillRoot], updated_at: &str) -> Result<Vec<SkillRecord>> {
             if !path.is_dir() {
                 continue;
             }
+            // Some roots group their skills one level down — codex keeps its
+            // system skills in `<root>/.system/<name>`, and a person who
+            // organises a shared folder does the same. Without this the group
+            // looked like one broken skill and every skill inside it was
+            // invisible.
+            if !path.join("SKILL.md").is_file() && is_plain_dir(&path) {
+                let grouped = grouped_skills(&path);
+                if !grouped.is_empty() {
+                    for child in grouped {
+                        records.push(read_skill(root, &canonical_root, &child, updated_at));
+                    }
+                    continue;
+                }
+            }
             records.push(read_skill(root, &canonical_root, &path, updated_at));
         }
     }
@@ -69,6 +83,30 @@ pub fn scan(roots: &[SkillRoot], updated_at: &str) -> Result<Vec<SkillRecord>> {
             .then_with(|| left.root.cmp(&right.root))
     });
     Ok(records)
+}
+
+/// A real directory, not a link. A grouped folder is only opened when the
+/// folder itself is what it claims to be.
+fn is_plain_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|metadata| {
+            metadata.is_dir() && !metadata.file_type().is_symlink() && !is_reparse_point(&metadata)
+        })
+        .unwrap_or(false)
+}
+
+/// Direct child directories of a grouping folder that each hold a `SKILL.md`.
+fn grouped_skills(group: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(group) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir() && path.join("SKILL.md").is_file())
+        .collect();
+    out.sort();
+    out
 }
 
 fn read_skill(
@@ -303,6 +341,48 @@ mod tests {
             .expect("valid row");
         assert_eq!(valid_row.description, "does things");
         assert_eq!(valid_row.runtime_id, "demo-runtime");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Grouping folders are common: codex keeps its own under `.system`, and a
+    /// shared directory often has one heading per source. The group itself is
+    /// not a skill, so it must not be reported as a broken one.
+    #[test]
+    fn a_grouping_folder_is_read_one_level_down() {
+        let root = temp_root("grouped");
+        let group = root.join(".system");
+        for name in ["alpha", "beta"] {
+            let dir = group.join(name);
+            std::fs::create_dir_all(&dir).expect("group child");
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: from the group\n---\n"),
+            )
+            .expect("write");
+        }
+        // A plain folder with nothing inside stays the broken row it always was.
+        std::fs::create_dir_all(root.join("empty")).expect("empty");
+
+        let records = scan(
+            &[SkillRoot::new("demo-runtime", "demo", root.clone())],
+            "2026-01-01T00:00:00Z",
+        )
+        .expect("scan");
+        let names: Vec<&str> = records
+            .iter()
+            .filter(|row| row.state == "valid")
+            .map(|row| row.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["alpha", "beta"]);
+        assert!(
+            records.iter().any(|row| row.state == "broken"),
+            "an empty folder is still reported: {records:?}"
+        );
+        assert!(
+            !records.iter().any(|row| row.name == ".system"),
+            "the group is a container, not a skill"
+        );
 
         std::fs::remove_dir_all(&root).ok();
     }

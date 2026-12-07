@@ -1494,8 +1494,28 @@ pub async fn browser_action(
     browser.run_script(script)
 }
 
-/// Where the native view goes for a reported rect.
+/// Scroll the page by `dy` pixels.
 ///
+/// Windows delivers a wheel message to the *focused* window, not to the one
+/// under the cursor. The child webview rarely holds focus — the app's own
+/// composer does — so a wheel over the pane reached the app, found nothing
+/// scrollable there, and the page stood still while the reader spun. The pane
+/// forwards the gesture here instead. A focused page swallows the wheel itself,
+/// so this path never runs twice.
+#[tauri::command]
+pub async fn browser_scroll(
+    state: tauri::State<'_, BrowserHandle>,
+    dy: f64,
+) -> Result<(), String> {
+    if !dy.is_finite() || dy == 0.0 {
+        return Ok(());
+    }
+    state
+        .get()
+        .run_script(&format!("window.scrollBy(0, {dy})"))
+}
+
+/// Where the native view goes for a reported rect.///
 /// A pane that is not on screen reports a zero size. The view is parked far
 /// off-screen instead of being hidden: hiding and showing it again reloads
 /// nothing but does drop the page's focus and any playing media, while a page

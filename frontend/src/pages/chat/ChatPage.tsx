@@ -26,6 +26,7 @@ import { turnUsage, type TurnUsage } from '../../chat/usage'
 import { useI18n } from '../../i18n/LanguageProvider'
 import type { MessageKey } from '../../i18n/catalogue'
 import Icon from '../../shell/Icon'
+import AgentAvatar from '../../shell/AgentAvatar'
 import { ROUTES_BY_ID } from '../../shell/routes'
 import { PREF_SHOW_TIMELINE, useBoolPreference, useSendShortcut } from '../../preferences/flags'
 import { useCatalog } from '../../catalog/useCatalog'
@@ -46,6 +47,7 @@ import {
 import {
   describeSessionError,
   browserAction,
+  browserScroll,
   browserClose,
   browserBounds,
   browserOpen,
@@ -228,13 +230,15 @@ function prettySize(bytes: number): string {
 }
 
 const RAIL_WIDTH_KEY = 'anvil.chat.railWidth'
+/** A remembered pane can be as wide as a large monitor allows. */
+const MAX_REMEMBERED_RAIL_WIDTH = 4000
 
 /** The pane remembers its width; it is a preference, not session state. */
 function readRailWidth(): number {
   try {
     const raw = window.localStorage.getItem(RAIL_WIDTH_KEY)
     const value = raw ? Number(raw) : Number.NaN
-    if (Number.isFinite(value) && value >= 300 && value <= 900) return value
+    if (Number.isFinite(value) && value >= 300 && value <= MAX_REMEMBERED_RAIL_WIDTH) return value
   } catch {
     /* a browser without storage is fine */
   }
@@ -252,11 +256,6 @@ function writeRailWidth(width: number) {
 /** Stable anchor for one user+assistant round: the run, or the message. */
 function turnId(message: { id: string; runId?: string }): string {
   return `turn-${message.runId ?? message.id}`
-}
-
-function basename(path: string): string {
-  const parts = path.split(/[\\/]/).filter(Boolean)
-  return parts.length > 0 ? parts[parts.length - 1] : ''
 }
 
 function useNarrow() {
@@ -526,8 +525,18 @@ export function TurnPartsList({
           return null
         }
         if (part.kind === 'steer') {
+          // A steer stays inside the agent's message, right under its header:
+          // the avatar is the paragraph break. While this is the last thing in
+          // a running turn the agent has not acted on it yet, so the border
+          // marches; once work follows, it settles into a solid line.
+          const waiting = live && part === last
           return (
-            <div className="chat-steer-note" key={part.key} data-testid="chat-steer-note">
+            <div
+              className="chat-steer-note"
+              key={part.key}
+              data-state={waiting ? 'waiting' : 'accepted'}
+              data-testid="chat-steer-note"
+            >
               <span>{t('chat.subagent.steerLabel')}</span>
               <p>{part.text}</p>
             </div>
@@ -905,6 +914,12 @@ export default function ChatPage() {
         if (browserPaneMode() === 'iframe') return
         void browserAction(method).catch(() => undefined)
       },
+      // A wheel that lands on the pane while the app holds focus: hand it to
+      // the page, which is where the reader expects the content to move.
+      scroll: (dy: number) => {
+        if (browserPaneMode() === 'iframe') return
+        void browserScroll(dy).catch(() => undefined)
+      },
       // A placement hint, not something the reader asked for: a host that
       // cannot place it (no desktop, a closed window) must not raise into the
       // page.
@@ -1019,20 +1034,29 @@ export default function ChatPage() {
   // to the bottom.
   const blankPage = liveReady && liveSession === null
   // Who is speaking. A session opened with a saved agent answers under that
-  // agent's own name; a session running a plain model answers as Anvil. The
-  // session row remembers the agent *slug* it was opened with, so a
-  // conversation resumed days later still shows the right name. The built-in
-  // default agent is derived from the default model and has no persona of its
-  // own; a session running it is the product speaking, not an agent.
+  // agent's own name and avatar; a session running a plain model answers as
+  // Anvil. The session row remembers the agent *slug* it was opened with, so a
+  // conversation resumed days later still shows the right name.
+  //
+  // The built-in default agent only signs as Anvil while it still carries its
+  // stock name. Rename it (say to "bot") and it is a persona of its own: the
+  // new name and chosen avatar must show up everywhere, otherwise a saved
+  // system prompt appears to take effect while the header stubbornly says
+  // "Anvil" — exactly the report this fixes.
   const sessionAgent = useMemo(() => {
     const slug = liveSession?.agentId
     if (!slug) return null
     const agent = live.agents.find((item) => item.slug === slug)
-    return agent && !agent.isDefault ? agent : null
+    if (!agent) return null
+    const stockDefault = agent.isDefault && (agent.name === 'Default Agent' || agent.name === 'Anvil')
+    return stockDefault ? null : agent
   }, [liveSession?.agentId, live.agents])
   // Named agent when the conversation uses one, the product otherwise. "Anvil"
   // is a brand name, not copy: it is the same word in every language.
   const speakerName = sessionAgent?.name || 'Anvil'
+  // The product keeps its own mark. A custom agent without a chosen avatar
+  // falls back to the first letter of its name, which is what older rows did.
+  const speakerAvatar = sessionAgent ? sessionAgent.avatar || '' : 'anvil'
   // The ring follows the model the next turn will use, including an agent
   // choice (an agent is a model plus its settings). pi's own number, when a
   // session has one, supplies the occupancy.
@@ -1726,11 +1750,6 @@ export default function ChatPage() {
           <div className="chat-subline">
             {sample ? (
               <>
-                <span className="chat-project-mark">
-                  <Icon name="folder" size={10} />
-                  {sampleChat.project}
-                </span>
-                <span className="sep">/</span>
                 <span>{sampleChat.agent}</span>
                 <span className="sep">/</span>
                 <span className="mono">{sampleChat.model}</span>
@@ -1739,14 +1758,7 @@ export default function ChatPage() {
                 <span className="sep">/</span>
                 <span className="mono">{t(`chat.composer.permission.${sampleChat.permission}` as MessageKey)}</span>
               </>
-            ) : liveSession ? (
-              <>
-                <span className="chat-project-mark">
-                  <Icon name="folder" size={10} />
-                  {basename(liveSession.projectPath) || t('chat.live.localProject')}
-                </span>
-              </>
-            ) : (
+            ) : liveSession ? null : (
               <span>{live.status === 'unavailable' ? t('chat.normal.subtitle') : t('chat.live.title')}</span>
             )}
           </div>
@@ -1985,7 +1997,7 @@ export default function ChatPage() {
                     >
                       <div className="chat-agent-head">
                         <span className="chat-agent-badge" data-testid="chat-speaker-badge">
-                          {speakerName.slice(0, 1)}
+                          <AgentAvatar avatar={speakerAvatar} name={speakerName} testId="chat-speaker-avatar" />
                         </span>
                         <span className="chat-agent-name" data-testid="chat-speaker-name">
                           {speakerName}
@@ -2061,6 +2073,7 @@ export default function ChatPage() {
                   startedAt={live.turnStartedAt}
                   failure={live.turnFailure}
                   agentLabel={speakerName}
+                  agentAvatar={speakerAvatar}
                   sources={live.rail?.sources.length ?? 0}
                   onCite={showSource}
                   onAnswerUi={answerUi}
@@ -2898,6 +2911,7 @@ export function QueuedMessages({
 type MenuOption = {
   value: string
   label: string
+  avatar?: string
   detail?: string
   /** Only this row is the red "完全访问" warning — never the whole menu. */
   danger?: boolean
@@ -3116,7 +3130,12 @@ function ComposerMenu({
                     onClick={() => pick(option)}
                   >
                     <span className="chat-menu-option-main">
-                      <span className="chat-menu-option-label">{option.label}</span>
+                      <span className="chat-menu-option-label">
+                        {option.avatar !== undefined ? (
+                          <AgentAvatar avatar={option.avatar} name={option.label} className="chat-menu-option-avatar" size={18} />
+                        ) : null}
+                        {option.label}
+                      </span>
                       {option.detail ? <span className="chat-menu-option-detail">{option.detail}</span> : null}
                     </span>
                     {selected ? <Icon name="check" size={13} /> : null}
@@ -3703,11 +3722,18 @@ function Composer({
             ? [
                 {
                   label: t('chat.composer.agents'),
-                  options: usableAgents.map((agent) => ({
-                    value: `agent:${agent.id}`,
-                    label: agent.isDefault ? t('chat.composer.defaultAgent') : agent.name,
-                    detail: `${agent.runtimeId} · ${agent.modelId}`,
-                  })),
+                  options: usableAgents.map((agent) => {
+                    // An unrenamed built-in agent is the product speaking: keep
+                    // the fixed "Default agent" label and Anvil mark. Once the
+                    // user renames it, its own name and avatar take over.
+                    const stock = agent.isDefault && (agent.name === 'Default Agent' || agent.name === 'Anvil')
+                    return {
+                      value: `agent:${agent.id}`,
+                      label: stock ? t('chat.composer.defaultAgent') : agent.name,
+                      avatar: stock ? 'anvil' : agent.avatar || '',
+                      detail: `${agent.runtimeId} · ${agent.modelId}`,
+                    }
+                  }),
                 },
               ]
             : []),
@@ -4166,6 +4192,7 @@ function LiveTurnTimeline({
   startedAt,
   failure,
   agentLabel,
+  agentAvatar,
   sources,
   onCite,
   onAnswerUi,
@@ -4181,6 +4208,7 @@ function LiveTurnTimeline({
   failure: TurnFailure | null
   /** Who answers this turn: a saved agent's name, or the runtime ("pi"). */
   agentLabel: string
+  agentAvatar: string
   sources: number
   onCite: () => void
   onAnswerUi?: (request: UiRequest, answer: UiAnswer) => void
@@ -4262,7 +4290,7 @@ function LiveTurnTimeline({
         <article className="chat-msg" data-testid="chat-message-streaming">
           <div className="chat-agent-head">
             <span className="chat-agent-badge" data-testid="chat-speaker-badge">
-              {agentLabel.slice(0, 1)}
+              <AgentAvatar avatar={agentAvatar} name={agentLabel} testId="chat-speaker-avatar" />
             </span>
             <span className="chat-agent-name" data-testid="chat-speaker-name">
               {agentLabel}

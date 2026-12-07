@@ -222,6 +222,11 @@ impl BundledPi {
         let mut command = Command::new(&self.node);
         command.arg(&self.cli);
         command.env("PI_CODING_AGENT_DIR", &self.agent_dir);
+        // The agent installs skills by writing directories, so it needs one
+        // stable spelling of the place the skills page reads. Without it a
+        // model guesses `~/.pi/skills` or `.pi/skills`, and the skill exists on
+        // disk but never appears in the app.
+        command.env("ANVIL_SKILL_ROOT", &self.skill_root);
         for (key, value) in self.environment() {
             command.env(key, value);
         }

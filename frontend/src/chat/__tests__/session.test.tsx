@@ -473,7 +473,7 @@ describe('chat live session', () => {
 
     // The default agent is derived from the default model, so it is always
     // there and always first.
-    expect(menu).toHaveTextContent('默认 Agent')
+    expect(menu).toHaveTextContent('默认 Bot')
     expect(menu).toHaveTextContent('pi · auto/gpt-5.6-sol')
 
     // A model the user never turned on stays out of the picker: discovery

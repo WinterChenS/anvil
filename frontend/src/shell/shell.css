@@ -127,6 +127,55 @@ html[data-window-chrome="linux"] .main {
   filter: invert(1) hue-rotate(180deg);
 }
 
+/* An agent's avatar: a rounded tile that either holds the brand mark or one of
+   the built-in icons. The box is driven by --avatar-size so a containing badge
+   can stretch it, and the letter fallback keeps old rows from showing a blank
+   square. */
+.agent-avatar {
+  display: inline-grid;
+  place-items: center;
+  width: var(--avatar-size, 14px);
+  height: var(--avatar-size, 14px);
+  flex: none;
+  border-radius: var(--r-sm);
+  background: var(--surface-3);
+  color: var(--fg-2);
+  font-size: var(--text-2xs);
+  font-weight: 650;
+  line-height: 1;
+  overflow: hidden;
+  user-select: none;
+}
+
+.agent-avatar.is-image {
+  display: block;
+  object-fit: cover;
+}
+
+/* Inside a badge the avatar is the badge: fill the square and drop its own
+   plate so the badge's contrast (light on dark in the chat header) shows
+   through. */
+.chat-agent-badge > .agent-avatar,
+.agents-badge > .agent-avatar {
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  color: inherit;
+  border-radius: inherit;
+  font-size: inherit;
+}
+
+/* A portrait is not a monogram. Behind art, the badge's plate reads as a
+   picture frame around the face, so the tile steps out of the way and the
+   avatar sits directly on the surface. A letter keeps the plate, because it is
+   the whole mark. */
+.chat-agent-badge:has(> .agent-avatar.is-image),
+.agents-badge:has(> .agent-avatar.is-image),
+.agents-badge.is-ready:has(> .agent-avatar.is-image),
+.agents-hero-badge:has(> .agent-avatar.is-image) {
+  background: transparent;
+}
+
 .nav-group {
   margin-top: var(--space-6);
 }
@@ -467,6 +516,10 @@ html[data-window-chrome="linux"] .main {
 
 .page-inner {
   max-width: 1240px;
+  /* Centre the content column in the main area on wide windows, the same way
+     the conversation centres its thread. Without this the page hugs the
+     sidebar and leaves all the slack on the right. */
+  margin: 0 auto;
   padding: var(--space-12) var(--space-13) var(--space-15);
 }
 

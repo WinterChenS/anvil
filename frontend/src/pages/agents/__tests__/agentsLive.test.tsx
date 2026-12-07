@@ -176,7 +176,7 @@ describe('agents live page — prototype parity and real persona', () => {
     renderPage()
     await screen.findByTestId('agents-live-list')
     const tabs = screen.getAllByRole('tab').map((node) => node.textContent)
-    expect(tabs).toEqual(['基础配置', '指令与工具', '子 Agent 0', '权限边界', '运行记录'])
+    expect(tabs).toEqual(['基础配置', '指令与工具', '子 Bot 0', '权限边界', '运行记录'])
   })
 
   it('does not show a selected sub agent as its own child or let it edit the parent policy', async () => {
@@ -190,15 +190,15 @@ describe('agents live page — prototype parity and real persona', () => {
     await screen.findByTestId('agents-live-list')
 
     await userEvent.click(screen.getByTestId('agents-live-row-agent-sub'))
-    await userEvent.click(screen.getByRole('tab', { name: '子 Agent 0' }))
+    await userEvent.click(screen.getByRole('tab', { name: '子 Bot 0' }))
     expect(screen.getByTestId('agent-sub-nested')).toHaveTextContent('pi 不支持')
-    expect(screen.getByTestId('agent-sub-empty')).toHaveTextContent('没有下级子 Agent')
+    expect(screen.getByTestId('agent-sub-empty')).toHaveTextContent('没有下级子 Bot')
     expect(screen.queryByLabelText('委派策略')).toBeNull()
     expect(screen.queryByLabelText('并发上限')).toBeNull()
 
     // The main agent keeps its child list and its own policy control.
     await userEvent.click(screen.getByTestId('agents-live-row-default'))
-    await userEvent.click(screen.getByRole('tab', { name: '子 Agent 1' }))
+    await userEvent.click(screen.getByRole('tab', { name: '子 Bot 1' }))
     expect(screen.getByLabelText('委派策略')).toBeTruthy()
     expect(screen.getAllByText('侦察员').length).toBeGreaterThan(1)
   })
@@ -269,11 +269,11 @@ describe('agents live page — prototype parity and real persona', () => {
     await userEvent.type(screen.getByLabelText('可写目录'), 'docs/**')
     expect(screen.getByTestId('agent-permission-limit')).toHaveTextContent('不会强制拦截')
 
-    await userEvent.click(screen.getByRole('tab', { name: /子 Agent/ }))
+    await userEvent.click(screen.getByRole('tab', { name: /子 Bot/ }))
     // The hint now describes the real mechanism: a file pi reads, plus a roster
     // in the parent's prompt — not "saved but never used".
     expect(screen.getByTestId('agent-sub-limit')).toHaveTextContent('~/.pi/agent/agents')
-    expect(screen.getByTestId('agent-sub-dir')).toHaveTextContent('主 Agent 的名单里就有它')
+    expect(screen.getByTestId('agent-sub-dir')).toHaveTextContent('主 Bot 的名单里就有它')
     await userEvent.selectOptions(screen.getByLabelText('委派策略'), 'explicit')
 
     await userEvent.click(screen.getByTestId('agent-save'))
@@ -305,7 +305,7 @@ describe('agents live page — prototype parity and real persona', () => {
     await userEvent.click(screen.getByRole('tab', { name: '运行记录' }))
     // id and slug both go down: the ledger stores the slug, the row has an id.
     expect(mocks.loadAgentRuns).toHaveBeenCalledWith('default', 20, 'default')
-    expect(screen.getByTestId('agent-runs-table')).toHaveTextContent('主 Agent')
+    expect(screen.getByTestId('agent-runs-table')).toHaveTextContent('主 Bot')
     expect(await screen.findByText('迁移评估')).toBeTruthy()
     expect(screen.getByTestId('agent-runs-table')).toHaveTextContent('1200')
   })
@@ -315,7 +315,7 @@ describe('agents live page — prototype parity and real persona', () => {
     await screen.findByTestId('agents-live-list')
     await userEvent.click(screen.getByTestId('agents-live-new'))
     await userEvent.click(screen.getByTestId('agent-save'))
-    expect(await screen.findByTestId('agents-live-error')).toHaveTextContent('请填写 Agent 名称')
+    expect(await screen.findByTestId('agents-live-error')).toHaveTextContent('请填写 Bot 名称')
     expect(mocks.saveCatalogAgent).not.toHaveBeenCalled()
 
     await userEvent.type(screen.getByLabelText('名称'), '研究助手')

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { NavLink, useLocation } from 'react-router-dom'
 import { useI18n } from '../i18n/LanguageProvider'
 import Icon from './Icon'
-import { TOOL_ROUTES } from './routes'
+import { TOOL_ROUTES, routeIcon } from './routes'
 import type { MessageKey } from '../i18n/catalogue'
 import { SHELL_SAMPLE_FIXTURE } from './sampleNavigation'
 
@@ -122,7 +122,7 @@ export default function ToolsMenu({ sample = false }: { sample?: boolean }) {
               }}
             >
               <span className="nav-flyout-icon">
-                <Icon name={route.id} size={14} />
+                <Icon name={routeIcon(route)} size={14} />
               </span>
               <span>
                 <b>{t(route.navKey)}</b>

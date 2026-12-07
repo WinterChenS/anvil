@@ -272,6 +272,27 @@ impl Cancels {
             .map(|inner| inner.contains_key(session_id))
             .unwrap_or(false)
     }
+
+    /// Flip the flag on every session that has one.
+    ///
+    /// The host calls this on shutdown. Each adapter checks the flag at its next
+    /// chunk, so this is a cooperative stop — it gives a runtime the chance to
+    /// flush and exit instead of being yanked mid-write, which is what left a
+    /// `node.exe` holding the runtime files locked after the window closed and
+    /// made the next installer run fail with "Error opening file for writing".
+    #[must_use]
+    pub fn cancel_all(&self) -> usize {
+        match self.inner.lock() {
+            Ok(inner) => {
+                let count = inner.len();
+                for cancel in inner.values() {
+                    cancel.cancel();
+                }
+                count
+            }
+            Err(_) => 0,
+        }
+    }
 }
 
 /// Live turns, reachable without the service lock.
@@ -1480,8 +1501,9 @@ fn default_title(model: &str) -> String {
 ///
 /// `clip` counts characters, not bytes, and flattens newlines: a byte slice
 /// would panic in the middle of a CJK prompt, and a name with a line break
-/// breaks the one-line row.
-fn title_from_prompt(prompt: &str) -> String {
+/// breaks the one-line row. Public because the host names rows that older
+/// builds titled after their persona.
+pub fn title_from_prompt(prompt: &str) -> String {
     let title = clip(prompt.trim(), 40);
     if title.is_empty() {
         "New chat".to_string()

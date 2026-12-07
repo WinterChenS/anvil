@@ -11,13 +11,14 @@ afterEach(() => cleanup())
  * A live host whose catalog knows one custom agent besides the built-in
  * default, and whose sessions carry the agent slug the host would store.
  */
-function installHost(options: { agentId?: string } = {}) {
+function installHost(options: { agentId?: string; defaultName?: string; defaultAvatar?: string } = {}) {
   const agentId = options.agentId ?? ''
   const agents = [
     {
       id: 'default',
       slug: 'default',
-      name: 'Default Agent',
+      name: options.defaultName ?? 'Default Agent',
+      avatar: options.defaultAvatar,
       runtimeId: 'pi',
       modelId: 'auto/gpt-5',
       isDefault: true,
@@ -205,5 +206,14 @@ describe('who answers the turn', () => {
     await mountAndAnswer()
     expect(screen.getByTestId('chat-speaker-name')).toHaveTextContent('Anvil')
     expect(screen.getByTestId('chat-speaker-name')).not.toHaveTextContent('Default Agent')
+  })
+
+  it('shows the renamed default agent and its avatar', async () => {
+    // Renaming the built-in agent makes it a persona: the header must stop
+    // claiming "Anvil" and show the name and portrait the user picked.
+    installHost({ agentId: 'default', defaultName: 'bot', defaultAvatar: 'bot-2' })
+    await mountAndAnswer()
+    expect(screen.getByTestId('chat-speaker-name')).toHaveTextContent('bot')
+    expect(screen.getByTestId('chat-speaker-avatar')).toHaveAttribute('src', '/avatars/bot-2.svg')
   })
 })

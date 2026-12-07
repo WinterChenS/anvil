@@ -232,8 +232,8 @@
 .agents-badge {
   display: grid;
   place-items: center;
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   flex: none;
   border-radius: var(--r-sm);
   background: var(--surface-3);
@@ -389,9 +389,9 @@
 }
 
 .agents-hero-badge {
-  width: 38px;
-  height: 38px;
-  border-radius: 10px;
+  width: 46px;
+  height: 46px;
+  border-radius: 12px;
   font-size: var(--text-xl);
 }
 
@@ -509,6 +509,12 @@
   min-width: 0;
 }
 
+/* A field that needs the whole row (the avatar strip) still rides the grid's
+   own gap instead of adding a margin of its own. */
+.agents-field-wide {
+  grid-column: 1 / -1;
+}
+
 .agents-field > span {
   color: var(--fg-2);
   font-size: var(--text-xs-plus);
@@ -564,6 +570,49 @@
   color: var(--muted);
   font-size: var(--text-2xs);
   line-height: 1.55;
+}
+
+/* Avatars on offer for an agent. Eight tiles wrap onto one row on the form's
+   width; the chosen one gets the accent ring, not a filled plate, so the icon
+   itself stays legible in both themes. */
+.agents-avatar-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.agents-avatar-option {
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--fg-2);
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.agents-avatar-option:hover {
+  border-color: var(--accent);
+}
+
+.agents-avatar-option.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.agents-avatar-option:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.agents-avatar-option .agent-avatar {
+  background: transparent;
+  color: inherit;
 }
 
 .agents-error {

@@ -318,6 +318,35 @@ impl Store {
         expect_one(changed, "session", id)
     }
 
+    /// Sessions whose title is exactly `title`, paired with the persona slug
+    /// they run and the first thing the user said in them (empty when nothing
+    /// was ever said).
+    ///
+    /// A conversation used to be named after the persona that opened it, so
+    /// every chat of one agent read the same in the sidebar. The host uses this
+    /// to name those rows after their opening prompt instead.
+    pub fn sessions_titled(&self, title: &str) -> Result<Vec<(String, String, String)>> {
+        let mut statement = self.connection.prepare(
+            "SELECT s.id, s.agent_id, COALESCE((
+                 SELECT TRIM(m.text) FROM messages m
+                 WHERE m.session_id = s.id AND m.role = 'user'
+                 ORDER BY m.seq LIMIT 1
+             ), '')
+             FROM sessions s
+             WHERE TRIM(s.title) = ?1",
+        )?;
+        let rows = statement
+            .query_map(params![title.trim()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn set_pinned(&mut self, id: &str, pinned: bool, at: &str) -> Result<()> {
         let changed = self.connection.execute(
             "UPDATE sessions SET pinned = ?2, updated_at = ?3 WHERE id = ?1",
@@ -1307,6 +1336,40 @@ mod persona_tests {
                 at: "2026-11-15T00:00:00Z",
             })
             .expect("create");
+    }
+
+    #[test]
+    fn chats_titled_after_a_persona_are_found_with_their_opening_prompt() {
+        let mut store = Store::open_in_memory().expect("store");
+        session(&mut store, "s1", "migration-engineer");
+        session(&mut store, "s2", "migration-engineer");
+        store
+            .rename_session("s1", "迁移工程师", "2026-11-16T00:00:00Z")
+            .expect("rename to the persona");
+        store
+            .rename_session("s2", "迁移工程师", "2026-11-16T00:00:00Z")
+            .expect("rename to the persona");
+        store
+            .append_message(
+                "s1",
+                None,
+                Role::User,
+                "帮我评估这次迁移\n第二行",
+                "2026-11-16T00:00:01Z",
+                None,
+            )
+            .expect("first prompt");
+
+        let rows = store.sessions_titled("迁移工程师").expect("lookup");
+        assert_eq!(rows.len(), 2);
+        let named = rows.iter().find(|(id, _, _)| id == "s1").expect("s1");
+        assert_eq!(named.1, "migration-engineer");
+        assert_eq!(named.2, "帮我评估这次迁移\n第二行");
+        // Nothing was said in s2: the host leaves its title alone.
+        let blank = rows.iter().find(|(id, _, _)| id == "s2").expect("s2");
+        assert_eq!(blank.2, "");
+        // A title that is not the persona's name is never reported.
+        assert!(store.sessions_titled("迁移评估").expect("lookup").is_empty());
     }
 
     #[test]

@@ -4,6 +4,11 @@
     "resources": {
       "../frontend/dist/": "frontend/dist/",
       "bundle-runtime/pi/": "runtime/pi/"
+    },
+    "windows": {
+      "nsis": {
+        "installerHooks": "./windows/hooks.nsh"
+      }
     }
   }
 }

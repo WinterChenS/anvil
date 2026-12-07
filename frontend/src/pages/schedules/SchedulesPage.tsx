@@ -625,10 +625,20 @@ export default function SchedulesPage() {
                       type="button"
                       className="sc-btn sc-btn-sm"
                       disabled={busy === current.id}
+                      aria-busy={busy === current.id}
                       onClick={() => void onRunNow(current)}
                     >
-                      <Icon name="send" size={12} />
-                      {t('schedules.detail.runNow')}
+                      {busy === current.id ? (
+                        <>
+                          <i className="sc-spinner" aria-hidden="true" />
+                          {t('schedules.detail.running')}
+                        </>
+                      ) : (
+                        <>
+                          <Icon name="send" size={12} />
+                          {t('schedules.detail.runNow')}
+                        </>
+                      )}
                     </button>
                     <button
                       type="button"
