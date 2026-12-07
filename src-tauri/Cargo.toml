@@ -21,7 +21,7 @@ tauri-build = { version = "2", features = [] }
 [target.'cfg(windows)'.build-dependencies]
 # Tauri embeds its app manifest into binaries only. Unit-test executables need
 # the same Common Controls v6 declaration or Win32 refuses to start them.
-tauri-winres = "0.3.7"
+embed-resource = "3"
 
 [target.'cfg(windows)'.dependencies]
 # Screenshots of the browser pane: the WebView2 COM interface has to come from

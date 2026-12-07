@@ -9,27 +9,32 @@ fn main() {
     #[cfg(windows)]
     {
         // `tauri-build` embeds the Common Controls v6 manifest into binaries
-        // only. Link the same manifest into every target: without it a unit
-        // test binary dies before its first test with 0xc0000139.
-        //
-        // Use a raw .rc with just the manifest. `WindowsResource::new()` would
-        // also emit VERSION data from `CARGO_PKG_VERSION` (0.1.0), which
-        // collides with the 0.1.x VERSION resource from `tauri-build` and
-        // breaks the MSVC linker with CVT1100.
+        // only, so unit-test executables die before their first test with
+        // 0xc0000139. Let Tauri build its VERSION/icon resource without a
+        // manifest, then link a manifest-only resource into every target.
+        // Two separate .rc stems keep MSVC from seeing duplicate resources.
         let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("windows-app-manifest.xml")
             .display()
             .to_string()
             .replace('\\', "/");
-        // `set_resource_file` takes the raw .rc text (despite its name).
-        let rc = format!("1 24 \"{manifest}\"\n");
+        let rc = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"))
+            .join("manifest_for_all.rc");
+        std::fs::write(&rc, format!("1 24 \"{manifest}\"\n")).expect("write manifest rc");
 
-        let mut resource = tauri_winres::WindowsResource::new();
-        resource.set_resource_file(&rc);
-        resource
-            .compile_for_everything()
-            .expect("embed the Windows app manifest into all targets");
+        embed_resource::compile_for_everything(&rc, embed_resource::NONE)
+            .manifest_required()
+            .unwrap();
+
+        let attributes = tauri_build::Attributes::new().windows_attributes(
+            tauri_build::WindowsAttributes::new_without_app_manifest(),
+        );
+        if let Err(error) = tauri_build::try_build(attributes) {
+            println!("{error:#}");
+            std::process::exit(1);
+        }
     }
 
+    #[cfg(not(windows))]
     tauri_build::build();
 }
