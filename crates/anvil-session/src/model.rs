@@ -608,11 +608,27 @@ pub fn permission_plan(permission: Option<&str>) -> PermissionPlan {
 /// through unchanged.
 pub const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-/// The level to run with, or `None` when the value is not a known level.
+/// Every id the ledger may have filed one agent's sessions under.
 ///
-/// Unknown values are ignored instead of forwarded: `pi` exits with a usage
-/// error on a typo, and a broken picker must not take a whole turn down.
+/// Three names mean the same agent: `open` writes the *slug*, the catalog is
+/// read by *id*, and a chat started from the model picker stores nothing at all
+/// when it runs the built-in agent. Recall has to ask for all of them — passing
+/// only the catalog id found no session and left cross-chat memory empty.
 #[must_use]
+pub fn agent_memory_names(id: &str, slug: &str, is_default: bool) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for name in [slug, id] {
+        let name = name.trim();
+        if !name.is_empty() && !names.iter().any(|seen| seen == name) {
+            names.push(name.to_string());
+        }
+    }
+    if is_default {
+        names.push(String::new());
+    }
+    names
+}
+
 pub fn thinking_level(value: Option<&str>) -> Option<&'static str> {
     let wanted = value?.trim();
     THINKING_LEVELS
@@ -960,6 +976,26 @@ impl AdapterFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A saved agent is three names in one ledger. Recall asked for one of them
+    /// and found nothing, so the switch never produced a block.
+    #[test]
+    fn an_agent_is_known_to_recall_by_its_slug_its_id_and_the_picker() {
+        assert_eq!(
+            agent_memory_names("agent-1795", "night-reviewer", false),
+            vec!["night-reviewer".to_string(), "agent-1795".to_string()],
+        );
+        // The built-in agent also owns the chats nothing was bound to.
+        assert_eq!(
+            agent_memory_names("default", "default", true),
+            vec!["default".to_string(), String::new()],
+        );
+        // A row saved before the slug existed is filed under its id alone.
+        assert_eq!(
+            agent_memory_names("agent-1", "", false),
+            vec!["agent-1".to_string()],
+        );
+    }
 
     /// Every level in the picker has to differ from its neighbours in something
     /// a user could observe, or the control is decoration.

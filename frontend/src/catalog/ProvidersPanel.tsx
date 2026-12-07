@@ -17,6 +17,8 @@ import {
   PROVIDER_LOGIN_EVENT,
   cancelProviderLogin,
   fetchProviderModels,
+  importProviderModels,
+  listProviderModels,
   loadProviders,
   logoutProvider,
   removeCustomProvider,
@@ -26,7 +28,9 @@ import {
   submitProviderLogin,
   type ProviderAccount,
   type ProviderLoginEvent,
+  type ProviderModelList,
   type ProviderSnapshot,
+  type CatalogSnapshot,
 } from './client'
 
 type Filter = 'all' | 'connected' | 'login' | 'custom'
@@ -121,7 +125,17 @@ function reduceLogin(current: LoginState, event: ProviderLoginEvent): LoginState
   }
 }
 
-export function CatalogProvidersPanel({ onChanged }: { onChanged?: () => void }) {
+export function CatalogProvidersPanel({
+  onChanged,
+  onCatalog,
+  installed = [],
+}: {
+  onChanged?: () => void
+  /** A sync already returned the new catalog; apply it instead of re-reading. */
+  onCatalog?: (snapshot: CatalogSnapshot) => void
+  /** Model ids already in the catalog, so the sync dialog can mark them. */
+  installed?: string[]
+}) {
   const { t } = useI18n()
   const [snapshot, setSnapshot] = useState<ProviderSnapshot | null>(null)
   const [error, setError] = useState('')
@@ -131,6 +145,7 @@ export function CatalogProvidersPanel({ onChanged }: { onChanged?: () => void })
   const [busy, setBusy] = useState('')
   const [keyTarget, setKeyTarget] = useState<ProviderAccount | null>(null)
   const [customOpen, setCustomOpen] = useState(false)
+  const [syncTarget, setSyncTarget] = useState<ProviderAccount | null>(null)
   const [login, setLogin] = useState<LoginState | null>(null)
   const openedUrl = useRef('')
   const loginOff = useRef<(() => void) | null>(null)
@@ -467,6 +482,20 @@ export function CatalogProvidersPanel({ onChanged }: { onChanged?: () => void })
                       )}
                     </td>
                     <td className="cat-num">
+                      <button
+                        type="button"
+                        className="cat-btn"
+                        data-testid={`provider-sync-${account.id}`}
+                        disabled={!account.credential || busy === `sync:${account.id}`}
+                        title={
+                          account.credential
+                            ? t('catalog.providers.syncHint')
+                            : t('catalog.providers.syncNeedsCredential')
+                        }
+                        onClick={() => setSyncTarget(account)}
+                      >
+                        {t('catalog.providers.syncRow')}
+                      </button>
                       {account.supportsKey && (
                         <button
                           type="button"
@@ -541,6 +570,20 @@ export function CatalogProvidersPanel({ onChanged }: { onChanged?: () => void })
             setKeyTarget(null)
             setNotice(t('catalog.providers.keySaved', { name: keyTarget.name }))
             onChanged?.()
+          }}
+        />
+      )}
+
+      {syncTarget && (
+        <ProviderModelsDialog
+          account={syncTarget}
+          installed={installed}
+          onClose={() => setSyncTarget(null)}
+          onImported={(snapshot, count) => {
+            setSyncTarget(null)
+            setNotice(t('catalog.providers.syncImported', { name: syncTarget.name, count }))
+            if (onCatalog) onCatalog(snapshot)
+            else onChanged?.()
           }}
         />
       )}
@@ -626,6 +669,194 @@ function Shell({
         {foot && <div className="cat-dialog-foot">{foot}</div>}
       </div>
     </div>
+  )
+}
+
+/**
+ * Pick the models a provider offers and add them to the catalog.
+ *
+ * This is the step that was missing: connecting an account never listed its
+ * models, because pi keeps a built-in provider's list in code and the app had
+ * no way to ask. Nothing is added until the reader confirms — a gateway can
+ * report hundreds of aliases, and a model list is a choice, not a dump.
+ */
+function ProviderModelsDialog({
+  account,
+  installed,
+  onClose,
+  onImported,
+}: {
+  account: ProviderAccount
+  installed: string[]
+  onClose: () => void
+  onImported: (snapshot: CatalogSnapshot, count: number) => void
+}) {
+  const { t } = useI18n()
+  const [list, setList] = useState<ProviderModelList | null>(null)
+  const [error, setError] = useState('')
+  const [query, setQuery] = useState('')
+  const [picked, setPicked] = useState<string[]>([])
+  const [busy, setBusy] = useState(false)
+
+  // `installed` arrives as a fresh array on every parent render; keying the read
+  // on its contents keeps the fetch to once per provider.
+  const installedKey = installed.join('\u0000')
+  useEffect(() => {
+    const known = new Set(installedKey ? installedKey.split('\u0000') : [])
+    let alive = true
+    void (async () => {
+      try {
+        const reply = await listProviderModels(account.id)
+        if (!alive) return
+        setList(reply)
+        // Everything not already in the catalog starts selected: the reader
+        // opened this dialog to add models, not to start from an empty list.
+        setPicked(reply.models.filter((model) => !known.has(model.id)).map((model) => model.id))
+      } catch (cause) {
+        if (alive) setError(cause instanceof Error ? cause.message : String(cause))
+      }
+    })()
+    return () => {
+      alive = false
+    }
+  }, [account.id, installedKey])
+
+  const known = new Set(installed)
+  const needle = query.trim().toLowerCase()
+  const rows = (list?.models ?? []).filter(
+    (model) =>
+      !needle ||
+      model.id.toLowerCase().includes(needle) ||
+      model.name.toLowerCase().includes(needle),
+  )
+  const fresh = rows.filter((model) => !known.has(model.id))
+  const chosen = fresh.filter((model) => picked.includes(model.id))
+
+  const toggle = (id: string) => {
+    setPicked((current) =>
+      current.includes(id) ? current.filter((entry) => entry !== id) : [...current, id],
+    )
+  }
+
+  const save = async () => {
+    if (chosen.length === 0) return
+    setBusy(true)
+    setError('')
+    try {
+      const snapshot = await importProviderModels(account.id, chosen)
+      onImported(snapshot, chosen.length)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Shell
+      title={t('catalog.providers.syncTitle', { name: account.name })}
+      description={
+        list?.source === 'endpoint'
+          ? t('catalog.providers.syncSourceEndpoint')
+          : t('catalog.providers.syncSourceCatalogue')
+      }
+      width={560}
+      testId="provider-models-dialog"
+      onClose={onClose}
+      foot={
+        <>
+          <button type="button" className="cat-btn" onClick={onClose}>
+            {t('catalog.providers.cancel')}
+          </button>
+          <button
+            type="button"
+            className="cat-btn cat-btn-primary"
+            data-testid="provider-models-add"
+            disabled={busy || chosen.length === 0}
+            onClick={() => void save()}
+          >
+            {busy
+              ? t('catalog.providers.saving')
+              : t('catalog.providers.syncAddCount', { count: chosen.length })}
+          </button>
+        </>
+      }
+    >
+      {error && (
+        <p className="cat-notice is-warn" data-testid="provider-models-error">
+          {error}
+        </p>
+      )}
+      {!list && !error && <p className="cat-empty">{t('catalog.providers.syncLoading')}</p>}
+      {list && (
+        <div className="cat-model-picker is-dialog" data-testid="provider-models-list">
+          <div className="cat-model-picker-head">
+            <input
+              className="cat-model-search"
+              type="search"
+              value={query}
+              aria-label={t('catalog.providers.syncSearch')}
+              placeholder={t('catalog.providers.syncSearch')}
+              onChange={(event) => setQuery(event.target.value)}
+            />
+            <span className="cat-model-picker-actions">
+              <button
+                type="button"
+                className="cat-btn"
+                disabled={fresh.length === 0}
+                onClick={() => setPicked(fresh.map((model) => model.id))}
+              >
+                {t('catalog.providers.syncAll')}
+              </button>
+              <button
+                type="button"
+                className="cat-btn"
+                disabled={picked.length === 0}
+                onClick={() => setPicked([])}
+              >
+                {t('catalog.providers.syncNone')}
+              </button>
+            </span>
+          </div>
+          {rows.length === 0 ? (
+            <p className="cat-empty">{t('catalog.providers.syncListEmpty')}</p>
+          ) : (
+            <ul className="cat-model-picker-list">
+              {rows.map((model) => {
+                const added = known.has(model.id)
+                return (
+                  <li key={model.id}>
+                    <label className={added ? 'is-added' : undefined} title={model.id}>
+                      <input
+                        type="checkbox"
+                        checked={added || picked.includes(model.id)}
+                        disabled={added}
+                        onChange={() => toggle(model.id)}
+                      />
+                      <span className="cat-model-option">
+                        <span>{model.name}</span>
+                        {model.name !== model.id && (
+                          <span className="cat-sub mono">{model.id}</span>
+                        )}
+                      </span>
+                      {added && <small>{t('catalog.providers.modelsAlready')}</small>}
+                    </label>
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+          <div className="cat-model-picker-foot is-plain">
+            <span className="cat-sub">
+              {t('catalog.providers.syncCount', {
+                count: list.models.length,
+                added: list.models.filter((model) => known.has(model.id)).length,
+              })}
+            </span>
+          </div>
+        </div>
+      )}
+    </Shell>
   )
 }
 

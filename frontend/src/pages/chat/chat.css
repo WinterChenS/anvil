@@ -2374,6 +2374,29 @@ button.chat-badge:hover {
   padding: var(--space-3) var(--space-6) 0;
 }
 
+/* Hover preview for a picture chip. Fixed rather than absolute: the chip row
+   scrolls horizontally, and a child of it would be clipped by that box. */
+.chat-image-hover {
+  position: fixed;
+  z-index: 60;
+  padding: var(--space-2);
+  transform: translateY(-100%) translateY(-8px);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+  /* A preview must never eat the pointer it followed. */
+  pointer-events: none;
+}
+
+.chat-image-hover img {
+  display: block;
+  max-width: 260px;
+  max-height: 200px;
+  border-radius: var(--r-xs);
+  object-fit: contain;
+}
+
 .chat-attachment {
   display: inline-flex;
   align-items: center;

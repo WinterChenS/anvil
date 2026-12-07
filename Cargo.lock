@@ -57,6 +57,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-updater",
+ "tauri-winres",
  "webview2-com",
  "windows",
  "windows-sys 0.61.2",

@@ -1400,6 +1400,58 @@ impl Store {
         Ok(())
     }
 
+    /// Store the models a provider's own catalogue reported.
+    ///
+    /// Pi keeps its built-in providers' model lists in code, not in
+    /// `models.json`, so discovery never sees them: connecting an account used
+    /// to leave the models table empty with no way to fill it. These rows are
+    /// written with origin `provider`, which a rescan leaves alone — discovery
+    /// only prunes what it reported itself.
+    ///
+    /// A row the reader added by hand keeps its origin, protocol and endpoint;
+    /// only the display name follows the catalogue. Everything else is switched
+    /// on, because picking a model in the sync dialog is the reader asking for
+    /// it in the picker.
+    pub fn import_models(
+        &mut self,
+        runtime_id: &str,
+        rows: &[ProviderModel<'_>],
+        at: &str,
+    ) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let transaction = self.connection.transaction()?;
+        {
+            let mut insert = transaction.prepare(
+                "INSERT INTO models (
+                    runtime_id, model_id, display_name, origin, protocol, endpoint,
+                    credential_ref, verified, verified_at, is_default, enabled, updated_at
+                 ) VALUES (?1, ?2, ?3, 'provider', ?4, ?5, NULL, 0, NULL, 0, 1, ?6)
+                 ON CONFLICT(runtime_id, model_id) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    protocol = CASE WHEN models.origin = 'custom'
+                        THEN models.protocol ELSE excluded.protocol END,
+                    endpoint = CASE WHEN models.origin = 'custom'
+                        THEN models.endpoint ELSE excluded.endpoint END,
+                    enabled = 1,
+                    updated_at = excluded.updated_at",
+            )?;
+            for row in rows {
+                insert.execute(params![
+                    runtime_id,
+                    row.model_id,
+                    row.display_name,
+                    row.protocol,
+                    row.endpoint,
+                    at
+                ])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
     /// Record a model verification attempt. Only a success unlocks the default.
     pub fn set_model_verified(
         &mut self,
@@ -1769,6 +1821,14 @@ pub struct CustomModel<'a> {
     pub endpoint: Option<&'a str>,
     pub credential_ref: Option<&'a str>,
     pub updated_at: &'a str,
+}
+
+/// One model taken from a provider's own catalogue.
+pub struct ProviderModel<'a> {
+    pub model_id: &'a str,
+    pub display_name: &'a str,
+    pub protocol: Option<&'a str>,
+    pub endpoint: Option<&'a str>,
 }
 
 /// Convenience for tests: the capability payload a fresh row carries.

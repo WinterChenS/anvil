@@ -20,6 +20,8 @@ use crate::error::{Error, Result};
 const TEXT_BUDGET: u64 = 400 * 1024;
 /// Bytes handed to the page as base64 (pictures, PDFs, spreadsheets, docx).
 const BINARY_BUDGET: u64 = 24 * 1024 * 1024;
+/// Largest image a hover preview will encode.
+pub const HOVER_BUDGET: u64 = 8 * 1024 * 1024;
 
 /// One file, ready for the preview pane.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -61,6 +63,7 @@ fn image_mime(ext: &str) -> &'static str {
         "webp" => "image/webp",
         "bmp" => "image/bmp",
         "avif" => "image/avif",
+        "svg" => "image/svg+xml",
         _ => "application/octet-stream",
     }
 }
@@ -182,6 +185,36 @@ pub fn read(root: &Path, requested: &Path) -> Result<FilePreview> {
         truncated,
         too_large: false,
     })
+}
+
+/// A data URL for one image the reader picked, for a hover preview.
+///
+/// Unlike [`read`], there is no project root to confine to: the file dialog is
+/// the permission, and the chip this decorates already names the path. Only
+/// images are encoded, and only up to [`HOVER_BUDGET`] — a preview that pushed
+/// a 40 MB photo through the IPC bridge would stall the window it decorates.
+pub fn image_data_url(path: &Path) -> Result<String> {
+    let ext = extension(path);
+    if kind_of(path) != "image" {
+        return Err(Error::Rejected(format!(
+            "{} is not an image",
+            path.display()
+        )));
+    }
+    let meta = std::fs::metadata(path)
+        .map_err(|error| Error::Rejected(format!("{}: {error}", path.display())))?;
+    if !meta.is_file() {
+        return Err(Error::Rejected(format!("{} is not a file", path.display())));
+    }
+    if meta.len() > HOVER_BUDGET {
+        return Err(Error::Rejected(format!(
+            "{} is larger than {HOVER_BUDGET} bytes; no preview",
+            path.display()
+        )));
+    }
+    let raw = std::fs::read(path)
+        .map_err(|error| Error::Rejected(format!("{}: {error}", path.display())))?;
+    Ok(format!("data:{};base64,{}", image_mime(&ext), base64(&raw)))
 }
 
 fn canonical(path: &Path) -> Result<PathBuf> {

@@ -5,6 +5,7 @@
 // their honest empty state instead of inventing runtimes.
 
 import { invokeHost, isTauriHost } from '../host/tauri'
+import type { ThinkingLevel } from '../shell/thinking'
 import { BOT_AVATARS } from '../shell/avatars'
 
 export interface CatalogCapabilities {
@@ -66,7 +67,7 @@ export interface CatalogAgent {
   runtimeId: string
   modelId: string
   isDefault: boolean
-  thinking: 'off' | 'low' | 'medium' | 'high'
+  thinking: ThinkingLevel
   contextWindow: string
   memory: boolean
   autoCompact: boolean
@@ -468,6 +469,46 @@ export function fetchProviderModels(draft: {
 /** Remove a custom provider from models.json. */
 export function removeCustomProvider(providerId: string): Promise<ProviderSnapshot> {
   return hostCall<ProviderSnapshot>('pi_provider_custom_remove', { providerId })
+}
+
+/** One model a configured provider offers. */
+export interface ProviderModelOption {
+  id: string
+  name: string
+  protocol: string | null
+  endpoint: string | null
+}
+
+/**
+ * What "sync models" found for an account, and where it came from.
+ *
+ * `catalogue` is pi's own list for a provider it ships with — the same ids its
+ * CLI shows, read offline. `endpoint` means the provider itself was asked,
+ * which is the only way to learn a gateway's aliases.
+ */
+export interface ProviderModelList {
+  providerId: string
+  source: 'catalogue' | 'endpoint'
+  models: ProviderModelOption[]
+}
+
+/**
+ * List a configured provider's models.
+ *
+ * A built-in provider's list lives in pi's code, not in `models.json`, so the
+ * app has to ask: that is the missing step behind "I connected an account and
+ * no model appeared".
+ */
+export function listProviderModels(providerId: string): Promise<ProviderModelList> {
+  return hostCall<ProviderModelList>('pi_provider_models', { providerId })
+}
+
+/** Add the picked models to the catalog (or to a custom provider's entry). */
+export function importProviderModels(
+  providerId: string,
+  models: ProviderModelOption[],
+): Promise<CatalogSnapshot> {
+  return hostCall<CatalogSnapshot>('pi_provider_models_import', { providerId, models })
 }
 
 /**

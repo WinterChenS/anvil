@@ -544,6 +544,77 @@ describe('provider accounts panel', () => {
     )
   })
 
+  it('offers the provider catalogue and imports only what was picked', async () => {
+    const imported: { providerId: string; models: unknown }[] = []
+    const applied: unknown[] = []
+    installHost({
+      pi_provider_models: () => ({
+        providerId: 'deepseek',
+        source: 'catalogue',
+        models: [
+          {
+            id: 'deepseek-flash',
+            name: 'DeepSeek V4.1 Flash',
+            protocol: 'openai-completions',
+            endpoint: 'https://api.deepseek.com',
+          },
+          {
+            id: 'deepseek-v4-pro',
+            name: 'DeepSeek V4 Pro',
+            protocol: 'openai-completions',
+            endpoint: 'https://api.deepseek.com',
+          },
+        ],
+      }),
+      pi_provider_models_import: (args) => {
+        imported.push(args as { providerId: string; models: unknown })
+        return {}
+      },
+    })
+    const user = userEvent.setup()
+    render(
+      <LanguageProvider>
+        <CatalogProvidersPanel installed={['deepseek-flash']} onCatalog={(snapshot) => applied.push(snapshot)} />
+      </LanguageProvider>,
+    )
+
+    await user.click(await screen.findByTestId('provider-sync-deepseek'))
+    const dialog = await screen.findByTestId('provider-models-dialog')
+    // One of the two is already in the catalog: it is marked, not offered twice.
+    expect(within(dialog).getByText('DeepSeek V4.1 Flash').closest('label')).toHaveTextContent(
+      '已添加',
+    )
+    expect(within(dialog).getByTestId('provider-models-add')).toHaveTextContent('添加选中的 1 个')
+
+    await user.click(within(dialog).getByTestId('provider-models-add'))
+    await waitFor(() => expect(imported).toHaveLength(1))
+    expect(imported[0].providerId).toBe('deepseek')
+    expect(imported[0].models).toEqual([
+      {
+        id: 'deepseek-v4-pro',
+        name: 'DeepSeek V4 Pro',
+        protocol: 'openai-completions',
+        endpoint: 'https://api.deepseek.com',
+      },
+    ])
+    // The import answer is the new catalog: the page applies it instead of
+    // re-reading a runtime that just changed.
+    expect(applied).toHaveLength(1)
+    expect(await screen.findByText('已为 DeepSeek 添加 1 个模型')).toBeTruthy()
+  })
+
+  it('will not sync a provider that has no credential yet', async () => {
+    installHost()
+    render(
+      <LanguageProvider>
+        <CatalogProvidersPanel />
+      </LanguageProvider>,
+    )
+    const button = await screen.findByTestId('provider-sync-cloudflare-workers-ai')
+    expect(button).toBeDisabled()
+    expect(button).toHaveAttribute('title', '先配置凭据，再同步模型')
+  })
+
   it('surfaces a broken credential store instead of showing an empty list', async () => {
     installHost({
       pi_providers: () => ({

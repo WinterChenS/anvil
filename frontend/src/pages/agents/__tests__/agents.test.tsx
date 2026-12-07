@@ -69,9 +69,11 @@ describe('agents sample entry', () => {
     const detail = screen.getByTestId('agents-detail')
     expect(within(detail).getByRole('heading', { name: '迁移工程师' })).toBeInTheDocument()
     expect(within(detail).getAllByText('负责代码库迁移、依赖升级与兼容性评估。').length).toBeGreaterThan(0)
-    expect(within(detail).getAllByText('Pi Agent').length).toBeGreaterThan(0)
     expect(within(detail).getAllByText('claude-sonnet-4.5').length).toBeGreaterThan(0)
-    expect(within(detail).getByText('思考 · 中')).toBeInTheDocument()
+    // The level is pi's flag, printed verbatim — never 「思考 · 中」. It appears
+    // twice on purpose: as the hero chip and as the selected option.
+    expect(within(detail).getAllByText('Medium').length).toBeGreaterThan(0)
+    expect(within(detail).getByLabelText('思考深度')).toHaveValue('medium')
     expect(within(detail).getByText('权限 · 中风险确认')).toBeInTheDocument()
     expect(within(detail).getByText('4 skills')).toBeInTheDocument()
     expect(within(detail).getAllByRole('tab')).toHaveLength(5)
@@ -209,7 +211,10 @@ describe('agents i18n', () => {
     expect(within(detail).getByRole('tab', { name: 'Sub-bots 2' })).toBeInTheDocument()
     expect(within(detail).getByRole('tab', { name: 'Permission boundaries' })).toBeInTheDocument()
     expect(within(detail).getByRole('tab', { name: 'Run history' })).toBeInTheDocument()
-    expect(within(detail).getByText('Bot runtime')).toBeInTheDocument()
+    // The runtime is the bundled one and no longer has a field; the thinking
+    // level is the first control on the tab, and it reads as pi's own value.
+    expect(within(detail).getByLabelText('Thinking depth')).toBeInTheDocument()
+    expect(within(detail).getByLabelText('Thinking depth')).toHaveValue('medium')
     expect(screen.getByTestId('agent-save')).toHaveTextContent('Save')
     await user.clear(screen.getByTestId('agent-field-name'))
     await user.click(screen.getByTestId('agent-save'))

@@ -32,6 +32,22 @@ pub fn log_event(state: State<'_, HostState>, message: String) {
     state.log_event(&message);
 }
 
+/// Read one picked image so the composer can show it on hover.
+///
+/// A chip in the composer is a path, and a path cannot be drawn: the page asks
+/// for the bytes only while the pointer rests on the chip. Nothing is confined
+/// to the project here — the reader picked the file themselves, and the bytes
+/// go straight back to the window that asked, never to a log.
+#[tauri::command]
+pub async fn read_image_preview(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        anvil_session::preview::image_data_url(std::path::Path::new(&path))
+            .map_err(|error| error.to_wire().to_string())
+    })
+    .await
+    .map_err(|error| format!("image preview: the read ended unexpectedly: {error}"))?
+}
+
 /// Open a link from an assistant answer in the reader's own browser.
 ///
 /// A Tauri webview treats `target="_blank"` as a navigation it either refuses

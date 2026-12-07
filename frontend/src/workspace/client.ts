@@ -53,3 +53,15 @@ export function pickWorkspaceFile(): Promise<string | null> {
 export function pickWorkspaceFiles(): Promise<string[]> {
   return call<string[]>('workspace_pick_files')
 }
+
+/**
+ * One picked image as a data URL, for the composer's hover preview.
+ *
+ * A chip is a path, and a path cannot be drawn: the page asks for the bytes only
+ * while the pointer rests on the chip. The host refuses anything that is not an
+ * image and anything over its budget, so a stray hover cannot pull a huge file
+ * through the bridge.
+ */
+export function readImagePreview(path: string): Promise<string> {
+  return call<string>('read_image_preview', { path })
+}

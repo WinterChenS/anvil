@@ -1041,6 +1041,95 @@ pub fn save_custom_provider(home: &Path, draft: &CustomProviderDraft) -> Result<
     write_object(&models_file(home), &root)
 }
 
+/// Where a custom provider points and what it authenticates with.
+pub struct CustomTarget {
+    pub base_url: String,
+    pub api: String,
+    pub api_key: Option<String>,
+}
+
+/// The endpoint and credential of a `models.json` provider.
+///
+/// The key never leaves the host: the page may ask for a model list, but the
+/// request that needs the secret is made here.
+pub fn custom_target(home: &Path, provider_id: &str) -> Option<CustomTarget> {
+    let root = read_object(&models_file(home), 8 << 20).ok()?;
+    let entry = root.get("providers")?.get(provider_id)?;
+    let base_url = entry.get("baseUrl").and_then(Value::as_str)?.trim();
+    if base_url.is_empty() {
+        return None;
+    }
+    Some(CustomTarget {
+        base_url: base_url.to_string(),
+        api: entry
+            .get("api")
+            .and_then(Value::as_str)
+            .unwrap_or("openai-completions")
+            .to_string(),
+        api_key: entry
+            .get("apiKey")
+            .or_else(|| entry.get("api_key"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+    })
+}
+
+/// Append model ids to a custom provider's `models.json` entry.
+///
+/// A provider is listed by its models, so "sync" on a custom endpoint is a write
+/// to the file pi reads — unlike a built-in provider, whose list pi already
+/// knows and where the catalog is the only place a sync can land. Existing ids
+/// keep their position and their extra fields; only new ones are appended.
+pub fn add_custom_provider_models(
+    home: &Path,
+    provider_id: &str,
+    model_ids: &[String],
+) -> Result<usize> {
+    if spec(provider_id).is_some() {
+        return Err(Error::Rejected(format!(
+            "{provider_id:?} is a built-in provider; its models come from pi's catalogue"
+        )));
+    }
+    let path = models_file(home);
+    let mut root = read_object(&path, 8 << 20)?;
+    let providers = root
+        .get_mut("providers")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| Error::Rejected("models.json has no providers entry".into()))?;
+    let entry = providers
+        .get_mut(provider_id)
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| Error::NotFound(format!("custom provider {provider_id:?}")))?;
+    if !entry.contains_key("models") {
+        entry.insert("models".to_string(), Value::Array(Vec::new()));
+    }
+    let models = entry
+        .get_mut("models")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| Error::Rejected(format!("{provider_id:?} has a non-array models entry")))?;
+    let mut added = 0usize;
+    for raw in model_ids {
+        let id = raw.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let exists = models
+            .iter()
+            .any(|item| item.get("id").and_then(Value::as_str) == Some(id));
+        if exists {
+            continue;
+        }
+        models.push(json!({ "id": id }));
+        added += 1;
+    }
+    if added > 0 {
+        write_object(&path, &root)?;
+    }
+    Ok(added)
+}
+
 /// Remove a custom provider from `models.json`.
 ///
 /// A built-in id is rejected: deleting pi's own provider entry would be a lie
@@ -1149,6 +1238,49 @@ mod tests {
         ] {
             assert!(oauth.contains(&expected), "{expected} should sign in");
         }
+    }
+
+    #[test]
+    fn a_custom_provider_gains_the_models_the_sync_found() {
+        let home = scratch("custom-models");
+        save_custom_provider(
+            &home,
+            &CustomProviderDraft {
+                id: "gw".into(),
+                name: None,
+                base_url: "https://gw.example.com/v1".into(),
+                api: "openai-completions".into(),
+                api_key: Some("sk-local".into()),
+                models: vec!["alpha".into()],
+            },
+        )
+        .expect("save custom provider");
+
+        let added = add_custom_provider_models(
+            &home,
+            "gw",
+            &["beta".into(), "alpha".into(), "  ".into()],
+        )
+        .expect("append models");
+        assert_eq!(added, 1, "only the new id is a change");
+
+        let snapshot = snapshot(&home);
+        let row = snapshot
+            .accounts
+            .iter()
+            .find(|account| account.id == "gw")
+            .expect("custom row");
+        assert_eq!(row.models, vec!["alpha", "beta"], "order is kept, nothing duplicated");
+        // The endpoint and key the provider already had must survive the edit.
+        assert_eq!(row.base_url.as_deref(), Some("https://gw.example.com/v1"));
+        assert_eq!(row.credential.as_deref(), Some("api_key"));
+
+        // A built-in provider is listed by pi itself; appending here would be a
+        // second, contradicting answer to the same question.
+        let refused = add_custom_provider_models(&home, "anthropic", &["x".into()])
+            .expect_err("built-in provider");
+        assert_eq!(refused.code(), "rejected");
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]

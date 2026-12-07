@@ -699,6 +699,15 @@ export function CatalogModelsPanel({ view }: { view: CatalogView }) {  const { t
   }, [runtimes])
   const active = tabs.find((runtime) => runtime.runtimeId === tab)?.runtimeId ?? tabs[0]?.runtimeId ?? ''
   const models = modelsFor(view.snapshot, active)
+  // Provider accounts are pi's own: the ids to mark as already added come from
+  // pi's rows whether or not its tab is the one on screen.
+  const piModelIds = useMemo(
+    () =>
+      (view.snapshot?.models ?? [])
+        .filter((model) => model.runtimeId === 'pi')
+        .map((model) => model.modelId),
+    [view.snapshot],
+  )
   const sorted = useMemo(
     () => [...models].sort((left, right) => Number(right.isDefault) - Number(left.isDefault)),
     [models],
@@ -799,8 +808,13 @@ export function CatalogModelsPanel({ view }: { view: CatalogView }) {  const { t
   return (
     <>
       {/* Accounts sit above the models: a model list without a credential behind
-          it is a list of models nobody can call. */}
-      <CatalogProvidersPanel onChanged={() => void view.syncRuntime(active)} />
+          it is a list of models nobody can call. Providers are pi's, so the sync
+          dialog marks the ids already in pi's list — not the open tab's. */}
+      <CatalogProvidersPanel
+        installed={piModelIds}
+        onCatalog={view.apply}
+        onChanged={() => void view.syncRuntime(active)}
+      />
       <div className="cat-panel" data-testid="catalog-models">
       <div className="cat-panel-head">
         <div>
@@ -955,7 +969,11 @@ export function CatalogModelsPanel({ view }: { view: CatalogView }) {  const { t
                     <td className="mono">{model.runtimeId}</td>
                     <td>
                       <span className="cat-sub">
-                        {model.origin === 'custom' ? t('catalog.models.custom') : t('catalog.models.discovered')}
+                        {model.origin === 'custom'
+                          ? t('catalog.models.custom')
+                          : model.origin === 'provider'
+                            ? t('catalog.models.fromProvider')
+                            : t('catalog.models.discovered')}
                       </span>
                       {model.endpoint && <span className="cat-sub mono" title={model.endpoint}>{model.endpoint}</span>}
                     </td>

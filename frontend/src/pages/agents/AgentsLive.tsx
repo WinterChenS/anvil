@@ -32,6 +32,7 @@ import {
 import { useCatalog } from '../../catalog/useCatalog'
 import Icon from '../../shell/Icon'
 import AgentAvatar from '../../shell/AgentAvatar'
+import { THINKING_LABELS, THINKING_LEVELS } from '../../shell/thinking'
 import { ROUTES_BY_ID } from '../../shell/routes'
 import './agents.css'
 
@@ -45,13 +46,6 @@ interface Editor {
   draft: CatalogAgentDraft
 }
 
-const THINKING: Thinking[] = ['off', 'low', 'medium', 'high']
-const THINKING_KEYS: Record<Thinking, MessageKey> = {
-  off: 'agents.thinking.off',
-  low: 'agents.thinking.low',
-  medium: 'agents.thinking.medium',
-  high: 'agents.thinking.high',
-}
 const CONTEXT_WINDOWS = ['200K', '400K', '1M']
 const PERMISSIONS: Array<{ id: Permission; label: MessageKey; desc: MessageKey }> = [
   { id: 'readonly', label: 'agents.perm.readonly', desc: 'agents.perm.readonlyDesc' },
@@ -222,7 +216,12 @@ export default function AgentsLive() {
   }
 
   const begin = (groupKind: 'main' | 'sub' = 'main') => {
-    const runtimeId = runtimes[0]?.runtimeId ?? ''
+    // One runtime is bundled with the app, so a new bot is bound to it instead of
+    // asking a question with a single honest answer. A saved bot keeps whatever
+    // runtime it already had; editing must not rewrite it behind the reader.
+    const runtimeId = runtimes.some((runtime) => runtime.runtimeId === 'pi')
+      ? 'pi'
+      : runtimes[0]?.runtimeId ?? 'pi'
     const draft: CatalogAgentDraft = {
       ...blankAgentDraft(),
       runtimeId,
@@ -266,8 +265,10 @@ export default function AgentsLive() {
       setError(t('agents.validation.subDescription'))
       return
     }
-    if (!draft.runtimeId || !draft.modelId) {
-      setError(t('agents.live.pickRuntime'))
+    if (!draft.modelId) {
+      // The runtime is the bundled one; the only binding left to choose is the
+      // model, so that is the one the error names.
+      setError(t('agents.validation.modelRequired'))
       return
     }
     setSaving(true)
@@ -470,9 +471,8 @@ export default function AgentsLive() {
                     <h2>{draft.name || t('agents.live.new')}</h2>
                     <p>{draft.description || t('agents.form.description')}</p>
                     <div className="agents-chips">
-                      <span className="agents-chip">{draft.runtimeId || t('agents.form.runtime')}</span>
                       <span className="agents-chip">{draft.modelId || t('agents.form.model')}</span>
-                      <span className="agents-chip">{t(THINKING_KEYS[draft.thinking])}</span>
+                      <span className="agents-chip">{THINKING_LABELS[draft.thinking]}</span>
                       <span className="agents-chip">{t('agents.permissionChip', { level: t(PERMISSION_KEYS[draft.permission]) })}</span>
                       <span className="agents-chip">{t('agents.skills', { count: draft.skills.length })}</span>
                     </div>
@@ -531,7 +531,7 @@ export default function AgentsLive() {
 
                 <div role="tabpanel" id={`agent-pane-${tab}`} aria-labelledby={`agent-tab-${tab}`}>
                   {tab === 'basic' ? (
-                    <BasicPanel draft={draft} patch={patch} runtimes={runtimes} models={draftModels} t={t} />
+                    <BasicPanel draft={draft} patch={patch} models={draftModels} t={t} />
                   ) : null}
                   {tab === 'prompt' ? (
                     <PromptPanel draft={draft} patch={patch} skills={draftSkills} t={t} />
@@ -608,13 +608,11 @@ function AgentRow({
 function BasicPanel({
   draft,
   patch,
-  runtimes,
   models,
   t,
 }: {
   draft: CatalogAgentDraft
   patch: (change: Partial<CatalogAgentDraft>) => void
-  runtimes: CatalogRuntime[]
   models: CatalogModel[]
   t: Translate
 }) {
@@ -670,24 +668,7 @@ function BasicPanel({
         />
       </label>
       <div className="agents-form-grid">
-        <label className="agents-field">
-          <span>{t('agents.form.runtime')}</span>
-          <select
-            aria-label={t('agents.form.runtime')}
-            data-testid="agents-live-runtime"
-            value={draft.runtimeId}
-            onChange={(event) => patch({ runtimeId: event.target.value, modelId: '' })}
-          >
-            <option value="">{t('agents.live.pickRuntime')}</option>
-            {runtimes.map((runtime) => (
-              <option key={runtime.runtimeId} value={runtime.runtimeId}>
-                {runtime.displayName || runtime.runtimeId} · {runtime.runtimeId}
-              </option>
-            ))}
-          </select>
-          <small>{t('agents.form.runtimeHint')}</small>
-        </label>
-        <label className="agents-field">
+        <label className="agents-field agents-field-wide">
           <span>{t('agents.form.model')}</span>
           <select
             aria-label={t('agents.form.model')}
@@ -715,8 +696,8 @@ function BasicPanel({
             value={draft.thinking}
             onChange={(event) => patch({ thinking: event.target.value as Thinking })}
           >
-            {THINKING.map((level) => (
-              <option key={level} value={level}>{t(THINKING_KEYS[level])}</option>
+            {THINKING_LEVELS.map((level) => (
+              <option key={level} value={level}>{THINKING_LABELS[level]}</option>
             ))}
           </select>
           <small>{t('agents.form.thinkingHint')}</small>

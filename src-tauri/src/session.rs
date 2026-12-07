@@ -317,7 +317,7 @@ impl SessionState {
     ) -> Result<SessionSummary, String> {
         let (agent, skills) = self.agent_config(agent_id)?;
         let memory = if agent.memory {
-            self.memory_prompt(agent_id)?
+            self.memory_prompt(&agent)?
         } else {
             String::new()
         };
@@ -401,10 +401,17 @@ impl SessionState {
 
     /// Cross-session memory is a short block of the agent's own past conclusions.
     /// Truncation is by characters, never by byte index into UTF-8.
-    fn memory_prompt(&self, agent_id: &str) -> Result<String, String> {
+    ///
+    /// The ledger files a session under the agent's *slug* (what `open` writes),
+    /// the catalog is read by *id*, and a chat started from the model picker
+    /// stores the empty id when it runs the built-in agent. Asking for only one
+    /// of those made the switch look dead: the block was always empty.
+    fn memory_prompt(&self, agent: &anvil_catalog::model::AgentRecord) -> Result<String, String> {
+        let names = anvil_session::model::agent_memory_names(&agent.id, &agent.slug, agent.is_default);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let entries = self.with_reader(|store| {
             store
-                .agent_memory(agent_id, 3)
+                .agent_memory(&names, 3)
                 .map_err(|error| error.to_wire().to_string())
         })?;
         if entries.is_empty() {
@@ -666,7 +673,7 @@ pub async fn session_open(
         Some(id) => {
             let (agent, skills) = state.agent_config(id)?;
             let memory = if agent.memory {
-                state.memory_prompt(id)?
+                state.memory_prompt(&agent)?
             } else {
                 String::new()
             };

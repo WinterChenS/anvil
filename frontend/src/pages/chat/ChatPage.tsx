@@ -44,6 +44,7 @@ import {
   SubAgentList,
   mergeSubAgents,
 } from './SubAgents'
+import { THINKING_LABELS } from '../../shell/thinking'
 import {
   describeSessionError,
   browserAction,
@@ -79,6 +80,7 @@ import { imageSrc } from '../../chat/image'
 import { useWorkspace } from '../../workspace/WorkspaceProvider'
 import { copyText } from './copyText'
 import { pickWorkspace, pickWorkspaceFiles } from '../../workspace/client'
+import { useImageHoverPreview } from './useImageHover'
 import ChatRail, { type RailTab } from './ChatRail'
 import { sampleChat, useChatSample, type ChatProse, type ChatTool, type SampleMessage } from './sampleData'
 import { useChatHistory } from '../../chat/ChatHistoryProvider'
@@ -103,6 +105,8 @@ type Attachment = {
   path?: string
   size?: string
 }
+
+
 
 /** One row of the `@` picker: a project file, an installed skill, or a
  *  command the page itself runs. */
@@ -185,24 +189,6 @@ const PERMISSION_KEY = 'anvil.chat.permission'
 
 /** Persisted thinking level for the composer's picker. */
 const THINKING_KEY = 'anvil.chat.thinking'
-
-/**
- * How each level reads in the picker.
- *
- * Deliberately not translated: these are pi's own `--thinking` values, and a
- * picker that says 「思考 · 高」 while the command says `--thinking high` makes
- * the one thing the control exists for — knowing what the runtime was told —
- * harder to check.
- */
-const THINKING_LABELS: Record<ThinkingLevel, string> = {
-  off: 'Off',
-  minimal: 'Minimal',
-  low: 'Low',
-  medium: 'Medium',
-  high: 'High',
-  xhigh: 'Extra high',
-  max: 'Max',
-}
 
 /** The level stored last time, if it is still one pi accepts. */
 function storedThinking(): ThinkingLevel {
@@ -3254,6 +3240,7 @@ function Composer({
   const composerPlusRef = useRef<HTMLButtonElement>(null)
   /** Where the caret must land after React rewrites the draft. */
   const caretTarget = useRef<number | null>(null)
+  const imageHover = useImageHoverPreview()
 
   // The "+" drawer is a popover: pressing anywhere outside it (or on the button
   // that opened it) dismisses it. Both pointerdown and mousedown are watched in
@@ -3884,7 +3871,12 @@ function Composer({
         {attachments.length > 0 ? (
           <div className="chat-composer-attachments" data-testid="chat-attachments" aria-live="polite">
             {attachments.map((attachment) => (
-              <span key={attachment.id} className={`chat-attachment${attachment.kind === 'skill' ? ' is-skill' : ''}`}>
+              <span
+                key={attachment.id}
+                className={`chat-attachment${attachment.kind === 'skill' ? ' is-skill' : ''}`}
+                onMouseEnter={(event) => imageHover.show(attachment, event.currentTarget)}
+                onMouseLeave={imageHover.hide}
+              >
                 <Icon
                   name={attachment.kind === 'skill' ? 'puzzle' : attachment.kind === 'dir' ? 'folder' : 'file'}
                   size={12}
@@ -3904,6 +3896,16 @@ function Composer({
               </span>
             ))}
           </div>
+        ) : null}
+        {imageHover.hover ? (
+          <span
+            className="chat-image-hover"
+            style={{ left: `${imageHover.hover.left}px`, top: `${imageHover.hover.top}px` }}
+            data-testid="attachment-image-preview"
+            aria-hidden="true"
+          >
+            <img src={imageHover.hover.src} alt="" />
+          </span>
         ) : null}
         {mentionOpen && !sample ? (
           <div

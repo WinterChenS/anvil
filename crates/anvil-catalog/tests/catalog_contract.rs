@@ -22,7 +22,7 @@ use anvil_catalog::runtime::adapter::{
 };
 use anvil_catalog::runtime::registry::Registry;
 use anvil_catalog::runtime::service::{CatalogService, Timeouts};
-use anvil_catalog::store::Store;
+use anvil_catalog::store::{ProviderModel, Store};
 use anvil_catalog::{clock, mcp, secrets};
 
 /// What a scripted adapter should answer for one sync kind.
@@ -1069,6 +1069,90 @@ fn a_discovered_model_is_in_the_picker_from_the_start() {
         .set_model_enabled("pi", "missing", true)
         .expect_err("unknown model");
     assert_eq!(unknown.code(), "not_found");
+}
+
+/// A model synced from a provider's own catalogue is not something the runtime
+/// reports: pi keeps its built-in lists in code. It therefore survives a rescan
+/// — the row is the reader's, not discovery's — and arrives switched on, because
+/// picking it in the dialog was the decision.
+#[test]
+fn a_synced_provider_model_survives_the_next_rescan() {
+    let mut store = Store::open_in_memory().expect("store");
+    let at = clock::now_rfc3339();
+    store
+        .replace_models("pi", &[model("pi", "alpha")], &at)
+        .expect("discover");
+    store
+        .import_models(
+            "pi",
+            &[ProviderModel {
+                model_id: "claude-opus-4-5",
+                display_name: "Claude Opus 4.5",
+                protocol: Some("anthropic-messages"),
+                endpoint: Some("https://api.anthropic.com"),
+            }],
+            &at,
+        )
+        .expect("import");
+
+    let rows = store.models().expect("models");
+    let synced = rows
+        .iter()
+        .find(|row| row.model_id == "claude-opus-4-5")
+        .expect("synced row");
+    assert_eq!(synced.origin, "provider");
+    assert!(synced.enabled, "a synced model must be pickable");
+    assert_eq!(synced.display_name, "Claude Opus 4.5");
+    assert_eq!(synced.endpoint.as_deref(), Some("https://api.anthropic.com"));
+
+    // The runtime still reports only what it knows.
+    store
+        .replace_models("pi", &[model("pi", "alpha")], &at)
+        .expect("rescan");
+    let after = store.models().expect("models");
+    assert!(
+        after.iter().any(|row| row.model_id == "claude-opus-4-5"),
+        "a rescan dropped a model the reader synced"
+    );
+}
+
+/// The same model imported twice must not duplicate, and a row the reader added
+/// by hand keeps its own origin and endpoint — the catalogue only renames it.
+#[test]
+fn importing_the_same_models_twice_is_idempotent() {
+    let mut store = Store::open_in_memory().expect("store");
+    let at = clock::now_rfc3339();
+    store
+        .upsert_custom_model(anvil_catalog::store::CustomModel {
+            runtime_id: "pi",
+            model_id: "hand-added",
+            display_name: "Hand added",
+            protocol: Some("openai"),
+            endpoint: Some("http://127.0.0.1:9000/v1"),
+            credential_ref: None,
+            updated_at: &at,
+        })
+        .expect("custom");
+
+    let rows = [ProviderModel {
+        model_id: "hand-added",
+        display_name: "Hand added (catalogue)",
+        protocol: Some("openai-responses"),
+        endpoint: Some("https://api.example.com/v1"),
+    }];
+    store.import_models("pi", &rows, &at).expect("first");
+    store.import_models("pi", &rows, &at).expect("second");
+
+    let models = store.models().expect("models");
+    assert_eq!(models.len(), 1, "import duplicated a row");
+    let row = &models[0];
+    assert_eq!(row.origin, "custom", "an imported row overwrote a hand-added one");
+    assert_eq!(
+        row.endpoint.as_deref(),
+        Some("http://127.0.0.1:9000/v1"),
+        "the catalogue rewrote an endpoint the reader had set"
+    );
+    assert_eq!(row.display_name, "Hand added (catalogue)");
 }
 
 fn draft(name: Option<&str>, runtime_id: &str, model_id: &str) -> AgentDraft {

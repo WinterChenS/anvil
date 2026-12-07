@@ -5,6 +5,7 @@
 // honest "not connected" state instead of inventing messages.
 
 import { invokeHost, isTauriHost } from '../host/tauri'
+import type { ThinkingLevel } from '../shell/thinking'
 
 export type SessionStatus = 'idle' | 'running' | 'aborted' | 'failed' | 'archived'
 export type SessionRole = 'system' | 'user' | 'assistant' | 'tool'
@@ -413,21 +414,11 @@ export type PermissionMode = 'readonly' | 'medium' | 'high' | 'full'
 /**
  * How hard the runtime should think on this turn.
  *
- * These are pi's own `--thinking` values, in pi's order, and the composer shows
- * them verbatim: a level is a runtime flag, not product prose, so translating
- * it would make the picker disagree with the command it produces.
+ * The list itself lives in `shell/thinking`, because the bot editor offers the
+ * same flag: two copies would be two chances to disagree about what pi accepts.
  */
-export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
-
-export const THINKING_LEVELS: readonly ThinkingLevel[] = [
-  'off',
-  'minimal',
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
-]
+export type { ThinkingLevel } from '../shell/thinking'
+export { THINKING_LEVELS } from '../shell/thinking'
 
 export function sendTurn(
   sessionId: string,

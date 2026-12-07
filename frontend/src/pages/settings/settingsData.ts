@@ -126,5 +126,3 @@ export const samplePermissions = [
   { id: 'full-control', titleKey: 'settings.perm.full', subKey: 'settings.perm.fullSub', badgeKey: 'settings.perm.careful' },
 ]
 
-export const modelRouteModels = ['gpt-5.1', 'claude-sonnet-4.5', 'gemini-3-pro']
-export const fastRouteModels = ['claude-haiku-4.5', 'gpt-5-mini', 'gemini-3-flash']

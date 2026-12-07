@@ -19,6 +19,7 @@ import './agents.css'
 import { useCatalog } from '../../catalog/useCatalog'
 import { CatalogRuntimeTable, CatalogSummary } from '../../catalog/CatalogPanels'
 import AgentsLive from './AgentsLive'
+import { THINKING_LABELS } from '../../shell/thinking'
 
 type AgentTab = 'basic' | 'prompt' | 'sub' | 'perm' | 'runs'
 
@@ -38,26 +39,6 @@ const RUNTIME_KEYS: Record<AgentRecord['runtime'], MessageKey> = {
   'pi-agent': 'agents.runtime.pi',
   'codex-cli': 'agents.runtime.codex',
   'claude-code': 'agents.runtime.claude',
-}
-
-const RUNTIME_OPTION_KEYS: Record<AgentRecord['runtime'], MessageKey> = {
-  'pi-agent': 'agents.runtime.piOption',
-  'codex-cli': 'agents.runtime.codexOption',
-  'claude-code': 'agents.runtime.claudeOption',
-}
-
-const THINKING_KEYS: Record<AgentRecord['thinking'], MessageKey> = {
-  off: 'agents.thinking.off',
-  low: 'agents.thinking.low',
-  medium: 'agents.thinking.medium',
-  high: 'agents.thinking.high',
-}
-
-const CHAT_THINKING_KEYS: Record<AgentRecord['thinking'], MessageKey> = {
-  off: 'chat.composer.thinking.off',
-  low: 'chat.composer.thinking.low',
-  medium: 'chat.composer.thinking.medium',
-  high: 'chat.composer.thinking.high',
 }
 
 const PERMISSION_KEYS: Record<AgentRecord['permission'], MessageKey> = {
@@ -353,9 +334,8 @@ function AgentsPrototype() {
                   <h2>{selected.name}</h2>
                   <p>{selected.description}</p>
                   <div className="agents-chips">
-                    <span className="agents-chip">{runtimeLabel(t, selected.runtime)}</span>
                     <span className="agents-chip">{selected.model}</span>
-                    <span className="agents-chip">{t(CHAT_THINKING_KEYS[selected.thinking])}</span>
+                    <span className="agents-chip">{THINKING_LABELS[selected.thinking]}</span>
                     <span className="agents-chip">{t('agents.permissionChip', { level: t(PERMISSION_KEYS[selected.permission]) })}</span>
                     <span className="agents-chip">{t('agents.skills', { count: selected.skills })}</span>
                   </div>
@@ -546,28 +526,6 @@ function BasicPanel({
       </label>
       <div className="agents-form-grid">
         <label className="agents-field">
-          <span>{t('agents.form.runtime')}</span>
-          <select
-            value={draft.runtime}
-            disabled={!sample}
-            aria-label={t('agents.form.runtime')}
-            onChange={(event) =>
-              setDraft((current) => ({ ...current, runtime: event.target.value as AgentRecord['runtime'] }))
-            }
-          >
-            {sample ? (
-              (Object.keys(RUNTIME_OPTION_KEYS) as AgentRecord['runtime'][]).map((runtime) => (
-                <option key={runtime} value={runtime}>
-                  {t(RUNTIME_OPTION_KEYS[runtime])}
-                </option>
-              ))
-            ) : (
-              <option>{t('agents.form.unavailable')}</option>
-            )}
-          </select>
-          <small>{t('agents.form.runtimeHint')}</small>
-        </label>
-        <label className="agents-field">
           <span>{t('agents.form.model')}</span>
           <select
             value={draft.model}
@@ -600,9 +558,11 @@ function BasicPanel({
             }
           >
             {sample ? (
-              (Object.keys(THINKING_KEYS) as AgentRecord['thinking'][]).map((thinking) => (
+              // The sample row only knows the four levels its fixture carries;
+              // the values are still pi's, and still printed in English.
+              (['off', 'low', 'medium', 'high'] as AgentRecord['thinking'][]).map((thinking) => (
                 <option key={thinking} value={thinking}>
-                  {t(THINKING_KEYS[thinking])}
+                  {THINKING_LABELS[thinking]}
                 </option>
               ))
             ) : (

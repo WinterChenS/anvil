@@ -452,13 +452,35 @@ impl Store {
     /// Only the stored previews are read: injecting whole transcripts would
     /// invent context the user never approved. A session with no assistant text
     /// contributes nothing.
-    pub fn agent_memory(&self, agent_id: &str, limit: usize) -> Result<Vec<(String, String)>> {
-        let mut statement = self.connection.prepare(
+    /// Recall for one agent: how its newest conversations ended.
+    ///
+    /// `names` carries every id the ledger may have stored for it. `open` writes
+    /// the agent's *slug* onto the session while the catalog is read by *id*, and
+    /// a chat started from the model picker stores the empty id when it runs the
+    /// built-in agent — passing only one of them silently found nothing, which is
+    /// why this switch looked broken.
+    pub fn agent_memory(&self, names: &[&str], limit: usize) -> Result<Vec<(String, String)>> {
+        let mut wanted: Vec<&str> = Vec::new();
+        for name in names {
+            if !wanted.contains(name) {
+                wanted.push(name);
+            }
+        }
+        if wanted.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let marks = vec!["?"; wanted.len()].join(", ");
+        let sql = format!(
             "SELECT title, preview FROM sessions
-             WHERE agent_id = ?1 AND TRIM(preview) <> ''
-             ORDER BY updated_at DESC, id DESC LIMIT ?2",
-        )?;
-        let rows = statement.query_map(params![agent_id, limit as i64], |row| {
+             WHERE agent_id IN ({marks}) AND TRIM(preview) <> ''
+             ORDER BY updated_at DESC, id DESC LIMIT ?{}",
+            wanted.len() + 1
+        );
+        let mut statement = self.connection.prepare(&sql)?;
+        let mut args: Vec<&dyn rusqlite::ToSql> = wanted.iter().map(|n| n as &dyn rusqlite::ToSql).collect();
+        let limit = limit as i64;
+        args.push(&limit);
+        let rows = statement.query_map(rusqlite::params_from_iter(args), |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -1438,7 +1460,7 @@ mod persona_tests {
                 .iter()
                 .all(|r| r.session_id == "b1")
         );
-        assert!(store.agent_memory("agent-a", 3).expect("memory").is_empty());
+        assert!(store.agent_memory(&["agent-a"], 3).expect("memory").is_empty());
     }
 
     /// The ledger stores the slug, the page selects by id. One without the
@@ -1456,6 +1478,46 @@ mod persona_tests {
         assert_eq!(found[0].session_id, "s1");
         assert_eq!(found[0].kind, "main");
         assert_eq!(found[0].run_key, "s1");
+    }
+
+    /// Recall has the same id-versus-slug problem as the run list, plus the empty
+    /// id a chat started from the model picker stores. Asking for the catalog id
+    /// alone returned nothing, which made the switch look dead.
+    #[test]
+    fn agent_memory_reads_every_name_the_ledger_files_a_session_under() {
+        let mut store = Store::open_in_memory().expect("store");
+        session(&mut store, "s1", "night-reviewer");
+        session(&mut store, "s2", "");
+        store
+            .append_message(
+                "s1",
+                None,
+                Role::Assistant,
+                "这次迁移先做兼容层",
+                "2026-11-15T00:00:01Z",
+                None,
+            )
+            .expect("first conclusion");
+        store
+            .append_message("s2", None, Role::Assistant, "你好", "2026-11-15T00:00:02Z", None)
+            .expect("picker chat");
+
+        // The catalog id alone finds nothing: the ledger stored the slug.
+        assert!(store
+            .agent_memory(&["agent-123"], 3)
+            .expect("memory")
+            .is_empty());
+
+        let by_slug = store
+            .agent_memory(&["agent-123", "night-reviewer"], 3)
+            .expect("memory");
+        assert_eq!(by_slug.len(), 1);
+        assert_eq!(by_slug[0].1, "这次迁移先做兼容层");
+
+        // The built-in agent also owns the chats nothing was bound to.
+        let picker = store.agent_memory(&["default", ""], 3).expect("memory");
+        assert_eq!(picker.len(), 1);
+        assert_eq!(picker[0].1, "你好");
     }
 
     /// A delegated child has no session of its own. Its whole record is in the

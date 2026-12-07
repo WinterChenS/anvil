@@ -255,10 +255,36 @@ describe('agents live page — prototype parity and real persona', () => {
   it('binds the agent to another model from the runtime’s real catalog', async () => {
     renderPage()
     await screen.findByTestId('agents-live-list')
-    await userEvent.selectOptions(screen.getByLabelText('运行时模型'), 'auto/deep')
+    await userEvent.selectOptions(screen.getByLabelText('模型'), 'auto/deep')
     await userEvent.click(screen.getByTestId('agent-save'))
     await waitFor(() => expect(mocks.saveCatalogAgent).toHaveBeenCalledTimes(1))
     expect(mocks.saveCatalogAgent.mock.calls[0][0]).toMatchObject({ modelId: 'auto/deep', runtimeId: 'pi' })
+  })
+
+  it('offers pi’s thinking levels in English and no runtime field of its own', async () => {
+    renderPage()
+    await screen.findByTestId('agents-live-list')
+    // One runtime is bundled, so the question "which runtime?" has no honest
+    // alternatives left to show.
+    expect(screen.queryByTestId('agents-live-runtime')).toBeNull()
+
+    const thinking = screen.getByTestId('agent-field-thinking') as HTMLSelectElement
+    expect([...thinking.options].map((option) => option.textContent)).toEqual([
+      'Off',
+      'Minimal',
+      'Low',
+      'Medium',
+      'High',
+      'Extra high',
+      'Max',
+    ])
+
+    // The value is pi's own flag, so the bot runs with exactly what the editor
+    // shows — including the levels the old four-option list did not offer.
+    await userEvent.selectOptions(thinking, 'xhigh')
+    await userEvent.click(screen.getByTestId('agent-save'))
+    await waitFor(() => expect(mocks.saveCatalogAgent).toHaveBeenCalledTimes(1))
+    expect(mocks.saveCatalogAgent.mock.calls[0][0]).toMatchObject({ thinking: 'xhigh' })
   })
 
   it('persists the permission, sub-agent and non-enforceable fields too', async () => {

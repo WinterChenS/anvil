@@ -366,7 +366,7 @@ describe('catalog panels', () => {
     )
     await waitFor(() => expect(screen.getByTestId('catalog-models')).toBeInTheDocument())
     const sync = screen.getByTestId('catalog-models-sync')
-    expect(sync).toHaveAccessibleName('同步模型')
+    expect(sync).toHaveAccessibleName('重新扫描')
     await waitFor(() => expect(sync).not.toBeDisabled())
 
     await user.click(sync)

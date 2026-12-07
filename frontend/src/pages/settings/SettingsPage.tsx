@@ -15,8 +15,6 @@ import {
   type AuditShare,
 } from '../../chat/client'
 import {
-  fastRouteModels,
-  modelRouteModels,
   sampleAgentBars,
   sampleEnvVars,
   sampleExecutions,
@@ -413,24 +411,6 @@ function ModelsPanel({ sample, onNotice }: { sample: boolean; onNotice: (message
             testId="settings-models-empty"
           />
         )}
-      </Card>
-
-      <Card title={t('settings.route.title')} sub={t('settings.route.sub')} testId="settings-route">
-        <div className="st-rows">
-          <SettingRow title={t('settings.route.complex')} sub={t('settings.route.complexSub')}>
-            <select className="st-select" aria-label={t('settings.route.complex')} disabled={!sample}>
-              {modelRouteModels.map((value) => <option key={value}>{value}</option>)}
-            </select>
-          </SettingRow>
-          <SettingRow title={t('settings.route.fast')} sub={t('settings.route.fastSub')}>
-            <select className="st-select" aria-label={t('settings.route.fast')} disabled={!sample}>
-              {fastRouteModels.map((value) => <option key={value}>{value}</option>)}
-            </select>
-          </SettingRow>
-          <SettingRow title={t('settings.route.failover')} sub={t('settings.route.failoverSub')}>
-            <Switch checked={sample} label={t('settings.route.failover')} disabled={!sample} onChange={() => onNotice(t('settings.notice.toggle'))} />
-          </SettingRow>
-        </div>
       </Card>
     </div>
   )

@@ -673,6 +673,43 @@ impl CatalogService {
         })
     }
 
+    /// Add models a provider's catalogue answered with.
+    ///
+    /// The runtime cannot discover these: a built-in provider keeps its models
+    /// in code, so the only way into the picker is for the page to ask the
+    /// provider and hand the answer over. Ids are normalised here — one bad
+    /// entry must not abort a list of forty.
+    pub fn import_provider_models(
+        &mut self,
+        runtime_id: &str,
+        rows: &[crate::store::ProviderModel<'_>],
+    ) -> Result<usize> {
+        if self.registry.capabilities(runtime_id).is_none() {
+            return Err(Error::NotFound(format!(
+                "adapter {runtime_id:?} is not registered"
+            )));
+        }
+        let mut clean: Vec<crate::store::ProviderModel<'_>> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id = row.model_id.trim();
+            if id.is_empty() || id.contains(char::is_whitespace) {
+                continue;
+            }
+            if clean.iter().any(|seen| seen.model_id == id) {
+                continue;
+            }
+            clean.push(crate::store::ProviderModel {
+                model_id: id,
+                display_name: row.display_name.trim(),
+                protocol: row.protocol.map(str::trim).filter(|value| !value.is_empty()),
+                endpoint: row.endpoint.map(str::trim).filter(|value| !value.is_empty()),
+            });
+        }
+        let now = clock::now_rfc3339();
+        self.store.import_models(runtime_id, &clean, &now)?;
+        Ok(clean.len())
+    }
+
     /// Verify a stored model with a real request.
     pub fn verify_model(&mut self, runtime_id: &str, model_id: &str) -> Result<ModelVerification> {
         let models = self.store.models()?;

@@ -117,7 +117,7 @@ describe('settings sections', () => {
 })
 
 describe('settings sample entry', () => {
-  it('renders the provider table, routing defaults and the runtime cards', async () => {
+  it('renders the provider table and the runtime cards', async () => {
     const user = userEvent.setup()
     renderAt('/?sample=settings')
     expect(screen.getByTestId('sample-banner')).toHaveTextContent('原型样例数据')

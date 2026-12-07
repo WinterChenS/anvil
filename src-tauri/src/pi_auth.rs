@@ -41,6 +41,10 @@ const HELPER: &str = include_str!("pi_auth.mjs");
 /// Name of the helper under the data directory.
 const HELPER_NAME: &str = "pi-auth.mjs";
 
+/// The model-catalogue helper: asks pi which models a provider ships.
+const MODEL_HELPER: &str = include_str!("pi_models.mjs");
+const MODEL_HELPER_NAME: &str = "pi-models.mjs";
+
 /// A sign-in that never resolves must not hold a session for ever.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -173,18 +177,23 @@ fn bundled_pi(
 /// Rewritten only when the bytes differ, so an unchanged app does not touch the
 /// file on every login.
 fn helper_path(state: &CatalogState) -> Result<PathBuf, String> {
+    write_helper(state, HELPER_NAME, HELPER)
+}
+
+/// Same contract, for a second helper script.
+fn write_helper(state: &CatalogState, name: &str, script: &str) -> Result<PathBuf, String> {
     let dir = state
         .database()
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     std::fs::create_dir_all(&dir).map_err(|error| format!("pi login: create {}: {error}", dir.display()))?;
-    let path = dir.join(HELPER_NAME);
+    let path = dir.join(name);
     let unchanged = std::fs::read_to_string(&path)
-        .map(|existing| existing == HELPER)
+        .map(|existing| existing == script)
         .unwrap_or(false);
     if !unchanged {
-        std::fs::write(&path, HELPER)
+        std::fs::write(&path, script)
             .map_err(|error| format!("pi login: write {}: {error}", path.display()))?;
     }
     Ok(path)
@@ -394,6 +403,219 @@ pub async fn pi_provider_models_fetch(
     })
     .await
     .map_err(|error| format!("model list: the probe ended unexpectedly: {error}"))?
+}
+
+/// One model a provider's catalogue offers, as the sync dialog sees it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderModelOption {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+}
+
+/// What "sync models" found, and where it came from.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderModelList {
+    pub provider_id: String,
+    /// `catalogue` — pi's own list, read offline. `endpoint` — the provider was
+    /// asked directly (a custom gateway, whose aliases only it knows).
+    pub source: String,
+    pub models: Vec<ProviderModelOption>,
+}
+
+/// What the model helper prints.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogueReply {
+    #[serde(default)]
+    models: Vec<CatalogueEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogueEntry {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    api: String,
+    #[serde(default)]
+    base_url: String,
+}
+
+/// List the models a provider offers.
+///
+/// A built-in provider's list lives in pi's code, not in `models.json`: without
+/// this, connecting an account added nothing to the picker and the models page
+/// had no way to ask. A custom provider is asked over HTTP instead, with the key
+/// it stores — the secret stays on this side of the boundary.
+#[tauri::command]
+pub async fn pi_provider_models(
+    host: State<'_, HostState>,
+    state: State<'_, CatalogState>,
+    provider_id: String,
+) -> Result<ProviderModelList, String> {
+    if providers::spec(&provider_id).is_some() {
+        let bundle = bundled_pi(&host)?;
+        if !bundle.pi_ai.is_file() {
+            return Err(format!(
+                "the bundled pi runtime is incomplete ({} is missing); reinstall Anvil",
+                bundle.pi_ai.display()
+            ));
+        }
+        let helper = write_helper(&state, MODEL_HELPER_NAME, MODEL_HELPER)?;
+        let node = bundle.node.clone();
+        let module = bundle.pi_ai.clone();
+        let id = provider_id.clone();
+        let models = tauri::async_runtime::spawn_blocking(move || {
+            read_catalogue(&node, &helper, &module, &id)
+        })
+        .await
+        .map_err(|error| format!("model catalogue: the helper ended unexpectedly: {error}"))??;
+        return Ok(ProviderModelList {
+            provider_id,
+            source: "catalogue".to_string(),
+            models,
+        });
+    }
+
+    let target = providers::custom_target(state.home(), &provider_id).ok_or_else(|| {
+        format!("pi does not ship a provider called {provider_id:?}, and models.json has no entry for it")
+    })?;
+    let api = target.api.clone();
+    let endpoint = target.base_url.clone();
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        anvil_catalog::runtime::verify::list_models(
+            &target.base_url,
+            &target.api,
+            target.api_key.as_deref(),
+            Duration::from_secs(6),
+        )
+    })
+    .await
+    .map_err(|error| format!("model list: the probe ended unexpectedly: {error}"))?
+    .map_err(|error| error.to_wire())?;
+    Ok(ProviderModelList {
+        provider_id,
+        source: "endpoint".to_string(),
+        models: report
+            .models
+            .into_iter()
+            .map(|id| ProviderModelOption {
+                name: id.clone(),
+                id,
+                protocol: Some(api.clone()),
+                endpoint: Some(endpoint.clone()),
+            })
+            .collect(),
+    })
+}
+
+/// Add the models the reader picked to the catalog.
+///
+/// A built-in provider's models go into the catalog, which is the only place a
+/// row can live when pi already knows the model. A custom provider is listed
+/// through `models.json`, so its new ids are appended there and the runtime
+/// re-read.
+#[tauri::command]
+pub async fn pi_provider_models_import(
+    state: State<'_, CatalogState>,
+    provider_id: String,
+    models: Vec<ProviderModelOption>,
+) -> Result<anvil_catalog::model::CatalogSnapshot, String> {
+    if providers::spec(&provider_id).is_some() {
+        return state.with_service(|service| {
+            let rows: Vec<anvil_catalog::store::ProviderModel<'_>> = models
+                .iter()
+                .map(|model| anvil_catalog::store::ProviderModel {
+                    model_id: &model.id,
+                    display_name: if model.name.trim().is_empty() {
+                        &model.id
+                    } else {
+                        &model.name
+                    },
+                    protocol: model.protocol.as_deref(),
+                    endpoint: model.endpoint.as_deref(),
+                })
+                .collect();
+            service
+                .import_provider_models("pi", &rows)
+                .map_err(|error| error.to_wire())?;
+            service.snapshot().map_err(|error| error.to_wire())
+        });
+    }
+
+    let ids: Vec<String> = models
+        .iter()
+        .map(|model| model.id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    if providers::custom_target(state.home(), &provider_id).is_none() {
+        return Err(format!("models.json has no provider called {provider_id:?}"));
+    }
+    let home = state.home().to_path_buf();
+    providers::add_custom_provider_models(&home, &provider_id, &ids)
+        .map_err(|error| error.to_wire())?;
+    state.with_service(|service| {
+        // Local read: the models are on disk now, and a sync that probes would
+        // turn "add these" into a multi-second wait on the gateway.
+        let _ = service.sync_models_local("pi");
+        service.snapshot().map_err(|error| error.to_wire())
+    })
+}
+
+/// Run the catalogue helper and parse its one line of JSON.
+fn read_catalogue(
+    node: &Path,
+    helper: &Path,
+    module: &Path,
+    provider_id: &str,
+) -> Result<Vec<ProviderModelOption>, String> {
+    let mut command = Command::new(node);
+    command
+        .arg(helper)
+        .arg("--module")
+        .arg(module)
+        .arg("--provider")
+        .arg(provider_id)
+        .env_remove("NODE_OPTIONS");
+    let output = anvil_catalog::runtime::process::run_prepared(
+        command,
+        "pi model catalogue",
+        Duration::from_secs(20),
+        |_| {},
+    )
+    .map_err(|error| error.to_string())?;
+    if !output.success() {
+        let detail = output.stderr.trim();
+        return Err(if detail.is_empty() {
+            format!("pi could not list {provider_id}'s models")
+        } else {
+            detail.to_string()
+        });
+    }
+    let reply: CatalogueReply = serde_json::from_str(output.stdout.trim())
+        .map_err(|error| format!("model catalogue: unreadable reply: {error}"))?;
+    Ok(reply
+        .models
+        .into_iter()
+        .map(|entry| ProviderModelOption {
+            name: if entry.name.trim().is_empty() {
+                entry.id.clone()
+            } else {
+                entry.name
+            },
+            protocol: Some(entry.api).filter(|value| !value.is_empty()),
+            endpoint: Some(entry.base_url).filter(|value| !value.is_empty()),
+            id: entry.id,
+        })
+        .collect())
 }
 
 /// Remove a custom provider from `models.json`.
