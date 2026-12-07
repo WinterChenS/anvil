@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useI18n } from '../../i18n/LanguageProvider'
 import type { MessageKey } from '../../i18n/catalogue'
 import Icon from '../../shell/Icon'
+import { chatStamp } from '../chat/time'
 import type {
   ConnectorDraft,
   ConnectorField,
@@ -196,7 +197,7 @@ export function LiveConnectorDialog({
                   </span>
                 </dd>
                 <dt>{t('connectors.dialog.probed')}</dt>
-                <dd className="mono">{connector?.probedAt ?? '—'}</dd>
+                <dd>{connector?.probedAt ? chatStamp(connector.probedAt) : '—'}</dd>
                 <dt>{t('connectors.dialog.calls')}</dt>
                 <dd>{connector ? `${connector.calls} · ${t('connectors.dialog.failures')} ${connector.failures}` : '—'}</dd>
                 {connector?.lastError ? (

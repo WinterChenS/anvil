@@ -367,7 +367,7 @@ export default function LiveConnectorsPage() {
                           {t(CAPABILITY_KEYS[capability] ?? 'connectors.cap.read')}
                         </span>
                       ))}
-                      <span className="cx-tag mono">{connector.tools.length} {t('connectors.toolsUnit')}</span>
+                      <span className="cx-tool-count mono">{connector.tools.length} {t('connectors.toolsUnit')}</span>
                     </div>
                   </div>
                   <div className="cx-card-foot">
@@ -471,7 +471,7 @@ export default function LiveConnectorsPage() {
                       <td className="cx-num">{row.calls}</td>
                       <td className="cx-num">
                         {row.failures > 0 ? (
-                          <span className="cx-badge is-warn">{row.failures}</span>
+                          <span className="cx-fail">{row.failures}</span>
                         ) : (
                           <span className="cx-muted">0</span>
                         )}

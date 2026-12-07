@@ -172,9 +172,11 @@ describe('connectors sample entry', () => {
 })
 
 describe('connectors responsive contract', () => {
-  it('declares three, two and one column layouts with scrollable tables', () => {
+  it('fills as many cards as fit, and keeps narrow screens and tables usable', () => {
     const css = readFileSync(resolve(process.cwd(), 'src/pages/connectors/connectors.css'), 'utf8')
-    expect(css).toContain('grid-template-columns: repeat(3, minmax(0, 1fr))')
+    // Cards size themselves: a fixed three-column grid left a half-empty row
+    // whenever a person configured one or two connectors.
+    expect(css).toContain('grid-template-columns: repeat(auto-fill, minmax(272px, 1fr))')
     expect(css).toContain('@media (max-width: 1180px)')
     expect(css).toContain('@media (max-width: 620px)')
     expect(css).toContain('@media (max-width: 900px)')

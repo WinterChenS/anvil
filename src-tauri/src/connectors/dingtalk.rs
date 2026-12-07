@@ -89,16 +89,28 @@ pub fn probe(settings: &Config) -> ProbeOutcome {
     if operator.is_empty() {
         return ProbeOutcome::failed("还没有填操作人 unionId".to_string());
     }
-    let query = format!("/v1.0/doc/docs?operatorId={}&maxResults=1", encode(&operator));
+    // `/v1.0/doc/docs` 强制要求 `keyword`，不带它返回的是
+    // `400 Missingkeyword` —— 一个和权限毫无关系的失败。用它做探测，会让
+    // 一个完全正常的连接器永远显示「验证失败」。「我参与的知识库」只认
+    // operator，正好回答探测要问的那件事：这个身份能不能访问文档。
+    let query = format!(
+        "/v2.0/wiki/mineWorkspaces?operatorId={}&maxResults=1",
+        encode(&operator)
+    );
     match get(settings, &query) {
         Ok(value) => {
-            let count = documents(&value).len();
-            steps.push(format!("以操作人身份调用文档搜索成功（返回 {count} 条）"));
+            let count = workspaces(&value).len();
             if count == 0 {
-                steps.push("搜索没有结果：确认操作人对目标文档 / 知识库有权限".to_string());
+                steps.push("以操作人身份访问成功，但这个身份没有加入任何知识库".to_string());
+            } else {
+                steps.push(format!(
+                    "以操作人身份访问知识库成功（看到 {count} 个知识库）"
+                ));
             }
         }
-        Err(error) => return ProbeOutcome::failed(format!("文档搜索失败：{error}")),
+        Err(error) => {
+            return ProbeOutcome::failed(format!("以操作人身份访问文档失败：{error}"))
+        }
     }
     ProbeOutcome::ok("连接正常", steps)
 }
@@ -127,6 +139,23 @@ fn documents(value: &Value) -> Vec<Value> {
                 return rows.clone();
             }
         }
+    }
+    Vec::new()
+}
+
+/// `mineWorkspaces` answers with one `workspace` object or a list, depending on
+/// how many the operator has; both shapes are read here.
+fn workspaces(value: &Value) -> Vec<Value> {
+    for key in ["workspaces", "items", "data"] {
+        if let Some(rows) = value.get(key).and_then(Value::as_array) {
+            return rows.clone();
+        }
+    }
+    if let Some(one) = value.get("workspace").filter(|one| one.is_object()) {
+        return vec![one.clone()];
+    }
+    if let Some(result) = value.get("result") {
+        return workspaces(result);
     }
     Vec::new()
 }
@@ -289,5 +318,24 @@ mod tests {
             Some("ab".into())
         );
         assert_eq!(block_text(&json!({ "blockType": "divider" })), None);
+    }
+
+    /// `mineWorkspaces` returns a single object when the operator has one
+    /// workspace, and a list otherwise. The probe counts either.
+    #[test]
+    fn workspaces_are_read_in_both_shapes() {
+        assert_eq!(
+            workspaces(&json!({ "workspace": { "workspaceId": "a" } })).len(),
+            1
+        );
+        assert_eq!(
+            workspaces(&json!({ "workspaces": [{ "workspaceId": "a" }, { "workspaceId": "b" }] })).len(),
+            2
+        );
+        assert_eq!(
+            workspaces(&json!({ "result": { "workspaces": [{ "workspaceId": "c" }] } })).len(),
+            1
+        );
+        assert_eq!(workspaces(&json!({})).len(), 0);
     }
 }
