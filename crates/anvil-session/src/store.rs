@@ -302,6 +302,49 @@ impl Store {
         expect_one(changed, "session", id)
     }
 
+    /// Group a session under another project, or drop the grouping entirely.
+    ///
+    /// Nothing on disk is touched: a project is a key in the ledger, so
+    /// detaching only removes the reference and leaves the folder — and every
+    /// other conversation in it — exactly as it was. The project row retires
+    /// when the last conversation leaves it, the same way deleting a session
+    /// retires a project that would otherwise list an empty folder forever.
+    pub fn set_project(&mut self, id: &str, project: &str, at: &str) -> Result<()> {
+        let next = project.trim();
+        let transaction = self.connection.transaction()?;
+        let previous: Option<String> = transaction
+            .query_row(
+                "SELECT project_path FROM sessions WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(previous) = previous else {
+            return Err(Error::NotFound(format!("session {id:?}")));
+        };
+        transaction.execute(
+            "UPDATE sessions SET project_path = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, next, at],
+        )?;
+        if !next.is_empty() {
+            transaction.execute(
+                "INSERT INTO projects (path, name, added_at, last_used_at) VALUES (?1, ?2, ?3, ?3)
+                 ON CONFLICT (path) DO UPDATE SET last_used_at = excluded.last_used_at",
+                params![next, project_name(next), at],
+            )?;
+        }
+        let previous = previous.trim();
+        if !previous.is_empty() && previous != next {
+            transaction.execute(
+                "DELETE FROM projects WHERE path = ?1
+                 AND NOT EXISTS (SELECT 1 FROM sessions WHERE project_path = ?1)",
+                params![previous],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn set_status(&mut self, id: &str, status: SessionStatus, at: &str) -> Result<()> {
         let changed = self.connection.execute(
             "UPDATE sessions SET status = ?2, updated_at = ?3 WHERE id = ?1",
@@ -1591,5 +1634,83 @@ mod persona_tests {
         assert_eq!(reviewer.len(), 1);
         assert_eq!(reviewer[0].tool_calls, 0);
         assert_eq!(reviewer[0].status, "running");
+    }
+}
+
+#[cfg(test)]
+mod project_tests {
+    use super::*;
+
+    fn session(store: &mut Store, id: &str, project: &str) {
+        store
+            .create_session(&NewSession {
+                id,
+                runtime_id: "pi",
+                title: "迁移评估",
+                model: "auto/fast",
+                project_path: project,
+                parent_id: "",
+                branch_at: 0,
+                allow_tools: true,
+                tools: &[],
+                agent_id: "",
+                thinking: "",
+                system_prompt: "",
+                append_prompt: "",
+                skills: &[],
+                at: "2026-12-08T00:00:00Z",
+            })
+            .expect("create");
+    }
+
+    #[test]
+    fn detaching_drops_the_grouping_and_keeps_the_other_conversation() {
+        let mut store = Store::open_in_memory().expect("store");
+        session(&mut store, "s1", "D:/work/alpha");
+        session(&mut store, "s2", "D:/work/alpha");
+
+        store
+            .set_project("s1", "", "2026-12-08T00:00:01Z")
+            .expect("detach");
+
+        // The conversation survives, and it is a personal chat now.
+        let detached = store.session("s1").expect("s1");
+        assert_eq!(detached.project_path, "");
+        // Nothing was deleted: the folder still holds the other conversation.
+        let projects = store.projects().expect("projects");
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].session_count, 1);
+
+        store
+            .set_project("s2", "", "2026-12-08T00:00:02Z")
+            .expect("detach the last one");
+        // The last conversation leaving retires the project row, exactly like
+        // deleting it would have.
+        assert!(store.projects().expect("projects").is_empty());
+        assert!(store.session("s2").is_ok());
+    }
+
+    #[test]
+    fn moving_a_conversation_reindexes_both_projects() {
+        let mut store = Store::open_in_memory().expect("store");
+        session(&mut store, "s1", "D:/work/alpha");
+        session(&mut store, "s2", "D:/work/beta");
+
+        store
+            .set_project("s1", "D:/work/beta", "2026-12-08T00:00:03Z")
+            .expect("move");
+
+        assert_eq!(store.session("s1").expect("s1").project_path, "D:/work/beta");
+        let projects = store.projects().expect("projects");
+        // Alpha lost its only conversation and is gone; beta holds both.
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].session_count, 2);
+    }
+
+    #[test]
+    fn an_unknown_session_cannot_be_refiled() {
+        let mut store = Store::open_in_memory().expect("store");
+        let refused = store.set_project("nope", "", "2026-12-08T00:00:04Z");
+        assert!(matches!(refused, Err(Error::NotFound(_))));
     }
 }

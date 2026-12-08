@@ -1147,6 +1147,21 @@ pub async fn session_set_model(
     })
 }
 
+/// Move a conversation into another project, or out of one when `path` is
+/// empty. The folder on disk is never touched.
+#[tauri::command]
+pub async fn session_set_project(
+    state: State<'_, SessionState>,
+    session_id: String,
+    path: String,
+) -> Result<SessionSummary, String> {
+    state.with_writer(|service| {
+        service
+            .set_project(&session_id, &path)
+            .map_err(|error| error.to_wire().to_string())
+    })
+}
+
 #[tauri::command]
 pub async fn session_rename(
     state: State<'_, SessionState>,

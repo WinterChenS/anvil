@@ -1392,6 +1392,24 @@ impl SessionService {
         self.store.session(session_id)
     }
 
+    /// Move a conversation into another project, or out of one entirely.
+    ///
+    /// The turn that runs next is what changes: its working directory comes
+    /// from the summary, so nothing is rewritten under a running turn. That is
+    /// also why a session with a run in flight refuses the move — the turn in
+    /// progress was started in the old folder and half of it would land in each.
+    pub fn set_project(&mut self, session_id: &str, project: &str) -> Result<SessionSummary> {
+        let summary = self.store.session(session_id)?;
+        if summary.status == SessionStatus::Running {
+            return Err(Error::Rejected(format!(
+                "session {session_id:?} has a run in flight"
+            )));
+        }
+        self.store
+            .set_project(session_id, project, &now_rfc3339())?;
+        self.store.session(session_id)
+    }
+
     pub fn rename(&mut self, session_id: &str, title: &str) -> Result<()> {
         if title.trim().is_empty() {
             return Err(Error::Rejected("a session title must not be empty".into()));

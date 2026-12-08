@@ -1189,6 +1189,57 @@ describe('chat context and approvals', () => {
     await waitFor(() => expect(host.args('session_open')).toMatchObject({ cwd: alpha!.dataset.path }))
   })
 
+  it('detaches the project from the next conversation without touching the folder', async () => {
+    const host = installHost()
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+
+    const chip = await screen.findByTestId('chat-project-trigger')
+    await waitFor(() => expect(chip).not.toBeDisabled())
+    expect(chip).toHaveTextContent('默认工作区')
+
+    await userEvent.click(screen.getByTestId('chat-project-detach'))
+
+    // The chip goes back to "no project"; nothing on disk is asked about.
+    await waitFor(() => expect(chip).toHaveTextContent('无项目'))
+    expect(screen.getByTestId('chat-toast')).toHaveTextContent('已取消项目关联')
+    expect(host.calls).not.toContain('workspace_pick')
+    expect(host.calls).not.toContain('workspace_pick_file')
+
+    await sendOnce('hello')
+    // A conversation without a project runs in its own directory: the host is
+    // told nothing rather than told to use the default workspace.
+    await waitFor(() => {
+      const open = host.args('session_open') as { cwd?: string } | undefined
+      expect(open?.cwd ?? '').toBe('')
+    })
+  })
+
+  it('removes the project from an open conversation through the ledger', async () => {
+    const host = installHost()
+    window.localStorage.setItem('anvil.chat.session', 'pi-a')
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+
+    const bound = await screen.findByTestId('chat-project-bound')
+    // The chip names the folder this conversation is filed under.
+    expect(bound).toHaveTextContent('project')
+
+    await userEvent.click(screen.getByTestId('chat-project-detach'))
+
+    // Only the grouping key changes; the conversation stays where it is.
+    await waitFor(() =>
+      expect(host.args('session_set_project')).toMatchObject({ path: '' }),
+    )
+    expect(await screen.findByTestId('chat-toast')).toHaveTextContent('已取消项目关联')
+  })
+
   it('turns the browse button into a real folder pick and switches to it', async () => {
     const host = installHost()
     render(

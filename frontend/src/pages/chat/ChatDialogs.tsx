@@ -643,11 +643,13 @@ function LiveProjectPanel({
           <div>
             <small>{t('chat.project.current')}</small>
             <b>{currentName}</b>
-            <span className="mono">{workspace.path ?? t('chat.live.loading')}</span>
+            <span className="mono">{workspace.path ?? t('chat.composer.project.none')}</span>
           </div>
-          <span className="chat-tone-success">
-            {workspace.isDefault ? t('workspace.defaultBadge') : t('chat.project.opened')}
-          </span>
+          {workspace.path ? (
+            <span className="chat-tone-success">
+              {workspace.isDefault ? t('workspace.defaultBadge') : t('chat.project.opened')}
+            </span>
+          ) : null}
           {workspace.isDefault ? null : (
             <button
               type="button"

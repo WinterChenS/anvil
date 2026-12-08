@@ -41,6 +41,7 @@
     "allow-session-context",
     "allow-session-rename",
     "allow-session-set-model",
+    "allow-session-set-project",
     "allow-file-preview",
     "allow-browser-open",
     "allow-browser-bounds",

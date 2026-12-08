@@ -62,6 +62,7 @@ import {
   type PiImage,
   type SessionEvent,
   setSessionModel,
+  setSessionProject,
   type ThinkingLevel,
   type UiAnswer,
   type UiRequest,
@@ -75,9 +76,10 @@ import {
   topOffsetFor,
 } from './threadScroll'
 import { ExtensionUiCard } from './ExtensionUiCard'
+import { useAutoGrow } from './useAutoGrow'
 import ChatHistoryPanel from './ChatHistoryPanel'
 import { imageSrc } from '../../chat/image'
-import { useWorkspace } from '../../workspace/WorkspaceProvider'
+import { useWorkspace, workspaceName } from '../../workspace/WorkspaceProvider'
 import { copyText } from './copyText'
 import { pickWorkspace, pickWorkspaceFiles } from '../../workspace/client'
 import { useImageHoverPreview } from './useImageHover'
@@ -1374,6 +1376,23 @@ export default function ChatPage() {
     else if (isNearBottom(event.currentTarget)) followRef.current = true
     touchAt.current = next
   }
+
+  // A growing composer takes room away from the transcript. A reader who is
+  // following the bottom should keep the newest line in view while the box
+  // animates; without this the last line slides behind the input mid-sentence.
+  const followComposerGrow = useCallback(() => {
+    if (sample || !followRef.current) return
+    // Roughly the length of the height transition: the box moves every frame,
+    // so the scroll has to move with it rather than jump once at the end.
+    const until = performance.now() + 220
+    const step = () => {
+      const node = threadRef.current
+      if (!node || !followRef.current) return
+      node.scrollTop = bottomOffset(node)
+      if (performance.now() < until) requestAnimationFrame(step)
+    }
+    requestAnimationFrame(step)
+  }, [sample])
   // The runtime the next turn will run on. pi delegates only through its
   // `subagent` extension, so this is also the condition for the install notice.
   const activeRuntime = liveSession?.runtimeId ?? live.model?.runtimeId ?? ''
@@ -1642,10 +1661,34 @@ export default function ChatPage() {
       )
   }
 
+  // Detaching only drops the reference between the conversation and the
+  // folder. Nothing on disk is touched: the project keeps whatever else lives
+  // in it, and the chat stays where it is, just as a personal chat.
+  const detachProject = () => {
+    const session = live.current?.session
+    if (!session) {
+      workspace.detach()
+      showToast(t('chat.composer.project.detached'))
+      return
+    }
+    if (live.running) return
+    void setSessionProject(session.id, '')
+      .then(() => {
+        void live.refresh()
+        showToast(t('chat.composer.project.detached'))
+      })
+      .catch((cause: unknown) =>
+        showToast(
+          t('chat.history.failed', {
+            reason: cause instanceof Error ? cause.message : String(cause),
+          }),
+        ),
+      )
+  }
+
   const renameHistorySession = (id: string, title: string) => {
     void history.rename(id, title)
   }
-
   const deleteHistorySession = (id: string) => {
     void history.remove(id)
   }
@@ -2166,10 +2209,15 @@ export default function ChatPage() {
             setThinking={setThinking}
             onNotice={showNotice}
             onProject={(trigger) => openDialog('project', trigger)}
+            onDetachProject={detachProject}
+            onGrow={followComposerGrow}
             workspaceLabel={
               workspace.isDefault ? t('workspace.defaultName') : workspace.name
             }
             showWorkspace={sample || blankPage}
+            boundProject={
+              sample || blankPage ? null : sessionProject ? workspaceName(sessionProject) : null
+            }
             onMention={liveReady ? live.mention : undefined}
             skills={catalog.snapshot?.skills ?? []}
             runtimeId={live.current?.session.runtimeId ?? live.model?.runtimeId ?? ''}
@@ -3158,8 +3206,11 @@ function Composer({
   setThinking,
   onNotice,
   onProject,
+  onDetachProject,
+  onGrow,
   workspaceLabel,
   showWorkspace,
+  boundProject,
   onMention,
   skills,
   runtimeId,
@@ -3192,10 +3243,19 @@ function Composer({
   setThinking: (next: ThinkingLevel) => void
   onNotice: (message: string) => void
   onProject: (trigger: HTMLElement) => void
+  /** Drop the project association; the folder itself is never touched. */
+  onDetachProject: () => void
+  /** Called after the field changed height, so the transcript can follow. */
+  onGrow?: () => void
   /** Directory the next conversation runs in, shown on the project chip. */
   workspaceLabel: string
-  /** The workspace chip only belongs on the blank page; hide it once a turn starts. */
+  /** The project chip: on a blank page, and on a conversation bound to a folder. */
   showWorkspace: boolean
+  /**
+   * The folder an existing conversation is filed under, shown as a label above
+   * the field. `null` when the chat is a personal one.
+   */
+  boundProject: string | null
   /** Ask the host which files this project offers for `@`. */
   onMention?: (query: string) => Promise<ContextEntry[]>
   /** Installed skills from the live catalog, filtered to this session's runtime. */
@@ -3235,6 +3295,8 @@ function Composer({
   const [mentionIndex, setMentionIndex] = useState(0)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const mirrorRef = useRef<HTMLDivElement>(null)
+  /** The draft laid out at the field's width; only its height is read. */
+  const sizerRef = useRef<HTMLDivElement>(null)
   const mentionListRef = useRef<HTMLDivElement>(null)
   const attachmentDrawerRef = useRef<HTMLDivElement>(null)
   const composerPlusRef = useRef<HTMLButtonElement>(null)
@@ -3692,6 +3754,9 @@ function Composer({
 
 
   const shown = enabled ? text : ''
+  // Two lines to start, then the box follows the draft up to the cap the
+  // stylesheet sets. Heights are pixels so the transition can animate them.
+  useAutoGrow(textareaRef, sizerRef, shown, onGrow)
   const selectedModel = live?.model ? modelKey(live.model) : ''
 
   // The model list is the same one the native select grouped: saved agents that
@@ -3790,19 +3855,57 @@ function Composer({
       {showWorkspace || projectAside ? (
         <div className="chat-composer-project-row">
           {showWorkspace ? (
-            <button
-              type="button"
-              className="chat-project-trigger"
-              data-testid="chat-project-trigger"
-              aria-haspopup="dialog"
-              disabled={!enabled}
-              title={enabled ? t('chat.composer.project.change') : t('chat.action.unavailable')}
-              onClick={(event) => onProject(event.currentTarget)}
-            >
-              <Icon name="folder" size={12} />
-              <span>{sample ? sampleChat.project : workspaceLabel || t('chat.composer.project.none')}</span>
-              <Icon name="chevDown" size={11} />
-            </button>
+            <span className="chat-project-chip">
+              <button
+                type="button"
+                className="chat-project-trigger"
+                data-testid="chat-project-trigger"
+                aria-haspopup="dialog"
+                disabled={!enabled}
+                title={enabled ? t('chat.composer.project.change') : t('chat.action.unavailable')}
+                onClick={(event) => onProject(event.currentTarget)}
+              >
+                <Icon name="folder" size={12} />
+                <span>{sample ? sampleChat.project : workspaceLabel || t('chat.composer.project.none')}</span>
+                <Icon name="chevDown" size={11} />
+              </button>
+              {sample ? null : (
+                // Detaching is a reference, not a deletion: the folder keeps
+                // everything in it and the chat simply becomes a personal one.
+                <button
+                  type="button"
+                  className="chat-project-detach"
+                  data-testid="chat-project-detach"
+                  disabled={!enabled || Boolean(live?.running)}
+                  aria-label={t('chat.composer.project.detach')}
+                  title={`${t('chat.composer.project.detach')} · ${t('chat.composer.project.detachDesc')}`}
+                  onClick={onDetachProject}
+                >
+                  <Icon name="x" size={11} />
+                </button>
+              )}
+            </span>
+          ) : boundProject ? (
+            // An existing conversation in a project says so quietly: the folder
+            // is a fact about the chat, not a setting, so it is a label with a
+            // remove button rather than a picker.
+            <span className="chat-project-chip" data-testid="chat-project-bound">
+              <span className="chat-project-bound-label" title={boundProject}>
+                <Icon name="folder" size={12} />
+                <span>{boundProject}</span>
+              </span>
+              <button
+                type="button"
+                className="chat-project-detach"
+                data-testid="chat-project-detach"
+                disabled={!enabled || Boolean(live?.running)}
+                aria-label={t('chat.composer.project.detach')}
+                title={`${t('chat.composer.project.detach')} · ${t('chat.composer.project.detachDesc')}`}
+                onClick={onDetachProject}
+              >
+                <Icon name="x" size={11} />
+              </button>
+            </span>
           ) : null}
           {projectAside}
         </div>
@@ -3820,6 +3923,11 @@ function Composer({
               above keeps every native editing behaviour (caret, selection, IME)
               and the block adds no padding, so both layers wrap identically. */}
           <div className="chat-composer-mirror" aria-hidden="true" ref={mirrorRef}>
+            <InlineDraft text={shown} pathOf={pathOf} />
+          </div>
+          {/* The same draft, laid out at the field's width, only to be measured:
+              the field's own `scrollHeight` could never report a shrink. */}
+          <div className="chat-composer-sizer" aria-hidden="true" ref={sizerRef}>
             <InlineDraft text={shown} pathOf={pathOf} />
           </div>
           <textarea

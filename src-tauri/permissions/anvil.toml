@@ -510,3 +510,8 @@ commands.allow = ["pi_import_run"]
 identifier = "allow-session-set-model"
 description = "Allows changing the model of the open conversation."
 commands.allow = ["session_set_model"]
+
+[[permission]]
+identifier = "allow-session-set-project"
+description = "Allows moving a conversation into a project, or out of one. The folder itself is never touched."
+commands.allow = ["session_set_project"]

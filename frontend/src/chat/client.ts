@@ -569,6 +569,14 @@ export function setSessionModel(sessionId: string, model: string): Promise<void>
   return hostCall<void>('session_set_model', { sessionId, model })
 }
 
+/**
+ * Move a conversation into another project, or out of one when `path` is empty.
+ * The ledger keeps the conversation; only the grouping key changes.
+ */
+export function setSessionProject(sessionId: string, path: string): Promise<void> {
+  return hostCall<void>('session_set_project', { sessionId, path })
+}
+
 export function pinSession(sessionId: string, pinned: boolean): Promise<void> {
   return hostCall<void>('session_pin', { sessionId, pinned })
 }

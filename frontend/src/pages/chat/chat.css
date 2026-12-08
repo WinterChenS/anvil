@@ -2205,6 +2205,7 @@ button.chat-badge:hover {
 .chat-composer-project-row {
   display: flex;
   align-items: center;
+  gap: var(--space-2);
   max-width: 760px;
   margin: 0 auto var(--space-3);
   padding: 0 var(--space-1);
@@ -2224,6 +2225,62 @@ button.chat-badge:hover {
   font-size: var(--text-2xs);
   cursor: pointer;
   box-shadow: var(--shadow-xs);
+}
+
+/* The chip and its remove button read as one control: the × sits in the chip's
+   own pill rather than beside it, so a project never looks like two buttons. */
+.chat-project-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.chat-project-detach {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+/* Where a conversation is filed: a fact about the chat, so it reads as a label
+   rather than as the picker a blank page shows. */
+.chat-project-bound-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: 280px;
+  height: 25px;
+  padding: 0 var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--fg-2);
+  font-size: var(--text-2xs);
+}
+
+.chat-project-bound-label span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-project-detach:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--fg);
+}
+
+.chat-project-detach:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
 }
 
 .chat-project-trigger:hover:not(:disabled) {
@@ -2345,8 +2402,15 @@ button.chat-badge:hover {
 .chat-composer textarea {
   display: block;
   width: 100%;
-  min-height: 52px;
-  max-height: 160px;
+  /* Two lines at rest, then the box grows with the draft (§ useAutoGrow). The
+     resting height is derived from the line box rather than hardcoded, so it
+     stays the two lines the `rows` attribute used to give. The cap is
+     deliberately a little under ten lines: past that the reader is writing an
+     essay, and the transcript behind the box matters more than all of it.
+     30vh keeps it from swallowing a short window. */
+  min-height: calc(1.65em * 2 + var(--space-6) + var(--space-2));
+  max-height: min(30vh, 240px);
+  overflow-y: hidden;
   padding: var(--space-6) var(--space-7) var(--space-2);
   resize: none;
   border: 0;
@@ -2355,6 +2419,23 @@ button.chat-badge:hover {
   color: var(--fg);
   font-size: var(--text-md-plus);
   line-height: 1.65;
+}
+
+/* Armed only after the first measurement, so opening a conversation does not
+   animate the box from its stylesheet height to the same height. */
+.chat-composer textarea[data-grown='true'] {
+  transition: height 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* The draft no longer fits: it scrolls, and the thumb says so. */
+.chat-composer textarea[data-overflow='true'] {
+  overflow-y: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-composer textarea[data-grown='true'] {
+    transition: none;
+  }
 }
 
 .chat-composer textarea::placeholder {
@@ -5159,6 +5240,26 @@ body.is-resizing-rail * {
   pointer-events: none;
   box-sizing: border-box;
   color: transparent;
+  font-family: inherit;
+  font-size: var(--text-md-plus);
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+/* The same draft at the same width as the field, laid out only to be measured.
+   It has to stay in the flow-free corner of the field: its width is what makes
+   a wrapped line wrap in the field too. */
+.chat-composer-sizer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  padding: var(--space-6) calc(var(--space-7) + 10px) var(--space-2) var(--space-7);
+  box-sizing: border-box;
+  visibility: hidden;
+  pointer-events: none;
   font-family: inherit;
   font-size: var(--text-md-plus);
   line-height: 1.65;

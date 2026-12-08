@@ -50,6 +50,13 @@ export interface Workspace {
   setDefault: (path: string) => Promise<string>
   /** Follow a conversation's own project without re-validating it. */
   adopt: (path: string | null) => void
+  /**
+   * Run the next conversation without a project.
+   *
+   * A project is a reference, so dropping it touches no files: the next
+   * conversation simply gets its own directory under the workspace root.
+   */
+  detach: () => void
   /** Back to the default workspace. */
   reset: () => Promise<void>
   /** Re-read the error state after a dialog showed it. */
@@ -262,10 +269,16 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [apply, path],
   )
 
+  // `null` is a real state here, not "not loaded yet": the next conversation
+  // gets its own directory instead of sharing a project with the others.
+  const detach = useCallback(() => {
+    reportHostLog('workspace: detach')
+    apply(null)
+  }, [apply])
+
   const reset = useCallback(async () => {
     if (defaultPath) apply(defaultPath)
   }, [apply, defaultPath])
-
   const clearError = useCallback(() => setError(null), [])
 
   const value = useMemo<Workspace>(
@@ -283,10 +296,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       create,
       setDefault,
       adopt,
+      detach,
       reset,
       clearError,
     }),
-    [path, defaultPath, projectsRoot, ready, error, choose, browse, pickFile, create, setDefault, adopt, reset, clearError],
+    [path, defaultPath, projectsRoot, ready, error, choose, browse, pickFile, create, setDefault, adopt, detach, reset, clearError],
   )
 
   return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>
@@ -311,6 +325,7 @@ const IDLE_WORKSPACE: Workspace = {
   create: async () => '',
   setDefault: async () => '',
   adopt: () => undefined,
+  detach: () => undefined,
   reset: async () => undefined,
   clearError: () => undefined,
 }

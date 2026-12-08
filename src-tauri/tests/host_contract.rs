@@ -830,6 +830,7 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-session-context",
             "allow-session-rename",
             "allow-session-set-model",
+            "allow-session-set-project",
             "allow-file-preview",
             "allow-browser-open",
             "allow-browser-bounds",
