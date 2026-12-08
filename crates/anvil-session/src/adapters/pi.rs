@@ -560,6 +560,15 @@ impl SessionAdapter for PiAdapter {
                     if value.get("type").and_then(Value::as_str) == Some("agent_settled") {
                         settled = true;
                     }
+                    // A refused prompt is a turn that never started. In rpc mode
+                    // pi answers the receipt and then waits for the next command
+                    // instead of exiting, so without settling here the loop waits
+                    // for an `agent_settled` that will never come — and the turn
+                    // holds the session lock for as long as the app is open. The
+                    // reason is recorded by `translate` below.
+                    if prompt_refused(&value) {
+                        settled = true;
+                    }
                     // Pi echoes the session it opened. If it is not the one we
                     // asked for, the user's next turn would land somewhere else,
                     // so this is an error rather than a curiosity.
@@ -1282,12 +1291,22 @@ fn ui_request(value: &Value) -> UiRequest {
     }
 }
 
+/// True when pi answered the prompt with a refusal.
+///
+/// In rpc mode a refused command is a `response` receipt, not an exit: pi stays
+/// alive waiting for the next command. The turn therefore has to be ended here,
+/// or the reader waits for an `agent_settled` the runtime will never send.
+fn prompt_refused(value: &Value) -> bool {
+    value.get("type").and_then(Value::as_str) == Some("response")
+        && value.get("command").and_then(Value::as_str) == Some("prompt")
+        && value.get("success").and_then(Value::as_bool) == Some(false)
+}
+
 /// Map one pi JSON event onto the ledger vocabulary.
 ///
 /// Unknown shapes are kept as `Unknown` with their payload: the contract says an
 /// event this build does not model must still be recorded, not dropped.
-fn translate(value: &Value) -> Vec<AdapterEvent> {
-    let mut events = Vec::new();
+fn translate(value: &Value) -> Vec<AdapterEvent> {    let mut events = Vec::new();
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
     match kind {
         "message_update" => {
@@ -1847,9 +1866,37 @@ mod tests {
         assert!(events.iter().any(|event| event.kind == EventKind::Usage));
     }
 
+    /// pi stays alive after refusing a prompt, so the receipt is the only
+    /// signal that this turn is over. Missing it hung the run (and the session
+    /// lock) until the process was closed.
     #[test]
-    fn unknown_events_are_kept_not_dropped() {
-        let events = translate(&serde_json::json!({ "type": "brand_new_event" }));
+    fn a_refused_prompt_ends_the_turn() {
+        let refused = serde_json::json!({
+            "id": "turn-1",
+            "type": "response",
+            "command": "prompt",
+            "success": false,
+            "error": "No API key found for b-two."
+        });
+        assert!(prompt_refused(&refused));
+        // The reason still reaches the ledger through the usual translation.
+        let events = translate(&refused);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, EventKind::Error);
+
+        // An accepted prompt keeps the turn open: the answer is still coming.
+        assert!(!prompt_refused(&serde_json::json!({
+            "type": "response", "command": "prompt", "success": true
+        })));
+        // A refused steer is not the end of the turn it was meant for.
+        assert!(!prompt_refused(&serde_json::json!({
+            "type": "response", "command": "steer", "success": false
+        })));
+        assert!(!prompt_refused(&serde_json::json!({ "type": "agent_settled" })));
+    }
+
+    #[test]
+    fn unknown_events_are_kept_not_dropped() {        let events = translate(&serde_json::json!({ "type": "brand_new_event" }));
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, EventKind::Unknown);
         assert_eq!(events[0].payload["type"], "brand_new_event");

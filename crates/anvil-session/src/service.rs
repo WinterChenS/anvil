@@ -469,8 +469,15 @@ impl SessionService {
     }
 
     /// Mark runs left "running" by a previous process as failed.
+    ///
+    /// The child agents of those runs are closed too: their last observation is
+    /// the last thing the runtime said, so without this a delegated agent keeps
+    /// reading as "running" in a conversation nobody is working in.
     pub fn recover(&mut self) -> Result<usize> {
-        self.store.fail_interrupted_runs(&now_rfc3339())
+        let failed = self.store.fail_interrupted_runs(&now_rfc3339())?;
+        self.store
+            .seal_open_subagents(None, "process exited during the run")?;
+        Ok(failed)
     }
 
     /// Create the index row and let the runtime confirm the session.
@@ -911,6 +918,16 @@ impl SessionService {
 
         self.store
             .finish_run(&run_id, status, &ended_at, error.as_deref())?;
+        // A turn that ended with children still "running" would leave the rail
+        // showing work that stopped with it — a stop, a refusal or a crash all
+        // look the same to a card that only reads the last observation.
+        self.store.seal_open_subagents(
+            Some(&run_id),
+            match status {
+                RunStatus::Aborted => "stopped before the agent reported back",
+                _ => "the run ended before the agent reported back",
+            },
+        )?;
         let session_status = match status {
             RunStatus::Completed => SessionStatus::Idle,
             RunStatus::Aborted => SessionStatus::Aborted,
@@ -1812,6 +1829,57 @@ mod tests {
         unknown.runtime_id = "does-not-exist".into();
         let error = service.open(&unknown).expect_err("unknown");
         assert_eq!(error.code(), "not_found");
+    }
+
+    /// A process that died mid-turn leaves more than a stuck run: the child
+    /// agents of that turn are recorded only as observations, and the last one
+    /// said "running". Reopening the conversation must not show a worker that
+    /// nobody is running.
+    #[test]
+    fn recovery_closes_the_child_agents_of_an_interrupted_run() {
+        let mut service = service();
+        let session = service.open(&spec()).expect("open");
+        service
+            .store
+            .start_run(&Run {
+                id: "s1:r1".into(),
+                session_id: session.id.clone(),
+                status: RunStatus::Running,
+                started_at: now_rfc3339(),
+                ended_at: None,
+                error: None,
+                prompt: "stuck".into(),
+            })
+            .expect("start run");
+        // One child still working, one that already reported.
+        for (agent, status) in [("call_1#0", "running"), ("call_2#0", "completed")] {
+            service
+                .store
+                .append_event(
+                    &session.id,
+                    "s1:r1",
+                    EventKind::SubAgent,
+                    &serde_json::json!({ "agentId": agent, "status": status, "phase": "status" }),
+                )
+                .expect("observation");
+        }
+
+        service.recover().expect("recover");
+
+        let rail = service.rail(&session.id).expect("rail");
+        let scout = rail
+            .subagents
+            .iter()
+            .find(|agent| agent.id == "call_1#0")
+            .expect("running child");
+        assert_eq!(scout.status, "interrupted");
+        assert!(!scout.error.is_empty());
+        let done = rail
+            .subagents
+            .iter()
+            .find(|agent| agent.id == "call_2#0")
+            .expect("finished child");
+        assert_eq!(done.status, "completed", "a closed child is left alone");
     }
 
     #[test]

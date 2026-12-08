@@ -1182,6 +1182,72 @@ impl Store {
         Ok(changed)
     }
 
+    /// Close the child agents a finished run left open.
+    ///
+    /// Sub-agent state is the last observation the runtime sent, so a child
+    /// that never reported its end keeps whatever it last said — "running",
+    /// long after the process that was running it is gone. The ledger is
+    /// append-only, so the fix is one more observation per agent: the card then
+    /// replays as interrupted instead of showing work nobody is doing.
+    ///
+    /// `run` limits the sweep to one run (a turn that just ended); `None` sweeps
+    /// every session (after a process died mid-run).
+    pub fn seal_open_subagents(&mut self, run: Option<&str>, reason: &str) -> Result<usize> {
+        let rows: Vec<(String, String, String)> = {
+            let mut statement = self.connection.prepare(
+                "SELECT session_id, run_id, payload FROM events
+                 WHERE kind = ?1 AND (?2 IS NULL OR run_id = ?2)
+                 ORDER BY session_id, seq",
+            )?;
+            let rows = statement.query_map(params![EventKind::SubAgent.as_str(), run], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+
+        // The last word per agent wins; earlier observations are its history.
+        let mut last: std::collections::BTreeMap<(String, String, String), String> =
+            std::collections::BTreeMap::new();
+        for (session, run_id, payload) in rows {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload) else {
+                continue;
+            };
+            let Some(agent) = value
+                .get("agentId")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            let status = value
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            last.insert((session, run_id, agent.to_string()), status);
+        }
+
+        let mut sealed = 0;
+        for ((session, run_id, agent), status) in last {
+            if matches!(status.as_str(), "completed" | "failed" | "interrupted") {
+                continue;
+            }
+            let payload = serde_json::json!({
+                "agentId": agent,
+                "status": "interrupted",
+                "phase": "interrupted",
+                "error": reason,
+            });
+            self.append_event(&session, &run_id, EventKind::SubAgent, &payload)?;
+            sealed += 1;
+        }
+        Ok(sealed)
+    }
+
     // ---- events ---------------------------------------------------------
 
     /// Append one adapter event, allocating the session-wide `seq` here.
