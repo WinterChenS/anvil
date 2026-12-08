@@ -325,10 +325,15 @@ pub const BUILTIN_TOOLS: [&str; 7] = ["read", "write", "edit", "bash", "grep", "
 /// extension from the model, so a machine with the extension installed still
 /// could not delegate.
 ///
+/// `background_worker` is Anvil's own extension: the same delegation, but the
+/// job outlives the turn so the conversation stays usable while it runs. Both
+/// are named together, because the policy that removes delegation has to remove
+/// both and a user who has neither extension gets two harmless names.
+///
 /// Naming a tool the runtime does not have is harmless — pi ignores unknown
 /// names rather than failing — so this belongs in the default set even when the
-/// extension is not installed.
-pub const DELEGATION_TOOLS: [&str; 1] = ["subagent"];
+/// extensions are not installed.
+pub const DELEGATION_TOOLS: [&str; 2] = ["subagent", "background_worker"];
 
 /// The one tool name that delegates; used where the policy has to remove it.
 pub const SUBAGENT_TOOL: &str = DELEGATION_TOOLS[0];
@@ -337,8 +342,16 @@ pub const SUBAGENT_TOOL: &str = DELEGATION_TOOLS[0];
 ///
 /// Read-only mode deliberately excludes delegation: a child agent runs its own
 /// tools, so allowing it would let a "read only" turn write through one.
-pub const DEFAULT_TOOLS: [&str; 8] = [
-    "read", "write", "edit", "bash", "grep", "find", "ls", "subagent",
+pub const DEFAULT_TOOLS: [&str; 9] = [
+    "read",
+    "write",
+    "edit",
+    "bash",
+    "grep",
+    "find",
+    "ls",
+    "subagent",
+    "background_worker",
 ];
 
 /// One agent: a name on a runtime+model pair plus the persona it runs with.
@@ -476,11 +489,11 @@ impl AgentRecord {
         if self.delegation_policy != "never" {
             return tools;
         }
-        tools.retain(|name| name != SUBAGENT_TOOL);
+        tools.retain(|name| !DELEGATION_TOOLS.contains(&name.as_str()));
         if tools.is_empty() {
             tools = DEFAULT_TOOLS
                 .iter()
-                .filter(|name| **name != SUBAGENT_TOOL)
+                .filter(|name| !DELEGATION_TOOLS.contains(name))
                 .map(|name| (*name).to_string())
                 .collect();
         }

@@ -344,6 +344,20 @@ pub fn roster(dir: &Path, policy: &str, concurrency: u32) -> String {
     if concurrency > 0 {
         out.push_str(&format!("- 同时最多并行 {concurrency} 个子任务。\n"));
     }
+    // The background tool only exists when Anvil installed its extension next
+    // to `subagent`; promising a tool that is not loaded is worse than silence.
+    let background = dir
+        .parent()
+        .map(|agent| agent.join("extensions").join("anvil-background").join("index.ts"))
+        .is_some_and(|path| path.is_file());
+    if background {
+        out.push_str(
+            "- 活儿长、跑起来要几分钟，而且你不需要中途看结果时，改用 `background_worker`（参数相同：`agent` + `task`）。它会立刻返回，本轮可以正常结束，用户还能继续跟你说话；worker 完成后，它的报告会作为新一轮自动送回来。\n",
+        );
+        out.push_str(
+            "- 反过来，答案现在就要用、必须拿到结果才能继续，就用 `subagent` 同步等它。不要为了同一个任务同时用两个工具。\n",
+        );
+    }
     out
 }
 

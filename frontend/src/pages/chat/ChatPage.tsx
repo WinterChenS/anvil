@@ -1100,9 +1100,12 @@ export default function ChatPage() {
       const id = turnId(message)
       if (seen.has(id)) continue
       seen.add(id)
+      // A worker's report is a turn too, but its preview is the worker, not the
+      // wall of text it wrote.
+      const wake = wakeOf(message.meta)
       turns.push({
         id,
-        title: message.text,
+        title: wake ? `↩ ${wake.agent}` : message.text,
         time: chatClock(message.createdAt),
       })
     }
@@ -1954,7 +1957,13 @@ export default function ChatPage() {
             ) : liveSession ? (
               <div className="chat-thread-inner" data-testid="chat-message-list" aria-label={liveSession.title}>
                 {visibleMessages.map((message) =>
-                  message.role === 'user' ? (
+                  message.role === 'user' && wakeOf(message.meta) ? (
+                    <WorkerReport
+                      key={message.id}
+                      report={wakeOf(message.meta)!}
+                      at={message.createdAt}
+                    />
+                  ) : message.role === 'user' ? (
                     <article
                       className={`chat-msg chat-msg-user${focusRing(message.runId)}`}
                       data-testid="chat-message-user"
@@ -3184,6 +3193,61 @@ function ComposerMenu({
         </div>
       ) : null}
     </>
+  )
+}
+
+/** A background worker's report: the turn a worker woke, not the user typing. */
+type WakeReport = {
+  id: string
+  agent: string
+  task?: string
+  status: 'running' | 'completed' | 'failed' | 'interrupted'
+  text?: string
+  error?: string
+}
+
+function wakeOf(meta?: Record<string, unknown>): WakeReport | null {
+  const wake = meta?.wake
+  if (!wake || typeof wake !== 'object') return null
+  const report = wake as WakeReport
+  return typeof report.agent === 'string' && report.agent !== '' ? report : null
+}
+
+/**
+ * The worker's report stands where a user message would, because it is what
+ * started this turn. It is not the reader's words, so it is not a bubble: the
+ * card says who spoke, what they were asked, and what came back.
+ */
+function WorkerReport({ report, at }: { report: WakeReport; at: string }) {
+  const { t } = useI18n()
+  const failed = report.status === 'failed' || report.status === 'interrupted'
+  const body = failed ? (report.error ?? report.text ?? '') : (report.text ?? '')
+  return (
+    <article
+      className={`chat-worker-report${failed ? ' is-failed' : ''}`}
+      data-testid="chat-worker-report"
+      data-status={report.status}
+      data-agent={report.agent}
+    >
+      <div className="chat-worker-report-head">
+        <span className="chat-worker-report-icon">
+          <Icon name={failed ? 'alert' : 'bot'} size={13} />
+        </span>
+        <b>{report.agent}</b>
+        <span className="chat-worker-report-state">
+          {t(failed ? 'chat.worker.failed' : 'chat.worker.completed')}
+        </span>
+        <time dateTime={at} title={chatStamp(at)}>
+          {chatClock(at)}
+        </time>
+      </div>
+      {report.task ? (
+        <div className="chat-worker-report-task" title={report.task}>
+          {report.task}
+        </div>
+      ) : null}
+      <div className="chat-worker-report-body">{body || t('chat.worker.empty')}</div>
+    </article>
   )
 }
 

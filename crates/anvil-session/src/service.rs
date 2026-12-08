@@ -372,6 +372,13 @@ pub struct SessionService {
     skill_roots: Vec<PathBuf>,
     /// How long an approval may stay unanswered before it is denied.
     approval_timeout: std::time::Duration,
+    /// Called when a run starts, whichever caller started it.
+    ///
+    /// The page starts its own turns and already knows about them. Two others
+    /// it cannot see: a scheduled fire, and a background worker's wake. Without
+    /// this hook the reader sits in an idle conversation while a turn streams
+    /// into the ledger unseen.
+    run_started: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 impl SessionService {
@@ -386,7 +393,13 @@ impl SessionService {
             approvals: Approvals::new(),
             skill_roots: Vec::new(),
             approval_timeout: std::time::Duration::from_secs(120),
+            run_started: None,
         }
+    }
+
+    /// Install the listener that hears about runs this caller did not start.
+    pub fn set_run_started(&mut self, listener: std::sync::Arc<dyn Fn(&str) + Send + Sync>) {
+        self.run_started = Some(listener);
     }
 
     /// Roots a `skill` reference may point into, usually the catalog's skill
@@ -571,10 +584,30 @@ impl SessionService {
         )
     }
 
-    /// Run one turn with the context the user attached.
-    ///
+    /// Run one turn with the context the user attached.    ///
     /// References are resolved *before* the run row exists: a turn that was
     /// refused consent never happened, so it must not appear as a failed run.
+    /// Deliver a finished background worker's report as a turn.
+    ///
+    /// The report is the prompt; `wake` in the message meta is what lets the
+    /// page draw it as a worker card instead of a user bubble. A busy session
+    /// refuses it exactly like a user send, so the caller retries instead of
+    /// queueing behind a turn that may run for minutes.
+    pub fn send_wake(
+        &mut self,
+        session_id: &str,
+        report: crate::worker::WakeReport,
+    ) -> Result<SendOutcome> {
+        self.send_with(
+            session_id,
+            &SessionInput {
+                prompt: report.prompt(),
+                wake: Some(report),
+                ..Default::default()
+            },
+        )
+    }
+
     pub fn send_with(&mut self, session_id: &str, input: &SessionInput) -> Result<SendOutcome> {
         let summary = self.store.session(session_id)?;
         if summary.archived {
@@ -724,16 +757,35 @@ impl SessionService {
         self.store.start_run(&run)?;
         self.store
             .set_status(session_id, SessionStatus::Running, &started_at)?;
+        // Announce it before the first byte is read: a page watching an idle
+        // conversation has no other way to learn that a turn it did not send
+        // (a scheduled fire, a worker wake) is now streaming.
+        if let Some(listener) = self.run_started.clone() {
+            listener(session_id);
+        }
 
         // The user's own message lands before the runtime answers, so history is
-        // readable even if the process dies during the turn.
+        // readable even if the process dies during the turn. A wake is the same
+        // row with a witness: `wake` in the meta is what tells the page this
+        // text came from a worker, not from the person typing.
+        let mut message_meta = context_meta.unwrap_or_else(|| serde_json::json!({}));
+        if let Some(wake) = &input.wake {
+            message_meta["wake"] =
+                serde_json::to_value(wake).map_err(|error| {
+                    Error::Failed(format!("encode the worker report: {error}"))
+                })?;
+        }
+        let message_meta = message_meta
+            .as_object()
+            .is_some_and(|object| !object.is_empty())
+            .then_some(message_meta);
         self.store.append_message(
             session_id,
             Some(&run_id),
             Role::User,
             prompt,
             &started_at,
-            context_meta.as_ref(),
+            message_meta.as_ref(),
         )?;
         self.store.append_event(
             session_id,
@@ -743,6 +795,11 @@ impl SessionService {
                 "prompt": prompt,
                 "seeded": !seed.is_empty(),
                 "contextRefs": references.len(),
+                "wake": input.wake.as_ref().map(|wake| serde_json::json!({
+                    "id": wake.id,
+                    "agent": wake.agent,
+                    "status": wake.status,
+                })),
             }),
         )?;
         if !references.is_empty() {
@@ -785,7 +842,20 @@ impl SessionService {
                     .map(|name| (*name).to_string())
                     .collect()
             } else {
-                summary.tools.clone()
+                // A conversation opened before this build learned to hand a job
+                // to the background still carries a list that names `subagent`
+                // only. `--tools` is a whole allowlist, so without this the new
+                // tool would be invisible in exactly the conversations that
+                // already delegate. The policy is still respected: a list
+                // without `subagent` is a session that must not delegate.
+                let mut tools = summary.tools.clone();
+                let delegates = tools
+                    .iter()
+                    .any(|tool| tool == anvil_catalog::model::SUBAGENT_TOOL);
+                if delegates && !tools.iter().any(|tool| tool == "background_worker") {
+                    tools.push("background_worker".to_string());
+                }
+                tools
             },
             agent_id: persona.agent_id,
             thinking,
@@ -1664,6 +1734,66 @@ mod tests {
                 .push(opened.thinking.clone());
             Ok(RunOutcome::completed(&format!("echo:{prompt}"), None))
         }
+    }
+
+    /// A worker's report is a turn, but the page must be able to tell it from
+    /// something the user typed: the marker travels in the message meta, and
+    /// the prompt tells the runtime who is speaking.
+    #[test]
+    fn a_worker_report_opens_a_turn_that_names_itself() {
+        let mut service = service();
+        let session = service.open(&spec()).expect("open");
+        let report = crate::worker::WakeReport {
+            id: "w-7".into(),
+            agent: "reviewer".into(),
+            task: "audit the diff".into(),
+            status: crate::worker::WorkerStatus::Completed,
+            text: "no blockers".into(),
+            error: None,
+        };
+
+        let outcome = service.send_wake(&session.id, report).expect("wake");
+        assert_eq!(outcome.run.status, crate::model::RunStatus::Completed);
+
+        let messages = service.store.messages(&session.id).expect("messages");
+        let wake = messages
+            .iter()
+            .find(|message| message.role == Role::User)
+            .expect("the report is recorded as the turn's input");
+        let meta = wake.meta.as_ref().expect("meta");
+        assert_eq!(meta["wake"]["agent"], "reviewer");
+        assert_eq!(meta["wake"]["status"], "completed");
+        // The runtime is told what this is, so it continues instead of
+        // answering the worker as if it were the user.
+        assert!(wake.text.contains("reviewer"));
+        assert!(wake.text.contains("no blockers"));
+        assert!(wake.text.contains("不是用户的新指令"));
+    }
+
+    #[test]
+    fn a_failed_worker_reports_why() {
+        let mut service = service();
+        let session = service.open(&spec()).expect("open");
+        service
+            .send_wake(
+                &session.id,
+                crate::worker::WakeReport {
+                    id: "w-8".into(),
+                    agent: "reviewer".into(),
+                    task: "audit".into(),
+                    status: crate::worker::WorkerStatus::Failed,
+                    text: String::new(),
+                    error: Some("401 unauthorized".into()),
+                },
+            )
+            .expect("wake");
+        let messages = service.store.messages(&session.id).expect("messages");
+        let wake = messages
+            .iter()
+            .find(|message| message.role == Role::User)
+            .expect("report");
+        assert!(wake.text.contains("401 unauthorized"));
+        assert!(wake.text.contains("未能完成"));
     }
 
     #[test]

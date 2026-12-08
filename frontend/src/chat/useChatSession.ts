@@ -20,7 +20,7 @@ import {
 } from '../catalog/client'
 import { cacheUsable, readCachedSnapshot, writeCachedSnapshot } from '../catalog/cache'
 import { onCatalogChanged } from '../catalog/notify'
-import { isTauriHost } from '../host/tauri'
+import { isTauriHost, listenHost, RUN_STARTED_EVENT, type RunStartedPayload } from '../host/tauri'
 import {
   abortTurn,
   answerExtensionUi,
@@ -1432,6 +1432,53 @@ export function useChatSession({
     },
     [attach, refreshRail, refreshContext, writeDetail],
   )
+
+  /**
+   * Adopt a turn the host started on its own.
+   *
+   * A scheduled fire and a background worker's report both write to the ledger
+   * without the page asking, so an open conversation would sit idle while the
+   * answer streamed in unseen. The host announces the run; this reads it once
+   * and hands it to `attach`, which is the same path a resumed turn takes. The
+   * announcement carries no transcript - a dropped event only means the page
+   * learns about the turn at its next refresh, never that text is lost.
+   */
+  useEffect(() => {
+    if (!available) return
+    let disposed = false
+    let unlisten: (() => void) | null = null
+    void listenHost<RunStartedPayload>(RUN_STARTED_EVENT, (payload) => {
+      const id = typeof payload?.sessionId === 'string' ? payload.sessionId : ''
+      // Only the conversation on screen follows: another one keeps its events
+      // in the ledger and picks them up when the reader opens it.
+      if (id === '' || id !== visibleSession.current) return
+      if (runningSession === id) return
+      void (async () => {
+        try {
+          const detail = await loadSession(id)
+          if (visibleSession.current !== id) return
+          writeDetail(id, detail)
+          const live = detail.runs.find((run) => run.status === 'running')
+          if (!live) return
+          void attach(id, live, detail.runs)
+        } catch {
+          // The next announcement, or opening the conversation, retries.
+        }
+      })()
+    })
+      .then((cleanup) => {
+        if (disposed) cleanup()
+        else unlisten = cleanup
+      })
+      .catch(() => {
+        // No event bridge: the page still resumes a running turn when the
+        // reader opens the conversation.
+      })
+    return () => {
+      disposed = true
+      if (unlisten) unlisten()
+    }
+  }, [available, attach, runningSession, writeDetail])
 
   const startNew = useCallback(() => {
     viewEpoch.current += 1

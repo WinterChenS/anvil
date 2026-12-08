@@ -316,6 +316,13 @@ impl PiAdapter {
                 command.arg("--skill").arg(skill);
             }
         }
+        // Where the `background_worker` extension hands a job to the host. One
+        // directory per conversation, named by the runtime's own id: the host
+        // reads the directory to know which conversation a finished worker
+        // belongs to, so nothing inside the request has to say it twice.
+        let workers = context.state_dir.join("workers").join(&opened.native_id);
+        let _ = std::fs::create_dir_all(&workers);
+        command.env("ANVIL_WORKER_DIR", &workers);
         Ok(command)
     }
 }

@@ -781,10 +781,104 @@ fn install_shell_extension_into(agent: &Path) -> Result<ShellExtensionInstall> {
     })
 }
 
+/// Directory name of the background-worker extension this build installs.
+pub const BACKGROUND_EXTENSION_NAME: &str = "anvil-background";
+
+/// Source of the `background_worker` tool.
+///
+/// It is installed next to `subagent` on purpose: it imports `../subagent/agents.ts`
+/// for agent discovery, so an agent the user wrote once is visible to both
+/// shapes. Embedded for the same reason as the shell extension — the extension
+/// runs inside pi, not next to the frontend bundle.
+const BACKGROUND_EXTENSION_SOURCE: &str =
+    include_str!("../../../src-tauri/assets/anvil-background/index.ts");
+
+/// What one background-extension install wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundExtensionInstall {
+    /// `<agent-dir>/extensions/anvil-background`; shown so the reader can open it.
+    pub dir: String,
+    /// Files written; zero means the installed copy was already current.
+    pub written: usize,
+}
+
+/// Install (or update) the tool that hands a job to the host and returns.
+///
+/// Idempotent: a current copy is left untouched, so startup can call it every
+/// launch without touching the disk.
+pub fn install_background_extension() -> Result<BackgroundExtensionInstall> {
+    let agent = agent_dir().ok_or_else(|| {
+        Error::NotFound(
+            "cannot resolve pi's agent directory: neither PI_CODING_AGENT_DIR nor HOME is set"
+                .to_string(),
+        )
+    })?;
+    install_background_at(&agent)
+}
+
+/// The pure half: write (or withdraw) the companion under an explicit agent dir.
+fn install_background_at(agent: &Path) -> Result<BackgroundExtensionInstall> {
+    let dir = agent.join("extensions").join(BACKGROUND_EXTENSION_NAME);
+    // This extension imports `../subagent/agents.ts`. pi treats a load error as
+    // fatal for the whole session, so a companion that cannot resolve its one
+    // dependency must not be left on disk: without this guard, removing the
+    // subagent extension would stop *every* turn from starting.
+    let companion = agent.join("extensions").join("subagent");
+    if !(has_entry(&companion) && companion.join("agents.ts").is_file()) {
+        // pi treats a load error as fatal for the whole session, so a companion
+        // that cannot resolve its dependency must not stay on disk: without
+        // this, removing the subagent extension would stop every turn.
+        let _ = std::fs::remove_dir_all(&dir);
+        return Ok(BackgroundExtensionInstall {
+            dir: display_path(&dir),
+            written: 0,
+        });
+    }
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("index.ts");
+    let current = std::fs::read_to_string(&path).ok();
+    let mut written = 0;
+    if current.as_deref() != Some(BACKGROUND_EXTENSION_SOURCE) {
+        std::fs::write(&path, BACKGROUND_EXTENSION_SOURCE)?;
+        written = 1;
+    }
+    Ok(BackgroundExtensionInstall {
+        dir: display_path(&dir),
+        written,
+    })
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The background tool is a companion: it imports the subagent extension's
+    /// agent discovery. Installing it while that dependency is absent would
+    /// make pi fail to load its extensions, which kills every turn - so the
+    /// install has to be able to withdraw its own copy too.
+    #[test]
+    fn the_background_extension_follows_its_dependency() {
+        let root = temp_root("background");
+        let agent = root.join("agent");
+        let companion = agent.join("extensions/subagent");
+        std::fs::create_dir_all(&companion).expect("companion");
+        std::fs::write(companion.join("index.ts"), "export default function () {}\n").expect("index");
+        std::fs::write(companion.join("agents.ts"), "export const x = 1;\n").expect("agents");
+
+        let installed = install_background_at(&agent).expect("install");
+        assert_eq!(installed.written, 1);
+        assert!(agent.join("extensions/anvil-background/index.ts").is_file());
+        // Idempotent: a second call writes nothing.
+        assert_eq!(install_background_at(&agent).expect("again").written, 0);
+
+        // Removing the dependency withdraws the companion, so pi can still
+        // start with the extension gone.
+        std::fs::remove_dir_all(&companion).expect("remove companion");
+        let withdrawn = install_background_at(&agent).expect("withdraw");
+        assert_eq!(withdrawn.written, 0);
+        assert!(!agent.join("extensions/anvil-background/index.ts").exists());
+    }
 
     fn temp_root(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()

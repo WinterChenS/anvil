@@ -437,6 +437,24 @@ impl Store {
         Ok(())
     }
 
+    /// The ledger id behind a runtime's own session id.
+    ///
+    /// A background worker is filed under the runtime id it was started from,
+    /// so the host has to translate it back before it can wake a conversation.
+    pub fn session_id_by_native(&self, native_id: &str) -> Result<Option<String>> {
+        if native_id.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT id FROM sessions WHERE native_id = ?1 LIMIT 1",
+                params![native_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?)
+    }
+
     pub fn session(&self, id: &str) -> Result<SessionSummary> {
         self.connection
             .query_row(

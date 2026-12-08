@@ -30,7 +30,7 @@ use anvil_session::{
     SessionQuery, SessionService, SessionSpec, SessionSummary, Store,
 };
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 /// Folder under the workspace that holds one directory per scheduled task.
 const SCHEDULE_DIR: &str = "schedules";
@@ -60,6 +60,12 @@ pub struct SessionState {
     ready: AtomicBool,
     /// Serialises the one-time initialisation without touching the writer lock.
     init: Mutex<()>,
+    /// Set once during setup. Used only to *wake the page*, never to carry the
+    /// transcript: a turn the reader did not send (a scheduled fire, a worker's
+    /// wake) starts while the page is idle, and polling would not notice for
+    /// another refresh. The event says "a run started"; the page still reads
+    /// every token from the ledger.
+    host: Mutex<Option<AppHandle>>,
 }
 
 impl SessionState {
@@ -80,6 +86,14 @@ impl SessionState {
             init_error: Mutex::new(None),
             ready: AtomicBool::new(false),
             init: Mutex::new(()),
+            host: Mutex::new(None),
+        }
+    }
+
+    /// The window to wake when a turn starts without the page's knowledge.
+    pub(crate) fn set_host(&self, handle: AppHandle) {
+        if let Ok(mut slot) = self.host.lock() {
+            *slot = Some(handle);
         }
     }
 
@@ -210,6 +224,14 @@ impl SessionState {
             .map_err(|error| self.fail(format!("session: recover: {error}")))?;
         if recovered > 0 {
             eprintln!("anvil: session: {recovered} interrupted run(s) marked failed");
+        }
+        if let Some(handle) = self.host.lock().ok().and_then(|slot| slot.clone()) {
+            service.set_run_started(std::sync::Arc::new(move |session_id: &str| {
+                let _ = handle.emit(
+                    "anvil://run-started",
+                    serde_json::json!({ "sessionId": session_id }),
+                );
+            }));
         }
         let cancels = service.cancels();
         let steers = service.steers();
@@ -535,6 +557,50 @@ impl SessionState {
         roots
     }
 
+    /// Drop the last turn's report into the conversation as a new turn.
+    ///
+    /// Called by the worker supervisor, never by the page: a wake is a turn the
+    /// user did not type. It holds the writer lock for the whole turn, exactly
+    /// like `send`, so the caller runs it off the supervisor's own thread.
+    pub(crate) fn send_wake(
+        &self,
+        session_id: &str,
+        report: anvil_session::worker::WakeReport,
+    ) -> Result<(), String> {
+        self.with_writer(|service| {
+            service
+                .send_wake(session_id, report)
+                .map(|_| ())
+                .map_err(|error| error.to_wire().to_string())
+        })
+    }
+
+    /// Whether a conversation can take a new turn right now.
+    ///
+    /// Read-only on purpose: the writer lock is held for the whole of a running
+    /// turn, so asking it here would block the supervisor behind the very turn
+    /// it is trying not to interrupt.
+    pub(crate) fn is_idle(&self, session_id: &str) -> bool {
+        self.with_reader(|store| {
+            store
+                .session(session_id)
+                .map(|session| session.status != anvil_session::model::SessionStatus::Running)
+                .map_err(|error| error.to_wire().to_string())
+        })
+        .unwrap_or(false)
+    }
+
+    /// Whether a conversation still exists; a deleted one is not woken.
+    pub(crate) fn is_live(&self, session_id: &str) -> bool {
+        self.with_reader(|store| Ok(store.session(session_id).is_ok()))
+            .unwrap_or(false)
+    }
+
+    /// Root of the runtime files. Background workers queue under it.
+    pub(crate) fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
     pub(crate) fn send(
         &self,
         session_id: &str,
@@ -556,6 +622,7 @@ impl SessionState {
                         context,
                         permission,
                         thinking,
+                        wake: None,
                     },
                 )
                 .map_err(|error| error.to_wire().to_string())?;

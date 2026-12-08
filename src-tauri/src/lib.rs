@@ -53,6 +53,7 @@ pub mod subagents;
 pub mod system_theme;
 pub mod workbench;
 pub mod workspace;
+pub mod workers;
 
 /// Every app command the host registers, in ACL order.
 ///

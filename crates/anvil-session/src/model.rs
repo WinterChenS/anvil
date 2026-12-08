@@ -513,6 +513,13 @@ pub struct SessionInput {
     /// session was opened with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    /// Set when a background worker's report started this turn.
+    ///
+    /// A wake is a turn without a user: the report is the prompt, and the page
+    /// has to draw the worker's card instead of a user bubble. `None` is every
+    /// other turn, including a steer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<crate::worker::WakeReport>,
 }
 
 /// True when the user picked the "trust this workspace" mode for the turn.

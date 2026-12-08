@@ -37,6 +37,7 @@ pub mod subagent;
 pub mod subagents;
 pub mod ui;
 pub mod workbench;
+pub mod worker;
 
 pub use adapter::{CompactOutcome, ContextUsage, Registry, SessionAdapter};
 pub use adapters::{default_registry, default_registry_with_pi};

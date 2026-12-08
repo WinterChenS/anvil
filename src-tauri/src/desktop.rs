@@ -272,8 +272,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .info(&format!("browser bridge unavailable: {error}")),
             }
             start_system_theme_poller(app.handle().clone());
+            // Hand the session state the window it should wake when a turn
+            // starts on its own (a scheduled fire, a worker's report). Set
+            // before any turn can run, so no wake-up is lost to a race.
+            app.state::<SessionState>()
+                .set_host(app.handle().clone());
             // The scheduler: due rows become real turns, one thread per fire.
             crate::schedules::spawn(app.handle().clone());
+            // Background workers: the queue the `background_worker` tool writes
+            // to, the children this host owns, and the wake-up when they finish.
+            crate::workers::start(app.handle().clone());
             Ok(())
         })
         .build(context)?
@@ -285,6 +293,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 // runtime ("Error opening file for writing"). Ask every session
                 // to stop before the process goes away.
                 handle.state::<SessionState>().shutdown();
+                // Workers are children of this process, not of pi: nothing else
+                // would stop them once the window is gone.
+                crate::workers::shutdown();
             }
         });
 
@@ -406,6 +417,21 @@ fn start_bundled_runtime(app: &tauri::App) {
                 )),
             }
         }
+    }
+
+    // The tool that lets a long job outlive its turn. Installed next to
+    // `subagent` (it imports that extension's agent discovery), and refreshed
+    // on every launch so an upgrade replaces the copy the old build wrote.
+    match anvil_session::extensions::install_background_extension() {
+        Ok(report) if report.written > 0 => host.config.log.info(&format!(
+            "pi: installed the background worker extension at {}",
+            report.dir
+        )),
+        Ok(_) => {}
+        Err(error) => host.config.log.info(&format!(
+            "pi: could not install the background worker extension: {}",
+            error.to_wire()
+        )),
     }
 
     // A sub agent saved by an older build has a row and no file, so pi has never

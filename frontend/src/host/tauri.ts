@@ -29,6 +29,21 @@ export const SYSTEM_THEME_EVENT = 'anvil://system-theme'
 /** Event the host emits when the pane should come forward on a URL. */
 export const BROWSER_SHOW_EVENT = 'anvil://browser-show'
 
+/**
+ * Event the host emits when a turn starts that the page did not send.
+ *
+ * Two callers the page cannot observe on its own: a scheduled fire and a
+ * background worker's report. The payload is only the session id — the page
+ * still reads every token from the ledger; this event just tells an idle page
+ * that there is something to read.
+ */
+export const RUN_STARTED_EVENT = 'anvil://run-started'
+
+/** Event payload of {@link RUN_STARTED_EVENT}. */
+export interface RunStartedPayload {
+  sessionId?: string
+}
+
 /** One incremental npm output line while a runtime is being installed. */
 export const RUNTIME_INSTALL_LOG_EVENT = 'anvil://runtime-install-log'
 
