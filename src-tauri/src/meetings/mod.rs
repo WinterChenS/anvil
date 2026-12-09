@@ -20,7 +20,9 @@ pub mod capture;
 pub mod devices;
 pub mod layout;
 pub mod model;
+pub mod recording;
 pub mod store;
+pub mod wav;
 
 use std::fmt;
 

@@ -12,7 +12,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
 
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
@@ -73,7 +72,7 @@ impl Drop for Capture {
 pub fn start(
     kind: &str,
     device_id: &str,
-    sink: Sender<Block>,
+    sink: impl Fn(Block) + Send + Sync + 'static,
     on_error: impl Fn(String) + Send + Sync + 'static,
 ) -> Result<Capture> {
     let host = cpal::default_host();
@@ -117,7 +116,7 @@ pub fn start(
                             let mono: Vec<f32> = $to_mono(data, channels);
                             let resampled = resample(&mono, source_rate, RECORD_RATE);
                             if !resampled.is_empty() {
-                                let _ = sink.send(Block {
+                                sink(Block {
                                     track,
                                     samples: resampled,
                                 });
@@ -266,10 +265,13 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let sink_errors = Arc::clone(&errors);
+        let sink = tx.clone();
         let mut capture = start(
             "output",
             "",
-            tx,
+            move |block| {
+                let _ = sink.send(block);
+            },
             move |message| sink_errors.lock().unwrap().push(message),
         )
         .expect("open loopback");
@@ -290,7 +292,11 @@ mod tests {
             }
         }
         capture.stop();
-        assert!(blocks > 0, "no loopback blocks: {:?}", errors.lock().unwrap());
+        assert!(
+            blocks > 0,
+            "no loopback blocks: {:?}",
+            errors.lock().unwrap()
+        );
         assert!(samples > 0);
     }
 }

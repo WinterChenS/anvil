@@ -119,11 +119,7 @@ pub fn list_devices() -> Result<Vec<AudioDeviceInfo>> {
 /// unavailable rather than silently replaced when the user picked it
 /// explicitly — a recording made from the wrong microphone is worse than one
 /// that did not start.
-pub(crate) fn resolve(
-    host: &cpal::Host,
-    kind: &str,
-    id: &str,
-) -> Result<cpal::Device> {
+pub(crate) fn resolve(host: &cpal::Host, kind: &str, id: &str) -> Result<cpal::Device> {
     let want_input = kind == "input";
     let mut devices = if want_input {
         host.input_devices()
