@@ -487,6 +487,26 @@ impl Store {
             .optional()?)
     }
 
+    /// Any queued or running job, whichever meeting it belongs to.
+    ///
+    /// One transcription runs for the whole app: the engine is CPU-bound and a
+    /// second one only competes with the recorder and the UI for the same four
+    /// cores. The page shows the busy code instead of a job that never starts.
+    pub fn any_active_job(&self) -> Result<Option<TranscriptJob>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT job_id, meeting_id, model_id, model_revision, language, status,
+                        progress, error_code, version, created_at, updated_at
+                 FROM transcript_jobs
+                 WHERE status IN ('queued', 'running')
+                 ORDER BY created_at ASC LIMIT 1",
+                [],
+                read_job,
+            )
+            .optional()?)
+    }
+
     /// Claim the oldest queued job.
     ///
     /// One transcription runs at a time for the whole app: the engine is

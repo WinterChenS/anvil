@@ -7,9 +7,11 @@
 use tauri::State;
 
 use super::devices::{AudioDeviceInfo, Capabilities};
-use super::model::Meeting;
+use super::model::{self, Meeting, TranscriptJob};
+use super::playback::PlaybackState;
 use super::recording::Snapshot;
 use super::service::{MeetingDetail, MeetingPage, MeetingService, StartRequest, WireError};
+use super::transcription::ModelStatus;
 
 #[tauri::command]
 pub fn meeting_capabilities(service: State<'_, MeetingService>) -> Capabilities {
@@ -98,4 +100,101 @@ pub fn meeting_delete(
     meeting_id: String,
 ) -> Result<(), WireError> {
     service.delete(&meeting_id).map_err(WireError::from)
+}
+
+/// Import one file the user picks.
+///
+/// The picker runs here rather than in the page so the page never names a path:
+/// the dialog's answer goes straight into the host, and only the resulting
+/// meeting comes back. `None` means the user closed the dialog.
+///
+/// The decode happens on a blocking thread; a two-hour file takes tens of
+/// seconds and must not hold the IPC runtime.
+#[tauri::command]
+pub async fn meeting_import(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+) -> Result<Option<Meeting>, WireError> {
+    let picked = crate::workspace::pick_audio_file(&app, &window)
+        .map_err(|message| WireError::new(model::codes::STORAGE_UNAVAILABLE, message))?;
+    let Some(path) = picked else {
+        return Ok(None);
+    };
+
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Manager;
+        let service = handle.state::<MeetingService>();
+        service
+            .import(std::path::Path::new(&path))
+            .map_err(WireError::from)
+    })
+    .await
+    .map_err(|error| {
+        WireError::new(
+            model::codes::STORAGE_UNAVAILABLE,
+            format!("the import thread stopped: {error}"),
+        )
+    })?
+    .map(Some)
+}
+
+/// Play, pause, seek or stop one meeting's own audio.
+///
+/// The page sends an id and an action; the host owns the device and the file,
+/// so there is no URL a page could point somewhere else.
+#[tauri::command]
+pub fn meeting_playback(
+    service: State<'_, MeetingService>,
+    meeting_id: String,
+    action: String,
+    position_ms: Option<i64>,
+) -> Result<PlaybackState, WireError> {
+    service
+        .playback(&meeting_id, &action, position_ms)
+        .map_err(WireError::from)
+}
+
+/// Stop the import that is running in this process.
+#[tauri::command]
+pub fn meeting_cancel_import(service: State<'_, MeetingService>) -> Result<(), WireError> {
+    service.cancel_import().map_err(WireError::from)
+}
+
+#[tauri::command]
+pub fn meeting_model_status(service: State<'_, MeetingService>) -> ModelStatus {
+    service.model_status()
+}
+
+#[tauri::command]
+pub fn meeting_model_install(
+    service: State<'_, MeetingService>,
+) -> Result<ModelStatus, WireError> {
+    service.install_model().map_err(WireError::from)
+}
+
+#[tauri::command]
+pub fn meeting_model_cancel(service: State<'_, MeetingService>) -> Result<ModelStatus, WireError> {
+    service.cancel_model_download().map_err(WireError::from)
+}
+
+#[tauri::command]
+pub fn meeting_transcribe(
+    service: State<'_, MeetingService>,
+    meeting_id: String,
+    language: Option<String>,
+) -> Result<TranscriptJob, WireError> {
+    service
+        .transcribe(&meeting_id, language.as_deref().unwrap_or("auto"))
+        .map_err(WireError::from)
+}
+
+#[tauri::command]
+pub fn meeting_cancel_transcription(
+    service: State<'_, MeetingService>,
+    job_id: String,
+) -> Result<TranscriptJob, WireError> {
+    service
+        .cancel_transcription(&job_id)
+        .map_err(WireError::from)
 }

@@ -142,6 +142,10 @@ enum PickKind {
     Folder,
     File,
     Files,
+    /// One audio file for the meetings importer. Same single-selection contract
+    /// as `File`, plus a filter — a convenience, never a validation step: the
+    /// importer decides by content, not by extension.
+    Audio,
 }
 
 /// Dialog titles in the app's current language.
@@ -152,6 +156,7 @@ struct PickPrompts {
     folder: String,
     file: String,
     files: String,
+    audio: String,
 }
 
 /// Titles for one language.
@@ -176,18 +181,21 @@ fn pick_prompts(language: &str) -> PickPrompts {
             folder: "Choose a workspace folder".to_string(),
             file: "Choose a file (its folder becomes the workspace)".to_string(),
             files: format!("Choose files{many_en}"),
+            audio: "Choose a recording to import".to_string(),
         }
     } else if cfg!(target_os = "macos") {
         PickPrompts {
             folder: "选择工作区文件夹".to_string(),
             file: "选择文件（将使用所在目录）".to_string(),
             files: format!("选择文件{many_zh}"),
+            audio: "选择要导入的录音".to_string(),
         }
     } else {
         PickPrompts {
             folder: "选择项目目录".to_string(),
             file: "选择文件（将使用所在目录）".to_string(),
             files: format!("选择文件{many_zh}"),
+            audio: "选择要导入的录音".to_string(),
         }
     }
 }
@@ -255,6 +263,30 @@ pub async fn workspace_pick_file(
     outcome.map(|picked| picked.and_then(|paths| paths.into_iter().next()))
 }
 
+/// Ask for one audio file, for the meetings importer.
+///
+/// The same single-selection contract as [`workspace_pick_file`], with the
+/// audio filter the importer's supported formats need. Not a `tauri::command`:
+/// the importer calls it from inside `meeting_import`, so the page never names
+/// a path and the picker's answer never becomes an IPC argument.
+pub(crate) fn pick_audio_file(
+    app: &tauri::AppHandle,
+    window: &tauri::Window,
+) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    let owner = window.hwnd().ok().map(|handle| handle.0 as isize);
+    #[cfg(not(windows))]
+    let owner = {
+        let _ = window;
+        None
+    };
+    let prompts = pick_prompts(&current_language(app));
+    log_pick(app, "audio: opening");
+    let outcome = run_picker(app, owner, PickKind::Audio, &prompts);
+    log_pick(app, &format!("audio: {outcome:?}"));
+    outcome.map(|picked| picked.and_then(|paths| paths.into_iter().next()))
+}
+
 /// Ask for one or more *files* to attach as context.
 ///
 /// This is the composer's "文件" entry, not the project picker: several files
@@ -301,13 +333,19 @@ fn run_picker(
         prompts.folder.clone(),
         prompts.file.clone(),
         prompts.files.clone(),
+        prompts.audio.clone(),
     );
     app.run_on_main_thread(move || {
-        let (folder, file, files) = &titles;
+        let (folder, file, files, audio) = &titles;
         let outcome = match kind {
             PickKind::Folder => pick_folder(owner, folder).map(|one| one.map(|path| vec![path])),
-            PickKind::File => pick_file(owner, file).map(|one| one.map(|path| vec![path])),
+            PickKind::File => {
+                pick_file(owner, file, ALL_FILES_FILTER).map(|one| one.map(|path| vec![path]))
+            }
             PickKind::Files => pick_files(owner, files),
+            PickKind::Audio => {
+                pick_file(owner, audio, AUDIO_FILTER).map(|one| one.map(|path| vec![path]))
+            }
         };
         let _ = sender.send(outcome);
     })
@@ -378,14 +416,25 @@ fn pick_folder(owner: Option<isize>, title: &str) -> Result<Option<String>, Stri
     }
 }
 
+/// Filter for `GetOpenFileNameW`: `description\0pattern\0`, the list closed
+/// by an empty entry.
+#[cfg_attr(not(windows), allow(dead_code))]
+const ALL_FILES_FILTER: &str = "All files\0*.*\0\0";
+
+/// The four containers the importer can decode. Windows takes one pattern per
+/// extension separated by semicolons; the dialog plugin takes the list. Neither
+/// is a validation step — `meetings::import` identifies the file by its bytes.
+#[cfg_attr(not(windows), allow(dead_code))]
+const AUDIO_FILTER: &str = "Audio\0*.wav;*.mp3;*.m4a;*.flac\0All files\0*.*\0\0";
+
 #[cfg(windows)]
-fn pick_file(owner: Option<isize>, title: &str) -> Result<Option<String>, String> {
+fn pick_file(owner: Option<isize>, title: &str, filter: &str) -> Result<Option<String>, String> {
     use windows_sys::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
 
     let mut file = [0u16; 2048];
-    let filter: Vec<u16> = "All files\0*.*\0\0".encode_utf16().collect();
+    let filter: Vec<u16> = filter.encode_utf16().collect();
     let title: Vec<u16> = format!("{title}\0").encode_utf16().collect();
 
     let mut options = OPENFILENAMEW {
@@ -529,20 +578,28 @@ fn pick_with_plugin(
         PickKind::Folder => &prompts.folder,
         PickKind::File => &prompts.file,
         PickKind::Files => &prompts.files,
+        PickKind::Audio => &prompts.audio,
     };
     // `blocking_*` waits on this worker thread; the plugin opens the panel on
     // the main thread. Calling it on the main thread would wait for the message
     // loop it is blocking, so this must stay a worker.
     // Parent the panel to the window: on macOS that makes it a sheet of this
     // window instead of a floating panel that can open behind the app.
-    let dialog = app.dialog().file().set_title(title.clone());
+    let mut dialog = app.dialog().file().set_title(title.clone());
+    if kind == PickKind::Audio {
+        // The same four containers the importer can decode; the importer still
+        // decides by content, so a renamed file is handled, not trusted.
+        dialog = dialog.add_filter("Audio", &["wav", "mp3", "m4a", "flac"]);
+    }
     let dialog = match app.get_webview_window("main") {
         Some(window) => dialog.set_parent(&window),
         None => dialog,
     };
     match kind {
         PickKind::Folder => paths_of(dialog.blocking_pick_folder().map(|one| vec![one])),
-        PickKind::File => paths_of(dialog.blocking_pick_file().map(|one| vec![one])),
+        PickKind::File | PickKind::Audio => {
+            paths_of(dialog.blocking_pick_file().map(|one| vec![one]))
+        }
         PickKind::Files => paths_of(dialog.blocking_pick_files()),
     }
 }
@@ -569,6 +626,21 @@ fn paths_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_audio_filter_names_the_formats_the_importer_decodes() {
+        // A Win32 filter is NUL-separated and closed by an empty entry; getting
+        // that wrong makes the dialog show no files at all.
+        for filter in [AUDIO_FILTER, ALL_FILES_FILTER] {
+            assert!(filter.ends_with("\0\0"), "{filter:?}");
+        }
+        for extension in ["*.wav", "*.mp3", "*.m4a", "*.flac"] {
+            assert!(AUDIO_FILTER.contains(extension), "{extension}");
+        }
+        // The audio dialog keeps an escape hatch: a file with a wrong extension
+        // is still pickable, because the importer decides by content.
+        assert!(AUDIO_FILTER.contains("*.*"));
+    }
 
     #[test]
     fn display_path_strips_the_windows_extended_prefix() {

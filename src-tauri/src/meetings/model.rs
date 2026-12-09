@@ -60,6 +60,12 @@ pub mod codes {
     pub const UNSUPPORTED_AUDIO: &str = "unsupported_audio";
     pub const INVALID_AUDIO: &str = "invalid_audio";
     pub const MODEL_MISSING: &str = "model_missing";
+    /// The weights exist but do not match the pinned size or SHA-256.
+    pub const MODEL_INVALID: &str = "model_invalid";
+    /// The download could not be completed (network, range, disk).
+    pub const MODEL_DOWNLOAD: &str = "model_download_failed";
+    /// The user stopped a download or a transcription.
+    pub const CANCELED: &str = "canceled";
     pub const JOB_BUSY: &str = "job_busy";
     pub const MEETING_NOT_FOUND: &str = "meeting_not_found";
     pub const INVALID_ID: &str = "invalid_id";

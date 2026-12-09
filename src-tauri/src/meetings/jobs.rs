@@ -1,0 +1,164 @@
+//! One transcription job, on its own thread and its own database connection.
+//!
+//! The thread does not hold the service mutex: SQLite in WAL mode with a busy
+//! timeout lets the page keep reading while the engine writes. That also keeps
+//! the CPU-bound loop out of the UI's lock, which matters more on the 4-core
+//! reference machine than anywhere else.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter};
+
+use super::model::{self, codes, JOB_CANCELED, JOB_FAILED, JOB_RUNNING, JOB_SUCCEEDED};
+use super::store::Store;
+use super::transcription::{self, ModelStore};
+use super::Result;
+
+/// Event name the page listens to. One event per meaningful change, not per
+/// token: the plan caps surface updates and asks the page to draw its own clock.
+pub const EVENT: &str = "anvil://meeting-transcription";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobEvent {
+    pub job_id: String,
+    pub meeting_id: String,
+    pub status: String,
+    /// `0..=100`, or `-1` while the engine cannot say.
+    pub progress: i64,
+    pub error_code: String,
+    pub version: i64,
+}
+
+/// Everything a job needs. Owned values only, so the thread takes no borrow of
+/// the service.
+pub struct JobContext {
+    pub db: PathBuf,
+    pub audio: PathBuf,
+    pub models: ModelStore,
+    pub job_id: String,
+    pub meeting_id: String,
+    pub language: String,
+    pub cancel: Arc<AtomicBool>,
+    pub app: Option<AppHandle>,
+}
+
+fn emit(app: &Option<AppHandle>, job_id: &str, meeting_id: &str, status: &str, progress: i64, error_code: &str, version: i64) {
+    let Some(app) = app else { return };
+    let _ = app.emit(
+        EVENT,
+        JobEvent {
+            job_id: job_id.to_string(),
+            meeting_id: meeting_id.to_string(),
+            status: status.to_string(),
+            progress,
+            error_code: error_code.to_string(),
+            version,
+        },
+    );
+}
+
+fn finish(store: &mut Store, ctx: &JobContext, status: &str, progress: i64, code: &str, version: i64) {
+    let at = anvil_session::clock::now_rfc3339();
+    let _ = store.update_job(&ctx.job_id, status, progress, code, version, &at);
+    emit(&ctx.app, &ctx.job_id, &ctx.meeting_id, status, progress, code, version);
+}
+
+/// Run to a terminal state. Never returns an error: every failure is recorded on
+/// the job, because the page reads the row rather than a dead thread.
+pub fn run(ctx: JobContext) {
+    let mut store = match Store::open(&ctx.db) {
+        Ok(store) => store,
+        Err(_) => return,
+    };
+
+    let at = anvil_session::clock::now_rfc3339();
+    let _ = store.update_job(&ctx.job_id, JOB_RUNNING, -1, "", 0, &at);
+    emit(
+        &ctx.app,
+        &ctx.job_id,
+        &ctx.meeting_id,
+        JOB_RUNNING,
+        -1,
+        "",
+        0,
+    );
+
+    // Verify before loading: a truncated or replaced file must fail with a code
+    // the page can translate, not with a decoder that reads past the end.
+    if let Err(error) = ctx.models.verify() {
+        finish(&mut store, &ctx, JOB_FAILED, -1, error.code(), 0);
+        return;
+    }
+
+    let app = ctx.app.clone();
+    let job_id = ctx.job_id.clone();
+    let meeting_id = ctx.meeting_id.clone();
+    let mut last_progress = i32::MIN;
+    let outcome = transcription::transcribe_with_model(
+        &ctx.models.path(),
+        &ctx.audio,
+        &ctx.language,
+        Arc::clone(&ctx.cancel),
+        move |progress| {
+            // Two percent steps keep the event stream quiet enough for the UI
+            // thread while still looking alive on a long meeting.
+            if progress - last_progress >= 2 || progress == 100 {
+                last_progress = progress;
+                emit(
+                    &app,
+                    &job_id,
+                    &meeting_id,
+                    JOB_RUNNING,
+                    i64::from(progress),
+                    "",
+                    0,
+                );
+            }
+        },
+    );
+
+    let (segments, audio_ms) = match outcome {
+        Ok(result) => result,
+        Err(error) => {
+            let status = if error.code() == codes::CANCELED {
+                JOB_CANCELED
+            } else {
+                JOB_FAILED
+            };
+            finish(&mut store, &ctx, status, -1, error.code(), 0);
+            return;
+        }
+    };
+
+    // A cancel that landed between the last segment and this point still means
+    // the user asked for no transcript.
+    if ctx.cancel.load(Ordering::Relaxed) {
+        finish(&mut store, &ctx, JOB_CANCELED, -1, codes::CANCELED, 0);
+        return;
+    }
+
+    use model::TranscriptHeader;
+    let published: Result<TranscriptHeader> = store.publish_transcript(
+        &ctx.meeting_id,
+        transcription::MODEL_ID,
+        &ctx.language,
+        audio_ms,
+        &segments,
+        &anvil_session::clock::now_rfc3339(),
+    );
+    match published {
+        Ok(header) => finish(
+            &mut store,
+            &ctx,
+            JOB_SUCCEEDED,
+            100,
+            "",
+            header.version,
+        ),
+        Err(error) => finish(&mut store, &ctx, JOB_FAILED, -1, error.code(), 0),
+    }
+}

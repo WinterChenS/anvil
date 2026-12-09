@@ -5,18 +5,22 @@
 //! or database must not stop Anvil from starting, so nothing here runs during
 //! the normal launch path — the cost is paid when the user opens the page.
 
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use super::jobs::{self, JobContext};
 use super::layout::MeetingLayout;
 use super::model::{
     self, AUDIO_READY, AUDIO_RECORDING, Meeting, NewMeeting, SOURCE_RECORDED, TranscriptHeader,
     TranscriptJob, codes,
 };
 use super::recording::{Recorder, Snapshot};
-use super::store::Store;
+use super::playback::{Action, Playback, PlaybackState};
+use super::store::{NewJob, Store};
+use super::transcription::{self, ModelStatus, ModelStore};
 use super::{Error, Result};
 
 /// No recording in flight.
@@ -89,12 +93,47 @@ struct Inner {
     recorder: Option<Recorder>,
     /// Why the store could not be opened, if it could not.
     broken: Option<String>,
+    /// The window handle used to emit transcription events, once Tauri has one.
+    app: Option<tauri::AppHandle>,
+}
+
+/// A running transcription, from the service's side. The database owns the
+/// status; this only carries the flag the engine polls to stop early.
+struct ActiveJob {
+    job_id: String,
+    cancel: Arc<AtomicBool>,
+}
+
+/// A model download in flight.
+struct DownloadState {
+    running: bool,
+    cancel: Option<Arc<AtomicBool>>,
+    error: Option<String>,
+}
+
+/// The one import the host is running, if any.
+///
+/// One at a time: a second file dropped while the first is decoding would double
+/// the memory and the CPU of an operation the user is waiting on, and a cancel
+/// would have to guess which of the two it meant.
+#[derive(Default)]
+struct ImportState {
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 /// Tauri-managed state.
 pub struct MeetingService {
     data_root: PathBuf,
     inner: Mutex<Inner>,
+    download: Arc<Mutex<DownloadState>>,
+    active_job: Mutex<Option<ActiveJob>>,
+    import: Mutex<ImportState>,
+    /// The one meeting playing right now, if any.
+    ///
+    /// Lock order everywhere in this file is player → inner: playback stops
+    /// before the database is touched, so a recording that is starting never
+    /// waits on a stream that is being torn down.
+    player: Mutex<Option<Playback>>,
 }
 
 impl MeetingService {
@@ -106,7 +145,25 @@ impl MeetingService {
                 store: None,
                 recorder: None,
                 broken: None,
+                app: None,
             }),
+            download: Arc::new(Mutex::new(DownloadState {
+                running: false,
+                cancel: None,
+                error: None,
+            })),
+            active_job: Mutex::new(None),
+            import: Mutex::new(ImportState::default()),
+            player: Mutex::new(None),
+        }
+    }
+
+    /// Give the service a window handle so background work can report progress.
+    /// Called once from the Tauri setup hook; tests never call it and simply
+    /// run without events.
+    pub fn attach(&self, app: tauri::AppHandle) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.app = Some(app);
         }
     }
 
@@ -197,9 +254,196 @@ impl MeetingService {
         }
     }
 
+    // -------------------------------------------------------- transcription
+
+    /// Model state for the page. `bytesOnDisk` doubles as download progress and
+    /// `error` carries the stable code of the last failure.
+    pub fn model_status(&self) -> ModelStatus {
+        let mut status = ModelStore::new(&self.data_root).status();
+        if let Ok(download) = self.download.lock() {
+            status.downloading = download.running;
+            status.error.clone_from(&download.error);
+        }
+        status
+    }
+
+    /// Start the pinned download on its own thread.
+    ///
+    /// The command returns immediately: 252 MiB over a home connection is not a
+    /// request the page should block on. Progress is `model_status`.
+    pub fn install_model(&self) -> Result<ModelStatus> {
+        let models = ModelStore::new(&self.data_root);
+        if models.status().installed {
+            return Ok(self.model_status());
+        }
+        let mut download = self
+            .download
+            .lock()
+            .map_err(|_| Error::Storage("model download state is poisoned".to_string()))?;
+        if download.running {
+            return Err(Error::conflict(
+                codes::JOB_BUSY,
+                "a model download is already running",
+            ));
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        download.running = true;
+        download.error = None;
+        download.cancel = Some(Arc::clone(&cancel));
+        drop(download);
+
+        let data_root = self.data_root.clone();
+        let state = Arc::clone(&self.download);
+        std::thread::spawn(move || {
+            let outcome = ModelStore::new(&data_root).install(&cancel, |_, _| {});
+            if let Ok(mut download) = state.lock() {
+                download.running = false;
+                download.cancel = None;
+                download.error = outcome.err().map(|error| error.code().to_string());
+            }
+        });
+        Ok(self.model_status())
+    }
+
+    /// Ask the download loop to stop. It keeps its `.partial` file, so the next
+    /// attempt resumes instead of starting over.
+    pub fn cancel_model_download(&self) -> Result<ModelStatus> {
+        if let Ok(download) = self.download.lock() {
+            if let Some(cancel) = &download.cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        Ok(self.model_status())
+    }
+
+    /// Queue a transcription and start it on the worker thread.
+    ///
+    /// One job at a time per meeting, enforced by the store; one globally, by
+    /// the engine being CPU-bound. A second meeting queues behind the first via
+    /// the job table rather than by running concurrently.
+    pub fn transcribe(&self, meeting_id: &str, language: &str) -> Result<TranscriptJob> {
+        let language = match language {
+            "" | "auto" => "auto",
+            "zh" | "en" => language,
+            other => {
+                return Err(Error::conflict(
+                    codes::INVALID_AUDIO,
+                    format!("unsupported language '{other}'"),
+                ));
+            }
+        };
+
+        let mut inner = self.lock()?;
+        let store = self.open(&mut inner)?;
+        let meeting = store.meeting(meeting_id)?;
+        if !meeting.is_playable() {
+            return Err(Error::conflict(
+                codes::INVALID_AUDIO,
+                "this meeting has no playable audio",
+            ));
+        }
+        if store.active_job(meeting_id)?.is_some() {
+            return Err(Error::conflict(
+                codes::JOB_BUSY,
+                "this meeting already has a transcription in flight",
+            ));
+        }
+        // The engine is CPU-bound and the plan allows one job at a time. A
+        // second meeting gets a code the page can explain, not a queued row
+        // that silently waits behind a 40-minute job.
+        if let Some(other) = store.any_active_job()? {
+            return Err(Error::conflict(
+                codes::JOB_BUSY,
+                format!(
+                    "another meeting ({}) is being transcribed",
+                    other.meeting_id
+                ),
+            ));
+        }
+
+        let models = ModelStore::new(&self.data_root);
+        if !models.status().installed {
+            return Err(Error::conflict(
+                codes::MODEL_MISSING,
+                "install the Whisper model before transcribing",
+            ));
+        }
+
+        let job_id = model::new_job_id();
+        let at = anvil_session::clock::now_rfc3339();
+        let job = store.enqueue_job(&NewJob {
+            job_id: &job_id,
+            meeting_id,
+            model_id: transcription::MODEL_ID,
+            model_revision: "q8_0",
+            language,
+            at: &at,
+        })?;
+        let app = inner.app.clone();
+        drop(inner);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut active) = self.active_job.lock() {
+            *active = Some(ActiveJob {
+                job_id: job_id.clone(),
+                cancel: Arc::clone(&cancel),
+            });
+        }
+
+        let context = JobContext {
+            db: self.layout().database(),
+            audio: self.layout().audio(meeting_id)?,
+            models,
+            job_id,
+            meeting_id: meeting_id.to_string(),
+            language: language.to_string(),
+            cancel,
+            app,
+        };
+        std::thread::spawn(move || jobs::run(context));
+        Ok(job)
+    }
+
+    /// Stop the job that is running in this process.
+    ///
+    /// A job left `queued` or `running` by an earlier process cannot be stopped
+    /// here — there is no thread to signal. The store's reconcile marks those
+    /// `interrupted` at start-up, so this only has to handle the live case.
+    pub fn cancel_transcription(&self, job_id: &str) -> Result<TranscriptJob> {
+        let mut inner = self.lock()?;
+        let store = self.open(&mut inner)?;
+        let job = store.job(job_id)?;
+        if !job.is_active() {
+            return Ok(job);
+        }
+
+        let cancel = self
+            .active_job
+            .lock()
+            .ok()
+            .and_then(|slot| {
+                slot.as_ref()
+                    .filter(|active| active.job_id == job_id)
+                    .map(|active| Arc::clone(&active.cancel))
+            });
+        match cancel {
+            Some(cancel) => {
+                cancel.store(true, Ordering::Relaxed);
+                Ok(job)
+            }
+            None => Err(Error::conflict(
+                codes::JOB_BUSY,
+                "this job is not running in this process",
+            )),
+        }
+    }
+
     // --------------------------------------------------------- recording
 
     pub fn start(&self, request: &StartRequest) -> Result<Snapshot> {
+        // A meeting playing through the speakers would be captured by the
+        // system track and transcribed as if someone had said it.
+        self.stop_playback();
         let mut inner = self.lock()?;
         if inner.recorder.is_some() {
             return Err(Error::conflict(
@@ -324,6 +568,206 @@ impl MeetingService {
         }
     }
 
+    // -------------------------------------------------------------- import
+
+    /// Import one file the user picked.
+    ///
+    /// The decode runs outside the service lock, so the list keeps loading
+    /// while a two-hour file is being converted. The row is created only after
+    /// the audio is published and verified: a failure anywhere leaves no
+    /// half-imported meeting in the list, and the picked file untouched.
+    pub fn import(&self, source: &Path) -> Result<Meeting> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut slot = self
+                .import
+                .lock()
+                .map_err(|_| Error::Storage("import state is poisoned".to_string()))?;
+            if slot.cancel.is_some() {
+                return Err(Error::conflict(
+                    codes::JOB_BUSY,
+                    "an import is already running",
+                ));
+            }
+            slot.cancel = Some(Arc::clone(&cancel));
+        }
+        let outcome = self.import_once(source, &cancel);
+        if let Ok(mut slot) = self.import.lock() {
+            slot.cancel = None;
+        }
+        outcome
+    }
+
+    /// Ask the running import to stop. The partial file is removed by the
+    /// importer, so a cancelled import leaves nothing behind.
+    pub fn cancel_import(&self) -> Result<()> {
+        let slot = self
+            .import
+            .lock()
+            .map_err(|_| Error::Storage("import state is poisoned".to_string()))?;
+        match &slot.cancel {
+            Some(cancel) => {
+                cancel.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+            None => Err(Error::conflict(codes::JOB_BUSY, "no import is running")),
+        }
+    }
+
+    fn import_once(&self, source: &Path, cancel: &AtomicBool) -> Result<Meeting> {
+        // Prove the store is usable before spending a decode on it: a missing or
+        // non-D: meeting root must fail with `storage_unavailable`, not after
+        // two minutes of resampling.
+        {
+            let mut inner = self.lock()?;
+            self.open(&mut inner)?;
+        }
+
+        let layout = self.layout();
+        let id = model::new_id();
+        let imported = match super::import::import(&layout, &id, source, cancel) {
+            Ok(imported) => imported,
+            Err(error) => {
+                let _ = layout.remove_item(&id);
+                return Err(error);
+            }
+        };
+
+        let title = super::import::title_for(source);
+        let at = anvil_session::clock::now_rfc3339();
+        let mut inner = self.lock()?;
+        let store = self.open(&mut inner)?;
+        let created = store.create(&NewMeeting {
+            id: &id,
+            title: &title,
+            source: model::SOURCE_IMPORTED,
+            duration_ms: imported.duration_ms,
+            audio_state: model::AUDIO_READY,
+            recording_mode: "",
+            input_device: "",
+            output_device: "",
+            at: &at,
+        });
+        match created {
+            Ok(meeting) => Ok(meeting),
+            Err(error) => {
+                // The row is what makes the files visible; without it they are
+                // litter, so they go too.
+                let _ = layout.remove_item(&id);
+                Err(error)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- playback
+
+    /// Drive the player for one meeting.
+    ///
+    /// `action` is `play`, `pause`, `seek`, `status` or `close`. The meeting id
+    /// is resolved against the store first, so a forged id cannot ask the host
+    /// to play a file outside the meeting root.
+    pub fn playback(
+        &self,
+        meeting_id: &str,
+        action: &str,
+        position_ms: Option<i64>,
+    ) -> Result<PlaybackState> {
+        let action = Action::parse(action).ok_or_else(|| {
+            Error::conflict(codes::INVALID_AUDIO, format!("unknown action '{action}'"))
+        })?;
+
+        match action {
+            Action::Status => Ok(self
+                .player
+                .lock()
+                .ok()
+                .and_then(|player| player.as_ref().map(Playback::snapshot))
+                .unwrap_or_default()),
+
+            Action::Play => {
+                let mut player = self
+                    .player
+                    .lock()
+                    .map_err(|_| Error::Storage("player is poisoned".to_string()))?;
+                // Resuming what is already playing is not a restart: the page
+                // sends this every time the pane mounts.
+                if let Some(current) = player.as_ref()
+                    && current.meeting_id() == meeting_id
+                    && !current.is_finished()
+                {
+                    current.set_paused(false)?;
+                    return Ok(current.snapshot());
+                }
+                // Switching meetings stops the old one before the new stream
+                // opens, so two endpoints never hold the device at once.
+                *player = None;
+                {
+                    let mut inner = self.lock()?;
+                    let store = self.open(&mut inner)?;
+                    let meeting = store.meeting(meeting_id)?;
+                    if !meeting.is_playable() {
+                        return Err(Error::conflict(
+                            codes::INVALID_AUDIO,
+                            "this meeting has no playable audio",
+                        ));
+                    }
+                }
+                let started =
+                    Playback::start(&self.layout(), meeting_id, position_ms.unwrap_or(0))?;
+                let snapshot = started.snapshot();
+                *player = Some(started);
+                Ok(snapshot)
+            }
+
+            Action::Pause | Action::Seek => {
+                let player = self
+                    .player
+                    .lock()
+                    .map_err(|_| Error::Storage("player is poisoned".to_string()))?;
+                let current = player
+                    .as_ref()
+                    .filter(|current| current.meeting_id() == meeting_id)
+                    .ok_or_else(|| {
+                        Error::conflict(codes::STALE_RECORDING, "this meeting is not playing")
+                    })?;
+                if action == Action::Pause {
+                    current.set_paused(true)?;
+                } else {
+                    current.seek(position_ms.unwrap_or(0))?;
+                    current.set_paused(false)?;
+                }
+                Ok(current.snapshot())
+            }
+
+            Action::Close => {
+                let mut player = self
+                    .player
+                    .lock()
+                    .map_err(|_| Error::Storage("player is poisoned".to_string()))?;
+                if player
+                    .as_ref()
+                    .is_some_and(|current| current.meeting_id() == meeting_id)
+                {
+                    *player = None;
+                }
+                Ok(PlaybackState {
+                    meeting_id: meeting_id.to_string(),
+                    state: super::playback::STATE_IDLE.to_string(),
+                    position_ms: 0,
+                    duration_ms: 0,
+                })
+            }
+        }
+    }
+
+    /// Stop whatever is playing. Used when a recording starts, so the host does
+    /// not play a meeting into the microphone it is about to capture.
+    fn stop_playback(&self) {
+        if let Ok(mut player) = self.player.lock() {
+            *player = None;
+        }
+    }
+
     // ------------------------------------------------------------- editing
 
     pub fn rename(&self, id: &str, title: &str) -> Result<Meeting> {
@@ -334,6 +778,16 @@ impl MeetingService {
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
+        // The file is about to be removed; a stream reading it must stop first.
+        if self
+            .player
+            .lock()
+            .ok()
+            .and_then(|player| player.as_ref().map(|p| p.meeting_id() == id))
+            .unwrap_or(false)
+        {
+            self.stop_playback();
+        }
         let mut inner = self.lock()?;
         if let Some(recorder) = &inner.recorder
             && recorder.meeting_id() == id
@@ -489,6 +943,72 @@ mod tests {
         }
         assert!(matches!(
             service.delete(&id),
+            Err(Error::Conflict { ref code, .. }) if code == codes::JOB_BUSY
+        ));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("audio")
+            .join(name)
+    }
+
+    #[test]
+    fn an_import_becomes_a_listed_playable_meeting() {
+        let root = temp_root("import");
+        let service = MeetingService::new(root.clone());
+        assert_eq!(service.list(10, 0).expect("open").total, 0);
+
+        let meeting = service.import(&fixture("tone.m4a")).expect("import");
+        assert_eq!(meeting.source, model::SOURCE_IMPORTED);
+        assert_eq!(meeting.audio_state, model::AUDIO_READY);
+        assert_eq!(meeting.audio_rel_path, "audio.wav");
+        assert_eq!(meeting.title, "tone");
+        assert!((500..=750).contains(&meeting.duration_ms), "{meeting:?}");
+        assert!(meeting.is_playable());
+
+        // Listed, openable, and its audio is where the row says it is.
+        assert_eq!(service.list(10, 0).expect("list").total, 1);
+        let detail = service.detail(&meeting.id).expect("detail");
+        assert_eq!(detail.meeting.id, meeting.id);
+        assert!(detail.transcript_versions.is_empty());
+        let layout = MeetingLayout::new(&root);
+        assert!(layout.audio(&meeting.id).expect("audio").is_file());
+        assert!(!layout.partial_audio(&meeting.id).expect("partial").exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_failed_import_leaves_no_meeting_and_no_files() {
+        let root = temp_root("import-bad");
+        let service = MeetingService::new(root.clone());
+        service.list(10, 0).expect("open");
+
+        let source = root.join("broken.m4a");
+        std::fs::write(&source, b"not audio at all").expect("write");
+        let error = service.import(&source).expect_err("refused");
+        assert!(matches!(
+            error,
+            Error::Conflict { ref code, .. }
+                if code == codes::UNSUPPORTED_AUDIO || code == codes::INVALID_AUDIO
+        ));
+
+        assert_eq!(service.list(10, 0).expect("list").total, 0);
+        let items = MeetingLayout::new(&root).items();
+        let left = std::fs::read_dir(&items).map(|dir| dir.count()).unwrap_or(0);
+        assert_eq!(left, 0, "a refused import must not leave a folder behind");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn cancelling_when_nothing_is_importing_is_refused() {
+        let root = temp_root("import-cancel");
+        let service = MeetingService::new(root.clone());
+        assert!(matches!(
+            service.cancel_import(),
             Err(Error::Conflict { ref code, .. }) if code == codes::JOB_BUSY
         ));
         std::fs::remove_dir_all(&root).ok();

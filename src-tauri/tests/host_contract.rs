@@ -912,7 +912,15 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-meeting-resume",
             "allow-meeting-stop",
             "allow-meeting-rename",
-            "allow-meeting-delete"
+            "allow-meeting-delete",
+            "allow-meeting-import",
+            "allow-meeting-cancel-import",
+            "allow-meeting-playback",
+            "allow-meeting-model-status",
+            "allow-meeting-model-install",
+            "allow-meeting-model-cancel",
+            "allow-meeting-transcribe",
+            "allow-meeting-cancel-transcription"
         ]
     );
     // The window chrome is granted one verb at a time: the page draws its own

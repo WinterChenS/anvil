@@ -572,3 +572,45 @@ commands.allow = ["meeting_rename"]
 identifier = "allow-meeting-delete"
 description = "Allows deleting a meeting's audio, transcripts and temporary files."
 commands.allow = ["meeting_delete"]
+
+# Meetings (MT-03): local transcription. The page never picks a model file or a
+# URL; both are compiled in, and the download is verified against a pinned hash.
+[[permission]]
+identifier = "allow-meeting-import"
+description = "Allows importing one audio file: the host opens the picker, decodes the file and publishes its own copy."
+commands.allow = ["meeting_import"]
+
+[[permission]]
+identifier = "allow-meeting-cancel-import"
+description = "Allows stopping the import running in this process, leaving no half-imported meeting behind."
+commands.allow = ["meeting_cancel_import"]
+
+[[permission]]
+identifier = "allow-meeting-playback"
+description = "Allows playing, pausing, seeking and stopping one meeting's own audio through the host."
+commands.allow = ["meeting_playback"]
+
+[[permission]]
+identifier = "allow-meeting-model-status"
+description = "Allows reading whether the pinned Whisper model is installed and how far a download got."
+commands.allow = ["meeting_model_status"]
+
+[[permission]]
+identifier = "allow-meeting-model-install"
+description = "Allows starting the pinned model download; the URL and SHA-256 are not page-controlled."
+commands.allow = ["meeting_model_install"]
+
+[[permission]]
+identifier = "allow-meeting-model-cancel"
+description = "Allows stopping a model download, keeping its partial file for a later resume."
+commands.allow = ["meeting_model_cancel"]
+
+[[permission]]
+identifier = "allow-meeting-transcribe"
+description = "Allows queueing a local transcription of one meeting's own audio."
+commands.allow = ["meeting_transcribe"]
+
+[[permission]]
+identifier = "allow-meeting-cancel-transcription"
+description = "Allows stopping the transcription running in this process."
+commands.allow = ["meeting_cancel_transcription"]

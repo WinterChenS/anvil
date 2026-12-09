@@ -191,11 +191,23 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::meetings::commands::meeting_stop,
             crate::meetings::commands::meeting_rename,
             crate::meetings::commands::meeting_delete,
+            crate::meetings::commands::meeting_import,
+            crate::meetings::commands::meeting_cancel_import,
+            crate::meetings::commands::meeting_playback,
+            crate::meetings::commands::meeting_model_status,
+            crate::meetings::commands::meeting_model_install,
+            crate::meetings::commands::meeting_model_cancel,
+            crate::meetings::commands::meeting_transcribe,
+            crate::meetings::commands::meeting_cancel_transcription,
             crate::skills::skill_create,
             crate::skills::skill_import,
             crate::skills::skill_remove
         ])
         .setup(|app| {
+            // Transcription runs on a background thread and reports through an
+            // event; the service needs the window handle before any job starts.
+            app.state::<MeetingService>()
+                .attach(app.handle().clone());
             // History rows used to inherit the persona's name, so one agent's
             // chats all read the same. Rename them after their opening question
             // before the first paint, or the sidebar shows the old list again.

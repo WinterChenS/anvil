@@ -1,0 +1,779 @@
+//! Local Whisper: one pinned model, one download path, one inference routine.
+//!
+//! The choices here are measured, not assumed (`docs/evidence/mt00-whisper-probe.md`):
+//!
+//! * **`small-q8_0`** on CPU. On the N100 reference machine f16 ran at 0.59×
+//!   real time, q8_0 at 0.92× with byte-identical text and 210 MiB less memory.
+//!   `q5_1` was *slower* than q8_0 (dequantisation path), so it is not offered.
+//! * **greedy**, not beam search: same text on the samples, 20 % faster and
+//!   120 MiB lighter.
+//! * **Explicit language + simplified-Chinese prompt.** Left to itself the model
+//!   answers in Traditional characters (`第一項議題`) and auto-detection costs an
+//!   extra encode, which on this CPU is tens of seconds per meeting.
+//! * **Energy VAD as a filter, not a splitter.** Whisper hallucinates across long
+//!   silences and can report an `endMs` past the end of the audio (174.8 s file,
+//!   `endMs=184400`). Running whole-file and then dropping segments that do not
+//!   overlap speech took a 3-minute file from 156 s to 106 s; splitting into
+//!   spans and running each one took 504 s because every call pays a fresh
+//!   encode.
+//!
+//! Model weights are not bundled: the installer is 252 MiB and the first release
+//! keeps the app download small. The user triggers the download, the URL and
+//! SHA-256 are compiled in, and a verified model keeps everything working
+//! offline.
+
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+
+use super::model::{Segment, codes};
+use super::vad;
+use super::{Error, Result};
+
+/// The one model this release supports.
+///
+/// Adding a second model is a product decision, not a code change: the plan
+/// commits to a single verified multilingual model per release.
+pub const MODEL_ID: &str = "whisper-small-q8_0";
+
+/// Pinned weight file. SHA-256 was measured on the downloaded artefact, not
+/// copied from a web page.
+pub const MODEL_SHA256: &str = "49c8fb02b65e6049d5fa6c04f81f53b867b5ec9540406812c643f177317f779f";
+/// Exact size in bytes; the download refuses to publish anything else.
+pub const MODEL_BYTES: u64 = 264_464_607;
+/// Fixed source. `resolve/main` is pinned by hash, so a changed upstream file
+/// fails verification instead of silently changing behaviour.
+pub const MODEL_URL: &str =
+    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q8_0.bin";
+/// File name inside the model directory.
+pub const MODEL_FILE: &str = "ggml-small-q8_0.bin";
+/// Licence of the weights and of whisper.cpp.
+pub const MODEL_LICENSE: &str = "MIT (whisper.cpp); weights: OpenAI Whisper, MIT";
+
+/// 16 kHz mono, the only input Whisper accepts.
+const SAMPLE_RATE: i32 = 16_000;
+
+/// What the page needs to describe the model without guessing.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelStatus {
+    pub id: String,
+    pub file: String,
+    pub label: String,
+    pub license: String,
+    pub bytes: u64,
+    /// Bytes on disk right now (partial download included).
+    pub bytes_on_disk: u64,
+    /// The published file exists with the pinned size.
+    pub installed: bool,
+    /// A download is running right now (filled in by the service, not the store).
+    pub downloading: bool,
+    /// Stable error code from the last failed download, if any.
+    pub error: Option<String>,
+}
+
+impl ModelStatus {
+    #[must_use]
+    pub fn installable(&self) -> bool {
+        !self.installed
+    }
+}
+
+/// Owns `<data_root>/models/whisper`. Nothing else may write there.
+#[derive(Debug, Clone)]
+pub struct ModelStore {
+    dir: PathBuf,
+}
+
+impl ModelStore {
+    #[must_use]
+    pub fn new(data_root: &Path) -> Self {
+        Self {
+            dir: data_root.join("models").join("whisper"),
+        }
+    }
+
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The verified weights.
+    #[must_use]
+    pub fn path(&self) -> PathBuf {
+        self.dir.join(MODEL_FILE)
+    }
+
+    /// In-flight bytes. A crash leaves this behind; it is resumed, never
+    /// published as-is.
+    #[must_use]
+    pub fn partial(&self) -> PathBuf {
+        self.dir.join(format!("{MODEL_FILE}.partial"))
+    }
+
+    fn ensure_dir(&self) -> Result<()> {
+        if !self.dir.exists() {
+            anvil_paths::validate_d_path(&self.dir, true)?;
+        }
+        Ok(())
+    }
+
+    /// Status without hashing: a 252 MiB hash on every page load would show up
+    /// as a stall, and the file only changes through `install`.
+    #[must_use]
+    pub fn status(&self) -> ModelStatus {
+        let published = self.path();
+        let partial = self.partial();
+        let published_len = fs::metadata(&published).map(|m| m.len()).unwrap_or(0);
+        let partial_len = fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
+        ModelStatus {
+            id: MODEL_ID.to_string(),
+            file: MODEL_FILE.to_string(),
+            label: "Whisper small".to_string(),
+            license: MODEL_LICENSE.to_string(),
+            bytes: MODEL_BYTES,
+            bytes_on_disk: if published_len > 0 {
+                published_len
+            } else {
+                partial_len
+            },
+            installed: published_len == MODEL_BYTES,
+            downloading: false,
+            error: None,
+        }
+    }
+
+    /// Full verification. Called once when the download completes and again
+    /// before a job starts, so a truncated or replaced file fails with a code
+    /// instead of a decoder panic.
+    pub fn verify(&self) -> Result<()> {
+        let path = self.path();
+        let meta = fs::metadata(&path).map_err(|_| {
+            Error::conflict(codes::MODEL_MISSING, "the Whisper model is not installed")
+        })?;
+        if meta.len() != MODEL_BYTES {
+            return Err(Error::conflict(
+                codes::MODEL_INVALID,
+                format!(
+                    "model is {} bytes, expected {MODEL_BYTES}",
+                    meta.len()
+                ),
+            ));
+        }
+        let actual = sha256_file(&path)?;
+        if !actual.eq_ignore_ascii_case(MODEL_SHA256) {
+            return Err(Error::conflict(
+                codes::MODEL_INVALID,
+                format!("model hash {actual} does not match the pinned build"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Download or resume, verify, then publish atomically.
+    ///
+    /// `cancel` is checked between chunks; a cancelled download leaves the
+    /// `.partial` file in place so the next attempt resumes where it stopped.
+    pub fn install(
+        &self,
+        cancel: &AtomicBool,
+        mut on_progress: impl FnMut(u64, u64),
+    ) -> Result<()> {
+        self.ensure_dir()?;
+        let partial = self.partial();
+        let mut offset = fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
+        if offset > MODEL_BYTES {
+            // A partial longer than the target cannot be a prefix of it.
+            fs::remove_file(&partial)?;
+            offset = 0;
+        }
+
+        if offset < MODEL_BYTES {
+            download_into(&partial, offset, cancel, &mut on_progress)?;
+        }
+        on_progress(MODEL_BYTES, MODEL_BYTES);
+
+        let got = fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
+        if got != MODEL_BYTES {
+            return Err(Error::conflict(
+                codes::MODEL_DOWNLOAD,
+                format!("download stopped at {got} of {MODEL_BYTES} bytes"),
+            ));
+        }
+
+        // Verify the temporary file before it can become the real one.
+        let actual = sha256_file(&partial)?;
+        if !actual.eq_ignore_ascii_case(MODEL_SHA256) {
+            let _ = fs::remove_file(&partial);
+            return Err(Error::conflict(
+                codes::MODEL_INVALID,
+                "the downloaded model did not match the pinned SHA-256",
+            ));
+        }
+
+        let published = self.path();
+        if published.exists() {
+            fs::remove_file(&published)?;
+        }
+        fs::rename(&partial, &published)?;
+        Ok(())
+    }
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Copy the remote file into `partial`, continuing from `offset` when the server
+/// honours a range request and restarting when it does not.
+fn download_into(
+    partial: &Path,
+    mut offset: u64,
+    cancel: &AtomicBool,
+    on_progress: &mut impl FnMut(u64, u64),
+) -> Result<()> {
+    // A connect timeout only: a 252 MiB transfer over a slow link must not be
+    // killed by a read deadline, and the loop below checks `cancel` per chunk.
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(30))
+        .build();
+    let mut request = agent.get(MODEL_URL);
+    if offset > 0 {
+        request = request.set("Range", &format!("bytes={offset}-"));
+    }
+    let response = request.call().map_err(|error| {
+        Error::conflict(
+            codes::MODEL_DOWNLOAD,
+            format!("model download failed: {error}"),
+        )
+    })?;
+
+    let resumed = offset > 0 && response.status() == 206;
+    if offset > 0 && !resumed {
+        // The server sent the whole file. Start over instead of appending a
+        // second copy onto the bytes we already have.
+        offset = 0;
+    }
+
+    let mut file = if offset == 0 {
+        File::create(partial)?
+    } else {
+        let mut file = fs::OpenOptions::new().append(true).open(partial)?;
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0))?;
+        file
+    };
+
+    let mut written = offset;
+    on_progress(written, MODEL_BYTES);
+    let mut reader = response.into_reader();
+    let mut buffer = vec![0u8; 256 * 1024];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            file.flush()?;
+            return Err(Error::conflict(codes::CANCELED, "model download cancelled"));
+        }
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|error| Error::conflict(codes::MODEL_DOWNLOAD, format!("read: {error}")))?;
+        if read == 0 {
+            break;
+        }
+        file.write_all(&buffer[..read])?;
+        written += read as u64;
+        if written > MODEL_BYTES {
+            return Err(Error::conflict(
+                codes::MODEL_INVALID,
+                "the remote file is larger than the pinned model",
+            ));
+        }
+        on_progress(written, MODEL_BYTES);
+    }
+    file.flush()?;
+    Ok(())
+}
+
+/// Read the published audio as the mono 16 kHz floats Whisper expects.
+///
+/// The recorder writes two channels on purpose (left microphone, right system
+/// audio) so "both sources are in the file" can be checked rather than assumed;
+/// the importer writes mono. Both are accepted here and mixed down here, which
+/// keeps one recogniser path for every meeting.
+///
+/// The mix is a saturating sum, not an average: a microphone-only recording has
+/// a silent right channel, and halving its level for no reason would make it
+/// quieter than the same voice recorded in dual mode.
+pub fn read_audio(path: &Path) -> Result<Vec<f32>> {
+    let mut file = File::open(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(Error::conflict(
+            codes::INVALID_AUDIO,
+            "the meeting audio is not a RIFF/WAVE file",
+        ));
+    }
+
+    let mut at = 12;
+    let mut channels = 0u16;
+    let mut rate = 0u32;
+    let mut bits = 0u16;
+    let mut data: Option<&[u8]> = None;
+    while at + 8 <= bytes.len() {
+        let id = &bytes[at..at + 4];
+        let size = u32::from_le_bytes([bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]])
+            as usize;
+        let body_start = at + 8;
+        if body_start + size > bytes.len() {
+            break;
+        }
+        let body = &bytes[body_start..body_start + size];
+        if id == b"fmt " && body.len() >= 16 {
+            channels = u16::from_le_bytes([body[2], body[3]]);
+            rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+            bits = u16::from_le_bytes([body[14], body[15]]);
+        } else if id == b"data" {
+            data = Some(body);
+        }
+        at = body_start + size + (size & 1);
+    }
+
+    let data = data.ok_or_else(|| {
+        Error::conflict(codes::INVALID_AUDIO, "the meeting audio has no data chunk")
+    })?;
+    if !(1..=2).contains(&channels) || rate != SAMPLE_RATE as u32 || bits != 16 {
+        return Err(Error::conflict(
+            codes::INVALID_AUDIO,
+            format!("expected 1-2ch 16 kHz PCM16, got {channels}ch {rate}Hz {bits}bit"),
+        ));
+    }
+
+    let samples: Vec<f32> = if channels == 1 {
+        data.chunks_exact(2)
+            .map(|pair| f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.0)
+            .collect()
+    } else {
+        data.chunks_exact(4)
+            .map(|frame| {
+                let left = f32::from(i16::from_le_bytes([frame[0], frame[1]])) / 32768.0;
+                let right = f32::from(i16::from_le_bytes([frame[2], frame[3]])) / 32768.0;
+                (left + right).clamp(-1.0, 1.0)
+            })
+            .collect()
+    };
+    Ok(samples)
+}
+
+/// How many inference threads to use.
+///
+/// One core is left for the UI: the plan requires the page to stay interactive
+/// while a meeting is transcribed, and on the 4-core reference machine a
+/// four-thread job is what makes scrolling stutter.
+fn inference_threads() -> i32 {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    (cores.saturating_sub(1)).clamp(1, 4) as i32
+}
+
+/// Cancellation state handed to whisper.cpp.
+///
+/// whisper-rs 0.13.2's `set_abort_callback_safe` stores `&mut closure` in the C
+/// struct and then moves the closure into a `Box` — the pointer no longer refers
+/// to the closure, and the engine aborts with error `-6` on the garbage it reads.
+/// Measured, not guessed: the "safe" version made every job fail immediately.
+struct AbortFlag(Arc<AtomicBool>);
+
+unsafe extern "C" fn abort_trampoline(user_data: *mut std::ffi::c_void) -> bool {
+    // SAFETY: `user_data` points at an `AbortFlag` that outlives `state.full`,
+    // which is the only call that invokes this hook.
+    unsafe { (&*(user_data as *const AbortFlag)).0.load(Ordering::Relaxed) }
+}
+
+/// Progress forwarding. whisper-rs exposes no user-data setter for the progress
+/// hook, and the same `*_safe` defect applies, so the sink lives in a
+/// process-wide slot. Only one transcription runs at a time by design; a second
+/// concurrent setup is refused instead of silently overwriting this.
+struct ProgressRelay {
+    sink: std::sync::Mutex<Option<Box<dyn FnMut(i32) + Send>>>,
+}
+
+static PROGRESS_RELAY: ProgressRelay = ProgressRelay {
+    sink: std::sync::Mutex::new(None),
+};
+
+unsafe extern "C" fn progress_trampoline(
+    _context: *mut whisper_rs::WhisperSysContext,
+    _state: *mut whisper_rs::WhisperSysState,
+    progress: i32,
+    _user_data: *mut std::ffi::c_void,
+) {
+    // SAFETY: the body only touches the slot; no whisper state is read or
+    // written, which is what the raw progress hook forbids.
+    if let Ok(mut slot) = PROGRESS_RELAY.sink.lock() {
+        if let Some(sink) = slot.as_mut() {
+            sink(progress);
+        }
+    }
+}
+
+/// The real entry point: the caller has already resolved and verified the model.
+///
+/// Returns the segments plus the audio length the timestamps were clamped to;
+/// the caller publishes with that length so the store's range check and the
+/// file agree.
+pub fn transcribe_with_model(
+    model: &Path,
+    audio: &Path,
+    language: &str,
+    cancel: Arc<AtomicBool>,
+    on_progress: impl FnMut(i32) + Send + 'static,
+) -> Result<(Vec<Segment>, i64)> {
+    let samples = read_audio(audio)?;
+    let audio_ms = (samples.len() as i64) * 1000 / i64::from(SAMPLE_RATE);
+
+    let mut state_params = WhisperContextParameters::default();
+    state_params.use_gpu(false);
+    let context = WhisperContext::new_with_params(
+        &model.to_string_lossy(),
+        state_params,
+    )
+    .map_err(|error| {
+        Error::conflict(
+            codes::MODEL_INVALID,
+            format!("the Whisper model could not be loaded: {error}"),
+        )
+    })?;
+    let mut state = context.create_state().map_err(|error| {
+        Error::conflict(
+            codes::MODEL_INVALID,
+            format!("the Whisper state could not be created: {error}"),
+        )
+    })?;
+
+    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    params.set_translate(false);
+    params.set_n_threads(inference_threads());
+    params.set_print_special(false);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+    params.set_suppress_blank(true);
+    params.set_suppress_non_speech_tokens(true);
+
+    match language {
+        "zh" => {
+            params.set_language(Some("zh"));
+            // Without this the model answers in Traditional characters.
+            params.set_initial_prompt("以下是普通话的句子，用简体中文书写。");
+        }
+        "en" => params.set_language(Some("en")),
+        // Auto detection: kept for the explicit "auto" choice. It costs an extra
+        // encode and degrades on mixed-language audio, so it is not the default.
+        _ => params.set_language(None),
+    }
+
+    let abort_state = Box::new(AbortFlag(Arc::clone(&cancel)));
+    let abort_ptr = Box::into_raw(abort_state);
+    // SAFETY: both pointers stay valid until `full` returns; the abort state is
+    // reclaimed below, the progress sink is cleared after the call.
+    {
+        let mut slot = PROGRESS_RELAY
+            .sink
+            .lock()
+            .map_err(|_| Error::Storage("progress relay is poisoned".to_string()))?;
+        if slot.is_some() {
+            // Returning here would leave `abort_ptr` dangling; free it first.
+            unsafe { drop(Box::from_raw(abort_ptr)) };
+            return Err(Error::conflict(
+                codes::JOB_BUSY,
+                "another transcription is already running",
+            ));
+        }
+        *slot = Some(Box::new(on_progress));
+    }
+    unsafe {
+        params.set_abort_callback(Some(abort_trampoline));
+        params.set_abort_callback_user_data(abort_ptr as *mut std::ffi::c_void);
+        params.set_progress_callback(Some(progress_trampoline));
+    }
+
+    let outcome = state.full(params, &samples);
+
+    // The sink and the abort state must not outlive the call.
+    if let Ok(mut slot) = PROGRESS_RELAY.sink.lock() {
+        *slot = None;
+    }
+    // SAFETY: `abort_ptr` came from `Box::into_raw` above and has not been freed.
+    unsafe { drop(Box::from_raw(abort_ptr)) };
+
+    outcome.map_err(|error| {
+        if cancel.load(Ordering::Relaxed) {
+            Error::conflict(codes::CANCELED, "transcription cancelled")
+        } else {
+            Error::conflict(
+                codes::INVALID_AUDIO,
+                format!("Whisper failed on this audio: {error}"),
+            )
+        }
+    })?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::conflict(codes::CANCELED, "transcription cancelled"));
+    }
+
+    let spans = vad::speech_spans(&samples, SAMPLE_RATE as u32, &vad::VadConfig::default());
+    let count = state.full_n_segments().map_err(|error| {
+        Error::conflict(codes::INVALID_AUDIO, format!("segment count: {error}"))
+    })?;
+
+    let mut segments = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let text = state.full_get_segment_text(index).map_err(|error| {
+            Error::conflict(codes::INVALID_AUDIO, format!("segment {index}: {error}"))
+        })?;
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let start = state.full_get_segment_t0(index).unwrap_or(0).max(0) * 10;
+        let end = (state.full_get_segment_t1(index).unwrap_or(0).max(0) * 10).min(audio_ms);
+        let end = end.max(start);
+        if !spans.is_empty() && !covered_by_speech(start, end, &spans, audio_ms) {
+            // Whisper hallucinated this one inside silence.
+            continue;
+        }
+        segments.push(Segment {
+            segment_id: format!("seg-{:05}", segments.len() + 1),
+            start_ms: start,
+            end_ms: end,
+            text: text.to_string(),
+        });
+    }
+
+    if segments.is_empty() {
+        return Err(Error::conflict(
+            codes::INVALID_AUDIO,
+            "no speech was recognised in this audio",
+        ));
+    }
+    // The store validates ranges against the meeting duration; a segment that
+    // ends exactly at the file length is fine, one beyond it is not.
+    let last_end = segments.last().map(|s| s.end_ms).unwrap_or(0);
+    if last_end > audio_ms {
+        for segment in &mut segments {
+            segment.end_ms = segment.end_ms.min(audio_ms);
+        }
+    }
+    Ok((segments, audio_ms))
+}
+
+fn covered_by_speech(start: i64, end: i64, spans: &[vad::Span], _audio_ms: i64) -> bool {
+    if end <= start {
+        return false;
+    }
+    let mut covered = 0i64;
+    for span in spans {
+        let span_start = span.start_sample as i64 * 1000 / i64::from(SAMPLE_RATE);
+        let span_end = span.end_sample as i64 * 1000 / i64::from(SAMPLE_RATE);
+        let lo = start.max(span_start);
+        let hi = end.min(span_end);
+        if hi > lo {
+            covered += hi - lo;
+        }
+    }
+    covered * 2 >= end - start
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meetings::model;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "anvil-transcription-{tag}-{}-{}",
+            std::process::id(),
+            model::new_id()
+        ));
+        std::fs::create_dir_all(&root).expect("temp root");
+        root
+    }
+
+    fn write_wav(path: &Path, channels: u16, rate: u32, samples: &[i16]) {
+        let data_len = (samples.len() * 2) as u32;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * u32::from(channels) * 2).to_le_bytes());
+        out.extend_from_slice(&(channels * 2).to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for sample in samples {
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(path, out).expect("write wav");
+    }
+
+    #[test]
+    fn read_audio_decodes_the_recorder_output() {
+        let root = temp_root("read-ok");
+        let path = root.join("audio.wav");
+        write_wav(&path, 1, 16_000, &[0, 16_384, -16_384, 32_767]);
+        let samples = read_audio(&path).expect("decode");
+        assert_eq!(samples.len(), 4);
+        assert!(samples[1] > 0.49 && samples[1] < 0.51);
+        assert!(samples[2] < -0.49);
+    }
+
+    #[test]
+    fn the_recorders_stereo_file_is_mixed_down_for_the_engine() {
+        let root = temp_root("read-stereo");
+        let path = root.join("audio.wav");
+        // Left is the microphone, right is the system track: interleaved the way
+        // the writer lays it out.
+        write_wav(&path, 2, 16_000, &[16_384, 0, -16_384, 0]);
+        let samples = read_audio(&path).expect("decode");
+        assert_eq!(samples.len(), 2, "one value per frame, not per channel");
+        assert!(
+            (samples[0] - 0.5).abs() < 0.001,
+            "a microphone-only recording must not lose half its level"
+        );
+        assert!((samples[1] + 0.5).abs() < 0.001);
+
+        // Both sides talking at once is summed, and the sum is clamped instead
+        // of wrapping into the opposite loudness.
+        write_wav(&path, 2, 16_000, &[32_767, 32_767]);
+        assert_eq!(read_audio(&path).expect("decode"), vec![1.0]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn read_audio_rejects_a_file_that_is_not_the_recorder_format() {
+        let root = temp_root("read-bad");
+        let path = root.join("audio.wav");
+        // 44.1 kHz: the importer resamples on the way in, so a file in this shape
+        // got here through a bug, and resampling it silently would hide that.
+        write_wav(&path, 1, 44_100, &[0, 0, 0, 0]);
+        assert!(matches!(
+            read_audio(&path),
+            Err(Error::Conflict { ref code, .. }) if code == codes::INVALID_AUDIO
+        ));
+
+        // Three channels is neither the recorder's stereo nor the importer's mono.
+        write_wav(&path, 3, 16_000, &[0, 0, 0]);
+        assert!(matches!(
+            read_audio(&path),
+            Err(Error::Conflict { ref code, .. }) if code == codes::INVALID_AUDIO
+        ));
+
+        let empty = root.join("empty.wav");
+        std::fs::write(&empty, b"not a wav").expect("write");
+        assert!(matches!(
+            read_audio(&empty),
+            Err(Error::Conflict { ref code, .. }) if code == codes::INVALID_AUDIO
+        ));
+    }
+
+    #[test]
+    fn status_distinguishes_missing_partial_and_installed() {
+        let root = temp_root("status");
+        let store = ModelStore::new(&root);
+        let missing = store.status();
+        assert!(!missing.installed);
+        assert_eq!(missing.bytes_on_disk, 0);
+
+        std::fs::create_dir_all(store.dir()).expect("dir");
+        std::fs::write(store.partial(), vec![0u8; 1024]).expect("partial");
+        let partial = store.status();
+        assert!(!partial.installed);
+        assert_eq!(partial.bytes_on_disk, 1024);
+
+        // A file of the pinned size counts as installed; the hash is checked
+        // separately by `verify` before a job starts.
+        std::fs::write(store.path(), vec![0u8; MODEL_BYTES as usize]).expect("published");
+        assert!(store.status().installed);
+    }
+
+    #[test]
+    fn verify_rejects_a_truncated_model_and_missing_file() {
+        let root = temp_root("verify");
+        let store = ModelStore::new(&root);
+        assert!(matches!(
+            store.verify(),
+            Err(Error::Conflict { ref code, .. }) if code == codes::MODEL_MISSING
+        ));
+
+        std::fs::create_dir_all(store.dir()).expect("dir");
+        std::fs::write(store.path(), vec![0u8; 4096]).expect("truncated");
+        assert!(matches!(
+            store.verify(),
+            Err(Error::Conflict { ref code, .. }) if code == codes::MODEL_INVALID
+        ));
+    }
+
+    /// End-to-end against the real engine. Ignored by default: the model is
+    /// 252 MiB and lives outside the repository.
+    ///
+    /// ```text
+    /// ANVIL_WHISPER_MODEL=D:/anvil-models/whisper/ggml-small-q8_0.bin \
+    /// ANVIL_WHISPER_WAV=<a 16 kHz mono wav> \
+    /// cargo test -p anvil --lib a_real_transcript_fits_the_audio_timeline -- --ignored
+    /// ```
+    #[test]
+    #[ignore = "needs ANVIL_WHISPER_MODEL and ANVIL_WHISPER_WAV"]
+    fn a_real_transcript_fits_the_audio_timeline() {
+        let model = std::env::var("ANVIL_WHISPER_MODEL").expect("ANVIL_WHISPER_MODEL");
+        let wav = std::env::var("ANVIL_WHISPER_WAV").expect("ANVIL_WHISPER_WAV");
+        let (segments, audio_ms) = transcribe_with_model(
+            Path::new(&model),
+            Path::new(&wav),
+            "zh",
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect("transcribe");
+        assert!(!segments.is_empty(), "no segment survived the VAD filter");
+        for segment in &segments {
+            assert!(segment.start_ms >= 0, "negative start");
+            assert!(segment.end_ms >= segment.start_ms, "reversed segment");
+            // The exact check `Store::publish_transcript` applies.
+            assert!(segment.end_ms <= audio_ms, "segment past the audio");
+        }
+    }
+
+    #[test]
+    fn vad_keeps_speech_and_drops_a_long_silence() {
+        let rate = 16_000u32;
+        let mut samples = vec![0.0f32; rate as usize]; // 1 s silence
+        samples.extend(std::iter::repeat_n(0.2f32, (rate / 2) as usize)); // 0.5 s tone
+        samples.extend(std::iter::repeat_n(0.0f32, rate as usize)); // 1 s silence
+        let spans = vad::speech_spans(&samples, rate, &vad::VadConfig::default());
+        assert_eq!(spans.len(), 1);
+        let span = &spans[0];
+        // With 200 ms padding the span starts around 0.8 s and ends around 1.7 s.
+        assert!(span.start_sample < rate as usize);
+        assert!(span.end_sample > (rate as usize) * 3 / 2);
+    }
+}

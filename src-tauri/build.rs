@@ -6,6 +6,19 @@
 //! clean checkout before the frontend is built. `build.frontendDist` in
 //! `tauri.conf.json` stays the canonical location description.
 fn main() {
+    // whisper.cpp 的 ggml 后端在 Windows 上读注册表探测 CPU。whisper-rs-sys
+    // 的构建脚本不替 windows-gnu 链 advapi32；而 GNU ld 不会回头重扫放在
+    // rlib 之前的库，所以 gnu 下必须用 link-arg 追加到命令末尾。
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "windows" {
+        let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+        if target_env == "gnu" {
+            println!("cargo:rustc-link-arg=-ladvapi32");
+        } else {
+            println!("cargo:rustc-link-lib=dylib=advapi32");
+        }
+    }
+
     #[cfg(windows)]
     {
         // `tauri-build` embeds the Common Controls v6 manifest into binaries

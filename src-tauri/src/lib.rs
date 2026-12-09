@@ -162,4 +162,27 @@ pub const APP_COMMANDS: &[&str] = &[
     "skill_create",
     "skill_import",
     "skill_remove",
+    // Meetings (MT-02, MT-03). Recording, local transcription and playback all
+    // resolve their paths and devices in the host; the page sends ids only.
+    "meeting_capabilities",
+    "meeting_devices",
+    "meeting_list",
+    "meeting_detail",
+    "meeting_recording_snapshot",
+    "meeting_start",
+    "meeting_pause",
+    "meeting_resume",
+    "meeting_stop",
+    "meeting_rename",
+    "meeting_delete",
+    // MT-03: import, local transcription and playback. The picker lives in the
+    // host, so the page never hands over a path.
+    "meeting_import",
+    "meeting_cancel_import",
+    "meeting_playback",
+    "meeting_model_status",
+    "meeting_model_install",
+    "meeting_model_cancel",
+    "meeting_transcribe",
+    "meeting_cancel_transcription",
 ];

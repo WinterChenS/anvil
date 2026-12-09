@@ -198,8 +198,9 @@ fn downmix_u16(data: &[u16], channels: usize) -> Vec<f32> {
 ///
 /// Speech at 16 kHz is the target and the sources are 44.1/48 kHz; a linear
 /// interpolation is inaudible there and, unlike a resampler crate, has no
-/// state to reset when a stream pauses.
-fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
+/// state to reset when a stream pauses. Shared with the importer, which brings
+/// a file at an arbitrary rate onto the same timeline.
+pub(crate) fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == 0 || input.is_empty() {
         return Vec::new();
     }
