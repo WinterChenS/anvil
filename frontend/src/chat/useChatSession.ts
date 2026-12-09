@@ -966,6 +966,18 @@ export function useChatSession({
   /** Last ledger seq already rendered; resets when the session changes. */
   const eventCursor = useRef(0)
   /**
+   * The conversation whose live run this page is already reading.
+   *
+   * A page has exactly one reader per live turn. `send` claims the session
+   * before it asks the host to start the run, and `attach` claims it while it
+   * follows a resumed turn; both release it when they are done. The
+   * run-started announcement checks this ref, not `runningSession` state: the
+   * host announces the run while the `session_send` command is still running,
+   * i.e. before React has committed the state, so a state check let the page
+   * attach a second reader to the turn it had just sent.
+   */
+  const following = useRef<string | null>(null)
+  /**
    * Run ids that already existed when this turn started.
    *
    * The poll is a loop, not a subscription: the ledger can hold events the
@@ -1003,6 +1015,27 @@ export function useChatSession({
       if (visibleSession.current === sessionId) setTurnEvents(next)
     },
     [],
+  )
+
+  /**
+   * Append the rows a poll read, ignoring any seq already on screen.
+   *
+   * `seq` is session-wide and monotonic, so filtering against the highest row
+   * already in the timeline makes an append idempotent: a batch read twice adds
+   * nothing the second time. Without it two readers on one conversation (the
+   * send loop and a late `attach`) drew every token and every tool card twice
+   * until the finished ledger replaced the streamed rows.
+   */
+  const appendTimeline = useCallback(
+    (sessionId: string, batch: SessionEvent[]) => {
+      if (batch.length === 0) return
+      writeTimeline(sessionId, (previous) => {
+        const last = previous.reduce((highest, row) => (row.seq > highest ? row.seq : highest), 0)
+        const fresh = batch.filter((row) => row.seq > last)
+        return fresh.length > 0 ? [...previous, ...fresh] : previous
+      })
+    },
+    [writeTimeline],
   )
 
   /** Cache a freshly read detail; paint it only if its session is on screen. */
@@ -1293,7 +1326,7 @@ export function useChatSession({
       const lastCachedSeq = cached.length ? Math.max(...cached.map((row) => row.seq)) : 0
       const unseen = replay.filter((event) => event.seq > lastCachedSeq)
 
-      eventCursor.current = since
+      eventCursor.current = Math.max(eventCursor.current, since)
       // Only this run's events belong to the live view; every other run in the
       // session is history and must not leak into it.
       staleRuns.current = new Set(runs.map((row) => row.id).filter((id) => id !== run.id))
@@ -1301,13 +1334,14 @@ export function useChatSession({
       // its reasoning and tool calls are already in the ledger, and starting
       // from an empty bubble made a half-finished turn look like one that had
       // just begun — everything it had thought and run so far was gone.
-      writeTimeline(sessionId, (previous) =>
-        previous.length ? [...previous, ...unseen] : unseen,
-      )
+      appendTimeline(sessionId, unseen)
       setTurnFailure(null)
       setTurnStartedAt(startedAtFrom(run) ?? Date.now())
       if (!ownsView()) return
       setRunningSession(sessionId)
+      // Claim the turn before the first read: a second announcement for this
+      // run must not attach another reader to it.
+      following.current = sessionId
       pollStop.current = false
 
       while (!pollStop.current && ownsView()) {
@@ -1315,12 +1349,12 @@ export function useChatSession({
           const events = await loadSessionEvents(sessionId, since)
           if (events.length > 0) {
             since = latestSeq(events, since)
-            eventCursor.current = since
+            eventCursor.current = Math.max(eventCursor.current, since)
             const fresh = events.filter(
               (event) => !event.runId || !staleRuns.current.has(event.runId),
             )
             if (fresh.length > 0 && ownsView()) {
-              writeTimeline(sessionId, (previous) => [...previous, ...fresh])
+              appendTimeline(sessionId, fresh)
             }
             terminal =
               fresh.find(
@@ -1333,6 +1367,10 @@ export function useChatSession({
         }
         await sleep(POLL_INTERVAL_MS)
       }
+      // This flow no longer follows the turn: whatever reads it next (a `send`
+      // after a resume, a later announcement for the same session) is free to
+      // claim it.
+      if (following.current === sessionId) following.current = null
       // The reader may have left while we were polling. Nothing below may
       // write into the view they moved to.
       if (!ownsView()) return
@@ -1374,7 +1412,7 @@ export function useChatSession({
         void refreshContext(sessionId)
       }
     },
-    [reloadSessions, refreshRail, refreshContext, writeDetail, writeTimeline],
+    [reloadSessions, refreshRail, refreshContext, writeDetail, appendTimeline],
   )
 
   const select = useCallback(
@@ -1452,6 +1490,11 @@ export function useChatSession({
       // Only the conversation on screen follows: another one keeps its events
       // in the ledger and picks them up when the reader opens it.
       if (id === '' || id !== visibleSession.current) return
+      // A turn this page is already reading owns its stream. `following` is a
+      // ref because the announcement for a just-sent turn lands while the
+      // command is still in flight, before React has committed
+      // `runningSession`; the state check below is only the late-arrival guard.
+      if (following.current === id) return
       if (runningSession === id) return
       void (async () => {
         try {
@@ -1566,6 +1609,10 @@ export function useChatSession({
       setTurnFailure(null)
       setTurnStartedAt(Date.now())
       pollStop.current = false
+      // Claim the turn before the host is asked to start it. The host announces
+      // every run from inside the command, so this ref — not the state above —
+      // is what tells the announcement this page is already reading the run.
+      following.current = sessionId
 
       // The ledger keeps every previous turn's events. Starting every turn at
       // seq 0 replayed the earlier turns into this one's stream, so a second
@@ -1578,7 +1625,7 @@ export function useChatSession({
             const events = await loadSessionEvents(sessionId, since)
             if (events.length > 0) {
               since = latestSeq(events, since)
-              if (ownsView()) eventCursor.current = since
+              if (ownsView()) eventCursor.current = Math.max(eventCursor.current, since)
               const fresh = events.filter(
                 (event) => !event.runId || !staleRuns.current.has(event.runId),
               )
@@ -1586,7 +1633,7 @@ export function useChatSession({
                 // The turn's parts and approval cards come from the same
                 // stream; keeping the batch lets the page render them without
                 // a second read and without re-deriving text.
-                writeTimeline(sessionId, (previous) => [...previous, ...fresh])
+                appendTimeline(sessionId, fresh)
               }
             }
           } catch {
@@ -1672,6 +1719,11 @@ export function useChatSession({
         // Let the warm read finish before the authoritative one, so a slow tail
         // cannot overwrite the finished view with the mid-turn copy.
         await warmRail
+        // The turn is over, so the session is up for adoption again. Compare
+        // before clearing: a newer send started while this one was finishing
+        // owns the claim, and dropping it would let an announcement attach a
+        // second reader to that turn.
+        if (following.current === sessionId) following.current = null
       }
 
       // The reader may have opened another conversation while the turn ran.
@@ -1714,7 +1766,16 @@ export function useChatSession({
       }
       return failure
     },
-    [current, model, reloadSessions, refreshRail, refreshContext, writeDetail, writeTimeline],
+    [
+      current,
+      model,
+      reloadSessions,
+      refreshRail,
+      refreshContext,
+      writeDetail,
+      writeTimeline,
+      appendTimeline,
+    ],
   )
 
   const retry = useCallback(() => sendRef.current(lastPrompt.current), [])
