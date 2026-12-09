@@ -11,7 +11,9 @@ use super::language::LanguageSetting;
 use super::model::{self, Meeting, TranscriptJob};
 use super::playback::PlaybackState;
 use super::recording::Snapshot;
-use super::service::{MeetingDetail, MeetingPage, MeetingService, StartRequest, WireError};
+use super::service::{
+    MeetingDetail, MeetingPage, MeetingService, StartRequest, TranscriptView, WireError,
+};
 use super::transcription::ModelStatus;
 
 #[tauri::command]
@@ -138,6 +140,25 @@ pub async fn meeting_import(
         )
     })?
     .map(Some)
+}
+
+/// One published transcript, paged. `version` defaults to the active one.
+#[tauri::command]
+pub fn meeting_transcript(
+    service: State<'_, MeetingService>,
+    meeting_id: String,
+    version: Option<i64>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> Result<TranscriptView, WireError> {
+    service
+        .transcript(
+            &meeting_id,
+            version,
+            limit.unwrap_or(500),
+            offset.unwrap_or(0),
+        )
+        .map_err(WireError::from)
 }
 
 /// Play, pause, seek or stop one meeting's own audio.

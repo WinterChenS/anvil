@@ -1,0 +1,334 @@
+// Typed access to meetings.
+//
+// Everything here is a host call: the recorder, the files, the transcription
+// queue and the player all live in Rust, and the page only reads snapshots and
+// sends intents. That is what lets a recording survive leaving the page.
+
+import { invokeHost, isTauriHost, listenHost } from '../host/tauri'
+
+/** `recorded` | `imported`. */
+export type MeetingSource = 'recorded' | 'imported'
+
+/**
+ * Audio lifecycle. `ready`, `interrupted` and `recoverable` can be played and
+ * transcribed; the rest cannot.
+ */
+export type AudioState = 'recording' | 'ready' | 'interrupted' | 'recoverable' | 'missing' | 'failed'
+
+export interface Meeting {
+  id: string
+  title: string
+  source: string
+  createdAt: string
+  updatedAt: string
+  durationMs: number
+  audioState: string
+  /** File name inside the meeting folder — never an absolute path. */
+  audioRelPath: string
+  /** `0` when nothing has ever been published. */
+  activeTranscriptVersion: number
+  lastErrorCode: string
+  /** `dual` or `mic` for a recording, empty for an import. */
+  recordingMode: string
+  inputDevice: string
+  outputDevice: string
+}
+
+export interface MeetingPage {
+  items: Meeting[]
+  total: number
+}
+
+/** `queued` | `running` | `succeeded` | `failed` | `canceled` | `interrupted`. */
+export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'canceled' | 'interrupted'
+
+export interface TranscriptJob {
+  jobId: string
+  meetingId: string
+  modelId: string
+  modelRevision: string
+  /** `zh` | `en` | `auto`, frozen when the job started. */
+  language: string
+  status: string
+  /** `0..=100`, or `-1` while the engine cannot say. */
+  progress: number
+  errorCode: string
+  version: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface TranscriptHeader {
+  meetingId: string
+  version: number
+  model: string
+  language: string
+  createdAt: string
+}
+
+export interface TranscriptSegment {
+  segmentId: string
+  startMs: number
+  endMs: number
+  text: string
+}
+
+export interface TranscriptView {
+  header: TranscriptHeader
+  segments: TranscriptSegment[]
+  total: number
+}
+
+export interface MeetingDetail {
+  meeting: Meeting
+  activeJob: TranscriptJob | null
+  transcriptVersions: TranscriptHeader[]
+}
+
+/** `idle` | `recording` | `paused` | `finalizing`. */
+export type RecordingState = 'idle' | 'recording' | 'paused' | 'finalizing'
+
+export interface RecordingSnapshot {
+  recordingId: string
+  meetingId: string
+  /** `dual` | `mic`. */
+  mode: string
+  state: string
+  /** Effective length: paused stretches are not counted. */
+  activeMs: number
+  micLevel: number
+  systemLevel: number
+  errors: string[]
+  /** Increases on every change; an older snapshot is dropped. */
+  revision: number
+}
+
+export interface AudioDeviceInfo {
+  id: string
+  name: string
+  kind: string
+  isDefault: boolean
+}
+
+export interface MeetingCapabilities {
+  platform: string
+  canCaptureSystem: boolean
+  canCaptureMicrophone: boolean
+  canTranscribe: boolean
+}
+
+export interface ModelStatus {
+  id: string
+  file: string
+  label: string
+  license: string
+  bytes: number
+  bytesOnDisk: number
+  installed: boolean
+  downloading: boolean
+  error: string | null
+}
+
+/** `idle` | `playing` | `paused` | `finished`. */
+export type PlaybackStatus = 'idle' | 'playing' | 'paused' | 'finished'
+
+export interface PlaybackState {
+  meetingId: string
+  state: string
+  positionMs: number
+  durationMs: number
+}
+
+/** `system` follows the operating system; the rest are explicit. */
+export type LanguageChoice = 'system' | 'zh' | 'en' | 'auto'
+
+export interface LanguageSetting {
+  setting: string
+  /** What a job started now would be given. */
+  effective: string
+  /** What the operating system reports. */
+  system: string
+}
+
+/** A failure the host reports with a stable code the page can translate. */
+export interface WireError {
+  code: string
+  message: string
+}
+
+export function isWireError(value: unknown): value is WireError {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as WireError).code === 'string' &&
+    typeof (value as WireError).message === 'string'
+  )
+}
+
+/** The host's stable error code, whatever shape the rejection arrived in. */
+export function errorCode(error: unknown): string {
+  if (isWireError(error)) return error.code
+  return 'unknown'
+}
+
+/** Event the host emits while a transcription moves through its states. */
+export const TRANSCRIPTION_EVENT = 'anvil://meeting-transcription'
+
+export interface TranscriptionEvent {
+  jobId: string
+  meetingId: string
+  status: string
+  progress: number
+  errorCode: string
+  version: number
+}
+
+export function hasMeetingHost(): boolean {
+  return isTauriHost()
+}
+
+// ---------------------------------------------------------------- read paths
+
+export function meetingCapabilities(): Promise<MeetingCapabilities> {
+  return invokeHost<MeetingCapabilities>('meeting_capabilities')
+}
+
+export function meetingDevices(): Promise<AudioDeviceInfo[]> {
+  return invokeHost<AudioDeviceInfo[]>('meeting_devices')
+}
+
+export function listMeetings(limit = 50, offset = 0): Promise<MeetingPage> {
+  return invokeHost<MeetingPage>('meeting_list', { limit, offset })
+}
+
+export function meetingDetail(meetingId: string): Promise<MeetingDetail> {
+  return invokeHost<MeetingDetail>('meeting_detail', { meetingId })
+}
+
+export function meetingTranscript(
+  meetingId: string,
+  version?: number,
+  limit = 500,
+  offset = 0,
+): Promise<TranscriptView> {
+  return invokeHost<TranscriptView>('meeting_transcript', { meetingId, version, limit, offset })
+}
+
+export function recordingSnapshot(): Promise<RecordingSnapshot> {
+  return invokeHost<RecordingSnapshot>('meeting_recording_snapshot')
+}
+
+export function modelStatus(): Promise<ModelStatus> {
+  return invokeHost<ModelStatus>('meeting_model_status')
+}
+
+export function languageSetting(): Promise<LanguageSetting> {
+  return invokeHost<LanguageSetting>('meeting_language')
+}
+
+// -------------------------------------------------------------- write paths
+
+export function startMeeting(request: {
+  mode?: string
+  inputDevice?: string
+  outputDevice?: string
+  title?: string
+}): Promise<RecordingSnapshot> {
+  return invokeHost<RecordingSnapshot>('meeting_start', { request })
+}
+
+export function pauseRecording(recordingId: string): Promise<RecordingSnapshot> {
+  return invokeHost<RecordingSnapshot>('meeting_pause', { recordingId })
+}
+
+export function resumeRecording(recordingId: string): Promise<RecordingSnapshot> {
+  return invokeHost<RecordingSnapshot>('meeting_resume', { recordingId })
+}
+
+export function stopRecording(recordingId: string): Promise<Meeting> {
+  return invokeHost<Meeting>('meeting_stop', { recordingId })
+}
+
+/** `null` means the dialog was closed without choosing a file. */
+export function importMeeting(): Promise<Meeting | null> {
+  return invokeHost<Meeting | null>('meeting_import')
+}
+
+export function cancelImport(): Promise<void> {
+  return invokeHost<void>('meeting_cancel_import')
+}
+
+export function renameMeeting(meetingId: string, title: string): Promise<Meeting> {
+  return invokeHost<Meeting>('meeting_rename', { meetingId, title })
+}
+
+export function deleteMeeting(meetingId: string): Promise<void> {
+  return invokeHost<void>('meeting_delete', { meetingId })
+}
+
+export function installModel(): Promise<ModelStatus> {
+  return invokeHost<ModelStatus>('meeting_model_install')
+}
+
+export function cancelModelDownload(): Promise<ModelStatus> {
+  return invokeHost<ModelStatus>('meeting_model_cancel')
+}
+
+export function setLanguageSetting(language: string): Promise<LanguageSetting> {
+  return invokeHost<LanguageSetting>('meeting_set_language', { language })
+}
+
+/** `language` empty means "use the setting", which follows the system. */
+export function transcribeMeeting(
+  meetingId: string,
+  language?: string,
+): Promise<TranscriptJob> {
+  return invokeHost<TranscriptJob>('meeting_transcribe', { meetingId, language })
+}
+
+export function cancelTranscription(jobId: string): Promise<TranscriptJob> {
+  return invokeHost<TranscriptJob>('meeting_cancel_transcription', { jobId })
+}
+
+export function playback(
+  meetingId: string,
+  action: 'play' | 'pause' | 'seek' | 'status' | 'close',
+  positionMs?: number,
+): Promise<PlaybackState> {
+  return invokeHost<PlaybackState>('meeting_playback', { meetingId, action, positionMs })
+}
+
+/** Subscribes to transcription progress. Resolves with an unsubscribe. */
+export function onTranscription(
+  handler: (event: TranscriptionEvent) => void,
+): Promise<() => void> {
+  return listenHost<TranscriptionEvent>(TRANSCRIPTION_EVENT, handler)
+}
+
+// ------------------------------------------------------------------ helpers
+
+/** `1:04:09`, `04:09` — the clock a meeting is measured in. */
+export function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '00:00'
+  const total = Math.floor(ms / 1000)
+  const seconds = total % 60
+  const minutes = Math.floor(total / 60) % 60
+  const hours = Math.floor(total / 3600)
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return hours > 0 ? `${hours}:${pad(minutes)}:${pad(seconds)}` : `${pad(minutes)}:${pad(seconds)}`
+}
+
+/** `[00:12]` — the reference a segment is quoted with. */
+export function formatStamp(ms: number): string {
+  return `[${formatDuration(ms)}]`
+}
+
+/** Whether a meeting's audio can be played and transcribed. */
+export function isPlayable(meeting: Meeting): boolean {
+  return ['ready', 'interrupted', 'recoverable'].includes(meeting.audioState)
+}
+
+/** Whether a job is still going to change state on its own. */
+export function isJobActive(job: TranscriptJob | null | undefined): boolean {
+  return job?.status === 'queued' || job?.status === 'running'
+}

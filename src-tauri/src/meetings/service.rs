@@ -15,8 +15,8 @@ use super::jobs::{self, JobContext};
 use super::language::{self, LanguageSetting};
 use super::layout::MeetingLayout;
 use super::model::{
-    self, AUDIO_READY, AUDIO_RECORDING, Meeting, NewMeeting, SOURCE_RECORDED, TranscriptHeader,
-    TranscriptJob, codes,
+    self, AUDIO_READY, AUDIO_RECORDING, Meeting, NewMeeting, SOURCE_RECORDED, Segment,
+    TranscriptHeader, TranscriptJob, codes,
 };
 use super::recording::{Recorder, Snapshot};
 use super::playback::{Action, Playback, PlaybackState};
@@ -80,6 +80,17 @@ pub struct StartRequest {
 #[serde(rename_all = "camelCase")]
 pub struct MeetingPage {
     pub items: Vec<Meeting>,
+    pub total: i64,
+}
+
+/// One published transcript, for the detail page.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptView {
+    pub header: TranscriptHeader,
+    /// One page of the transcript, in order.
+    pub segments: Vec<Segment>,
+    /// Segments in the whole version, so the page can page through it.
     pub total: i64,
 }
 
@@ -238,6 +249,33 @@ impl MeetingService {
             meeting: store.meeting(id)?,
             active_job: store.active_job(id)?,
             transcript_versions: store.transcript_versions(id)?,
+        })
+    }
+
+    /// One published transcript, newest version unless one is named.
+    ///
+    /// Paged: a two-hour meeting is thousands of segments, and the page renders
+    /// them a screenful at a time.
+    pub fn transcript(
+        &self,
+        meeting_id: &str,
+        version: Option<i64>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<TranscriptView> {
+        let mut inner = self.lock()?;
+        let store = self.open(&mut inner)?;
+        let meeting = store.meeting(meeting_id)?;
+        let version = version
+            .filter(|value| *value > 0)
+            .unwrap_or(meeting.active_transcript_version);
+        if version <= 0 {
+            return Err(Error::NotFound(format!("{meeting_id} has no transcript")));
+        }
+        Ok(TranscriptView {
+            header: store.transcript_header(meeting_id, version)?,
+            segments: store.segments(meeting_id, version, limit, offset)?,
+            total: store.segment_count(meeting_id, version)?,
         })
     }
 

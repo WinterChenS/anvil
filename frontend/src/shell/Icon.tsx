@@ -114,6 +114,14 @@ const ICONS: Record<string, ReactNode> = {
   zap: <path d="M13.5 3L5 13.5h6L10.5 21 19 10.5h-6z" />,
   mail: <><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M3.5 6.5L12 13l8.5-6.5" /></>,
   pin: <path d="M8 4.5h8l-1.2 5 2.7 2.7v1.3h-11v-1.3l2.7-2.7zM12 13.5v7" />,
+  mic: (
+    <>
+      <rect x="9" y="3" width="6" height="10" rx="3" />
+      <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M9 21h6" />
+    </>
+  ),
+  play: <path d="M8 5.5l10 6.5-10 6.5z" />,
+  stop: <rect x="6.5" y="6.5" width="11" height="11" rx="2" />,
 }
 
 export default function Icon({ name, size = 16 }: { name: string; size?: number }) {

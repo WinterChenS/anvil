@@ -194,6 +194,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::meetings::commands::meeting_import,
             crate::meetings::commands::meeting_cancel_import,
             crate::meetings::commands::meeting_playback,
+            crate::meetings::commands::meeting_transcript,
             crate::meetings::commands::meeting_language,
             crate::meetings::commands::meeting_set_language,
             crate::meetings::commands::meeting_model_status,

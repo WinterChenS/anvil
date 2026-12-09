@@ -59,6 +59,7 @@ export const ROUTE_ICONS: Record<string, string> = {
   connectors: 'link',
   schedules: 'clock',
   settings: 'settings',
+  meetings: 'mic',
 }
 
 /** The icon for a route, never the same guess for every unlisted id. */
@@ -67,6 +68,43 @@ export function routeIcon(route: { id: string }): string {
 }
 
 export const WORKBENCH_ROUTE = SHELL_ROUTES[0]
+
+/**
+ * Meetings: a product screen added after the prototype, so it lives outside
+ * `SHELL_ROUTES`. That list is frozen against the prototype manifest by
+ * `routes.test.ts` (nine screens, exact markers) and the acceptance evidence
+ * depends on it staying that way; a product extension must not edit it.
+ */
+export const MEETINGS_ROUTE: ShellRoute = {
+  id: 'meetings',
+  path: '/meetings',
+  source: '',
+  role: 'product',
+  title: '会议',
+  navLabel: '会议',
+  navKey: 'nav.meetings',
+  titleKey: 'page.meetings.title',
+  breadcrumbKey: 'nav.meetings',
+  group: 'primary',
+  breadcrumbParent: '工作区',
+  topbarActions: [],
+  chrome: 'shell',
+  futureTask: 'MT-04',
+  marker: 'MT-04 meetings · /meetings',
+}
+
+/** Routes the product adds on top of the prototype, prefix-matched. */
+export const PRODUCT_ROUTES: readonly ShellRoute[] = [MEETINGS_ROUTE]
+
+/**
+ * The sidebar's primary list: the prototype's own order, with meetings after
+ * the conversation it is a sibling of.
+ */
+export const SIDE_NAV_ROUTES: readonly ShellRoute[] = [
+  ...PRIMARY_ROUTES.slice(0, 2),
+  MEETINGS_ROUTE,
+  ...PRIMARY_ROUTES.slice(2),
+]
 
 export const ROUTES_BY_PATH = new Map(SHELL_ROUTES.map((route) => [route.path, route]))
 export const ROUTES_BY_ID = new Map(SHELL_ROUTES.map((route) => [route.id, route]))
@@ -91,5 +129,11 @@ export const BREAKPOINTS = {
 export const DEFAULT_WINDOW = { width: 1180, height: 820, minWidth: 360, minHeight: 560 } as const
 
 export function resolveRoute(pathname: string): ShellRoute | undefined {
-  return ROUTES_BY_PATH.get(pathname)
+  const exact = ROUTES_BY_PATH.get(pathname)
+  if (exact) return exact
+  // A product route owns its own subtree: `/meetings/<id>` is still the
+  // meetings screen, with the same title and navigation state.
+  return PRODUCT_ROUTES.find(
+    (route) => pathname === route.path || pathname.startsWith(`${route.path}/`),
+  )
 }

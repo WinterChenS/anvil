@@ -10,6 +10,8 @@ import McpPage from './pages/mcp/McpPage'
 import ConnectorsPage from './pages/connectors/ConnectorsPage'
 import SchedulesPage from './pages/schedules/SchedulesPage'
 import LibraryPage from './pages/library/LibraryPage'
+import MeetingsPage from './pages/meetings/MeetingsPage'
+import MeetingDetailPage from './pages/meetings/MeetingDetailPage'
 import { ThemeProvider } from './preferences/ThemeProvider'
 import PagePlaceholder from './shell/PagePlaceholder'
 import Shell from './shell/Shell'
@@ -70,6 +72,10 @@ function RoutesTree() {
             }
           />
         ))}
+        {/* Product screens, added after the prototype: `/meetings` is the
+            list and recorder, `/meetings/:meetingId` one meeting. */}
+        <Route path="/meetings" element={<MeetingsPage />} />
+        <Route path="/meetings/:meetingId" element={<MeetingDetailPage />} />
         <Route path="/__sample/workbench" element={<WorkbenchPage />} />
         <Route path="/__sample/chat" element={<ChatPage />} />
         <Route path="/__sample/agents" element={<AgentsPage />} />

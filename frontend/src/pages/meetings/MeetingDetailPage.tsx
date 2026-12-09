@@ -1,0 +1,361 @@
+// One meeting: its audio, its transcripts and the transcription controls.
+//
+// Playback is a host call, not an <audio> element: the page sends an id and an
+// action, and the host resolves the file. Nothing here ever holds a path.
+
+import { useCallback, useEffect, useState } from 'react'
+import { Link, useNavigate, useParams } from 'react-router-dom'
+import { useI18n } from '../../i18n/LanguageProvider'
+import type { MessageKey } from '../../i18n/catalogue'
+import Icon from '../../shell/Icon'
+import {
+  cancelTranscription,
+  deleteMeeting,
+  errorCode,
+  formatDuration,
+  formatStamp,
+  hasMeetingHost,
+  isJobActive,
+  isPlayable,
+  meetingDetail,
+  meetingTranscript,
+  playback,
+  renameMeeting,
+  transcribeMeeting,
+  onTranscription,
+  type MeetingDetail,
+  type PlaybackState,
+  type TranscriptView,
+} from '../../meetings/client'
+import { errorText, formatWhen } from './MeetingsPage'
+import './meetings.css'
+
+/** How often the player's own position is read back while it runs. */
+const PLAYBACK_POLL_MS = 500
+
+const JOB_KEYS: Record<string, MessageKey> = {
+  queued: 'meetings.job.queued',
+  running: 'meetings.job.running',
+  succeeded: 'meetings.job.succeeded',
+  failed: 'meetings.job.failed',
+  canceled: 'meetings.job.canceled',
+  interrupted: 'meetings.job.interrupted',
+}
+
+export default function MeetingDetailPage() {
+  const { t } = useI18n()
+  const navigate = useNavigate()
+  const { meetingId = '' } = useParams()
+  const host = hasMeetingHost()
+
+  const [detail, setDetail] = useState<MeetingDetail | null>(null)
+  const [transcript, setTranscript] = useState<TranscriptView | null>(null)
+  const [version, setVersion] = useState<number | undefined>(undefined)
+  const [player, setPlayer] = useState<PlaybackState | null>(null)
+  const [failure, setFailure] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [renaming, setRenaming] = useState(false)
+  const [draftTitle, setDraftTitle] = useState('')
+  const playing = player?.state === 'playing'
+  const job = detail?.activeJob ?? null
+
+  const reload = useCallback(async () => {
+    if (!host || !meetingId) return
+    try {
+      const next = await meetingDetail(meetingId)
+      setDetail(next)
+      const wanted = version ?? next.meeting.activeTranscriptVersion
+      if (wanted > 0) {
+        setTranscript(await meetingTranscript(meetingId, wanted))
+      } else {
+        setTranscript(null)
+      }
+      setFailure(null)
+    } catch (error) {
+      setFailure(errorCode(error))
+    }
+  }, [host, meetingId, version])
+
+  useEffect(() => {
+    void reload()
+  }, [reload])
+
+  // While a job runs, the row is the state: read it back until it settles,
+  // rather than trusting an event that may arrive while this page is unmounted.
+  useEffect(() => {
+    if (!host || !isJobActive(job)) return
+    const timer = window.setInterval(() => void reload(), 1500)
+    return () => window.clearInterval(timer)
+  }, [host, job, reload])
+
+  useEffect(() => {
+    if (!host) return
+    let unlisten: (() => void) | undefined
+    void onTranscription((event) => {
+      if (event.meetingId === meetingId) void reload()
+    })
+      .then((off) => {
+        unlisten = off
+      })
+      .catch(() => {})
+    return () => unlisten?.()
+  }, [host, meetingId, reload])
+
+  // The host owns the position; the page only reads it while something plays.
+  useEffect(() => {
+    if (!host || !meetingId || !playing) return
+    const timer = window.setInterval(() => {
+      void playback(meetingId, 'status')
+        .then((state) => {
+          if (state.meetingId === meetingId) setPlayer(state)
+        })
+        .catch(() => {})
+    }, PLAYBACK_POLL_MS)
+    return () => window.clearInterval(timer)
+  }, [host, meetingId, playing])
+
+  const control = async (action: 'play' | 'pause' | 'seek' | 'close', positionMs?: number) => {
+    try {
+      setPlayer(await playback(meetingId, action, positionMs))
+    } catch (error) {
+      setFailure(errorCode(error))
+    }
+  }
+
+  const transcribe = async () => {
+    setBusy(true)
+    try {
+      // No language: the host applies the setting, which follows the system.
+      await transcribeMeeting(meetingId)
+      await reload()
+    } catch (error) {
+      setFailure(errorCode(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const stopJob = async () => {
+    if (!job) return
+    try {
+      await cancelTranscription(job.jobId)
+      await reload()
+    } catch (error) {
+      setFailure(errorCode(error))
+    }
+  }
+
+  const saveTitle = async () => {
+    const title = draftTitle.trim()
+    setRenaming(false)
+    if (!title || title === detail?.meeting.title) return
+    try {
+      await renameMeeting(meetingId, title)
+      await reload()
+    } catch (error) {
+      setFailure(errorCode(error))
+    }
+  }
+
+  const remove = async () => {
+    try {
+      await deleteMeeting(meetingId)
+      navigate('/meetings')
+    } catch (error) {
+      setFailure(errorCode(error))
+    }
+  }
+
+  if (!host) {
+    return (
+      <div className="mtg-page">
+        <p className="mtg-note">{t('meetings.noHost')}</p>
+      </div>
+    )
+  }
+
+  if (!detail) {
+    return (
+      <div className="mtg-page">
+        <Link className="mtg-back" to="/meetings">
+          ← {t('meetings.back')}
+        </Link>
+        <p className="mtg-note">{failure ? errorText(t, failure) : t('meetings.loading')}</p>
+      </div>
+    )
+  }
+
+  const meeting = detail.meeting
+  const playable = isPlayable(meeting)
+  const position = player?.meetingId === meeting.id ? player.positionMs : 0
+  const duration = meeting.durationMs
+  const cipher = Math.max(1, duration)
+
+  return (
+    <div className="mtg-page">
+      <Link className="mtg-back" to="/meetings">
+        ← {t('meetings.back')}
+      </Link>
+
+      <header className="mtg-head">
+        <div>
+          {renaming ? (
+            <input
+              className="mtg-rename"
+              value={draftTitle}
+              autoFocus
+              aria-label={t('meetings.rename')}
+              onChange={(event) => setDraftTitle(event.target.value)}
+              onBlur={() => void saveTitle()}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') void saveTitle()
+                if (event.key === 'Escape') setRenaming(false)
+              }}
+            />
+          ) : (
+            <h1>{meeting.title || t('meetings.untitled')}</h1>
+          )}
+          <p className="mtg-sub">
+            {meeting.source === 'imported' ? t('meetings.source.imported') : t('meetings.source.recorded')}
+            {' · '}
+            {formatDuration(duration)}
+            {' · '}
+            {formatWhen(meeting.createdAt)}
+            {meeting.recordingMode ? ` · ${meeting.recordingMode.toUpperCase()}` : ''}
+          </p>
+        </div>
+        <div className="mtg-head-actions">
+          <button
+            type="button"
+            className="mtg-btn"
+            onClick={() => {
+              setDraftTitle(meeting.title)
+              setRenaming(true)
+            }}
+          >
+            {t('meetings.rename')}
+          </button>
+          <button type="button" className="mtg-btn mtg-btn-quiet" onClick={() => void remove()}>
+            {t('meetings.deleteShort')}
+          </button>
+        </div>
+      </header>
+
+      {failure && (
+        <p className="mtg-note mtg-note-error" role="alert">
+          {errorText(t, failure)}
+        </p>
+      )}
+      {meeting.lastErrorCode && (
+        <p className="mtg-note mtg-note-error" role="alert">
+          {errorText(t, meeting.lastErrorCode)}
+        </p>
+      )}
+
+      <section className="mtg-player" aria-label={t('meetings.player')}>
+        {playable ? (
+          <>
+            <button
+              type="button"
+              className="mtg-btn mtg-btn-primary mtg-play"
+              onClick={() => void control(playing ? 'pause' : 'play')}
+              aria-label={playing ? t('meetings.pause') : t('meetings.play')}
+            >
+              <Icon name={playing ? 'pause' : 'play'} size={14} />
+              {playing ? t('meetings.pause') : t('meetings.play')}
+            </button>
+            <input
+              className="mtg-seek"
+              type="range"
+              min={0}
+              max={cipher}
+              step={100}
+              value={Math.min(position, cipher)}
+              aria-label={t('meetings.seek')}
+              onChange={(event) => void control('seek', Number(event.target.value))}
+            />
+            <span className="mtg-time" aria-live="off">
+              {formatDuration(position)} / {formatDuration(duration)}
+            </span>
+          </>
+        ) : (
+          <p className="mtg-hint">{errorText(t, meeting.lastErrorCode) || t('meetings.noAudio')}</p>
+        )}
+      </section>
+
+      <section className="mtg-transcript" aria-label={t('meetings.transcript')}>
+        <div className="mtg-settings">
+          <span className="mtg-label">{t('meetings.transcript')}</span>
+          {detail.transcriptVersions.length > 0 && (
+            <select
+              className="mtg-select"
+              value={version ?? meeting.activeTranscriptVersion}
+              aria-label={t('meetings.version')}
+              onChange={(event) => setVersion(Number(event.target.value))}
+            >
+              {detail.transcriptVersions.map((header) => (
+                <option key={header.version} value={header.version}>
+                  {t('meetings.versionOption', {
+                    version: header.version,
+                    language: header.language,
+                  })}
+                </option>
+              ))}
+            </select>
+          )}
+          {job && isJobActive(job) ? (
+            <span className="mtg-job">
+              <span>
+                {t(JOB_KEYS[job.status] ?? 'meetings.job.running')}
+                {job.progress >= 0 ? ` ${job.progress}%` : ''}
+              </span>
+              <button type="button" className="mtg-btn mtg-btn-quiet" onClick={() => void stopJob()}>
+                {t('meetings.cancel')}
+              </button>
+            </span>
+          ) : (
+            <button
+              type="button"
+              className="mtg-btn"
+              onClick={() => void transcribe()}
+              disabled={!playable || busy}
+            >
+              {meeting.activeTranscriptVersion > 0 ? t('meetings.retranscribe') : t('meetings.transcribe')}
+            </button>
+          )}
+          {job?.status === 'failed' && job.errorCode && (
+            <span className="mtg-note-error">{errorText(t, job.errorCode)}</span>
+          )}
+        </div>
+
+        {transcript ? (
+          <ol className="mtg-segments">
+            {transcript.segments.map((segment) => (
+              <li key={segment.segmentId}>
+                <button
+                  type="button"
+                  className="mtg-segment"
+                  onClick={() => void control('seek', segment.startMs)}
+                  title={formatStamp(segment.startMs)}
+                >
+                  <span className="mtg-stamp">{formatStamp(segment.startMs)}</span>
+                  <span className="mtg-segment-text">{segment.text}</span>
+                </button>
+              </li>
+            ))}
+          </ol>
+        ) : (
+          <p className="mtg-empty">{t('meetings.noTranscript')}</p>
+        )}
+        {transcript && transcript.segments.length < transcript.total && (
+          <p className="mtg-hint">
+            {t('meetings.segmentPage', {
+              shown: transcript.segments.length,
+              total: transcript.total,
+            })}
+          </p>
+        )}
+      </section>
+    </div>
+  )
+}

@@ -2,7 +2,7 @@ import { cleanup, render, screen, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it } from 'vitest'
 import { AppRoutes } from '../../App'
-import { PRIMARY_ROUTES, SHELL_ROUTES, TOOL_ROUTES } from '../routes'
+import { PRIMARY_ROUTES, PRODUCT_ROUTES, SHELL_ROUTES, SIDE_NAV_ROUTES, TOOL_ROUTES } from '../routes'
 
 function renderAt(path: string) {
   return render(
@@ -15,17 +15,27 @@ function renderAt(path: string) {
 afterEach(cleanup)
 
 describe('shared shell', () => {
-  it('renders nine navigation entries with the prototype names', () => {
+  it('renders every navigation entry, prototype screens in their own order', () => {
     const { container } = renderAt('/')
     const entries = Array.from(container.querySelectorAll<HTMLElement>('[data-nav-entry]'))
-    expect(entries).toHaveLength(9)
-    expect(entries.map((entry) => entry.getAttribute('aria-label'))).toEqual(
+    // Primary links first, then the tools menu: the order the shell draws.
+    const expected = [...SIDE_NAV_ROUTES, ...TOOL_ROUTES]
+    expect(entries).toHaveLength(expected.length)
+    // The prototype's nine are still all there, in the prototype's order: the
+    // product screens are an addition, never a replacement.
+    const prototype = entries.filter((entry) =>
+      SHELL_ROUTES.some((route) => route.path === entry.getAttribute('href')),
+    )
+    expect(prototype.map((entry) => entry.getAttribute('aria-label'))).toEqual(
       SHELL_ROUTES.map((route) => route.navLabel),
+    )
+    expect(entries.map((entry) => entry.getAttribute('aria-label'))).toEqual(
+      expected.map((route) => route.navLabel),
     )
     for (const [index, entry] of entries.entries()) {
       expect(entry.tagName).toBe('A')
-      expect(entry.getAttribute('href')).toBe(SHELL_ROUTES[index].path)
-      expect(entry.getAttribute('data-route-path')).toBe(SHELL_ROUTES[index].path)
+      expect(entry.getAttribute('href')).toBe(expected[index].path)
+      expect(entry.getAttribute('data-route-path')).toBe(expected[index].path)
     }
   })
 
@@ -127,13 +137,15 @@ describe('shared shell', () => {
     }
   })
 
-  it('shows all nine entries through primary links and the tools menu', () => {
+  it('shows every entry through primary links and the tools menu', () => {
     const { container } = renderAt('/')
     const primary = Array.from(container.querySelectorAll('[data-nav-entry][data-group="primary"]'))
     const tools = Array.from(container.querySelectorAll('[data-nav-entry][data-group="tools"]'))
-    expect(primary).toHaveLength(PRIMARY_ROUTES.length)
+    // Product screens are primary: the prototype's three, plus one per product
+    // route, and the tool list is untouched.
+    expect(primary).toHaveLength(PRIMARY_ROUTES.length + PRODUCT_ROUTES.length)
     expect(tools).toHaveLength(TOOL_ROUTES.length)
-    expect([...primary, ...tools]).toHaveLength(SHELL_ROUTES.length)
+    expect([...primary, ...tools]).toHaveLength(SHELL_ROUTES.length + PRODUCT_ROUTES.length)
   })
 
   it('falls back to the workbench with a diagnosable status for unknown paths', () => {

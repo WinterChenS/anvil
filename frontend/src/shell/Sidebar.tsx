@@ -7,7 +7,7 @@ import { isTauriHost } from '../host/tauri'
 import { subscribeUpdates, updateSnapshot } from '../updates/store'
 import { useI18n } from '../i18n/LanguageProvider'
 import Icon from './Icon'
-import { PRIMARY_ROUTES, routeIcon } from './routes'
+import { SIDE_NAV_ROUTES, routeIcon } from './routes'
 import ToolsMenu from './ToolsMenu'
 import { SHELL_SAMPLE_FIXTURE, useShellSample } from './sampleNavigation'
 
@@ -80,7 +80,7 @@ export default function Sidebar({
 
       <div className="nav-group">
         <div className="nav-label">{t('nav.group.start')}</div>
-        {PRIMARY_ROUTES.map((route) => {
+        {SIDE_NAV_ROUTES.map((route) => {
           const count = shellSample && route.id === 'chat' ? SHELL_SAMPLE_FIXTURE.chatCount : null
           return (
             <NavLink

@@ -1,0 +1,477 @@
+/* Meetings: the list, the detail, the player and the floating recorder.
+   Semantic tokens only, so dark mode and both themes come for free. */
+
+.mtg-page {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+}
+
+.mtg-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-8);
+}
+
+.mtg-head > div:first-child {
+  min-width: 0;
+  flex: 1;
+}
+
+.mtg-head h1 {
+  margin: 0;
+  font-size: var(--text-xl);
+  font-weight: 600;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.mtg-sub {
+  margin: var(--space-2) 0 0;
+  font-size: var(--text-sm);
+  color: var(--muted);
+}
+
+.mtg-head-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.mtg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: var(--text-sm);
+  cursor: pointer;
+  transition: background var(--motion-fast) var(--ease-standard);
+}
+
+.mtg-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+
+.mtg-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.mtg-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.mtg-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.mtg-btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.mtg-btn-quiet {
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+}
+
+.mtg-btn-quiet:hover:not(:disabled) {
+  color: var(--fg);
+  background: var(--surface-2);
+}
+
+.mtg-note {
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  font-size: var(--text-sm);
+  color: var(--muted);
+}
+
+.mtg-note-error {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.mtg-empty {
+  margin: 0;
+  padding: var(--space-8);
+  border: 1px dashed var(--border);
+  border-radius: var(--r-md);
+  text-align: center;
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+
+.mtg-settings {
+  display: flex;
+  align-items: center;
+  gap: var(--space-5);
+  flex-wrap: wrap;
+  padding: var(--space-4) var(--space-5);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+
+.mtg-field {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.mtg-field label,
+.mtg-label {
+  font-size: var(--text-sm);
+  color: var(--muted);
+}
+
+.mtg-field select,
+.mtg-select {
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-xs);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: var(--text-sm);
+}
+
+.mtg-field select:focus-visible,
+.mtg-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.mtg-hint {
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+
+.mtg-model {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.mtg-clock {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-md);
+  color: var(--fg);
+}
+
+.mtg-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.mtg-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+}
+
+.mtg-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--space-2);
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  border-radius: var(--r-xs);
+}
+
+.mtg-row-main:hover {
+  background: var(--surface-2);
+}
+
+.mtg-row-main:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.mtg-row-title {
+  font-size: var(--text-sm);
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mtg-row-meta {
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+
+.mtg-row-actions {
+  display: inline-flex;
+  gap: var(--space-1);
+}
+
+.mtg-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-size: var(--text-xs);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.mtg-badge-live {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.mtg-badge-quiet {
+  color: var(--muted);
+}
+
+.mtg-back {
+  align-self: flex-start;
+  font-size: var(--text-sm);
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.mtg-back:hover {
+  color: var(--fg);
+}
+
+.mtg-rename {
+  width: 100%;
+  padding: 4px 8px;
+  border: 1px solid var(--accent);
+  border-radius: var(--r-xs);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: var(--text-lg);
+}
+
+.mtg-player {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-4) var(--space-5);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+
+.mtg-play {
+  flex: none;
+}
+
+.mtg-seek {
+  flex: 1;
+  min-width: 0;
+  accent-color: var(--accent);
+}
+
+.mtg-time {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-sm);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.mtg-transcript {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.mtg-job {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  font-size: var(--text-sm);
+  color: var(--muted);
+}
+
+.mtg-segments {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.mtg-segment {
+  display: flex;
+  gap: var(--space-3);
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  color: var(--fg);
+  font-size: var(--text-sm);
+  line-height: 1.6;
+}
+
+.mtg-segment:hover {
+  background: var(--surface-2);
+}
+
+.mtg-segment:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.mtg-stamp {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--muted);
+  padding-top: 2px;
+}
+
+.mtg-segment-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The floating control. Fixed, small, and out of the reading column. */
+.mtg-dock {
+  position: fixed;
+  right: var(--space-6);
+  bottom: var(--space-6);
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.18);
+}
+
+.mtg-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--danger);
+  animation: mtg-pulse 1.6s var(--ease-standard) infinite;
+}
+
+.mtg-dot-paused {
+  background: var(--warn);
+  animation: none;
+}
+
+@keyframes mtg-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mtg-dot {
+    animation: none;
+  }
+}
+
+.mtg-dock-time {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-sm);
+  color: var(--fg);
+}
+
+.mtg-dock-state {
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+
+.mtg-dock-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--fg);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.mtg-dock-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+
+.mtg-dock-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.mtg-dock-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.mtg-dock-stop {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.mtg-dock-quiet {
+  border-color: transparent;
+  color: var(--muted);
+}
+
+/* A narrow window keeps the controls but drops the words that do not fit. */
+@media (max-width: 620px) {
+  .mtg-head,
+  .mtg-settings,
+  .mtg-player {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .mtg-dock {
+    right: var(--space-3);
+    left: var(--space-3);
+    bottom: var(--space-3);
+    justify-content: space-between;
+  }
+
+  .mtg-dock-btn span {
+    display: none;
+  }
+}

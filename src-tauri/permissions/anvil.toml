@@ -591,6 +591,11 @@ description = "Allows playing, pausing, seeking and stopping one meeting's own a
 commands.allow = ["meeting_playback"]
 
 [[permission]]
+identifier = "allow-meeting-transcript"
+description = "Allows reading one published transcript of one meeting, paged."
+commands.allow = ["meeting_transcript"]
+
+[[permission]]
 identifier = "allow-meeting-language"
 description = "Allows reading the transcription language setting and what it resolves to on this machine."
 commands.allow = ["meeting_language"]

@@ -12,6 +12,8 @@ import { useHistoryShortcuts } from './useHistoryShortcuts'
 import { useLayoutProbe } from './useLayoutProbe'
 import { reportHostLog } from '../host/tauri'
 import { startUpdateWatch } from '../updates/store'
+import { RecordingProvider } from '../meetings/RecordingProvider'
+import RecordingDock from '../pages/meetings/RecordingDock'
 
 export default function Shell() {
   const location = useLocation()
@@ -71,25 +73,38 @@ export default function Shell() {
   }, [fixturePage])
 
   return (
-    <ChatHistoryProvider>
-      <WorkspaceProvider>
-        <div className="shell" data-shell>
-          <WindowChrome />
-          <Sidebar onOpenSearch={() => setSearchOpen(true)} searchButtonRef={searchButtonRef} />
-          <div className="main">
-            {/* No topbar: every page already opens with its own h1, so a strip
-                repeating the title, a breadcrumb and two icons only pushed the
-                content down. Search moved into the sidebar; Ctrl/Cmd+K still
-                opens it from anywhere. */}
-            <main className={`page${route.chrome === 'chat' ? ' page-chat' : ''}`} tabIndex={0} aria-label={t('main.content')}>
-              <div className="page-inner">
-                <Outlet />
-              </div>
-            </main>
+    <RecordingProvider>
+      <ChatHistoryProvider>
+        <WorkspaceProvider>
+          <div className="shell" data-shell>
+            <WindowChrome />
+            <Sidebar onOpenSearch={() => setSearchOpen(true)} searchButtonRef={searchButtonRef} />
+            <div className="main">
+              {/* No topbar: every page already opens with its own h1, so a strip
+                  repeating the title, a breadcrumb and two icons only pushed the
+                  content down. Search moved into the sidebar; Ctrl/Cmd+K still
+                  opens it from anywhere. */}
+              <main
+                className={`page${route.chrome === 'chat' ? ' page-chat' : ''}`}
+                tabIndex={0}
+                aria-label={t('main.content')}
+              >
+                <div className="page-inner">
+                  <Outlet />
+                </div>
+              </main>
+            </div>
+            <GlobalSearchDialog
+              open={searchOpen}
+              onClose={() => setSearchOpen(false)}
+              returnFocus={searchButtonRef}
+            />
+            {/* The recorder outlives every page, so its control does too: this
+                is the only place a recording started elsewhere stays reachable. */}
+            <RecordingDock />
           </div>
-          <GlobalSearchDialog open={searchOpen} onClose={() => setSearchOpen(false)} returnFocus={searchButtonRef} />
-        </div>
-      </WorkspaceProvider>
-    </ChatHistoryProvider>
+        </WorkspaceProvider>
+      </ChatHistoryProvider>
+    </RecordingProvider>
   )
 }
