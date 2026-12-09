@@ -17,10 +17,12 @@
 //! ```
 
 pub mod capture;
+pub mod commands;
 pub mod devices;
 pub mod layout;
 pub mod model;
 pub mod recording;
+pub mod service;
 pub mod store;
 pub mod wav;
 

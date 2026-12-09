@@ -515,3 +515,60 @@ commands.allow = ["session_set_model"]
 identifier = "allow-session-set-project"
 description = "Allows moving a conversation into a project, or out of one. The folder itself is never touched."
 commands.allow = ["session_set_project"]
+
+# Meetings (MT-02). The page never names a file or a device path: it asks the
+# host, which resolves both against its own data root and its own device list.
+[[permission]]
+identifier = "allow-meeting-capabilities"
+description = "Allows reading what the meeting feature can do on this platform."
+commands.allow = ["meeting_capabilities"]
+
+[[permission]]
+identifier = "allow-meeting-devices"
+description = "Allows listing the active audio input and output endpoints."
+commands.allow = ["meeting_devices"]
+
+[[permission]]
+identifier = "allow-meeting-list"
+description = "Allows reading the meeting list, without transcript text."
+commands.allow = ["meeting_list"]
+
+[[permission]]
+identifier = "allow-meeting-detail"
+description = "Allows reading one meeting, its job and its transcript versions."
+commands.allow = ["meeting_detail"]
+
+[[permission]]
+identifier = "allow-meeting-recording-snapshot"
+description = "Allows reading the live recording state, shared by every page."
+commands.allow = ["meeting_recording_snapshot"]
+
+[[permission]]
+identifier = "allow-meeting-start"
+description = "Allows starting one recording, microphone and system audio or microphone only."
+commands.allow = ["meeting_start"]
+
+[[permission]]
+identifier = "allow-meeting-pause"
+description = "Allows pausing the running recording."
+commands.allow = ["meeting_pause"]
+
+[[permission]]
+identifier = "allow-meeting-resume"
+description = "Allows resuming the paused recording, without counting the pause in its length."
+commands.allow = ["meeting_resume"]
+
+[[permission]]
+identifier = "allow-meeting-stop"
+description = "Allows ending the recording and publishing its audio file."
+commands.allow = ["meeting_stop"]
+
+[[permission]]
+identifier = "allow-meeting-rename"
+description = "Allows renaming a meeting; the title never becomes a path."
+commands.allow = ["meeting_rename"]
+
+[[permission]]
+identifier = "allow-meeting-delete"
+description = "Allows deleting a meeting's audio, transcripts and temporary files."
+commands.allow = ["meeting_delete"]

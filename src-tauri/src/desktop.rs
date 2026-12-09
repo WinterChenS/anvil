@@ -11,6 +11,7 @@ use crate::assets::DiskAssets;
 use crate::catalog::CatalogState;
 use crate::host::HostConfig;
 use crate::inject::InitialState;
+use crate::meetings::service::MeetingService;
 use crate::session::SessionState;
 use crate::state::{HostState, create_main_window, start_system_theme_poller};
 use crate::system_theme;
@@ -56,12 +57,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     config
         .log
         .info(&format!("session: ledger {}", session.database().display()));
+    // Meetings get their own service, opened lazily on the first meeting
+    // command: a damaged meeting directory must not delay the window.
+    let meetings = MeetingService::new(config.data_dir.clone());
     let state = HostState::new(config, system_dark, injection);
 
     tauri::Builder::default()
         .manage(state)
         .manage(catalog)
         .manage(session)
+        .manage(meetings)
         // Provider sign-ins outlive the command that starts them; the sessions
         // live here so a cancel (or a closed window) can stop the helper.
         .manage(crate::pi_auth::PiLoginState::default())
@@ -175,6 +180,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::connectors::connector_delete,
             crate::connectors::connector_toggle,
             crate::connectors::connector_probe,
+            crate::meetings::commands::meeting_capabilities,
+            crate::meetings::commands::meeting_devices,
+            crate::meetings::commands::meeting_list,
+            crate::meetings::commands::meeting_detail,
+            crate::meetings::commands::meeting_recording_snapshot,
+            crate::meetings::commands::meeting_start,
+            crate::meetings::commands::meeting_pause,
+            crate::meetings::commands::meeting_resume,
+            crate::meetings::commands::meeting_stop,
+            crate::meetings::commands::meeting_rename,
+            crate::meetings::commands::meeting_delete,
             crate::skills::skill_create,
             crate::skills::skill_import,
             crate::skills::skill_remove
@@ -275,8 +291,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             // Hand the session state the window it should wake when a turn
             // starts on its own (a scheduled fire, a worker's report). Set
             // before any turn can run, so no wake-up is lost to a race.
-            app.state::<SessionState>()
-                .set_host(app.handle().clone());
+            app.state::<SessionState>().set_host(app.handle().clone());
             // The scheduler: due rows become real turns, one thread per fire.
             crate::schedules::spawn(app.handle().clone());
             // Background workers: the queue the `background_worker` tool writes

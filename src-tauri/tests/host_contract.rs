@@ -901,7 +901,18 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-skill-remove",
             "allow-pi-runtime-status",
             "allow-pi-import-plan",
-            "allow-pi-import-run"
+            "allow-pi-import-run",
+            "allow-meeting-capabilities",
+            "allow-meeting-devices",
+            "allow-meeting-list",
+            "allow-meeting-detail",
+            "allow-meeting-recording-snapshot",
+            "allow-meeting-start",
+            "allow-meeting-pause",
+            "allow-meeting-resume",
+            "allow-meeting-stop",
+            "allow-meeting-rename",
+            "allow-meeting-delete"
         ]
     );
     // The window chrome is granted one verb at a time: the page draws its own
