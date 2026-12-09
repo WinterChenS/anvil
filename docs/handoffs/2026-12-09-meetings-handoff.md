@@ -4,8 +4,8 @@
 
 ## 0. 一句话现状
 
-MT-00 / MT-01 / MT-02 / **MT-03 已提交并自测通过**（HEAD `467d3bf`）；MT-04（前端页面）、
-MT-05（会话交接 + Skill）、MT-06（退出保护 + 打包）尚未开始。
+MT-00 / MT-01 / MT-02 / **MT-03 / MT-04 已提交并自测通过**（HEAD `dad5499`）；MT-05（会话交接 + Skill）、
+MT-06（退出保护 + 打包）尚未开始。
 
 > 2026-12-09 18:30 接手记录：交接文档原写「MT-03 后端代码已全部写完」，实测**不成立**——
 > 缺导入（`meeting_import`）与回听（`meeting_playback`）整块，且 `read_audio` 拒绝录音器自己写出的
@@ -32,7 +32,7 @@ MT-05（会话交接 + Skill）、MT-06（退出保护 + 打包）尚未开始�
 | MT-01 仓储与恢复 | ✅ 已提交 `a78620b` | 独立 `meetings.sqlite3`、原子改名发布、删除重试、`reconcile` 封口 |
 | MT-02 双路录音 | ✅ 已提交 `7590b83` / `daa3924` / `3f30163` | 设备枚举、双路采集、16k 重采样、WAV 每 5s 回填、`MeetingService` 单录音 + 11 条命令 |
 | MT-03 导入 + 离线转写 + 回听 | ✅ 已提交 `467d3bf` | 导入 4 格式、离线转写、宿主回听；见第 3 节 |
-| MT-04 页面 + 悬浮控件 | ⬜ 未开始 | `frontend/src` 无任何会议相关文件 |
+| MT-04 页面 + 悬浮控件 | ✅ 已提交 `dad5499` | `/meetings` 列表、`/meetings/:id` 详情（播放/转写稿/版本/重转写）、壳层悬浮录音控件、单一快照订阅 |
 | MT-05 会话交接 + Skill | ⬜ 未开始 | |
 | MT-06 退出保护 + 打包 | ⬜ 未开始 | |
 
@@ -57,6 +57,16 @@ MT-02 自测：会议模块 48 单测 + `host_contract` 30 全过；`cargo test 
   无音轨 MP4），由 ffmpeg 从 0.6 s 正弦音生成后入库。
 
 验证：`cargo test --locked --workspace` 25 套件 **657 passed / 0 failed**（基线为 635）。
+
+### MT-04 补充（`dad5499`）
+
+- 路由：`SHELL_ROUTES` 仍锁 9 条（G0 证据依赖它），会议走 `PRODUCT_ROUTES` + 前缀解析；
+  侧栏插在「对话」之后；两条原 shell 测试改成「9 条全在且顺序不变 + 产品条目是增量」。
+- 状态：`RecordingProvider` 轮询宿主快照并按 `revision` 丢弃旧值；两次轮询之间页面本地推进
+  最多一个轮询间隔，宿主 `activeMs` 仍是准绳。
+- 宿主新增一条命令 `meeting_transcript`（分页，`version` 缺省取当前版本）：详情页需要正文，
+  而 `meeting_detail` 故意只带版本头，避免每次列表刷新捎带两小时转写稿。
+- 验证：`npm --prefix frontend test` 64 文件 528 通过；`vite build` 通过；`host_contract` 30 通过。
 
 ### 仍未验证
 
@@ -140,9 +150,7 @@ rm -rf "/c/Users/Administrator/.workbuddy/workspace/sessions/<session>/modify_ba
 ## 8. 下一步顺序（建议）
 
 1. ~~编译验证 + 补 MT-03~~ → 已完成（`467d3bf`）。
-2. **MT-04**：前端 `/meetings` 列表与详情、跨路由悬浮控件、单一录音状态订阅。先验现有九页
-   路由基线（`frontend/src/shell/__tests__/routes.test.ts` 锁死 9 条），会议要作为**产品扩展**
-   单列，不能改那 9 条。宿主侧已就绪的命令见 `src-tauri/src/lib.rs` 的 `APP_COMMANDS`。
+2. ~~MT-04~~ → 已完成（`dad5499`）。
 3. **MT-05**：`meeting_prepare_chat` + 一次性交接 + 可编辑 Skill（**不得自动发送**，只落到草稿）。
 4. **MT-06**：退出保护、打包回归（干净安装 + 从 0.1.40 升级 + 模型未下载三种状态）。
 5. 全部完成后**停下来等用户确认**，再谈合并与发版。
