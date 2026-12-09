@@ -41,6 +41,14 @@ anvil-session = { path = "../crates/anvil-session" }
 # The workbench view reads ledger rows through `Store::raw()`. Same version as
 # the crates that own the schema, so the workspace links one SQLite.
 rusqlite = { version = "0.37", features = ["bundled"] }
+# Meetings: device enumeration and capture. WASAPI is reached through cpal's
+# Windows backend, which opens an output endpoint as a loopback input stream —
+# that is what makes "microphone plus system sound" two streams of one recorder
+# instead of two platform-specific implementations.
+cpal = "0.15"
+# WAV writing for the recorder and reading for the importer. A 16-bit PCM file
+# written incrementally is the one format that can be sealed after a crash.
+hound = "3.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = ["unstable"] }
