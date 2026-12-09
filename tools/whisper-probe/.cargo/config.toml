@@ -1,0 +1,3 @@
+# 探针同样遵守项目的 D 盘产物约定（磁盘压力在 C 盘）。
+[build]
+target-dir = "D:/anvil-target-whisper"

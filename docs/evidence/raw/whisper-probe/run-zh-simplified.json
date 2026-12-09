@@ -1,0 +1,51 @@
+{
+  "model": {
+    "bytes": 487601967,
+    "id": "ggml-small.bin",
+    "loadMs": 283,
+    "path": "D:/anvil-models/whisper/ggml-small.bin",
+    "sha256": "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b"
+  },
+  "runs": [
+    {
+      "audioMs": 18706,
+      "detectedLanguage": "zh",
+      "elapsedMs": 41158,
+      "file": "audio/zh-notice.wav",
+      "model": "ggml-small.bin",
+      "peakWorkingSetMiB": 904.1,
+      "prompt": "以下是普通话的句子，用简体中文书写。",
+      "realTimeFactor": 0.45,
+      "requestedLanguage": "zh",
+      "sampleRate": 16000,
+      "sampling": "beam5",
+      "segmentCount": 3,
+      "segments": [
+        {
+          "endMs": 4000,
+          "startMs": 0,
+          "text": "第一项议题，确认本周的发布计划。"
+        },
+        {
+          "endMs": 11000,
+          "startMs": 4000,
+          "text": "负责人是李明,截止时间是12月12日下午3点。"
+        },
+        {
+          "endMs": 18000,
+          "startMs": 11000,
+          "text": "第二项，客户反馈的登录问题已经定位,明天上午修复。"
+        }
+      ],
+      "text": "第一项议题，确认本周的发布计划。\n负责人是李明,截止时间是12月12日下午3点。\n第二项，客户反馈的登录问题已经定位,明天上午修复。",
+      "threads": null
+    }
+  ],
+  "schema": "anvil-whisper-probe/1",
+  "toolchain": {
+    "arch": "x86_64",
+    "os": "windows",
+    "rustc": "unknown",
+    "target": "unknown"
+  }
+}

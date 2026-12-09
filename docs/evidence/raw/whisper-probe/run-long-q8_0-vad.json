@@ -1,0 +1,264 @@
+{
+  "model": {
+    "bytes": 264464607,
+    "id": "ggml-small-q8_0.bin",
+    "loadMs": 201,
+    "path": "D:/anvil-models/whisper/ggml-small-q8_0.bin",
+    "sha256": "49c8fb02b65e6049d5fa6c04f81f53b867b5ec9540406812c643f177317f779f"
+  },
+  "runs": [
+    {
+      "audioMs": 174790,
+      "detectedLanguage": "zh",
+      "elapsedMs": 504516,
+      "file": "audio/long-session.wav",
+      "model": "ggml-small-q8_0.bin",
+      "peakWorkingSetMiB": 587.1,
+      "prompt": "以下是普通话的句子，用简体中文书写。",
+      "realTimeFactor": 0.35,
+      "requestedLanguage": "zh",
+      "sampleRate": 16000,
+      "sampling": "greedy",
+      "segmentCount": 45,
+      "segments": [
+        {
+          "endMs": 2000,
+          "startMs": 0,
+          "text": "第一项议题。"
+        },
+        {
+          "endMs": 3920,
+          "startMs": 1520,
+          "text": "确认本周的发布计划。"
+        },
+        {
+          "endMs": 6720,
+          "startMs": 4720,
+          "text": "负责人是李明。"
+        },
+        {
+          "endMs": 10700,
+          "startMs": 6700,
+          "text": "截止时间是12月12日下午3点。"
+        },
+        {
+          "endMs": 12320,
+          "startMs": 11320,
+          "text": "第二项。"
+        },
+        {
+          "endMs": 15900,
+          "startMs": 12500,
+          "text": "客户反馈的登陆问题已经定位。"
+        },
+        {
+          "endMs": 18100,
+          "startMs": 16100,
+          "text": "明天上午修复。"
+        },
+        {
+          "endMs": 21840,
+          "startMs": 19640,
+          "text": "第一个是《公开计划》。"
+        },
+        {
+          "endMs": 26160,
+          "startMs": 22660,
+          "text": "Sarah owns the migration and will report back on Friday."
+        },
+        {
+          "endMs": 30700,
+          "startMs": 27000,
+          "text": "第二个是关于三个客人的网站的问题。"
+        },
+        {
+          "endMs": 34580,
+          "startMs": 32580,
+          "text": "这周的OKR检查。"
+        },
+        {
+          "endMs": 38860,
+          "startMs": 34860,
+          "text": "Marketing的转化率目标是15%。"
+        },
+        {
+          "endMs": 40780,
+          "startMs": 38780,
+          "text": "Deadline 试下周三。"
+        },
+        {
+          "endMs": 43480,
+          "startMs": 41480,
+          "text": "Alice 负责对接。"
+        },
+        {
+          "endMs": 45500,
+          "startMs": 43500,
+          "text": "其他同学同步进展。"
+        },
+        {
+          "endMs": 53560,
+          "startMs": 51560,
+          "text": "第一项议题。"
+        },
+        {
+          "endMs": 55520,
+          "startMs": 53120,
+          "text": "确认本周的发布计划。"
+        },
+        {
+          "endMs": 58320,
+          "startMs": 56320,
+          "text": "负责人是李明。"
+        },
+        {
+          "endMs": 62280,
+          "startMs": 58280,
+          "text": "截止时间是12月12日下午3点。"
+        },
+        {
+          "endMs": 63920,
+          "startMs": 62920,
+          "text": "第二项。"
+        },
+        {
+          "endMs": 67500,
+          "startMs": 64100,
+          "text": "客户反馈的登陆问题已经定位。"
+        },
+        {
+          "endMs": 69700,
+          "startMs": 67700,
+          "text": "明天上午修复。"
+        },
+        {
+          "endMs": 73220,
+          "startMs": 71220,
+          "text": "第一个是计划的计划。"
+        },
+        {
+          "endMs": 77760,
+          "startMs": 74260,
+          "text": "Sarah owns the migration and will report back on Friday."
+        },
+        {
+          "endMs": 82280,
+          "startMs": 78580,
+          "text": "第二个是关于三个客人的关系。"
+        },
+        {
+          "endMs": 86180,
+          "startMs": 84180,
+          "text": "这周的OKR检查。"
+        },
+        {
+          "endMs": 90460,
+          "startMs": 86460,
+          "text": "Marketing的转化率目标是15%。"
+        },
+        {
+          "endMs": 92380,
+          "startMs": 90380,
+          "text": "Deadline 试下周三。"
+        },
+        {
+          "endMs": 95080,
+          "startMs": 93080,
+          "text": "Alice 负责对接。"
+        },
+        {
+          "endMs": 97100,
+          "startMs": 95100,
+          "text": "其他同学同步进展。"
+        },
+        {
+          "endMs": 105160,
+          "startMs": 103160,
+          "text": "第一项议题。"
+        },
+        {
+          "endMs": 107120,
+          "startMs": 104720,
+          "text": "确认本周的发布计划。"
+        },
+        {
+          "endMs": 109920,
+          "startMs": 107920,
+          "text": "负责人是李明。"
+        },
+        {
+          "endMs": 113880,
+          "startMs": 109880,
+          "text": "截止时间是12月12日下午3点。"
+        },
+        {
+          "endMs": 115520,
+          "startMs": 114520,
+          "text": "第二项。"
+        },
+        {
+          "endMs": 119100,
+          "startMs": 115700,
+          "text": "客户反馈的登陆问题已经定位。"
+        },
+        {
+          "endMs": 121300,
+          "startMs": 119300,
+          "text": "明天上午修复。"
+        },
+        {
+          "endMs": 124820,
+          "startMs": 122820,
+          "text": "The first item is the release plan."
+        },
+        {
+          "endMs": 130340,
+          "startMs": 125840,
+          "text": "Sarah owns the migration and will report back on Friday."
+        },
+        {
+          "endMs": 133880,
+          "startMs": 130180,
+          "text": "第二个是关于三个客人的关系。"
+        },
+        {
+          "endMs": 137780,
+          "startMs": 135780,
+          "text": "这周的OKR检查。"
+        },
+        {
+          "endMs": 141660,
+          "startMs": 138060,
+          "text": "Marketing的转化率目标是15%。"
+        },
+        {
+          "endMs": 143980,
+          "startMs": 141980,
+          "text": "Deadline 试下周三。"
+        },
+        {
+          "endMs": 146680,
+          "startMs": 144680,
+          "text": "Alice 负责对接。"
+        },
+        {
+          "endMs": 148700,
+          "startMs": 146700,
+          "text": "其他同学同步进展。"
+        }
+      ],
+      "speechMs": 116620.0,
+      "text": "第一项议题。\n确认本周的发布计划。\n负责人是李明。\n截止时间是12月12日下午3点。\n第二项。\n客户反馈的登陆问题已经定位。\n明天上午修复。\n第一个是《公开计划》。\nSarah owns the migration and will report back on Friday.\n第二个是关于三个客人的网站的问题。\n这周的OKR检查。\nMarketing的转化率目标是15%。\nDeadline 试下周三。\nAlice 负责对接。\n其他同学同步进展。\n第一项议题。\n确认本周的发布计划。\n负责人是李明。\n截止时间是12月12日下午3点。\n第二项。\n客户反馈的登陆问题已经定位。\n明天上午修复。\n第一个是计划的计划。\nSarah owns the migration and will report back on Friday.\n第二个是关于三个客人的关系。\n这周的OKR检查。\nMarketing的转化率目标是15%。\nDeadline 试下周三。\nAlice 负责对接。\n其他同学同步进展。\n第一项议题。\n确认本周的发布计划。\n负责人是李明。\n截止时间是12月12日下午3点。\n第二项。\n客户反馈的登陆问题已经定位。\n明天上午修复。\nThe first item is the release plan.\nSarah owns the migration and will report back on Friday.\n第二个是关于三个客人的关系。\n这周的OKR检查。\nMarketing的转化率目标是15%。\nDeadline 试下周三。\nAlice 负责对接。\n其他同学同步进展。",
+      "threads": null,
+      "vad": "energy-45db",
+      "vadSegments": 45
+    }
+  ],
+  "schema": "anvil-whisper-probe/1",
+  "toolchain": {
+    "arch": "x86_64",
+    "os": "windows",
+    "rustc": "unknown",
+    "target": "unknown"
+  }
+}

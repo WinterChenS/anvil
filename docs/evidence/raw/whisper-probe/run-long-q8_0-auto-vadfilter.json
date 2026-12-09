@@ -1,0 +1,135 @@
+{
+  "model": {
+    "bytes": 264464607,
+    "id": "ggml-small-q8_0.bin",
+    "loadMs": 194,
+    "path": "D:/anvil-models/whisper/ggml-small-q8_0.bin",
+    "sha256": "49c8fb02b65e6049d5fa6c04f81f53b867b5ec9540406812c643f177317f779f"
+  },
+  "runs": [
+    {
+      "audioMs": 174790,
+      "detectedLanguage": "zh",
+      "droppedSegments": 4,
+      "elapsedMs": 237255,
+      "file": "audio/long-session.wav",
+      "model": "ggml-small-q8_0.bin",
+      "peakWorkingSetMiB": 666.3,
+      "prompt": null,
+      "realTimeFactor": 0.74,
+      "requestedLanguage": "auto",
+      "sampleRate": 16000,
+      "sampling": "greedy",
+      "segmentCount": 19,
+      "segments": [
+        {
+          "endMs": 4600,
+          "startMs": 0,
+          "text": "第一項議題,確認本周的發佈計畫。"
+        },
+        {
+          "endMs": 11300,
+          "startMs": 4600,
+          "text": "負責人是李明,截止時間是12月12日下午3點。"
+        },
+        {
+          "endMs": 19600,
+          "startMs": 11300,
+          "text": "第二項,客戶反饋的登錄問題已經定位,明天上午修復。"
+        },
+        {
+          "endMs": 22660,
+          "startMs": 19600,
+          "text": "第一項是發佈計畫。"
+        },
+        {
+          "endMs": 27000,
+          "startMs": 22660,
+          "text": "Sara 職業者會重新重新重新,"
+        },
+        {
+          "endMs": 32600,
+          "startMs": 27000,
+          "text": "第二項是關於三位客戶的登錄問題。"
+        },
+        {
+          "endMs": 34900,
+          "startMs": 32600,
+          "text": "這周的 OKR 檢查,"
+        },
+        {
+          "endMs": 38800,
+          "startMs": 34900,
+          "text": "市場的轉化率目標是 15%,"
+        },
+        {
+          "endMs": 41500,
+          "startMs": 38800,
+          "text": "在周三的死亡線下。"
+        },
+        {
+          "endMs": 47200,
+          "startMs": 41500,
+          "text": "Alice 負責對接,其他同學同步進展。"
+        },
+        {
+          "endMs": 55400,
+          "startMs": 51000,
+          "text": "第一項議題,確認本周的發佈計畫。"
+        },
+        {
+          "endMs": 62200,
+          "startMs": 55400,
+          "text": "負責人是李明,截止時間是12月12日下午3點。"
+        },
+        {
+          "endMs": 69400,
+          "startMs": 62200,
+          "text": "第二項,客戶反饋的登錄問題已經定位,明天上午修復。"
+        },
+        {
+          "endMs": 81400,
+          "startMs": 69400,
+          "text": "The first item is the release plan. Sarah owns the migration and will report back on Friday. The second item is the login issue reported by three customers."
+        },
+        {
+          "endMs": 97400,
+          "startMs": 81400,
+          "text": "這周的OKR檢查 speculation about the trend of marketing is 15%, deadline is 3. Alice is in charge and other students will also participate."
+        },
+        {
+          "endMs": 114400,
+          "startMs": 97400,
+          "text": "第一項議題,確認本周的發佈計畫。負責人是李明,截止時間是12月12日下午3點。"
+        },
+        {
+          "endMs": 122400,
+          "startMs": 114400,
+          "text": "第二項,客戶反饋的登錄問題已經定位,明天上午修復。"
+        },
+        {
+          "endMs": 133400,
+          "startMs": 122400,
+          "text": "第三項,客戶反饋的登錄問題已經定位,明天上午修復。"
+        },
+        {
+          "endMs": 143400,
+          "startMs": 133400,
+          "text": "第二項,客戶反饋的登錄問題已經定位,明天上午修復。"
+        }
+      ],
+      "speechMs": 116620.0,
+      "text": "第一項議題,確認本周的發佈計畫。\n負責人是李明,截止時間是12月12日下午3點。\n第二項,客戶反饋的登錄問題已經定位,明天上午修復。\n第一項是發佈計畫。\nSara 職業者會重新重新重新,\n第二項是關於三位客戶的登錄問題。\n這周的 OKR 檢查,\n市場的轉化率目標是 15%,\n在周三的死亡線下。\nAlice 負責對接,其他同學同步進展。\n第一項議題,確認本周的發佈計畫。\n負責人是李明,截止時間是12月12日下午3點。\n第二項,客戶反饋的登錄問題已經定位,明天上午修復。\nThe first item is the release plan. Sarah owns the migration and will report back on Friday. The second item is the login issue reported by three customers.\n這周的OKR檢查 speculation about the trend of marketing is 15%, deadline is 3. Alice is in charge and other students will also participate.\n第一項議題,確認本周的發佈計畫。負責人是李明,截止時間是12月12日下午3點。\n第二項,客戶反饋的登錄問題已經定位,明天上午修復。\n第三項,客戶反饋的登錄問題已經定位,明天上午修復。\n第二項,客戶反饋的登錄問題已經定位,明天上午修復。",
+      "threads": null,
+      "vad": "filter",
+      "vadSegments": 45
+    }
+  ],
+  "schema": "anvil-whisper-probe/1",
+  "toolchain": {
+    "arch": "x86_64",
+    "os": "windows",
+    "rustc": "unknown",
+    "target": "unknown"
+  }
+}

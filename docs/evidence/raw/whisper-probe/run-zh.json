@@ -1,0 +1,50 @@
+{
+  "model": {
+    "bytes": 487601967,
+    "id": "ggml-small.bin",
+    "loadMs": 376,
+    "path": "D:/anvil-models/whisper/ggml-small.bin",
+    "sha256": "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b"
+  },
+  "runs": [
+    {
+      "audioMs": 18706,
+      "detectedLanguage": "zh",
+      "elapsedMs": 67748,
+      "file": "audio/zh-notice.wav",
+      "model": "ggml-small.bin",
+      "peakWorkingSetMiB": 893.9,
+      "realTimeFactor": 0.28,
+      "requestedLanguage": "auto",
+      "sampleRate": 16000,
+      "sampling": "beam5",
+      "segmentCount": 3,
+      "segments": [
+        {
+          "endMs": 3800,
+          "startMs": 0,
+          "text": "第一項議題,確認本周的發佈計劃。"
+        },
+        {
+          "endMs": 10400,
+          "startMs": 3800,
+          "text": "負責人是李明,截止時間是12月12日下午3點。"
+        },
+        {
+          "endMs": 17800,
+          "startMs": 10400,
+          "text": "第二項,客戶反饋的登錄問題已經定位,明天上午修復。"
+        }
+      ],
+      "text": "第一項議題,確認本周的發佈計劃。\n負責人是李明,截止時間是12月12日下午3點。\n第二項,客戶反饋的登錄問題已經定位,明天上午修復。",
+      "threads": null
+    }
+  ],
+  "schema": "anvil-whisper-probe/1",
+  "toolchain": {
+    "arch": "x86_64",
+    "os": "windows",
+    "rustc": "unknown",
+    "target": "unknown"
+  }
+}

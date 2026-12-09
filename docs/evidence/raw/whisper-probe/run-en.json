@@ -1,0 +1,50 @@
+{
+  "model": {
+    "bytes": 487601967,
+    "id": "ggml-small.bin",
+    "loadMs": 333,
+    "path": "D:/anvil-models/whisper/ggml-small.bin",
+    "sha256": "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b"
+  },
+  "runs": [
+    {
+      "audioMs": 11929,
+      "detectedLanguage": "en",
+      "elapsedMs": 51159,
+      "file": "audio/en-standup.wav",
+      "model": "ggml-small.bin",
+      "peakWorkingSetMiB": 890.9,
+      "realTimeFactor": 0.23,
+      "requestedLanguage": "auto",
+      "sampleRate": 16000,
+      "sampling": "beam5",
+      "segmentCount": 3,
+      "segments": [
+        {
+          "endMs": 3000,
+          "startMs": 0,
+          "text": "The first item is the release plan."
+        },
+        {
+          "endMs": 7360,
+          "startMs": 3000,
+          "text": "Sarah owns the migration and will report back on Friday."
+        },
+        {
+          "endMs": 11020,
+          "startMs": 7360,
+          "text": "The second item is the login issue reported by three customers."
+        }
+      ],
+      "text": "The first item is the release plan.\nSarah owns the migration and will report back on Friday.\nThe second item is the login issue reported by three customers.",
+      "threads": null
+    }
+  ],
+  "schema": "anvil-whisper-probe/1",
+  "toolchain": {
+    "arch": "x86_64",
+    "os": "windows",
+    "rustc": "unknown",
+    "target": "unknown"
+  }
+}
