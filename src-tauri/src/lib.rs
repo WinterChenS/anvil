@@ -180,6 +180,8 @@ pub const APP_COMMANDS: &[&str] = &[
     "meeting_import",
     "meeting_cancel_import",
     "meeting_playback",
+    "meeting_language",
+    "meeting_set_language",
     "meeting_model_status",
     "meeting_model_install",
     "meeting_model_cancel",

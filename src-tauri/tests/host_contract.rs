@@ -916,6 +916,8 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-meeting-import",
             "allow-meeting-cancel-import",
             "allow-meeting-playback",
+            "allow-meeting-language",
+            "allow-meeting-set-language",
             "allow-meeting-model-status",
             "allow-meeting-model-install",
             "allow-meeting-model-cancel",

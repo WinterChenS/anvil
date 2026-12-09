@@ -591,6 +591,16 @@ description = "Allows playing, pausing, seeking and stopping one meeting's own a
 commands.allow = ["meeting_playback"]
 
 [[permission]]
+identifier = "allow-meeting-language"
+description = "Allows reading the transcription language setting and what it resolves to on this machine."
+commands.allow = ["meeting_language"]
+
+[[permission]]
+identifier = "allow-meeting-set-language"
+description = "Allows changing the transcription language; `system` follows the operating system."
+commands.allow = ["meeting_set_language"]
+
+[[permission]]
 identifier = "allow-meeting-model-status"
 description = "Allows reading whether the pinned Whisper model is installed and how far a download got."
 commands.allow = ["meeting_model_status"]

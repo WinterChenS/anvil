@@ -19,7 +19,11 @@ use super::{Error, Result};
 
 /// Schema version this build writes. Bumped only with a migration in
 /// [`Store::migrate`].
-const SCHEMA_VERSION: i64 = 1;
+///
+/// 2 adds `meeting_settings`, which holds the transcription language: a choice
+/// about meetings, kept with the meetings rather than in the app's
+/// `preferences.json`, whose format is a contract with the old host.
+const SCHEMA_VERSION: i64 = 2;
 
 /// A meeting is not listed while its files are being removed.
 const CLEANUP_PENDING: &str = "pending";
@@ -161,6 +165,14 @@ impl Store {
                 );",
             )?;
         }
+        if current < 2 {
+            transaction.execute_batch(
+                "CREATE TABLE IF NOT EXISTS meeting_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                 );",
+            )?;
+        }
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         transaction.commit()?;
         Ok(())
@@ -197,6 +209,30 @@ impl Store {
             ],
         )?;
         self.meeting(draft.id)
+    }
+
+    // --------------------------------------------------------------- settings
+
+    /// One stored setting, or `None` when it has never been written.
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT value FROM meeting_settings WHERE key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?)
+    }
+
+    /// Write one setting, replacing what was there.
+    pub fn set_setting(&mut self, key: &str, value: &str) -> Result<()> {
+        self.connection.execute(
+            "INSERT INTO meeting_settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
     }
 
     // ------------------------------------------------------------------- read
@@ -1258,6 +1294,40 @@ mod tests {
             .update_job(&job, JOB_CANCELED, -1, "", 0, AT)
             .expect("cancel");
         assert_eq!(store.job(&job).expect("job").status, JOB_CANCELED);
+    }
+
+    #[test]
+    fn a_setting_round_trips_and_is_absent_before_it_is_written() {
+        let mut store = Store::open_in_memory().expect("store");
+        assert!(store.setting("transcription.language").expect("read").is_none());
+
+        store
+            .set_setting("transcription.language", "zh")
+            .expect("write");
+        assert_eq!(
+            store.setting("transcription.language").expect("read"),
+            Some("zh".to_string())
+        );
+
+        // Writing again replaces instead of failing on the primary key.
+        store
+            .set_setting("transcription.language", "system")
+            .expect("overwrite");
+        assert_eq!(
+            store.setting("transcription.language").expect("read"),
+            Some("system".to_string())
+        );
+    }
+
+    #[test]
+    fn the_database_is_written_at_the_schema_this_build_reads() {
+        let store = Store::open_in_memory().expect("store");
+        let version: i64 = store
+            .connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("version");
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(version, 2, "v2 added meeting_settings");
     }
 
     #[test]

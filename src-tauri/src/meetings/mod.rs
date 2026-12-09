@@ -21,6 +21,7 @@ pub mod commands;
 pub mod devices;
 pub mod import;
 pub mod jobs;
+pub mod language;
 pub mod layout;
 pub mod model;
 pub mod playback;

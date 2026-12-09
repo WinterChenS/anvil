@@ -7,6 +7,7 @@
 use tauri::State;
 
 use super::devices::{AudioDeviceInfo, Capabilities};
+use super::language::LanguageSetting;
 use super::model::{self, Meeting, TranscriptJob};
 use super::playback::PlaybackState;
 use super::recording::Snapshot;
@@ -161,6 +162,24 @@ pub fn meeting_cancel_import(service: State<'_, MeetingService>) -> Result<(), W
     service.cancel_import().map_err(WireError::from)
 }
 
+/// The transcription language: what the user picked, what it resolves to, and
+/// what this machine is in.
+#[tauri::command]
+pub fn meeting_language(
+    service: State<'_, MeetingService>,
+) -> Result<LanguageSetting, WireError> {
+    service.language().map_err(WireError::from)
+}
+
+/// Change the transcription language. `system` follows the OS.
+#[tauri::command]
+pub fn meeting_set_language(
+    service: State<'_, MeetingService>,
+    language: String,
+) -> Result<LanguageSetting, WireError> {
+    service.set_language(&language).map_err(WireError::from)
+}
+
 #[tauri::command]
 pub fn meeting_model_status(service: State<'_, MeetingService>) -> ModelStatus {
     service.model_status()
@@ -185,7 +204,7 @@ pub fn meeting_transcribe(
     language: Option<String>,
 ) -> Result<TranscriptJob, WireError> {
     service
-        .transcribe(&meeting_id, language.as_deref().unwrap_or("auto"))
+        .transcribe(&meeting_id, language.as_deref())
         .map_err(WireError::from)
 }
 

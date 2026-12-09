@@ -74,6 +74,9 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Controls_Dialogs",
     # The startup failure dialog: a desktop app has no console to read.
     "Win32_UI_WindowsAndMessaging",
+    # Meetings: the default transcription language follows the OS locale
+    # (`GetUserDefaultLocaleName`).
+    "Win32_Globalization",
 ] }
 # Meetings: decoding the audio a user imports (MP3, M4A/AAC, FLAC, WAV) into
 # the recorder's own format. Pure Rust on purpose: no ffmpeg sidecar, so the

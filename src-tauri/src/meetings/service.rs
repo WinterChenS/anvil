@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use super::jobs::{self, JobContext};
+use super::language::{self, LanguageSetting};
 use super::layout::MeetingLayout;
 use super::model::{
     self, AUDIO_READY, AUDIO_RECORDING, Meeting, NewMeeting, SOURCE_RECORDED, TranscriptHeader,
@@ -25,6 +26,9 @@ use super::{Error, Result};
 
 /// No recording in flight.
 pub const IDLE: &str = "idle";
+
+/// Where the transcription language is stored in `meeting_settings`.
+const LANGUAGE_KEY: &str = "transcription.language";
 
 /// A failure the page can translate.
 ///
@@ -256,6 +260,35 @@ impl MeetingService {
 
     // -------------------------------------------------------- transcription
 
+    /// The language setting, what it resolves to today, and what the machine is
+    /// in — the three values the page needs to render one select.
+    pub fn language(&self) -> Result<LanguageSetting> {
+        let mut inner = self.lock()?;
+        let store = self.open(&mut inner)?;
+        let stored = store
+            .setting(LANGUAGE_KEY)?
+            .unwrap_or_else(|| language::DEFAULT.to_string());
+        drop(inner);
+        let setting = language::normalize(&stored).to_string();
+        let system = language::system_locale();
+        Ok(LanguageSetting {
+            effective: language::resolve(&setting, &system).to_string(),
+            setting,
+            system,
+        })
+    }
+
+    /// Store a choice. `system` is the default and the one that follows the OS.
+    pub fn set_language(&self, value: &str) -> Result<LanguageSetting> {
+        let normalized = language::normalize(value);
+        {
+            let mut inner = self.lock()?;
+            let store = self.open(&mut inner)?;
+            store.set_setting(LANGUAGE_KEY, normalized)?;
+        }
+        self.language()
+    }
+
     /// Model state for the page. `bytesOnDisk` doubles as download progress and
     /// `error` carries the stable code of the last failure.
     pub fn model_status(&self) -> ModelStatus {
@@ -321,16 +354,26 @@ impl MeetingService {
     /// One job at a time per meeting, enforced by the store; one globally, by
     /// the engine being CPU-bound. A second meeting queues behind the first via
     /// the job table rather than by running concurrently.
-    pub fn transcribe(&self, meeting_id: &str, language: &str) -> Result<TranscriptJob> {
-        let language = match language {
-            "" | "auto" => "auto",
-            "zh" | "en" => language,
-            other => {
-                return Err(Error::conflict(
-                    codes::INVALID_AUDIO,
-                    format!("unsupported language '{other}'"),
-                ));
+    pub fn transcribe(&self, meeting_id: &str, requested: Option<&str>) -> Result<TranscriptJob> {
+        // The setting is read here, once per job: the language a job runs in is
+        // frozen into its row, so changing the setting later cannot rewrite a
+        // transcript that is already being produced.
+        let language = match requested.map(str::trim).filter(|value| !value.is_empty()) {
+            None | Some(language::SETTING_SYSTEM) => {
+                let stored = {
+                    let mut inner = self.lock()?;
+                    let store = self.open(&mut inner)?;
+                    store.setting(LANGUAGE_KEY)?
+                };
+                let setting = stored.unwrap_or_else(|| language::DEFAULT.to_string());
+                language::resolve(&setting, &language::system_locale())
             }
+            Some(value) => match language::normalize(value) {
+                language::SETTING_SYSTEM => {
+                    language::resolve(language::SETTING_SYSTEM, &language::system_locale())
+                }
+                other => other,
+            },
         };
 
         let mut inner = self.lock()?;
@@ -1000,6 +1043,38 @@ mod tests {
         let items = MeetingLayout::new(&root).items();
         let left = std::fs::read_dir(&items).map(|dir| dir.count()).unwrap_or(0);
         assert_eq!(left, 0, "a refused import must not leave a folder behind");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_language_defaults_to_the_system_and_survives_a_reopen() {
+        let root = temp_root("language");
+        let service = MeetingService::new(root.clone());
+        let initial = service.language().expect("language");
+        assert_eq!(initial.setting, "system");
+        assert_eq!(
+            initial.effective,
+            language::resolve("system", &language::system_locale()),
+            "the default must be this machine's own language, not a hardcoded one"
+        );
+        assert!(["zh", "en", "auto"].contains(&initial.effective.as_str()));
+        assert!(!initial.system.is_empty(), "the OS locale is reported");
+
+        let english = service.set_language("en").expect("set");
+        assert_eq!(english.setting, "en");
+        assert_eq!(english.effective, "en");
+        // A typo stores the default, not a value the page cannot render.
+        let typo = service.set_language("klingon").expect("set");
+        assert_eq!(typo.setting, "system");
+
+        service.set_language("zh").expect("set");
+        drop(service);
+        let reopened = MeetingService::new(root.clone());
+        assert_eq!(
+            reopened.language().expect("language").setting,
+            "zh",
+            "the choice lives in the database, not in memory"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
