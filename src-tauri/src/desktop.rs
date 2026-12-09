@@ -124,6 +124,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::session::session_set_project,
             crate::session::file_preview,
             crate::browser::browser_open,
+            crate::browser::browser_open_path,
             crate::browser::browser_bounds,
             crate::browser::browser_close,
             crate::browser::browser_status,

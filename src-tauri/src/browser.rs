@@ -531,6 +531,8 @@ impl Browser {
             .ok_or_else(|| "main window is gone".to_string())?;
         let script = page_runtime(self.port());
         let boot = script.clone();
+        // Following a link is the pane's own job. See `on_new_window` below.
+        let follow = app.clone();
         let (px, py, pw, ph) = placement(x, y, w, h);
         let webview = window
             .add_child(
@@ -549,6 +551,22 @@ impl Browser {
                     if payload.event() == tauri::webview::PageLoadEvent::Finished {
                         let _ = webview.eval(&boot);
                     }
+                })
+                // `target="_blank"` and `window.open` used to be dead clicks:
+                // wry cancels a new-window request when no handler is
+                // installed, so the browser never showed the page and the
+                // reader saw a link that did nothing. The pane is where this
+                // app shows pages, so the page follows the link in place.
+                // `about:blank` is the "open a popup, then set its location"
+                // pattern; navigating there would throw the current page away
+                // for a window that no longer exists, so it is ignored.
+                .on_new_window(move |url, _features| {
+                    if url.scheme() != "about"
+                        && let Some(pane) = follow.get_webview("anvil-browser")
+                    {
+                        let _ = pane.navigate(url);
+                    }
+                    tauri::webview::NewWindowResponse::Deny
                 }),
                 LogicalPosition::new(px, py),
                 LogicalSize::new(pw, ph),
@@ -895,6 +913,50 @@ pub(crate) fn parse_url(url: &str) -> Result<tauri::Url, String> {
     candidate
         .parse()
         .map_err(|error| format!("not a URL: {candidate} ({error})"))
+}
+
+/// A path without Windows' extended-length prefix.
+///
+/// `canonicalize` answers `\\?\D:\…`; a file URL built from that is not one a
+/// webview loads (`file:///?/D:/…`). UNC paths keep their `\\server\share`.
+fn plain_path(path: &std::path::Path) -> std::path::PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return std::path::PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return std::path::PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+/// The `file://` URL a local page is shown through, without touching the disk.
+fn local_url(path: &std::path::Path) -> Result<String, String> {
+    tauri::Url::from_file_path(plain_path(path))
+        .map(|url| url.to_string())
+        .map_err(|()| format!("open {}: not a local path", path.display()))
+}
+
+/// The URL a written file is shown through, or the reason it cannot be shown.
+///
+/// An HTML artifact is a page, not a document: it is opened as a real `file://`
+/// URL in the pane's browser, so its own scripts run and its relative
+/// stylesheets and images resolve exactly as they do on disk. (The preview pane
+/// renders HTML as a sandboxed `srcDoc` on purpose — that is right for *reading*
+/// a file and wrong for *running* the report the turn just wrote.)
+fn file_url(path: &str) -> Result<String, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("open file: no path".to_string());
+    }
+    let requested = std::path::Path::new(trimmed);
+    let canonical = requested
+        .canonicalize()
+        .map_err(|error| format!("open {}: {error}", requested.display()))?;
+    if !canonical.is_file() {
+        return Err(format!("open {}: not a file", requested.display()));
+    }
+    local_url(&canonical)
 }
 
 /// The script every page in the pane carries.
@@ -1404,6 +1466,24 @@ pub async fn browser_open(
     state.get().open(&app, &url)
 }
 
+/// Open a file the turn wrote in the pane, as the page it is.
+///
+/// The reader asked to look at an HTML artifact or reference; running it in the
+/// pane's browser is the only way its own scripts and relative assets work. The
+/// URL the host used is returned so the address bar says what is on screen
+/// instead of guessing it. Anything that is not a file is refused here rather
+/// than left to a blank webview.
+#[tauri::command]
+pub async fn browser_open_path(
+    app: AppHandle,
+    state: tauri::State<'_, BrowserHandle>,
+    path: String,
+) -> Result<String, String> {
+    let url = file_url(&path)?;
+    state.get().open(&app, &url)?;
+    Ok(url)
+}
+
 /// Place the native view over the pane's content rect. A zero size parks it
 /// off-screen without losing the page.
 #[tauri::command]
@@ -1781,6 +1861,38 @@ mod platform {
 #[cfg(test)]
 mod placement_tests {
     use super::*;
+
+    #[test]
+    fn a_written_page_is_opened_as_a_file_url() {
+        // Windows canonicalizes to `\\?\D:\…`; a URL built from that prefix
+        // is not one a webview loads (`file:///?/D:/…`), so the prefix is
+        // stripped before the URL is built.
+        #[cfg(windows)]
+        {
+            let url = local_url(std::path::Path::new(r"\\?\D:\work\report.html")).expect("url");
+            assert_eq!(url, "file:///D:/work/report.html");
+        }
+        #[cfg(not(windows))]
+        {
+            let url = local_url(std::path::Path::new("/tmp/report.html")).expect("url");
+            assert_eq!(url, "file:///tmp/report.html");
+        }
+    }
+
+    #[test]
+    fn a_missing_file_is_a_reason_not_a_blank_page() {
+        let error = file_url("anvil-no-such-file-9f13.html").expect_err("missing");
+        assert!(error.starts_with("open "), "{error}");
+        assert!(file_url("   ").is_err());
+    }
+
+    #[test]
+    fn a_file_url_survives_the_pane_url_parser() {
+        // `open` parses everything it is asked for; a `file://` URL must not be
+        // turned into `https://file:///…`.
+        let parsed = parse_url("file:///D:/work/report.html").expect("parse");
+        assert_eq!(parsed.scheme(), "file");
+    }
 
     #[test]
     fn a_visible_pane_is_placed_where_it_is() {

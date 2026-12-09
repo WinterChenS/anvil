@@ -833,6 +833,7 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-session-set-project",
             "allow-file-preview",
             "allow-browser-open",
+            "allow-browser-open-path",
             "allow-browser-bounds",
             "allow-browser-close",
             "allow-browser-status",

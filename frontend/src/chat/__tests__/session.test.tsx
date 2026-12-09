@@ -2098,9 +2098,11 @@ describe('chat rail', () => {
     sessions: unknown[] = [],
   ) {
     const calls: string[] = []
+    const lastArgs = new Map<string, unknown>()
     const internals = {
-      invoke: async (command: string) => {
+      invoke: async (command: string, args?: Record<string, unknown>) => {
         calls.push(command)
+        if (args) lastArgs.set(command, args)
         if (command === 'catalog_snapshot' || command === 'catalog_refresh') {
           return catalogSnapshot(false)
         }
@@ -2112,12 +2114,13 @@ describe('chat rail', () => {
         if (command === 'session_detail') return detail('see [1] for details')
         if (command === 'session_rail') return patch(railView(empty))
         if (command === 'session_context_list') return []
+        if (command === 'browser_open_path') return 'file:///D:/project/out/report.html'
         return null
       },
     }
     ;(window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__ =
       internals as unknown as TauriInternals
-    return { calls }
+    return { calls, args: (command: string) => lastArgs.get(command) }
   }
 
   async function sendOneTurn() {
@@ -2165,6 +2168,39 @@ describe('chat rail', () => {
     // element captured above belongs to the previous render.
     await userEvent.click(within(screen.getByTestId('chat-rail-artifact')).getByTestId('chat-rail-artifact-return'))
     await waitFor(() => expect(turn).toHaveClass('is-focused'))
+  })
+
+  it('opens an HTML artifact in the pane browser instead of the sandboxed preview', async () => {
+    const host = installRailHost(false, (view) => ({
+      ...view,
+      artifacts: view.artifacts.map((artifact) => ({
+        ...artifact,
+        path: 'D:/project/out/report.html',
+        relative: 'out/report.html',
+        ext: 'html',
+      })),
+    }))
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+    await waitFor(() => expect(screen.getByTestId('chat-composer')).not.toBeDisabled())
+    await sendOneTurn()
+
+    await userEvent.click(screen.getByRole('tab', { name: '输出物 1' }))
+    await userEvent.click(
+      within(screen.getByTestId('chat-rail-artifact')).getByTestId('chat-rail-artifact-open'),
+    )
+
+    // A page, not a document: the pane's browser runs the file's own scripts and
+    // resolves its relative assets, which the preview pane refuses on purpose.
+    expect(host.args('browser_open_path')).toMatchObject({ path: 'D:/project/out/report.html' })
+    expect(screen.getByRole('tab', { name: '浏览器' })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.queryByTestId('file-preview')).toBeNull()
+    await waitFor(() =>
+      expect(screen.getByTestId('chat-browser-url')).toHaveValue('file:///D:/project/out/report.html'),
+    )
   })
 
   it('shows execution rows with their turn and the runtime-reported usage', async () => {

@@ -13,6 +13,7 @@ import type { RailView } from '../../../chat/client'
 import { LanguageProvider } from '../../../i18n/LanguageProvider'
 import type { LanguageEnvironment } from '../../../i18n/language'
 import ChatRail, { type RailLive } from '../ChatRail'
+import { previewOpensInBrowser } from '../browserPane'
 
 const invokeHost = vi.fn(async (_command: string, _args?: unknown) => undefined)
 
@@ -147,5 +148,22 @@ describe('chat pane browser', () => {
     expect(screen.getByTestId('chat-rail-browser-unavailable')).toBeInTheDocument()
     expect(screen.getByTestId('chat-browser-framed-note')).toBeInTheDocument()
     expect(screen.queryByTestId('chat-rail-browser-page')).toBeNull()
+  })
+})
+
+describe('where a written file is previewed', () => {
+  it('sends an HTML artifact to the pane browser, everything else to the preview', () => {
+    // An HTML artifact is a page: its own scripts and relative assets need the
+    // pane's real webview. Markdown, tables, images and PDFs are content to
+    // read and stay in the preview pane, which renders without executing.
+    expect(previewOpensInBrowser('D:/project/out/report.html')).toBe(true)
+    expect(previewOpensInBrowser('D:/project/out/Report.HTM')).toBe(true)
+    expect(previewOpensInBrowser('out/page.html')).toBe(true)
+    expect(previewOpensInBrowser('D:/project/out/report.md')).toBe(false)
+    expect(previewOpensInBrowser('D:/project/out/report.html.bak')).toBe(false)
+    expect(previewOpensInBrowser('D:/project/out/report')).toBe(false)
+    // A platform that cannot float a native view has no browser to hand the
+    // file to, so the preview pane keeps it.
+    expect(previewOpensInBrowser('D:/project/out/report.html', 'iframe')).toBe(false)
   })
 })

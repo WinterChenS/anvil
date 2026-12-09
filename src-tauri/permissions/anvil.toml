@@ -367,6 +367,11 @@ description = "Allows opening a page in the right pane's browser."
 commands.allow = ["browser_open"]
 
 [[permission]]
+identifier = "allow-browser-open-path"
+description = "Allows opening a file the turn wrote in the right pane's browser, as a page."
+commands.allow = ["browser_open_path"]
+
+[[permission]]
 identifier = "allow-browser-bounds"
 description = "Allows placing the native browser view over the pane's content."
 commands.allow = ["browser_bounds"]

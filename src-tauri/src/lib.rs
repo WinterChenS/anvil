@@ -108,6 +108,7 @@ pub const APP_COMMANDS: &[&str] = &[
     "session_rename",
     "file_preview",
     "browser_open",
+    "browser_open_path",
     "browser_bounds",
     "browser_close",
     "browser_status",

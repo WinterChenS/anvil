@@ -37,7 +37,7 @@ import {
   type PiSubagentStatus,
 } from '../../catalog/client'
 import ChatDialogs, { type ChatDialogKind, type ExportRequest } from './ChatDialogs'
-import { browserPaneMode } from './browserPane'
+import { browserPaneMode, previewOpensInBrowser } from './browserPane'
 import {
   SubAgentButton,
   SubAgentDrawer,
@@ -52,6 +52,7 @@ import {
   browserClose,
   browserBounds,
   browserOpen,
+  browserOpenFile,
   loadSessionEvents,
   THINKING_LEVELS,
   type ApprovalDecision,
@@ -660,11 +661,6 @@ export default function ChatPage() {
     }
   }, [])
 
-  const openPreview = (path: string) => {
-    setPreviewPath(path)
-    setRailOpen(true)
-    setRailTab('file')
-  }
   const closePreview = () => {
     setPreviewPath(null)
     setRailTab('artifacts')
@@ -674,7 +670,39 @@ export default function ChatPage() {
   // is and asks for it.
   const [browserUrl, setBrowserUrl] = useState('')
   const noticeRef = useRef<((message: string) => void) | null>(null)
-  // The thread follows the answer until the reader scrolls away. A separate
+
+  /** Read a written file in the preview pane. */
+  const showPreview = (path: string) => {
+    setPreviewPath(path)
+    setRailOpen(true)
+    setRailTab('file')
+  }
+
+  /**
+   * Open a written file in the pane that can actually show it.
+   *
+   * An HTML artifact is a page, not a document: a generated report needs its
+   * own scripts and its relative stylesheets and images, which only the pane's
+   * real webview gives it. So it goes to the browser tab. Everything else is
+   * content to read and stays in the preview pane, which renders it without
+   * executing anything. A file the browser cannot show falls back to the
+   * preview, so a click never ends on a blank page.
+   */
+  const openPreview = (path: string) => {
+    if (!previewOpensInBrowser(path)) {
+      showPreview(path)
+      return
+    }
+    setPreviewPath(null)
+    setRailOpen(true)
+    setRailTab('browser')
+    void browserOpenFile(path)
+      .then((url) => setBrowserUrl(url))
+      .catch((cause: unknown) => {
+        showPreview(path)
+        noticeRef.current?.(cause instanceof Error ? cause.message : String(cause))
+      })
+  }  // The thread follows the answer until the reader scrolls away. A separate
   // expected value distinguishes our own `scrollTop` writes from theirs.
   const threadRef = useRef<HTMLDivElement>(null)
   const tailRef = useRef<HTMLDivElement>(null)
