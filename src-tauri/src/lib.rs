@@ -38,6 +38,7 @@ pub mod host;
 pub mod inject;
 pub mod library;
 pub mod log;
+pub mod meetings;
 pub mod memory;
 pub mod options;
 pub mod pi_auth;
