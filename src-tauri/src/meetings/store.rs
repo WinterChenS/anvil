@@ -585,7 +585,7 @@ impl Store {
         version: i64,
         at: &str,
     ) -> Result<()> {
-        self.connection.execute(
+        let updated = self.connection.execute(
             "UPDATE transcript_jobs
                 SET status = ?2, progress = ?3, error_code = ?4, version = ?5, updated_at = ?6
               WHERE job_id = ?1",
@@ -598,6 +598,12 @@ impl Store {
                 at
             ],
         )?;
+        // SQLite reports a no-op UPDATE as `Ok(0)`. Returning `Ok` here would let
+        // the job thread believe a terminal state is on the row while the page
+        // keeps polling a job that will never change.
+        if updated == 0 {
+            return Err(Error::NotFound(job_id.to_string()));
+        }
         Ok(())
     }
 
@@ -1559,6 +1565,14 @@ mod tests {
             .update_job(&job, JOB_CANCELED, -1, "", 0, AT)
             .expect("cancel");
         assert_eq!(store.job(&job).expect("job").status, JOB_CANCELED);
+    }
+
+    #[test]
+    fn updating_a_job_that_does_not_exist_is_an_error() {
+        let mut store = Store::open_in_memory().expect("store");
+        assert!(store
+            .update_job("job-does-not-exist", JOB_SUCCEEDED, 100, "", 1, AT)
+            .is_err());
     }
 
     #[test]

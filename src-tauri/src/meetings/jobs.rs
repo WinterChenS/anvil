@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
-use super::model::{self, codes, JOB_CANCELED, JOB_FAILED, JOB_RUNNING, JOB_SUCCEEDED};
+use super::model::{
+    self, codes, JOB_CANCELED, JOB_FAILED, JOB_INTERRUPTED, JOB_RUNNING, JOB_SUCCEEDED,
+};
 use super::store::Store;
 use super::transcription::{self, ModelStore};
 use super::Result;
@@ -48,7 +50,10 @@ pub struct JobContext {
 
 fn emit(app: &Option<AppHandle>, job_id: &str, meeting_id: &str, status: &str, progress: i64, error_code: &str, version: i64) {
     let Some(app) = app else { return };
-    let _ = app.emit(
+    // Transcription belongs to the meeting page in the main window. Sending it
+    // app-wide would push one meeting's progress into every auxiliary webview.
+    let _ = app.emit_to(
+        "main",
         EVENT,
         JobEvent {
             job_id: job_id.to_string(),
@@ -61,10 +66,65 @@ fn emit(app: &Option<AppHandle>, job_id: &str, meeting_id: &str, status: &str, p
     );
 }
 
-fn finish(store: &mut Store, ctx: &JobContext, status: &str, progress: i64, code: &str, version: i64) {
+/// Write the job's terminal row and tell the page. Returns whether the page can
+/// read that state.
+fn finish(
+    store: &mut Store,
+    ctx: &JobContext,
+    status: &str,
+    progress: i64,
+    code: &str,
+    version: i64,
+) -> bool {
     let at = anvil_session::clock::now_rfc3339();
-    let _ = store.update_job(&ctx.job_id, status, progress, code, version, &at);
-    emit(&ctx.app, &ctx.job_id, &ctx.meeting_id, status, progress, code, version);
+    // Retry only after a failure. A write that landed is final: writing again
+    // could replace a `succeeded` row for an already published version with
+    // `interrupted`, and the page would offer a retry for a version that exists.
+    let mut failure = store
+        .update_job(&ctx.job_id, status, progress, code, version, &at)
+        .err();
+    if failure.is_some() {
+        // The page polls this very row, so the lock that just refused the write
+        // is usually released a moment later.
+        failure = store
+            .update_job(&ctx.job_id, status, progress, code, version, &at)
+            .err();
+    }
+    let Some(error) = failure else {
+        emit(&ctx.app, &ctx.job_id, &ctx.meeting_id, status, progress, code, version);
+        return true;
+    };
+
+    // Leaving the row in `running` makes the page poll forever, so fall back to
+    // `interrupted` — the status the page already offers a retry for — and keep
+    // the caller's code so the sentence still names what happened. Not `failed`:
+    // the caller passes `succeeded` when the transcript is already published,
+    // and a published version must not be reported as a failure.
+    match store.update_job(&ctx.job_id, JOB_INTERRUPTED, progress, code, version, &at) {
+        Ok(()) => {
+            eprintln!(
+                "anvil: meetings: job {} could not record {}: {error}; recorded {JOB_INTERRUPTED}",
+                ctx.job_id, status
+            );
+            emit(
+                &ctx.app,
+                &ctx.job_id,
+                &ctx.meeting_id,
+                JOB_INTERRUPTED,
+                progress,
+                code,
+                version,
+            );
+            true
+        }
+        Err(interrupted_error) => {
+            eprintln!(
+                "anvil: meetings: job {} could not record {}: {error}; nor {JOB_INTERRUPTED}: {interrupted_error}",
+                ctx.job_id, status
+            );
+            false
+        }
+    }
 }
 
 /// Run to a terminal state. Never returns an error: every failure is recorded on
@@ -72,7 +132,15 @@ fn finish(store: &mut Store, ctx: &JobContext, status: &str, progress: i64, code
 pub fn run(ctx: JobContext) {
     let mut store = match Store::open(&ctx.db) {
         Ok(store) => store,
-        Err(_) => return,
+        Err(error) => {
+            // The row was already claimed as `running`; returning without a word
+            // would leave the page polling it forever.
+            eprintln!(
+                "anvil: meetings: job {} cannot open the database: {error}",
+                ctx.job_id
+            );
+            return;
+        }
     };
 
     let at = anvil_session::clock::now_rfc3339();
@@ -151,14 +219,36 @@ pub fn run(ctx: JobContext) {
         &anvil_session::clock::now_rfc3339(),
     );
     match published {
-        Ok(header) => finish(
-            &mut store,
-            &ctx,
-            JOB_SUCCEEDED,
-            100,
-            "",
-            header.version,
-        ),
-        Err(error) => finish(&mut store, &ctx, JOB_FAILED, -1, error.code(), 0),
+        Ok(header) => {
+            finish(&mut store, &ctx, JOB_SUCCEEDED, 100, "", header.version);
+        }
+        Err(error) => {
+            finish(&mut store, &ctx, JOB_FAILED, -1, error.code(), 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `finish` is the only thing that tells the page a job is over, so a row it
+    /// could not write must be reported. `false` is what stops `run` from
+    /// treating a still-`running` row as recorded.
+    #[test]
+    fn finish_reports_a_terminal_row_it_could_not_write() {
+        let mut store = Store::open_in_memory().expect("store");
+        let ctx = JobContext {
+            db: PathBuf::new(),
+            audio: PathBuf::new(),
+            models: ModelStore::new(&std::env::temp_dir()),
+            job_id: "job-does-not-exist".to_string(),
+            meeting_id: "meeting-does-not-exist".to_string(),
+            language: "zh".to_string(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            app: None,
+        };
+        // Every attempt — the status twice, then `interrupted` — hits no row.
+        assert!(!finish(&mut store, &ctx, JOB_SUCCEEDED, 100, "", 7));
     }
 }
