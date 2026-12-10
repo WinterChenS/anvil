@@ -5,7 +5,7 @@
 //! `ANVIL_WEBVIEW_DATA_DIR`, the log directory and the built frontend. A failed
 //! preflight returns before any window (or Tauri event loop) exists.
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 use crate::assets::DiskAssets;
 use crate::catalog::CatalogState;
@@ -193,6 +193,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::meetings::commands::meeting_delete,
             crate::meetings::commands::meeting_import,
             crate::meetings::commands::meeting_cancel_import,
+            crate::meetings::commands::meeting_exit_choice,
             crate::meetings::commands::meeting_playback,
             crate::meetings::commands::meeting_transcript,
             crate::meetings::commands::meeting_language,
@@ -237,6 +238,26 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(window) = app.get_window("main") {
                 let handle = app.handle().clone();
                 window.on_window_event(move |event| {
+                    // A recording outlives the page, so it also outlives the
+                    // click that closes the window. Ask the page first: closing
+                    // would otherwise end a capture the user is relying on with
+                    // nothing but a truncated file to show for it.
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                        && let Some((recording_id, state)) = handle
+                            .state::<crate::meetings::service::MeetingService>()
+                            .active_recording()
+                    {
+                        api.prevent_close();
+                        let _ = handle.emit_to(
+                            "main",
+                            crate::meetings::service::EXIT_EVENT,
+                            serde_json::json!({
+                                "recordingId": recording_id,
+                                "state": state,
+                            }),
+                        );
+                        return;
+                    }
                     if matches!(
                         event,
                         tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed

@@ -14,6 +14,7 @@ import { reportHostLog } from '../host/tauri'
 import { startUpdateWatch } from '../updates/store'
 import { RecordingProvider } from '../meetings/RecordingProvider'
 import RecordingDock from '../pages/meetings/RecordingDock'
+import MeetingExitDialog from '../pages/meetings/MeetingExitDialog'
 
 export default function Shell() {
   const location = useLocation()
@@ -102,6 +103,9 @@ export default function Shell() {
             {/* The recorder outlives every page, so its control does too: this
                 is the only place a recording started elsewhere stays reachable. */}
             <RecordingDock />
+            {/* The host holds the window close open while a recording runs;
+                this is the one place it asks what to do about it. */}
+            <MeetingExitDialog />
           </div>
         </WorkspaceProvider>
       </ChatHistoryProvider>

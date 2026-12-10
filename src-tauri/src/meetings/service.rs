@@ -28,6 +28,10 @@ use super::{Error, Result};
 /// No recording in flight.
 pub const IDLE: &str = "idle";
 
+/// Event the host sends to the main window when a close was refused because a
+/// recording is running.
+pub const EXIT_EVENT: &str = "anvil://meeting-exit-requested";
+
 /// Where the transcription language is stored in `meeting_settings`.
 const LANGUAGE_KEY: &str = "transcription.language";
 
@@ -338,6 +342,16 @@ impl MeetingService {
             segments: segments.len() as i64,
             prompt: handoff::CHAT_PROMPT.to_string(),
         })
+    }
+
+    /// The recording in flight, if any: its id and state.
+    ///
+    /// The exit path asks this before closing a window or handing the app to an
+    /// installer. Both would otherwise discard a capture the user is relying on.
+    pub fn active_recording(&self) -> Option<(String, String)> {
+        let inner = self.inner.lock().ok()?;
+        let recorder = inner.recorder.as_ref()?;
+        Some((recorder.meeting_id().to_string(), recorder.snapshot().state))
     }
 
     /// The recording state, whether or not the page that started it is open.
@@ -673,6 +687,18 @@ impl MeetingService {
 
     /// Finish the recording and publish its audio.
     pub fn stop(&self, recording_id: &str) -> Result<Meeting> {
+        self.stop_inner(recording_id, true)
+    }
+
+    /// Finish the recording without starting a transcription.
+    ///
+    /// Used when the window is closing: queueing a 40-minute job on the way out
+    /// only leaves an `interrupted` row behind.
+    pub fn stop_for_exit(&self, recording_id: &str) -> Result<Meeting> {
+        self.stop_inner(recording_id, false)
+    }
+
+    fn stop_inner(&self, recording_id: &str, queue: bool) -> Result<Meeting> {
         let mut inner = self.lock()?;
         let recorder = match inner.recorder.take() {
             Some(recorder) => recorder,
@@ -701,7 +727,9 @@ impl MeetingService {
                 let meeting = store.meeting(&meeting_id)?;
                 // The lock is released first: `transcribe` takes it again.
                 drop(inner);
-                self.queue_when_ready(&meeting_id);
+                if queue {
+                    self.queue_when_ready(&meeting_id);
+                }
                 Ok(meeting)
             }
             Err(error) => {
@@ -1210,6 +1238,19 @@ mod tests {
             "zh",
             "the choice lives in the database, not in memory"
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_idle_service_has_nothing_to_protect_on_exit() {
+        // The close guard asks this before refusing a window close; an idle
+        // service must answer "nothing", or the app could never be closed.
+        let root = temp_root("exit-idle");
+        let service = MeetingService::new(root.clone());
+        assert!(service.active_recording().is_none());
+        // Asking for the guard must not open the database either: the exit path
+        // runs before any meeting command has been issued.
+        assert!(!root.join("meetings").exists());
         std::fs::remove_dir_all(&root).ok();
     }
 

@@ -126,6 +126,7 @@
     "allow-meeting-delete",
     "allow-meeting-import",
     "allow-meeting-cancel-import",
+    "allow-meeting-exit-choice",
     "allow-meeting-playback",
     "allow-meeting-transcript",
     "allow-meeting-language",

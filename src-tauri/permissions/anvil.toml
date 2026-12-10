@@ -586,6 +586,11 @@ description = "Allows stopping the import running in this process, leaving no ha
 commands.allow = ["meeting_cancel_import"]
 
 [[permission]]
+identifier = "allow-meeting-exit-choice"
+description = "Allows answering the recording-in-progress prompt on close: keep recording, or seal it and close."
+commands.allow = ["meeting_exit_choice"]
+
+[[permission]]
 identifier = "allow-meeting-playback"
 description = "Allows playing, pausing, seeking and stopping one meeting's own audio through the host."
 commands.allow = ["meeting_playback"]

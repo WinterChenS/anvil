@@ -915,6 +915,7 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-meeting-delete",
             "allow-meeting-import",
             "allow-meeting-cancel-import",
+            "allow-meeting-exit-choice",
             "allow-meeting-playback",
             "allow-meeting-transcript",
             "allow-meeting-language",

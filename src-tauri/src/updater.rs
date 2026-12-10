@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::UpdaterExt;
 
 /// Streamed while an update downloads and installs.
@@ -152,6 +152,16 @@ pub async fn app_update_check(app: AppHandle) -> Result<UpdateCheck, String> {
 /// one request.
 #[tauri::command]
 pub async fn app_update_install(app: AppHandle) -> Result<(), String> {
+    // The installer takes the process away. A capture in flight would end with
+    // a truncated file and no warning, so the user stops it first.
+    if let Some((_, state)) = app
+        .state::<crate::meetings::service::MeetingService>()
+        .active_recording()
+    {
+        return Err(format!(
+            "a meeting is being recorded ({state}); stop it before installing the update"
+        ));
+    }
     let (installable, reason) = self_install();
     if !installable {
         return Err(match reason.as_deref() {

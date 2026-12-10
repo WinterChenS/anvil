@@ -180,6 +180,37 @@ pub fn meeting_playback(
         .map_err(WireError::from)
 }
 
+/// Answer the "a recording is running" prompt the host raised on close.
+///
+/// `continue` leaves everything as it is; `stop` seals the recording and then
+/// closes the window. The window is closed here rather than by the page so the
+/// close cannot race the seal.
+#[tauri::command]
+pub fn meeting_exit_choice(
+    app: tauri::AppHandle,
+    service: State<'_, MeetingService>,
+    action: String,
+) -> Result<(), WireError> {
+    match action.as_str() {
+        "continue" => Ok(()),
+        "stop" => {
+            if let Some((recording_id, _)) = service.active_recording() {
+                service
+                    .stop_for_exit(&recording_id)
+                    .map_err(WireError::from)?;
+            }
+            if let Some(window) = tauri::Manager::get_webview_window(&app, "main") {
+                let _ = window.close();
+            }
+            Ok(())
+        }
+        other => Err(WireError::new(
+            model::codes::INVALID_AUDIO,
+            format!("unknown exit action '{other}'"),
+        )),
+    }
+}
+
 /// Stop the import that is running in this process.
 #[tauri::command]
 pub fn meeting_cancel_import(service: State<'_, MeetingService>) -> Result<(), WireError> {

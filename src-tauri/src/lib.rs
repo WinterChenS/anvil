@@ -179,6 +179,7 @@ pub const APP_COMMANDS: &[&str] = &[
     // host, so the page never hands over a path.
     "meeting_import",
     "meeting_cancel_import",
+    "meeting_exit_choice",
     "meeting_playback",
     "meeting_transcript",
     "meeting_language",

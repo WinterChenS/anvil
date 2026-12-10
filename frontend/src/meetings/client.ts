@@ -207,6 +207,19 @@ export interface TranscriptionEvent {
   version: number
 }
 
+/**
+ * Event the host emits when a window close would end a live recording.
+ *
+ * The host answers the close with `prevent_close()` and asks instead; the
+ * payload names the recording so the page knows what the question is about.
+ */
+export const MEETING_EXIT_EVENT = 'anvil://meeting-exit-requested'
+
+export interface MeetingExitRequest {
+  recordingId: string
+  state: string
+}
+
 export function hasMeetingHost(): boolean {
   return isTauriHost()
 }
@@ -342,6 +355,21 @@ export function onTranscription(
   handler: (event: TranscriptionEvent) => void,
 ): Promise<() => void> {
   return listenHost<TranscriptionEvent>(TRANSCRIPTION_EVENT, handler)
+}
+
+/** Subscribes to the close question. Resolves with an unsubscribe. */
+export function onMeetingExitRequest(
+  handler: (event: MeetingExitRequest) => void,
+): Promise<() => void> {
+  return listenHost<MeetingExitRequest>(MEETING_EXIT_EVENT, handler)
+}
+
+/**
+ * Answers the close question: `continue` leaves the recording running, `stop`
+ * ends and saves it before the host closes the window.
+ */
+export function meetingExitChoice(action: 'continue' | 'stop'): Promise<void> {
+  return invokeHost<void>('meeting_exit_choice', { action })
 }
 
 // ------------------------------------------------------------------ helpers
