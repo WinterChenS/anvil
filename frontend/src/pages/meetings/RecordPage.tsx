@@ -9,8 +9,8 @@
 // file is sealed. The card says so instead of pretending to stream, and flips to
 // the finished meeting's transcript as soon as the host publishes it.
 
-import { useCallback, useEffect, useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
+import { Link } from 'react-router-dom'
 import { useI18n } from '../../i18n/LanguageProvider'
 import Icon from '../../shell/Icon'
 import {
@@ -38,7 +38,6 @@ type Mode = 'dual' | 'mic'
 
 export default function RecordPage() {
   const { t } = useI18n()
-  const navigate = useNavigate()
   const host = hasMeetingHost()
   const recording = useRecording()
 
@@ -52,6 +51,16 @@ export default function RecordPage() {
   const [failure, setFailure] = useState<string | null>(null)
   const [finished, setFinished] = useState<MeetingDetail | null>(null)
   const [transcript, setTranscript] = useState<TranscriptView | null>(null)
+  const [panel, setPanel] = useState(false)
+
+  useEffect(() => {
+    if (!panel) return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setPanel(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [panel])
 
   const active = recording.active
   const paused = recording.snapshot.state === 'paused'
@@ -128,14 +137,6 @@ export default function RecordPage() {
   }
 
   const state = recording.snapshot.state
-  const headline = active
-    ? paused
-      ? t('meetings.state.paused')
-      : t('meetings.state.recording')
-    : finished
-      ? t('meetings.job.running')
-      : t('meetings.state.idle')
-
   return (
     <div className="mtg-page mtg-record">
       <header className="mtg-head">
@@ -144,6 +145,10 @@ export default function RecordPage() {
           <p className="mtg-sub">{t('meetings.recordIntro')}</p>
         </div>
         <div className="mtg-head-actions">
+          <Link className="mtg-btn mtg-btn-quiet" to="/settings#meeting">
+            <Icon name="settings" size={14} />
+            {t('meetings.settingsLink')}
+          </Link>
           <Link className="mtg-btn" to="/meetings/history">
             <Icon name="clock" size={14} />
             {t('meetings.history')}
@@ -163,16 +168,21 @@ export default function RecordPage() {
         </p>
       )}
 
-      <section className="mtg-section mtg-live-card" aria-labelledby="mtg-live-title">
-        <header className="mtg-live-head">
+      <section className="mtg-stage-card" aria-labelledby="mtg-live-title">
+        <header className="mtg-stage-head">
           <div>
             <h2 id="mtg-live-title">{t('meetings.transcript')}</h2>
-            <p>{t('meetings.transcriptIntro')}</p>
+            <p>{t('meetings.transcriptByTime')}</p>
           </div>
-          <div className="mtg-live-meta">
-            <span className={`mtg-badge${active ? ' mtg-badge-live' : ''}`} role="status">
-              {active && <span className="mtg-dot" aria-hidden="true" />}
-              {headline}
+          <div className="mtg-stage-meta">
+            <span className="mtg-stage-status" role="status">
+              {active
+                ? paused
+                  ? t('meetings.state.paused')
+                  : t('meetings.state.recording')
+                : finished
+                  ? t('meetings.job.running')
+                  : t('meetings.tstate.idle')}
             </span>
             <span className="mtg-clock" aria-live="off">
               <Icon name="clock" size={14} />
@@ -181,7 +191,7 @@ export default function RecordPage() {
           </div>
         </header>
 
-        <div className="mtg-live-body">
+        <div className="mtg-stage-body" tabIndex={0}>
           {transcript && transcript.segments.length > 0 ? (
             <ol className="mtg-segments">
               {transcript.segments.slice(0, 8).map((segment) => (
@@ -194,106 +204,148 @@ export default function RecordPage() {
               ))}
             </ol>
           ) : (
-            <div className="mtg-live-empty">
+            <div className="mtg-stage-empty">
               <span className="mtg-empty-tile" aria-hidden="true">
-                <Icon name="mic" size={20} />
+                <Icon name="mic" size={22} />
               </span>
               <strong>
-                {active ? t('meetings.liveRecording') : finished ? t('meetings.liveTranscribing') : t('meetings.liveIdle')}
+                {active
+                  ? t('meetings.liveRecording')
+                  : finished
+                    ? t('meetings.liveTranscribing')
+                    : t('meetings.liveIdle')}
               </strong>
-              <p>{active || finished ? t('meetings.livePending') : t('meetings.liveIdleInfo')}</p>
+              <p>
+                {active || finished
+                  ? t('meetings.livePending')
+                  : t('meetings.transcriptEmptyInfo')}
+              </p>
             </div>
           )}
         </div>
 
-        <div className="mtg-console" data-state={state}>
-          <div className="mtg-console-side">
-            {/* Device pickers as chips: the native menu is still there (and
-                still keyboard- and screen-reader-friendly), but the closed
-                control looks like part of the console instead of a form. */}
-            <div className="mtg-device">
-              <span className="mtg-device-label" id="mtg-input-label">
-                {t('meetings.input')}
-              </span>
-              <div className="mtg-chip-select">
-                <Icon name="mic" size={13} />
-                <select
-                  id="mtg-input"
-                  value={inputDevice}
-                  onChange={(event) => setInputDevice(event.target.value)}
-                  disabled={active}
-                  aria-labelledby="mtg-input-label"
-                >
-                  <option value="">{t('meetings.deviceDefault')}</option>
-                  {inputs.map((device) => (
-                    <option key={device.id} value={device.id}>
-                      {device.name}
-                    </option>
-                  ))}
-                </select>
-                <Icon name="chevron" size={11} />
-              </div>
-            </div>
-
-            {canDual && mode === 'dual' && (
-              <div className="mtg-device">
-                <span className="mtg-device-label" id="mtg-output-label">
-                  {t('meetings.output')}
-                </span>
-                <div className="mtg-chip-select">
-                  <Icon name="globe" size={13} />
-                  <select
-                    id="mtg-output"
-                    value={outputDevice}
-                    onChange={(event) => setOutputDevice(event.target.value)}
-                    disabled={active}
-                    aria-labelledby="mtg-output-label"
-                  >
-                    <option value="">{t('meetings.deviceDefault')}</option>
-                    {outputs.map((device) => (
-                      <option key={device.id} value={device.id}>
-                        {device.name}
-                      </option>
-                    ))}
-                  </select>
-                  <Icon name="chevron" size={11} />
-                </div>
-              </div>
-            )}
-
-            {canDual && (
-              <div className="mtg-device">
-                <span className="mtg-device-label">{t('meetings.mode')}</span>
-                <div className="mtg-seg" role="group" aria-label={t('meetings.mode')}>
-                  <button
-                    type="button"
-                    data-active={mode === 'dual'}
-                    onClick={() => setMode('dual')}
-                    disabled={active}
-                    aria-pressed={mode === 'dual'}
-                  >
-                    {t('meetings.mode.dual')}
-                  </button>
-                  <button
-                    type="button"
-                    data-active={mode === 'mic'}
-                    onClick={() => setMode('mic')}
-                    disabled={active}
-                    aria-pressed={mode === 'mic'}
-                  >
-                    {t('meetings.mode.mic')}
-                  </button>
-                </div>
-              </div>
-            )}
-
-            <span className="mtg-console-note">
-              {t('meetings.languageEffective', { language: language?.effective ?? 'auto' })}
-            </span>
+        {/* The console is the card's floor. Everything that shapes the capture
+            lives in the orb's own popover, so the stage itself carries one
+            button and the state it is in. */}
+        <footer className="mtg-stage" data-state={state}>
+          <div className="mtg-stage-left">
+            <button
+              type="button"
+              className="mtg-text-btn"
+              onClick={() => void showMeetingOverlay().catch(() => {})}
+              disabled={!host}
+            >
+              <Icon name="external" size={14} />
+              {t('meetings.desktopOverlay')}
+            </button>
           </div>
 
-          <div className="mtg-recorder">
+          <div className="mtg-stage-center">
             <div className="mtg-orb">
+              <StageWave level={recording.snapshot.micLevel} active={active && !paused} />
+              <button
+                type="button"
+                className="mtg-orb-gear"
+                aria-label={t('meetings.audioSettings')}
+                title={t('meetings.audioSettings')}
+                aria-expanded={panel}
+                onClick={() => setPanel((open) => !open)}
+                data-open={panel}
+              >
+                <Icon name="settings" size={16} />
+              </button>
+              {panel && (
+                <>
+                  <button
+                    type="button"
+                    className="mtg-panel-scrim"
+                    aria-label={t('meetings.closePanel')}
+                    onClick={() => setPanel(false)}
+                  />
+                  <section className="mtg-audio-panel" aria-label={t('meetings.audioSettings')}>
+                    <header>
+                      <h3>{t('meetings.audioSettings')}</h3>
+                      <span>{mode === 'dual' && canDual ? t('meetings.mode.dual') : t('meetings.mode.mic')}</span>
+                    </header>
+
+                    {canDual && (
+                      <div className="mtg-panel-field">
+                        <span id="mtg-mode-label">{t('meetings.mode')}</span>
+                        <div className="mtg-seg" role="group" aria-labelledby="mtg-mode-label">
+                          <button
+                            type="button"
+                            data-active={mode === 'dual'}
+                            onClick={() => setMode('dual')}
+                            disabled={active}
+                            aria-pressed={mode === 'dual'}
+                          >
+                            {t('meetings.mode.dual')}
+                          </button>
+                          <button
+                            type="button"
+                            data-active={mode === 'mic'}
+                            onClick={() => setMode('mic')}
+                            disabled={active}
+                            aria-pressed={mode === 'mic'}
+                          >
+                            {t('meetings.mode.mic')}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <label className="mtg-panel-field" htmlFor="mtg-input">
+                      <span>{t('meetings.input')}</span>
+                      <div className="mtg-chip-select">
+                        <Icon name="mic" size={13} />
+                        <select
+                          id="mtg-input"
+                          value={inputDevice}
+                          onChange={(event) => setInputDevice(event.target.value)}
+                          disabled={active}
+                        >
+                          <option value="">{t('meetings.deviceDefault')}</option>
+                          {inputs.map((device) => (
+                            <option key={device.id} value={device.id}>
+                              {device.name}
+                            </option>
+                          ))}
+                        </select>
+                        <Icon name="chevron" size={11} />
+                      </div>
+                    </label>
+
+                    {canDual && mode === 'dual' && (
+                      <label className="mtg-panel-field" htmlFor="mtg-output">
+                        <span>{t('meetings.output')}</span>
+                        <div className="mtg-chip-select">
+                          <Icon name="globe" size={13} />
+                          <select
+                            id="mtg-output"
+                            value={outputDevice}
+                            onChange={(event) => setOutputDevice(event.target.value)}
+                            disabled={active}
+                          >
+                            <option value="">{t('meetings.deviceDefault')}</option>
+                            {outputs.map((device) => (
+                              <option key={device.id} value={device.id}>
+                                {device.name}
+                              </option>
+                            ))}
+                          </select>
+                          <Icon name="chevron" size={11} />
+                        </div>
+                      </label>
+                    )}
+
+                    <div className="mtg-panel-meta">
+                      <span>{t('meetings.language')}</span>
+                      <span>{language?.effective ?? 'auto'}</span>
+                    </div>
+                  </section>
+                </>
+              )}
+
               {active ? (
                 <button
                   type="button"
@@ -318,56 +370,86 @@ export default function RecordPage() {
                 </button>
               )}
             </div>
-            <span className="mtg-recorder-label">
+
+            <span className="mtg-stage-label">
+              {active ? (paused ? t('meetings.resume') : t('meetings.pause')) : t('meetings.start')}
+            </span>
+            <span className="mtg-stage-state">
+              <i aria-hidden="true" />
               {active
                 ? paused
-                  ? t('meetings.resume')
-                  : t('meetings.pause')
-                : t('meetings.start')}
-            </span>
-            <span className="mtg-recorder-state">
-              <i aria-hidden="true" />
-              {active ? (paused ? t('meetings.state.paused') : t('meetings.state.recording')) : t('meetings.state.idle')}
+                  ? t('meetings.state.paused')
+                  : t('meetings.state.recording')
+                : t('meetings.state.idle')}
             </span>
           </div>
 
-          <div className="mtg-console-actions">
-            <button
-              type="button"
-              className="mtg-btn mtg-btn-quiet"
-              onClick={() => void showMeetingOverlay().catch(() => {})}
-              disabled={!host}
-            >
-              <Icon name="external" size={14} />
-              {t('meetings.desktopOverlay')}
-            </button>
+          <div className="mtg-stage-actions">
             {active ? (
               <button
                 type="button"
-                className="mtg-btn mtg-btn-danger"
+                className="mtg-btn mtg-btn-danger mtg-btn-pill"
                 onClick={() => void stop()}
                 disabled={recording.busy}
               >
                 <Icon name="stop" size={14} />
                 {t('meetings.stopSave')}
               </button>
-            ) : (
-              <button
-                type="button"
-                className="mtg-btn"
-                onClick={() => navigate('/meetings/history')}
-              >
-                {t('meetings.openHistory')}
-              </button>
-            )}
+            ) : null}
           </div>
-        </div>
+        </footer>
       </section>
 
       <p className="mtg-footnote">
         <Icon name="shield" size={15} />
         {t('meetings.consentNote')}
       </p>
+    </div>
+  )
+}
+
+/** The ring of bars around the record button.
+ *
+ *  One bar per nine degrees, taller and more opaque the louder the microphone
+ *  is — a level meter, not an animation to look at. It is driven outside React
+ *  because it repaints every frame, and a re-render per frame would cost more
+ *  than the drawing. Attack is instant and release is slow, which is what makes
+ *  speech read as speech rather than as flicker. */
+const WAVE_BARS = 40
+
+function StageWave({ level, active }: { level: number; active: boolean }) {
+  const host = useRef<HTMLDivElement | null>(null)
+  const peak = useRef(0)
+  const loudness = useRef(level)
+  loudness.current = level
+
+  useEffect(() => {
+    const bars = host.current?.children
+    if (!bars || bars.length === 0) return
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
+    let frame = 0
+    const draw = (now: number) => {
+      const target = active && !reduced ? Math.min(1, loudness.current * 1.6) : 0
+      peak.current = target > peak.current ? target : peak.current * 0.9
+      const value = peak.current
+      for (let index = 0; index < bars.length; index += 1) {
+        const angle = (index * Math.PI * 2) / bars.length
+        const ripple = 0.18 + 0.82 * Math.sin(angle * 3 + now / 260) ** 2
+        const bar = bars[index] as HTMLElement
+        bar.style.setProperty('--bar', (0.16 + 0.84 * value * ripple).toFixed(3))
+        bar.style.setProperty('--bar-opacity', (0.48 + 0.52 * value * ripple).toFixed(3))
+      }
+      frame = requestAnimationFrame(draw)
+    }
+    frame = requestAnimationFrame(draw)
+    return () => cancelAnimationFrame(frame)
+  }, [active])
+
+  return (
+    <div className="mtg-wave" ref={host} aria-hidden="true">
+      {Array.from({ length: WAVE_BARS }, (_, index) => (
+        <i key={index} style={{ '--angle': `${(index * 360) / WAVE_BARS}deg` } as CSSProperties} />
+      ))}
     </div>
   )
 }

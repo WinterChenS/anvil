@@ -212,7 +212,7 @@ describe('the archive', () => {
     renderAt('/meetings/history')
     await screen.findByText('产品周会')
     await userEvent.click(screen.getByRole('link', { name: /新录制/ }))
-    expect(await screen.findByRole('button', { name: '开始录音' })).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: '开始录制' })).toBeInTheDocument()
   })
 })
 
@@ -221,7 +221,7 @@ describe('the recorder', () => {
     const calls = installHost()
     renderAt('/meetings')
 
-    await userEvent.click(await screen.findByRole('button', { name: '开始录音' }))
+    await userEvent.click(await screen.findByRole('button', { name: '开始录制' }))
     const start = calls.find((call) => call.command === 'meeting_start')
     expect(start).toBeDefined()
     const request = (start?.args as { request?: Record<string, unknown> })?.request
@@ -233,10 +233,13 @@ describe('the recorder', () => {
     const calls = installHost()
     renderAt('/meetings')
 
+    // The pickers live in the orb's audio panel now: open it the way a person
+    // would, then choose.
+    await userEvent.click(await screen.findByRole('button', { name: '音频设置' }))
     const input = await screen.findByRole('combobox', { name: '输入设备' })
     await waitFor(() => expect(within(input).getByRole('option', { name: 'USB 麦克风' })).toBeInTheDocument())
     await userEvent.selectOptions(input, 'in-2')
-    await userEvent.click(screen.getByRole('button', { name: '开始录音' }))
+    await userEvent.click(screen.getByRole('button', { name: '开始录制' }))
 
     const start = calls.find((call) => call.command === 'meeting_start')
     const request = (start?.args as { request?: Record<string, unknown> })?.request
@@ -247,7 +250,7 @@ describe('the recorder', () => {
     const calls = installHost({ canCaptureSystem: false })
     renderAt('/meetings')
 
-    await userEvent.click(await screen.findByRole('button', { name: '开始录音' }))
+    await userEvent.click(await screen.findByRole('button', { name: '开始录制' }))
     const start = calls.find((call) => call.command === 'meeting_start')
     expect((start?.args as { request?: Record<string, unknown> })?.request?.mode).toBe('mic')
     // The output picker is not offered at all: it could not do anything.
@@ -258,7 +261,27 @@ describe('the recorder', () => {
     installHost({ devices: new Error('boom') })
     renderAt('/meetings')
     // The page still offers recording on the host's defaults.
-    expect(await screen.findByRole('button', { name: '开始录音' })).toBeEnabled()
+    expect(await screen.findByRole('button', { name: '开始录制' })).toBeEnabled()
+  })
+})
+
+describe('the audio settings panel', () => {
+  // The design moved configuration off the console and into the orb's popover.
+  // The stage carries state; the panel carries the devices.
+  it('opens from the orb, holds the devices, and closes on Escape', async () => {
+    installHost()
+    renderAt('/meetings')
+
+    const gear = await screen.findByRole('button', { name: '音频设置' })
+    expect(screen.queryByRole('combobox', { name: '输入设备' })).toBeNull()
+
+    await userEvent.click(gear)
+    expect(await screen.findByRole('combobox', { name: '输入设备' })).toBeInTheDocument()
+    expect(screen.getByRole('combobox', { name: '输出设备' })).toBeInTheDocument()
+    expect(screen.getByText('转写语言')).toBeInTheDocument()
+
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('combobox', { name: '输入设备' })).toBeNull())
   })
 })
 
