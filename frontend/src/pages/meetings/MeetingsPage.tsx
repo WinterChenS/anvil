@@ -173,15 +173,11 @@ export default function MeetingsPage() {
             className="mtg-btn"
             onClick={() => void importFile()}
             disabled={!host || importing}
+            aria-busy={importing}
           >
-            <Icon name="upload" size={14} />
+            {importing ? <span className="mtg-spinner" aria-hidden="true" /> : <Icon name="upload" size={14} />}
             {importing ? t('meetings.importing') : t('meetings.import')}
           </button>
-          {importing && (
-            <button type="button" className="mtg-btn" onClick={() => void cancelImport()}>
-              {t('meetings.cancel')}
-            </button>
-          )}
           <Link className="mtg-btn mtg-btn-primary" to="/meetings">
             <Icon name="mic" size={14} />
             {t('meetings.newRecord')}
@@ -194,6 +190,25 @@ export default function MeetingsPage() {
         <p className="mtg-note mtg-note-error" role="alert">
           {errorText(t, failure)}
         </p>
+      )}
+
+      {/* Import is one long call: the picker, then a decode and a copy that can
+          take a while on a long recording. It has no percentage to report, so it
+          reports that it is working, and offers the one useful action. */}
+      {importing && (
+        <div className="mtg-importing" role="status" aria-live="polite">
+          <span className="mtg-spinner" aria-hidden="true" />
+          <div className="mtg-importing-copy">
+            <strong>{t('meetings.importing')}</strong>
+            <span>{t('meetings.importingHint')}</span>
+          </div>
+          <span className="mtg-importing-bar" aria-hidden="true">
+            <i />
+          </span>
+          <button type="button" className="mtg-btn mtg-btn-quiet" onClick={() => void cancelImport()}>
+            {t('meetings.cancel')}
+          </button>
+        </div>
       )}
 
       <section className="mtg-section">

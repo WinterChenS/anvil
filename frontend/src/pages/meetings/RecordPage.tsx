@@ -208,58 +208,85 @@ export default function RecordPage() {
 
         <div className="mtg-console" data-state={state}>
           <div className="mtg-console-side">
-            <label className="mtg-console-field" htmlFor="mtg-input">
-              <Icon name="mic" size={14} />
-              <select
-                id="mtg-input"
-                className="mtg-select"
-                value={inputDevice}
-                onChange={(event) => setInputDevice(event.target.value)}
-                disabled={active}
-                aria-label={t('meetings.input')}
-              >
-                <option value="">{t('meetings.deviceDefault')}</option>
-                {inputs.map((device) => (
-                  <option key={device.id} value={device.id}>
-                    {device.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="mtg-console-field" htmlFor="mtg-mode">
-              <Icon name="layers" size={14} />
-              <select
-                id="mtg-mode"
-                className="mtg-select"
-                value={mode}
-                onChange={(event) => setMode(event.target.value === 'mic' ? 'mic' : 'dual')}
-                disabled={active}
-                aria-label={t('meetings.mode')}
-              >
-                {canDual && <option value="dual">{t('meetings.mode.dual')}</option>}
-                <option value="mic">{t('meetings.mode.mic')}</option>
-              </select>
-            </label>
-            {canDual && mode === 'dual' && (
-              <label className="mtg-console-field" htmlFor="mtg-output">
-                <Icon name="globe" size={14} />
+            {/* Device pickers as chips: the native menu is still there (and
+                still keyboard- and screen-reader-friendly), but the closed
+                control looks like part of the console instead of a form. */}
+            <div className="mtg-device">
+              <span className="mtg-device-label" id="mtg-input-label">
+                {t('meetings.input')}
+              </span>
+              <div className="mtg-chip-select">
+                <Icon name="mic" size={13} />
                 <select
-                  id="mtg-output"
-                  className="mtg-select"
-                  value={outputDevice}
-                  onChange={(event) => setOutputDevice(event.target.value)}
+                  id="mtg-input"
+                  value={inputDevice}
+                  onChange={(event) => setInputDevice(event.target.value)}
                   disabled={active}
-                  aria-label={t('meetings.output')}
+                  aria-labelledby="mtg-input-label"
                 >
                   <option value="">{t('meetings.deviceDefault')}</option>
-                  {outputs.map((device) => (
+                  {inputs.map((device) => (
                     <option key={device.id} value={device.id}>
                       {device.name}
                     </option>
                   ))}
                 </select>
-              </label>
+                <Icon name="chevron" size={11} />
+              </div>
+            </div>
+
+            {canDual && mode === 'dual' && (
+              <div className="mtg-device">
+                <span className="mtg-device-label" id="mtg-output-label">
+                  {t('meetings.output')}
+                </span>
+                <div className="mtg-chip-select">
+                  <Icon name="globe" size={13} />
+                  <select
+                    id="mtg-output"
+                    value={outputDevice}
+                    onChange={(event) => setOutputDevice(event.target.value)}
+                    disabled={active}
+                    aria-labelledby="mtg-output-label"
+                  >
+                    <option value="">{t('meetings.deviceDefault')}</option>
+                    {outputs.map((device) => (
+                      <option key={device.id} value={device.id}>
+                        {device.name}
+                      </option>
+                    ))}
+                  </select>
+                  <Icon name="chevron" size={11} />
+                </div>
+              </div>
             )}
+
+            {canDual && (
+              <div className="mtg-device">
+                <span className="mtg-device-label">{t('meetings.mode')}</span>
+                <div className="mtg-seg" role="group" aria-label={t('meetings.mode')}>
+                  <button
+                    type="button"
+                    data-active={mode === 'dual'}
+                    onClick={() => setMode('dual')}
+                    disabled={active}
+                    aria-pressed={mode === 'dual'}
+                  >
+                    {t('meetings.mode.dual')}
+                  </button>
+                  <button
+                    type="button"
+                    data-active={mode === 'mic'}
+                    onClick={() => setMode('mic')}
+                    disabled={active}
+                    aria-pressed={mode === 'mic'}
+                  >
+                    {t('meetings.mode.mic')}
+                  </button>
+                </div>
+              </div>
+            )}
+
             <span className="mtg-console-note">
               {t('meetings.languageEffective', { language: language?.effective ?? 'auto' })}
             </span>
