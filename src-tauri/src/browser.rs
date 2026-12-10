@@ -310,6 +310,15 @@ fn macos_place(
                     size: NSSize::new(w, h),
                 };
                 let frame: NSRect = msg_send![sup, convertRect: wanted, fromView: main];
+                // AppKit moves a child view on its own when its autoresizing
+                // mask allows it: the host log shows the pane at y=391 one beat
+                // after asking for 156, corrected only by the watchdog 1.5 s
+                // later. The mask is cleared once when the view pair is
+                // captured; a relayout can put it back, so it is cleared again
+                // right before every placement — an idempotent write, and the
+                // only thing that keeps AppKit from moving the page under the
+                // reader's cursor.
+                let _: () = msg_send![child, setAutoresizingMask: 0usize];
                 let _: () = msg_send![child, setFrame: frame];
                 // Raise: a theme switch or wry relayout can bury the child
                 // under the app's own webview, which reads as a blank pane. Only
