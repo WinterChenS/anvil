@@ -612,7 +612,21 @@ impl Browser {
 
     /// Move the pane. A closed pane is parked off-screen rather than destroyed:
     /// coming back should not reload the page the agent was in the middle of.
-    pub fn set_bounds(&self, app: &AppHandle, x: f64, y: f64, w: f64, h: f64) -> Result<(), String> {
+    /// Move the pane to a reported rect.
+    ///
+    /// `Ok(true)` means the view was actually placed: the rect was new, or the
+    /// previous placement failed and this one retried. `Ok(false)` is a report
+    /// that asked for where the view already is — placing again would only make
+    /// it lay itself out a second time (a flicker, and on macOS a frame change
+    /// under a focused page, which is exactly what an open IME does not want).
+    pub fn set_bounds(
+        &self,
+        app: &AppHandle,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    ) -> Result<bool, String> {
         let real = w > 1.0 && h > 1.0;
         let mut slot = self
             .webview
@@ -628,7 +642,7 @@ impl Browser {
                 // Same place, same size. Placing a webview makes it lay itself out
                 // again, and a repeated placement is a visible flicker with nothing
                 // to show for it.
-                return Ok(());
+                return Ok(false);
             }
             return match self.apply_place(app, x, y, w, h) {
                 Ok(_) => {
@@ -637,7 +651,7 @@ impl Browser {
                         .lock()
                         .map_err(|_| "browser bounds".to_string())? = (x, y, w, h);
                     self.placements.fetch_add(1, Ordering::Relaxed);
-                    Ok(())
+                    Ok(true)
                 }
                 Err(error) => {
                     // A failed placement must not be remembered. The pane keeps
@@ -667,9 +681,9 @@ impl Browser {
                 .map_err(|_| "browser pending".to_string())?
                 .take()
         {
-            return self.spawn(app, &url, &mut slot);
+            return self.spawn(app, &url, &mut slot).map(|()| true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Place the view at the last reported rect again, ignoring the "same
@@ -1538,12 +1552,16 @@ pub async fn browser_bounds(
     }
     // macOS repositions child views on its own while the window resizes, and it
     // does so after this call — see `settle_later`. The placement below is the
-    // one that survives; this one keeps the pane following during a drag.
+    // one that survives; this one keeps the pane following during a drag. Only a
+    // placement that actually moved the view needs it: a no-op report must not
+    // schedule a second frame change under the page the reader is typing in.
     #[cfg(target_os = "macos")]
-    settle_later(&app);
+    if matches!(&placed, Ok(true)) {
+        settle_later(&app);
+    }
     #[cfg(not(target_os = "macos"))]
     let _ = &app;
-    placed
+    placed.map(|_| ())
 }
 
 #[tauri::command]
