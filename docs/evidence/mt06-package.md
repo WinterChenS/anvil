@@ -85,7 +85,7 @@ whisper.cpp 是 C++，在本机 windows-gnu 工具链下编译后，`anvil.exe` 
 产物校验：
 
 ```text
-dd2c0ba6414988d63472d66fe3b33297c9e22483a9d198d5a44883bbd5c20f1f  Anvil_0.1.40_x64-setup.exe
+e1d1079a17e22540481f5120567e9240b494a25dbbfeb806d084934b4013bd63  Anvil_0.1.40_x64-setup.exe
 ```
 
 （`dd2c0ba6…` 是会议页视觉重做后的包。更早的 `aba77716…` 功能正确但界面是线框风格；
