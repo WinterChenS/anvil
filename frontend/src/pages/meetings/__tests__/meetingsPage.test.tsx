@@ -1,9 +1,10 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it } from 'vitest'
 import { AppRoutes } from '../../../App'
 import type { TauriInternals } from '../../../host/tauri'
+import { downloadPercent } from '../MeetingsPage'
 
 interface Call {
   command: string
@@ -180,6 +181,220 @@ describe('the meetings screen', () => {
     await waitFor(() => {
       const start = calls.find((call) => call.command === 'meeting_start')
       expect((start?.args as { request?: Record<string, unknown> })?.request?.mode).toBe('mic')
+    })
+  })
+})
+
+/** The model as the host reports it once nothing is left to download. */
+const MODEL_READY = {
+  id: 'whisper-small-q8_0',
+  file: 'ggml-small-q8_0.bin',
+  label: 'Whisper small',
+  license: 'MIT',
+  bytes: 264_464_607,
+  bytesOnDisk: 264_464_607,
+  installed: true,
+  downloading: false,
+  error: null,
+}
+
+type Answer = unknown | ((args: Record<string, unknown> | undefined) => unknown)
+
+/** A host whose answers a test can replace one command at a time. */
+function installAnswers(overrides: Record<string, Answer>): Call[] {
+  const calls: Call[] = []
+  const base: Record<string, Answer> = {
+    meeting_list: { items: [recorded, imported], total: 2 },
+    meeting_model_status: MODEL_READY,
+    meeting_language: { setting: 'system', effective: 'zh', system: 'zh-CN' },
+    meeting_capabilities: {
+      platform: 'windows',
+      canCaptureSystem: true,
+      canCaptureMicrophone: true,
+      canTranscribe: true,
+    },
+    meeting_devices: [],
+    meeting_recording_snapshot: idle,
+    meeting_start: idle,
+  }
+  const internals = {
+    invoke: async (command: string, args?: Record<string, unknown>) => {
+      calls.push({ command, args })
+      const answer = command in overrides ? overrides[command] : base[command]
+      return typeof answer === 'function'
+        ? (answer as (value: Record<string, unknown> | undefined) => unknown)(args)
+        : answer
+    },
+  }
+  ;(window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__ =
+    internals as unknown as TauriInternals
+  return calls
+}
+
+const DEVICES = [
+  { id: 'in-1', name: '内置麦克风', kind: 'input', isDefault: true },
+  { id: 'in-2', name: 'USB 麦克风', kind: 'input', isDefault: false },
+  { id: 'out-1', name: '扬声器', kind: 'output', isDefault: true },
+]
+
+describe('choosing a device before a recording', () => {
+  it('offers the host devices, pre-selecting its defaults, and starts with the chosen input', async () => {
+    const calls = installAnswers({ meeting_devices: DEVICES })
+    renderAt('/meetings')
+    await screen.findByText('产品周会')
+
+    await userEvent.click(screen.getByRole('button', { name: '录音设备' }))
+
+    const input = screen.getByLabelText('输入设备') as HTMLSelectElement
+    expect(within(input).getByRole('option', { name: '内置麦克风' })).toBeInTheDocument()
+    expect(within(input).getByRole('option', { name: 'USB 麦克风' })).toBeInTheDocument()
+    // The host's default is where an untouched panel starts.
+    expect(input.value).toBe('in-1')
+    const output = screen.getByLabelText('输出设备') as HTMLSelectElement
+    expect(within(output).getByRole('option', { name: '扬声器' })).toBeInTheDocument()
+    expect(output.value).toBe('out-1')
+
+    await userEvent.selectOptions(input, 'in-2')
+    await userEvent.click(screen.getByRole('button', { name: '开始录音' }))
+
+    await waitFor(() => {
+      const start = calls.find((call) => call.command === 'meeting_start')
+      expect(start).toBeDefined()
+    })
+    const start = calls.find((call) => call.command === 'meeting_start')
+    const request = (start?.args as { request?: Record<string, unknown> })?.request
+    expect(request?.mode).toBe('dual')
+    expect(request?.inputDevice).toBe('in-2')
+    expect(request?.outputDevice).toBe('out-1')
+  })
+
+  it('never offers the dual mode where the host cannot capture the system track', async () => {
+    const calls = installAnswers({
+      meeting_capabilities: {
+        platform: 'linux',
+        canCaptureSystem: false,
+        canCaptureMicrophone: true,
+        canTranscribe: true,
+      },
+    })
+    renderAt('/meetings')
+    await screen.findByText('产品周会')
+
+    await userEvent.click(screen.getByRole('button', { name: '录音设备' }))
+    const mode = screen.getByLabelText('录音模式')
+    expect(within(mode).queryByRole('option', { name: '麦克风＋系统声音' })).not.toBeInTheDocument()
+    expect(within(mode).getByRole('option', { name: '仅麦克风' })).toBeInTheDocument()
+    // The output picker belongs to the mode that needs it.
+    expect(screen.queryByLabelText('输出设备')).not.toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: '开始录音' }))
+    await waitFor(() => {
+      const start = calls.find((call) => call.command === 'meeting_start')
+      expect((start?.args as { request?: Record<string, unknown> })?.request?.mode).toBe('mic')
+    })
+    const start = calls.find((call) => call.command === 'meeting_start')
+    const request = (start?.args as { request?: Record<string, unknown> })?.request
+    // Nothing is asked of the device the mode does not use.
+    expect(request?.outputDevice).toBeUndefined()
+  })
+
+  it('reports a device list it could not read, and still starts on the host defaults', async () => {
+    const calls = installAnswers({
+      meeting_devices: () => {
+        throw { code: 'device_unavailable', message: 'no device enumeration' }
+      },
+    })
+    renderAt('/meetings')
+    await screen.findByText('产品周会')
+
+    await userEvent.click(screen.getByRole('button', { name: '录音设备' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('音频设备不可用，请检查连接。')
+
+    await userEvent.click(screen.getByRole('button', { name: '开始录音' }))
+    await waitFor(() => {
+      expect(calls.some((call) => call.command === 'meeting_start')).toBe(true)
+    })
+    const start = calls.find((call) => call.command === 'meeting_start')
+    const request = (start?.args as { request?: Record<string, unknown> })?.request
+    expect(request?.mode).toBe('dual')
+    expect(request?.inputDevice).toBeUndefined()
+  })
+})
+
+describe('deleting a meeting', () => {
+  it('asks first, and takes the row away only once the dialog is confirmed', async () => {
+    const calls = installAnswers({})
+    renderAt('/meetings')
+    await screen.findByText('产品周会')
+
+    await userEvent.click(screen.getByRole('button', { name: '删除会议 产品周会' }))
+    const dialog = await screen.findByRole('dialog', { name: '删除会议 产品周会' })
+    expect(dialog).toHaveTextContent('删除后本场录音、转写版本和会议文件都会移除')
+    // Nothing has been asked of the host yet.
+    expect(calls.some((call) => call.command === 'meeting_delete')).toBe(false)
+    // The safe answer is where the keyboard is.
+    expect(within(dialog).getByRole('button', { name: '取消' })).toHaveFocus()
+
+    await userEvent.click(within(dialog).getByRole('button', { name: '取消' }))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(calls.some((call) => call.command === 'meeting_delete')).toBe(false)
+
+    const listed = calls.filter((call) => call.command === 'meeting_list').length
+    await userEvent.click(screen.getByRole('button', { name: '删除会议 产品周会' }))
+    await userEvent.click(
+      within(await screen.findByRole('dialog')).getByRole('button', { name: '删除' }),
+    )
+
+    await waitFor(() => {
+      expect(calls.filter((call) => call.command === 'meeting_delete')).toHaveLength(1)
+      expect(calls.filter((call) => call.command === 'meeting_list').length).toBeGreaterThan(listed)
+    })
+  })
+})
+
+describe('the model download', () => {
+  it('floors the percentage and keeps it inside 0–100', () => {
+    expect(downloadPercent({ ...MODEL_READY, installed: false, bytes: 1000, bytesOnDisk: 999 })).toBe(99)
+    expect(downloadPercent({ ...MODEL_READY, installed: false, bytes: 1000, bytesOnDisk: 0 })).toBe(0)
+    expect(downloadPercent({ ...MODEL_READY, installed: false, bytes: 1000, bytesOnDisk: 2000 })).toBe(100)
+    // A host that has not said how big the file is cannot be turned into a bar.
+    expect(downloadPercent({ ...MODEL_READY, installed: false, bytes: 0, bytesOnDisk: 0 })).toBe(0)
+  })
+
+  it('shows how far it got, and cancels on request', async () => {
+    const calls = installAnswers({
+      meeting_model_status: { ...MODEL_READY, installed: false, downloading: true, bytesOnDisk: 132_232_304 },
+      meeting_model_cancel: { ...MODEL_READY, installed: false, downloading: false, bytesOnDisk: 132_232_304 },
+    })
+    renderAt('/meetings')
+
+    const bar = await screen.findByRole('progressbar')
+    expect(bar).toHaveAttribute('aria-valuenow', '50')
+    expect(screen.getByText('50% · 252 MB')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: '取消下载' }))
+    await waitFor(() => {
+      expect(calls.some((call) => call.command === 'meeting_model_cancel')).toBe(true)
+    })
+  })
+})
+
+describe('importing a recording', () => {
+  it('offers a cancel while the file dialog is open', async () => {
+    const calls = installAnswers({
+      // The command only returns when the dialog closes, which is what is being
+      // cancelled here: a promise that never settles keeps `importing` true.
+      meeting_import: () => new Promise(() => {}),
+    })
+    renderAt('/meetings')
+    await screen.findByText('产品周会')
+
+    await userEvent.click(screen.getByRole('button', { name: '导入录音' }))
+    await screen.findByText('正在导入…')
+
+    await userEvent.click(screen.getByRole('button', { name: '取消' }))
+    await waitFor(() => {
+      expect(calls.some((call) => call.command === 'meeting_cancel_import')).toBe(true)
     })
   })
 })

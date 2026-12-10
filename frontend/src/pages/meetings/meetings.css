@@ -114,6 +114,91 @@
   background: var(--surface-2);
 }
 
+/* The destructive answer of a dialog stays readable but never looks primary. */
+.mtg-btn-danger {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.mtg-btn-danger:hover:not(:disabled) {
+  background: var(--danger-soft);
+}
+
+/* The panel the header's "recording devices" button unfolds. */
+.mtg-start {
+  display: flex;
+  align-items: center;
+  gap: var(--space-5);
+  flex-wrap: wrap;
+  padding: var(--space-4) var(--space-5);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+
+.mtg-start .mtg-note {
+  flex-basis: 100%;
+}
+
+.mtg-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: grid;
+  place-items: center;
+  padding: var(--space-8);
+  background: color-mix(in oklab, var(--fg) 28%, transparent);
+}
+
+.mtg-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  width: min(440px, 100%);
+  padding: var(--space-6);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+}
+
+.mtg-dialog h2 {
+  margin: 0;
+  font-size: var(--text-lg);
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.mtg-dialog p {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.mtg-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-3);
+}
+
+/* A download's bar, sized to sit inline with the model's button. */
+.mtg-progress {
+  display: block;
+  width: 96px;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--surface-3);
+}
+
+.mtg-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.2s linear;
+}
+
 .mtg-note {
   margin: 0;
   padding: var(--space-3) var(--space-4);
@@ -189,6 +274,7 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-3);
+  flex-wrap: wrap;
 }
 
 .mtg-clock {
@@ -484,7 +570,8 @@
 @media (max-width: 620px) {
   .mtg-head,
   .mtg-settings,
-  .mtg-player {
+  .mtg-player,
+  .mtg-start {
     flex-direction: column;
     align-items: stretch;
   }
