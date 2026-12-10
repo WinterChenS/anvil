@@ -868,7 +868,17 @@ describe('coming back to the conversation', () => {
             event(2, 'thinking', { delta: '先看目录' }),
             event(3, 'tool_call', { tool: 'bash', args: 'ls' }),
             event(4, 'tool_result', { tool: 'bash', ok: true, output: 'a.txt' }),
-            event(5, 'turn_completed', { status: 'failed', error: 'process exited during the run' }),
+            // The runtime compacted its own context mid-turn...
+            event(5, 'compacted', { phase: 'start', reason: 'threshold' }),
+            event(6, 'compacted', {
+              phase: 'end',
+              reason: 'threshold',
+              tokensBefore: 120_000,
+              tokensAfter: 40_000,
+            }),
+            // ...and then the model's output ran out before it wrote anything.
+            event(7, 'message_completed', { text: '', finalText: '', stopReason: 'length' }),
+            event(8, 'turn_completed', { status: 'failed', error: 'process exited during the run' }),
           ]
         }
         if (command === 'session_detail') {
@@ -939,6 +949,11 @@ describe('coming back to the conversation', () => {
     const row = screen.getByTestId('chat-message-agent')
     expect(row.querySelector('.chat-prose')).toBeNull()
     expect(within(row).queryByTestId('chat-message-copy')).toBeNull()
+    // The runtime compacted its own context mid-turn, and the row says where.
+    expect(within(row).getByTestId('chat-compact-auto')).toHaveTextContent('上下文已自动压缩')
+    // The model stopped at its output limit; the transcript says so instead of
+    // leaving an unexplained end.
+    expect(within(row).getByTestId('chat-message-note')).toHaveTextContent('被截断')
   })
 
 })

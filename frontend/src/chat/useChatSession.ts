@@ -323,6 +323,21 @@ export type TurnPart =
   /** A question the runtime asked on its own, and the answer it got. */
   | { kind: 'extension_ui'; key: string; request: UiRequest; answer: UiAnswer | null }
   | { kind: 'text'; key: string; text: string }
+  /**
+   * The runtime compacted its own context mid-turn (near the window, or after a
+   * provider overflow). The row stays in the transcript so the answer that
+   * follows reads with the fact that earlier context was summarised.
+   */
+  | {
+      kind: 'compaction'
+      key: string
+      state: 'running' | 'done' | 'failed'
+      /** `threshold` (near the window) or `overflow` (the provider refused). */
+      reason: string
+      tokensBefore: number | null
+      tokensAfter: number | null
+      error: string
+    }
 
 /** A child agent before any of its own events have arrived. */
 function emptySubAgent(id: string): LiveSubAgent {
@@ -664,6 +679,62 @@ export function buildTurnParts(
         confirmed: typeof event.payload.confirmed === 'boolean' ? event.payload.confirmed : undefined,
         cancelled: event.payload.cancelled === true,
       }
+      continue
+    }
+    if (event.kind === 'compacted') {
+      const phase = event.payload.phase
+      // A manual compaction is drawn from the message the host writes for it
+      // and carries no phase. Only the runtime's own mid-turn compaction (near
+      // its window, or after a provider overflow) is a part of the turn.
+      if (phase !== 'start' && phase !== 'end') continue
+      if (event.payload.reason === 'manual') continue
+      const tokensBefore =
+        typeof event.payload.tokensBefore === 'number' ? event.payload.tokensBefore : null
+      const tokensAfter =
+        typeof event.payload.tokensAfter === 'number' ? event.payload.tokensAfter : null
+      const error = asText(event.payload.error)
+      if (phase === 'start') {
+        flushReasoning()
+        flushAnswer()
+        parts.push({
+          kind: 'compaction',
+          key: `${event.runId}:compact:${event.seq}`,
+          state: 'running',
+          reason: asText(event.payload.reason),
+          tokensBefore,
+          tokensAfter,
+          error: '',
+        })
+        continue
+      }
+      const open = [...parts]
+        .reverse()
+        .find(
+          (part): part is Extract<TurnPart, { kind: 'compaction' }> =>
+            part.kind === 'compaction' && part.state === 'running',
+        )
+      const state = event.payload.aborted === true || error !== '' ? 'failed' : 'done'
+      if (open) {
+        open.state = state
+        open.tokensBefore = open.tokensBefore ?? tokensBefore
+        open.tokensAfter = tokensAfter
+        open.error = error
+        continue
+      }
+      // An end with no start: a page that joined mid-compaction. Still worth a
+      // row, because the answer that follows was produced from a smaller
+      // context than the transcript above it.
+      flushReasoning()
+      flushAnswer()
+      parts.push({
+        kind: 'compaction',
+        key: `${event.runId}:compact:${event.seq}`,
+        state,
+        reason: asText(event.payload.reason),
+        tokensBefore,
+        tokensAfter,
+        error,
+      })
       continue
     }
     if (event.kind === 'unknown' && event.payload.type === 'auto_retry') {

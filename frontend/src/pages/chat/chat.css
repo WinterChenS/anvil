@@ -1758,6 +1758,20 @@ button.chat-badge:hover {
   font-weight: 500;
 }
 
+/* An automatic compaction that failed is a warning, not a silent no-op: the
+   turn may have ended without an answer because of it. */
+.chat-compact-status.is-failed .chat-compact-body b {
+  color: var(--danger);
+}
+
+/* A note under an answer that stops early ("no answer", "output was cut off").
+   Quiet, like a footnote: it explains the row above it rather than warning. */
+.chat-msg-note {
+  margin: var(--space-2) 0 0;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
 .chat-compact-body small {
   color: var(--muted);
   font-size: var(--text-2xs);

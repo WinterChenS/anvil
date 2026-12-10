@@ -1358,15 +1358,69 @@ fn translate(value: &Value) -> Vec<AdapterEvent> {    let mut events = Vec::new(
                 })
                 .unwrap_or_default();
             let usage = message.get("usage").cloned().unwrap_or(Value::Null);
+            // Why the model stopped. `length` is a truncated answer (the output
+            // budget ran out mid-stream) and `error` a failed call; both used to
+            // be indistinguishable from a clean end, so a turn that produced no
+            // text left no trace at all. `rawStopReason` is the provider's own
+            // word when it said something different.
+            let stop = message
+                .get("stopReason")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let raw = message
+                .get("rawStopReason")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             events.push(AdapterEvent::new(
                 EventKind::MessageCompleted,
-                serde_json::json!({ "text": text, "finalText": text }),
+                serde_json::json!({ "text": text, "finalText": text, "stopReason": stop, "rawStopReason": raw }),
             ));
             if !usage.is_null() {
                 events.push(AdapterEvent::new(
                     EventKind::Usage,
                     serde_json::json!({ "usage": usage }),
                 ));
+            }
+        }
+        // The runtime's own context management, when it compacts mid-turn
+        // because the context is near its window (`threshold`) or the provider
+        // said the request overflowed (`overflow`). A manual compaction is
+        // reported by the host's own command with its own row, so it is left
+        // out here instead of drawing two dividers for one event.
+        "compaction_start" => {
+            let reason = value.get("reason").and_then(Value::as_str).unwrap_or("");
+            if reason != "manual" {
+                events.push(AdapterEvent::new(
+                    EventKind::Compacted,
+                    serde_json::json!({ "phase": "start", "reason": reason, "auto": true }),
+                ));
+            }
+        }
+        "compaction_end" => {
+            let reason = value.get("reason").and_then(Value::as_str).unwrap_or("");
+            if reason != "manual" {
+                let result = value.get("result").cloned().unwrap_or(Value::Null);
+                let mut payload = serde_json::json!({
+                    "phase": "end",
+                    "reason": reason,
+                    "auto": true,
+                    "aborted": value.get("aborted").and_then(Value::as_bool).unwrap_or(false),
+                    "willRetry": value.get("willRetry").and_then(Value::as_bool).unwrap_or(false),
+                });
+                if let Some(error) = value.get("errorMessage").and_then(Value::as_str) {
+                    payload["error"] = Value::String(error.to_string());
+                }
+                for (from, to) in [
+                    ("tokensBefore", "tokensBefore"),
+                    ("estimatedTokensAfter", "tokensAfter"),
+                ] {
+                    if let Some(tokens) = result.get(from).and_then(Value::as_i64) {
+                        payload[to] = serde_json::json!(tokens);
+                    }
+                }
+                events.push(AdapterEvent::new(EventKind::Compacted, payload));
             }
         }
         "tool_execution_start" => {
@@ -1871,6 +1925,64 @@ mod tests {
                 .any(|event| event.payload["finalText"] == "ok")
         );
         assert!(events.iter().any(|event| event.kind == EventKind::Usage));
+    }
+
+    /// The provider saying "I stopped at the output limit" is the difference
+    /// between a truncated answer and a clean one. It used to be thrown away,
+    /// so a turn that produced no text left no trace of why.
+    #[test]
+    fn turn_end_keeps_why_the_model_stopped() {
+        let value = serde_json::json!({
+            "type": "turn_end",
+            "message": {
+                "role": "assistant",
+                "content": [{ "type": "text", "text": "half" }],
+                "stopReason": "length",
+                "rawStopReason": "max_tokens",
+                "usage": { "totalTokens": 7 }
+            }
+        });
+        let events = translate(&value);
+        let done = events
+            .iter()
+            .find(|event| event.kind == EventKind::MessageCompleted)
+            .expect("message completed");
+        assert_eq!(done.payload["stopReason"], "length");
+        assert_eq!(done.payload["rawStopReason"], "max_tokens");
+    }
+
+    /// The runtime compacts its own context mid-turn (near its window, or after
+    /// a provider overflow). The page shows it where it happened, so the events
+    /// have to carry the reason and what it saved.
+    #[test]
+    fn runtime_compaction_is_recorded_where_it_happened() {
+        let start = translate(&serde_json::json!({ "type": "compaction_start", "reason": "threshold" }));
+        assert_eq!(start.len(), 1);
+        assert_eq!(start[0].kind, EventKind::Compacted);
+        assert_eq!(start[0].payload["phase"], "start");
+        assert_eq!(start[0].payload["reason"], "threshold");
+        assert_eq!(start[0].payload["auto"], true);
+
+        let end = translate(&serde_json::json!({
+            "type": "compaction_end",
+            "reason": "overflow",
+            "aborted": false,
+            "willRetry": true,
+            "result": { "summary": "…", "tokensBefore": 120_000, "estimatedTokensAfter": 40_000 }
+        }));
+        assert_eq!(end.len(), 1);
+        assert_eq!(end[0].payload["phase"], "end");
+        assert_eq!(end[0].payload["reason"], "overflow");
+        assert_eq!(end[0].payload["tokensBefore"], 120_000);
+        assert_eq!(end[0].payload["tokensAfter"], 40_000);
+        assert_eq!(end[0].payload["willRetry"], true);
+
+        // The host's own manual compact writes its own row; the runtime's
+        // manual events would draw a second divider for the same thing.
+        assert!(
+            translate(&serde_json::json!({ "type": "compaction_start", "reason": "manual" }))
+                .is_empty()
+        );
     }
 
     /// pi stays alive after refusing a prompt, so the receipt is the only

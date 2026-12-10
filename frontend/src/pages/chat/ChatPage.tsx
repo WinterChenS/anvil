@@ -299,7 +299,13 @@ function useRunDetail(
   sessionId: string | undefined,
   running: boolean,
   turnEvents: SessionEvent[],
-): { parts: Record<string, TurnPart[]>; usage: Record<string, TurnUsage>; shownNotices: Set<string> } {
+): {
+  parts: Record<string, TurnPart[]>
+  usage: Record<string, TurnUsage>
+  shownNotices: Set<string>
+  /** How each run's last assistant message ended: `stop`, `length`, `error`… */
+  stopReasons: Record<string, string>
+} {
   const [ledger, setLedger] = useState<SessionEvent[]>([])
   useEffect(() => {
     // Read the ledger even while a turn is running. Skipping it meant that
@@ -364,7 +370,20 @@ function useRunDetail(
     return result
   }, [ledger, turnEvents])
 
-  return { parts, usage, shownNotices }
+  // Why each run's last message ended. `length` is the one worth telling the
+  // reader about: the model's output was cut off, so an answer may be missing
+  // or half-written, and nothing else in the transcript says so.
+  const stopReasons = useMemo(() => {
+    const result: Record<string, string> = {}
+    for (const event of [...ledger, ...turnEvents]) {
+      if (event.kind !== 'message_completed') continue
+      const reason = event.payload.stopReason
+      if (typeof reason === 'string' && reason !== '') result[event.runId] = reason
+    }
+    return result
+  }, [ledger, turnEvents])
+
+  return { parts, usage, shownNotices, stopReasons }
 }
 
 /**
@@ -512,6 +531,39 @@ export function TurnPartsList({
           // and started again. The composer's control and its panel carry the
           // whole story.
           return null
+        }
+        if (part.kind === 'compaction') {
+          // The runtime compacted its own context mid-turn. The row says so
+          // where it happened: the answer below it was produced from a smaller
+          // context than the transcript above it.
+          const label =
+            part.state === 'running'
+              ? t('chat.compact.autoRunning')
+              : part.state === 'failed'
+                ? t('chat.compact.autoFailed')
+                : part.reason === 'overflow'
+                  ? t('chat.compact.autoOverflow')
+                  : t('chat.compact.autoDone')
+          const detail =
+            part.state === 'running'
+              ? t('chat.compact.autoRunningDetail')
+              : part.state === 'failed'
+                ? part.error || undefined
+                : part.tokensBefore !== null && part.tokensAfter !== null
+                  ? t('chat.compact.autoDoneDetail', {
+                      before: part.tokensBefore.toLocaleString(),
+                      after: part.tokensAfter.toLocaleString(),
+                    })
+                  : undefined
+          return (
+            <CompactDivider
+              key={part.key}
+              state={part.state}
+              label={label}
+              detail={detail}
+              testId="chat-compact-auto"
+            />
+          )
         }
         if (part.kind === 'steer') {
           // A steer stays inside the agent's message, right under its header:
@@ -1464,7 +1516,7 @@ export default function ChatPage() {
       })
       .finally(() => setSubagentBusy(false))
   }
-  const { parts: partsForRun, usage: usageByRun, shownNotices } = useRunDetail(
+  const { parts: partsForRun, usage: usageByRun, shownNotices, stopReasons } = useRunDetail(
     liveSession?.id,
     live.running,
     live.turnEvents,
@@ -1523,6 +1575,9 @@ export default function ChatPage() {
         // between this question and whatever was said next.
         seq: message.seq + 0.5,
         createdAt: message.createdAt,
+        // No answer was written for this turn: the row exists for the cards,
+        // and the transcript says why it stops there.
+        meta: { noAnswer: true },
       })
     }
     return rows
@@ -2133,6 +2188,27 @@ export default function ChatPage() {
                         {/* A turn with no answer has no words to copy: its row
                             carries only the thinking and tool cards it produced. */}
                         {message.text ? <CopyButton text={message.text} role="agent" /> : null}
+                        {/* Why this turn stops where it does. The runtime records
+                            how the model ended; `length` means the output ran
+                            out mid-stream, and a turn with no answer at all is
+                            its own case — both used to be a blank screen. */}
+                        {(() => {
+                          const reason = message.runId ? (stopReasons[message.runId] ?? '') : ''
+                          const noAnswer = Boolean(
+                            (message.meta as { noAnswer?: boolean } | undefined)?.noAnswer,
+                          )
+                          const note =
+                            reason === 'length'
+                              ? t('chat.compact.truncated', { reason })
+                              : noAnswer
+                                ? t('chat.compact.noAnswer')
+                                : ''
+                          return note ? (
+                            <p className="chat-msg-note" data-testid="chat-message-note" role="status">
+                              {note}
+                            </p>
+                          ) : null
+                        })()}
                       </div>
                       {/* The count stays under the answer after the turn is
                           written; it used to exist only in the streaming bubble
@@ -2732,7 +2808,7 @@ export function CompactDivider({
   detail,
   testId,
 }: {
-  state: 'running' | 'done' | 'skipped'
+  state: 'running' | 'done' | 'skipped' | 'failed'
   label: string
   detail?: string
   testId: string
