@@ -52,6 +52,13 @@ const QUEUE_FRAMES: usize = 1 << 15;
 /// How often the feed waits for the queue to drain.
 const FEED_POLL: Duration = Duration::from_millis(5);
 
+/// The feed has not positioned its reader yet.
+///
+/// The feed starts holding this instead of a real generation, so the first pass
+/// through its loop always repositions: `Shared.generation` starts at 0, which
+/// is a legal generation a seek can also leave in place.
+const NEVER_POSITIONED: u64 = u64::MAX;
+
 /// What the page reads.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,12 +123,19 @@ struct Shared {
     paused: bool,
     /// The user asked to stop.
     stopped: bool,
+    /// The output stream never started: no frames will ever be played.
+    ///
+    /// Kept next to `stopped` because the page only knows four states; this is
+    /// what the feed reads to stop filling a queue nobody drains.
+    failed: bool,
 }
 
 /// One playback in flight.
 pub struct Playback {
     meeting_id: String,
     duration_ms: i64,
+    /// Frames in the source file, so a seek clamps the same way a start does.
+    frames: u64,
     source_rate: u32,
     device_rate: u32,
     shared: Arc<Mutex<Shared>>,
@@ -155,17 +169,8 @@ impl Playback {
         let device_rate = config.sample_rate.0;
         let device_channels = config.channels as usize;
 
-        let requested = (position_ms.max(0) as u64) * u64::from(pcm.rate) / 1000;
-        let base = requested.min(pcm.frames);
-        let shared = Arc::new(Mutex::new(Shared {
-            queue: VecDeque::with_capacity(QUEUE_FRAMES * 2),
-            played: 0,
-            base,
-            generation: 0,
-            drained: false,
-            paused: false,
-            stopped: false,
-        }));
+        let base = source_frame_for(position_ms, pcm.rate, pcm.frames);
+        let shared = Arc::new(Mutex::new(initial_shared(base)));
         let stop = Arc::new(AtomicBool::new(false));
 
         // The feed thread owns the file handle and the resampler state.
@@ -200,6 +205,7 @@ impl Playback {
         Ok(Self {
             meeting_id: meeting_id.to_string(),
             duration_ms,
+            frames: pcm.frames,
             source_rate: pcm.rate,
             device_rate,
             shared,
@@ -225,7 +231,7 @@ impl Playback {
 
     /// Jump to `position_ms`, keeping the paused/playing choice.
     pub fn seek(&self, position_ms: i64) -> Result<()> {
-        let target = (position_ms.max(0) as u64) * u64::from(self.source_rate) / 1000;
+        let target = source_frame_for(position_ms, self.source_rate, self.frames);
         let mut shared = self
             .shared
             .lock()
@@ -302,6 +308,49 @@ fn source_frames(played_device: u64, source_rate: u32, device_rate: u32) -> u64 
         return 0;
     }
     (played_device as u128 * u128::from(source_rate) / u128::from(device_rate)) as u64
+}
+
+/// The state a playback starts in.
+///
+/// `generation` starts at 0 while the feed starts at `NEVER_POSITIONED`, so the
+/// feed's very first pass takes the reposition branch.
+fn initial_shared(base: u64) -> Shared {
+    Shared {
+        queue: VecDeque::with_capacity(QUEUE_FRAMES * 2),
+        played: 0,
+        base,
+        generation: 0,
+        drained: false,
+        paused: false,
+        stopped: false,
+        failed: false,
+    }
+}
+
+/// The source frame a requested position starts from.
+///
+/// `start` and `seek` both go through this so a seek cannot land where a fresh
+/// start would not: a negative position means the beginning, and a position
+/// past the end clamps to the file's last frame instead of the reader running
+/// off the data chunk.
+fn source_frame_for(position_ms: i64, rate: u32, frames: u64) -> u64 {
+    let requested = (position_ms.max(0) as u64) * u64::from(rate) / 1000;
+    requested.min(frames)
+}
+
+/// How many frames the callback may take this pass.
+///
+/// A short queue is only playable once the file is drained: before that the
+/// missing frames are still in flight, and taking the queue early would drop
+/// them. After that the leftover is the end of the file and must be played.
+fn frames_to_take(queued: usize, wanted: usize, drained: bool) -> usize {
+    if queued >= wanted {
+        wanted
+    } else if drained {
+        queued
+    } else {
+        0
+    }
 }
 
 /// Find the data chunk without decoding anything.
@@ -390,7 +439,7 @@ fn feed_loop(
     let Ok(mut file) = File::open(path) else {
         return;
     };
-    let mut generation = 0_u64;
+    let mut generation = NEVER_POSITIONED;
     let mut source_frame = 0_u64;
     let mut emitted = 0_u64;
     let mut carry: Option<[f32; 2]> = None;
@@ -399,12 +448,18 @@ fn feed_loop(
         if stop.load(Ordering::SeqCst) {
             return;
         }
-        let (base, current_generation, paused) = {
+        let (base, current_generation, paused, failed) = {
             let Ok(shared) = shared.lock() else {
                 return;
             };
-            (shared.base, shared.generation, shared.paused)
+            (shared.base, shared.generation, shared.paused, shared.failed)
         };
+
+        // Nothing will ever play what is queued: the output stream never came
+        // up. Stop reading the file instead of filling a queue forever.
+        if failed {
+            return;
+        }
 
         // A seek (or the first block) repositions the reader. Position is given
         // in source frames, so the byte offset is exact.
@@ -557,12 +612,17 @@ fn output_loop(
         cpal::SampleFormat::F32 => build!(f32, fill_f32),
         cpal::SampleFormat::I16 => build!(i16, fill_i16),
         cpal::SampleFormat::U16 => build!(u16, fill_u16),
-        _ => return,
+        _ => {
+            mark_output_failed(&shared);
+            return;
+        }
     };
     let Ok(stream) = built else {
+        mark_output_failed(&shared);
         return;
     };
     if stream.play().is_err() {
+        mark_output_failed(&shared);
         return;
     }
     while !stop.load(Ordering::SeqCst) {
@@ -571,25 +631,44 @@ fn output_loop(
     drop(stream);
 }
 
-/// Take the next `frames` stereo frames out of the queue.
+/// Record that the output device never started.
 ///
-/// Returns `None` when the queue cannot satisfy the request, which the callers
-/// treat as an underrun: play silence, change nothing else.
+/// Returning quietly would leave the page on `playing` with a position that
+/// never moves. `stopped` is what makes `state()` read `idle`; `failed` tells
+/// the feed to stop reading the file.
+fn mark_output_failed(shared: &Arc<Mutex<Shared>>) {
+    eprintln!("anvil: meetings: playback output could not start");
+    if let Ok(mut shared) = shared.lock() {
+        shared.failed = true;
+        shared.stopped = true;
+        shared.queue.clear();
+    }
+}
+
+/// Take the next stereo frames out of the queue.
+///
+/// Returns `None` when nothing may be played this pass, which the callers treat
+/// as an underrun: play silence, change nothing else. A partial tail does come
+/// back, so the end of the file is not dropped; the callers fill the rest of
+/// their buffer with silence.
 fn take_frames(shared: &Arc<Mutex<Shared>>, frames: usize) -> Option<Vec<[f32; 2]>> {
     let mut shared = shared.lock().ok()?;
     if shared.paused || shared.stopped {
         return None;
     }
-    if shared.queue.len() < frames * 2 {
+    let queued = shared.queue.len() / 2;
+    let take = frames_to_take(queued, frames, shared.drained);
+    if take == 0 {
         return None;
     }
-    let mut out = Vec::with_capacity(frames);
-    for _ in 0..frames {
+    let mut out = Vec::with_capacity(take);
+    for _ in 0..take {
         let left = shared.queue.pop_front()?;
         let right = shared.queue.pop_front()?;
         out.push([left, right]);
     }
-    shared.played += frames as u64;
+    // Only real frames move the position: a silent tail is not audio.
+    shared.played += take as u64;
     Some(out)
 }
 
@@ -618,11 +697,15 @@ fn fill_f32(data: &mut [f32], device_channels: usize, shared: &Arc<Mutex<Shared>
     let frames = data.len() / device_channels;
     match take_frames(shared, frames) {
         Some(taken) => {
+            let written = taken.len();
             for (index, frame) in taken.into_iter().enumerate() {
                 let mapped = map_frame(frame, device_channels);
                 let at = index * device_channels;
                 data[at..at + device_channels].copy_from_slice(&mapped);
             }
+            // The buffer keeps its length: a short tail plays its frames and
+            // then silence, instead of leaving stale samples behind.
+            data[written * device_channels..].fill(0.0);
         }
         None => data.fill(0.0),
     }
@@ -635,12 +718,16 @@ fn fill_i16(data: &mut [i16], device_channels: usize, shared: &Arc<Mutex<Shared>
     let frames = data.len() / device_channels;
     match take_frames(shared, frames) {
         Some(taken) => {
+            let written = taken.len();
             for (index, frame) in taken.into_iter().enumerate() {
                 for (channel, value) in map_frame(frame, device_channels).into_iter().enumerate() {
                     data[index * device_channels + channel] =
                         (value.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
                 }
             }
+            // Same as f32: a short tail is followed by silence, not by whatever
+            // the device buffer held before.
+            data[written * device_channels..].fill(0);
         }
         None => data.fill(0),
     }
@@ -653,12 +740,15 @@ fn fill_u16(data: &mut [u16], device_channels: usize, shared: &Arc<Mutex<Shared>
     let frames = data.len() / device_channels;
     match take_frames(shared, frames) {
         Some(taken) => {
+            let written = taken.len();
             for (index, frame) in taken.into_iter().enumerate() {
                 for (channel, value) in map_frame(frame, device_channels).into_iter().enumerate() {
                     let scaled = (value.clamp(-1.0, 1.0) * 32_767.0).round() as i32;
                     data[index * device_channels + channel] = (scaled + 32_768) as u16;
                 }
             }
+            // Unsigned silence is the midpoint, not zero.
+            data[written * device_channels..].fill(32_768);
         }
         None => data.fill(32_768),
     }
@@ -730,6 +820,16 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_meeting_audio_is_refused_before_a_device_is_opened() {
+        let root = temp_root("missing");
+        let layout = MeetingLayout::new(&root);
+        layout.ensure().expect("layout");
+        let id = model::new_id();
+        assert!(Playback::start(&layout, &id, 0).is_err());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
     fn a_played_frame_maps_onto_every_device_layout() {
         // A mono device hears both tracks summed; a stereo device hears the
         // tracks apart; extra channels stay silent instead of duplicating.
@@ -748,6 +848,161 @@ mod tests {
         assert_eq!(source_frames(16_000, 16_000, 16_000), 16_000);
         assert_eq!(source_frames(100, 16_000, 48_000), 33);
         assert_eq!(source_frames(100, 16_000, 0), 0);
+    }
+
+    #[test]
+    fn a_starting_position_maps_to_the_same_source_frame_on_both_rates() {
+        // 0 ms is the file's first frame at either rate.
+        assert_eq!(source_frame_for(0, 16_000, 16_000), 0);
+        assert_eq!(source_frame_for(0, 48_000, 48_000), 0);
+        // A negative position means the beginning, not a wrap to huge frames.
+        assert_eq!(source_frame_for(-1_000, 16_000, 16_000), 0);
+        assert_eq!(source_frame_for(-1_000, 48_000, 48_000), 0);
+        // One second in.
+        assert_eq!(source_frame_for(1_000, 16_000, 32_000), 16_000);
+        assert_eq!(source_frame_for(1_000, 48_000, 96_000), 48_000);
+        // Exactly the length, and past it: both clamp to the last frame.
+        assert_eq!(source_frame_for(2_000, 16_000, 32_000), 32_000);
+        assert_eq!(source_frame_for(9_000, 16_000, 32_000), 32_000);
+        assert_eq!(source_frame_for(9_000, 48_000, 96_000), 96_000);
+        // A sub-millisecond remainder truncates instead of rounding past it.
+        assert_eq!(source_frame_for(1, 16_000, 16_000), 16);
+    }
+
+    #[test]
+    fn a_short_tail_is_playable_only_once_the_file_is_drained() {
+        // A full buffer is taken whatever the drain flag says.
+        assert_eq!(frames_to_take(8_192, 4_096, false), 4_096);
+        assert_eq!(frames_to_take(8_192, 4_096, true), 4_096);
+        // Short and still filling: underrun, play silence, keep the queue.
+        assert_eq!(frames_to_take(100, 4_096, false), 0);
+        // Short and finished: hand over the rest, or the tail is never heard.
+        assert_eq!(frames_to_take(100, 4_096, true), 100);
+        assert_eq!(frames_to_take(0, 4_096, true), 0);
+        // A zero-length request asks for nothing.
+        assert_eq!(frames_to_take(0, 0, false), 0);
+        assert_eq!(frames_to_take(10, 0, true), 0);
+    }
+
+    #[test]
+    fn the_first_feed_pass_always_repositions_the_reader() {
+        // The feed starts at the sentinel, and a playback starts at generation 0
+        // — a legal generation a seek can leave unchanged. If the two were
+        // equal, the first block would be read from the file's first byte: the
+        // data chunk offset and the requested position would both be ignored.
+        let shared = initial_shared(480_000);
+        assert_ne!(shared.generation, NEVER_POSITIONED);
+        // The seek the first pass performs uses the start frame, so a mid-file
+        // playback actually begins there.
+        assert_eq!(shared.base, 480_000);
+    }
+
+    #[test]
+    fn the_feed_starts_where_the_playback_asked_not_at_the_file_start() {
+        // The feed is driven directly: no output device is involved, only the
+        // file, the queue and the generation handshake.
+        let root = temp_root("feed-start");
+        let layout = MeetingLayout::new(&root);
+        layout.ensure().expect("layout");
+        let id = model::new_id();
+        write_audio(&layout, &id, 1, 4_000);
+        let path = layout.audio(&id).expect("audio");
+        let pcm = locate_pcm(&path).expect("pcm");
+
+        // Two thousand frames in, at the source rate so no resampling moves a
+        // sample: every queued frame is source frame 2_000 onwards.
+        let shared = Arc::new(Mutex::new(initial_shared(2_000)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let feed = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            let stop = Arc::clone(&stop);
+            move || feed_loop(&path, pcm, 16_000, &shared, &stop)
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut drained = false;
+        while std::time::Instant::now() < deadline {
+            if shared.lock().expect("lock").drained {
+                drained = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::SeqCst);
+        let _ = feed.join();
+        assert!(drained, "the feed never reached the end of the file");
+
+        let guard = shared.lock().expect("lock");
+        assert_eq!(guard.queue.len(), 2_000 * 2, "only the tail was queued");
+        let expected = (((2_000 % 200) as i16 - 100) * 50) as f32 / 32_768.0;
+        assert_eq!(guard.queue[0], expected, "the first queued frame is 2_000");
+        assert_eq!(guard.queue[1], expected);
+    }
+
+    #[test]
+    fn the_last_frames_are_taken_once_the_file_is_drained() {
+        let shared = Arc::new(Mutex::new(initial_shared(0)));
+        {
+            let mut guard = shared.lock().expect("lock");
+            guard.drained = true;
+            for _ in 0..120 {
+                guard.queue.push_back(0.25);
+                guard.queue.push_back(-0.25);
+            }
+        }
+        let taken = take_frames(&shared, 4_096).expect("tail frames");
+        assert_eq!(taken.len(), 120);
+        assert_eq!(taken[0], [0.25, -0.25]);
+        let guard = shared.lock().expect("lock");
+        // Only real frames move the position, so it lands exactly on the end.
+        assert_eq!(guard.played, 120);
+        assert!(guard.queue.is_empty());
+    }
+
+    #[test]
+    fn an_underrun_mid_file_leaves_the_queue_alone() {
+        let shared = Arc::new(Mutex::new(initial_shared(0)));
+        {
+            let mut guard = shared.lock().expect("lock");
+            for _ in 0..120 {
+                guard.queue.push_back(0.25);
+                guard.queue.push_back(-0.25);
+            }
+        }
+        assert!(take_frames(&shared, 4_096).is_none());
+        let guard = shared.lock().expect("lock");
+        assert_eq!(guard.queue.len(), 240);
+        assert_eq!(guard.played, 0);
+    }
+
+    #[test]
+    fn a_short_tail_is_followed_by_silence_in_the_device_buffer() {
+        let shared = Arc::new(Mutex::new(initial_shared(0)));
+        {
+            let mut guard = shared.lock().expect("lock");
+            guard.drained = true;
+            for _ in 0..100 {
+                guard.queue.push_back(0.5);
+                guard.queue.push_back(0.5);
+            }
+        }
+        let mut data = vec![0.9_f32; 256 * 2];
+        fill_f32(&mut data, 2, &shared);
+        // The tail plays its 100 frames and the rest of the buffer is silence:
+        // the device always gets a full block, and no stale sample leaks out.
+        assert!(data[..200].iter().all(|sample| *sample == 0.5));
+        assert!(data[200..].iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn an_output_that_cannot_start_stops_the_state_instead_of_playing_forever() {
+        let shared = Arc::new(Mutex::new(initial_shared(0)));
+        mark_output_failed(&shared);
+        let guard = shared.lock().expect("lock");
+        assert!(guard.failed);
+        // `stopped` is what `state()` reads as `idle`; no new state value is
+        // introduced, because the page only knows four.
+        assert!(guard.stopped);
     }
 
     #[test]

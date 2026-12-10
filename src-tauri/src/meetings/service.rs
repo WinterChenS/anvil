@@ -781,9 +781,19 @@ impl MeetingService {
                 }
                 // Switching meetings stops the old one before the new stream
                 // opens, so two endpoints never hold the device at once.
-                *player = None;
                 {
                     let mut inner = self.lock()?;
+                    // A recording in progress must not hear a meeting played
+                    // back: the system track would capture it and it would be
+                    // transcribed as if someone had said it. `start` stops
+                    // playback for the other direction; this is the missing
+                    // half, checked before the output device is opened.
+                    if inner.recorder.is_some() {
+                        return Err(Error::conflict(
+                            codes::RECORDING_BUSY,
+                            "a recording is running; stop it before playing a meeting",
+                        ));
+                    }
                     let store = self.open(&mut inner)?;
                     let meeting = store.meeting(meeting_id)?;
                     if !meeting.is_playable() {
@@ -793,6 +803,9 @@ impl MeetingService {
                         ));
                     }
                 }
+                // Only now is the old stream dropped: a request that is refused
+                // above leaves whatever was playing untouched.
+                *player = None;
                 let started =
                     Playback::start(&self.layout(), meeting_id, position_ms.unwrap_or(0))?;
                 let snapshot = started.snapshot();
