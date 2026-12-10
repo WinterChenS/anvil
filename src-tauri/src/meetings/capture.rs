@@ -12,6 +12,8 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
@@ -27,10 +29,15 @@ pub enum Track {
 }
 
 /// Mono samples at the recorder's rate, ready to be written.
+///
+/// `at` is the monotonic instant the device delivered the block. Frames alone
+/// cannot tell a slow device from a late callback, so the recorder aligns the
+/// two tracks on this stamp instead of on arrival order.
 #[derive(Debug, Clone)]
 pub struct Block {
     pub track: Track,
     pub samples: Vec<f32>,
+    pub at: Instant,
 }
 
 /// Rate everything is resampled to before it reaches the file.
@@ -101,6 +108,10 @@ pub fn start(
     let thread_stop = Arc::clone(&stop);
     let sink = Arc::new(sink);
     let on_error: Arc<dyn Fn(String) + Send + Sync> = Arc::new(on_error);
+    // The caller must not report "recording" before the device is actually
+    // running: a stream that fails to start would otherwise leave a meeting
+    // that captured nothing.
+    let (ready, started) = std::sync::mpsc::channel::<std::result::Result<(), String>>();
     let handle = std::thread::Builder::new()
         .name(format!("meeting-{kind}"))
         .spawn(move || {
@@ -110,15 +121,17 @@ pub fn start(
                 ($sample:ty, $to_mono:expr) => {{
                     let sink = Arc::clone(&sink);
                     let errors = Arc::clone(&on_error);
+                    let mut resampler = Resampler::new(source_rate, RECORD_RATE);
                     device.build_input_stream(
                         &config,
                         move |data: &[$sample], _: &_| {
                             let mono: Vec<f32> = $to_mono(data, channels);
-                            let resampled = resample(&mono, source_rate, RECORD_RATE);
+                            let resampled = resampler.process(&mono);
                             if !resampled.is_empty() {
                                 sink(Block {
                                     track,
                                     samples: resampled,
+                                    at: Instant::now(),
                                 });
                             }
                         },
@@ -132,16 +145,21 @@ pub fn start(
                 SampleFormat::I16 => open!(i16, downmix_i16),
                 SampleFormat::U16 => open!(u16, downmix_u16),
                 other => {
-                    on_error(format!("unsupported sample format {other:?}"));
+                    let message = format!("unsupported sample format {other:?}");
+                    on_error(message.clone());
+                    let _ = ready.send(Err(message));
                     return;
                 }
             };
             match built {
                 Ok(stream) => {
                     if let Err(error) = stream.play() {
-                        on_error(error.to_string());
+                        let message = error.to_string();
+                        on_error(message.clone());
+                        let _ = ready.send(Err(message));
                         return;
                     }
+                    let _ = ready.send(Ok(()));
                     // The stream only lives while this thread waits; polling a
                     // flag keeps the device open without a busy loop.
                     while !thread_stop.load(Ordering::SeqCst) {
@@ -149,15 +167,44 @@ pub fn start(
                     }
                     drop(stream);
                 }
-                Err(error) => on_error(error.to_string()),
+                Err(error) => {
+                    let message = error.to_string();
+                    on_error(message.clone());
+                    let _ = ready.send(Err(message));
+                }
             }
         })
         .map_err(Error::Io)?;
 
-    Ok(Capture {
-        stop,
-        thread: Some(handle),
-    })
+    // Ten seconds is a hung driver, not a slow one: report it instead of
+    // pretending the device is recording.
+    match started.recv_timeout(Duration::from_secs(10)) {
+        Ok(Ok(())) => Ok(Capture {
+            stop,
+            thread: Some(handle),
+        }),
+        Ok(Err(message)) => {
+            stop.store(true, Ordering::SeqCst);
+            let _ = handle.join();
+            Err(Error::conflict(codes::DEVICE_UNAVAILABLE, message))
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            stop.store(true, Ordering::SeqCst);
+            let _ = handle.join();
+            Err(Error::conflict(
+                codes::DEVICE_UNAVAILABLE,
+                "the audio device did not start within 10 seconds",
+            ))
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            stop.store(true, Ordering::SeqCst);
+            let _ = handle.join();
+            Err(Error::conflict(
+                codes::DEVICE_UNAVAILABLE,
+                "the audio device stopped while starting",
+            ))
+        }
+    }
 }
 
 /// Average channels down to mono.
@@ -194,31 +241,78 @@ fn downmix_u16(data: &[u16], channels: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Linear resampling to the recording rate.
+/// Linear resampling to the recording rate, carrying its position across
+/// blocks.
 ///
 /// Speech at 16 kHz is the target and the sources are 44.1/48 kHz; a linear
-/// interpolation is inaudible there and, unlike a resampler crate, has no
-/// state to reset when a stream pauses. Shared with the importer, which brings
-/// a file at an arbitrary rate onto the same timeline.
+/// interpolation is inaudible there. What matters here is that the phase
+/// survives the block boundary: resampling each block from scratch loses a
+/// fraction of a sample per block, which at 100 callbacks a second is a
+/// drift the listener can hear as a click and the timeline sees as a skew.
+pub(crate) struct Resampler {
+    from: u32,
+    to: u32,
+    /// Fractional source position of the next output sample, relative to the
+    /// first sample of the next block. Negative means "one sample before it".
+    pos: f64,
+    /// Last source sample of the previous block, for the seam.
+    last: Option<f32>,
+}
+
+impl Resampler {
+    pub(crate) fn new(from: u32, to: u32) -> Self {
+        Self {
+            from,
+            to,
+            pos: 0.0,
+            last: None,
+        }
+    }
+
+    pub(crate) fn process(&mut self, input: &[f32]) -> Vec<f32> {
+        if self.from == 0 || input.is_empty() {
+            return Vec::new();
+        }
+        if self.from == self.to {
+            self.last = input.last().copied();
+            return input.to_vec();
+        }
+        let ratio = f64::from(self.from) / f64::from(self.to);
+        let mut out = Vec::with_capacity(((input.len() as f64) / ratio).ceil() as usize + 2);
+        let mut pos = self.pos;
+        loop {
+            let index = pos.floor();
+            let frac = (pos - index) as f32;
+            let a = if index < 0.0 {
+                match self.last {
+                    Some(last) => last,
+                    None => input[0],
+                }
+            } else if (index as usize) < input.len() {
+                input[index as usize]
+            } else {
+                break;
+            };
+            let next = index + 1.0;
+            let b = if next < 0.0 {
+                a
+            } else if (next as usize) < input.len() {
+                input[next as usize]
+            } else {
+                break;
+            };
+            out.push(a + (b - a) * frac);
+            pos += ratio;
+        }
+        self.pos = pos - input.len() as f64;
+        self.last = input.last().copied();
+        out
+    }
+}
+
+/// One-shot resampling for a file at an arbitrary rate (the importer).
 pub(crate) fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
-    if from == 0 || input.is_empty() {
-        return Vec::new();
-    }
-    if from == to {
-        return input.to_vec();
-    }
-    let ratio = f64::from(from) / f64::from(to);
-    let out_len = ((input.len() as f64) / ratio).floor() as usize;
-    let mut out = Vec::with_capacity(out_len);
-    for index in 0..out_len {
-        let position = index as f64 * ratio;
-        let left = position.floor() as usize;
-        let frac = (position - left as f64) as f32;
-        let a = input[left.min(input.len() - 1)];
-        let b = input[(left + 1).min(input.len() - 1)];
-        out.push(a + (b - a) * frac);
-    }
-    out
+    Resampler::new(from, to).process(input)
 }
 
 #[cfg(test)]
@@ -250,6 +344,25 @@ mod tests {
         assert_eq!(out.len(), 1_600);
         // A pass-through rate must be bit-identical, not merely close.
         assert_eq!(resample(&source, 16_000, 16_000), source);
+    }
+
+    #[test]
+    fn a_stateful_resampler_does_not_drift_across_blocks() {
+        // 1024 samples at 44.1 kHz is 371.5 samples at 16 kHz. Resampling each
+        // block on its own loses the half sample every time: 100 blocks drift by
+        // 50 samples, about 3 ms, which is audible as a click and visible as a
+        // skew between the two tracks.
+        let mut resampler = Resampler::new(44_100, 16_000);
+        let block: Vec<f32> = (0..1_024).map(|i| ((i % 100) as f32) / 100.0).collect();
+        let mut total = 0;
+        for _ in 0..100 {
+            total += resampler.process(&block).len();
+        }
+        let expected = (102_400.0_f64 / (44_100.0 / 16_000.0)).floor() as usize;
+        assert!(
+            total.abs_diff(expected) <= 1,
+            "{total} samples for {expected} expected"
+        );
     }
 
     #[test]

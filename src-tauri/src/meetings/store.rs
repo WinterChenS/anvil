@@ -12,9 +12,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::layout::{MeetingLayout, probe_wav};
 use super::model::{
-    self, AUDIO_INTERRUPTED, AUDIO_MISSING, AUDIO_RECORDING, JOB_INTERRUPTED, JOB_QUEUED,
-    JOB_RUNNING, Meeting, NewMeeting, Segment, TranscriptHeader, TranscriptJob, codes,
+    self, AUDIO_INTERRUPTED, AUDIO_MISSING, AUDIO_READY, AUDIO_RECORDING, AUDIO_RECOVERABLE,
+    JOB_INTERRUPTED, JOB_QUEUED, JOB_RUNNING, Meeting, NewMeeting, Segment, TranscriptHeader,
+    TranscriptJob, codes,
 };
+use super::wav::WavSink;
 use super::{Error, Result};
 
 /// Schema version this build writes. Bumped only with a migration in
@@ -785,55 +787,108 @@ impl Store {
     /// Repair what the previous process left behind.
     ///
     /// Only rows this build can explain are touched. A recording that was in
-    /// flight becomes `interrupted` when its bytes are on disk and `missing`
-    /// when they are not; either way the user sees why instead of a spinner that
-    /// never stops. Jobs the process was running become `interrupted` so the
-    /// page offers "retry" rather than a progress bar at 40 %.
+    /// flight becomes `interrupted` when its bytes can be made playable and
+    /// `missing` when they cannot; either way the user sees why instead of a
+    /// spinner that never stops. Jobs the process was running become
+    /// `interrupted` so the page offers "retry" rather than a progress bar at
+    /// 40 %.
     pub fn reconcile(&mut self, layout: &MeetingLayout, at: &str) -> Result<ReconcileReport> {
         let mut report = ReconcileReport::default();
-        let mut interrupted: Vec<(String, i64)> = Vec::new();
+        // One read of the live rows: the capture pass and the leftover sweep
+        // must classify the same snapshot rather than two queries taken at
+        // different moments.
+        let mut capturing: Vec<String> = Vec::new();
+        let mut settled: Vec<(String, String)> = Vec::new();
         {
             let mut statement = self
                 .connection
-                .prepare("SELECT id FROM meetings WHERE audio_state = ?1 AND cleanup_state = ''")?;
-            let rows =
-                statement.query_map(params![AUDIO_RECORDING], |row| row.get::<_, String>(0))?;
+                .prepare("SELECT id, audio_state FROM meetings WHERE cleanup_state = ''")?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
             for row in rows {
-                interrupted.push((row?, 0));
+                let (id, state) = row?;
+                if state == AUDIO_RECORDING {
+                    capturing.push(id);
+                } else {
+                    settled.push((id, state));
+                }
             }
         }
-        for (id, _) in interrupted {
+        for id in capturing {
             let audio = layout.audio(&id)?;
-            match probe_wav(&audio) {
-                Ok(probe) => {
+            if audio.exists() {
+                // The crash happened after the rename: the file is final and
+                // only its length has to be read back.
+                match probe_wav(&audio) {
+                    Ok(probe) => {
+                        self.set_audio_state(&id, AUDIO_INTERRUPTED, "", at)?;
+                        self.set_duration(&id, probe.duration_ms, at)?;
+                        report.interrupted_recordings += 1;
+                    }
+                    Err(_) => {
+                        self.set_audio_state(&id, AUDIO_MISSING, codes::INVALID_AUDIO, at)?;
+                        report.missing_audio += 1;
+                    }
+                }
+                continue;
+            }
+            // The crash happened before it, so only the in-flight file is
+            // left. It carries the capture that would otherwise be lost.
+            match Self::recover_capture(layout, &id) {
+                Some(duration_ms) => {
                     self.set_audio_state(&id, AUDIO_INTERRUPTED, "", at)?;
-                    self.set_duration(&id, probe.duration_ms, at)?;
+                    self.set_duration(&id, duration_ms, at)?;
                     report.interrupted_recordings += 1;
                 }
-                Err(_) => {
+                None => {
                     self.set_audio_state(&id, AUDIO_MISSING, codes::INVALID_AUDIO, at)?;
                     report.missing_audio += 1;
                 }
             }
         }
 
-        // A published meeting whose file vanished (a user cleaned the folder, a
-        // removable drive went away) must not keep offering playback.
-        let mut stalled: Vec<String> = Vec::new();
-        {
-            let mut statement = self.connection.prepare(
-                "SELECT id FROM meetings
-                  WHERE audio_state IN ('ready', 'interrupted', 'recoverable')
-                    AND cleanup_state = ''",
-            )?;
-            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-            for row in rows {
-                stalled.push(row?);
+        // A row that failed to recover once — a locked file, a drive that was
+        // still spinning up — keeps its in-flight file and gets another chance
+        // here, instead of being swept away by the pass below.
+        let mut retried: Vec<(String, String)> = Vec::new();
+        for (id, state) in settled {
+            if (state == AUDIO_MISSING || state == AUDIO_RECOVERABLE)
+                && !layout.audio(&id)?.exists()
+                && layout.partial_audio(&id)?.exists()
+            {
+                if let Some(duration_ms) = Self::recover_capture(layout, &id) {
+                    self.set_audio_state(&id, AUDIO_INTERRUPTED, "", at)?;
+                    self.set_duration(&id, duration_ms, at)?;
+                    report.interrupted_recordings += 1;
+                    continue;
+                }
+            }
+            retried.push((id, state));
+        }
+        let settled = retried;
+
+        // A leftover in the in-flight name next to audio that is already
+        // published belongs to no reader: an import copy that failed, a publish
+        // that never renamed. It is never listed as playable on its own, so it
+        // is removed instead of being left to accumulate. A failure to delete
+        // one (a locked file, a vanished folder) must not stop the rest.
+        for (id, _) in &settled {
+            if layout.audio(id)?.exists()
+                && let Ok(partial) = layout.partial_audio(id)
+            {
+                let _ = std::fs::remove_file(&partial);
             }
         }
-        for id in stalled {
-            if !layout.audio(&id)?.exists() {
-                self.set_audio_state(&id, AUDIO_MISSING, codes::INVALID_AUDIO, at)?;
+
+        // A published meeting whose file vanished (a user cleaned the folder, a
+        // removable drive went away) must not keep offering playback.
+        for (id, state) in &settled {
+            if state != AUDIO_READY && state != AUDIO_INTERRUPTED && state != AUDIO_RECOVERABLE {
+                continue;
+            }
+            if !layout.audio(id)?.exists() {
+                self.set_audio_state(id, AUDIO_MISSING, codes::INVALID_AUDIO, at)?;
                 report.missing_audio += 1;
             }
         }
@@ -851,6 +906,34 @@ impl Store {
             ],
         )?;
         Ok(report)
+    }
+
+    /// Turn an in-flight capture into the meeting's published audio.
+    ///
+    /// The header is only refreshed every few seconds, so a process killed
+    /// mid-interval leaves one that declares fewer bytes than the file holds —
+    /// or, right after `create`, none at all. Rewriting it from the real length
+    /// is what makes the tail of the capture playable instead of silently
+    /// dropped.
+    ///
+    /// `None` means the file cannot be played: shorter than a header, not a
+    /// WAV, no complete frame behind it, or the publish failed. The file is
+    /// deliberately left in place in that case — it is the only copy of what
+    /// was captured, and a support session may still be able to read it.
+    fn recover_capture(layout: &MeetingLayout, id: &str) -> Option<i64> {
+        let partial = layout.partial_audio(id).ok()?;
+        if !partial.exists() {
+            return None;
+        }
+        let data_bytes = WavSink::repair(&partial).ok()?;
+        if data_bytes == 0 {
+            return None;
+        }
+        let probe = probe_wav(&partial).ok()?;
+        // Publish only after the probe agrees: a row must never claim audio the
+        // player would refuse to open.
+        layout.publish_audio(id).ok()?;
+        Some(probe.duration_ms)
     }
 }
 
@@ -943,6 +1026,20 @@ mod tests {
         out.extend_from_slice(&data_len.to_le_bytes());
         out.extend(std::iter::repeat_n(0_u8, data_len as usize));
         out
+    }
+
+    /// Write a capture the way a killed process leaves one: the header was
+    /// written by `create` and never refreshed, so it declares zero bytes while
+    /// the frames behind it are already on disk.
+    fn crashed_partial(layout: &MeetingLayout, id: &str, frames: usize) {
+        layout.ensure_item(id).expect("item dir");
+        let partial = layout.partial_audio(id).expect("partial");
+        let mut sink = WavSink::create(&partial, 2, 16_000).expect("create");
+        if frames > 0 {
+            // Stereo: two samples per frame.
+            sink.write(&vec![1_i16; frames * 2]).expect("write");
+        }
+        // Dropped rather than finished: no seal runs, exactly like a crash.
     }
 
     #[test]
@@ -1207,6 +1304,174 @@ mod tests {
         assert_eq!(report.missing_audio, 1);
         let meeting = store.meeting(&id).expect("meeting");
         assert_eq!(meeting.audio_state, AUDIO_MISSING);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_partial_recording_is_recovered_as_interrupted() {
+        let root = temp_root("partial");
+        let layout = MeetingLayout::new(&root);
+        layout.ensure().expect("layout");
+        let mut store = Store::open_in_memory().expect("store");
+        let id = model::new_id();
+        recorded(&mut store, &id, AUDIO_RECORDING);
+        crashed_partial(&layout, &id, 16_000);
+
+        let report = store.reconcile(&layout, AT).expect("reconcile");
+        assert_eq!(report.interrupted_recordings, 1);
+        assert_eq!(report.missing_audio, 0);
+        let meeting = store.meeting(&id).expect("meeting");
+        assert_eq!(meeting.audio_state, AUDIO_INTERRUPTED);
+        assert_eq!(meeting.duration_ms, 1_000);
+        assert!(meeting.last_error_code.is_empty());
+        // The bytes are published, so the meeting is playable again instead of
+        // pointing at a file that never existed.
+        assert!(layout.audio(&id).expect("audio").exists());
+        assert!(!layout.partial_audio(&id).expect("partial").exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_empty_partial_is_missing_not_ready() {
+        let root = temp_root("partial-empty");
+        let layout = MeetingLayout::new(&root);
+        layout.ensure().expect("layout");
+        let mut store = Store::open_in_memory().expect("store");
+        let id = model::new_id();
+        recorded(&mut store, &id, AUDIO_RECORDING);
+        crashed_partial(&layout, &id, 0);
+
+        let report = store.reconcile(&layout, AT).expect("reconcile");
+        assert_eq!(report.missing_audio, 1);
+        assert_eq!(report.interrupted_recordings, 0);
+        let meeting = store.meeting(&id).expect("meeting");
+        assert_eq!(meeting.audio_state, AUDIO_MISSING);
+        assert_eq!(meeting.last_error_code, codes::INVALID_AUDIO);
+        // A header with no frames behind it must not become playable audio.
+        assert!(!layout.audio(&id).expect("audio").exists());
+        // The header stays on disk this run: it is the evidence of what was
+        // captured, and a support session may want it.
+        assert!(layout.partial_audio(&id).expect("partial").exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_stray_partial_next_to_published_audio_is_removed() {
+        let root = temp_root("partial-stray");
+        let layout = MeetingLayout::new(&root);
+        layout.ensure().expect("layout");
+        let mut store = Store::open_in_memory().expect("store");
+        let id = model::new_id();
+        recorded(&mut store, &id, AUDIO_READY);
+        layout.ensure_item(&id).expect("item dir");
+        std::fs::write(layout.audio(&id).expect("audio"), wav(8_000)).expect("write");
+        std::fs::write(layout.partial_audio(&id).expect("partial"), wav(16_000))
+            .expect("write partial");
+
+        let report = store.reconcile(&layout, AT).expect("reconcile");
+        assert_eq!(report.interrupted_recordings, 0);
+        assert_eq!(report.missing_audio, 0);
+        let meeting = store.meeting(&id).expect("meeting");
+        assert_eq!(meeting.audio_state, AUDIO_READY);
+        assert!(layout.audio(&id).expect("audio").exists());
+        assert!(!layout.partial_audio(&id).expect("partial").exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_partial_left_by_a_failed_recovery_is_retried() {
+        // The first launch could not publish (a locked file, a drive that was
+        // still waking up) and marked the row `missing`. The bytes are still
+        // there, so the next launch must recover them instead of sweeping the
+        // in-flight file away.
+        let root = temp_root("retry-partial");
+        let layout = MeetingLayout::new(&root);
+        layout.ensure().expect("layout");
+        let id = model::new_id();
+        layout.ensure_item(&id).expect("item");
+        crashed_partial(&layout, &id, 16_000);
+        let mut store = Store::open(&layout.database()).expect("store");
+        store
+            .create(&NewMeeting {
+                id: &id,
+                title: "崩溃后重试",
+                source: SOURCE_RECORDED,
+                duration_ms: 0,
+                audio_state: AUDIO_MISSING,
+                recording_mode: MODE_DUAL,
+                input_device: "",
+                output_device: "",
+                at: AT,
+            })
+            .expect("create");
+
+        let report = store.reconcile(&layout, AT).expect("reconcile");
+        assert_eq!(report.interrupted_recordings, 1);
+        let meeting = store.meeting(&id).expect("meeting");
+        assert_eq!(meeting.audio_state, AUDIO_INTERRUPTED);
+        assert!(meeting.duration_ms >= 900, "{}", meeting.duration_ms);
+        assert!(layout.audio(&id).expect("audio").exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_partial_next_to_missing_audio_is_kept_for_the_next_attempt() {
+        // Nothing was recoverable this time: the in-flight file stays, so the
+        // next launch gets another chance rather than the bytes disappearing.
+        let root = temp_root("keep-partial");
+        let layout = MeetingLayout::new(&root);
+        layout.ensure().expect("layout");
+        let id = model::new_id();
+        layout.ensure_item(&id).expect("item");
+        // A header and nothing behind it: not recoverable, but not to be swept
+        // either, because the row has no published audio.
+        std::fs::write(layout.partial_audio(&id).expect("partial"), [0_u8; 44]).expect("write");
+        let mut store = Store::open(&layout.database()).expect("store");
+        store
+            .create(&NewMeeting {
+                id: &id,
+                title: "空片段",
+                source: SOURCE_RECORDED,
+                duration_ms: 0,
+                audio_state: AUDIO_MISSING,
+                recording_mode: MODE_DUAL,
+                input_device: "",
+                output_device: "",
+                at: AT,
+            })
+            .expect("create");
+
+        store.reconcile(&layout, AT).expect("reconcile");
+        assert!(layout.partial_audio(&id).expect("partial").exists());
+        assert_eq!(store.meeting(&id).expect("meeting").audio_state, AUDIO_MISSING);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_repaired_partial_plays_its_real_length() {
+        let root = temp_root("partial-length");
+        let layout = MeetingLayout::new(&root);
+        layout.ensure().expect("layout");
+        let mut store = Store::open_in_memory().expect("store");
+        let id = model::new_id();
+        recorded(&mut store, &id, AUDIO_RECORDING);
+        crashed_partial(&layout, &id, 16_000);
+
+        store.reconcile(&layout, AT).expect("reconcile");
+        let probe = probe_wav(&layout.audio(&id).expect("audio")).expect("probe");
+        // Exactly one second was captured. A header rewritten from the bytes on
+        // disk must report that, not the zero it was sealed with.
+        assert!(
+            (probe.duration_ms - 1_000).abs() <= 2,
+            "one second of frames probed as {}ms",
+            probe.duration_ms
+        );
+        assert_eq!(probe.sample_rate, 16_000);
+        assert_eq!(probe.channels, 2);
+        assert_eq!(
+            store.meeting(&id).expect("meeting").duration_ms,
+            probe.duration_ms
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 

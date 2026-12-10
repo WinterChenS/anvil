@@ -70,10 +70,33 @@ impl MeetingLayout {
     }
 
     /// The folder for one meeting, created if needed.
+    ///
+    /// The folder is re-checked after creation: `ensure` proves the root once at
+    /// start-up, but a directory junction dropped in `items/` later would send
+    /// every write somewhere else. Canonical containment catches that per item,
+    /// on any drive, without re-resolving the volume on every write.
     pub fn ensure_item(&self, id: &str) -> Result<PathBuf> {
         let dir = self.item_dir(id)?;
         std::fs::create_dir_all(&dir)?;
+        self.assert_inside(&dir)?;
         Ok(dir)
+    }
+
+    /// Whether `path`, once resolved, is still under the meeting root.
+    fn assert_inside(&self, path: &Path) -> Result<()> {
+        let root = std::fs::canonicalize(self.root()).map_err(|error| {
+            Error::Storage(format!("the meeting root cannot be resolved: {error}"))
+        })?;
+        let resolved = std::fs::canonicalize(path)
+            .map_err(|error| Error::Storage(format!("the meeting folder cannot be resolved: {error}")))?;
+        if !resolved.starts_with(&root) {
+            return Err(Error::Storage(format!(
+                "{} is outside the meeting root {}",
+                resolved.display(),
+                root.display()
+            )));
+        }
+        Ok(())
     }
 
     /// Where the finished audio lives.
@@ -112,9 +135,12 @@ impl MeetingLayout {
                 "this meeting already has audio",
             ));
         }
-        if let Ok(handle) = File::open(&partial) {
-            let _ = handle.sync_all();
-        }
+        // A rename does not wait for the bytes: without this the row can say
+        // `ready` while the tail of the file is still in the page cache.
+        // Windows needs write access to flush a file's buffers.
+        let handle = std::fs::OpenOptions::new().write(true).open(&partial)?;
+        handle.sync_all()?;
+        drop(handle);
         std::fs::rename(&partial, &audio)?;
         Ok(audio)
     }
@@ -126,6 +152,11 @@ impl MeetingLayout {
     /// are still there.
     pub fn remove_item(&self, id: &str) -> Result<()> {
         let dir = self.item_dir(id)?;
+        // A junction here would make `remove_dir_all` delete someone else's
+        // directory; refuse rather than trust the path.
+        if dir.exists() {
+            self.assert_inside(&dir)?;
+        }
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

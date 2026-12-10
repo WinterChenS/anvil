@@ -24,6 +24,15 @@ use super::{Error, Result};
 /// hard kill) without a syscall per audio callback.
 const TICK: Duration = Duration::from_millis(200);
 
+/// How long a track may go quiet before the missing audio is treated as a gap
+/// and filled with silence, instead of holding the other track back.
+const STARVE_GRACE: Duration = Duration::from_millis(500);
+
+/// Two minutes of audio per track. Past this the writer is not keeping up with
+/// the device, and growing the queue would trade a visible gap for an
+/// out-of-memory crash later.
+const MAX_QUEUED_FRAMES: usize = RECORD_RATE as usize * 120;
+
 /// Recording states, as the page sees them.
 pub const STATE_RECORDING: &str = "recording";
 pub const STATE_PAUSED: &str = "paused";
@@ -44,6 +53,11 @@ pub struct Snapshot {
     pub system_level: f32,
     /// Stable codes for anything that went wrong while running.
     pub errors: Vec<String>,
+    /// Gaps detected on either track: audio the device never delivered, filled
+    /// with silence so the timeline stays true.
+    pub gaps: u32,
+    /// Total length of those gaps, in milliseconds.
+    pub gap_ms: i64,
     /// Increases on every change; the page drops a snapshot older than the one
     /// it already has, which is what stops a slow poll from undoing a resume.
     pub revision: u64,
@@ -69,6 +83,8 @@ struct Live {
     mic_level: f32,
     system_level: f32,
     errors: Vec<String>,
+    gaps: u32,
+    gap_ms: i64,
     revision: u64,
 }
 
@@ -107,6 +123,8 @@ impl Recorder {
             mic_level: 0.0,
             system_level: 0.0,
             errors: Vec::new(),
+            gaps: 0,
+            gap_ms: 0,
             revision: 1,
         }));
         let (control, receiver) = channel();
@@ -204,6 +222,8 @@ impl Recorder {
             mic_level: live.2,
             system_level: live.3,
             errors: live.4,
+            gaps: live.6,
+            gap_ms: live.7,
             revision: live.5,
         }
     }
@@ -291,7 +311,7 @@ impl Drop for Recorder {
     }
 }
 
-fn live_state(live: &Live) -> (String, i64, f32, f32, Vec<String>, u64) {
+fn live_state(live: &Live) -> (String, i64, f32, f32, Vec<String>, u64, u32, i64) {
     let active_ms = (live.frames as i64) * 1000 / i64::from(RECORD_RATE);
     (
         live.state.clone(),
@@ -300,122 +320,244 @@ fn live_state(live: &Live) -> (String, i64, f32, f32, Vec<String>, u64) {
         live.system_level,
         live.errors.clone(),
         live.revision,
+        live.gaps,
+        live.gap_ms,
     )
 }
 
-/// The writer loop: pair the two tracks, write, seal on a schedule.
+/// The writer loop: place both tracks on one timeline, write, seal on a
+/// schedule.
+///
+/// The timeline is the recorder's own monotonic clock, not the arrival order of
+/// the blocks. Each block carries the instant the device delivered it, so a
+/// track that is late is written late rather than shifted into the other
+/// track's speech. When a device stops delivering for longer than
+/// [`STARVE_GRACE`], the missing span is filled with silence and counted as a
+/// gap: the file stays the same length as the meeting, and the user can see
+/// that something was lost instead of hearing the tracks slide apart.
 fn spawn_writer(
-    mut sink: WavSink,
+    sink: WavSink,
     receiver: Receiver<Control>,
     live: Arc<Mutex<Live>>,
     dual: bool,
 ) -> std::thread::JoinHandle<Result<()>> {
+    let writer = Writer {
+        sink,
+        mic: VecDeque::new(),
+        system: VecDeque::new(),
+        live,
+        dual,
+        origin: None,
+        written: 0,
+        last_block: [None, None],
+        in_gap: [false, false],
+    };
     std::thread::Builder::new()
         .name("meeting-writer".to_string())
-        .spawn(move || {
-            let mut mic: VecDeque<f32> = VecDeque::new();
-            let mut system: VecDeque<f32> = VecDeque::new();
-            let mut paused = false;
-            // How long one track may be behind before it is treated as silent.
-            // Without this wait, a block from one device arriving a tick late
-            // would shift that track by a whole block and the two channels would
-            // no longer line up.
-            const WAIT_FOR_OTHER: Duration = Duration::from_secs(1);
-            let mut starved: Option<Instant> = None;
+        .spawn(move || writer.run(receiver))
+        .expect("spawn the meeting writer")
+}
 
-            let flush = |sink: &mut WavSink,
-                         mic: &mut VecDeque<f32>,
-                         system: &mut VecDeque<f32>,
-                         live: &Arc<Mutex<Live>>|
-             -> Result<()> {
-                // One tick is at most a second of audio; more than that means a
-                // stalled stream and writing it all at once would spike memory.
-                let frames = if dual {
-                    mic.len().max(system.len())
-                } else {
-                    mic.len()
-                }
-                .min(RECORD_RATE as usize);
-                if frames == 0 {
-                    return sink.seal_if_due().map(|_| ());
-                }
-                let mut samples = Vec::with_capacity(frames * 2);
-                let mut mic_energy = 0.0_f32;
-                let mut system_energy = 0.0_f32;
-                for _ in 0..frames {
-                    let left = mic.pop_front().unwrap_or(0.0);
-                    let right = if dual {
-                        system.pop_front().unwrap_or(0.0)
-                    } else {
-                        0.0
+/// The writer's state, so the loop below stays readable.
+struct Writer {
+    sink: WavSink,
+    mic: VecDeque<f32>,
+    system: VecDeque<f32>,
+    live: Arc<Mutex<Live>>,
+    dual: bool,
+    /// Start of the recording's timeline. Moved forward by a pause, so the
+    /// paused stretch is in neither the file nor the clock.
+    origin: Option<Instant>,
+    /// Frames already written, which is also the position on the timeline.
+    written: u64,
+    /// When each track last delivered a block.
+    last_block: [Option<Instant>; 2],
+    /// Whether a gap is already being counted, so one gap is one event.
+    in_gap: [bool; 2],
+}
+
+impl Writer {
+    fn run(mut self, receiver: Receiver<Control>) -> Result<()> {
+        let mut paused = false;
+        let mut paused_at: Option<Instant> = None;
+        loop {
+            match receiver.recv_timeout(TICK) {
+                Ok(Control::Block(block)) => {
+                    let index = match block.track {
+                        Track::Microphone => 0,
+                        Track::System => 1,
                     };
-                    mic_energy += left * left;
-                    system_energy += right * right;
-                    samples.push(to_pcm(left));
-                    samples.push(to_pcm(right));
-                }
-                sink.write(&samples)?;
-                sink.seal_if_due()?;
-                if let Ok(mut live) = live.lock() {
-                    live.frames += frames as u64;
-                    live.mic_level = (mic_energy / frames as f32).sqrt();
-                    live.system_level = (system_energy / frames as f32).sqrt();
-                    live.revision += 1;
-                }
-                Ok(())
-            };
-
-            loop {
-                match receiver.recv_timeout(TICK) {
-                    Ok(Control::Block(block)) => {
-                        if paused {
-                            continue;
-                        }
-                        match block.track {
-                            Track::Microphone => mic.extend(block.samples),
-                            Track::System => {
-                                if dual {
-                                    system.extend(block.samples);
-                                }
-                            }
-                        }
-                    }
-                    Ok(Control::Pause) => {
-                        paused = true;
-                        // Audio captured between "pause" being asked for and the
-                        // writer seeing it belongs to the paused stretch.
-                        mic.clear();
-                        system.clear();
-                    }
-                    Ok(Control::Resume) => paused = false,
-                    Ok(Control::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-                    Err(RecvTimeoutError::Timeout) => {}
-                }
-                if paused {
-                    continue;
-                }
-                if dual && (mic.is_empty() || system.is_empty()) {
-                    let since = *starved.get_or_insert_with(Instant::now);
-                    if since.elapsed() < WAIT_FOR_OTHER {
-                        // Hold the track we do have until the other one speaks
-                        // or the wait expires; keep sealing meanwhile.
-                        sink.seal_if_due()?;
+                    self.last_block[index] = Some(block.at);
+                    if paused {
+                        // Captured after the pause boundary: not part of this
+                        // recording.
                         continue;
                     }
-                } else {
-                    starved = None;
+                    let queue = if index == 0 { &mut self.mic } else { &mut self.system };
+                    if queue.len() + block.samples.len() > MAX_QUEUED_FRAMES {
+                        // The writer is behind the device. Dropping the newest
+                        // block and recording a gap is honest; growing without
+                        // bound trades a visible gap for an out-of-memory crash.
+                        self.note_error(format!("{}: audio queue overflow", self.track_name(index)));
+                        self.in_gap[index] = false;
+                        continue;
+                    }
+                    queue.extend(block.samples);
+                    self.in_gap[index] = false;
                 }
-                flush(&mut sink, &mut mic, &mut system, &live)?;
+                Ok(Control::Pause) => {
+                    // Everything already captured belongs to the recording;
+                    // flush it before the boundary moves.
+                    self.flush(Instant::now(), true)?;
+                    paused = true;
+                    paused_at = Some(Instant::now());
+                    self.mic.clear();
+                    self.system.clear();
+                }
+                Ok(Control::Resume) => {
+                    if let (Some(at), Some(origin)) = (paused_at.take(), self.origin) {
+                        // The pause is in neither the file nor the clock.
+                        self.origin = Some(origin + at.elapsed());
+                    }
+                    let now = Instant::now();
+                    self.last_block = [Some(now), Some(now)];
+                    self.in_gap = [false, false];
+                    paused = false;
+                }
+                Ok(Control::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
             }
+            if paused {
+                continue;
+            }
+            self.flush(Instant::now(), false)?;
+        }
 
+        if !paused {
             // Whatever is still buffered belongs to the recording.
-            if !paused {
-                flush(&mut sink, &mut mic, &mut system, &live)?;
+            self.flush(Instant::now(), true)?;
+        }
+        self.sink.seal()?;
+        Ok(())
+    }
+
+    fn track_name(&self, index: usize) -> &'static str {
+        if index == 0 { "microphone" } else { "system audio" }
+    }
+
+    fn len(&self, index: usize) -> usize {
+        if index == 0 { self.mic.len() } else { self.system.len() }
+    }
+
+    /// Whether this track has been quiet long enough for a shortage to be a
+    /// real gap rather than a block still in flight.
+    fn starved(&self, index: usize, now: Instant) -> bool {
+        match self.last_block[index] {
+            Some(at) => now.saturating_duration_since(at) >= STARVE_GRACE,
+            None => true,
+        }
+    }
+
+    fn note_error(&self, message: String) {
+        if let Ok(mut live) = self.live.lock() {
+            live.errors.push(message);
+            live.revision += 1;
+        }
+    }
+
+    /// Frames the timeline says should exist by `now`.
+    fn target(&self, now: Instant) -> u64 {
+        let Some(origin) = self.origin else {
+            return 0;
+        };
+        (now.saturating_duration_since(origin).as_secs_f64() * f64::from(RECORD_RATE)) as u64
+    }
+
+    /// Write the frames that are due. `force` drains everything buffered, which
+    /// is what pause and stop need so no captured audio is lost.
+    fn flush(&mut self, now: Instant, force: bool) -> Result<()> {
+        if self.origin.is_none() {
+            if self.mic.is_empty() && self.system.is_empty() {
+                return self.sink.seal_if_due().map(|_| ());
             }
-            sink.seal()?;
-            Ok(())
-        })
-        .expect("spawn the meeting writer")
+            // The timeline starts with the first audio we actually hold, not
+            // with the moment the recorder was created.
+            self.origin = Some(now);
+        }
+        let mut frames = self.target(now).saturating_sub(self.written);
+        if force {
+            // A pause or a stop ends the recording where the audio ends: pad
+            // only to the longer track so the two stay interleaved.
+            let buffered = self.mic.len().max(if self.dual { self.system.len() } else { 0 });
+            frames = buffered as u64;
+        } else {
+            // One second per tick is the ceiling: after a stall the backlog is
+            // written over several ticks instead of in one spike.
+            frames = frames.min(u64::from(RECORD_RATE));
+            // A track that is behind holds the write back, but only until its
+            // silence becomes a gap.
+            for index in 0..2 {
+                if index == 1 && !self.dual {
+                    continue;
+                }
+                let available = self.len(index) as u64;
+                if available < frames && !self.starved(index, now) {
+                    frames = available;
+                }
+            }
+        }
+        if frames == 0 {
+            return self.sink.seal_if_due().map(|_| ());
+        }
+
+        // A shortage that has outlived the grace period is a gap: fill it with
+        // silence and count it once.
+        for index in 0..2 {
+            if index == 1 && !self.dual {
+                continue;
+            }
+            let available = self.len(index) as u64;
+            if available < frames && (force || self.starved(index, now)) {
+                let missing = frames - available;
+                if !self.in_gap[index] {
+                    self.in_gap[index] = true;
+                    if let Ok(mut live) = self.live.lock() {
+                        live.gaps += 1;
+                    }
+                }
+                if let Ok(mut live) = self.live.lock() {
+                    live.gap_ms += (missing as i64) * 1000 / i64::from(RECORD_RATE);
+                    live.revision += 1;
+                }
+            }
+        }
+
+        let mut samples = Vec::with_capacity(frames as usize * 2);
+        let mut mic_energy = 0.0_f32;
+        let mut system_energy = 0.0_f32;
+        for _ in 0..frames {
+            let left = self.mic.pop_front().unwrap_or(0.0);
+            let right = if self.dual {
+                self.system.pop_front().unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            mic_energy += left * left;
+            system_energy += right * right;
+            samples.push(to_pcm(left));
+            samples.push(to_pcm(right));
+        }
+        self.sink.write(&samples)?;
+        self.sink.seal_if_due()?;
+        self.written += frames;
+        if let Ok(mut live) = self.live.lock() {
+            live.frames = self.written;
+            live.mic_level = (mic_energy / frames as f32).sqrt();
+            live.system_level = (system_energy / frames as f32).sqrt();
+            live.revision += 1;
+        }
+        Ok(())
+    }
 }
 
 /// A tiny source of synthetic blocks, used by the tests and by the recorder's
@@ -425,6 +567,7 @@ fn synthetic(track: Track, count: usize, value: f32) -> Block {
     Block {
         track,
         samples: vec![value; count],
+        at: Instant::now(),
     }
 }
 
@@ -458,19 +601,25 @@ mod tests {
             mic_level: 0.0,
             system_level: 0.0,
             errors: Vec::new(),
+            gaps: 0,
+            gap_ms: 0,
             revision: 0,
         }));
         let (tx, rx) = channel();
         let writer = spawn_writer(sink, rx, Arc::clone(&live), true);
 
         // Microphone on the left, system on the right: the two must not be
-        // summed, or "both sources are present" would be unverifiable.
-        tx.send(Control::Block(synthetic(Track::Microphone, 16_000, 0.5)))
-            .expect("mic");
+        // summed, or "both sources are present" would be unverifiable. Both
+        // devices deliver continuously, as real streams do; a one-shot block per
+        // track would be a device that started late, which is a different case.
+        for _ in 0..10 {
+            tx.send(Control::Block(synthetic(Track::Microphone, 1_600, 0.5)))
+                .expect("mic");
+            tx.send(Control::Block(synthetic(Track::System, 1_600, -0.5)))
+                .expect("system");
+            std::thread::sleep(TICK / 2);
+        }
         std::thread::sleep(TICK * 2);
-        tx.send(Control::Block(synthetic(Track::System, 16_000, -0.5)))
-            .expect("system");
-        std::thread::sleep(TICK * 4);
         tx.send(Control::Stop).expect("stop");
         writer.join().expect("join").expect("writer");
 
@@ -501,6 +650,8 @@ mod tests {
             mic_level: 0.0,
             system_level: 0.0,
             errors: Vec::new(),
+            gaps: 0,
+            gap_ms: 0,
             revision: 0,
         }));
         let (tx, rx) = channel();
@@ -546,6 +697,8 @@ mod tests {
             mic_level: 0.0,
             system_level: 0.0,
             errors: Vec::new(),
+            gaps: 0,
+            gap_ms: 0,
             revision: 0,
         }));
         let (tx, rx) = channel();
@@ -567,6 +720,105 @@ mod tests {
     }
 
     #[test]
+    fn a_track_that_goes_quiet_becomes_a_counted_gap_not_a_shift() {
+        let root = temp_root("gap");
+        let layout = MeetingLayout::new(&root);
+        layout.ensure().expect("layout");
+        let id = model::new_id();
+        layout.ensure_item(&id).expect("item");
+        let sink = WavSink::create(&layout.partial_audio(&id).expect("partial"), 2, RECORD_RATE)
+            .expect("sink");
+        let live = Arc::new(Mutex::new(Live {
+            state: STATE_RECORDING.to_string(),
+            frames: 0,
+            mic_level: 0.0,
+            system_level: 0.0,
+            errors: Vec::new(),
+            gaps: 0,
+            gap_ms: 0,
+            revision: 0,
+        }));
+        let (tx, rx) = channel();
+        let writer = spawn_writer(sink, rx, Arc::clone(&live), true);
+
+        // The microphone keeps talking while the system device goes silent for
+        // well past the grace period, then comes back.
+        for _ in 0..5 {
+            tx.send(Control::Block(synthetic(Track::Microphone, 1_600, 0.4)))
+                .expect("mic");
+            tx.send(Control::Block(synthetic(Track::System, 1_600, -0.4)))
+                .expect("system");
+            std::thread::sleep(TICK / 2);
+        }
+        std::thread::sleep(STARVE_GRACE * 2);
+        for _ in 0..5 {
+            tx.send(Control::Block(synthetic(Track::Microphone, 1_600, 0.4)))
+                .expect("mic");
+            tx.send(Control::Block(synthetic(Track::System, 1_600, -0.4)))
+                .expect("system");
+            std::thread::sleep(TICK / 2);
+        }
+        std::thread::sleep(TICK * 2);
+        tx.send(Control::Stop).expect("stop");
+        writer.join().expect("join").expect("writer");
+
+        let (gaps, gap_ms) = {
+            let live = live.lock().unwrap();
+            (live.gaps, live.gap_ms)
+        };
+        assert!(gaps >= 1, "the silence must be counted, not silently joined");
+        assert!(gap_ms >= 300, "gap of {gap_ms} ms");
+
+        // The file still spans the meeting: the silence was filled, so the
+        // system audio after the gap did not slide into earlier speech.
+        let probe = probe_wav(&layout.partial_audio(&id).expect("partial")).expect("probe");
+        assert!(probe.duration_ms >= 1_000, "{}", probe.duration_ms);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_oversized_block_is_refused_instead_of_growing_the_queue() {
+        let root = temp_root("overflow");
+        let layout = MeetingLayout::new(&root);
+        layout.ensure().expect("layout");
+        let id = model::new_id();
+        layout.ensure_item(&id).expect("item");
+        let sink = WavSink::create(&layout.partial_audio(&id).expect("partial"), 2, RECORD_RATE)
+            .expect("sink");
+        let live = Arc::new(Mutex::new(Live {
+            state: STATE_RECORDING.to_string(),
+            frames: 0,
+            mic_level: 0.0,
+            system_level: 0.0,
+            errors: Vec::new(),
+            gaps: 0,
+            gap_ms: 0,
+            revision: 0,
+        }));
+        let (tx, rx) = channel();
+        let writer = spawn_writer(sink, rx, Arc::clone(&live), false);
+
+        // Two minutes is the ceiling; a single block past it cannot come from a
+        // device, and holding it would be an unbounded queue by another name.
+        tx.send(Control::Block(synthetic(
+            Track::Microphone,
+            MAX_QUEUED_FRAMES + 1,
+            0.1,
+        )))
+        .expect("huge");
+        std::thread::sleep(TICK * 2);
+        tx.send(Control::Stop).expect("stop");
+        writer.join().expect("join").expect("writer");
+
+        let errors = live.lock().unwrap().errors.clone();
+        assert!(
+            errors.iter().any(|error| error.contains("overflow")),
+            "{errors:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
     fn a_dropped_recorder_still_seals_its_file() {
         let root = temp_root("drop");
         let layout = MeetingLayout::new(&root);
@@ -581,6 +833,8 @@ mod tests {
             mic_level: 0.0,
             system_level: 0.0,
             errors: Vec::new(),
+            gaps: 0,
+            gap_ms: 0,
             revision: 0,
         }));
         let (tx, rx) = channel();

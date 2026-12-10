@@ -10,7 +10,7 @@
 //! "both sources are in the file" checkable instead of a guess.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,14 @@ use super::{Error, Result};
 
 /// Fixed PCM header: RIFF/WAVE + `fmt ` + `data`.
 pub const HEADER_BYTES: u64 = 44;
+
+/// Largest `data` chunk a canonical RIFF/WAVE file can describe.
+///
+/// The size fields are 32-bit; past this a WAV cannot represent the audio, and
+/// silently saturating (which the header writer used to do) produces a file
+/// whose declared length is a lie. Two hours of 16 kHz stereo is 230 MB, so this
+/// only matters for pathological sessions — but it must stop, not corrupt.
+pub const MAX_DATA_BYTES: u64 = u32::MAX as u64 - 36;
 
 /// How often the header is refreshed while recording.
 ///
@@ -72,6 +80,13 @@ impl WavSink {
         if samples.is_empty() {
             return Ok(());
         }
+        let bytes = (samples.len() as u64) * 2;
+        if self.data_bytes + bytes > MAX_DATA_BYTES {
+            return Err(Error::conflict(
+                super::model::codes::STORAGE_UNAVAILABLE,
+                "the recording reached the largest length a WAV file can describe",
+            ));
+        }
         let mut bytes = Vec::with_capacity(samples.len() * 2);
         for sample in samples {
             bytes.extend_from_slice(&sample.to_le_bytes());
@@ -119,6 +134,55 @@ impl WavSink {
     #[must_use]
     pub fn bytes(&self) -> u64 {
         self.data_bytes
+    }
+
+    /// Rewrite a WAV's size fields from the bytes actually on disk.
+    ///
+    /// A process killed mid-recording leaves the header as it was at the last
+    /// seal, which may claim zero bytes while gigabytes are behind it. Recovery
+    /// reads the real length instead of trusting the header, and this is what
+    /// makes the file playable again.
+    pub fn repair(path: &Path) -> Result<u64> {
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        let length = file.metadata()?.len();
+        if length < HEADER_BYTES {
+            return Err(Error::conflict(
+                super::model::codes::INVALID_AUDIO,
+                "the partial recording is shorter than a WAV header",
+            ));
+        }
+        let mut head = [0_u8; HEADER_BYTES as usize];
+        file.read_exact(&mut head)?;
+        if &head[0..4] != b"RIFF" || &head[8..12] != b"WAVE" {
+            return Err(Error::conflict(
+                super::model::codes::INVALID_AUDIO,
+                "the partial recording is not a WAV file",
+            ));
+        }
+        let channels = u16::from_le_bytes([head[22], head[23]]).max(1);
+        let rate = u32::from_le_bytes([head[24], head[25], head[26], head[27]]);
+        if rate == 0 {
+            return Err(Error::conflict(
+                super::model::codes::INVALID_AUDIO,
+                "the partial recording has no sample rate",
+            ));
+        }
+        // Drop a torn final frame rather than declaring half of it.
+        let frame_bytes = u64::from(channels) * 2;
+        let data_bytes = ((length - HEADER_BYTES) / frame_bytes) * frame_bytes;
+        if data_bytes > MAX_DATA_BYTES {
+            // Clamping would write a header that describes less audio than the
+            // file holds; refusing keeps the bytes and reports the truth.
+            return Err(Error::conflict(
+                super::model::codes::STORAGE_UNAVAILABLE,
+                "the partial recording is longer than a WAV file can describe",
+            ));
+        }
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&header(channels, rate, data_bytes))?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(data_bytes)
     }
 
     /// Seal and close. The caller publishes the file afterwards.
