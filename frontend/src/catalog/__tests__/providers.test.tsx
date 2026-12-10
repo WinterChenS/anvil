@@ -66,6 +66,7 @@ function providersFixture(): ProviderSnapshot {
         credential: 'api_key',
         keyHint: '••••9999',
         models: ['qwen3-coder'],
+        modelLimits: [{ id: 'qwen3-coder', contextWindow: 1_000_000, maxTokens: 384_000 }],
       }),
     ],
     authPath: '/home/u/.pi/agent/auth.json',
@@ -93,6 +94,7 @@ function installHost(
       if (command === 'pi_provider_logout') return providersFixture()
       if (command === 'pi_provider_custom_save') return providersFixture()
       if (command === 'pi_provider_custom_remove') return providersFixture()
+      if (command === 'pi_provider_model_limits') return providersFixture()
       if (command === 'pi_provider_login') return 'session-1'
       return null
     },
@@ -631,6 +633,61 @@ describe('provider accounts panel', () => {
     expect(await screen.findByTestId('catalog-providers-warning')).toHaveTextContent(
       'auth.json does not parse',
     )
+  })
+})
+
+describe('model limits', () => {
+  it('writes the window and output budget where pi reads them', async () => {
+    const host = installHost()
+    render(
+      <LanguageProvider>
+        <CatalogProvidersPanel />
+      </LanguageProvider>,
+    )
+
+    const row = await screen.findByTestId('provider-row-my-gateway')
+    await userEvent.click(within(row).getByTestId('provider-limits-my-gateway'))
+
+    const dialog = await screen.findByTestId('provider-limits-dialog')
+    // The declared window is the number the gauge and pi's compaction threshold
+    // both read, so it is shown as it stands before editing.
+    const window = within(dialog).getByLabelText('qwen3-coder 的上下文窗口')
+    expect(window).toHaveValue('1000000')
+
+    await userEvent.clear(window)
+    await userEvent.type(window, '65536')
+    await userEvent.click(within(dialog).getByTestId('provider-limits-save'))
+
+    await waitFor(() =>
+      expect(host.calls.some((call) => call.command === 'pi_provider_model_limits')).toBe(true),
+    )
+    const call = host.calls.find((entry) => entry.command === 'pi_provider_model_limits')
+    expect(call?.args).toMatchObject({
+      providerId: 'my-gateway',
+      modelId: 'qwen3-coder',
+      contextWindow: 65536,
+      maxTokens: 384000,
+    })
+  })
+
+  it('refuses a value that is not a positive whole number', async () => {
+    const host = installHost()
+    render(
+      <LanguageProvider>
+        <CatalogProvidersPanel />
+      </LanguageProvider>,
+    )
+
+    const row = await screen.findByTestId('provider-row-my-gateway')
+    await userEvent.click(within(row).getByTestId('provider-limits-my-gateway'))
+    const dialog = await screen.findByTestId('provider-limits-dialog')
+    const window = within(dialog).getByLabelText('qwen3-coder 的上下文窗口')
+    await userEvent.clear(window)
+    await userEvent.type(window, '0')
+    await userEvent.click(within(dialog).getByTestId('provider-limits-save'))
+
+    expect(await screen.findByTestId('provider-limits-error')).toHaveTextContent('正整数')
+    expect(host.calls.some((entry) => entry.command === 'pi_provider_model_limits')).toBe(false)
   })
 })
 

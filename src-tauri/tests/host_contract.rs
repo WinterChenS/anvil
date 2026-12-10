@@ -878,6 +878,7 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-pi-provider-logout",
             "allow-pi-provider-models-fetch",
             "allow-pi-provider-custom-save",
+            "allow-pi-provider-model-limits",
             "allow-pi-provider-custom-remove",
             "allow-pi-provider-login",
             "allow-pi-provider-login-submit",

@@ -373,6 +373,49 @@ pub async fn pi_provider_custom_save(
     Ok(providers::snapshot(&home))
 }
 
+/// What the limits editor submits: two numbers for one model.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelLimitsDraft {
+    pub provider_id: String,
+    pub model_id: String,
+    #[serde(default)]
+    pub context_window: Option<i64>,
+    #[serde(default)]
+    pub max_tokens: Option<i64>,
+}
+
+/// Write the window and output budget one model runs under.
+///
+/// pi reads both from `models.json` at start-up: its own auto-compaction uses
+/// `contextWindow - reserve`, and the page's gauge divides by the same number.
+/// A window declared far above the real route is why a context can read five
+/// percent full while the provider is about to cut the stream, so correcting it
+/// here is the fix, not a cosmetic field.
+#[tauri::command]
+pub async fn pi_provider_model_limits(
+    state: State<'_, CatalogState>,
+    draft: ModelLimitsDraft,
+) -> Result<ProviderSnapshot, String> {
+    let home = state.home().to_path_buf();
+    providers::set_model_limits(
+        &home,
+        &draft.provider_id,
+        &draft.model_id,
+        draft.context_window,
+        draft.max_tokens,
+    )
+    .map_err(|error| error.to_wire())?;
+    // The numbers are read by the runtime, not by this page: re-probe and
+    // re-sync so the model list reflects what pi will now run.
+    let _ = state.with_service(|service| {
+        let _ = service.probe_runtime("pi");
+        let _ = service.sync_models("pi");
+        Ok(())
+    });
+    Ok(providers::snapshot(&home))
+}
+
 /// What the model-sync button sends: enough to ask, no more.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]

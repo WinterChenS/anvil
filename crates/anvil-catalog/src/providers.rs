@@ -603,6 +603,22 @@ pub struct ProviderAccount {
     pub key_hint: Option<String>,
     /// Models the `models.json` entry declares (custom providers only).
     pub models: Vec<String>,
+    /// The limits each of those models runs under, as pi reads them.
+    ///
+    /// A declared window far above what the upstream really serves makes both
+    /// the context gauge and pi's own compaction threshold wrong: the gauge
+    /// reads a few percent while the provider is about to cut the stream.
+    pub model_limits: Vec<ProviderModelLimits>,
+}
+
+/// One model of a custom provider, with the two numbers pi runs it under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderModelLimits {
+    pub id: String,
+    /// `None` when the entry does not say (pi then uses the provider default).
+    pub context_window: Option<i64>,
+    pub max_tokens: Option<i64>,
 }
 
 /// The catalogue plus what is stored for it right now.
@@ -788,6 +804,7 @@ pub fn snapshot(home: &Path) -> ProviderSnapshot {
                     .map(str::to_string),
                 key_hint: hint,
                 models: Vec::new(),
+                model_limits: Vec::new(),
             }
         })
         .collect();
@@ -803,17 +820,27 @@ pub fn snapshot(home: &Path) -> ProviderSnapshot {
             .get("apiKey")
             .or_else(|| entry.get("api_key"))
             .and_then(Value::as_str);
-        let models: Vec<String> = entry
+        let declared: Vec<Value> = entry
             .get("models")
             .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.get("id").and_then(Value::as_str))
-                    .map(str::to_string)
-                    .collect()
-            })
+            .cloned()
             .unwrap_or_default();
+        let models: Vec<String> = declared
+            .iter()
+            .filter_map(|item| item.get("id").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect();
+        let model_limits: Vec<ProviderModelLimits> = declared
+            .iter()
+            .filter_map(|item| {
+                let id = item.get("id").and_then(Value::as_str)?;
+                Some(ProviderModelLimits {
+                    id: id.to_string(),
+                    context_window: item.get("contextWindow").and_then(Value::as_i64),
+                    max_tokens: item.get("maxTokens").and_then(Value::as_i64),
+                })
+            })
+            .collect();
         accounts.push(ProviderAccount {
             id: id.clone(),
             name: entry
@@ -840,6 +867,7 @@ pub fn snapshot(home: &Path) -> ProviderSnapshot {
             base_url_override: None,
             key_hint: key.map(key_hint),
             models,
+            model_limits,
         });
     }
 
@@ -1041,6 +1069,91 @@ pub fn save_custom_provider(home: &Path, draft: &CustomProviderDraft) -> Result<
     write_object(&models_file(home), &root)
 }
 
+/// Set the window and output budget one model runs under, in `models.json`.
+///
+/// These two numbers are what pi's own context management reads: it compacts
+/// automatically at `contextWindow - reserve`, and the page's gauge divides by
+/// the same window. A provider entry that declares a million-token window while
+/// the upstream route really serves 64k makes both silently wrong — the gauge
+/// reads five percent, compaction never fires, and the provider cuts the stream
+/// mid-answer. `None` removes a number, so a wrong value can be taken out again.
+pub fn set_model_limits(
+    home: &Path,
+    provider_id: &str,
+    model_id: &str,
+    context_window: Option<i64>,
+    max_tokens: Option<i64>,
+) -> Result<()> {
+    for (name, value) in [
+        ("context window", context_window),
+        ("max tokens", max_tokens),
+    ] {
+        if let Some(value) = value
+            && value <= 0
+        {
+            return Err(Error::Rejected(format!(
+                "{name} must be a positive number of tokens"
+            )));
+        }
+    }
+    if let (Some(window), Some(max)) = (context_window, max_tokens)
+        && max > window
+    {
+        return Err(Error::Rejected(
+            "max tokens cannot be larger than the context window".into(),
+        ));
+    }
+    let provider_id = provider_id.trim();
+    let model_id = model_id.trim();
+    if model_id.is_empty() {
+        return Err(Error::Rejected("model id must not be empty".into()));
+    }
+
+    let mut root = read_object(&models_file(home), 8 << 20)?;
+    let entry = root
+        .get_mut("providers")
+        .and_then(|providers| providers.get_mut(provider_id))
+        .ok_or_else(|| {
+            Error::Rejected(format!(
+                "provider {provider_id:?} is not declared in models.json"
+            ))
+        })?;
+    let models = entry
+        .get_mut("models")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| {
+            Error::Rejected(format!("provider {provider_id:?} declares no models"))
+        })?;
+    let index = models
+        .iter()
+        .position(|item| item.get("id").and_then(Value::as_str) == Some(model_id))
+        .ok_or_else(|| {
+            Error::Rejected(format!(
+                "model {model_id:?} is not declared by provider {provider_id:?}"
+            ))
+        })?;
+    let item = &mut models[index];
+    if !item.is_object() {
+        // A bare string entry: keep the id, add the numbers around it.
+        *item = json!({ "id": model_id });
+    }
+    let object = item.as_object_mut().expect("made an object above");
+    for (key, value) in [
+        ("contextWindow", context_window),
+        ("maxTokens", max_tokens),
+    ] {
+        match value {
+            Some(value) => {
+                object.insert(key.to_string(), json!(value));
+            }
+            None => {
+                object.remove(key);
+            }
+        }
+    }
+    write_object(&models_file(home), &root)
+}
+
 /// Where a custom provider points and what it authenticates with.
 pub struct CustomTarget {
     pub base_url: String,
@@ -1197,7 +1310,24 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// Keep this suite off the live `~/.pi` agent directory.
+    ///
+    /// `config_dir` honours `PI_CODING_AGENT_DIR`, and a Pi-hosted agent session
+    /// exports exactly that. Running these tests from one therefore wrote their
+    /// fixtures over the developer's real `models.json` and `auth.json` — a
+    /// shadow copy of a home directory proved it. Every test works on a scratch
+    /// home, so the variable is removed once, before the first store call.
+    fn isolate_agent_dir() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // SAFETY (edition 2024): the removal happens before the first store
+            // call in this binary, and no test here needs the variable.
+            unsafe { std::env::remove_var("PI_CODING_AGENT_DIR") };
+        });
+    }
+
     fn scratch(name: &str) -> PathBuf {
+        isolate_agent_dir();
         let dir = std::env::temp_dir().join(format!(
             "anvil-providers-{name}-{}-{:?}",
             std::process::id(),
@@ -1205,6 +1335,13 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join(".pi/agent")).expect("scratch dir");
+        // A louder failure than the alternative: silently writing the live
+        // config is how the fixtures ended up in `~/.pi/agent`.
+        assert!(
+            config_dir(&dir).starts_with(&dir),
+            "providers tests must stay inside their scratch home, got {:?}",
+            config_dir(&dir)
+        );
         dir
     }
 
@@ -1280,6 +1417,77 @@ mod tests {
         let refused = add_custom_provider_models(&home, "anthropic", &["x".into()])
             .expect_err("built-in provider");
         assert_eq!(refused.code(), "rejected");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// The two numbers pi's own context management reads. A provider entry that
+    /// declares a million-token window while the route serves 64k is why a turn
+    /// was cut mid-reasoning: the gauge read five percent, compaction never
+    /// fired, and the provider ended the stream.
+    #[test]
+    fn model_limits_are_written_where_pi_reads_them() {
+        let home = scratch("model-limits");
+        save_custom_provider(
+            &home,
+            &CustomProviderDraft {
+                id: "magpie".into(),
+                name: None,
+                base_url: "http://127.0.0.1:3425/v1".into(),
+                api: "openai-completions".into(),
+                api_key: Some("sk-local".into()),
+                models: vec!["auto/deepseek-v4.1-flash".into()],
+            },
+        )
+        .expect("save custom provider");
+
+        set_model_limits(&home, "magpie", "auto/deepseek-v4.1-flash", Some(65_536), Some(32_768))
+            .expect("write limits");
+
+        let raw: Value =
+            serde_json::from_str(&fs::read_to_string(models_file(&home)).expect("read")).expect("json");
+        let entry = &raw["providers"]["magpie"]["models"][0];
+        assert_eq!(entry["id"], "auto/deepseek-v4.1-flash");
+        assert_eq!(entry["contextWindow"], 65_536);
+        assert_eq!(entry["maxTokens"], 32_768);
+
+        let row = snapshot(&home)
+            .accounts
+            .into_iter()
+            .find(|account| account.id == "magpie")
+            .expect("custom row");
+        assert_eq!(
+            row.model_limits,
+            vec![ProviderModelLimits {
+                id: "auto/deepseek-v4.1-flash".into(),
+                context_window: Some(65_536),
+                max_tokens: Some(32_768),
+            }]
+        );
+
+        // A number can be taken back out: leaving a wrong window in place is how
+        // this started.
+        set_model_limits(&home, "magpie", "auto/deepseek-v4.1-flash", None, Some(16_384))
+            .expect("clear window");
+        let raw: Value =
+            serde_json::from_str(&fs::read_to_string(models_file(&home)).expect("read")).expect("json");
+        let entry = &raw["providers"]["magpie"]["models"][0];
+        assert!(entry.get("contextWindow").is_none());
+        assert_eq!(entry["maxTokens"], 16_384);
+
+        // Refusals: a negative number, an output budget above the window, an
+        // unknown model.
+        assert_eq!(
+            set_model_limits(&home, "magpie", "auto/deepseek-v4.1-flash", Some(0), None)
+                .expect_err("zero window")
+                .code(),
+            "rejected"
+        );
+        assert!(
+            set_model_limits(&home, "magpie", "auto/deepseek-v4.1-flash", Some(8_000), Some(9_000))
+                .is_err()
+        );
+        assert!(set_model_limits(&home, "magpie", "nope", Some(8_000), None).is_err());
+        assert!(set_model_limits(&home, "absent", "auto/deepseek-v4.1-flash", Some(8_000), None).is_err());
         let _ = fs::remove_dir_all(&home);
     }
 

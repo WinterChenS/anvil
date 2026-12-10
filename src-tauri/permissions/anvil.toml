@@ -339,6 +339,11 @@ description = "Allows adding a custom provider (or overriding a built-in provide
 commands.allow = ["pi_provider_custom_save"]
 
 [[permission]]
+identifier = "allow-pi-provider-model-limits"
+description = "Allows correcting the context window and output budget one provider's model runs under."
+commands.allow = ["pi_provider_model_limits"]
+
+[[permission]]
 identifier = "allow-pi-provider-custom-remove"
 description = "Allows removing a custom provider from pi's models.json."
 commands.allow = ["pi_provider_custom_remove"]

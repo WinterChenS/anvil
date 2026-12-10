@@ -91,6 +91,7 @@ pub const APP_COMMANDS: &[&str] = &[
     "pi_provider_logout",
     "pi_provider_models_fetch",
     "pi_provider_custom_save",
+    "pi_provider_model_limits",
     "pi_provider_custom_remove",
     "pi_provider_login",
     "pi_provider_login_submit",
