@@ -6,7 +6,7 @@
 
 | 项 | 结果 |
 |---|---|
-| NSIS 安装包产出 | **PASS**，`Anvil_0.1.40_x64-setup.exe`，50,694,854 字节 |
+| NSIS 安装包产出 | **PASS**，`Anvil_0.1.40_x64-setup.exe`，50,685,590 字节 |
 | 安装到独立目录并启动 | **PASS**，静默安装后目录含 anvil.exe、三个 MinGW 运行时 DLL、frontend、runtime |
 | 会议页在「数据目录在 C:」时可用 | **PASS**（修复后），不再报 `存储不可用` |
 | release 二进制启动 | **PASS**，`anvil.exe` 43,535,492 字节，窗口与工作台渲染 |
@@ -85,7 +85,7 @@ whisper.cpp 是 C++，在本机 windows-gnu 工具链下编译后，`anvil.exe` 
 产物校验：
 
 ```text
-ec6c9186b16a8cc0ebea0f3184169c8085f5a7b9188e942cea4448953c17d792  Anvil_0.1.40_x64-setup.exe
+c761566d5d4a259b77a04e3d72b617625952a1e71dbd80661dc36bfa60086bae  Anvil_0.1.40_x64-setup.exe
 ```
 
 （`dd2c0ba6…` 是会议页视觉重做后的包。更早的 `aba77716…` 功能正确但界面是线框风格；
