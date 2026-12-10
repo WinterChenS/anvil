@@ -130,6 +130,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::browser::browser_close,
             crate::browser::browser_status,
             crate::browser::browser_action,
+            crate::browser::browser_page_reply,
             crate::browser::browser_scroll,
             crate::session::session_pin,
             crate::session::session_archive,

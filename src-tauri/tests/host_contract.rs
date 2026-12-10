@@ -777,13 +777,24 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
     let capability =
         fs::read_to_string(manifest_dir().join("capabilities/main.json")).expect("read capability");
     let value: serde_json::Value = serde_json::from_str(&capability).expect("parse capability");
-    let windows = value["windows"].as_array().expect("windows array");
+    // Scoped by webview, not by window: a window-scoped capability also covers
+    // every child webview of that window, and the pane's webview renders
+    // whatever external page the user opened.
+    assert!(
+        value.get("windows").is_none(),
+        "the main capability must not be window-scoped; that would also grant the browser pane"
+    );
+    let webviews = value["webviews"].as_array().expect("webviews array");
     assert_eq!(
-        windows
+        webviews
             .iter()
             .map(|item| item.as_str().unwrap())
             .collect::<Vec<_>>(),
         vec!["main"]
+    );
+    assert!(
+        !permissions_include(&value, "allow-browser-page-reply"),
+        "the pane's reply command must not be granted to the app's own webview"
     );
     let permissions: Vec<&str> = value["permissions"]
         .as_array()
@@ -948,6 +959,84 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
         permissions_file.contains("\"allow-catalog-snapshot\"")
             && permissions_file.contains("\"allow-catalog-probe-mcp\""),
         "default permission set must list every host command"
+    );
+}
+
+fn permissions_include(value: &serde_json::Value, permission: &str) -> bool {
+    value["permissions"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .any(|item| item.as_str() == Some(permission))
+        })
+        .unwrap_or(false)
+}
+
+/// The pane answers over the app's IPC, so the page needs exactly one command.
+///
+/// It is a separate capability on purpose: the pane's webview shows arbitrary
+/// external pages, so anything granted to it is granted to them. The reply is
+/// the only thing a page may do, and it can only complete a command the host
+/// itself started.
+#[test]
+fn the_browser_pane_may_only_report_an_answer() {
+    let capability = fs::read_to_string(manifest_dir().join("capabilities/browser-pane.json"))
+        .expect("read pane capability");
+    let value: serde_json::Value = serde_json::from_str(&capability).expect("parse capability");
+    let webviews: Vec<&str> = value["webviews"]
+        .as_array()
+        .expect("webviews array")
+        .iter()
+        .map(|item| item.as_str().expect("string webview"))
+        .collect();
+    assert_eq!(webviews, vec!["anvil-browser"]);
+    let permissions: Vec<&str> = value["permissions"]
+        .as_array()
+        .expect("permissions array")
+        .iter()
+        .map(|item| item.as_str().expect("string permission"))
+        .collect();
+    assert_eq!(permissions, vec!["allow-browser-page-reply"]);
+    // Any origin: the pane opens whatever address the user asks for, and a
+    // reply channel that only worked on some origins would be the same timeout
+    // in a different disguise.
+    let urls: Vec<&str> = value["remote"]["urls"]
+        .as_array()
+        .expect("remote urls")
+        .iter()
+        .map(|item| item.as_str().expect("string url"))
+        .collect();
+    // `*:*` covers both "no port" and "any port": `https://*/*` alone does not
+    // match `https://example.com:8443/`, and a pattern that misses the page the
+    // user is on fails silently — as a timeout.
+    assert_eq!(urls, vec!["https://*:*", "http://*:*", "file://*"]);
+    // The grant is only worth what it matches. A pattern Tauri parses is not
+    // the same claim as a pattern that matches the pages the pane opens, and a
+    // wrong one fails at runtime as the same silent timeout this fixes.
+    let patterns: Vec<tauri::utils::acl::RemoteUrlPattern> = urls
+        .iter()
+        .map(|url| url.parse().expect("valid url pattern"))
+        .collect();
+    for page in [
+        "https://example.com/",
+        "https://test-aiimarketing-view.dajiaok.com/#/auth/login",
+        "http://127.0.0.1:3425/v1",
+        "file:///D:/work/out/form.html",
+    ] {
+        let parsed: tauri::Url = page.parse().expect("url");
+        assert!(
+            patterns.iter().any(|pattern| pattern.test(&parsed)),
+            "{page} must be allowed to answer"
+        );
+    }
+
+    let permissions_file = fs::read_to_string(manifest_dir().join("permissions/anvil.toml"))
+        .expect("read permissions");
+    assert!(
+        permissions_file.contains("\"allow-browser-page-reply\"")
+            && permissions_file.contains("commands.allow = [\"browser_page_reply\"]"),
+        "the pane's reply permission must exist"
     );
 }
 

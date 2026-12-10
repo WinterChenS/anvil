@@ -392,6 +392,11 @@ description = "Allows asking whether the pane's browser holds a page."
 commands.allow = ["browser_status"]
 
 [[permission]]
+identifier = "allow-browser-page-reply"
+description = "Allows the page in the browser pane to report the answer to one command it ran. Granted to the pane's webview only, so a page can answer and nothing else."
+commands.allow = ["browser_page_reply"]
+
+[[permission]]
 identifier = "allow-browser-action"
 description = "Allows the pane's toolbar to navigate back, forward or reload."
 commands.allow = ["browser_action"]

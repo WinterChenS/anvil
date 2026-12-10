@@ -1,0 +1,18 @@
+{
+  "identifier": "browser-pane",
+  "description": "The page in the browser pane may report the answer to a command it ran. Nothing else: this capability is not the main window's, and the pane's webview is not in it either. The remote URLs are whatever the user asks the pane to open, so the grant has to cover any origin the pane can be on.",
+  "webviews": [
+    "anvil-browser"
+  ],
+  "local": true,
+  "remote": {
+    "urls": [
+      "https://*:*",
+      "http://*:*",
+      "file://*"
+    ]
+  },
+  "permissions": [
+    "allow-browser-page-reply"
+  ]
+}
