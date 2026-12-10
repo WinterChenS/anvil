@@ -8,6 +8,15 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
+    // Two documents: the app, and the always-on-top recorder window the host
+    // opens on its own (see `meetings::overlay`). The overlay must not carry the
+    // shell, so it is a separate entry rather than a route.
+    rollupOptions: {
+      input: {
+        main: 'index.html',
+        overlay: 'overlay.html',
+      },
+    },
   },
   server: {
     port: 5173,

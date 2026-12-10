@@ -35,6 +35,9 @@ pub const EXIT_EVENT: &str = "anvil://meeting-exit-requested";
 /// Where the transcription language is stored in `meeting_settings`.
 const LANGUAGE_KEY: &str = "transcription.language";
 
+/// Whether the floating recorder stays on screen when the app is in front.
+const OVERLAY_KEY: &str = "overlay.pinned";
+
 /// A failure the page can translate.
 ///
 /// The code is the contract; the message is for the log and for a page that has
@@ -88,6 +91,18 @@ pub struct MeetingPage {
     pub total: i64,
 }
 
+/// What the floating recorder needs to know.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayView {
+    pub pinned: bool,
+    /// Empty when nothing is being recorded.
+    pub recording_id: String,
+    pub state: String,
+    /// `left`, `right`, or `null` when the card is free.
+    pub edge: Option<String>,
+}
+
 /// One published transcript, for the detail page.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -111,6 +126,8 @@ pub struct MeetingDetail {
 struct Inner {
     store: Option<Store>,
     recorder: Option<Recorder>,
+    /// The rolling transcript of the recording above, when one is running.
+    live: Option<super::live::Pass>,
     /// Why the store could not be opened, if it could not.
     broken: Option<String>,
     /// The window handle used to emit transcription events, once Tauri has one.
@@ -164,6 +181,7 @@ impl MeetingService {
             inner: Mutex::new(Inner {
                 store: None,
                 recorder: None,
+                live: None,
                 broken: None,
                 app: None,
             }),
@@ -344,6 +362,18 @@ impl MeetingService {
         })
     }
 
+    /// The rolling transcript of the recording in flight, if there is one.
+    pub fn live_transcript(&self) -> super::live::LiveView {
+        let Ok(inner) = self.inner.lock() else {
+            return super::live::LiveView::default();
+        };
+        inner
+            .live
+            .as_ref()
+            .map(|pass| pass.live().snapshot())
+            .unwrap_or_default()
+    }
+
     /// The recording in flight, if any: its id and state.
     ///
     /// The exit path asks this before closing a window or handing the app to an
@@ -389,6 +419,39 @@ impl MeetingService {
             setting,
             system,
         })
+    }
+
+    /// Whether the floating recorder is pinned, and whether a recording exists
+    /// for it to control.
+    pub fn overlay(&self) -> Result<OverlayView> {
+        let mut inner = self.lock()?;
+        let store = self.open(&mut inner)?;
+        let pinned = store
+            .setting(OVERLAY_KEY)?
+            .map(|value| value == "true")
+            .unwrap_or(false);
+        drop(inner);
+        let (recording_id, state) = self
+            .active_recording()
+            .unwrap_or_else(|| (String::new(), IDLE.to_string()));
+        Ok(OverlayView {
+            pinned,
+            recording_id,
+            state,
+            // Filled in by the command, which can see the window's dock state.
+            edge: None,
+        })
+    }
+
+    /// Pin or unpin the floating recorder. Persisted: the choice is about the
+    /// user's desk, not about this launch.
+    pub fn set_overlay_pinned(&self, pinned: bool) -> Result<OverlayView> {
+        {
+            let mut inner = self.lock()?;
+            let store = self.open(&mut inner)?;
+            store.set_setting(OVERLAY_KEY, if pinned { "true" } else { "false" })?;
+        }
+        self.overlay()
     }
 
     /// Store a choice. `system` is the default and the one that follows the OS.
@@ -650,6 +713,22 @@ impl MeetingService {
             Ok(recorder) => {
                 let snapshot = recorder.snapshot();
                 inner.recorder = Some(recorder);
+                // The floating window shows the meeting as it happens, not only
+                // once it is sealed. Started here so it can never outlive the
+                // recorder it reads.
+                let model = ModelStore::new(&self.data_root);
+                if model.status().installed {
+                    let language = language::resolve(
+                        &language::DEFAULT.to_string(),
+                        &language::system_locale(),
+                    );
+                    inner.live = Some(super::live::Pass::start(
+                        self.layout(),
+                        &id,
+                        model.path(),
+                        language,
+                    ));
+                }
                 Ok(snapshot)
             }
             Err(error) => {
@@ -718,6 +797,13 @@ impl MeetingService {
             ));
         }
         let meeting_id = recorder.meeting_id().to_string();
+        // Stop the rolling pass and wait for the engine: whisper-rs refuses two
+        // concurrent jobs, and the final transcription is queued in a moment.
+        if let Some(pass) = inner.live.take() {
+            drop(inner);
+            pass.finish();
+            inner = self.lock()?;
+        }
         let at = anvil_session::clock::now_rfc3339();
         let store = self.open(&mut inner)?;
         match recorder.stop() {

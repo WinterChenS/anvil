@@ -486,6 +486,9 @@ pub fn transcribe_with_model(
     language: &str,
     cancel: Arc<AtomicBool>,
     on_progress: impl FnMut(i32) + Send + 'static,
+    // How many inference threads to use. The final pass takes the default; the
+    // live pass asks for one so the meeting keeps the rest of the machine.
+    threads: i32,
 ) -> Result<(Vec<Segment>, i64)> {
     let samples = read_audio(audio)?;
     let audio_ms = (samples.len() as i64) * 1000 / i64::from(SAMPLE_RATE);
@@ -511,7 +514,7 @@ pub fn transcribe_with_model(
 
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     params.set_translate(false);
-    params.set_n_threads(inference_threads());
+    params.set_n_threads(if threads > 0 { threads } else { inference_threads() });
     params.set_print_special(false);
     params.set_print_progress(false);
     params.set_print_realtime(false);
@@ -897,6 +900,7 @@ mod tests {
             "zh",
             Arc::new(AtomicBool::new(false)),
             |_| {},
+            0,
         )
         .expect("transcribe");
         assert!(!segments.is_empty(), "no segment survived the VAD filter");

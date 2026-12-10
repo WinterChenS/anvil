@@ -11,6 +11,7 @@ import ConnectorsPage from './pages/connectors/ConnectorsPage'
 import SchedulesPage from './pages/schedules/SchedulesPage'
 import LibraryPage from './pages/library/LibraryPage'
 import MeetingsPage from './pages/meetings/MeetingsPage'
+import RecordPage from './pages/meetings/RecordPage'
 import MeetingDetailPage from './pages/meetings/MeetingDetailPage'
 import { ThemeProvider } from './preferences/ThemeProvider'
 import PagePlaceholder from './shell/PagePlaceholder'
@@ -74,7 +75,8 @@ function RoutesTree() {
         ))}
         {/* Product screens, added after the prototype: `/meetings` is the
             list and recorder, `/meetings/:meetingId` one meeting. */}
-        <Route path="/meetings" element={<MeetingsPage />} />
+        <Route path="/meetings" element={<RecordPage />} />
+        <Route path="/meetings/history" element={<MeetingsPage />} />
         <Route path="/meetings/:meetingId" element={<MeetingDetailPage />} />
         <Route path="/__sample/workbench" element={<WorkbenchPage />} />
         <Route path="/__sample/chat" element={<ChatPage />} />

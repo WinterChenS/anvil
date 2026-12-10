@@ -1,0 +1,19 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "meeting-overlay",
+  "description": "The floating recorder window: it may read the recorder's snapshot, pause, resume and stop it, and bring the main window back. Nothing else — no sessions, no files, no catalog.",
+  "windows": ["meeting-overlay"],
+  "permissions": [
+    "allow-get-preferences",
+    "core:window:allow-start-dragging",
+    "allow-meeting-recording-snapshot",
+    "allow-meeting-live-transcript",
+    "allow-meeting-pause",
+    "allow-meeting-resume",
+    "allow-meeting-stop",
+    "allow-meeting-overlay",
+    "allow-meeting-overlay-show",
+    "allow-meeting-overlay-focus",
+    "allow-log-event"
+  ]
+}

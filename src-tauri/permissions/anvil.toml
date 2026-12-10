@@ -586,6 +586,36 @@ description = "Allows stopping the import running in this process, leaving no ha
 commands.allow = ["meeting_cancel_import"]
 
 [[permission]]
+identifier = "allow-meeting-live-transcript"
+description = "Allows reading the rolling transcript of the recording in progress."
+commands.allow = ["meeting_live_transcript"]
+
+[[permission]]
+identifier = "allow-meeting-overlay"
+description = "Allows reading the floating recorder's state: whether it is pinned and what it controls."
+commands.allow = ["meeting_overlay"]
+
+[[permission]]
+identifier = "allow-meeting-overlay-set-pinned"
+description = "Allows pinning the floating recorder so it stays up while the app is in front."
+commands.allow = ["meeting_overlay_set_pinned"]
+
+[[permission]]
+identifier = "allow-meeting-overlay-show"
+description = "Allows opening the floating recorder from the recording page."
+commands.allow = ["meeting_overlay_show"]
+
+[[permission]]
+identifier = "allow-meeting-overlay-focus"
+description = "Allows the floating recorder to bring the main window back to that meeting."
+commands.allow = ["meeting_overlay_focus"]
+
+[[permission]]
+identifier = "allow-meeting-overlay-debug-dock"
+description = "Debug hook: docks the floating recorder to an edge for layout inspection."
+commands.allow = ["meeting_overlay_debug_dock"]
+
+[[permission]]
 identifier = "allow-meeting-exit-choice"
 description = "Allows answering the recording-in-progress prompt on close: keep recording, or seal it and close."
 commands.allow = ["meeting_exit_choice"]

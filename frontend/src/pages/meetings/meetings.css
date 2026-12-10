@@ -879,3 +879,292 @@
     display: none;
   }
 }
+
+/* ================================================================ recorder */
+
+/* The recorder fills the window: the transcript card takes the slack and the
+   console stays at the bottom, like a control panel rather than a form that
+   happens to end halfway down. Scoped with `:has` so no other page changes. */
+.page-inner:has(> .mtg-record) {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+}
+
+.mtg-record {
+  gap: var(--space-6);
+  flex: 1;
+  min-height: 0;
+}
+
+/* The card that holds the transcript of this recording, filling the height so
+   the console sits at the bottom of the window like a control panel. */
+.mtg-live-card {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+}
+
+.mtg-live-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+  padding: var(--space-5) var(--space-7);
+  border-bottom: 1px solid var(--border);
+}
+
+.mtg-live-head > div:first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+.mtg-live-head h2 {
+  margin: 0;
+  font-size: var(--text-lg);
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.mtg-live-head p {
+  margin: 2px 0 0;
+  font-size: var(--text-xs-plus);
+  color: var(--muted);
+}
+
+.mtg-live-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.mtg-live-body {
+  flex: 1;
+  min-height: 160px;
+  overflow: auto;
+}
+
+.mtg-live-empty {
+  height: 100%;
+  min-height: 180px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3);
+  padding: var(--space-10);
+  text-align: center;
+}
+
+.mtg-live-empty strong {
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--fg-2);
+}
+
+.mtg-live-empty p {
+  margin: 0;
+  max-width: 46ch;
+  font-size: var(--text-sm);
+  line-height: 1.65;
+  color: var(--muted);
+}
+
+/* A transcript line on the record page is read, not clicked. */
+.mtg-segment-static {
+  display: grid;
+  grid-template-columns: 62px minmax(0, 1fr);
+  gap: var(--space-5);
+  padding: var(--space-4) var(--space-7);
+  border-top: 1px solid var(--border);
+}
+
+/* ------------------------------------------------------- recording console */
+
+.mtg-console {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-4) var(--space-6);
+  padding: var(--space-4) var(--space-7);
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+  border-radius: 0 0 var(--r-lg) var(--r-lg);
+}
+
+.mtg-console-side {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+
+.mtg-console-field {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.mtg-console-field .mtg-select {
+  min-width: 0;
+  max-width: 230px;
+  height: 30px;
+  font-size: var(--text-sm);
+}
+
+.mtg-console-note {
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+
+.mtg-recorder {
+  display: grid;
+  justify-items: center;
+  gap: 2px;
+  min-width: 132px;
+}
+
+.mtg-orb {
+  display: grid;
+  place-items: center;
+  width: 84px;
+  height: 84px;
+}
+
+.mtg-orb-btn {
+  display: grid;
+  place-items: center;
+  width: 54px;
+  height: 54px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--on-accent);
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+  transition:
+    background var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-emphasized),
+    box-shadow var(--motion-fast) var(--ease-standard);
+}
+
+.mtg-orb-btn:hover:not(:disabled) {
+  background: var(--accent-hover);
+  box-shadow: var(--shadow-md);
+}
+
+.mtg-orb-btn:active:not(:disabled) {
+  transform: scale(0.93);
+}
+
+.mtg-orb-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+}
+
+.mtg-orb-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.mtg-orb-btn[data-state='recording'] {
+  background: var(--danger);
+}
+
+.mtg-orb-btn[data-state='paused'] {
+  background: var(--warn);
+}
+
+.mtg-orb-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--on-accent);
+}
+
+.mtg-recorder-label {
+  font-size: var(--text-sm);
+  font-weight: 550;
+  color: var(--fg);
+}
+
+.mtg-recorder-state {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+
+.mtg-recorder-state i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.mtg-console[data-state='recording'] .mtg-recorder-state i {
+  background: var(--danger);
+}
+
+.mtg-console-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.mtg-footnote {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  margin: 0;
+  padding: 0 var(--space-1);
+  font-size: var(--text-xs-plus);
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.mtg-footnote svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+/* --------------------------------------------------------------- archive */
+
+.mtg-search {
+  width: min(240px, 40vw);
+  height: 28px;
+  padding: 0 var(--space-4);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: var(--text-sm);
+}
+
+.mtg-search:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@media (max-width: 700px) {
+  .mtg-console {
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: stretch;
+    padding: var(--space-4);
+  }
+
+  .mtg-recorder {
+    grid-row: 1;
+  }
+
+  .mtg-console-actions {
+    justify-content: center;
+  }
+}

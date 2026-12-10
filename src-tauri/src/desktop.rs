@@ -194,6 +194,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::meetings::commands::meeting_import,
             crate::meetings::commands::meeting_cancel_import,
             crate::meetings::commands::meeting_exit_choice,
+            crate::meetings::commands::meeting_live_transcript,
+            crate::meetings::commands::meeting_overlay,
+            crate::meetings::commands::meeting_overlay_set_pinned,
+            crate::meetings::commands::meeting_overlay_show,
+            crate::meetings::commands::meeting_overlay_focus,
+            crate::meetings::commands::meeting_overlay_debug_dock,
             crate::meetings::commands::meeting_playback,
             crate::meetings::commands::meeting_transcript,
             crate::meetings::commands::meeting_language,
@@ -332,6 +338,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             app.state::<SessionState>().set_host(app.handle().clone());
             // The scheduler: due rows become real turns, one thread per fire.
             crate::schedules::spawn(app.handle().clone());
+            // The floating recorder: a second always-on-top window that keeps
+            // the timer and the stop button reachable when Anvil is minimised.
+            app.manage(crate::meetings::overlay::OverlayState::default());
+            crate::meetings::overlay::spawn(app.handle().clone());
             // Background workers: the queue the `background_worker` tool writes
             // to, the children this host owns, and the wake-up when they finish.
             crate::workers::start(app.handle().clone());

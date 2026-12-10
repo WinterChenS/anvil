@@ -1,0 +1,242 @@
+/* The floating recorder: a translucent card, and a sliver when docked.
+   The window itself is transparent; everything visible is drawn here. */
+
+html,
+body.overlay-body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+  font-family: var(--font-body, system-ui, sans-serif);
+  color-scheme: light;
+}
+
+[data-theme='dark'] body.overlay-body {
+  color-scheme: dark;
+}
+
+.ov-card,
+.ov-sliver {
+  box-sizing: border-box;
+  /* Semi-transparent so the meeting underneath stays legible; the blur keeps
+     the text readable over whatever that is. */
+  background: color-mix(in oklab, var(--surface, #ffffff) 82%, transparent);
+  border: 1px solid color-mix(in oklab, var(--border-strong, #d6d9e0) 70%, transparent);
+  box-shadow: var(--shadow-lg, 0 24px 60px -24px rgba(0, 0, 0, 0.3));
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.ov-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  height: calc(100% - 8px);
+  margin: 4px;
+  padding: 8px 8px 9px 12px;
+  border-radius: 14px;
+}
+
+.ov-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  /* The row is the drag handle; the buttons opt out below. */
+  -webkit-app-region: drag;
+}
+
+.ov-dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--danger, #d33);
+  animation: ov-pulse 1.6s ease infinite;
+}
+
+.ov-dot-paused {
+  background: transparent;
+  border: 1.5px solid var(--warn, #c80);
+  animation: none;
+}
+
+@keyframes ov-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.3;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ov-dot {
+    animation: none;
+  }
+}
+
+.ov-time {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg, #1b1e24);
+}
+
+.ov-state {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--muted, #6b7280);
+}
+
+.ov-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ov-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid color-mix(in oklab, var(--border, #e5e7eb) 80%, transparent);
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--surface, #fff) 70%, transparent);
+  color: var(--fg, #1b1e24);
+  cursor: pointer;
+  /* A button is a target, not a handle: dragging from one is a misclick. */
+  -webkit-app-region: no-drag;
+}
+
+.ov-btn:hover:not(:disabled) {
+  background: var(--surface-2, #f4f5f7);
+}
+
+.ov-btn:focus-visible {
+  outline: 2px solid var(--accent, #4a6cf7);
+  outline-offset: 1px;
+}
+
+.ov-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.ov-stop {
+  border-color: color-mix(in oklab, var(--danger, #d33) 45%, transparent);
+  color: var(--danger, #d33);
+}
+
+.ov-quiet {
+  border-color: transparent;
+  color: var(--muted, #6b7280);
+}
+
+.ov-quiet:hover:not(:disabled) {
+  color: var(--fg, #1b1e24);
+}
+
+/* The rolling transcript: two lines, clipped, no scrollbar. */
+.ov-lines {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 2px;
+  overflow: hidden;
+  padding-right: 2px;
+}
+
+.ov-line {
+  display: flex;
+  gap: 6px;
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--fg-2, #3a3f47);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ov-line-muted {
+  color: var(--muted, #6b7280);
+}
+
+.ov-line-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ov-line-time {
+  flex: none;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: var(--muted, #6b7280);
+  padding-top: 1px;
+}
+
+/* Docked against a screen edge: the clock, dimmed, nothing else.
+   The host gives each edge its own window shape, so the layout follows:
+   a wide strip along the top, a tall strip along a side. */
+.ov-sliver {
+  height: calc(100% - 4px);
+  margin: 2px;
+  border-radius: 10px;
+  opacity: 0.86;
+  -webkit-app-region: drag;
+}
+
+/* Along a side the strip is tall and narrow: the clock is set vertically, which
+   keeps the digits upright and reads down the edge. */
+.ov-sliver {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 0;
+}
+
+.ov-sliver .ov-time {
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+  letter-spacing: 0.08em;
+}
+
+.ov-sliver:hover {
+  opacity: 1;
+}
+
+.ov-sliver .ov-dot {
+  width: 6px;
+  height: 6px;
+}
+
+.ov-sliver .ov-time {
+  font-size: 12px;
+}
+
+/* Screen readers still get the state the sliver cannot show. */
+.ov-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}

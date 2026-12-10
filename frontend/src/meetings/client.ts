@@ -295,6 +295,75 @@ export function cancelImport(): Promise<void> {
   return invokeHost<void>('meeting_cancel_import')
 }
 
+/** One line of the rolling transcript shown while recording. */
+export interface LiveLine {
+  atMs: number
+  text: string
+}
+
+/** The rolling transcript of the recording in progress. */
+export interface LiveView {
+  lines: LiveLine[]
+  coveredMs: number
+  error?: string | null
+  lagging?: boolean
+}
+
+export function meetingLiveTranscript(): Promise<LiveView> {
+  return invokeHost<LiveView>('meeting_live_transcript')
+}
+
+/** Event the host sends the overlay when it docks to an edge or comes free. */
+export const MEETING_DOCK_EVENT = 'anvil://meeting-overlay-dock'
+
+export interface MeetingDockEvent {
+  edge: 'top' | 'bottom' | 'left' | 'right' | null
+}
+
+export function onMeetingDock(
+  handler: (event: MeetingDockEvent) => void,
+): Promise<() => void> {
+  return listenHost<MeetingDockEvent>(MEETING_DOCK_EVENT, handler)
+}
+
+/** The floating recorder's state: pinned, and what it controls. */
+export interface OverlayView {
+  pinned: boolean
+  recordingId: string
+  state: string
+  /** `left`, `right`, or `null` when the card is free. */
+  edge?: 'left' | 'right' | null
+}
+
+export function meetingOverlay(): Promise<OverlayView> {
+  return invokeHost<OverlayView>('meeting_overlay')
+}
+
+export function setMeetingOverlayPinned(pinned: boolean): Promise<OverlayView> {
+  return invokeHost<OverlayView>('meeting_overlay_set_pinned', { pinned })
+}
+
+export function showMeetingOverlay(): Promise<void> {
+  return invokeHost<void>('meeting_overlay_show')
+}
+
+export function meetingOverlayFocus(meetingId: string): Promise<void> {
+  return invokeHost<void>('meeting_overlay_focus', { meetingId })
+}
+
+/** Event the overlay sends the main window when the user goes back. */
+export const MEETING_FOCUS_EVENT = 'anvil://meeting-focus'
+
+export interface MeetingFocusEvent {
+  meetingId: string
+}
+
+export function onMeetingFocus(
+  handler: (event: MeetingFocusEvent) => void,
+): Promise<() => void> {
+  return listenHost<MeetingFocusEvent>(MEETING_FOCUS_EVENT, handler)
+}
+
 export function renameMeeting(meetingId: string, title: string): Promise<Meeting> {
   return invokeHost<Meeting>('meeting_rename', { meetingId, title })
 }

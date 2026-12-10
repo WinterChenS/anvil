@@ -4,7 +4,7 @@
 //! [`MeetingService`], which owns the single recorder and the store; nothing
 //! here reaches a device or a path directly.
 
-use tauri::State;
+use tauri::{Manager, State};
 
 use crate::catalog::CatalogState;
 
@@ -15,7 +15,8 @@ use super::model::{self, Meeting, TranscriptJob};
 use super::playback::PlaybackState;
 use super::recording::Snapshot;
 use super::service::{
-    MeetingDetail, MeetingPage, MeetingService, StartRequest, TranscriptView, WireError,
+    MeetingDetail, MeetingPage, MeetingService, OverlayView, StartRequest, TranscriptView,
+    WireError,
 };
 use super::transcription::ModelStatus;
 
@@ -209,6 +210,75 @@ pub fn meeting_exit_choice(
             format!("unknown exit action '{other}'"),
         )),
     }
+}
+
+/// The rolling transcript of the recording in progress.
+#[tauri::command]
+pub fn meeting_live_transcript(
+    service: State<'_, MeetingService>,
+) -> super::live::LiveView {
+    service.live_transcript()
+}
+
+/// The floating recorder's state: pinned, and what it would be controlling.
+#[tauri::command]
+pub fn meeting_overlay(
+    app: tauri::AppHandle,
+    service: State<'_, MeetingService>,
+) -> Result<OverlayView, WireError> {
+    let mut view = service.overlay().map_err(WireError::from)?;
+    // The dock state belongs to the window, not to the recorder, so it is read
+    // here where the window state is reachable.
+    view.edge = app
+        .try_state::<super::overlay::OverlayState>()
+        .and_then(|state| match state.dock() {
+            super::overlay::Dock::Docked(edge) => Some(edge.as_str().to_string()),
+            super::overlay::Dock::Free => None,
+        });
+    Ok(view)
+}
+
+/// Pin the floating recorder so it stays up while the app is in front.
+#[tauri::command]
+pub fn meeting_overlay_set_pinned(
+    service: State<'_, MeetingService>,
+    pinned: bool,
+) -> Result<OverlayView, WireError> {
+    service.set_overlay_pinned(pinned).map_err(WireError::from)
+}
+
+/// Debug hook: dock the floating card to an edge for layout inspection.
+#[tauri::command]
+pub fn meeting_overlay_debug_dock(app: tauri::AppHandle, edge: String) -> Result<(), WireError> {
+    let edge = match edge.as_str() {
+        "left" => super::overlay::Edge::Left,
+        "right" => super::overlay::Edge::Right,
+        other => {
+            return Err(WireError::new(
+                model::codes::INVALID_AUDIO,
+                format!("unknown edge '{other}'"),
+            ));
+        }
+    };
+    super::overlay::debug_dock(&app, edge);
+    Ok(())
+}
+
+/// Bring the main window back from the overlay, and open that meeting.
+#[tauri::command]
+pub fn meeting_overlay_focus(app: tauri::AppHandle, meeting_id: String) {
+    super::overlay::focus_main(&app, &meeting_id);
+}
+
+/// Show the floating recorder now, for the page's 桌面悬浮 action.
+#[tauri::command]
+pub fn meeting_overlay_show(app: tauri::AppHandle) -> Result<(), WireError> {
+    super::overlay::show(&app).map(|_| ()).map_err(|error| {
+        WireError::new(
+            model::codes::UNSUPPORTED_PLATFORM,
+            format!("the floating recorder could not open: {error}"),
+        )
+    })
 }
 
 /// Stop the import that is running in this process.

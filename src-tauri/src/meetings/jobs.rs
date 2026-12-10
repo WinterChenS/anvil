@@ -187,6 +187,8 @@ pub fn run(ctx: JobContext) {
                 );
             }
         },
+        // The final pass may use every core; see `inference_threads`.
+        0,
     );
 
     let (segments, audio_ms) = match outcome {
