@@ -76,6 +76,8 @@ pub struct ModelStatus {
     pub downloading: bool,
     /// Stable error code from the last failed download, if any.
     pub error: Option<String>,
+    /// The file came inside the installer rather than from a download.
+    pub bundled: bool,
 }
 
 impl ModelStatus {
@@ -85,10 +87,17 @@ impl ModelStatus {
     }
 }
 
-/// Owns `<data_root>/models/whisper`. Nothing else may write there.
+/// The weights, wherever they are.
+///
+/// Two places, in order: the copy the user downloaded (so an update can pin a
+/// different model without reinstalling), and the copy the installer shipped.
+/// Shipping it matters because the alternative is a 252 MiB download behind a
+/// payment and a network the user may not have — the model is the product, not
+/// an add-on.
 #[derive(Debug, Clone)]
 pub struct ModelStore {
     dir: PathBuf,
+    bundled: Option<PathBuf>,
 }
 
 impl ModelStore {
@@ -96,7 +105,31 @@ impl ModelStore {
     pub fn new(data_root: &Path) -> Self {
         Self {
             dir: data_root.join("models").join("whisper"),
+            bundled: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_bundled(data_root: &Path, bundled: Option<PathBuf>) -> Self {
+        Self {
+            dir: data_root.join("models").join("whisper"),
+            bundled,
+        }
+    }
+
+    /// Where the weights actually are: the downloaded copy if it is complete,
+    /// otherwise the one that came with the app.
+    #[must_use]
+    pub fn resolved(&self) -> Option<PathBuf> {
+        let published = self.path();
+        if fs::metadata(&published).map(|m| m.len()).unwrap_or(0) == MODEL_BYTES {
+            return Some(published);
+        }
+        let bundled = self.bundled.as_ref()?;
+        if fs::metadata(bundled).map(|m| m.len()).unwrap_or(0) == MODEL_BYTES {
+            return Some(bundled.clone());
+        }
+        None
     }
 
     #[must_use]
@@ -135,20 +168,30 @@ impl ModelStore {
         let partial = self.partial();
         let published_len = fs::metadata(&published).map(|m| m.len()).unwrap_or(0);
         let partial_len = fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
+        let bundled_len = self
+            .bundled
+            .as_ref()
+            .and_then(|path| fs::metadata(path).ok())
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        let bundled = published_len != MODEL_BYTES && bundled_len == MODEL_BYTES;
         ModelStatus {
             id: MODEL_ID.to_string(),
             file: MODEL_FILE.to_string(),
             label: "Whisper small".to_string(),
             license: MODEL_LICENSE.to_string(),
             bytes: MODEL_BYTES,
-            bytes_on_disk: if published_len > 0 {
+            bytes_on_disk: if published_len == MODEL_BYTES {
                 published_len
+            } else if bundled {
+                MODEL_BYTES
             } else {
-                partial_len
+                published_len.max(partial_len)
             },
-            installed: published_len == MODEL_BYTES,
+            installed: published_len == MODEL_BYTES || bundled,
             downloading: false,
             error: None,
+            bundled,
         }
     }
 
@@ -156,7 +199,18 @@ impl ModelStore {
     /// before a job starts, so a truncated or replaced file fails with a code
     /// instead of a decoder panic.
     pub fn verify(&self) -> Result<()> {
-        let path = self.path();
+        // A file that is there but the wrong size is a corrupt download, not a
+        // missing one: verify what is on disk and let it fail with the code that
+        // says so. Only when nothing was ever published do we fall back to the
+        // copy that came with the app.
+        let published = self.path();
+        let path = if fs::metadata(&published).map(|m| m.len()).unwrap_or(0) > 0 {
+            published
+        } else {
+            self.resolved().ok_or_else(|| {
+                Error::conflict(codes::MODEL_MISSING, "the Whisper model is not installed")
+            })?
+        };
         let meta = fs::metadata(&path).map_err(|_| {
             Error::conflict(codes::MODEL_MISSING, "the Whisper model is not installed")
         })?;
@@ -862,6 +916,31 @@ mod tests {
         // separately by `verify` before a job starts.
         std::fs::write(store.path(), vec![0u8; MODEL_BYTES as usize]).expect("published");
         assert!(store.status().installed);
+    }
+
+    #[test]
+    fn the_bundled_model_counts_as_installed_and_is_used() {
+        let root = temp_root("bundled");
+        let shipped = root.join("install").join(MODEL_FILE);
+        std::fs::create_dir_all(shipped.parent().expect("parent")).expect("install dir");
+        std::fs::write(&shipped, vec![0u8; MODEL_BYTES as usize]).expect("shipped weights");
+
+        let store = ModelStore::with_bundled(&root, Some(shipped.clone()));
+        let status = store.status();
+        // Nothing was downloaded, and nothing needs to be: the app came with it.
+        assert!(status.installed);
+        assert!(status.bundled);
+        assert_eq!(status.bytes_on_disk, MODEL_BYTES);
+        assert_eq!(store.resolved().as_deref(), Some(shipped.as_path()));
+
+        // A download, once it lands, wins: an update can pin different weights
+        // without the user reinstalling.
+        std::fs::create_dir_all(store.dir()).expect("dir");
+        let downloaded = store.path();
+        std::fs::write(&downloaded, vec![0u8; MODEL_BYTES as usize]).expect("downloaded");
+        assert_eq!(store.resolved().as_deref(), Some(downloaded.as_path()));
+        assert!(!store.status().bundled);
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

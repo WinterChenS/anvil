@@ -230,7 +230,12 @@ export default function MeetingSettingsPanel() {
             </div>
             <div className="msg-row-sub">
               {model
-                ? model.downloading
+                ? model.bundled
+                  ? t('settings.meeting.model.bundled', {
+                      size: megabytes(model.bytes),
+                      license: model.license,
+                    })
+                  : model.downloading
                   ? t('settings.meeting.model.downloading', {
                       done: megabytes(model.bytesOnDisk),
                       total: megabytes(model.bytes),
@@ -255,6 +260,11 @@ export default function MeetingSettingsPanel() {
             >
               {t('settings.meeting.model.cancel')}
             </button>
+          ) : model?.bundled && model.installed ? (
+            // Shipped with the app: nothing to fetch, nothing to offer.
+            <span className="msg-pill" data-state="ready">
+              {t('settings.meeting.model.included')}
+            </span>
           ) : (
             <button
               type="button"

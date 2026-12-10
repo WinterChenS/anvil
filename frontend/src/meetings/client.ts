@@ -151,6 +151,8 @@ export interface ModelStatus {
   installed: boolean
   downloading: boolean
   error: string | null
+  /** The weights came inside the installer, so there is nothing to download. */
+  bundled?: boolean
 }
 
 /** `idle` | `playing` | `paused` | `finished`. */
@@ -322,6 +324,20 @@ export function livePreview(): Promise<boolean> {
 
 export function setLivePreview(enabled: boolean): Promise<boolean> {
   return invokeHost<boolean>('meeting_set_live_preview', { enabled })
+}
+
+/** The meters only. Polled at animation rate while a recording runs, so the
+ *  ring around the record button moves with the microphone instead of stepping
+ *  once per second with the snapshot. */
+export interface Levels {
+  state: string
+  micLevel: number
+  systemLevel: number
+  revision: number
+}
+
+export function meetingLevels(): Promise<Levels> {
+  return invokeHost<Levels>('meeting_levels')
 }
 
 export function meetingLiveTranscript(): Promise<LiveView> {

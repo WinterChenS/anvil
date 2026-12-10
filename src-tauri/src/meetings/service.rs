@@ -35,6 +35,16 @@ pub const EXIT_EVENT: &str = "anvil://meeting-exit-requested";
 /// Where the transcription language is stored in `meeting_settings`.
 const LANGUAGE_KEY: &str = "transcription.language";
 
+/// The meters, on their own. Read at animation rate while a recording runs.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Levels {
+    pub state: String,
+    pub mic_level: f32,
+    pub system_level: f32,
+    pub revision: u64,
+}
+
 /// Whether the floating recorder stays on screen when the app is in front.
 const OVERLAY_KEY: &str = "overlay.pinned";
 
@@ -167,6 +177,8 @@ struct ImportState {
 /// Tauri-managed state.
 pub struct MeetingService {
     data_root: PathBuf,
+    /// The Whisper weights that came with the app, when this build shipped any.
+    bundled_model: Option<PathBuf>,
     inner: Mutex<Inner>,
     download: Arc<Mutex<DownloadState>>,
     active_job: Mutex<Option<ActiveJob>>,
@@ -182,8 +194,17 @@ pub struct MeetingService {
 impl MeetingService {
     #[must_use]
     pub fn new(data_root: PathBuf) -> Self {
+        Self::with_bundled_model(data_root, None)
+    }
+
+    /// `bundled` is the weights that came inside the installer, if this build
+    /// shipped any: without it the model is a 252 MiB download the user may not
+    /// be able to make.
+    #[must_use]
+    pub fn with_bundled_model(data_root: PathBuf, bundled: Option<PathBuf>) -> Self {
         Self {
             data_root,
+            bundled_model: bundled,
             inner: Mutex::new(Inner {
                 store: None,
                 recorder: None,
@@ -200,6 +221,12 @@ impl MeetingService {
             import: Mutex::new(ImportState::default()),
             player: Mutex::new(None),
         }
+    }
+
+    /// The store the rest of the service sees: the downloaded copy first, the
+    /// bundled one behind it.
+    fn model_store(&self) -> ModelStore {
+        ModelStore::with_bundled(&self.data_root, self.bundled_model.clone())
     }
 
     /// Give the service a window handle so background work can report progress.
@@ -391,6 +418,20 @@ impl MeetingService {
     }
 
     /// The recording state, whether or not the page that started it is open.
+    /// Just the meters. The page reads these many times a second while a
+    /// recording runs, so they are kept off the snapshot the whole provider
+    /// re-renders on: a level that arrives once a second is a bar that jumps
+    /// once a second.
+    pub fn levels(&self) -> Levels {
+        let snapshot = self.snapshot();
+        Levels {
+            state: snapshot.state,
+            mic_level: snapshot.mic_level,
+            system_level: snapshot.system_level,
+            revision: snapshot.revision,
+        }
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let Ok(inner) = self.inner.lock() else {
             return Snapshot {
@@ -493,7 +534,7 @@ impl MeetingService {
     /// Model state for the page. `bytesOnDisk` doubles as download progress and
     /// `error` carries the stable code of the last failure.
     pub fn model_status(&self) -> ModelStatus {
-        let mut status = ModelStore::new(&self.data_root).status();
+        let mut status = self.model_store().status();
         if let Ok(download) = self.download.lock() {
             status.downloading = download.running;
             status.error.clone_from(&download.error);
@@ -506,7 +547,7 @@ impl MeetingService {
     /// The command returns immediately: 252 MiB over a home connection is not a
     /// request the page should block on. Progress is `model_status`.
     pub fn install_model(&self) -> Result<ModelStatus> {
-        let models = ModelStore::new(&self.data_root);
+        let models = self.model_store();
         if models.status().installed {
             return Ok(self.model_status());
         }
@@ -526,10 +567,9 @@ impl MeetingService {
         download.cancel = Some(Arc::clone(&cancel));
         drop(download);
 
-        let data_root = self.data_root.clone();
         let state = Arc::clone(&self.download);
         std::thread::spawn(move || {
-            let outcome = ModelStore::new(&data_root).install(&cancel, |_, _| {});
+            let outcome = models.install(&cancel, |_, _| {});
             if let Ok(mut download) = state.lock() {
                 download.running = false;
                 download.cancel = None;
@@ -605,7 +645,7 @@ impl MeetingService {
             ));
         }
 
-        let models = ModelStore::new(&self.data_root);
+        let models = self.model_store();
         if !models.status().installed {
             return Err(Error::conflict(
                 codes::MODEL_MISSING,
@@ -741,7 +781,7 @@ impl MeetingService {
                 // The floating window shows the meeting as it happens, not only
                 // once it is sealed. Started here so it can never outlive the
                 // recorder it reads.
-                let model = ModelStore::new(&self.data_root);
+                let model = self.model_store();
                 let preview = {
                     let store = self.open(&mut inner)?;
                     store
@@ -964,7 +1004,7 @@ impl MeetingService {
     /// `model_missing`, `job_busy` — so it is deliberately not surfaced as an
     /// error on the meeting.
     fn queue_when_ready(&self, meeting_id: &str) {
-        if !ModelStore::new(&self.data_root).status().installed {
+        if !self.model_store().status().installed {
             return;
         }
         let _ = self.transcribe(meeting_id, None);

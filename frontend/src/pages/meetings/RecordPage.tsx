@@ -9,7 +9,14 @@
 // file is sealed. The card says so instead of pretending to stream, and flips to
 // the finished meeting's transcript as soon as the host publishes it.
 
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type MutableRefObject,
+} from 'react'
 import { Link } from 'react-router-dom'
 import { useI18n } from '../../i18n/LanguageProvider'
 import Icon from '../../shell/Icon'
@@ -22,10 +29,13 @@ import {
   meetingCapabilities,
   meetingDevices,
   meetingDetail,
+  meetingLevels,
+  meetingLiveTranscript,
   meetingTranscript,
   showMeetingOverlay,
   type AudioDeviceInfo,
   type LanguageSetting,
+  type LiveLine,
   type MeetingDetail,
   type TranscriptView,
 } from '../../meetings/client'
@@ -52,6 +62,8 @@ export default function RecordPage() {
   const [finished, setFinished] = useState<MeetingDetail | null>(null)
   const [transcript, setTranscript] = useState<TranscriptView | null>(null)
   const [panel, setPanel] = useState(false)
+  const [live, setLive] = useState<LiveLine[]>([])
+  const level = useRef(0)
 
   useEffect(() => {
     if (!panel) return
@@ -136,6 +148,56 @@ export default function RecordPage() {
     if (meeting) setFinished({ meeting, activeJob: null, transcriptVersions: [] })
   }
 
+  // The rolling transcript is what makes the card live: the host transcribes
+  // the sealed part of the file every twenty seconds, and the page asks for
+  // the lines while a recording runs.
+  useEffect(() => {
+    if (!host || !active) return
+    let stopped = false
+    const pull = async () => {
+      try {
+        const view = await meetingLiveTranscript()
+        if (!stopped) setLive(view.lines)
+      } catch {
+        // A pass that fails is already reported by the host as a warning.
+      }
+    }
+    void pull()
+    const timer = window.setInterval(() => void pull(), 2000)
+    return () => {
+      stopped = true
+      window.clearInterval(timer)
+    }
+  }, [active, host])
+
+  // The meters run at animation rate while recording; the snapshot the whole
+  // provider re-renders on is far too slow to drive the ring.
+  useEffect(() => {
+    if (!host || !recording.active) return
+    let stopped = false
+    const pull = async () => {
+      try {
+        const view = await meetingLevels()
+        if (!stopped) level.current = Math.max(view.micLevel, view.systemLevel)
+      } catch {
+        // Losing the meter is not worth a message: the ring falls back to rest.
+      }
+    }
+    void pull()
+    const timer = window.setInterval(() => void pull(), 50)
+    return () => {
+      stopped = true
+      window.clearInterval(timer)
+    }
+  }, [host, recording.active])
+
+  // The rolling lines are what the user watches during the meeting; the final
+  // pass replaces them the moment it lands.
+  const shown: Array<{ atMs: number; text: string }> =
+    transcript && transcript.segments.length > 0
+      ? transcript.segments.map((segment) => ({ atMs: segment.startMs, text: segment.text }))
+      : live
+
   const state = recording.snapshot.state
   return (
     <div className="mtg-page mtg-record">
@@ -192,13 +254,13 @@ export default function RecordPage() {
         </header>
 
         <div className="mtg-stage-body" tabIndex={0}>
-          {transcript && transcript.segments.length > 0 ? (
+          {shown.length > 0 ? (
             <ol className="mtg-segments">
-              {transcript.segments.slice(0, 8).map((segment) => (
-                <li key={segment.segmentId}>
+              {shown.map((line, index) => (
+                <li key={`${line.atMs}-${index}`}>
                   <div className="mtg-segment mtg-segment-static">
-                    <span className="mtg-stamp">{formatStamp(segment.startMs)}</span>
-                    <span className="mtg-segment-text">{segment.text}</span>
+                    <span className="mtg-stamp">{formatStamp(line.atMs)}</span>
+                    <span className="mtg-segment-text">{line.text}</span>
                   </div>
                 </li>
               ))}
@@ -242,7 +304,7 @@ export default function RecordPage() {
 
           <div className="mtg-stage-center">
             <div className="mtg-orb">
-              <StageWave level={recording.snapshot.micLevel} active={active && !paused} />
+              <StageWave level={level} active={active && !paused} />
               <button
                 type="button"
                 className="mtg-orb-gear"
@@ -417,11 +479,9 @@ export default function RecordPage() {
  *  speech read as speech rather than as flicker. */
 const WAVE_BARS = 40
 
-function StageWave({ level, active }: { level: number; active: boolean }) {
+function StageWave({ level, active }: { level: MutableRefObject<number>; active: boolean }) {
   const host = useRef<HTMLDivElement | null>(null)
   const peak = useRef(0)
-  const loudness = useRef(level)
-  loudness.current = level
 
   useEffect(() => {
     const bars = host.current?.children
@@ -429,7 +489,7 @@ function StageWave({ level, active }: { level: number; active: boolean }) {
     const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
     let frame = 0
     const draw = (now: number) => {
-      const target = active && !reduced ? Math.min(1, loudness.current * 1.6) : 0
+      const target = active && !reduced ? Math.min(1, level.current * 1.6) : 0
       peak.current = target > peak.current ? target : peak.current * 0.9
       const value = peak.current
       for (let index = 0; index < bars.length; index += 1) {

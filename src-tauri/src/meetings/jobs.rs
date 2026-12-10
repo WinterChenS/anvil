@@ -167,7 +167,7 @@ pub fn run(ctx: JobContext) {
     let meeting_id = ctx.meeting_id.clone();
     let mut last_progress = i32::MIN;
     let outcome = transcription::transcribe_with_model(
-        &ctx.models.path(),
+        &ctx.models.resolved().unwrap_or_else(|| ctx.models.path()),
         &ctx.audio,
         &ctx.language,
         Arc::clone(&ctx.cancel),

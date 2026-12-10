@@ -201,21 +201,24 @@ body.overlay-body {
   -webkit-app-region: drag;
 }
 
-/* Along a side the strip is tall and narrow: the clock is set vertically, which
-   keeps the digits upright and reads down the edge. */
+/* Along a side the strip is tall and narrow. The clock is turned a quarter turn
+   rather than set in vertical text: upright digits stacked one above another
+   read as a number scattered down the edge, while a turned clock reads as a
+   clock. */
 .ov-sliver {
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  padding: 10px 0;
+  gap: 14px;
+  padding: 14px 0;
 }
 
 .ov-sliver .ov-time {
-  writing-mode: vertical-rl;
-  text-orientation: mixed;
-  letter-spacing: 0.08em;
+  transform: rotate(90deg);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
 }
 
 .ov-sliver:hover {
@@ -228,7 +231,9 @@ body.overlay-body {
 }
 
 .ov-sliver .ov-time {
-  font-size: 12px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--fg, #1a1d23);
 }
 
 /* Screen readers still get the state the sliver cannot show. */

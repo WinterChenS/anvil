@@ -930,6 +930,7 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-meeting-import",
             "allow-meeting-cancel-import",
             "allow-meeting-exit-choice",
+            "allow-meeting-levels",
             "allow-meeting-live-preview",
             "allow-meeting-set-live-preview",
             "allow-meeting-live-transcript",

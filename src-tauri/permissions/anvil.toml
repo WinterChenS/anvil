@@ -606,6 +606,11 @@ description = "Allows stopping the import running in this process, leaving no ha
 commands.allow = ["meeting_cancel_import"]
 
 [[permission]]
+identifier = "allow-meeting-levels"
+description = "Allows reading the microphone and system meters while a recording runs."
+commands.allow = ["meeting_levels"]
+
+[[permission]]
 identifier = "allow-meeting-live-preview"
 description = "Allows reading whether the rolling preview runs while recording."
 commands.allow = ["meeting_live_preview"]

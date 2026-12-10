@@ -3,7 +3,8 @@
   "bundle": {
     "resources": {
       "../frontend/dist/": "frontend/dist/",
-      "bundle-runtime/pi/": "runtime/pi/"
+      "bundle-runtime/pi/": "runtime/pi/",
+      "../vendor/models/ggml-small-q8_0.bin": "models/ggml-small-q8_0.bin"
     },
     "windows": {
       "nsis": {

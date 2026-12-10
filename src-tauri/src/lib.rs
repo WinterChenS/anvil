@@ -183,6 +183,7 @@ pub const APP_COMMANDS: &[&str] = &[
     "meeting_import",
     "meeting_cancel_import",
     "meeting_exit_choice",
+    "meeting_levels",
     "meeting_live_preview",
     "meeting_set_live_preview",
     "meeting_live_transcript",

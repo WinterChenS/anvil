@@ -66,6 +66,8 @@ function installHost(
     activeJob?: Record<string, unknown> | null
     /** No transcript yet, which is what a fresh import looks like. */
     fresh?: boolean
+    /** What the rolling pass has produced so far. */
+    liveLines?: Array<{ atMs: number; text: string }>
   } = {},
 ): Call[] {
   const calls: Call[] = []
@@ -93,7 +95,7 @@ function installHost(
             total: 1,
           }
         case 'meeting_live_transcript':
-          return { lines: [], coveredMs: 0 }
+          return { lines: options.liveLines ?? [], coveredMs: 0 }
         case 'meeting_model_status':
           return {
             id: 'whisper-small-q8_0',
@@ -370,5 +372,29 @@ describe('a meeting that is still being transcribed', () => {
     expect(within(working).getByText(/排队中/)).toBeInTheDocument()
     // No percentage to show yet: the bar sweeps instead of claiming a number.
     expect(within(working).getByRole('progressbar')).not.toHaveAttribute('aria-valuenow')
+  })
+})
+
+describe('a recording in progress', () => {
+  // The card is live: the host transcribes the sealed part of the file every
+  // twenty seconds and the page shows those lines while the meeting runs, with
+  // the final whole-file pass replacing them once it lands.
+  it('shows the rolling transcript instead of an empty state', async () => {
+    installHost({
+      // Nothing has been published yet: this is the meeting in progress.
+      fresh: true,
+      recording: { ...idle, recordingId: 'rec-1', meetingId: 'mtg-1', mode: 'mic', state: 'recording', activeMs: 42_000, revision: 9 },
+      liveLines: [
+        { atMs: 2_000, text: '先对齐一下本周的目标。' },
+        { atMs: 22_000, text: '第二个议题是发布节奏。' },
+      ],
+    })
+    renderAt('/meetings')
+
+    expect(await screen.findByText('先对齐一下本周的目标。')).toBeInTheDocument()
+    expect(screen.getByText('第二个议题是发布节奏。')).toBeInTheDocument()
+    // Timestamps are the position in the meeting, not the time of day.
+    expect(screen.getByText('[00:22]')).toBeInTheDocument()
+    expect(screen.queryByText('等待会议开始')).toBeNull()
   })
 })

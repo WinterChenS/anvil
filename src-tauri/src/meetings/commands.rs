@@ -215,6 +215,12 @@ pub fn meeting_exit_choice(
     }
 }
 
+/// The microphone and system meters, for the ring around the record button.
+#[tauri::command]
+pub fn meeting_levels(service: State<'_, MeetingService>) -> super::service::Levels {
+    service.levels()
+}
+
 /// Whether the rolling preview runs while recording.
 #[tauri::command]
 pub fn meeting_live_preview(service: State<'_, MeetingService>) -> Result<bool, WireError> {

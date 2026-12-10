@@ -536,14 +536,20 @@ impl Writer {
         let mut mic_energy = 0.0_f32;
         let mut system_energy = 0.0_f32;
         for _ in 0..frames {
-            let left = self.mic.pop_front().unwrap_or(0.0);
-            let right = if self.dual {
+            let mic = self.mic.pop_front().unwrap_or(0.0);
+            let system = if self.dual {
                 self.system.pop_front().unwrap_or(0.0)
             } else {
                 0.0
             };
-            mic_energy += left * left;
-            system_energy += right * right;
+            // A microphone is one channel. Writing it to the left only and a
+            // silent right is a file that plays out of one speaker — which is
+            // what a mic-only recording did. With no second source it goes to
+            // both, centred; with loopback the two sides stay separate, because
+            // there the difference between them is the meeting.
+            let (left, right) = if self.dual { (mic, system) } else { (mic, mic) };
+            mic_energy += mic * mic;
+            system_energy += system * system;
             samples.push(to_pcm(left));
             samples.push(to_pcm(right));
         }
@@ -683,7 +689,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mic_only_recording_leaves_the_right_channel_silent() {
+    fn a_mic_only_recording_is_heard_in_both_channels() {
         let root = temp_root("mic");
         let layout = MeetingLayout::new(&root);
         layout.ensure().expect("layout");
@@ -712,9 +718,13 @@ mod tests {
         let mut reader =
             hound::WavReader::open(layout.partial_audio(&id).expect("partial")).expect("read");
         let samples: Vec<i16> = reader.samples::<i16>().map(|s| s.unwrap()).collect();
+        // One microphone, no second source: the same sample on both sides, so a
+        // recording of one person is heard from both speakers. Writing it to
+        // the left and silence to the right made every mic-only meeting play
+        // out of one ear.
         for frame in samples.chunks_exact(2) {
             assert!(frame[0] > 10_000);
-            assert_eq!(frame[1], 0);
+            assert_eq!(frame[1], frame[0]);
         }
         std::fs::remove_dir_all(&root).ok();
     }

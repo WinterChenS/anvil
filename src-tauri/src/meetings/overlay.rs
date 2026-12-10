@@ -56,8 +56,11 @@ const HEIGHT: f64 = 108.0;
 
 /// A strip along a side is narrow and tall: the clock is rotated to read along
 /// it, which needs room for five digits plus the dot.
-const SIDE_LONG: f64 = 122.0;
-const SIDE_SHORT: f64 = 38.0;
+// Wide enough for a 15px clock turned on its side, tall enough to read it
+// without squinting. A narrower strip technically fits the digits and is
+// unreadable in practice, which is the only thing that matters here.
+const SIDE_LONG: f64 = 168.0;
+const SIDE_SHORT: f64 = 46.0;
 /// How long the window must be still before a snap is applied.
 ///
 /// Resizing a window that the user is still dragging cancels the drag — that is

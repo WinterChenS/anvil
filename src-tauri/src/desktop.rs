@@ -59,7 +59,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .info(&format!("session: ledger {}", session.database().display()));
     // Meetings get their own service, opened lazily on the first meeting
     // command: a damaged meeting directory must not delay the window.
-    let meetings = MeetingService::new(config.data_dir.clone());
+    // The model ships inside the installer. On Windows the resource dir is the
+    // install directory, next to the executable; a build for a platform that
+    // puts it elsewhere simply finds nothing here and falls back to the
+    // download, which is the behaviour every build had before this.
+    let bundled_model = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("models").join("ggml-small-q8_0.bin")))
+        .filter(|path| path.exists());
+    let meetings = MeetingService::with_bundled_model(config.data_dir.clone(), bundled_model);
     let state = HostState::new(config, system_dark, injection);
 
     tauri::Builder::default()
@@ -198,6 +206,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::meetings::commands::meeting_import,
             crate::meetings::commands::meeting_cancel_import,
             crate::meetings::commands::meeting_exit_choice,
+            crate::meetings::commands::meeting_levels,
             crate::meetings::commands::meeting_live_preview,
             crate::meetings::commands::meeting_set_live_preview,
             crate::meetings::commands::meeting_live_transcript,
