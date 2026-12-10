@@ -26,12 +26,14 @@ afterEach(cleanup)
 
 describe('settings sections', () => {
   it('declares the sections in order', () => {
-    // 记忆 is this build's own addition: the prototype has no memory surface,
-    // and the two layers it shows are the reason it exists at all.
+    // 记忆 and 会议 are this build's own additions: the prototype has no memory
+    // surface (the two layers are why it exists) and no per-feature settings
+    // for the recorder.
     expect(SETTINGS_SECTIONS).toEqual([
       'general',
       'models',
       'runtime',
+      'meeting',
       'observability',
       'memory',
       'security',

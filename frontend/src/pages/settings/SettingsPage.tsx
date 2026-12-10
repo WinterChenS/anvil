@@ -6,6 +6,7 @@ import Icon from '../../shell/Icon'
 import ThemeSettings from './ThemeSettings'
 import UpdateCard from '../../updates/UpdateCard'
 import MemoryPanel from './MemoryPanel'
+import MeetingSettingsPanel from './MeetingSettingsPanel'
 import {
   describeSessionError,
   exportSessionAudit,
@@ -37,13 +38,14 @@ import {
   PiLegacyImport,
 } from '../../catalog/CatalogPanels'
 
-type SectionId = 'general' | 'models' | 'runtime' | 'observability' | 'memory' | 'security'
+type SectionId = 'general' | 'models' | 'runtime' | 'meeting' | 'observability' | 'memory' | 'security'
 type ObsTab = 'usage' | 'traces' | 'executions'
 
 const SECTIONS: Array<{ id: SectionId; icon: string; labelKey: MessageKey; keywords: string }> = [
   { id: 'general', icon: 'settings', labelKey: 'settings.nav.general', keywords: '通用 工作区 外观 通知' },
   { id: 'models', icon: 'brain', labelKey: 'settings.nav.models', keywords: '模型 供应商 API 密钥 目录' },
   { id: 'runtime', icon: 'terminal', labelKey: 'settings.nav.runtime', keywords: '运行时 并发 环境 权限 沙箱' },
+  { id: 'meeting', icon: 'mic', labelKey: 'settings.nav.meeting', keywords: '会议 录制 转写 模型 悬浮 录音' },
   { id: 'observability', icon: 'zap', labelKey: 'settings.nav.observability', keywords: '观测 Token 用量 审计 链路 执行' },
   { id: 'memory', icon: 'database', labelKey: 'settings.nav.memory', keywords: '记忆 长期记忆 偏好 会话 memory' },
   { id: 'security', icon: 'shield', labelKey: 'settings.nav.security', keywords: '安全 权限 确认 审计 数据' },
@@ -141,6 +143,7 @@ export default function SettingsPage() {
           ) : null}
           {section === 'models' ? <ModelsPanel sample={sample} onNotice={announce} /> : null}
           {section === 'runtime' ? <RuntimePanel sample={sample} onNotice={announce} /> : null}
+          {section === 'meeting' ? <MeetingSettingsPanel /> : null}
           {section === 'observability' ? <ObservabilityPanel sample={sample} onNotice={announce} /> : null}
           {section === 'memory' ? <MemoryPanel /> : null}
           {section === 'security' ? <SecurityPanel sample={sample} onNotice={announce} /> : null}

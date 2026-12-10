@@ -315,6 +315,15 @@ export interface LiveView {
   lagging?: boolean
 }
 
+/** Whether a recording also runs the rolling preview. */
+export function livePreview(): Promise<boolean> {
+  return invokeHost<boolean>('meeting_live_preview')
+}
+
+export function setLivePreview(enabled: boolean): Promise<boolean> {
+  return invokeHost<boolean>('meeting_set_live_preview', { enabled })
+}
+
 export function meetingLiveTranscript(): Promise<LiveView> {
   return invokeHost<LiveView>('meeting_live_transcript')
 }

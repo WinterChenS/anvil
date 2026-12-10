@@ -1,0 +1,155 @@
+/* 设置 → 会议.
+   Built from the settings page's own card and row shapes so the pane reads as
+   part of settings, not as a page bolted into it. */
+
+.msg-card {
+  padding: var(--space-6) var(--space-7);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-xs);
+}
+
+.msg-card > header {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-4);
+  margin-bottom: var(--space-5);
+}
+
+.msg-card > header h3 {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.msg-card > header span {
+  font-size: var(--text-xs-plus);
+  color: var(--muted);
+}
+
+.msg-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-5);
+  padding: var(--space-4) 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.msg-row:first-of-type {
+  border-top: 0;
+  padding-top: 0;
+}
+
+.msg-row-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.msg-row-title {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  font-size: var(--text-base);
+  font-weight: 500;
+  color: var(--fg);
+}
+
+.msg-row-sub {
+  margin-top: 2px;
+  font-size: var(--text-xs-plus);
+  color: var(--muted);
+}
+
+.msg-pill {
+  padding: 1px var(--space-3);
+  border-radius: var(--r-full);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.msg-select {
+  height: 32px;
+  min-width: 148px;
+  padding: 0 var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: var(--text-base);
+  cursor: pointer;
+}
+
+.msg-select:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+
+.msg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: 32px;
+  padding: 0 var(--space-5);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard);
+}
+
+.msg-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+}
+
+.msg-btn[data-tone='primary'] {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.msg-btn[data-tone='primary']:hover:not(:disabled) {
+  background: var(--accent-strong);
+}
+
+.msg-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.msg-progress {
+  position: relative;
+  height: 3px;
+  margin-top: var(--space-2);
+  border-radius: var(--r-full);
+  background: var(--surface-3);
+  overflow: hidden;
+}
+
+.msg-progress i {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: var(--accent);
+  transition: width 600ms var(--ease-standard);
+}
+
+.msg-note {
+  margin: var(--space-4) 0 0;
+  font-size: var(--text-xs-plus);
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.msg-note.is-error {
+  color: var(--danger);
+}
