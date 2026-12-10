@@ -447,7 +447,9 @@ export default function MeetingDetailPage() {
               ))}
             </select>
           )}
-          {job && isJobActive(job) ? (
+          {/* With a transcript on screen a second pass runs underneath it, so the
+              head carries the progress. Without one, the body card owns it. */}
+          {job && isJobActive(job) && transcript ? (
             <span className="mtg-job">
               <span>
                 {t(JOB_KEYS[job.status] ?? 'meetings.job.running')}
@@ -488,6 +490,33 @@ export default function MeetingDetailPage() {
               </li>
             ))}
           </ol>
+        ) : job && isJobActive(job) ? (
+          // An import lands here with the job already queued. A blank "no
+          // transcript yet" while a minute-long pass runs reads as idle; this
+          // says what is happening, how far it is, and that leaving is safe.
+          <div className="mtg-working" role="status" aria-live="polite" data-testid="meetings-working">
+            <span className="mtg-spinner" aria-hidden="true" />
+            <div className="mtg-working-copy">
+              <strong>
+                {job.status === 'queued' ? t('meetings.working.queued') : t('meetings.working.running')}
+              </strong>
+              <span>{t('meetings.working.hint')}</span>
+            </div>
+            <span
+              className="mtg-working-bar"
+              data-known={job.progress >= 0}
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={job.progress >= 0 ? job.progress : undefined}
+              aria-label={t('meetings.working.running')}
+            >
+              <i style={job.progress >= 0 ? { width: `${job.progress}%` } : undefined} />
+            </span>
+            <button type="button" className="mtg-btn mtg-btn-quiet" onClick={() => void stopJob()}>
+              {t('meetings.cancel')}
+            </button>
+          </div>
         ) : (
           <p className="mtg-empty">{t('meetings.noTranscript')}</p>
         )}

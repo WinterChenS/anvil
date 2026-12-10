@@ -62,6 +62,10 @@ function installHost(
     canCaptureSystem?: boolean
     /** What the file dialog answers. A promise, so a test can hold it open. */
     pick?: () => Promise<string | null>
+    /** A job already running, as after an import. */
+    activeJob?: Record<string, unknown> | null
+    /** No transcript yet, which is what a fresh import looks like. */
+    fresh?: boolean
   } = {},
 ): Call[] {
   const calls: Call[] = []
@@ -74,12 +78,13 @@ function installHost(
         case 'meeting_detail':
           return {
             meeting: recorded,
-            activeJob: null,
-            transcriptVersions: [
-              { meetingId: recorded.id, version: 1, model: 'whisper-small', language: 'zh', createdAt: '' },
-            ],
+            activeJob: options.activeJob ?? null,
+            transcriptVersions: options.fresh
+              ? []
+              : [{ meetingId: recorded.id, version: 1, model: 'whisper-small', language: 'zh', createdAt: '' }],
           }
         case 'meeting_transcript':
+          if (options.fresh) throw new Error('no transcript yet')
           return {
             header: { meetingId: recorded.id, version: 1, model: 'whisper-small', language: 'zh', createdAt: '' },
             segments: [
@@ -311,5 +316,36 @@ describe('importing a file', () => {
         true,
       )
     })
+  })
+})
+
+describe('a meeting that is still being transcribed', () => {
+  // An import queues the job and navigates here. The page used to greet the user
+  // with "no transcript yet" while a minute-long pass ran, which reads as idle.
+  it('says what is happening and how far it has got', async () => {
+    installHost({
+      fresh: true,
+      activeJob: { jobId: 'job-1', meetingId: recorded.id, status: 'running', progress: 42, errorCode: '' },
+    })
+    renderAt(`/meetings/${recorded.id}`)
+
+    const working = await screen.findByTestId('meetings-working')
+    expect(within(working).getByText(/正在本地转写/)).toBeInTheDocument()
+    expect(within(working).getByRole('progressbar')).toHaveAttribute('aria-valuenow', '42')
+    expect(within(working).getByRole('button', { name: /取消/ })).toBeInTheDocument()
+    expect(screen.queryByText(/还没有转写/)).toBeNull()
+  })
+
+  it('says it is queued when the host has not started yet', async () => {
+    installHost({
+      fresh: true,
+      activeJob: { jobId: 'job-1', meetingId: recorded.id, status: 'queued', progress: -1, errorCode: '' },
+    })
+    renderAt(`/meetings/${recorded.id}`)
+
+    const working = await screen.findByTestId('meetings-working')
+    expect(within(working).getByText(/排队中/)).toBeInTheDocument()
+    // No percentage to show yet: the bar sweeps instead of claiming a number.
+    expect(within(working).getByRole('progressbar')).not.toHaveAttribute('aria-valuenow')
   })
 })
