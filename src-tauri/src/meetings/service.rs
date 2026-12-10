@@ -637,7 +637,11 @@ impl MeetingService {
             Ok(finished) => {
                 store.set_duration(&meeting_id, finished.duration_ms, &at)?;
                 store.set_audio_state(&meeting_id, AUDIO_READY, "", &at)?;
-                Ok(store.meeting(&meeting_id)?)
+                let meeting = store.meeting(&meeting_id)?;
+                // The lock is released first: `transcribe` takes it again.
+                drop(inner);
+                self.queue_when_ready(&meeting_id);
+                Ok(meeting)
             }
             Err(error) => {
                 // The partial file is still there; mark the meeting so the page
@@ -730,7 +734,11 @@ impl MeetingService {
             at: &at,
         });
         match created {
-            Ok(meeting) => Ok(meeting),
+            Ok(meeting) => {
+                drop(inner);
+                self.queue_when_ready(&meeting.id);
+                Ok(meeting)
+            }
             Err(error) => {
                 // The row is what makes the files visible; without it they are
                 // litter, so they go too.
@@ -738,6 +746,21 @@ impl MeetingService {
                 Err(error)
             }
         }
+    }
+
+    /// Queue the meeting's first transcript if the model is already installed.
+    ///
+    /// The plan asks for this: a finished recording or a finished import should
+    /// start transcribing without another click, and a machine without the
+    /// model should show the preparation entry instead of a queued job that
+    /// cannot run. Every refusal here is a state the page already explains —
+    /// `model_missing`, `job_busy` — so it is deliberately not surfaced as an
+    /// error on the meeting.
+    fn queue_when_ready(&self, meeting_id: &str) {
+        if !ModelStore::new(&self.data_root).status().installed {
+            return;
+        }
+        let _ = self.transcribe(meeting_id, None);
     }
 
     // ------------------------------------------------------------- playback
@@ -1126,6 +1149,21 @@ mod tests {
             "zh",
             "the choice lives in the database, not in memory"
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_import_without_the_model_leaves_no_queued_job() {
+        // The plan says a finished import starts transcribing on its own. On a
+        // machine without the model that must be a no-op, not a job row the
+        // page polls at 0 % for a model that will never load.
+        let root = temp_root("import-no-model");
+        let service = MeetingService::new(root.clone());
+        let meeting = service.import(&fixture("tone.m4a")).expect("import");
+        let detail = service.detail(&meeting.id).expect("detail");
+        assert!(detail.active_job.is_none());
+        assert_eq!(detail.meeting.active_transcript_version, 0);
+        assert_eq!(service.list(10, 0).expect("list").total, 1);
         std::fs::remove_dir_all(&root).ok();
     }
 
