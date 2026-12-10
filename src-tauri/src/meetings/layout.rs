@@ -49,14 +49,19 @@ impl MeetingLayout {
         self.root.join("items")
     }
 
-    /// Create the root and prove it lives on the required volume.
+    /// Create the root and prove it is writable.
     ///
-    /// Called once when the service starts. On Windows a root that resolves to
-    /// another drive (or a junction to one) fails here, and the meeting feature
-    /// reports storage unavailable instead of writing somewhere unexpected.
+    /// Called once when the service starts. Deliberately not a drive check: the
+    /// host keeps its data in the user's profile (`~/.anvil`) on an installed
+    /// machine, and the D:-only rule belongs to the development and acceptance
+    /// scripts that pin `ANVIL_DATA_DIR`. Requiring a specific drive here made
+    /// every installed app report "storage unavailable" on the meetings page.
+    ///
+    /// What still matters is that the directory is real and writable, and that
+    /// the meeting folders stay inside it — that is `assert_inside`'s job.
     pub fn ensure(&self) -> Result<()> {
-        anvil_paths::validate_d_path(&self.root, true)?;
-        anvil_paths::validate_d_path(&self.items(), true)?;
+        anvil_paths::validate_writable_path(&self.root, true)?;
+        anvil_paths::validate_writable_path(&self.items(), true)?;
         Ok(())
     }
 

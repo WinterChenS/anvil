@@ -119,7 +119,10 @@ impl ModelStore {
 
     fn ensure_dir(&self) -> Result<()> {
         if !self.dir.exists() {
-            anvil_paths::validate_d_path(&self.dir, true)?;
+            // The model lives beside the app's own data, wherever the user's
+            // profile is; see `MeetingLayout::ensure` for why this is not a
+            // drive check.
+            anvil_paths::validate_writable_path(&self.dir, true)?;
         }
         Ok(())
     }

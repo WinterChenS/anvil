@@ -8,6 +8,7 @@
 |---|---|
 | NSIS 安装包产出 | **PASS**，`Anvil_0.1.40_x64-setup.exe`，50,640,947 字节 |
 | 安装到独立目录并启动 | **PASS**，静默安装后目录含 anvil.exe、三个 MinGW 运行时 DLL、frontend、runtime |
+| 会议页在「数据目录在 C:」时可用 | **PASS**（修复后），不再报 `存储不可用` |
 | release 二进制启动 | **PASS**，`anvil.exe` 43,535,492 字节，窗口与工作台渲染 |
 | 会议页在真实窗口渲染 | **PASS**（见下方快照证据） |
 | 更新签名产物 | **NOT_RUN**，无 `TAURI_SIGNING_PRIVATE_KEY`，构建在打包后报错退出；安装包本身可用，但这一版不能作为自动更新源 |
@@ -50,6 +51,25 @@ whisper.cpp 是 C++，在本机 windows-gnu 工具链下编译后，`anvil.exe` 
 * 注意顺序：必须先 stage 再 build。首次只改配置、没重跑 makensis 时，安装包大小只差 515 字节，
   说明资源在 makensis 之后才被复制——重跑一次后安装包增加约 916 KB。
 
+### 数据目录不在 D: 时会议页报「存储不可用」
+
+首版修好 DLL 后仍有一处：进入「会议」显示 `存储不可用，请检查数据目录。`，语言行回落成
+`本次转写将使用：auto`（该命令也走会议库，失败即用默认文案）。
+
+根因：`MeetingLayout::ensure` 沿用了开发期的 `anvil_paths::validate_d_path`
+（AGENTS.md 的「所有写入落 D 盘」是针对构建与验收脚本）。安装版的默认数据目录是
+`%USERPROFILE%\.anvil`，在 C: 上，于是会议库直接被拒；会话、目录等其他功能用的是
+`validate_writable_path`，所以只有会议页报错。
+
+修复：`MeetingLayout::ensure` 与 `ModelStore::ensure_dir` 改用 `validate_writable_path`，
+保留原有 `assert_inside` 的目录包含性校验（这条是安全约束，与盘符无关）。D 盘约束仍由开发/验收
+脚本设置 `ANVIL_DATA_DIR=D:\…` 来保证。
+
+验证：装到 `D:\anvil-temp\installtest2`，用 `ANVIL_DATA_DIR=C:\Users\Administrator\.anvil-meetings-smoke`
+启动（复现用户环境），进入会议页读到的文本为：标题、副标题、`转写语言`、`本次转写将使用：zh`、
+`本地模型`、`还没有会议。点「开始录音」，或导入一段已有录音。`——没有错误条，语言按系统解析为 zh。
+随后卸载并删除该 C: 临时目录（约几 MB，为复现用户环境的一次性例外，已清理）。
+
 验证：静默安装到 `D:\anvil-temp\installtest`，目录内出现三个 DLL；把 PATH 收窄到
 `C:\Windows\system32;C:\Windows`（完全没有 MinGW）启动该目录的 `anvil.exe`，进程存活并渲染
 窗口；随后用 `uninstall.exe /S` 卸载并删除测试目录。
@@ -65,10 +85,10 @@ whisper.cpp 是 C++，在本机 windows-gnu 工具链下编译后，`anvil.exe` 
 产物校验：
 
 ```text
-cefc160aa1c2a685afb2c51e8a8b487dc2c03a5ccb2ae0e61380bc1182897fe8  Anvil_0.1.40_x64-setup.exe
+aba77716f09db35782a431fcf58647149a40321726b04f1e4199db6e3ce58fde  Anvil_0.1.40_x64-setup.exe
 ```
 
-（首版 `84af83ef…` 因缺 `libstdc++-6.dll` 启动失败，已作废。）
+历史作废：`84af83ef…`（缺 `libstdc++-6.dll`，无法启动）、`cefc160a…`（DLL 已修，但数据目录不在 D: 时会议页报存储不可用）。
 
 ## 启动冒烟（真实桌面，agent-desktop）
 
