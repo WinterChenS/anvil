@@ -99,6 +99,10 @@ export interface RecordingSnapshot {
   micLevel: number
   systemLevel: number
   errors: string[]
+  /** Gaps on either track, filled with silence so the timeline stays true. */
+  gaps?: number
+  /** Total length of those gaps, in milliseconds. */
+  gapMs?: number
   /** Increases on every change; an older snapshot is dropped. */
   revision: number
 }

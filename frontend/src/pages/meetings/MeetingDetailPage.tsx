@@ -27,11 +27,15 @@ import {
   type PlaybackState,
   type TranscriptView,
 } from '../../meetings/client'
+import { useElapsedMs, useRecording } from '../../meetings/RecordingProvider'
 import { errorText, formatWhen } from './MeetingsPage'
 import './meetings.css'
 
 /** How often the player's own position is read back while it runs. */
 const PLAYBACK_POLL_MS = 500
+
+/** Segments per transcript request; the list grows one page at a time. */
+const SEGMENT_PAGE = 500
 
 const JOB_KEYS: Record<string, MessageKey> = {
   queued: 'meetings.job.queued',
@@ -47,6 +51,8 @@ export default function MeetingDetailPage() {
   const navigate = useNavigate()
   const { meetingId = '' } = useParams()
   const host = hasMeetingHost()
+  const recording = useRecording()
+  const elapsed = useElapsedMs(recording.snapshot)
 
   const [detail, setDetail] = useState<MeetingDetail | null>(null)
   const [transcript, setTranscript] = useState<TranscriptView | null>(null)
@@ -55,6 +61,7 @@ export default function MeetingDetailPage() {
   const [failure, setFailure] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [renaming, setRenaming] = useState(false)
+  const [moreBusy, setMoreBusy] = useState(false)
   const [draftTitle, setDraftTitle] = useState('')
   const playing = player?.state === 'playing'
   const job = detail?.activeJob ?? null
@@ -66,7 +73,7 @@ export default function MeetingDetailPage() {
       setDetail(next)
       const wanted = version ?? next.meeting.activeTranscriptVersion
       if (wanted > 0) {
-        setTranscript(await meetingTranscript(meetingId, wanted))
+        setTranscript(await meetingTranscript(meetingId, wanted, SEGMENT_PAGE))
       } else {
         setTranscript(null)
       }
@@ -145,6 +152,40 @@ export default function MeetingDetailPage() {
     }
   }
 
+  /**
+   * Continue the transcript that is on screen from where it stopped.
+   *
+   * The page is appended, not replaced: the host keeps the segments, and the
+   * first page must not jump under the reader. A page that lands after the
+   * version changed belongs to a list that is no longer shown.
+   */
+  const loadMore = async () => {
+    if (!transcript || moreBusy) return
+    setMoreBusy(true)
+    try {
+      const page = await meetingTranscript(
+        meetingId,
+        transcript.header.version,
+        SEGMENT_PAGE,
+        transcript.segments.length,
+      )
+      setTranscript((current) => {
+        if (!current || current.header.version !== page.header.version) return current
+        return { ...current, segments: [...current.segments, ...page.segments], total: page.total }
+      })
+    } catch (error) {
+      setFailure(errorCode(error))
+    } finally {
+      setMoreBusy(false)
+    }
+  }
+
+  /** The recorder sealed the file; read the meeting back so it shows as ready. */
+  const stopLive = async () => {
+    await recording.stop()
+    await reload()
+  }
+
   const saveTitle = async () => {
     const title = draftTitle.trim()
     setRenaming(false)
@@ -190,6 +231,13 @@ export default function MeetingDetailPage() {
   const position = player?.meetingId === meeting.id ? player.positionMs : 0
   const duration = meeting.durationMs
   const cipher = Math.max(1, duration)
+  // The dock is hidden under `/meetings`, so the meeting being recorded has to
+  // carry the same controls itself: otherwise the only way to stop it is back
+  // on the list.
+  const live = recording.snapshot.meetingId === meetingId && recording.snapshot.state !== 'idle'
+  const livePaused = recording.snapshot.state === 'paused'
+  const liveSaving = recording.snapshot.state === 'finalizing'
+  const gaps = recording.snapshot.gaps ?? 0
 
   return (
     <div className="mtg-page">
@@ -224,6 +272,39 @@ export default function MeetingDetailPage() {
             {meeting.recordingMode ? ` · ${meeting.recordingMode.toUpperCase()}` : ''}
           </p>
         </div>
+        {live && (
+          <div className="mtg-live" role="group" aria-label={t('meetings.dock')}>
+            <span className={livePaused ? 'mtg-dot mtg-dot-paused' : 'mtg-dot'} aria-hidden="true" />
+            <span className="mtg-dock-time">{formatDuration(elapsed)}</span>
+            <span className="mtg-dock-state">
+              {liveSaving
+                ? t('meetings.state.finalizing')
+                : livePaused
+                  ? t('meetings.state.paused')
+                  : t('meetings.state.recording')}
+            </span>
+            <button
+              type="button"
+              className="mtg-dock-btn"
+              onClick={() => void (livePaused ? recording.resume() : recording.pause())}
+              disabled={recording.busy || liveSaving}
+              aria-label={livePaused ? t('meetings.resume') : t('meetings.pause')}
+            >
+              <Icon name={livePaused ? 'play' : 'pause'} size={13} />
+              <span>{livePaused ? t('meetings.resume') : t('meetings.pause')}</span>
+            </button>
+            <button
+              type="button"
+              className="mtg-dock-btn mtg-dock-stop"
+              onClick={() => void stopLive()}
+              disabled={recording.busy || liveSaving}
+              aria-label={t('meetings.stop')}
+            >
+              <Icon name="stop" size={13} />
+              <span>{t('meetings.stop')}</span>
+            </button>
+          </div>
+        )}
         <div className="mtg-head-actions">
           <button
             type="button"
@@ -241,6 +322,9 @@ export default function MeetingDetailPage() {
         </div>
       </header>
 
+      {live && gaps > 0 && (
+        <p className="mtg-hint">{t('meetings.gapWarning', { count: gaps })}</p>
+      )}
       {failure && (
         <p className="mtg-note mtg-note-error" role="alert">
           {errorText(t, failure)}
@@ -348,12 +432,22 @@ export default function MeetingDetailPage() {
           <p className="mtg-empty">{t('meetings.noTranscript')}</p>
         )}
         {transcript && transcript.segments.length < transcript.total && (
-          <p className="mtg-hint">
-            {t('meetings.segmentPage', {
-              shown: transcript.segments.length,
-              total: transcript.total,
-            })}
-          </p>
+          <div className="mtg-more">
+            <p className="mtg-hint">
+              {t('meetings.segmentPage', {
+                shown: transcript.segments.length,
+                total: transcript.total,
+              })}
+            </p>
+            <button
+              type="button"
+              className="mtg-btn"
+              onClick={() => void loadMore()}
+              disabled={moreBusy}
+            >
+              {moreBusy ? t('meetings.loading') : t('meetings.segmentMore')}
+            </button>
+          </div>
         )}
       </section>
     </div>

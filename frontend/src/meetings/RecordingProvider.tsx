@@ -41,11 +41,38 @@ export const IDLE_SNAPSHOT: RecordingSnapshot = {
   micLevel: 0,
   systemLevel: 0,
   errors: [],
+  gaps: 0,
+  gapMs: 0,
   revision: 0,
 }
 
 /** How often the page asks the host. The host is the clock, not this timer. */
 const POLL_MS = 1000
+
+/**
+ * Whether a snapshot read from the host is newer than the one on screen.
+ *
+ * Revisions only order snapshots *within* one recording. The host answers
+ * `idle` with revision 0 once a recording is sealed, and a new recording starts
+ * again near 1, so comparing revisions across recordings drops the idle answer
+ * (0 < 40) and leaves the control stuck on "recording". A different recording
+ * id is a different run, so it is accepted as is.
+ */
+export function shouldApplySnapshot(
+  current: { recordingId: string; revision: number },
+  next: RecordingSnapshot,
+  /** Recordings that have already ended. A run never comes back. */
+  finished?: ReadonlySet<string>,
+): boolean {
+  if (!next) return false
+  // A poll that left the host before a recording ended can arrive after the
+  // idle answer. Its recording id is finished, so it is stale however new its
+  // revision looks — without this the control flips back to "recording" for up
+  // to one poll interval.
+  if (next.recordingId !== '' && finished?.has(next.recordingId)) return false
+  if (next.recordingId !== current.recordingId) return true
+  return next.revision >= current.revision
+}
 
 export interface StartRequest {
   mode?: string
@@ -76,13 +103,21 @@ export function RecordingProvider({ children }: { children: ReactNode }) {
   const [snapshot, setSnapshot] = useState<RecordingSnapshot>(IDLE_SNAPSHOT)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const revision = useRef(0)
+  const applied = useRef<{ recordingId: string; revision: number }>({
+    recordingId: IDLE_SNAPSHOT.recordingId,
+    revision: IDLE_SNAPSHOT.revision,
+  })
+  const finished = useRef<Set<string>>(new Set())
   const host = hasMeetingHost()
 
   /** Apply a snapshot only if it is newer than what is on screen. */
   const apply = useCallback((next: RecordingSnapshot) => {
-    if (!next || next.revision < revision.current) return
-    revision.current = next.revision
+    if (!shouldApplySnapshot(applied.current, next, finished.current)) return
+    // Remember the run that just ended: any later answer that still names it is
+    // a response that was in flight, not a new recording.
+    const ended = applied.current.recordingId
+    if (ended !== '' && next.recordingId !== ended) finished.current.add(ended)
+    applied.current = { recordingId: next.recordingId, revision: next.revision }
     setSnapshot(next)
   }, [])
 
