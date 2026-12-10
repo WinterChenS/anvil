@@ -6,7 +6,7 @@
 
 | 项 | 结果 |
 |---|---|
-| NSIS 安装包产出 | **PASS**，`Anvil_0.1.40_x64-setup.exe`，50,685,590 字节 |
+| NSIS 安装包产出 | **PASS**，`Anvil_0.1.42_x64-setup.exe`，50,706,909 字节 |
 | 安装到独立目录并启动 | **PASS**，静默安装后目录含 anvil.exe、三个 MinGW 运行时 DLL、frontend、runtime |
 | 会议页在「数据目录在 C:」时可用 | **PASS**（修复后），不再报 `存储不可用` |
 | release 二进制启动 | **PASS**，`anvil.exe` 43,535,492 字节，窗口与工作台渲染 |
@@ -75,7 +75,7 @@ whisper.cpp 是 C++，在本机 windows-gnu 工具链下编译后，`anvil.exe` 
 窗口；随后用 `uninstall.exe /S` 卸载并删除测试目录。
 
 * 前端构建 exit 0，`frontend/dist/index.html` 更新。
-* `tauri build` 产出 `D:/anvil-target-meetings/release/bundle/nsis/Anvil_0.1.40_x64-setup.exe`，随后以
+* `tauri build` 产出 `D:/anvil-target-meetings/release/bundle/nsis/Anvil_0.1.42_x64-setup.exe`，随后以
   `Error A public key has been found, but no private key` 退出（`createUpdaterArtifacts` 需要签名私钥）。
   这是**打包后**的签名步骤，不影响安装包本身。
 * `tauri.bundle.conf.json` 带入两处资源：`frontend/dist/` → `frontend/dist/`，`bundle-runtime/pi/` →
@@ -85,7 +85,7 @@ whisper.cpp 是 C++，在本机 windows-gnu 工具链下编译后，`anvil.exe` 
 产物校验：
 
 ```text
-c761566d5d4a259b77a04e3d72b617625952a1e71dbd80661dc36bfa60086bae  Anvil_0.1.40_x64-setup.exe
+0f57193456c3e7cac5ccd90d3a73e3ffea42b3dbdfa7d9e87d54d68d2a283999  Anvil_0.1.42_x64-setup.exe
 ```
 
 （`dd2c0ba6…` 是会议页视觉重做后的包。更早的 `aba77716…` 功能正确但界面是线框风格；
