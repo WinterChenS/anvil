@@ -188,4 +188,8 @@ pub const APP_COMMANDS: &[&str] = &[
     "meeting_model_cancel",
     "meeting_transcribe",
     "meeting_cancel_transcription",
+    // MT-05: hand a published transcript to a conversation as a Markdown file,
+    // and install the Skill that turns that file into notes.
+    "meeting_prepare_chat",
+    "meeting_install_skill",
 ];

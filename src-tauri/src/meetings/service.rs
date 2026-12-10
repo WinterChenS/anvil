@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use super::handoff::{self, ChatHandoff};
 use super::jobs::{self, JobContext};
 use super::language::{self, LanguageSetting};
 use super::layout::MeetingLayout;
@@ -276,6 +277,66 @@ impl MeetingService {
             header: store.transcript_header(meeting_id, version)?,
             segments: store.segments(meeting_id, version, limit, offset)?,
             total: store.segment_count(meeting_id, version)?,
+        })
+    }
+
+    /// Materialise one transcript version as a Markdown file a conversation can
+    /// be given.
+    ///
+    /// Only published versions are read: a snapshot of a transcript still being
+    /// written would be a document the user could not reproduce later. Nothing
+    /// here reaches the network, starts an agent or changes the meeting row.
+    pub fn prepare_chat(&self, meeting_id: &str, version: Option<i64>) -> Result<ChatHandoff> {
+        let (meeting, header, segments) = {
+            let mut inner = self.lock()?;
+            let store = self.open(&mut inner)?;
+            let meeting = store.meeting(meeting_id)?;
+            // Same rule as [`Self::transcript`]: a page that has not been told
+            // which version is active yet sends nothing or zero.
+            let version = version
+                .filter(|value| *value > 0)
+                .unwrap_or(meeting.active_transcript_version);
+            if version <= 0 {
+                return Err(Error::NotFound(format!("{meeting_id} has no transcript")));
+            }
+            let header = store.transcript_header(meeting_id, version)?;
+            let total = store.segment_count(meeting_id, version)?;
+            let mut segments: Vec<Segment> = Vec::with_capacity(total.clamp(0, 4_096) as usize);
+            // The store pages every read; a two-hour meeting needs all of them
+            // in one file, so the loop is the read side of that cap.
+            while (segments.len() as i64) < total {
+                let page = store.segments(meeting_id, version, 1_000, segments.len() as i64)?;
+                if page.is_empty() {
+                    break;
+                }
+                segments.extend(page);
+            }
+            (meeting, header, segments)
+        };
+
+        // A title is written into the snapshot as one heading line, so the
+        // stored value is cleaned again rather than trusted to be one line.
+        let title = model::clean_title(&meeting.title, "会议");
+        let markdown = handoff::render_markdown(
+            &title,
+            header.version,
+            &header.model,
+            &header.language,
+            meeting.duration_ms,
+            &segments,
+        );
+        // The write happens with the lock released: it is file I/O next to a
+        // page that keeps polling the list while the snapshot is produced.
+        let path = handoff::write_snapshot(&self.layout(), meeting_id, header.version, &markdown)?;
+
+        Ok(ChatHandoff {
+            path: crate::workspace::display_path(&path),
+            title,
+            version: header.version,
+            language: header.language,
+            duration_ms: meeting.duration_ms,
+            segments: segments.len() as i64,
+            prompt: handoff::CHAT_PROMPT.to_string(),
         })
     }
 

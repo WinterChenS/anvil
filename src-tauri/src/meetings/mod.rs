@@ -19,6 +19,7 @@
 pub mod capture;
 pub mod commands;
 pub mod devices;
+pub mod handoff;
 pub mod import;
 pub mod jobs;
 pub mod language;

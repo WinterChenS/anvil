@@ -923,7 +923,9 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-meeting-model-install",
             "allow-meeting-model-cancel",
             "allow-meeting-transcribe",
-            "allow-meeting-cancel-transcription"
+            "allow-meeting-cancel-transcription",
+            "allow-meeting-prepare-chat",
+            "allow-meeting-install-skill"
         ]
     );
     // The window chrome is granted one verb at a time: the page draws its own

@@ -202,6 +202,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::meetings::commands::meeting_model_cancel,
             crate::meetings::commands::meeting_transcribe,
             crate::meetings::commands::meeting_cancel_transcription,
+            crate::meetings::commands::meeting_prepare_chat,
+            crate::meetings::commands::meeting_install_skill,
             crate::skills::skill_create,
             crate::skills::skill_import,
             crate::skills::skill_remove

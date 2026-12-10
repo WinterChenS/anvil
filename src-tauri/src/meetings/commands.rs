@@ -6,7 +6,10 @@
 
 use tauri::State;
 
+use crate::catalog::CatalogState;
+
 use super::devices::{AudioDeviceInfo, Capabilities};
+use super::handoff::{self, ChatHandoff, SkillInstall};
 use super::language::LanguageSetting;
 use super::model::{self, Meeting, TranscriptJob};
 use super::playback::PlaybackState;
@@ -237,4 +240,34 @@ pub fn meeting_cancel_transcription(
     service
         .cancel_transcription(&job_id)
         .map_err(WireError::from)
+}
+
+/// Materialise a published transcript into a Markdown file the page can attach.
+///
+/// The host writes the file and returns its path, so a conversation receives
+/// something inside the meeting folder rather than a path the page chose.
+#[tauri::command]
+pub fn meeting_prepare_chat(
+    service: State<'_, MeetingService>,
+    meeting_id: String,
+    version: Option<i64>,
+) -> Result<ChatHandoff, WireError> {
+    service
+        .prepare_chat(&meeting_id, version)
+        .map_err(WireError::from)
+}
+
+/// Install the meeting-notes skill, once.
+///
+/// The rescan runs even when a copy was already there: the command's job is to
+/// make the Skill page show it, and a folder the user copied in themselves is
+/// worth discovering just as much as one this command wrote.
+#[tauri::command]
+pub async fn meeting_install_skill(
+    state: State<'_, CatalogState>,
+) -> Result<SkillInstall, WireError> {
+    let install = handoff::install_skill(&crate::skills::skills_root())?;
+    crate::skills::rescan(&state)
+        .map_err(|message| WireError::new(model::codes::STORAGE_UNAVAILABLE, message))?;
+    Ok(install)
 }

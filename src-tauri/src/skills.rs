@@ -22,8 +22,9 @@ use crate::catalog::CatalogState;
 /// With the bundled runtime that is `<dataDir>/skill` (ADR 0009); a development
 /// host falls back to the adapter's own rule for an external install. The same
 /// function the catalogue scans with, so a created skill is discovered without
-/// any bookkeeping.
-fn skills_root() -> PathBuf {
+/// any bookkeeping. Shared with the meetings installer, which must write to the
+/// same folder the page lists.
+pub(crate) fn skills_root() -> PathBuf {
     if let Some(root) = anvil_catalog::runtime::bundled::skill_root() {
         return root;
     }
@@ -81,7 +82,7 @@ fn register_root() {
 }
 
 /// Rescan just the skill inventory so the page reflects the disk now.
-fn rescan(state: &State<'_, CatalogState>) -> Result<(), String> {
+pub(crate) fn rescan(state: &State<'_, CatalogState>) -> Result<(), String> {
     register_root();
     state.with_service(|service| {
         service

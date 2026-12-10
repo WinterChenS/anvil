@@ -134,6 +134,8 @@
     "allow-meeting-model-install",
     "allow-meeting-model-cancel",
     "allow-meeting-transcribe",
-    "allow-meeting-cancel-transcription"
+    "allow-meeting-cancel-transcription",
+    "allow-meeting-prepare-chat",
+    "allow-meeting-install-skill"
   ]
 }

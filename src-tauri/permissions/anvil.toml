@@ -629,3 +629,15 @@ commands.allow = ["meeting_transcribe"]
 identifier = "allow-meeting-cancel-transcription"
 description = "Allows stopping the transcription running in this process."
 commands.allow = ["meeting_cancel_transcription"]
+
+# Meetings (MT-05): handing a transcript to a conversation. The page receives a
+# path the host wrote inside the meeting folder, never one it can choose.
+[[permission]]
+identifier = "allow-meeting-prepare-chat"
+description = "Allows writing one published transcript into a Markdown snapshot the page can attach to a message."
+commands.allow = ["meeting_prepare_chat"]
+
+[[permission]]
+identifier = "allow-meeting-install-skill"
+description = "Allows writing the bundled meeting-notes Skill into the runtime's skill folder, unless a copy is already there."
+commands.allow = ["meeting_install_skill"]
