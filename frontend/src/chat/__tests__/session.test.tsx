@@ -841,6 +841,121 @@ describe('coming back to the conversation', () => {
     expect(host.calls.filter((call) => call === 'session_list').length).toBeGreaterThan(1)
   })
 
+  /** A conversation whose last turn died before it could answer. */
+  function installInterruptedHost(): Host {
+    const calls: string[] = []
+    const lastArgs = new Map<string, unknown>()
+    const internals = {
+      invoke: async (command: string, args?: Record<string, unknown>) => {
+        calls.push(command)
+        if (args) lastArgs.set(command, args)
+        if (command === 'catalog_snapshot' || command === 'catalog_refresh') {
+          return catalogSnapshot(false)
+        }
+        if (command === 'session_list') {
+          return { sessions: [{ ...summary(), status: 'failed' }], total: 1 }
+        }
+        if (command === 'session_projects') {
+          return [
+            { path: 'D:////project', name: 'project', sessionCount: 1, lastUpdated: '2026-11-13T00:00:00Z' },
+          ]
+        }
+        if (command === 'session_events') {
+          // Everything the turn did before the runtime exited: it reasoned, ran
+          // a command, and never produced a word of answer.
+          return [
+            event(1, 'turn_started', { prompt: 'read the report' }),
+            event(2, 'thinking', { delta: '先看目录' }),
+            event(3, 'tool_call', { tool: 'bash', args: 'ls' }),
+            event(4, 'tool_result', { tool: 'bash', ok: true, output: 'a.txt' }),
+            // The runtime compacted its own context mid-turn...
+            event(5, 'compacted', { phase: 'start', reason: 'threshold' }),
+            event(6, 'compacted', {
+              phase: 'end',
+              reason: 'threshold',
+              tokensBefore: 120_000,
+              tokensAfter: 40_000,
+            }),
+            // ...and then the model's output ran out before it wrote anything.
+            event(7, 'message_completed', { text: '', finalText: '', stopReason: 'length' }),
+            event(8, 'turn_completed', { status: 'failed', error: 'process exited during the run' }),
+          ]
+        }
+        if (command === 'session_detail') {
+          return {
+            session: { ...summary(), status: 'failed', messageCount: 1 },
+            messages: [
+              {
+                id: 'pi-1:m1',
+                sessionId: 'pi-1',
+                runId: 'pi-1:r1',
+                role: 'user' as const,
+                text: 'read the report',
+                seq: 1,
+                createdAt: '2026-11-13T00:00:00Z',
+              },
+            ],
+            runs: [
+              {
+                id: 'pi-1:r1',
+                sessionId: 'pi-1',
+                status: 'failed' as const,
+                startedAt: '2026-11-13T00:00:00Z',
+                endedAt: '2026-11-13T00:00:05Z',
+                error: 'process exited during the run',
+                prompt: 'read the report',
+              },
+            ],
+          }
+        }
+        if (command === 'session_rail') {
+          return {
+            turns: [],
+            exec: [],
+            artifacts: [],
+            sources: [],
+            references: [],
+            browser: { state: 'unavailable', reason: 'no local page in this session' },
+            outsidePaths: 0,
+            empty: true,
+          }
+        }
+        return null
+      },
+    }
+    ;(window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__ =
+      internals as unknown as TauriInternals
+    return { calls, aborted: () => false, args: (command) => lastArgs.get(command) }
+  }
+
+  it('keeps the thinking and tool cards of a turn that died before answering', async () => {
+    // The host only writes an assistant message when the turn produced text, so
+    // an interrupted run has none. Its thinking and tool cards are still in the
+    // ledger; hanging them under an answer that never arrived dropped the whole
+    // record from the transcript.
+    installInterruptedHost()
+    window.localStorage.setItem('anvil.chat.session', 'pi-1')
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+
+    const thinking = await screen.findByTestId('chat-live-thinking')
+    expect(thinking).toHaveTextContent('先看目录')
+    expect(screen.getAllByTestId('chat-live-tool')).toHaveLength(1)
+    // The row exists to carry those cards; it holds no answer, so there is no
+    // prose block and nothing to copy.
+    const row = screen.getByTestId('chat-message-agent')
+    expect(row.querySelector('.chat-prose')).toBeNull()
+    expect(within(row).queryByTestId('chat-message-copy')).toBeNull()
+    // The runtime compacted its own context mid-turn, and the row says where.
+    expect(within(row).getByTestId('chat-compact-auto')).toHaveTextContent('上下文已自动压缩')
+    // The model stopped at its output limit; the transcript says so instead of
+    // leaving an unexplained end.
+    expect(within(row).getByTestId('chat-message-note')).toHaveTextContent('被截断')
+  })
+
 })
 
 describe('the shell sidebar', () => {
@@ -1218,7 +1333,7 @@ describe('chat context and approvals', () => {
     })
   })
 
-  it('removes the project from an open conversation through the ledger', async () => {
+  it('keeps the project chip off an open conversation and detaches from the history row', async () => {
     const host = installHost()
     window.localStorage.setItem('anvil.chat.session', 'pi-a')
     render(
@@ -1227,17 +1342,22 @@ describe('chat context and approvals', () => {
       </MemoryRouter>,
     )
 
-    const bound = await screen.findByTestId('chat-project-bound')
-    // The chip names the folder this conversation is filed under.
-    expect(bound).toHaveTextContent('project')
+    // The conversation is filed under a project, but the composer belongs to
+    // the conversation: the chip is the blank page's, not a per-turn label.
+    await waitFor(() => expect(screen.getByTestId('chat-composer')).not.toBeDisabled())
+    expect(screen.queryByTestId('chat-project-trigger')).toBeNull()
+    expect(screen.queryByTestId('chat-project-bound')).toBeNull()
 
-    await userEvent.click(screen.getByTestId('chat-project-detach'))
+    // Changing the grouping lives on the row that shows it.
+    await userEvent.click(screen.getByTestId('chat-history-actions-pi-a'))
+    const menu = await screen.findByTestId('chat-history-action-menu')
+    await userEvent.click(within(menu).getByText('取消项目'))
 
     // Only the grouping key changes; the conversation stays where it is.
     await waitFor(() =>
       expect(host.args('session_set_project')).toMatchObject({ path: '' }),
     )
-    expect(await screen.findByTestId('chat-toast')).toHaveTextContent('已取消项目关联')
+    expect(await screen.findByTestId('chat-history-notice')).toHaveTextContent('已取消项目关联')
   })
 
   it('turns the browse button into a real folder pick and switches to it', async () => {
@@ -2098,9 +2218,11 @@ describe('chat rail', () => {
     sessions: unknown[] = [],
   ) {
     const calls: string[] = []
+    const lastArgs = new Map<string, unknown>()
     const internals = {
-      invoke: async (command: string) => {
+      invoke: async (command: string, args?: Record<string, unknown>) => {
         calls.push(command)
+        if (args) lastArgs.set(command, args)
         if (command === 'catalog_snapshot' || command === 'catalog_refresh') {
           return catalogSnapshot(false)
         }
@@ -2112,12 +2234,13 @@ describe('chat rail', () => {
         if (command === 'session_detail') return detail('see [1] for details')
         if (command === 'session_rail') return patch(railView(empty))
         if (command === 'session_context_list') return []
+        if (command === 'browser_open_path') return 'file:///D:/project/out/report.html'
         return null
       },
     }
     ;(window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__ =
       internals as unknown as TauriInternals
-    return { calls }
+    return { calls, args: (command: string) => lastArgs.get(command) }
   }
 
   async function sendOneTurn() {
@@ -2165,6 +2288,39 @@ describe('chat rail', () => {
     // element captured above belongs to the previous render.
     await userEvent.click(within(screen.getByTestId('chat-rail-artifact')).getByTestId('chat-rail-artifact-return'))
     await waitFor(() => expect(turn).toHaveClass('is-focused'))
+  })
+
+  it('opens an HTML artifact in the pane browser instead of the sandboxed preview', async () => {
+    const host = installRailHost(false, (view) => ({
+      ...view,
+      artifacts: view.artifacts.map((artifact) => ({
+        ...artifact,
+        path: 'D:/project/out/report.html',
+        relative: 'out/report.html',
+        ext: 'html',
+      })),
+    }))
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+    await waitFor(() => expect(screen.getByTestId('chat-composer')).not.toBeDisabled())
+    await sendOneTurn()
+
+    await userEvent.click(screen.getByRole('tab', { name: '输出物 1' }))
+    await userEvent.click(
+      within(screen.getByTestId('chat-rail-artifact')).getByTestId('chat-rail-artifact-open'),
+    )
+
+    // A page, not a document: the pane's browser runs the file's own scripts and
+    // resolves its relative assets, which the preview pane refuses on purpose.
+    expect(host.args('browser_open_path')).toMatchObject({ path: 'D:/project/out/report.html' })
+    expect(screen.getByRole('tab', { name: '浏览器' })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.queryByTestId('file-preview')).toBeNull()
+    await waitFor(() =>
+      expect(screen.getByTestId('chat-browser-url')).toHaveValue('file:///D:/project/out/report.html'),
+    )
   })
 
   it('shows execution rows with their turn and the runtime-reported usage', async () => {

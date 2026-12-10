@@ -24,6 +24,7 @@ import {
   removeCustomProvider,
   saveCustomProvider,
   setProviderKey,
+  setProviderModelLimits,
   startProviderLogin,
   submitProviderLogin,
   type ProviderAccount,
@@ -144,6 +145,8 @@ export function CatalogProvidersPanel({
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState('')
   const [keyTarget, setKeyTarget] = useState<ProviderAccount | null>(null)
+  /** Provider whose models' window/output budget is being corrected. */
+  const [limitsTarget, setLimitsTarget] = useState<ProviderAccount | null>(null)
   const [customOpen, setCustomOpen] = useState(false)
   const [syncTarget, setSyncTarget] = useState<ProviderAccount | null>(null)
   const [login, setLogin] = useState<LoginState | null>(null)
@@ -533,6 +536,16 @@ export function CatalogProvidersPanel({
                           {t('catalog.providers.logout')}
                         </button>
                       )}
+                      {custom && (account.modelLimits ?? []).length > 0 && (
+                        <button
+                          type="button"
+                          className="cat-btn"
+                          data-testid={`provider-limits-${account.id}`}
+                          onClick={() => setLimitsTarget(account)}
+                        >
+                          {t('catalog.providers.limits')}
+                        </button>
+                      )}
                       {custom && (
                         <button
                           type="button"
@@ -560,6 +573,19 @@ export function CatalogProvidersPanel({
           models: snapshot?.modelsPath ?? '',
         })}
       </p>
+
+      {limitsTarget && (
+        <ModelLimitsDialog
+          account={limitsTarget}
+          onClose={() => setLimitsTarget(null)}
+          onSaved={(next) => {
+            setSnapshot(next)
+            setLimitsTarget(null)
+            setNotice(t('catalog.providers.limitsSaved'))
+            onChanged?.()
+          }}
+        />
+      )}
 
       {keyTarget && (
         <KeyDialog
@@ -856,6 +882,137 @@ function ProviderModelsDialog({
           </div>
         </div>
       )}
+    </Shell>
+  )
+}
+
+/**
+ * Correct the window and output budget one provider's models run under.
+ *
+ * Both numbers are pi's, from `models.json`: its own auto-compaction triggers at
+ * `contextWindow - reserve`, and the chat's gauge divides by the same window. A
+ * window declared far above the real route is why a turn can be cut with the
+ * gauge reading five percent — the provider ends the stream long before pi
+ * would ever compact. Blank clears a number and lets pi use its own default.
+ */
+function ModelLimitsDialog({
+  account,
+  onClose,
+  onSaved,
+}: {
+  account: ProviderAccount
+  onClose: () => void
+  onSaved: (snapshot: ProviderSnapshot) => void
+}) {
+  const { t } = useI18n()
+  const [rows, setRows] = useState(() =>
+    (account.modelLimits ?? []).map((model) => ({
+      id: model.id,
+      contextWindow: model.contextWindow === null ? '' : String(model.contextWindow),
+      maxTokens: model.maxTokens === null ? '' : String(model.maxTokens),
+    })),
+  )
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  const parse = (text: string): number | null => {
+    const trimmed = text.trim()
+    if (trimmed === '') return null
+    const value = Number(trimmed)
+    if (!Number.isInteger(value) || value <= 0) {
+      throw new Error(t('catalog.providers.limitsNumber'))
+    }
+    return value
+  }
+
+  const save = async () => {
+    setBusy(true)
+    setError('')
+    try {
+      let next: ProviderSnapshot | null = null
+      for (const row of rows) {
+        next = await setProviderModelLimits(account.id, row.id, {
+          contextWindow: parse(row.contextWindow),
+          maxTokens: parse(row.maxTokens),
+        })
+      }
+      if (next) onSaved(next)
+      else onClose()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Shell
+      title={t('catalog.providers.limitsTitle', { name: account.name })}
+      description={t('catalog.providers.limitsDesc')}
+      width={620}
+      testId="provider-limits-dialog"
+      onClose={onClose}
+      foot={
+        <>
+          <button type="button" className="cat-btn" onClick={onClose}>
+            {t('catalog.providers.cancel')}
+          </button>
+          <button
+            type="button"
+            className="cat-btn cat-btn-primary"
+            data-testid="provider-limits-save"
+            disabled={busy}
+            onClick={() => void save()}
+          >
+            {busy ? t('catalog.providers.saving') : t('catalog.providers.save')}
+          </button>
+        </>
+      }
+    >
+      <div className="cat-form-stack">
+        {rows.map((row, index) => (
+          <div className="cat-limits-row" key={row.id} data-testid={`provider-limit-${row.id}`}>
+            <span className="mono cat-limits-id">{row.id}</span>
+            <label>
+              <span>{t('catalog.providers.limitsWindow')}</span>
+              <input
+                inputMode="numeric"
+                value={row.contextWindow}
+                aria-label={t('catalog.providers.limitsWindowFor', { id: row.id })}
+                placeholder="200000"
+                onChange={(event) =>
+                  setRows((current) =>
+                    current.map((item, at) =>
+                      at === index ? { ...item, contextWindow: event.target.value } : item,
+                    ),
+                  )
+                }
+              />
+            </label>
+            <label>
+              <span>{t('catalog.providers.limitsOutput')}</span>
+              <input
+                inputMode="numeric"
+                value={row.maxTokens}
+                aria-label={t('catalog.providers.limitsOutputFor', { id: row.id })}
+                placeholder="8192"
+                onChange={(event) =>
+                  setRows((current) =>
+                    current.map((item, at) =>
+                      at === index ? { ...item, maxTokens: event.target.value } : item,
+                    ),
+                  )
+                }
+              />
+            </label>
+          </div>
+        ))}
+        {error && (
+          <p className="cat-notice is-warn" data-testid="provider-limits-error">
+            {error}
+          </p>
+        )}
+      </div>
     </Shell>
   )
 }

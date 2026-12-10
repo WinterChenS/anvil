@@ -134,23 +134,14 @@ fn bridge_mutation(app: &AppHandle, action: &str, body: &str) -> String {
 }
 
 /// The page reporting the answer to a command it ran.
+///
+/// The same shape arrives over the app's IPC (`browser_page_reply`), so the
+/// parse lives on `Browser` and both channels use it.
 fn settle_body(browser: &Arc<Browser>, body: &str) {
     let Ok(value) = serde_json::from_str::<Value>(body) else {
         return;
     };
-    let Some(id) = value.get("id").and_then(Value::as_u64) else {
-        return;
-    };
-    let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
-    let payload = value.get("value").cloned().unwrap_or(Value::Null);
-    if ok {
-        browser.settle(id, Ok(payload));
-    } else {
-        browser.settle(
-            id,
-            Err(payload.as_str().unwrap_or("the page failed").to_string()),
-        );
-    }
+    browser.settle_value(&value);
 }
 
 /// A runtime's tool call.

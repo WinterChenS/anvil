@@ -609,6 +609,20 @@ impl SessionState {
         permission: Option<String>,
         thinking: Option<String>,
     ) -> Result<SendReport, String> {
+        let started = std::time::Instant::now();
+        let result = self.send_turn(session_id, text, context, permission, thinking);
+        self.log_turn(session_id, &result, started.elapsed());
+        result
+    }
+
+    fn send_turn(
+        &self,
+        session_id: &str,
+        text: &str,
+        context: Vec<ContextRef>,
+        permission: Option<String>,
+        thinking: Option<String>,
+    ) -> Result<SendReport, String> {
         let roots = self.skill_roots();
         self.with_writer(|service| {
             // Picked up on every turn so a skill installed after the window
@@ -634,6 +648,46 @@ impl SessionState {
                 event_count: outcome.event_count,
             })
         })
+    }
+
+    /// One line per turn in the host log.
+    ///
+    /// A turn that dies mid-answer is the case a reader reports as "the reply
+    /// vanished", and the ledger is the only other record of it — on a machine
+    /// away from the desk that is one file too many to ask for. The line carries
+    /// the run id, the outcome, how long it took and why it failed, so a report
+    /// can be checked against it without guessing.
+    fn log_turn(
+        &self,
+        session_id: &str,
+        result: &Result<SendReport, String>,
+        took: std::time::Duration,
+    ) {
+        let Some(app) = self.host.lock().ok().and_then(|slot| slot.clone()) else {
+            return;
+        };
+        let Some(host) = app.try_state::<crate::state::HostState>() else {
+            return;
+        };
+        let line = match result {
+            Ok(report) => format!(
+                "session: {session_id} turn {} in {} ms ({} events){}",
+                report.status,
+                took.as_millis(),
+                report.event_count,
+                report
+                    .error
+                    .as_deref()
+                    .filter(|reason| !reason.trim().is_empty())
+                    .map(|reason| format!(": {reason}"))
+                    .unwrap_or_default(),
+            ),
+            Err(error) => format!(
+                "session: {session_id} turn not started after {} ms: {error}",
+                took.as_millis()
+            ),
+        };
+        host.config.log.info(&line);
     }
 }
 

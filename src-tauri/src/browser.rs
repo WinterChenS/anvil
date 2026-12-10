@@ -310,6 +310,15 @@ fn macos_place(
                     size: NSSize::new(w, h),
                 };
                 let frame: NSRect = msg_send![sup, convertRect: wanted, fromView: main];
+                // AppKit moves a child view on its own when its autoresizing
+                // mask allows it: the host log shows the pane at y=391 one beat
+                // after asking for 156, corrected only by the watchdog 1.5 s
+                // later. The mask is cleared once when the view pair is
+                // captured; a relayout can put it back, so it is cleared again
+                // right before every placement — an idempotent write, and the
+                // only thing that keeps AppKit from moving the page under the
+                // reader's cursor.
+                let _: () = msg_send![child, setAutoresizingMask: 0usize];
                 let _: () = msg_send![child, setFrame: frame];
                 // Raise: a theme switch or wry relayout can bury the child
                 // under the app's own webview, which reads as a blank pane. Only
@@ -387,6 +396,28 @@ pub const SHOW_EVENT: &str = "anvil://browser-show";
 /// One page command the runtime understands.
 pub type Reply = Result<Value, String>;
 
+/// Why a page stayed silent, from the three facts the host can check.
+///
+/// The cases look identical to a caller and are three different bugs: a view
+/// that is gone, a page that never finished loading (so it never ran the
+/// runtime), and a page that ran it but whose answer could not reach the app.
+fn silence_reason(attached: Option<bool>, loaded: Option<&str>, page: &str) -> String {
+    if attached == Some(false) {
+        return "the pane's view is no longer attached to the window, so nothing can answer; reopen the browser pane"
+            .to_string();
+    }
+    match loaded {
+        None => "the page has not finished loading yet".to_string(),
+        Some(loaded) if loaded != page => format!(
+            "the page has not finished loading (the last load that finished was {loaded})"
+        ),
+        Some(_) => {
+            "the page finished loading and ran its runtime, but the answer never reached the app; the page-to-host channel is broken"
+                .to_string()
+        }
+    }
+}
+
 pub struct Browser {
     /// The child webview, once the pane has been opened.
     webview: Mutex<Option<Webview<tauri::Wry>>>,
@@ -398,6 +429,10 @@ pub struct Browser {
     pending: Mutex<Option<String>>,
     /// Commands waiting for the page to post their answer.
     pending_replies: Mutex<HashMap<u64, Sender<Reply>>>,
+    /// The URL of the last load that finished. A command that times out asks
+    /// this: a page that never finished loading never had the runtime, and that
+    /// is a different failure from a page that ran it and could not answer.
+    last_load: Mutex<Option<String>>,
     next_id: AtomicU64,
     /// The loopback port the page posts answers to.
     port: AtomicU16,
@@ -424,6 +459,7 @@ impl Browser {
             webview: Mutex::new(None),
             pending: Mutex::new(None),
             pending_replies: Mutex::new(HashMap::new()),
+            last_load: Mutex::new(None),
             next_id: AtomicU64::new(1),
             port: AtomicU16::new(0),
             bounds: Mutex::new((0.0, 0.0, 0.0, 0.0)),
@@ -470,6 +506,48 @@ impl Browser {
         self.port.load(Ordering::Relaxed)
     }
 
+    /// Remember that a page finished loading, so a later silence can be told
+    /// apart from a page that never got that far.
+    fn note_loaded(&self, url: String) {
+        if let Ok(mut slot) = self.last_load.lock() {
+            *slot = Some(url);
+        }
+    }
+
+    fn last_load(&self) -> Option<String> {
+        self.last_load.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    /// Whether the captured native view is still in a window, when the platform
+    /// can say.
+    ///
+    /// A pane that is closed from its own chrome, or rebuilt, can leave the
+    /// handle pointing at a view AppKit already removed: every later command
+    /// then talks to nothing, and `open` looks like it worked because the call
+    /// itself succeeded. macOS answers this (`superview` goes nil); elsewhere
+    /// there is no cheap fact, and the answer is `None` rather than a guess.
+    ///
+    /// Deliberately does not touch the webview slot: every caller already holds
+    /// that lock (`std::sync::Mutex` does not re-enter).
+    fn views_attached(&self) -> Option<bool> {
+        #[cfg(target_os = "macos")]
+        {
+            use objc2::msg_send;
+            if let Some((_, child)) = self.views.lock().ok().and_then(|slot| *slot) {
+                let view = child as *mut objc2::runtime::AnyObject;
+                // SAFETY: the pair is captured from live views and cleared when
+                // the pane closes; AppKit answers nil for a torn-down view
+                // instead of trapping.
+                let (superview, was_in): (
+                    *mut objc2::runtime::AnyObject,
+                    *mut objc2::runtime::AnyObject,
+                ) = unsafe { (msg_send![view, superview], msg_send![view, window]) };
+                return Some(!superview.is_null() && !was_in.is_null());
+            }
+        }
+        None
+    }
+
     /// Open the pane on `url`, or navigate the one that is already open.
     pub fn open(&self, app: &AppHandle, url: &str) -> Result<(), String> {
         if !NATIVE_PANE {
@@ -486,6 +564,21 @@ impl Browser {
             .webview
             .lock()
             .map_err(|_| "browser lock".to_string())?;
+        if slot.is_some() && self.views_attached() == Some(false) {
+            // The view was torn down from under the handle (pane closed, or a
+            // rebuild): `navigate` on it succeeds and does nothing, which is
+            // the "open returns ok, the page never changes" report. Drop it and
+            // start over instead of pretending.
+            if let Some(stale) = slot.take() {
+                let _ = stale.close();
+            }
+            #[cfg(target_os = "macos")]
+            {
+                if let Ok(mut views) = self.views.lock() {
+                    *views = None;
+                }
+            }
+        }
         if let Some(webview) = slot.as_ref() {
             let parsed = parse_url(url)?;
             webview
@@ -531,6 +624,9 @@ impl Browser {
             .ok_or_else(|| "main window is gone".to_string())?;
         let script = page_runtime(self.port());
         let boot = script.clone();
+        let watcher = app.try_state::<BrowserHandle>().map(|handle| handle.get());
+        // Following a link is the pane's own job. See `on_new_window` below.
+        let follow = app.clone();
         let (px, py, pw, ph) = placement(x, y, w, h);
         let webview = window
             .add_child(
@@ -547,8 +643,27 @@ impl Browser {
                 // appears. The script returns immediately when already present.
                 .on_page_load(move |webview, payload| {
                     if payload.event() == tauri::webview::PageLoadEvent::Finished {
+                        if let Some(browser) = watcher.as_ref() {
+                            browser.note_loaded(payload.url().to_string());
+                        }
                         let _ = webview.eval(&boot);
                     }
+                })
+                // `target="_blank"` and `window.open` used to be dead clicks:
+                // wry cancels a new-window request when no handler is
+                // installed, so the browser never showed the page and the
+                // reader saw a link that did nothing. The pane is where this
+                // app shows pages, so the page follows the link in place.
+                // `about:blank` is the "open a popup, then set its location"
+                // pattern; navigating there would throw the current page away
+                // for a window that no longer exists, so it is ignored.
+                .on_new_window(move |url, _features| {
+                    if url.scheme() != "about"
+                        && let Some(pane) = follow.get_webview("anvil-browser")
+                    {
+                        let _ = pane.navigate(url);
+                    }
+                    tauri::webview::NewWindowResponse::Deny
                 }),
                 LogicalPosition::new(px, py),
                 LogicalSize::new(pw, ph),
@@ -594,7 +709,21 @@ impl Browser {
 
     /// Move the pane. A closed pane is parked off-screen rather than destroyed:
     /// coming back should not reload the page the agent was in the middle of.
-    pub fn set_bounds(&self, app: &AppHandle, x: f64, y: f64, w: f64, h: f64) -> Result<(), String> {
+    /// Move the pane to a reported rect.
+    ///
+    /// `Ok(true)` means the view was actually placed: the rect was new, or the
+    /// previous placement failed and this one retried. `Ok(false)` is a report
+    /// that asked for where the view already is — placing again would only make
+    /// it lay itself out a second time (a flicker, and on macOS a frame change
+    /// under a focused page, which is exactly what an open IME does not want).
+    pub fn set_bounds(
+        &self,
+        app: &AppHandle,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    ) -> Result<bool, String> {
         let real = w > 1.0 && h > 1.0;
         let mut slot = self
             .webview
@@ -610,7 +739,7 @@ impl Browser {
                 // Same place, same size. Placing a webview makes it lay itself out
                 // again, and a repeated placement is a visible flicker with nothing
                 // to show for it.
-                return Ok(());
+                return Ok(false);
             }
             return match self.apply_place(app, x, y, w, h) {
                 Ok(_) => {
@@ -619,7 +748,7 @@ impl Browser {
                         .lock()
                         .map_err(|_| "browser bounds".to_string())? = (x, y, w, h);
                     self.placements.fetch_add(1, Ordering::Relaxed);
-                    Ok(())
+                    Ok(true)
                 }
                 Err(error) => {
                     // A failed placement must not be remembered. The pane keeps
@@ -649,9 +778,9 @@ impl Browser {
                 .map_err(|_| "browser pending".to_string())?
                 .take()
         {
-            return self.spawn(app, &url, &mut slot);
+            return self.spawn(app, &url, &mut slot).map(|()| true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Place the view at the last reported rect again, ignoring the "same
@@ -733,6 +862,9 @@ impl Browser {
             .pending
             .lock()
             .map_err(|_| "browser pending".to_string())? = None;
+        if let Ok(mut slot) = self.last_load.lock() {
+            *slot = None;
+        }
         // The captured pair points at the view that just died. Dropping it
         // makes the next spawn capture fresh ones; placement meanwhile falls
         // back to native `set_bounds` instead of messaging a freed view.
@@ -839,10 +971,15 @@ impl Browser {
             .lock()
             .map_err(|_| "browser pending".to_string())?
             .insert(id, tx);
+        // The port goes with every call: the pane can be rebuilt under the
+        // page (a new listener, a new number), and the runtime that was
+        // installed earlier would otherwise keep posting answers to a closed
+        // port — a page that ran the command and whose answer never arrived.
         let script = format!(
-            "window.__anvilBrowser && window.__anvilBrowser.run({id}, {}, {});",
+            "window.__anvilBrowser && window.__anvilBrowser.run({id}, {}, {}, {});",
             serde_json::to_string(method).unwrap_or_else(|_| "\"\"".to_string()),
-            params
+            params,
+            self.port()
         );
         if let Err(error) = webview.eval(&script) {
             self.pending_replies
@@ -866,11 +1003,23 @@ impl Browser {
                     .url()
                     .map(|url| url.to_string())
                     .unwrap_or_else(|_| "unreadable".to_string());
+                let reason = self.silence(&page, self.views_attached());
                 Err(format!(
-                    "the page did not answer `{method}` in time (page: {page})"
+                    "the page did not answer `{method}` in time (page: {page}): {reason}"
                 ))
             }
         }
+    }
+
+    /// Why a page stayed silent, in the terms that decide what to do next.
+    ///
+    /// The three cases look identical from the caller's side and are three
+    /// different bugs: a view that is gone, a page that never finished
+    /// loading (so it never ran the runtime), and a page that ran it but whose
+    /// answer could not reach the app.
+    fn silence(&self, page: &str, attached: Option<bool>) -> String {
+        let loaded = self.last_load();
+        silence_reason(attached, loaded.as_deref(), page)
     }
 
     /// Complete one pending command with the page's answer.
@@ -879,6 +1028,28 @@ impl Browser {
             && let Some(tx) = pending.remove(&id)
         {
             let _ = tx.send(reply);
+        }
+    }
+
+    /// Complete a pending command from the page's own report.
+    ///
+    /// Both channels (the loopback `POST /result` and the IPC command) carry
+    /// the same `{id, ok, value}` shape, so the parse lives here once. A report
+    /// for an id nobody waits on — the answer that arrived twice, or after the
+    /// caller gave up — is dropped.
+    pub fn settle_value(&self, value: &Value) {
+        let Some(id) = value.get("id").and_then(Value::as_u64) else {
+            return;
+        };
+        let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let payload = value.get("value").cloned().unwrap_or(Value::Null);
+        if ok {
+            self.settle(id, Ok(payload));
+        } else {
+            self.settle(
+                id,
+                Err(payload.as_str().unwrap_or("the page failed").to_string()),
+            );
         }
     }
 }
@@ -897,6 +1068,50 @@ pub(crate) fn parse_url(url: &str) -> Result<tauri::Url, String> {
         .map_err(|error| format!("not a URL: {candidate} ({error})"))
 }
 
+/// A path without Windows' extended-length prefix.
+///
+/// `canonicalize` answers `\\?\D:\…`; a file URL built from that is not one a
+/// webview loads (`file:///?/D:/…`). UNC paths keep their `\\server\share`.
+fn plain_path(path: &std::path::Path) -> std::path::PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return std::path::PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return std::path::PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+/// The `file://` URL a local page is shown through, without touching the disk.
+fn local_url(path: &std::path::Path) -> Result<String, String> {
+    tauri::Url::from_file_path(plain_path(path))
+        .map(|url| url.to_string())
+        .map_err(|()| format!("open {}: not a local path", path.display()))
+}
+
+/// The URL a written file is shown through, or the reason it cannot be shown.
+///
+/// An HTML artifact is a page, not a document: it is opened as a real `file://`
+/// URL in the pane's browser, so its own scripts run and its relative
+/// stylesheets and images resolve exactly as they do on disk. (The preview pane
+/// renders HTML as a sandboxed `srcDoc` on purpose — that is right for *reading*
+/// a file and wrong for *running* the report the turn just wrote.)
+fn file_url(path: &str) -> Result<String, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("open file: no path".to_string());
+    }
+    let requested = std::path::Path::new(trimmed);
+    let canonical = requested
+        .canonicalize()
+        .map_err(|error| format!("open {}: {error}", requested.display()))?;
+    if !canonical.is_file() {
+        return Err(format!("open {}: not a file", requested.display()));
+    }
+    local_url(&canonical)
+}
+
 /// The script every page in the pane carries.
 ///
 /// It only knows how to look at and act on the page; the decisions are made by
@@ -907,14 +1122,38 @@ fn page_runtime(port: u16) -> String {
         // `"#` would end a single-hash raw string in the middle of the script.
         r##"
 (function () {{
-  if (window.__anvilBrowser) return;
+  if (window.__anvilBrowser) {{
+    if (window.__anvilBrowser.setPort) window.__anvilBrowser.setPort({port});
+    return;
+  }}
   var port = {port};
+  function setPort(value) {{
+    if (typeof value === 'number' && value > 0) port = value;
+  }}
   function post(payload) {{
+    // The app's own IPC channel first. It is a message handler, not a request,
+    // so an `https` page can use it — WebKit blocks a plain-http fetch from an
+    // https document as mixed content, which is why every page action timed out
+    // on macOS while the same page answered on Windows.
+    var text = JSON.stringify(payload);
+    try {{
+      var internals = window.__TAURI_INTERNALS__;
+      if (internals && typeof internals.invoke === 'function') {{
+        // Not awaited: a rejection here must not surface as page noise, and
+        // the loopback below still has its chance.
+        var sent = internals.invoke('browser_page_reply', {{ reply: payload }});
+        if (sent && sent.catch) sent.catch(function () {{}});
+      }}
+    }} catch (error) {{ /* no IPC on this page: fall back */ }}
+    if (location.protocol === 'https:' && location.hostname !== '127.0.0.1' && location.hostname !== 'localhost') {{
+      // WebKit would refuse this as mixed content and log it; nothing to gain.
+      return;
+    }}
     try {{
       fetch('http://127.0.0.1:' + port + '/result', {{
         method: 'POST',
         headers: {{ 'content-type': 'application/json' }},
-        body: JSON.stringify(payload)
+        body: text
       }});
     }} catch (error) {{ /* the host is gone; nothing to tell */ }}
   }}
@@ -1258,11 +1497,16 @@ fn page_runtime(port: u16) -> String {
   window.addEventListener('resize', closeContext);
 
   window.__anvilBrowser = {{
+    setPort: setPort,
     act: function (verb) {{
       var labels = {{ back: '返回上一页', forward: '前进一页', reload: '重新加载' }};
       actWithHint(verb, labels[verb] || '操作');
     }},
-    run: function (id, method, params) {{
+    run: function (id, method, params, currentPort) {{
+      // Every call carries the port the host is listening on now: a pane can be
+      // rebuilt under a page, and the runtime installed earlier would otherwise
+      // keep posting to a number nothing listens on.
+      setPort(currentPort);
       var out;
       try {{
         out = {{ ok: true, value: null }};
@@ -1390,6 +1634,19 @@ impl BrowserHandle {
     }
 }
 
+/// The page reporting the answer to a command it ran.
+///
+/// This is the reply channel that works from any origin: Tauri's IPC is a
+/// message handler on every platform, while the loopback `POST /result` is a
+/// plain-http request that WebKit refuses to make from an `https` page. The
+/// permission lives in its own capability, granted only to the pane's webview,
+/// so a page can report an answer and nothing else.
+#[tauri::command]
+pub fn browser_page_reply(state: tauri::State<'_, BrowserHandle>, reply: Value) -> Result<(), String> {
+    state.get().settle_value(&reply);
+    Ok(())
+}
+
 /// Open the pane (or navigate the page already in it).
 ///
 /// Async on purpose: `add_child` hands the work to the main thread and waits
@@ -1402,6 +1659,24 @@ pub async fn browser_open(
     url: String,
 ) -> Result<(), String> {
     state.get().open(&app, &url)
+}
+
+/// Open a file the turn wrote in the pane, as the page it is.
+///
+/// The reader asked to look at an HTML artifact or reference; running it in the
+/// pane's browser is the only way its own scripts and relative assets work. The
+/// URL the host used is returned so the address bar says what is on screen
+/// instead of guessing it. Anything that is not a file is refused here rather
+/// than left to a blank webview.
+#[tauri::command]
+pub async fn browser_open_path(
+    app: AppHandle,
+    state: tauri::State<'_, BrowserHandle>,
+    path: String,
+) -> Result<String, String> {
+    let url = file_url(&path)?;
+    state.get().open(&app, &url)?;
+    Ok(url)
 }
 
 /// Place the native view over the pane's content rect. A zero size parks it
@@ -1458,12 +1733,16 @@ pub async fn browser_bounds(
     }
     // macOS repositions child views on its own while the window resizes, and it
     // does so after this call — see `settle_later`. The placement below is the
-    // one that survives; this one keeps the pane following during a drag.
+    // one that survives; this one keeps the pane following during a drag. Only a
+    // placement that actually moved the view needs it: a no-op report must not
+    // schedule a second frame change under the page the reader is typing in.
     #[cfg(target_os = "macos")]
-    settle_later(&app);
+    if matches!(&placed, Ok(true)) {
+        settle_later(&app);
+    }
     #[cfg(not(target_os = "macos"))]
     let _ = &app;
-    placed
+    placed.map(|_| ())
 }
 
 #[tauri::command]
@@ -1781,6 +2060,87 @@ mod platform {
 #[cfg(test)]
 mod placement_tests {
     use super::*;
+
+    #[test]
+    fn a_silent_page_says_which_kind_of_silence_it_was() {
+        // A view that was torn down: nothing can answer, whatever the URL says.
+        let gone = silence_reason(Some(false), Some("https://example.com/"), "https://example.com/");
+        assert!(gone.contains("no longer attached"), "{gone}");
+
+        // A page that never finished loading never ran the runtime.
+        let loading = silence_reason(Some(true), None, "https://example.com/");
+        assert!(loading.contains("has not finished loading yet"), "{loading}");
+
+        // Finished, then navigated: the new document's runtime is not there
+        // yet, and calling that a broken channel would look for the wrong bug.
+        let moved = silence_reason(Some(true), Some("https://example.com/"), "https://example.com/next");
+        assert!(moved.contains("the last load that finished was"), "{moved}");
+        assert!(!moved.contains("channel is broken"), "{moved}");
+
+        // A platform that cannot tell: never claim the view is gone.
+        let unknown = silence_reason(None, Some("https://example.com/"), "https://example.com/");
+        assert!(unknown.contains("channel is broken"), "{unknown}");
+
+        // The reported macOS failure: loaded, and still nothing came back.
+        let broken = silence_reason(Some(true), Some("https://example.com/"), "https://example.com/");
+        assert!(broken.contains("channel is broken"), "{broken}");
+    }
+
+    #[test]
+    fn the_page_runtime_answers_over_the_app_channel_first() {
+        let script = page_runtime(57121);
+        // Tauri's IPC is a message handler, so an `https` page can use it.
+        // WebKit refuses the loopback POST from an https document (mixed
+        // content) — the macOS-only timeout this exists for.
+        assert!(
+            script.contains("__TAURI_INTERNALS__"),
+            "the page must try the app channel"
+        );
+        assert!(
+            script.contains("browser_page_reply"),
+            "the page must answer on the command the pane's capability grants"
+        );
+        assert!(
+            script.contains("location.protocol === 'https:'"),
+            "an https page must not be asked to POST to loopback"
+        );
+        assert!(script.contains("/result"), "the fallback must stay");
+        // A rebuilt pane changes the port; the page takes the new one with it.
+        assert!(script.contains("window.__anvilBrowser.setPort(57121)"));
+        assert!(script.contains("run: function (id, method, params, currentPort)"));
+    }
+
+    #[test]
+    fn a_written_page_is_opened_as_a_file_url() {
+        // Windows canonicalizes to `\\?\D:\…`; a URL built from that prefix
+        // is not one a webview loads (`file:///?/D:/…`), so the prefix is
+        // stripped before the URL is built.
+        #[cfg(windows)]
+        {
+            let url = local_url(std::path::Path::new(r"\\?\D:\work\report.html")).expect("url");
+            assert_eq!(url, "file:///D:/work/report.html");
+        }
+        #[cfg(not(windows))]
+        {
+            let url = local_url(std::path::Path::new("/tmp/report.html")).expect("url");
+            assert_eq!(url, "file:///tmp/report.html");
+        }
+    }
+
+    #[test]
+    fn a_missing_file_is_a_reason_not_a_blank_page() {
+        let error = file_url("anvil-no-such-file-9f13.html").expect_err("missing");
+        assert!(error.starts_with("open "), "{error}");
+        assert!(file_url("   ").is_err());
+    }
+
+    #[test]
+    fn a_file_url_survives_the_pane_url_parser() {
+        // `open` parses everything it is asked for; a `file://` URL must not be
+        // turned into `https://file:///…`.
+        let parsed = parse_url("file:///D:/work/report.html").expect("parse");
+        assert_eq!(parsed.scheme(), "file");
+    }
 
     #[test]
     fn a_visible_pane_is_placed_where_it_is() {

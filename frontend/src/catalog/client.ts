@@ -279,6 +279,21 @@ export interface ProviderAccount {
   /** Masked tail of the stored key. The key itself never reaches the page. */
   keyHint: string | null
   models: string[]
+  /**
+   * The window and output budget each model runs under, as pi reads them.
+   *
+   * A window declared far above the real route makes the context gauge and
+   * pi's own compaction threshold wrong, which is how a turn gets cut at five
+   * percent "full". The limits editor writes these two numbers back.
+   */
+  modelLimits?: ProviderModelLimits[]
+}
+
+/** One model of a custom provider, with the numbers pi runs it under. */
+export interface ProviderModelLimits {
+  id: string
+  contextWindow: number | null
+  maxTokens: number | null
 }
 
 export interface ProviderSnapshot {
@@ -424,6 +439,20 @@ export function setProviderKey(
   env: ProviderKeyValue[] = [],
 ): Promise<ProviderSnapshot> {
   return hostCall<ProviderSnapshot>('pi_provider_set_key', { providerId, key, env })
+}
+
+/** Correct the window and output budget one model runs under. */
+export function setProviderModelLimits(
+  providerId: string,
+  modelId: string,
+  limits: { contextWindow: number | null; maxTokens: number | null },
+): Promise<ProviderSnapshot> {
+  return hostCall<ProviderSnapshot>('pi_provider_model_limits', {
+    providerId,
+    modelId,
+    contextWindow: limits.contextWindow,
+    maxTokens: limits.maxTokens,
+  })
 }
 
 /** Forget the credential pi stored for one provider. */

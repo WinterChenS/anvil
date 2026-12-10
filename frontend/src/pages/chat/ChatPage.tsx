@@ -37,7 +37,7 @@ import {
   type PiSubagentStatus,
 } from '../../catalog/client'
 import ChatDialogs, { type ChatDialogKind, type ExportRequest } from './ChatDialogs'
-import { browserPaneMode } from './browserPane'
+import { browserPaneMode, previewOpensInBrowser } from './browserPane'
 import {
   SubAgentButton,
   SubAgentDrawer,
@@ -52,6 +52,7 @@ import {
   browserClose,
   browserBounds,
   browserOpen,
+  browserOpenFile,
   loadSessionEvents,
   THINKING_LEVELS,
   type ApprovalDecision,
@@ -61,8 +62,8 @@ import {
   type PermissionMode,
   type PiImage,
   type SessionEvent,
+  type SessionMessage,
   setSessionModel,
-  setSessionProject,
   type ThinkingLevel,
   type UiAnswer,
   type UiRequest,
@@ -79,7 +80,7 @@ import { ExtensionUiCard } from './ExtensionUiCard'
 import { useAutoGrow } from './useAutoGrow'
 import ChatHistoryPanel from './ChatHistoryPanel'
 import { imageSrc } from '../../chat/image'
-import { useWorkspace, workspaceName } from '../../workspace/WorkspaceProvider'
+import { useWorkspace } from '../../workspace/WorkspaceProvider'
 import { copyText } from './copyText'
 import { pickWorkspace, pickWorkspaceFiles } from '../../workspace/client'
 import { useImageHoverPreview } from './useImageHover'
@@ -299,7 +300,13 @@ function useRunDetail(
   sessionId: string | undefined,
   running: boolean,
   turnEvents: SessionEvent[],
-): { parts: Record<string, TurnPart[]>; usage: Record<string, TurnUsage>; shownNotices: Set<string> } {
+): {
+  parts: Record<string, TurnPart[]>
+  usage: Record<string, TurnUsage>
+  shownNotices: Set<string>
+  /** How each run's last assistant message ended: `stop`, `length`, `error`… */
+  stopReasons: Record<string, string>
+} {
   const [ledger, setLedger] = useState<SessionEvent[]>([])
   useEffect(() => {
     // Read the ledger even while a turn is running. Skipping it meant that
@@ -364,7 +371,20 @@ function useRunDetail(
     return result
   }, [ledger, turnEvents])
 
-  return { parts, usage, shownNotices }
+  // Why each run's last message ended. `length` is the one worth telling the
+  // reader about: the model's output was cut off, so an answer may be missing
+  // or half-written, and nothing else in the transcript says so.
+  const stopReasons = useMemo(() => {
+    const result: Record<string, string> = {}
+    for (const event of [...ledger, ...turnEvents]) {
+      if (event.kind !== 'message_completed') continue
+      const reason = event.payload.stopReason
+      if (typeof reason === 'string' && reason !== '') result[event.runId] = reason
+    }
+    return result
+  }, [ledger, turnEvents])
+
+  return { parts, usage, shownNotices, stopReasons }
 }
 
 /**
@@ -512,6 +532,39 @@ export function TurnPartsList({
           // and started again. The composer's control and its panel carry the
           // whole story.
           return null
+        }
+        if (part.kind === 'compaction') {
+          // The runtime compacted its own context mid-turn. The row says so
+          // where it happened: the answer below it was produced from a smaller
+          // context than the transcript above it.
+          const label =
+            part.state === 'running'
+              ? t('chat.compact.autoRunning')
+              : part.state === 'failed'
+                ? t('chat.compact.autoFailed')
+                : part.reason === 'overflow'
+                  ? t('chat.compact.autoOverflow')
+                  : t('chat.compact.autoDone')
+          const detail =
+            part.state === 'running'
+              ? t('chat.compact.autoRunningDetail')
+              : part.state === 'failed'
+                ? part.error || undefined
+                : part.tokensBefore !== null && part.tokensAfter !== null
+                  ? t('chat.compact.autoDoneDetail', {
+                      before: part.tokensBefore.toLocaleString(),
+                      after: part.tokensAfter.toLocaleString(),
+                    })
+                  : undefined
+          return (
+            <CompactDivider
+              key={part.key}
+              state={part.state}
+              label={label}
+              detail={detail}
+              testId="chat-compact-auto"
+            />
+          )
         }
         if (part.kind === 'steer') {
           // A steer stays inside the agent's message, right under its header:
@@ -683,11 +736,6 @@ export default function ChatPage() {
     }
   }, [])
 
-  const openPreview = (path: string) => {
-    setPreviewPath(path)
-    setRailOpen(true)
-    setRailTab('file')
-  }
   const closePreview = () => {
     setPreviewPath(null)
     setRailTab('artifacts')
@@ -697,7 +745,39 @@ export default function ChatPage() {
   // is and asks for it.
   const [browserUrl, setBrowserUrl] = useState('')
   const noticeRef = useRef<((message: string) => void) | null>(null)
-  // The thread follows the answer until the reader scrolls away. A separate
+
+  /** Read a written file in the preview pane. */
+  const showPreview = (path: string) => {
+    setPreviewPath(path)
+    setRailOpen(true)
+    setRailTab('file')
+  }
+
+  /**
+   * Open a written file in the pane that can actually show it.
+   *
+   * An HTML artifact is a page, not a document: a generated report needs its
+   * own scripts and its relative stylesheets and images, which only the pane's
+   * real webview gives it. So it goes to the browser tab. Everything else is
+   * content to read and stays in the preview pane, which renders it without
+   * executing anything. A file the browser cannot show falls back to the
+   * preview, so a click never ends on a blank page.
+   */
+  const openPreview = (path: string) => {
+    if (!previewOpensInBrowser(path)) {
+      showPreview(path)
+      return
+    }
+    setPreviewPath(null)
+    setRailOpen(true)
+    setRailTab('browser')
+    void browserOpenFile(path)
+      .then((url) => setBrowserUrl(url))
+      .catch((cause: unknown) => {
+        showPreview(path)
+        noticeRef.current?.(cause instanceof Error ? cause.message : String(cause))
+      })
+  }  // The thread follows the answer until the reader scrolls away. A separate
   // expected value distinguishes our own `scrollTop` writes from theirs.
   const threadRef = useRef<HTMLDivElement>(null)
   const tailRef = useRef<HTMLDivElement>(null)
@@ -1459,7 +1539,7 @@ export default function ChatPage() {
       })
       .finally(() => setSubagentBusy(false))
   }
-  const { parts: partsForRun, usage: usageByRun, shownNotices } = useRunDetail(
+  const { parts: partsForRun, usage: usageByRun, shownNotices, stopReasons } = useRunDetail(
     liveSession?.id,
     live.running,
     live.turnEvents,
@@ -1476,6 +1556,55 @@ export default function ChatPage() {
     }
     return merged
   }, [partsForRun, liveMessages])
+
+  /**
+   * The transcript, including the rows that have no message of their own.
+   *
+   * The host writes an assistant message only when the turn produced text, so a
+   * turn that was interrupted — or stopped before its first word — has none.
+   * Its thinking and tool cards are still in the ledger, but the list below only
+   * ever drew a run's parts under an assistant bubble, so an interrupted turn
+   * lost everything it had already shown. Those parts get the row they belong
+   * to, right after the question that started them.
+   */
+  const transcript = useMemo(() => {
+    const answered = new Set(
+      visibleMessages
+        .filter((message) => message.role === 'assistant' && message.runId)
+        .map((message) => message.runId as string),
+    )
+    const rows: SessionMessage[] = []
+    for (const message of visibleMessages) {
+      rows.push(message)
+      const runId = message.runId
+      if (
+        message.role !== 'user' ||
+        !runId ||
+        answered.has(runId) ||
+        // A turn still streaming is drawn by the live bubble; a second copy
+        // here would show the same cards twice.
+        streamingRunIds.has(runId) ||
+        (partsWithAnswer[runId]?.length ?? 0) === 0
+      ) {
+        continue
+      }
+      rows.push({
+        id: `${runId}:parts`,
+        sessionId: message.sessionId,
+        runId,
+        role: 'assistant',
+        text: '',
+        // The list is already in ledger order; the number only has to sort
+        // between this question and whatever was said next.
+        seq: message.seq + 0.5,
+        createdAt: message.createdAt,
+        // No answer was written for this turn: the row exists for the cards,
+        // and the transcript says why it stops there.
+        meta: { noAnswer: true },
+      })
+    }
+    return rows
+  }, [visibleMessages, partsWithAnswer, streamingRunIds])
   // The turn in flight: its events are already only this turn's, so one flat
   // pass gives the thinking/tool stack the transcript should show. Notices the
   // settled turns above already printed are skipped here too.
@@ -1687,29 +1816,12 @@ export default function ChatPage() {
       )
   }
 
-  // Detaching only drops the reference between the conversation and the
-  // folder. Nothing on disk is touched: the project keeps whatever else lives
-  // in it, and the chat stays where it is, just as a personal chat.
+  // The chip's remove button belongs to the blank page, where the workspace is
+  // still a pending choice: dropping it only forgets that choice. A
+  // conversation's grouping is changed from its row in the history panel.
   const detachProject = () => {
-    const session = live.current?.session
-    if (!session) {
-      workspace.detach()
-      showToast(t('chat.composer.project.detached'))
-      return
-    }
-    if (live.running) return
-    void setSessionProject(session.id, '')
-      .then(() => {
-        void live.refresh()
-        showToast(t('chat.composer.project.detached'))
-      })
-      .catch((cause: unknown) =>
-        showToast(
-          t('chat.history.failed', {
-            reason: cause instanceof Error ? cause.message : String(cause),
-          }),
-        ),
-      )
+    workspace.detach()
+    showToast(t('chat.composer.project.detached'))
   }
 
   const renameHistorySession = (id: string, title: string) => {
@@ -1979,7 +2091,7 @@ export default function ChatPage() {
               </div>
             ) : liveSession ? (
               <div className="chat-thread-inner" data-testid="chat-message-list" aria-label={liveSession.title}>
-                {visibleMessages.map((message) =>
+                {transcript.map((message) =>
                   message.role === 'user' && wakeOf(message.meta) ? (
                     <WorkerReport
                       key={message.id}
@@ -2087,7 +2199,7 @@ export default function ChatPage() {
                             its text deltas; printing the stored message as well
                             would show the same words twice. The message is the
                             fallback for a turn whose deltas never landed. */}
-                        {message.runId && partsWithAnswer[message.runId]?.some((part) => part.kind === 'text') ? null : (
+                        {message.runId && partsWithAnswer[message.runId]?.some((part) => part.kind === 'text') ? null : message.text ? (
                           <div className="chat-prose chat-live-text chat-markdown">
                             <Markdown
                               text={message.text}
@@ -2095,8 +2207,31 @@ export default function ChatPage() {
                               onCite={showSource}
                             />
                           </div>
-                        )}
-                        <CopyButton text={message.text} role="agent" />
+                        ) : null}
+                        {/* A turn with no answer has no words to copy: its row
+                            carries only the thinking and tool cards it produced. */}
+                        {message.text ? <CopyButton text={message.text} role="agent" /> : null}
+                        {/* Why this turn stops where it does. The runtime records
+                            how the model ended; `length` means the output ran
+                            out mid-stream, and a turn with no answer at all is
+                            its own case — both used to be a blank screen. */}
+                        {(() => {
+                          const reason = message.runId ? (stopReasons[message.runId] ?? '') : ''
+                          const noAnswer = Boolean(
+                            (message.meta as { noAnswer?: boolean } | undefined)?.noAnswer,
+                          )
+                          const note =
+                            reason === 'length'
+                              ? t('chat.compact.truncated', { reason })
+                              : noAnswer
+                                ? t('chat.compact.noAnswer')
+                                : ''
+                          return note ? (
+                            <p className="chat-msg-note" data-testid="chat-message-note" role="status">
+                              {note}
+                            </p>
+                          ) : null
+                        })()}
                       </div>
                       {/* The count stays under the answer after the turn is
                           written; it used to exist only in the streaming bubble
@@ -2247,9 +2382,6 @@ export default function ChatPage() {
               workspace.isDefault ? t('workspace.defaultName') : workspace.name
             }
             showWorkspace={sample || blankPage}
-            boundProject={
-              sample || blankPage ? null : sessionProject ? workspaceName(sessionProject) : null
-            }
             onMention={liveReady ? live.mention : undefined}
             skills={catalog.snapshot?.skills ?? []}
             runtimeId={live.current?.session.runtimeId ?? live.model?.runtimeId ?? ''}
@@ -2388,6 +2520,7 @@ export default function ChatPage() {
                       onDelete: deleteHistorySession,
                       onFork: forkHistorySession,
                       onCompact: compactHistorySession,
+                      onDetach: (id) => void history.detach(id),
                       onUnarchive: (id) => void history.setArchived(id, false),
                       notice: history.notice,
                       showArchived: history.showArchived,
@@ -2700,7 +2833,7 @@ export function CompactDivider({
   detail,
   testId,
 }: {
-  state: 'running' | 'done' | 'skipped'
+  state: 'running' | 'done' | 'skipped' | 'failed'
   label: string
   detail?: string
   testId: string
@@ -3299,7 +3432,6 @@ function Composer({
   onGrow,
   workspaceLabel,
   showWorkspace,
-  boundProject,
   onMention,
   skills,
   runtimeId,
@@ -3340,13 +3472,15 @@ function Composer({
   onGrow?: () => void
   /** Directory the next conversation runs in, shown on the project chip. */
   workspaceLabel: string
-  /** The project chip: on a blank page, and on a conversation bound to a folder. */
-  showWorkspace: boolean
   /**
-   * The folder an existing conversation is filed under, shown as a label above
-   * the field. `null` when the chat is a personal one.
+   * The project chip, which belongs to the blank page only.
+   *
+   * A conversation keeps its folder in the ledger (the sidebar groups by it);
+   * above the field it was one more thing to read every turn, and the design
+   * leaves the composer to the conversation. Detaching an existing chat lives
+   * in the history row's menu, where the grouping is visible.
    */
-  boundProject: string | null
+  showWorkspace: boolean
   /** Ask the host which files this project offers for `@`. */
   onMention?: (query: string) => Promise<ContextEntry[]>
   /** Installed skills from the live catalog, filtered to this session's runtime. */
@@ -3998,27 +4132,6 @@ function Composer({
                 </button>
               )}
             </span>
-          ) : boundProject ? (
-            // An existing conversation in a project says so quietly: the folder
-            // is a fact about the chat, not a setting, so it is a label with a
-            // remove button rather than a picker.
-            <span className="chat-project-chip" data-testid="chat-project-bound">
-              <span className="chat-project-bound-label" title={boundProject}>
-                <Icon name="folder" size={12} />
-                <span>{boundProject}</span>
-              </span>
-              <button
-                type="button"
-                className="chat-project-detach"
-                data-testid="chat-project-detach"
-                disabled={!enabled || Boolean(live?.running)}
-                aria-label={t('chat.composer.project.detach')}
-                title={`${t('chat.composer.project.detach')} · ${t('chat.composer.project.detachDesc')}`}
-                onClick={onDetachProject}
-              >
-                <Icon name="x" size={11} />
-              </button>
-            </span>
           ) : null}
           {projectAside}
         </div>
@@ -4328,7 +4441,7 @@ function Composer({
             menuTestId="chat-permission-menu"
             label={t('chat.composer.permission')}
             tip={t('chat.composer.permission.hint')}
-            icon="shield"
+            icon={permission === 'full' ? 'alert' : 'shield'}
             value={permission}
             groups={permissionGroups}
             disabled={!enabled}

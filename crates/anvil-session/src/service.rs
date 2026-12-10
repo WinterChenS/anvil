@@ -608,6 +608,24 @@ impl SessionService {
         )
     }
 
+    /// The directory a runtime is spawned in for this conversation.
+    ///
+    /// A row's `project_path` is empty once the conversation was detached from
+    /// its project. `Command::current_dir("")` is not "wherever we are": macOS
+    /// refuses the spawn outright (`spawn pi: No such file or directory`, os
+    /// error 2), so every later turn of a detached conversation failed. The
+    /// fallback is the isolated per-conversation directory `open` creates.
+    fn runtime_cwd(&self, summary: &SessionSummary) -> Result<String> {
+        if !summary.project_path.trim().is_empty() {
+            return Ok(summary.project_path.clone());
+        }
+        let dir = self.context.state_dir.join(&summary.id);
+        std::fs::create_dir_all(&dir).map_err(|error| {
+            Error::Failed(format!("create session dir {}: {error}", dir.display()))
+        })?;
+        Ok(dir.to_string_lossy().into_owned())
+    }
+
     pub fn send_with(&mut self, session_id: &str, input: &SessionInput) -> Result<SendOutcome> {
         let summary = self.store.session(session_id)?;
         if summary.archived {
@@ -831,7 +849,7 @@ impl SessionService {
             runtime_id: summary.runtime_id.clone(),
             native_id: summary.native_id.clone(),
             model: summary.model.clone(),
-            cwd: summary.project_path.clone(),
+            cwd: self.runtime_cwd(&summary)?,
             allow_tools: summary.allow_tools,
             // A read-only turn gets the runtime's read-only tool set; every
             // other mode keeps whatever the session (or its agent) was opened
@@ -1330,7 +1348,7 @@ impl SessionService {
             runtime_id: summary.runtime_id.clone(),
             native_id: summary.native_id.clone(),
             model: summary.model.clone(),
-            cwd: summary.project_path.clone(),
+            cwd: self.runtime_cwd(&summary)?,
             allow_tools: summary.allow_tools,
             tools: summary.tools.clone(),
             agent_id: persona.agent_id,
@@ -2667,5 +2685,83 @@ mod tests {
         assert_eq!(filtered.sessions.len(), 1);
         assert_eq!(filtered.sessions[0].id, other.id);
         assert_eq!(filtered.total, 1);
+    }
+
+    /// Records the directory each turn was given.
+    struct CwdProbe {
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl SessionAdapter for CwdProbe {
+        fn id(&self) -> &str {
+            "pi"
+        }
+
+        fn capabilities(&self) -> SessionCapabilities {
+            SessionCapabilities::full()
+        }
+
+        fn open(&self, _context: &SessionContext, spec: &SessionSpec) -> Result<OpenedSession> {
+            Ok(OpenedSession {
+                runtime_id: spec.runtime_id.clone(),
+                native_id: "native-cwd".into(),
+                model: spec.model.clone(),
+                cwd: spec.cwd.clone(),
+                allow_tools: spec.allow_tools,
+                tools: spec.tools.clone(),
+                ..Default::default()
+            })
+        }
+
+        fn send(
+            &self,
+            _context: &SessionContext,
+            opened: &OpenedSession,
+            prompt: &str,
+            _cancel: &Cancel,
+            _sink: &mut dyn FnMut(AdapterEvent),
+        ) -> Result<RunOutcome> {
+            self.seen.lock().expect("probe").push(opened.cwd.clone());
+            Ok(RunOutcome::completed(&format!("echo:{prompt}"), None))
+        }
+    }
+
+    /// Detaching a project empties the row's path, and the runtime is spawned
+    /// *inside* that path: macOS refuses an empty `current_dir` ("spawn pi: No
+    /// such file or directory"), which made every later turn of a detached
+    /// conversation fail. The turn falls back to the isolated directory.
+    #[test]
+    fn a_detached_conversation_still_gets_a_directory_to_run_in() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut registry = Registry::new();
+        registry
+            .register(std::sync::Arc::new(CwdProbe { seen: seen.clone() }))
+            .expect("register");
+        let state_dir = std::env::temp_dir().join(format!("anvil-cwd-{}", std::process::id()));
+        let mut service = SessionService::new(
+            Store::open_in_memory().expect("store"),
+            registry,
+            SessionContext {
+                state_dir: state_dir.clone(),
+                run_timeout: Some(std::time::Duration::from_secs(5)),
+            },
+        );
+        let session = service.open(&spec()).expect("open");
+
+        let detached = service.set_project(&session.id, "").expect("detach");
+        assert_eq!(detached.project_path, "", "the row keeps no project path");
+
+        let outcome = service.send(&session.id, "hi").expect("send after detach");
+        assert_eq!(outcome.run.status, crate::model::RunStatus::Completed);
+        let cwd = seen
+            .lock()
+            .expect("probe")
+            .last()
+            .cloned()
+            .unwrap_or_default();
+        assert!(!cwd.trim().is_empty(), "the runtime needs a directory");
+        assert!(cwd.contains(&session.id), "the per-conversation dir: {cwd}");
+
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

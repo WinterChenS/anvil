@@ -26,6 +26,7 @@ import {
   listSessions,
   pinSession,
   renameSession,
+  setSessionProject,
   type ProjectSummary,
   type SessionSummary,
 } from './client'
@@ -89,6 +90,8 @@ export interface ChatHistory {
   remove: (id: string) => Promise<void>
   fork: (id: string) => Promise<string | null>
   compact: (id: string, keepLast: number) => Promise<void>
+  /** Move a conversation out of its project; the folder is left untouched. */
+  detach: (id: string) => Promise<void>
 }
 
 const HistoryContext = createContext<ChatHistory | null>(null)
@@ -311,6 +314,12 @@ export function ChatHistoryProvider({ children }: { children: ReactNode }) {
     [run, setActive, t],
   )
 
+  const detach = useCallback(
+    (id: string) =>
+      run(() => setSessionProject(id, ''), t('chat.composer.project.detached')),
+    [run, t],
+  )
+
   const fork = useCallback(
     async (id: string) => {
       let created: string | null = null
@@ -362,6 +371,7 @@ export function ChatHistoryProvider({ children }: { children: ReactNode }) {
       remove,
       fork,
       compact,
+      detach,
     }),
     [
       sessions,
@@ -387,6 +397,7 @@ export function ChatHistoryProvider({ children }: { children: ReactNode }) {
       remove,
       fork,
       compact,
+      detach,
     ],
   )
 
@@ -429,4 +440,5 @@ const EMPTY_HISTORY: ChatHistory = {
   remove: async () => undefined,
   fork: async () => null,
   compact: async () => undefined,
+  detach: async () => undefined,
 }

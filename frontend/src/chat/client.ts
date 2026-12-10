@@ -614,6 +614,18 @@ export function browserOpen(url: string): Promise<void> {
   return hostCall<void>('browser_open', { url })
 }
 
+/**
+ * Open a file the turn wrote in the pane, as the page it is.
+ *
+ * The host answers with the `file://` URL it used, so the address bar names what
+ * is on screen. Only an HTML artifact goes this way: the pane's browser runs the
+ * file's own scripts and resolves its relative stylesheets and images, which a
+ * sandboxed preview cannot — and should not — do.
+ */
+export function browserOpenFile(path: string): Promise<string> {
+  return hostCall<string>('browser_open_path', { path })
+}
+
 /** Place the native view over the pane's content rect; zero parks it. */
 export function browserBounds(bounds: { x: number; y: number; w: number; h: number }): Promise<void> {
   return hostCall<void>('browser_bounds', bounds)

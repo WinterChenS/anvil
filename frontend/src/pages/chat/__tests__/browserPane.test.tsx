@@ -6,13 +6,14 @@
 // silently: an iframe that is never rendered, or a `bounds` report that still
 // fires and ends up moving a native view that does not exist.
 
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { RailView } from '../../../chat/client'
 import { LanguageProvider } from '../../../i18n/LanguageProvider'
 import type { LanguageEnvironment } from '../../../i18n/language'
 import ChatRail, { type RailLive } from '../ChatRail'
+import { previewOpensInBrowser } from '../browserPane'
 
 const invokeHost = vi.fn(async (_command: string, _args?: unknown) => undefined)
 
@@ -147,5 +148,88 @@ describe('chat pane browser', () => {
     expect(screen.getByTestId('chat-rail-browser-unavailable')).toBeInTheDocument()
     expect(screen.getByTestId('chat-browser-framed-note')).toBeInTheDocument()
     expect(screen.queryByTestId('chat-rail-browser-page')).toBeNull()
+  })
+})
+
+describe('the address bar and the IME', () => {
+  /** The pane, with the address the host reports and a way to replace it. */
+  function renderRail(initialUrl: string) {
+    const open = vi.fn()
+    const make = (browserUrl: string): RailLive => ({
+      view: emptyView(),
+      running: false,
+      browserUrl,
+      browser: { open, close: vi.fn(), action: vi.fn(), bounds: vi.fn(), scroll: vi.fn() },
+      onTurn: () => undefined,
+    })
+    const tree = (browserUrl: string) => (
+      <LanguageProvider environment={environment}>
+        <ChatRail
+          sample={false}
+          live={make(browserUrl)}
+          open
+          tab="browser"
+          onTab={() => undefined}
+          onClose={() => undefined}
+          onNotice={() => undefined}
+          onResize={() => undefined}
+          width={420}
+        />
+      </LanguageProvider>
+    )
+    const view = render(tree(initialUrl))
+    return { open, rerenderUrl: (next: string) => view.rerender(tree(next)) }
+  }
+
+  it('does not overwrite a word the IME is still building', () => {
+    const { rerenderUrl } = renderRail('https://one.example')
+    const input = screen.getByTestId('chat-browser-url') as HTMLInputElement
+
+    fireEvent.compositionStart(input)
+    fireEvent.change(input, { target: { value: 'woshi' } })
+    // The agent opens a page while the reader is mid-word. Writing the field
+    // back here is what turns a composition into stray characters.
+    rerenderUrl('https://two.example')
+    expect(input.value).toBe('woshi')
+
+    // Settled: a later address is adopted again.
+    fireEvent.compositionEnd(input, { target: { value: 'woshi' } })
+    expect(input.value).toBe('woshi')
+    rerenderUrl('https://three.example')
+    expect(input.value).toBe('https://three.example')
+  })
+
+  it('does not navigate on the Enter that commits a candidate', () => {
+    const { open } = renderRail('https://one.example')
+    const input = screen.getByTestId('chat-browser-url') as HTMLInputElement
+    const form = input.closest('form')
+    expect(form).not.toBeNull()
+
+    fireEvent.compositionStart(input)
+    fireEvent.change(input, { target: { value: 'woshi' } })
+    fireEvent.submit(form!)
+    // Enter belonged to the IME: opening `https://woshi` would be wrong.
+    expect(open).not.toHaveBeenCalled()
+
+    fireEvent.compositionEnd(input, { target: { value: 'woshi' } })
+    fireEvent.submit(form!)
+    expect(open).toHaveBeenCalledWith('woshi')
+  })
+})
+
+describe('where a written file is previewed', () => {
+  it('sends an HTML artifact to the pane browser, everything else to the preview', () => {
+    // An HTML artifact is a page: its own scripts and relative assets need the
+    // pane's real webview. Markdown, tables, images and PDFs are content to
+    // read and stay in the preview pane, which renders without executing.
+    expect(previewOpensInBrowser('D:/project/out/report.html')).toBe(true)
+    expect(previewOpensInBrowser('D:/project/out/Report.HTM')).toBe(true)
+    expect(previewOpensInBrowser('out/page.html')).toBe(true)
+    expect(previewOpensInBrowser('D:/project/out/report.md')).toBe(false)
+    expect(previewOpensInBrowser('D:/project/out/report.html.bak')).toBe(false)
+    expect(previewOpensInBrowser('D:/project/out/report')).toBe(false)
+    // A platform that cannot float a native view has no browser to hand the
+    // file to, so the preview pane keeps it.
+    expect(previewOpensInBrowser('D:/project/out/report.html', 'iframe')).toBe(false)
   })
 })

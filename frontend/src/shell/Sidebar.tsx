@@ -138,6 +138,7 @@ export default function Sidebar({
                 onDelete: (id) => void history.remove(id),
                 onFork: (id) => void history.fork(id),
                 onCompact: (id) => void history.compact(id, COMPACT_KEEP_LAST),
+                onDetach: (id) => void history.detach(id),
                 onUnarchive: (id) => void history.setArchived(id, false),
                 notice: history.notice,
                 showArchived: history.showArchived,
