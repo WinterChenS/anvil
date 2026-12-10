@@ -130,9 +130,12 @@ describe('the meetings screen', () => {
 
     await screen.findByText('产品周会')
     expect(screen.getByText('客户访谈')).toBeInTheDocument()
-    // Both rows say where the audio came from, and the length in a clock.
-    expect(screen.getByText(/录音 · 30:00/)).toBeInTheDocument()
-    expect(screen.getByText(/导入 · 10:20/)).toBeInTheDocument()
+    // Each row says where the audio came from and when, and carries its length
+    // in the mono column on the right (one place, not both).
+    expect(screen.getByText(/^录音 · /)).toBeInTheDocument()
+    expect(screen.getByText(/^导入 · /)).toBeInTheDocument()
+    expect(screen.getByText('30:00')).toBeInTheDocument()
+    expect(screen.getByText('10:20')).toBeInTheDocument()
     // The transcript badge only on the meeting that has one.
     expect(screen.getByText('转写 v1')).toBeInTheDocument()
     // The installed model is reported ready instead of offering a download.

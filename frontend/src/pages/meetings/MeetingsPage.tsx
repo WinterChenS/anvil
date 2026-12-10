@@ -18,7 +18,6 @@ import {
   hasMeetingHost,
   importMeeting,
   installModel,
-  isPlayable,
   languageSetting,
   listMeetings,
   meetingCapabilities,
@@ -65,6 +64,19 @@ const ERROR_KEYS: Record<string, MessageKey> = {
   meeting_not_found: 'meetings.error.notFound',
   invalid_id: 'meetings.error.notFound',
   meeting_busy: 'meetings.error.busy',
+}
+
+/**
+ * The badge text: `stateLabel` when it fits a pill, and the short word when the
+ * sentence is too long to sit in a row.
+ */
+function stateShortLabel(meeting: Meeting, t: (key: MessageKey) => string): string {
+  if (meeting.audioState === 'interrupted') return t('meetings.state.interruptedShort')
+  if (meeting.audioState === 'recoverable') return t('meetings.state.recoverable')
+  if (meeting.audioState === 'missing') return t('meetings.state.missing')
+  if (meeting.audioState === 'failed') return t('meetings.state.failed')
+  if (meeting.audioState === 'recording') return t('meetings.state.recording')
+  return t('meetings.state.ready')
 }
 
 /** One sentence for a stable host code, or the code itself when it is new. */
@@ -384,7 +396,11 @@ export default function MeetingsPage() {
       </header>
 
       {startOpen && !active && (
-        <section id="mtg-start" className="mtg-start" aria-label={t('meetings.devices')}>
+        <section id="mtg-start" className="mtg-section" aria-label={t('meetings.devices')}>
+          <div className="mtg-section-head">
+            <span className="mtg-section-title">{t('meetings.devices')}</span>
+          </div>
+          <div className="mtg-fields">
           <div className="mtg-field">
             <label htmlFor="mtg-mode">{t('meetings.mode')}</label>
             <select
@@ -433,8 +449,9 @@ export default function MeetingsPage() {
               </select>
             </div>
           )}
+          </div>
           {deviceFailure && (
-            <p className="mtg-note mtg-note-error" role="alert">
+            <p className="mtg-note mtg-note-error" role="alert" style={{ margin: '0 20px 16px' }}>
               {errorText(t, deviceFailure)}
             </p>
           )}
@@ -458,7 +475,11 @@ export default function MeetingsPage() {
         </p>
       )}
 
-      <section className="mtg-settings" aria-label={t('meetings.settings')}>
+      <section className="mtg-section" aria-label={t('meetings.settings')}>
+        <div className="mtg-section-head">
+          <span className="mtg-section-title">{t('meetings.settings')}</span>
+        </div>
+        <div className="mtg-fields">
         <div className="mtg-field">
           <label htmlFor="mtg-language">{t('meetings.language')}</label>
           <select
@@ -496,6 +517,11 @@ export default function MeetingsPage() {
               >
                 {model?.downloading ? t('meetings.modelDownloading') : t('meetings.modelInstall')}
               </button>
+              {!downloadInFlight && model && model.bytes > 0 && (
+                <span className="mtg-hint">
+                  {t('meetings.modelHint', { size: formatBytes(model.bytes) })}
+                </span>
+              )}
               {downloadInFlight && model && (
                 <>
                   <span
@@ -529,18 +555,35 @@ export default function MeetingsPage() {
             </span>
           )}
         </div>
+        </div>
       </section>
 
       {loading ? (
         <p className="mtg-note">{t('meetings.loading')}</p>
       ) : page.items.length === 0 ? (
-        <p className="mtg-empty">{t('meetings.empty')}</p>
+        <section className="mtg-section">
+          <div className="mtg-empty">
+            <span className="mtg-empty-tile" aria-hidden="true">
+              <Icon name="mic" size={20} />
+            </span>
+            <h2 className="mtg-empty-title">{t('meetings.emptyTitle')}</h2>
+            <p className="mtg-empty-copy">{t('meetings.empty')}</p>
+          </div>
+        </section>
       ) : (
+        <section className="mtg-section">
         <ul className="mtg-list">
           {page.items.map((meeting) => {
             const live = meeting.id === recording.snapshot.meetingId && active
             return (
-              <li key={meeting.id} className="mtg-row" data-meeting={meeting.id}>
+              <li
+                key={meeting.id}
+                className={`mtg-row${live ? ' mtg-row-live' : ''}`}
+                data-meeting={meeting.id}
+              >
+                <span className="mtg-tile" aria-hidden="true">
+                  <Icon name={meeting.source === 'imported' ? 'upload' : 'mic'} size={15} />
+                </span>
                 <button
                   type="button"
                   className="mtg-row-main"
@@ -550,42 +593,55 @@ export default function MeetingsPage() {
                   <span className="mtg-row-meta">
                     {meeting.source === 'imported' ? t('meetings.source.imported') : t('meetings.source.recorded')}
                     {' · '}
-                    {formatDuration(live ? elapsed : meeting.durationMs)}
-                    {' · '}
                     {formatWhen(meeting.createdAt)}
                   </span>
                 </button>
-                <span className={`mtg-badge${live ? ' mtg-badge-live' : ''}`}>{stateLabel(meeting)}</span>
-                {meeting.activeTranscriptVersion > 0 && (
-                  <span className="mtg-badge mtg-badge-quiet">
-                    {t('meetings.transcriptBadge', { version: meeting.activeTranscriptVersion })}
-                  </span>
-                )}
-                <span className="mtg-row-actions">
-                  {isPlayable(meeting) && !live && (
-                    <button
-                      type="button"
-                      className="mtg-btn mtg-btn-quiet"
-                      onClick={() => navigate(`/meetings/${meeting.id}`)}
-                      aria-label={t('meetings.open', { title: meeting.title || t('meetings.untitled') })}
-                    >
-                      {t('meetings.openShort')}
-                    </button>
+                <span className="mtg-row-time">{formatDuration(live ? elapsed : meeting.durationMs)}</span>
+                <span className="mtg-row-chip">
+                  {meeting.activeTranscriptVersion > 0 && (
+                    <span className="mtg-badge mtg-badge-quiet">
+                      {t('meetings.transcriptBadge', { version: meeting.activeTranscriptVersion })}
+                    </span>
                   )}
+                </span>
+                <span className="mtg-row-state">
+                  {/* A meeting that is simply playable needs no badge: saying so
+                      on every row is noise. Only the states that need attention
+                      get one. */}
+                  {(live || meeting.audioState !== 'ready') && (
+                    <span
+                      className={`mtg-badge${live ? ' mtg-badge-live' : ''}`}
+                      title={stateLabel(meeting)}
+                    >
+                      {live && <span className="mtg-dot" aria-hidden="true" />}
+                      {stateShortLabel(meeting, t)}
+                    </span>
+                  )}
+                </span>
+                <span className="mtg-row-actions">
                   <button
                     type="button"
-                    className="mtg-btn mtg-btn-quiet"
+                    className="mtg-icon-btn"
                     onClick={() => setPendingDelete(meeting)}
                     disabled={live}
                     aria-label={t('meetings.delete', { title: meeting.title || t('meetings.untitled') })}
                   >
-                    {t('meetings.deleteShort')}
+                    <Icon name="trash" size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="mtg-icon-btn"
+                    onClick={() => navigate(`/meetings/${meeting.id}`)}
+                    aria-label={t('meetings.open', { title: meeting.title || t('meetings.untitled') })}
+                  >
+                    <Icon name="chevron" size={14} />
                   </button>
                 </span>
               </li>
             )
           })}
         </ul>
+        </section>
       )}
       <span hidden data-meetings-total={page.total}>
         {page.total}
@@ -605,12 +661,14 @@ export default function MeetingsPage() {
             aria-labelledby="mtg-delete-title"
             aria-describedby="mtg-delete-body"
           >
-            <h2 id="mtg-delete-title">
+            <h2 id="mtg-delete-title" className="mtg-dialog-head">
               {t('meetings.delete', {
                 title: pendingDelete.title || t('meetings.untitled'),
               })}
             </h2>
-            <p id="mtg-delete-body">{t('meetings.deleteConfirm')}</p>
+            <p id="mtg-delete-body" className="mtg-dialog-body">
+              {t('meetings.deleteConfirm')}
+            </p>
             <div className="mtg-dialog-actions">
               <button
                 ref={cancelDeleteRef}

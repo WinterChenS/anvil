@@ -300,14 +300,20 @@ export default function MeetingDetailPage() {
           ) : (
             <h1>{meeting.title || t('meetings.untitled')}</h1>
           )}
-          <p className="mtg-sub">
-            {meeting.source === 'imported' ? t('meetings.source.imported') : t('meetings.source.recorded')}
-            {' · '}
-            {formatDuration(duration)}
-            {' · '}
-            {formatWhen(meeting.createdAt)}
-            {meeting.recordingMode ? ` · ${meeting.recordingMode.toUpperCase()}` : ''}
-          </p>
+          <div className="mtg-meta-row">
+            <span className="mtg-badge mtg-badge-quiet">
+              {meeting.source === 'imported'
+                ? t('meetings.source.imported')
+                : t('meetings.source.recorded')}
+            </span>
+            <span className="mtg-badge mtg-badge-quiet">{formatDuration(duration)}</span>
+            <span className="mtg-badge mtg-badge-quiet">{formatWhen(meeting.createdAt)}</span>
+            {meeting.recordingMode && (
+              <span className="mtg-badge mtg-badge-quiet">
+                {meeting.recordingMode.toUpperCase()}
+              </span>
+            )}
+          </div>
         </div>
         {live && (
           <div className="mtg-live" role="group" aria-label={t('meetings.dock')}>
@@ -382,40 +388,48 @@ export default function MeetingDetailPage() {
         </p>
       )}
 
-      <section className="mtg-player" aria-label={t('meetings.player')}>
+      <section className="mtg-section" aria-label={t('meetings.player')}>
         {playable ? (
-          <>
+          <div className="mtg-player">
             <button
               type="button"
-              className="mtg-btn mtg-btn-primary mtg-play"
+              className="mtg-play"
               onClick={() => void control(playing ? 'pause' : 'play')}
               aria-label={playing ? t('meetings.pause') : t('meetings.play')}
             >
-              <Icon name={playing ? 'pause' : 'play'} size={14} />
-              {playing ? t('meetings.pause') : t('meetings.play')}
+              <Icon name={playing ? 'pause' : 'play'} size={16} />
             </button>
-            <input
-              className="mtg-seek"
-              type="range"
-              min={0}
-              max={cipher}
-              step={100}
-              value={Math.min(position, cipher)}
-              aria-label={t('meetings.seek')}
-              onChange={(event) => void control('seek', Number(event.target.value))}
-            />
-            <span className="mtg-time" aria-live="off">
-              {formatDuration(position)} / {formatDuration(duration)}
-            </span>
-          </>
+            <div className="mtg-player-body">
+              <div className="mtg-player-row">
+                <span className="mtg-time" aria-live="off">
+                  {formatDuration(position)}
+                </span>
+                <span className="mtg-time mtg-time-total">{formatDuration(duration)}</span>
+              </div>
+              <input
+                className="mtg-seek"
+                type="range"
+                min={0}
+                max={cipher}
+                step={100}
+                value={Math.min(position, cipher)}
+                aria-label={t('meetings.seek')}
+                onChange={(event) => void control('seek', Number(event.target.value))}
+              />
+            </div>
+          </div>
         ) : (
-          <p className="mtg-hint">{errorText(t, meeting.lastErrorCode) || t('meetings.noAudio')}</p>
+          <div className="mtg-player">
+            <p className="mtg-hint">
+              {errorText(t, meeting.lastErrorCode) || t('meetings.noAudio')}
+            </p>
+          </div>
         )}
       </section>
 
-      <section className="mtg-transcript" aria-label={t('meetings.transcript')}>
-        <div className="mtg-settings">
-          <span className="mtg-label">{t('meetings.transcript')}</span>
+      <section className="mtg-section" aria-label={t('meetings.transcript')}>
+        <div className="mtg-transcript-head">
+          <span className="mtg-section-title">{t('meetings.transcript')}</span>
           {detail.transcriptVersions.length > 0 && (
             <select
               className="mtg-select"
