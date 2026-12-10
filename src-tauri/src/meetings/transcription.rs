@@ -23,7 +23,7 @@
 //! offline.
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -320,41 +320,53 @@ fn download_into(
 /// quieter than the same voice recorded in dual mode.
 pub fn read_audio(path: &Path) -> Result<Vec<f32>> {
     let mut file = File::open(path)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    let file_len = file.metadata()?.len();
 
-    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+    if file_len < 12 {
+        return Err(Error::conflict(
+            codes::INVALID_AUDIO,
+            "the meeting audio is not a RIFF/WAVE file",
+        ));
+    }
+    let mut riff = [0u8; 12];
+    file.read_exact(&mut riff)?;
+    if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
         return Err(Error::conflict(
             codes::INVALID_AUDIO,
             "the meeting audio is not a RIFF/WAVE file",
         ));
     }
 
-    let mut at = 12;
+    let mut at = 12u64;
     let mut channels = 0u16;
     let mut rate = 0u32;
     let mut bits = 0u16;
-    let mut data: Option<&[u8]> = None;
-    while at + 8 <= bytes.len() {
-        let id = &bytes[at..at + 4];
-        let size = u32::from_le_bytes([bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]])
-            as usize;
+    // Offset and length of the `data` body. The samples are read from here in
+    // blocks after the walk, so the chunk headers stay tiny.
+    let mut data: Option<(u64, u64)> = None;
+    let mut chunk = [0u8; 8];
+    while at + 8 <= file_len {
+        file.seek(SeekFrom::Start(at))?;
+        file.read_exact(&mut chunk)?;
+        let size = u64::from(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
         let body_start = at + 8;
-        if body_start + size > bytes.len() {
-            break;
-        }
-        let body = &bytes[body_start..body_start + size];
-        if id == b"fmt " && body.len() >= 16 {
-            channels = u16::from_le_bytes([body[2], body[3]]);
-            rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
-            bits = u16::from_le_bytes([body[14], body[15]]);
-        } else if id == b"data" {
-            data = Some(body);
+        // A process killed before its last seal leaves a header that claims more
+        // bytes than are on disk. Recovery repairs those, but reading what is
+        // actually there keeps this function from trusting the field either way.
+        let body_len = size.min(file_len - body_start);
+        if &chunk[0..4] == b"fmt " && body_len >= 16 {
+            let mut fmt = [0u8; 16];
+            file.read_exact(&mut fmt)?;
+            channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+            rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
+            bits = u16::from_le_bytes([fmt[14], fmt[15]]);
+        } else if &chunk[0..4] == b"data" {
+            data = Some((body_start, body_len));
         }
         at = body_start + size + (size & 1);
     }
 
-    let data = data.ok_or_else(|| {
+    let (data_start, data_len) = data.ok_or_else(|| {
         Error::conflict(codes::INVALID_AUDIO, "the meeting audio has no data chunk")
     })?;
     if !(1..=2).contains(&channels) || rate != SAMPLE_RATE as u32 || bits != 16 {
@@ -364,20 +376,47 @@ pub fn read_audio(path: &Path) -> Result<Vec<f32>> {
         ));
     }
 
-    let samples: Vec<f32> = if channels == 1 {
-        data.chunks_exact(2)
-            .map(|pair| f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.0)
-            .collect()
-    } else {
-        data.chunks_exact(4)
-            .map(|frame| {
-                let left = f32::from(i16::from_le_bytes([frame[0], frame[1]])) / 32768.0;
-                let right = f32::from(i16::from_le_bytes([frame[2], frame[3]])) / 32768.0;
-                (left + right).clamp(-1.0, 1.0)
-            })
-            .collect()
-    };
+    let frame_bytes = 2 * usize::from(channels);
+    let mut samples = Vec::with_capacity((data_len / frame_bytes as u64) as usize);
+    file.seek(SeekFrom::Start(data_start))?;
+    let mut block = vec![0u8; READ_BLOCK_BYTES];
+    let mut left = data_len;
+    while left > 0 {
+        let want = left.min(block.len() as u64) as usize;
+        file.read_exact(&mut block[..want])?;
+        decode_block(&block[..want], channels, &mut samples);
+        left -= want as u64;
+    }
     Ok(samples)
+}
+
+/// PCM16 bytes converted per read.
+///
+/// A two-hour stereo meeting is 460 MB of PCM; holding the encoded file and the
+/// floats at the same time costs another 460 MB for no benefit. One megabyte is
+/// a multiple of every frame this file accepts (2 or 4 bytes), so a block never
+/// ends in the middle of a frame.
+const READ_BLOCK_BYTES: usize = 1024 * 1024;
+
+/// Append one block of PCM16 frames as mono floats.
+///
+/// `chunks_exact` drops a torn final frame, which is what the whole-buffer
+/// version did too. Only the last block can be partial, so no frame is lost at
+/// a block boundary.
+fn decode_block(bytes: &[u8], channels: u16, out: &mut Vec<f32>) {
+    if channels == 1 {
+        out.extend(
+            bytes
+                .chunks_exact(2)
+                .map(|pair| f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.0),
+        );
+    } else {
+        out.extend(bytes.chunks_exact(4).map(|frame| {
+            let left = f32::from(i16::from_le_bytes([frame[0], frame[1]])) / 32768.0;
+            let right = f32::from(i16::from_le_bytes([frame[2], frame[3]])) / 32768.0;
+            (left + right).clamp(-1.0, 1.0)
+        }));
+    }
 }
 
 /// How many inference threads to use.
@@ -538,6 +577,26 @@ pub fn transcribe_with_model(
     }
 
     let spans = vad::speech_spans(&samples, SAMPLE_RATE as u32, &vad::VadConfig::default());
+    // With no spans at all there is nothing for the span filter below to keep,
+    // so every segment Whisper hallucinated on a silent file would survive and
+    // be published as a transcript. The filter can only reject, so silent audio
+    // needs its own verdict.
+    let rms = if samples.is_empty() {
+        0.0
+    } else {
+        (samples
+            .iter()
+            .map(|sample| f64::from(*sample) * f64::from(*sample))
+            .sum::<f64>()
+            / samples.len() as f64)
+            .sqrt() as f32
+    };
+    if is_silence(&spans, rms) {
+        return Err(Error::conflict(
+            codes::INVALID_AUDIO,
+            "no speech was recognised in this audio",
+        ));
+    }
     let count = state.full_n_segments().map_err(|error| {
         Error::conflict(codes::INVALID_AUDIO, format!("segment count: {error}"))
     })?;
@@ -551,9 +610,9 @@ pub fn transcribe_with_model(
         if text.is_empty() {
             continue;
         }
-        let start = state.full_get_segment_t0(index).unwrap_or(0).max(0) * 10;
-        let end = (state.full_get_segment_t1(index).unwrap_or(0).max(0) * 10).min(audio_ms);
-        let end = end.max(start);
+        let start = state.full_get_segment_t0(index).unwrap_or(0) * 10;
+        let end = state.full_get_segment_t1(index).unwrap_or(0) * 10;
+        let (start, end) = clamp_span(start, end, audio_ms);
         if !spans.is_empty() && !covered_by_speech(start, end, &spans, audio_ms) {
             // Whisper hallucinated this one inside silence.
             continue;
@@ -581,6 +640,27 @@ pub fn transcribe_with_model(
         }
     }
     Ok((segments, audio_ms))
+}
+
+/// A file that is flat enough to hold no speech is not worth publishing a
+/// transcript for.
+///
+/// 0.005 is about -46 dBFS: below the noise floor of a microphone in a quiet
+/// room, so audio under it carries no recognisable speech even when the energy
+/// VAD, which works per 20 ms frame, sees nothing to latch onto.
+fn is_silence(spans: &[vad::Span], rms: f32) -> bool {
+    spans.is_empty() && rms < 0.005
+}
+
+/// Fit a Whisper segment to the audio's timeline.
+///
+/// Whisper can report a start past the end of the file (measured: 174.8 s audio,
+/// `endMs=184400`), and the store rejects a reversed range, so both ends are cut
+/// to the audio first and the start gives way if they cross.
+fn clamp_span(start_ms: i64, end_ms: i64, audio_ms: i64) -> (i64, i64) {
+    let start = start_ms.clamp(0, audio_ms);
+    let end = end_ms.clamp(0, audio_ms);
+    (start.min(end), end)
 }
 
 fn covered_by_speech(start: i64, end: i64, spans: &[vad::Span], _audio_ms: i64) -> bool {
@@ -694,6 +774,68 @@ mod tests {
             read_audio(&empty),
             Err(Error::Conflict { ref code, .. }) if code == codes::INVALID_AUDIO
         ));
+    }
+
+    #[test]
+    fn read_audio_decodes_audio_that_spans_several_read_blocks() {
+        let root = temp_root("read-large");
+        let path = root.join("audio.wav");
+        // 3 MiB of PCM16 is three 1 MiB read blocks. A version that restarts the
+        // conversion per block, or drops a block's tail, changes the sample
+        // count; a version that loses a frame at a boundary changes the values
+        // around it.
+        let frames = 3 * 1024 * 1024 / 2;
+        let written: Vec<i16> = (0..frames)
+            .map(|index| (index % 32_000) as i16 - 16_000)
+            .collect();
+        write_wav(&path, 1, 16_000, &written);
+
+        let samples = read_audio(&path).expect("decode");
+        assert_eq!(samples.len(), frames, "one value per frame");
+        // First, both block boundaries, and the last values: the tail of the
+        // final block is where a short read would show up.
+        for index in [
+            0,
+            frames / 3 - 1,
+            frames / 3,
+            frames / 3 + 1,
+            2 * frames / 3,
+            frames / 2,
+            frames - 2,
+            frames - 1,
+        ] {
+            let expected = f32::from(written[index]) / 32768.0;
+            assert_eq!(samples[index], expected, "sample {index}");
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn clamp_span_fits_a_segment_to_the_audio_timeline() {
+        // Nothing exists before zero.
+        assert_eq!(clamp_span(-500, -100, 10_000), (0, 0));
+        // A start past the end of the audio must not stay there.
+        assert_eq!(clamp_span(12_000, 13_000, 10_000), (10_000, 10_000));
+        // Reversed inside the audio: the start gives way, the end is kept.
+        assert_eq!(clamp_span(5_000, 2_000, 10_000), (2_000, 2_000));
+        // An end past the audio is cut to its length.
+        assert_eq!(clamp_span(9_000, 11_500, 10_000), (9_000, 10_000));
+        // A normal segment is untouched.
+        assert_eq!(clamp_span(1_000, 2_000, 10_000), (1_000, 2_000));
+    }
+
+    #[test]
+    fn is_silence_needs_both_no_spans_and_a_flat_level() {
+        assert!(is_silence(&[], 0.0001), "no speech and no level is silence");
+        assert!(
+            !is_silence(&[], 0.05),
+            "a loud file with no spans is the VAD's call, not this one"
+        );
+        let spans = [vad::Span {
+            start_sample: 0,
+            end_sample: 16_000,
+        }];
+        assert!(!is_silence(&spans, 0.0001), "speech was found");
     }
 
     #[test]
