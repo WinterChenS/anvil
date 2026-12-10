@@ -6,10 +6,12 @@
 
 | 项 | 结果 |
 |---|---|
-| NSIS 安装包产出 | **PASS**，`Anvil_0.1.40_x64-setup.exe`，49,725,701 字节 |
+| NSIS 安装包产出 | **PASS**，`Anvil_0.1.40_x64-setup.exe`，50,640,947 字节 |
+| 安装到独立目录并启动 | **PASS**，静默安装后目录含 anvil.exe、三个 MinGW 运行时 DLL、frontend、runtime |
 | release 二进制启动 | **PASS**，`anvil.exe` 43,535,492 字节，窗口与工作台渲染 |
 | 会议页在真实窗口渲染 | **PASS**（见下方快照证据） |
 | 更新签名产物 | **NOT_RUN**，无 `TAURI_SIGNING_PRIVATE_KEY`，构建在打包后报错退出；安装包本身可用，但这一版不能作为自动更新源 |
+| 首版安装包缺失 `libstdc++-6.dll` | **已修复**，见下文「GNU 运行时」 |
 | 安装 → 启动 → 卸载的完整回路 | **NOT_RUN**，交给用户在本机安装验证 |
 | 双路录音实机 | **BLOCKED**，本机无麦克风端点 |
 
@@ -23,9 +25,34 @@ export PATH="/d/Program Files/nodejs:$PATH" \
        LIBCLANG_PATH=/c/Users/Administrator/AppData/Roaming/Python/Python313/site-packages/clang/native
 . scripts/env-whisper.sh
 npm --prefix frontend run build                     # tsc -b + vite build，exit 0
+scripts/stage-mingw-runtime.sh                            # windows-gnu 打包前必须
 npx --yes @tauri-apps/cli@2 build \
-    --config src-tauri/tauri.bundle.conf.json --bundles nsis -- --locked
+    --config src-tauri/tauri.bundle.conf.json \
+    --config src-tauri/tauri.gnu.conf.json --bundles nsis -- --locked
 ```
+
+### GNU 运行时（首版安装包打不开的原因）
+
+whisper.cpp 是 C++，在本机 windows-gnu 工具链下编译后，`anvil.exe` 导入 `libstdc++-6.dll`
+（它又依赖 `libgcc_s_seh-1.dll` 与 `libwinpthread-1.dll`）。开发/冒烟时这些 DLL 在 MinGW 的
+`bin` 里、经 PATH 找到；**装到用户机器上就没有 PATH**，于是启动即报
+「由于找不到 libstdc++-6.dll，无法继续执行代码」。
+
+处置：
+
+* 静态链接尝试无效：`-static-libstdc++` 只影响 GCC 驱动自己追加的 `-lstdc++`，而
+  whisper-rs-sys 通过 `cargo:rustc-link-lib=dylib=stdc++` 显式传入该库，链接行不变。
+  核实方式：加标志后重新链接，`objdump -p` 里仍有 `libstdc++-6.dll`。
+* 改为随包分发：`scripts/stage-mingw-runtime.sh` 把三个 DLL 复制到
+  `src-tauri/bundle-runtime/mingw/`（该目录被 `.gitignore` 的 `bundle-runtime/` 忽略，与 Pi 运行时同一模式）；
+  `src-tauri/tauri.gnu.conf.json` 把该目录映射到安装根目录。
+* 该配置只在 windows-gnu 打包时用 `--config` 追加；MSVC 的发布 CI 不传它，也不会多带这 3.6 MB。
+* 注意顺序：必须先 stage 再 build。首次只改配置、没重跑 makensis 时，安装包大小只差 515 字节，
+  说明资源在 makensis 之后才被复制——重跑一次后安装包增加约 916 KB。
+
+验证：静默安装到 `D:\anvil-temp\installtest`，目录内出现三个 DLL；把 PATH 收窄到
+`C:\Windows\system32;C:\Windows`（完全没有 MinGW）启动该目录的 `anvil.exe`，进程存活并渲染
+窗口；随后用 `uninstall.exe /S` 卸载并删除测试目录。
 
 * 前端构建 exit 0，`frontend/dist/index.html` 更新。
 * `tauri build` 产出 `D:/anvil-target-meetings/release/bundle/nsis/Anvil_0.1.40_x64-setup.exe`，随后以
@@ -38,8 +65,10 @@ npx --yes @tauri-apps/cli@2 build \
 产物校验：
 
 ```text
-84af83ef6cecc8cc03793fe4589ad87d7b44f3aea231a3ed35d31f5e5f5fa833  Anvil_0.1.40_x64-setup.exe
+cefc160aa1c2a685afb2c51e8a8b487dc2c03a5ccb2ae0e61380bc1182897fe8  Anvil_0.1.40_x64-setup.exe
 ```
+
+（首版 `84af83ef…` 因缺 `libstdc++-6.dll` 启动失败，已作废。）
 
 ## 启动冒烟（真实桌面，agent-desktop）
 
@@ -68,3 +97,5 @@ D:/anvil-target-meetings/release/anvil.exe
 3. 首次转写需要「准备模型」（252 MiB 下载），下载完成后结束录音会自动排队转写。
 4. 关闭窗口时若仍在录音，应弹「录音还在进行」而不是直接退出。
 5. 已知限制：本包没有更新签名，自动更新源仍是已发布的 0.1.41；包版本仍是 0.1.40。
+6. 若仍然启动失败，先看安装目录里是否与 `anvil.exe` 同层存在 `libstdc++-6.dll`、
+   `libgcc_s_seh-1.dll`、`libwinpthread-1.dll`；缺任何一个是打包前没有先 stage。
