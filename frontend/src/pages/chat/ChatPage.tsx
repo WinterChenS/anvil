@@ -11,7 +11,7 @@ import {
   type ReactNode,
   type SetStateAction,
 } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import {
   buildTurnParts,
   printedNotices,
@@ -86,6 +86,7 @@ import { useImageHoverPreview } from './useImageHover'
 import ChatRail, { type RailTab } from './ChatRail'
 import { sampleChat, useChatSample, type ChatProse, type ChatTool, type SampleMessage } from './sampleData'
 import { useChatHistory } from '../../chat/ChatHistoryProvider'
+import { handoffDraft, takePendingHandoff, type MeetingHandoff } from '../../meetings/handoff'
 import { Markdown } from './Markdown'
 import { chatClock, chatStamp } from './time'
 import { ConversationMinimap, type MinimapTurn } from './ConversationMinimap'
@@ -558,6 +559,28 @@ export function TurnPartsList({
 export default function ChatPage() {
   const { t, language } = useI18n()
   const sample = useChatSample()
+  const location = useLocation()
+  const navigate = useNavigate()
+  /**
+   * A transcript handed over from a meeting page, waiting for the composer.
+   *
+   * The pending value is collected once — reading it clears the store — then
+   * held here only until the composer has taken it, so nothing inserts twice.
+   */
+  const [handoff, setHandoff] = useState<MeetingHandoff | null>(null)
+  const handoffSeen = useRef(false)
+  useEffect(() => {
+    if (handoffSeen.current) return
+    const params = new URLSearchParams(location.search)
+    if (params.get('meetingHandoff') !== '1') return
+    // The flag is consumed once per page, and dropped from the address right
+    // away: a reload, a bookmark or a second visit must not insert again.
+    handoffSeen.current = true
+    const pending = takePendingHandoff()
+    if (pending) setHandoff(pending)
+    navigate('/chat', { replace: true })
+  }, [location.search, navigate])
+
   // Off by default: a plain question/answer turn has no execution steps worth
   // a card. Settings → General can turn it back on for tool-heavy runs.
   const [showTimeline] = useBoolPreference(PREF_SHOW_TIMELINE, false)
@@ -2263,6 +2286,8 @@ export default function ChatPage() {
               )
             }
             draftRequest={draftRequest}
+            handoff={handoff}
+            onHandoffDone={() => setHandoff(null)}
             onCompact={compactLiveContext}
             onNewSession={() => {
               history.startNew()
@@ -3281,6 +3306,8 @@ function Composer({
   projectAside,
   queueAside,
   draftRequest,
+  handoff,
+  onHandoffDone,
   onCompact,
   onNewSession,
   onExport,
@@ -3331,6 +3358,10 @@ function Composer({
   queueAside?: ReactNode
   /** A queued message handed back for editing; the id makes each handoff fire once. */
   draftRequest?: { id: number; text: string; refs: ContextRef[] } | null
+  /** A transcript handed over from a meeting page; fills the draft exactly once. */
+  handoff?: MeetingHandoff | null
+  /** Called after the handoff was applied or declined, so it cannot repeat. */
+  onHandoffDone?: () => void
   /** Run the real context compaction; `/compact [instructions]` lands here. */
   onCompact?: (instructions?: string) => void
   /** `/new`: start a fresh conversation with the same runtime and model. */
@@ -3430,6 +3461,24 @@ function Composer({
     )
     caretTarget.current = draftRequest.text.length
   }, [draftRequest])
+
+  // A meeting handed over from its page fills the draft and attaches the
+  // snapshot. It never sends: the reader still has to press the button. A
+  // draft they were already writing is left exactly as it is — replacing it
+  // would throw their text away, and appending would produce a message they
+  // never wrote — and they are told the outline is waiting instead.
+  useEffect(() => {
+    if (!handoff) return
+    const next = handoffDraft(handoff, { text, attachments })
+    if (next.apply) {
+      setText(next.text)
+      setAttachments([next.attachment])
+      caretTarget.current = next.text.length
+    } else {
+      onNotice(t('chat.handoffBusy'))
+    }
+    onHandoffDone?.()
+  }, [handoff])
 
   // React rewrites the textarea value, which parks the caret at the end.
   // A pick must leave it right after the inserted chip instead.

@@ -114,6 +114,26 @@ export interface AudioDeviceInfo {
   isDefault: boolean
 }
 
+export interface SkillInstall {
+  /** Folder holding `SKILL.md`; the existing one when `installed` is false. */
+  path: string
+  /** `false` when a copy was already there and was left untouched. */
+  installed: boolean
+}
+
+/** The snapshot and prompt a conversation drafts from. */
+export interface ChatHandoff {
+  /** Absolute path of the Markdown snapshot. */
+  path: string
+  title: string
+  version: number
+  language: string
+  durationMs: number
+  /** Segments rendered into the snapshot. */
+  segments: number
+  prompt: string
+}
+
 export interface MeetingCapabilities {
   platform: string
   canCaptureSystem: boolean
@@ -292,6 +312,21 @@ export function transcribeMeeting(
 
 export function cancelTranscription(jobId: string): Promise<TranscriptJob> {
   return invokeHost<TranscriptJob>('meeting_cancel_transcription', { jobId })
+}
+
+/** Install the meeting Skill once; a copy the user already has is not replaced. */
+export function meetingInstallSkill(): Promise<SkillInstall> {
+  return invokeHost<SkillInstall>('meeting_install_skill')
+}
+
+/**
+ * Write one transcript version as a Markdown snapshot a chat can attach.
+ *
+ * `version` omitted means the active version, which is what the detail page
+ * shows when the reader has not picked one.
+ */
+export function meetingPrepareChat(meetingId: string, version?: number): Promise<ChatHandoff> {
+  return invokeHost<ChatHandoff>('meeting_prepare_chat', { meetingId, version })
 }
 
 export function playback(

@@ -18,6 +18,8 @@ import {
   isJobActive,
   isPlayable,
   meetingDetail,
+  meetingInstallSkill,
+  meetingPrepareChat,
   meetingTranscript,
   playback,
   renameMeeting,
@@ -28,6 +30,7 @@ import {
   type TranscriptView,
 } from '../../meetings/client'
 import { useElapsedMs, useRecording } from '../../meetings/RecordingProvider'
+import { MEETING_HANDOFF_SKILL, setPendingHandoff } from '../../meetings/handoff'
 import { errorText, formatWhen } from './MeetingsPage'
 import './meetings.css'
 
@@ -61,6 +64,7 @@ export default function MeetingDetailPage() {
   const [failure, setFailure] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [renaming, setRenaming] = useState(false)
+  const [handoffBusy, setHandoffBusy] = useState(false)
   const [moreBusy, setMoreBusy] = useState(false)
   const [draftTitle, setDraftTitle] = useState('')
   const playing = player?.state === 'playing'
@@ -207,6 +211,36 @@ export default function MeetingDetailPage() {
     }
   }
 
+  /**
+   * Prepare the transcript and hand it to a conversation.
+   *
+   * The Skill goes in first, because the prompt the host returns asks the agent
+   * to follow it. Neither call sends anything: they pause here only long enough
+   * to park the handoff, and the chat page fills a draft from it. A failed step
+   * stops the handoff — leaving half of it behind would offer a draft that
+   * mentions a Skill which is not installed.
+   */
+  const handOff = async () => {
+    setHandoffBusy(true)
+    try {
+      await meetingInstallSkill()
+      const prepared = await meetingPrepareChat(meetingId, version)
+      setPendingHandoff({
+        meetingId,
+        title: prepared.title,
+        version: prepared.version,
+        path: prepared.path,
+        skill: MEETING_HANDOFF_SKILL,
+        prompt: prepared.prompt,
+      })
+      navigate('/chat?meetingHandoff=1')
+    } catch (error) {
+      setFailure(errorCode(error))
+    } finally {
+      setHandoffBusy(false)
+    }
+  }
+
   if (!host) {
     return (
       <div className="mtg-page">
@@ -238,6 +272,9 @@ export default function MeetingDetailPage() {
   const livePaused = recording.snapshot.state === 'paused'
   const liveSaving = recording.snapshot.state === 'finalizing'
   const gaps = recording.snapshot.gaps ?? 0
+  // A meeting can have a published version without its segments being on this
+  // page yet (the read is still in flight); either one is enough to hand over.
+  const hasTranscript = meeting.activeTranscriptVersion > 0 || transcript !== null
 
   return (
     <div className="mtg-page">
@@ -306,6 +343,15 @@ export default function MeetingDetailPage() {
           </div>
         )}
         <div className="mtg-head-actions">
+          <button
+            type="button"
+            className="mtg-btn"
+            onClick={() => void handOff()}
+            disabled={!hasTranscript || handoffBusy}
+            title={hasTranscript ? undefined : t('meetings.handoffNeedsTranscript')}
+          >
+            {handoffBusy ? t('meetings.handoffPreparing') : t('meetings.handoff')}
+          </button>
           <button
             type="button"
             className="mtg-btn"
