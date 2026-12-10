@@ -2910,19 +2910,21 @@ button.chat-badge:hover {
   cursor: not-allowed;
 }
 
-/* "Full control · trust workspace" is the one mode that stops asking, so the
-   trigger carrying it stops looking like every other setting. Only this trigger
-   (and the full row inside the menu) takes the danger colour, on a faint tint;
-   --danger is the palette's own readable red on each background. */
+/* "Allow full access" is the one mode that stops asking, so the trigger says so
+   in words: the danger colour on the label and its warning icon, never a red
+   pill. A filled danger chip in the composer's footer read as an error state
+   sitting next to the send button; the row keeps its calm surface. It is also a
+   touch smaller than the pickers beside it, because it is a state, not a
+   setting you reach for. */
 .chat-ctl.is-danger {
-  border-color: color-mix(in oklab, var(--danger) 32%, transparent);
-  background: var(--danger-soft);
+  height: 24px;
+  padding: 0 var(--space-1);
   color: var(--danger);
 }
 
 .chat-ctl.is-danger:hover:not(:disabled) {
-  border-color: color-mix(in oklab, var(--danger) 52%, transparent);
-  background: var(--danger-soft);
+  border-color: transparent;
+  background: var(--surface-2);
   color: var(--danger);
 }
 

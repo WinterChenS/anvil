@@ -4307,7 +4307,7 @@ function Composer({
             menuTestId="chat-permission-menu"
             label={t('chat.composer.permission')}
             tip={t('chat.composer.permission.hint')}
-            icon="shield"
+            icon={permission === 'full' ? 'alert' : 'shield'}
             value={permission}
             groups={permissionGroups}
             disabled={!enabled}
