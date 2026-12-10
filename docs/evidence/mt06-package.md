@@ -6,7 +6,7 @@
 
 | 项 | 结果 |
 |---|---|
-| NSIS 安装包产出 | **PASS**，`Anvil_0.1.42_x64-setup.exe`，50,706,909 字节 |
+| NSIS 安装包产出 | **PASS**，`Anvil_0.1.42_x64-setup.exe`，295,700,702 字节 |
 | 安装到独立目录并启动 | **PASS**，静默安装后目录含 anvil.exe、三个 MinGW 运行时 DLL、frontend、runtime |
 | 会议页在「数据目录在 C:」时可用 | **PASS**（修复后），不再报 `存储不可用` |
 | release 二进制启动 | **PASS**，`anvil.exe` 43,535,492 字节，窗口与工作台渲染 |
@@ -85,7 +85,7 @@ whisper.cpp 是 C++，在本机 windows-gnu 工具链下编译后，`anvil.exe` 
 产物校验：
 
 ```text
-0f57193456c3e7cac5ccd90d3a73e3ffea42b3dbdfa7d9e87d54d68d2a283999  Anvil_0.1.42_x64-setup.exe
+6e8948bbf4e72873426e3e0e7dd02c22416c7c7c3aec80bddd21b1d410048607  Anvil_0.1.42_x64-setup.exe
 ```
 
 （`dd2c0ba6…` 是会议页视觉重做后的包。更早的 `aba77716…` 功能正确但界面是线框风格；
@@ -122,3 +122,22 @@ D:/anvil-target-meetings/release/anvil.exe
 5. 已知限制：本包没有更新签名，自动更新源仍是已发布的 0.1.41；包版本仍是 0.1.40。
 6. 若仍然启动失败，先看安装目录里是否与 `anvil.exe` 同层存在 `libstdc++-6.dll`、
    `libgcc_s_seh-1.dll`、`libwinpthread-1.dll`；缺任何一个是打包前没有先 stage。
+
+## 转写模型随包提供（MT-04R）
+
+模型不再依赖用户下载：安装包内含 `models/ggml-small-q8_0.bin`，安装即落地，首次启动就能转写。
+
+```text
+scripts/stage-model.sh                     # 将模型硬链接到 vendor/models/（已 gitignore）
+cargo 打包时经 tauri.bundle.conf.json 的 resources 映射到 models/ggml-small-q8_0.bin
+```
+
+校验（2026-12-10）：
+
+| 项目 | 结果 |
+|---|---|
+| 安装包是否含模型 | 是，`7z l` 解出 `models/ggml-small-q8_0.bin` |
+| 解出后大小 | 264,464,607 字节，与 `MODEL_BYTES` 一致 |
+| 解出后 SHA-256 | `49c8fb02b65e6049d5fa6c04f81f53b867b5ec9540406812c643f177317f779f`，与 `MODEL_SHA256` 一致 |
+| 无网络/无下载时能否转写 | PASS：全新 profile 下 `转写` 直接开始，未触发下载（release 构建，资源在 exe 同目录） |
+| 运行时查找顺序 | 先用户下载的 `data/models/whisper/`，再 exe 旁的 `models/`；两者都没有才走下载 |
