@@ -85,8 +85,11 @@ whisper.cpp 是 C++，在本机 windows-gnu 工具链下编译后，`anvil.exe` 
 产物校验：
 
 ```text
-aba77716f09db35782a431fcf58647149a40321726b04f1e4199db6e3ce58fde  Anvil_0.1.40_x64-setup.exe
+dd2c0ba6414988d63472d66fe3b33297c9e22483a9d198d5a44883bbd5c20f1f  Anvil_0.1.40_x64-setup.exe
 ```
+
+（`dd2c0ba6…` 是会议页视觉重做后的包。更早的 `aba77716…` 功能正确但界面是线框风格；
+`cefc160a…` 会议页报存储不可用；`84af83ef…` 缺 DLL 无法启动，均作废。）
 
 历史作废：`84af83ef…`（缺 `libstdc++-6.dll`，无法启动）、`cefc160a…`（DLL 已修，但数据目录不在 D: 时会议页报存储不可用）。
 
