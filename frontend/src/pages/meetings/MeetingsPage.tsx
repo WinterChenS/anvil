@@ -16,6 +16,7 @@ import {
   hasMeetingHost,
   importMeeting,
   listMeetings,
+  pickAudio,
   type Meeting,
 } from '../../meetings/client'
 import './meetings.css'
@@ -129,12 +130,24 @@ export default function MeetingsPage() {
     cancelDelete.current?.focus()
   }, [pendingDelete])
 
+  // The dialog comes first and shows nothing on the page: browsing is not work
+  // the app is doing. Progress appears only once a path comes back.
   const importFile = async () => {
-    setImporting(true)
     setFailure(null)
+    if (!host) return
+    let path: string | null = null
     try {
-      const meeting = await importMeeting()
-      if (meeting) navigate(`/meetings/${meeting.id}`)
+      path = await pickAudio()
+    } catch (error) {
+      setFailure(errorCode(error))
+      return
+    }
+    if (!path) return
+
+    setImporting(true)
+    try {
+      const meeting = await importMeeting(path)
+      navigate(`/meetings/${meeting.id}`)
       await reload()
     } catch (error) {
       const code = errorCode(error)

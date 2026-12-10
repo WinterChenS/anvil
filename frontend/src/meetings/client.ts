@@ -287,8 +287,14 @@ export function stopRecording(recordingId: string): Promise<Meeting> {
 }
 
 /** `null` means the dialog was closed without choosing a file. */
-export function importMeeting(): Promise<Meeting | null> {
-  return invokeHost<Meeting | null>('meeting_import')
+/** Ask for one file. Resolves `null` when the dialog was closed. */
+export function pickAudio(): Promise<string | null> {
+  return invokeHost<string | null>('meeting_pick_audio')
+}
+
+/** Import a path `pickAudio` returned. */
+export function importMeeting(path: string): Promise<Meeting> {
+  return invokeHost<Meeting>('meeting_import', { path })
 }
 
 export function cancelImport(): Promise<void> {

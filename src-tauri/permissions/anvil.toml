@@ -576,6 +576,11 @@ commands.allow = ["meeting_delete"]
 # Meetings (MT-03): local transcription. The page never picks a model file or a
 # URL; both are compiled in, and the download is verified against a pinned hash.
 [[permission]]
+identifier = "allow-meeting-pick-audio"
+description = "Allows showing the file dialog for one audio file. Opens nothing by itself."
+commands.allow = ["meeting_pick_audio"]
+
+[[permission]]
 identifier = "allow-meeting-import"
 description = "Allows importing one audio file: the host opens the picker, decodes the file and publishes its own copy."
 commands.allow = ["meeting_import"]
@@ -584,6 +589,16 @@ commands.allow = ["meeting_import"]
 identifier = "allow-meeting-cancel-import"
 description = "Allows stopping the import running in this process, leaving no half-imported meeting behind."
 commands.allow = ["meeting_cancel_import"]
+
+[[permission]]
+identifier = "allow-meeting-live-preview"
+description = "Allows reading whether the rolling preview runs while recording."
+commands.allow = ["meeting_live_preview"]
+
+[[permission]]
+identifier = "allow-meeting-set-live-preview"
+description = "Allows turning the rolling preview (one busy core while recording) on or off."
+commands.allow = ["meeting_set_live_preview"]
 
 [[permission]]
 identifier = "allow-meeting-live-transcript"

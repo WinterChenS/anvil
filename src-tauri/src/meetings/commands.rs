@@ -109,25 +109,30 @@ pub fn meeting_delete(
     service.delete(&meeting_id).map_err(WireError::from)
 }
 
-/// Import one file the user picks.
+/// Ask for one audio file. Returns the path the user chose, or `None` when the
+/// dialog was closed.
 ///
-/// The picker runs here rather than in the page so the page never names a path:
-/// the dialog's answer goes straight into the host, and only the resulting
-/// meeting comes back. `None` means the user closed the dialog.
+/// Separate from the import itself on purpose: the dialog is open for as long as
+/// the user browses, and the page must not show progress for time it is not
+/// spending. The page shows work only once a path comes back.
+#[tauri::command]
+pub async fn meeting_pick_audio(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+) -> Result<Option<String>, WireError> {
+    crate::workspace::pick_audio_file(&app, &window)
+        .map_err(|message| WireError::new(model::codes::STORAGE_UNAVAILABLE, message))
+}
+
+/// Import one file the page just picked.
 ///
 /// The decode happens on a blocking thread; a two-hour file takes tens of
 /// seconds and must not hold the IPC runtime.
 #[tauri::command]
 pub async fn meeting_import(
     app: tauri::AppHandle,
-    window: tauri::Window,
-) -> Result<Option<Meeting>, WireError> {
-    let picked = crate::workspace::pick_audio_file(&app, &window)
-        .map_err(|message| WireError::new(model::codes::STORAGE_UNAVAILABLE, message))?;
-    let Some(path) = picked else {
-        return Ok(None);
-    };
-
+    path: String,
+) -> Result<Meeting, WireError> {
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         use tauri::Manager;
@@ -139,14 +144,12 @@ pub async fn meeting_import(
     .await
     .map_err(|error| {
         WireError::new(
-            model::codes::STORAGE_UNAVAILABLE,
-            format!("the import thread stopped: {error}"),
+            model::codes::INTERNAL,
+            format!("the import task did not finish: {error}"),
         )
     })?
-    .map(Some)
 }
 
-/// One published transcript, paged. `version` defaults to the active one.
 #[tauri::command]
 pub fn meeting_transcript(
     service: State<'_, MeetingService>,
@@ -210,6 +213,20 @@ pub fn meeting_exit_choice(
             format!("unknown exit action '{other}'"),
         )),
     }
+}
+
+/// Whether the rolling preview runs while recording.
+#[tauri::command]
+pub fn meeting_live_preview(service: State<'_, MeetingService>) -> Result<bool, WireError> {
+    service.live_preview().map_err(WireError::from)
+}
+
+#[tauri::command]
+pub fn meeting_set_live_preview(
+    service: State<'_, MeetingService>,
+    enabled: bool,
+) -> Result<bool, WireError> {
+    service.set_live_preview(enabled).map_err(WireError::from)
 }
 
 /// The rolling transcript of the recording in progress.

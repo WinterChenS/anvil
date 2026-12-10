@@ -60,6 +60,8 @@ function installHost(
     recording?: Record<string, unknown>
     devices?: typeof devices | Error
     canCaptureSystem?: boolean
+    /** What the file dialog answers. A promise, so a test can hold it open. */
+    pick?: () => Promise<string | null>
   } = {},
 ): Call[] {
   const calls: Call[] = []
@@ -114,6 +116,10 @@ function installHost(
           }
         case 'meeting_recording_snapshot':
           return options.recording ?? idle
+        case 'meeting_pick_audio':
+          return options.pick ? await options.pick() : 'D:/audio/interview.m4a'
+        case 'meeting_import':
+          return imported
         case 'meeting_playback':
           return { meetingId: recorded.id, state: 'playing', positionMs: 0, durationMs: 1_800_000 }
         case 'meeting_overlay':
@@ -248,5 +254,62 @@ describe('the recorder', () => {
     renderAt('/meetings')
     // The page still offers recording on the host's defaults.
     expect(await screen.findByRole('button', { name: '开始录音' })).toBeEnabled()
+  })
+})
+
+describe('importing a file', () => {
+  // The regression this covers: the page used to show progress from the moment
+  // the button was pressed, which is the whole time the user is browsing in the
+  // file dialog. Progress belongs to the decode, and only to the decode.
+  it('waits for the dialog without pretending to work', async () => {
+    let answer: (value: string | null) => void = () => {}
+    const calls = installHost({
+      pick: () =>
+        new Promise<string | null>((resolve) => {
+          answer = resolve
+        }),
+    })
+    renderAt('/meetings/history')
+    await screen.findByText('产品周会')
+
+    const button = screen.getByRole('button', { name: /导入录音/ })
+    await userEvent.click(button)
+
+    await waitFor(() => {
+      expect(calls.some((call) => call.command === 'meeting_pick_audio')).toBe(true)
+    })
+    // Dialog open: no spinner, no busy state, no import call, no status row.
+    expect(screen.queryByText(/正在导入/)).toBeNull()
+    expect(screen.getByRole('button', { name: /导入录音/ })).toHaveAttribute('aria-busy', 'false')
+    expect(calls.some((call) => call.command === 'meeting_import')).toBe(false)
+
+    // Cancelling the dialog leaves everything as it was.
+    answer(null)
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /导入录音/ })).not.toBeDisabled()
+    })
+    expect(calls.some((call) => call.command === 'meeting_import')).toBe(false)
+    expect(screen.queryByText(/正在导入/)).toBeNull()
+  })
+
+  it('shows progress once a path comes back, then opens the meeting', async () => {
+    const calls = installHost({ pick: async () => 'D:/audio/interview.m4a' })
+    renderAt('/meetings/history')
+    await screen.findByText('产品周会')
+
+    await userEvent.click(screen.getByRole('button', { name: /导入录音/ }))
+
+    await waitFor(() => {
+      expect(calls.some((call) => call.command === 'meeting_import')).toBe(true)
+    })
+    const importCall = calls.find((call) => call.command === 'meeting_import')
+    expect(importCall?.args).toEqual({ path: 'D:/audio/interview.m4a' })
+
+    // It lands on the imported meeting, not back on the list.
+    await waitFor(() => {
+      expect(calls.some((call) => call.command === 'meeting_detail' && call.args?.meetingId === imported.id)).toBe(
+        true,
+      )
+    })
   })
 })

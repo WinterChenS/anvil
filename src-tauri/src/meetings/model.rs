@@ -70,6 +70,8 @@ pub mod codes {
     pub const MEETING_NOT_FOUND: &str = "meeting_not_found";
     pub const INVALID_ID: &str = "invalid_id";
     pub const BUSY: &str = "meeting_busy";
+    /// The work ran off the IPC runtime and the thread never came back.
+    pub const INTERNAL: &str = "internal";
 }
 
 /// One meeting row.

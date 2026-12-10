@@ -177,9 +177,12 @@ pub const APP_COMMANDS: &[&str] = &[
     "meeting_delete",
     // MT-03: import, local transcription and playback. The picker lives in the
     // host, so the page never hands over a path.
+    "meeting_pick_audio",
     "meeting_import",
     "meeting_cancel_import",
     "meeting_exit_choice",
+    "meeting_live_preview",
+    "meeting_set_live_preview",
     "meeting_live_transcript",
     "meeting_overlay",
     "meeting_overlay_set_pinned",

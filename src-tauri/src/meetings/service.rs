@@ -38,6 +38,12 @@ const LANGUAGE_KEY: &str = "transcription.language";
 /// Whether the floating recorder stays on screen when the app is in front.
 const OVERLAY_KEY: &str = "overlay.pinned";
 
+/// Whether a recording also runs the rolling preview pass.
+///
+/// Worth a switch: the pass keeps one core busy for the length of the meeting,
+/// and someone on battery may prefer the final transcript only.
+const LIVE_KEY: &str = "transcription.live";
+
 /// A failure the page can translate.
 ///
 /// The code is the contract; the message is for the log and for a page that has
@@ -454,6 +460,25 @@ impl MeetingService {
         self.overlay()
     }
 
+    /// Whether the rolling preview runs while recording. On unless turned off.
+    pub fn live_preview(&self) -> Result<bool> {
+        let mut inner = self.lock()?;
+        let store = self.open(&mut inner)?;
+        Ok(store
+            .setting(LIVE_KEY)?
+            .map(|value| value != "false")
+            .unwrap_or(true))
+    }
+
+    pub fn set_live_preview(&self, enabled: bool) -> Result<bool> {
+        {
+            let mut inner = self.lock()?;
+            let store = self.open(&mut inner)?;
+            store.set_setting(LIVE_KEY, if enabled { "true" } else { "false" })?;
+        }
+        self.live_preview()
+    }
+
     /// Store a choice. `system` is the default and the one that follows the OS.
     pub fn set_language(&self, value: &str) -> Result<LanguageSetting> {
         let normalized = language::normalize(value);
@@ -717,7 +742,14 @@ impl MeetingService {
                 // once it is sealed. Started here so it can never outlive the
                 // recorder it reads.
                 let model = ModelStore::new(&self.data_root);
-                if model.status().installed {
+                let preview = {
+                    let store = self.open(&mut inner)?;
+                    store
+                        .setting(LIVE_KEY)?
+                        .map(|value| value != "false")
+                        .unwrap_or(true)
+                };
+                if preview && model.status().installed {
                     let language = language::resolve(
                         &language::DEFAULT.to_string(),
                         &language::system_locale(),
