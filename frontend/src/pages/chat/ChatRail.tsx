@@ -622,12 +622,25 @@ function LiveBrowser({
   const viewRef = useRef<HTMLDivElement>(null)
   const [draft, setDraft] = useState(url)
   const [showLocal, setShowLocal] = useState(true)
+  /**
+   * Whether an IME is building a word in the address bar.
+   *
+   * The composer learned this the hard way: writing the field back while a
+   * composition is open turns the word into stray characters (and pressing
+   * Enter sends half of it). A controlled input must keep its state in sync
+   * with the composition — which `onChange` does — but nothing else may write
+   * the field, and no key may be acted on, until the IME is done.
+   */
+  const composing = useRef(false)
   // A platform that cannot float a native view embeds the page in a frame
   // instead — and then there is no rect to report and no native command to
   // call. Everything below branches on this one flag.
   const framed = browserPaneMode() === 'iframe'
 
   useEffect(() => {
+    // An address that arrives while the reader is composing (the agent opened a
+    // page) must not overwrite the word the IME is still building.
+    if (composing.current) return
     setDraft(url)
     if (url) setShowLocal(false)
   }, [url])
@@ -752,6 +765,10 @@ function LiveBrowser({
         className="chat-browser-bar"
         onSubmit={(event) => {
           event.preventDefault()
+          // Enter belongs to the IME while a word is open: it commits the
+          // candidate. Navigating on it would open the raw pinyin as if it
+          // were an address.
+          if (composing.current) return
           openUrl(draft)
         }}
       >
@@ -789,6 +806,15 @@ function LiveBrowser({
           placeholder={t('chat.rail.browser.placeholder')}
           aria-label={t('chat.rail.browser.placeholder')}
           onChange={(event) => setDraft(event.target.value)}
+          onCompositionStart={() => {
+            composing.current = true
+          }}
+          onCompositionEnd={(event) => {
+            composing.current = false
+            // Adopt what the IME committed, so a later `url` change compares
+            // against the settled draft instead of the composition text.
+            setDraft(event.currentTarget.value)
+          }}
         />
       </form>
 
