@@ -4,8 +4,9 @@
 
 ## 0. 一句话现状
 
-MT-00 / MT-01 / MT-02 / **MT-03 / MT-04 已提交并自测通过**（HEAD `dad5499`）；MT-05（会话交接 + Skill）、
-MT-06（退出保护 + 打包）尚未开始。
+MT-00 / MT-01 / MT-02 / MT-03 / MT-04 / **MT-04R / MT-05 / MT-06 的代码部分已提交并自测通过**
+（HEAD `9a0b812`）。剩余的是**只在真机/真产物上才能完成的验收**：双路录音实机、真实桌面交互、
+打包与升级回归（见第 6、10 节）。
 
 > 2026-12-09 18:30 接手记录：交接文档原写「MT-03 后端代码已全部写完」，实测**不成立**——
 > 缺导入（`meeting_import`）与回听（`meeting_playback`）整块，且 `read_audio` 拒绝录音器自己写出的
@@ -33,7 +34,9 @@ MT-06（退出保护 + 打包）尚未开始。
 | MT-02 双路录音 | ✅ 已提交 `7590b83` / `daa3924` / `3f30163` | 设备枚举、双路采集、16k 重采样、WAV 每 5s 回填、`MeetingService` 单录音 + 11 条命令 |
 | MT-03 导入 + 离线转写 + 回听 | ✅ 已提交 `467d3bf` | 导入 4 格式、离线转写、宿主回听；见第 3 节 |
 | MT-04 页面 + 悬浮控件 | ✅ 已提交 `dad5499` | `/meetings` 列表、`/meetings/:id` 详情（播放/转写稿/版本/重转写）、壳层悬浮录音控件、单一快照订阅 |
-| MT-05 会话交接 + Skill | ⬜ 未开始 | |
+| MT-04R 复核修复 | ✅ 已提交 `0aedcda`…`ba4a4fd` | 见第 10 节 |
+| MT-05 会话交接 + Skill | ✅ 已提交 `69ef5fa` / `d5138da` | `meeting_prepare_chat`、`meeting_install_skill`、草稿交接 |
+| MT-06 退出保护 | ✅ 已提交 `9a0b812` | 关闭/更新前询问，不丢录音；打包回归未做 |
 | MT-06 退出保护 + 打包 | ⬜ 未开始 | |
 
 MT-02 自测：会议模块 48 单测 + `host_contract` 30 全过；`cargo test --locked --workspace` 25 套件 ok。
@@ -72,6 +75,18 @@ MT-02 自测：会议模块 48 单测 + `host_contract` 30 全过；`cargo test 
 
 - 真机双声道录音与中文转写：本机无麦克风端点，见第 6 节决策 2。
 - 打包 / 干净安装 / 升级路径：属 MT-06，未开始。
+
+## 3b. MT-04R / MT-05 / MT-06 实际交付（`0aedcda`…`9a0b812`）
+
+按 `docs/anvil-meetings-technical-review.md` 逐项复核后，插入 MT-04R 并补齐后续任务。逐项结论见实施方案 §9。
+
+- **录音（`0aedcda`）**：`capture::start` 等待设备真正开播（10 秒超时），任一路失败释放另一路；每个音频块带单调时间戳，写入按时间轴对齐，掉线超过 500 ms 用静音补齐并计入 `gaps`/`gapMs`；音频队列上限 2 分钟/轨，超限丢新块并报错；重采样改为跨块连续（消除约 3 ms/百回调的漂移）；暂停先排空再移时间轴原点，停止排空全部尾帧。
+- **恢复与路径（`0aedcda`）**：`reconcile` 会修复 `audio.wav.partial` 的头部并发布为 `interrupted`；失败一次的行下次启动重试；只有已发布音频旁边的残留 partial 才清理；`publish_audio` 传播 sync 错误（Windows 需写权限）；`WavSink::write` 拒绝越过 RIFF 上限；`ensure_item`/`remove_item` 做 canonical 包含检查。
+- **转写（`17e40c3`、`2352eab`）**：`read_audio` 改为 1 MiB 流式读取（峰值从约 920 MB 降到约 460 MB 一份 f32）；`clamp_span` 同时夹住起点与终点；全静音（无 VAD 区间且 RMS < 0.005）判为「未识别到语音」；任务终态不再静默吞错，写入失败重试一次后落 `interrupted`；进度事件只发主窗口；`update_job` 命中 0 行现在报 `NotFound`。
+- **回听（`4a1c341`）**：首次播放用哨兵强制定位到 data 块与请求起点；`frames_to_take` 允许在文件读完后取尾帧并用静音补齐缓冲；输出设备启动失败置 stopped（页面看到 idle）；录音中拒绝播放（`recording_busy`）。
+- **前端状态与页面（`afbbe3e`、`cf3fd63`、`ba4a4fd`）**：快照排序改为「同场比 revision、换场直接接受」，并记住已结束的录音，防止迟到的响应把控件翻回「录音中」；详情页支持分页加载、本场本地控制、缺口提示；列表页可选设备/模式、删除确认、下载进度与取消、导入取消；录音结束或导入完成后模型就绪则自动排队转写。
+- **会话交接（`69ef5fa`、`d5138da`）**：`meeting_prepare_chat` 把选中版本渲染成 `items/<id>/transcripts/v<n>.md`（幂等、原子、路径不越界）；`meeting_install_skill` 用 `include_str!` 的模板安装 `anvil-meeting-notes`，已有用户版本不覆盖；详情页「交给 Agent」只把提示词、`@skill` 与快照路径放进草稿，**不调用任何 `session_*`**，草稿非空时不覆盖并给出提示。
+- **退出保护（`9a0b812`）**：关闭主窗口时若有录音，`prevent_close` 并发 `anvil://meeting-exit-requested`；页面弹窗「继续录音 / 结束并退出」，后者经 `meeting_exit_choice("stop")` 封存（跳过自动转写）后由宿主关窗；更新安装在录音进行中被拒绝。
 
 ## 4. 本机工具链真相（踩过的坑，别重踩）
 
@@ -151,14 +166,29 @@ rm -rf "/c/Users/Administrator/.workbuddy/workspace/sessions/<session>/modify_ba
 
 1. ~~编译验证 + 补 MT-03~~ → 已完成（`467d3bf`）。
 2. ~~MT-04~~ → 已完成（`dad5499`）。
-3. **MT-05**：`meeting_prepare_chat` + 一次性交接 + 可编辑 Skill（**不得自动发送**，只落到草稿）。
-4. **MT-06**：退出保护、打包回归（干净安装 + 从 0.1.40 升级 + 模型未下载三种状态）。
-5. 全部完成后**停下来等用户确认**，再谈合并与发版。
+3. ~~MT-04R 复核修复~~ → 已完成（`0aedcda`…`ba4a4fd`）。
+4. ~~MT-05 会话交接 + Skill~~ → 已完成（`69ef5fa`、`d5138da`）。
+5. ~~MT-06 退出保护~~ → 已完成（`9a0b812`）。
+6. **剩余的都是真机/真产物验收**，见第 10 节。全部完成后**停下来等用户确认**，再谈合并与发版。
+
+## 10. 仍未完成的验收（不得记为 PASS）
+
+| 项 | 状态 | 需要什么 |
+|---|---|---|
+| 双路录音实机（麦克风 + 系统声音） | **BLOCKED** | 本机 `Get-PnpDevice -Class AudioEndpoint` 只有两个输出端点，没有麦克风端点。插 USB 麦克风或换机后按 MT-02/MT-06 验收。 |
+| 中文/英文/混说转写质量（CER/WER、关键事实） | **BLOCKED** | 同上：需要真实会议录音与人工参考文本；模型本身已在 MT-00 用探针验证过 RTF/内存/语言行为。 |
+| 真实桌面交互（agent-desktop） | **NOT_RUN** | 需要打开当次构建的客户端：会议页、悬浮控件、跨页暂停/恢复、窄窗口、内嵌浏览器遮挡、退出弹窗。 |
+| 打包与升级回归（干净安装 / 0.1.40 升级 / 模型未下载） | **NOT_RUN** | 需要产出安装包并在干净环境安装；本轮未做 release 打包。 |
+| 60 分钟录音 + 120 分钟导入的压力与并发 | **NOT_RUN** | 依赖上面的真机麦克风。 |
+| 播放/录音互斥、退出保护、更新拒绝的端到端 | **NOT_RUN** | 代码与单测已覆盖可测部分；端到端需要真桌面。 |
+
+已用自动化验证的部分：`cargo test --locked --workspace` 25 套件 698 通过；`host_contract` 30 通过；
+`npm --prefix frontend test` 69 文件 565 通过；`tsc -b` 与 `vite build` 通过。
 
 ## 9. 交付前自检
 
-- [ ] `git status` 干净，commit 都在 `feat/meetings`，没有推 `main`
-- [ ] `cargo test --locked --workspace` 全绿，`host_contract` 精确数组已同步
-- [ ] 新增文件单独 `rustfmt --edition 2024`，没有全仓 fmt 噪声
-- [ ] `df -h /c` 剩余 > 5 GB，没有残留 1 GB 以上的 `target` / `modify_backup`
+- [x] `git status` 干净（仅 `.openidea/` 未跟踪），commit 都在 `feat/meetings`，没有推 `main`
+- [x] `cargo test --locked --workspace` 全绿，`host_contract` 精确数组已同步
+- [x] 新增文件单独 `rustfmt --edition 2024`，没有全仓 fmt 噪声
+- [x] `df -h /c` 剩余 18 GB，`df -h /d` 剩余 36 GB
 - [ ] 未验证项（无麦克风实机、目标客户端联调）在交付说明里明确标 BLOCKED，不写成 PASS
