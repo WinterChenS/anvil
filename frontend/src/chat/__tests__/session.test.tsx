@@ -841,6 +841,106 @@ describe('coming back to the conversation', () => {
     expect(host.calls.filter((call) => call === 'session_list').length).toBeGreaterThan(1)
   })
 
+  /** A conversation whose last turn died before it could answer. */
+  function installInterruptedHost(): Host {
+    const calls: string[] = []
+    const lastArgs = new Map<string, unknown>()
+    const internals = {
+      invoke: async (command: string, args?: Record<string, unknown>) => {
+        calls.push(command)
+        if (args) lastArgs.set(command, args)
+        if (command === 'catalog_snapshot' || command === 'catalog_refresh') {
+          return catalogSnapshot(false)
+        }
+        if (command === 'session_list') {
+          return { sessions: [{ ...summary(), status: 'failed' }], total: 1 }
+        }
+        if (command === 'session_projects') {
+          return [
+            { path: 'D:////project', name: 'project', sessionCount: 1, lastUpdated: '2026-11-13T00:00:00Z' },
+          ]
+        }
+        if (command === 'session_events') {
+          // Everything the turn did before the runtime exited: it reasoned, ran
+          // a command, and never produced a word of answer.
+          return [
+            event(1, 'turn_started', { prompt: 'read the report' }),
+            event(2, 'thinking', { delta: '先看目录' }),
+            event(3, 'tool_call', { tool: 'bash', args: 'ls' }),
+            event(4, 'tool_result', { tool: 'bash', ok: true, output: 'a.txt' }),
+            event(5, 'turn_completed', { status: 'failed', error: 'process exited during the run' }),
+          ]
+        }
+        if (command === 'session_detail') {
+          return {
+            session: { ...summary(), status: 'failed', messageCount: 1 },
+            messages: [
+              {
+                id: 'pi-1:m1',
+                sessionId: 'pi-1',
+                runId: 'pi-1:r1',
+                role: 'user' as const,
+                text: 'read the report',
+                seq: 1,
+                createdAt: '2026-11-13T00:00:00Z',
+              },
+            ],
+            runs: [
+              {
+                id: 'pi-1:r1',
+                sessionId: 'pi-1',
+                status: 'failed' as const,
+                startedAt: '2026-11-13T00:00:00Z',
+                endedAt: '2026-11-13T00:00:05Z',
+                error: 'process exited during the run',
+                prompt: 'read the report',
+              },
+            ],
+          }
+        }
+        if (command === 'session_rail') {
+          return {
+            turns: [],
+            exec: [],
+            artifacts: [],
+            sources: [],
+            references: [],
+            browser: { state: 'unavailable', reason: 'no local page in this session' },
+            outsidePaths: 0,
+            empty: true,
+          }
+        }
+        return null
+      },
+    }
+    ;(window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__ =
+      internals as unknown as TauriInternals
+    return { calls, aborted: () => false, args: (command) => lastArgs.get(command) }
+  }
+
+  it('keeps the thinking and tool cards of a turn that died before answering', async () => {
+    // The host only writes an assistant message when the turn produced text, so
+    // an interrupted run has none. Its thinking and tool cards are still in the
+    // ledger; hanging them under an answer that never arrived dropped the whole
+    // record from the transcript.
+    installInterruptedHost()
+    window.localStorage.setItem('anvil.chat.session', 'pi-1')
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+
+    const thinking = await screen.findByTestId('chat-live-thinking')
+    expect(thinking).toHaveTextContent('先看目录')
+    expect(screen.getAllByTestId('chat-live-tool')).toHaveLength(1)
+    // The row exists to carry those cards; it holds no answer, so there is no
+    // prose block and nothing to copy.
+    const row = screen.getByTestId('chat-message-agent')
+    expect(row.querySelector('.chat-prose')).toBeNull()
+    expect(within(row).queryByTestId('chat-message-copy')).toBeNull()
+  })
+
 })
 
 describe('the shell sidebar', () => {

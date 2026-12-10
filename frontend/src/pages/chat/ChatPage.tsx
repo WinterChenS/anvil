@@ -62,6 +62,7 @@ import {
   type PermissionMode,
   type PiImage,
   type SessionEvent,
+  type SessionMessage,
   setSessionModel,
   setSessionProject,
   type ThinkingLevel,
@@ -1481,6 +1482,52 @@ export default function ChatPage() {
     }
     return merged
   }, [partsForRun, liveMessages])
+
+  /**
+   * The transcript, including the rows that have no message of their own.
+   *
+   * The host writes an assistant message only when the turn produced text, so a
+   * turn that was interrupted — or stopped before its first word — has none.
+   * Its thinking and tool cards are still in the ledger, but the list below only
+   * ever drew a run's parts under an assistant bubble, so an interrupted turn
+   * lost everything it had already shown. Those parts get the row they belong
+   * to, right after the question that started them.
+   */
+  const transcript = useMemo(() => {
+    const answered = new Set(
+      visibleMessages
+        .filter((message) => message.role === 'assistant' && message.runId)
+        .map((message) => message.runId as string),
+    )
+    const rows: SessionMessage[] = []
+    for (const message of visibleMessages) {
+      rows.push(message)
+      const runId = message.runId
+      if (
+        message.role !== 'user' ||
+        !runId ||
+        answered.has(runId) ||
+        // A turn still streaming is drawn by the live bubble; a second copy
+        // here would show the same cards twice.
+        streamingRunIds.has(runId) ||
+        (partsWithAnswer[runId]?.length ?? 0) === 0
+      ) {
+        continue
+      }
+      rows.push({
+        id: `${runId}:parts`,
+        sessionId: message.sessionId,
+        runId,
+        role: 'assistant',
+        text: '',
+        // The list is already in ledger order; the number only has to sort
+        // between this question and whatever was said next.
+        seq: message.seq + 0.5,
+        createdAt: message.createdAt,
+      })
+    }
+    return rows
+  }, [visibleMessages, partsWithAnswer, streamingRunIds])
   // The turn in flight: its events are already only this turn's, so one flat
   // pass gives the thinking/tool stack the transcript should show. Notices the
   // settled turns above already printed are skipped here too.
@@ -1984,7 +2031,7 @@ export default function ChatPage() {
               </div>
             ) : liveSession ? (
               <div className="chat-thread-inner" data-testid="chat-message-list" aria-label={liveSession.title}>
-                {visibleMessages.map((message) =>
+                {transcript.map((message) =>
                   message.role === 'user' && wakeOf(message.meta) ? (
                     <WorkerReport
                       key={message.id}
@@ -2092,7 +2139,7 @@ export default function ChatPage() {
                             its text deltas; printing the stored message as well
                             would show the same words twice. The message is the
                             fallback for a turn whose deltas never landed. */}
-                        {message.runId && partsWithAnswer[message.runId]?.some((part) => part.kind === 'text') ? null : (
+                        {message.runId && partsWithAnswer[message.runId]?.some((part) => part.kind === 'text') ? null : message.text ? (
                           <div className="chat-prose chat-live-text chat-markdown">
                             <Markdown
                               text={message.text}
@@ -2100,8 +2147,10 @@ export default function ChatPage() {
                               onCite={showSource}
                             />
                           </div>
-                        )}
-                        <CopyButton text={message.text} role="agent" />
+                        ) : null}
+                        {/* A turn with no answer has no words to copy: its row
+                            carries only the thinking and tool cards it produced. */}
+                        {message.text ? <CopyButton text={message.text} role="agent" /> : null}
                       </div>
                       {/* The count stays under the answer after the turn is
                           written; it used to exist only in the streaming bubble
