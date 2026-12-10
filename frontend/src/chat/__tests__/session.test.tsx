@@ -1318,7 +1318,7 @@ describe('chat context and approvals', () => {
     })
   })
 
-  it('removes the project from an open conversation through the ledger', async () => {
+  it('keeps the project chip off an open conversation and detaches from the history row', async () => {
     const host = installHost()
     window.localStorage.setItem('anvil.chat.session', 'pi-a')
     render(
@@ -1327,17 +1327,22 @@ describe('chat context and approvals', () => {
       </MemoryRouter>,
     )
 
-    const bound = await screen.findByTestId('chat-project-bound')
-    // The chip names the folder this conversation is filed under.
-    expect(bound).toHaveTextContent('project')
+    // The conversation is filed under a project, but the composer belongs to
+    // the conversation: the chip is the blank page's, not a per-turn label.
+    await waitFor(() => expect(screen.getByTestId('chat-composer')).not.toBeDisabled())
+    expect(screen.queryByTestId('chat-project-trigger')).toBeNull()
+    expect(screen.queryByTestId('chat-project-bound')).toBeNull()
 
-    await userEvent.click(screen.getByTestId('chat-project-detach'))
+    // Changing the grouping lives on the row that shows it.
+    await userEvent.click(screen.getByTestId('chat-history-actions-pi-a'))
+    const menu = await screen.findByTestId('chat-history-action-menu')
+    await userEvent.click(within(menu).getByText('取消项目'))
 
     // Only the grouping key changes; the conversation stays where it is.
     await waitFor(() =>
       expect(host.args('session_set_project')).toMatchObject({ path: '' }),
     )
-    expect(await screen.findByTestId('chat-toast')).toHaveTextContent('已取消项目关联')
+    expect(await screen.findByTestId('chat-history-notice')).toHaveTextContent('已取消项目关联')
   })
 
   it('turns the browse button into a real folder pick and switches to it', async () => {

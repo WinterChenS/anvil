@@ -64,7 +64,6 @@ import {
   type SessionEvent,
   type SessionMessage,
   setSessionModel,
-  setSessionProject,
   type ThinkingLevel,
   type UiAnswer,
   type UiRequest,
@@ -81,7 +80,7 @@ import { ExtensionUiCard } from './ExtensionUiCard'
 import { useAutoGrow } from './useAutoGrow'
 import ChatHistoryPanel from './ChatHistoryPanel'
 import { imageSrc } from '../../chat/image'
-import { useWorkspace, workspaceName } from '../../workspace/WorkspaceProvider'
+import { useWorkspace } from '../../workspace/WorkspaceProvider'
 import { copyText } from './copyText'
 import { pickWorkspace, pickWorkspaceFiles } from '../../workspace/client'
 import { useImageHoverPreview } from './useImageHover'
@@ -1739,29 +1738,12 @@ export default function ChatPage() {
       )
   }
 
-  // Detaching only drops the reference between the conversation and the
-  // folder. Nothing on disk is touched: the project keeps whatever else lives
-  // in it, and the chat stays where it is, just as a personal chat.
+  // The chip's remove button belongs to the blank page, where the workspace is
+  // still a pending choice: dropping it only forgets that choice. A
+  // conversation's grouping is changed from its row in the history panel.
   const detachProject = () => {
-    const session = live.current?.session
-    if (!session) {
-      workspace.detach()
-      showToast(t('chat.composer.project.detached'))
-      return
-    }
-    if (live.running) return
-    void setSessionProject(session.id, '')
-      .then(() => {
-        void live.refresh()
-        showToast(t('chat.composer.project.detached'))
-      })
-      .catch((cause: unknown) =>
-        showToast(
-          t('chat.history.failed', {
-            reason: cause instanceof Error ? cause.message : String(cause),
-          }),
-        ),
-      )
+    workspace.detach()
+    showToast(t('chat.composer.project.detached'))
   }
 
   const renameHistorySession = (id: string, title: string) => {
@@ -2301,9 +2283,6 @@ export default function ChatPage() {
               workspace.isDefault ? t('workspace.defaultName') : workspace.name
             }
             showWorkspace={sample || blankPage}
-            boundProject={
-              sample || blankPage ? null : sessionProject ? workspaceName(sessionProject) : null
-            }
             onMention={liveReady ? live.mention : undefined}
             skills={catalog.snapshot?.skills ?? []}
             runtimeId={live.current?.session.runtimeId ?? live.model?.runtimeId ?? ''}
@@ -2440,6 +2419,7 @@ export default function ChatPage() {
                       onDelete: deleteHistorySession,
                       onFork: forkHistorySession,
                       onCompact: compactHistorySession,
+                      onDetach: (id) => void history.detach(id),
                       onUnarchive: (id) => void history.setArchived(id, false),
                       notice: history.notice,
                       showArchived: history.showArchived,
@@ -3351,7 +3331,6 @@ function Composer({
   onGrow,
   workspaceLabel,
   showWorkspace,
-  boundProject,
   onMention,
   skills,
   runtimeId,
@@ -3390,13 +3369,15 @@ function Composer({
   onGrow?: () => void
   /** Directory the next conversation runs in, shown on the project chip. */
   workspaceLabel: string
-  /** The project chip: on a blank page, and on a conversation bound to a folder. */
-  showWorkspace: boolean
   /**
-   * The folder an existing conversation is filed under, shown as a label above
-   * the field. `null` when the chat is a personal one.
+   * The project chip, which belongs to the blank page only.
+   *
+   * A conversation keeps its folder in the ledger (the sidebar groups by it);
+   * above the field it was one more thing to read every turn, and the design
+   * leaves the composer to the conversation. Detaching an existing chat lives
+   * in the history row's menu, where the grouping is visible.
    */
-  boundProject: string | null
+  showWorkspace: boolean
   /** Ask the host which files this project offers for `@`. */
   onMention?: (query: string) => Promise<ContextEntry[]>
   /** Installed skills from the live catalog, filtered to this session's runtime. */
@@ -4025,27 +4006,6 @@ function Composer({
                   <Icon name="x" size={11} />
                 </button>
               )}
-            </span>
-          ) : boundProject ? (
-            // An existing conversation in a project says so quietly: the folder
-            // is a fact about the chat, not a setting, so it is a label with a
-            // remove button rather than a picker.
-            <span className="chat-project-chip" data-testid="chat-project-bound">
-              <span className="chat-project-bound-label" title={boundProject}>
-                <Icon name="folder" size={12} />
-                <span>{boundProject}</span>
-              </span>
-              <button
-                type="button"
-                className="chat-project-detach"
-                data-testid="chat-project-detach"
-                disabled={!enabled || Boolean(live?.running)}
-                aria-label={t('chat.composer.project.detach')}
-                title={`${t('chat.composer.project.detach')} · ${t('chat.composer.project.detachDesc')}`}
-                onClick={onDetachProject}
-              >
-                <Icon name="x" size={11} />
-              </button>
             </span>
           ) : null}
           {projectAside}

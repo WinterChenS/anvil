@@ -17,7 +17,32 @@ type Session = {
   projectPath?: string
 }
 
-type HistoryAction = 'pin' | 'rename' | 'archive' | 'unarchive' | 'fork' | 'compact' | 'delete'
+type HistoryAction =
+  | 'pin'
+  | 'rename'
+  | 'archive'
+  | 'unarchive'
+  | 'fork'
+  | 'compact'
+  | 'detach'
+  | 'delete'
+
+/**
+ * The actions one row's menu offers, in order.
+ *
+ * `detach` is only there for a conversation filed under a folder: an open
+ * conversation no longer carries the project chip above its composer, so this
+ * menu is where its grouping can still be changed. An archived row keeps it
+ * too — archiving is not the same as leaving a project.
+ */
+export function actionsFor(session: Session): HistoryAction[] {
+  const actions: HistoryAction[] = session.archived
+    ? ['pin', 'rename', 'unarchive', 'fork', 'compact']
+    : ['pin', 'rename', 'archive', 'fork', 'compact']
+  if (session.projectPath) actions.push('detach')
+  actions.push('delete')
+  return actions
+}
 
 /** The real ledger, when the desktop host is connected. */
 export interface LiveHistory {
@@ -35,6 +60,8 @@ export interface LiveHistory {
   onDelete: (id: string) => void
   onFork: (id: string) => void
   onCompact: (id: string) => void
+  /** Move a conversation out of its project; the folder is left alone. */
+  onDetach?: (id: string) => void
   /** Bring one archived conversation back into the default list. */
   onUnarchive?: (id: string) => void
   /** What the last action did, or why it could not. */
@@ -187,6 +214,7 @@ export default function ChatHistoryPanel({
     if (action === 'unarchive') live.onUnarchive?.(session.id)
     if (action === 'fork') live.onFork(session.id)
     if (action === 'compact') live.onCompact(session.id)
+    if (action === 'detach') live.onDetach?.(session.id)
   }
 
   return (
@@ -544,7 +572,8 @@ function SessionRow({
           const rect = triggerRef.current?.getBoundingClientRect()
           if (rect) {
             const width = 184
-            const height = 210
+            // One more row when the conversation can be detached from a project.
+            const height = session.projectPath ? 244 : 210
             const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8))
             const below = rect.bottom + 4
             const top = below + height > window.innerHeight ? Math.max(8, rect.top - height - 4) : below
@@ -566,10 +595,7 @@ function SessionRow({
               data-session-id={session.id}
               style={{ top: anchor.top, left: anchor.left }}
             >
-              {(session.archived
-                ? (['pin', 'rename', 'unarchive', 'fork', 'compact', 'delete'] as const)
-                : (['pin', 'rename', 'archive', 'fork', 'compact', 'delete'] as const)
-              ).map((action) => (
+              {actionsFor(session).map((action) => (
                 <button
                   key={action}
                   type="button"
@@ -594,7 +620,9 @@ function SessionRow({
                             ? 'archive'
                             : action === 'fork'
                               ? 'branch'
-                              : 'file'
+                              : action === 'detach'
+                                ? 'x'
+                                : 'file'
                     }
                     size={11}
                   />
