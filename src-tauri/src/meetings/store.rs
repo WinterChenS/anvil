@@ -216,6 +216,17 @@ impl Store {
     // --------------------------------------------------------------- settings
 
     /// One stored setting, or `None` when it has never been written.
+    /// Every setting whose key starts with `prefix`, as `(key, value)`.
+    pub fn settings_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let mut statement = self.connection.prepare(
+            "SELECT key, value FROM meeting_settings WHERE key LIKE ?1 ORDER BY key ASC",
+        )?;
+        let rows = statement.query_map(params![format!("{prefix}%")], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .connection

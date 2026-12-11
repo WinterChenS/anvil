@@ -601,6 +601,26 @@ impl SessionState {
         &self.state_dir
     }
 
+/// Open a conversation for a background turn.
+///
+/// `session_open` needs the runtime and model the composer is showing; a worker
+/// has no composer. The catalog's default agent supplies both, and the rest is
+/// the same spec a page would build — no persona, because a notes turn is not a
+/// conversation with the user.
+pub(crate) fn open_for_task(
+    &self,
+    runtime_id: String,
+    model_id: String,
+    cwd: String,
+    title: Option<String>,
+) -> Result<SessionSummary, String> {
+    self.with_writer(|service| {
+        let roster = crate::subagents::roster_for("auto", 4);
+        let spec = model_spec(runtime_id, model_id, cwd, title, &roster);
+        service.open(&spec).map_err(|error| error.to_wire().to_string())
+    })
+}
+
     pub(crate) fn send(
         &self,
         session_id: &str,

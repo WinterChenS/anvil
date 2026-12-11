@@ -421,6 +421,19 @@ export function meetingLiveTranscript(): Promise<LiveView> {
   return invokeHost<LiveView>('meeting_live_transcript')
 }
 
+/** Event the host sends when the notes turn for a meeting has finished. */
+export const MEETING_NOTES_EVENT = 'anvil://meeting-notes-ready'
+
+export interface MeetingNotesEvent {
+  meetingId: string
+}
+
+export function onMeetingNotesReady(
+  handler: (event: MeetingNotesEvent) => void,
+): Promise<() => void> {
+  return listenHost<MeetingNotesEvent>(MEETING_NOTES_EVENT, handler)
+}
+
 /** Event the host sends the overlay when it changes shape. */
 export const MEETING_SHAPE_EVENT = 'anvil://meeting-overlay-shape'
 

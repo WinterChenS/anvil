@@ -3,7 +3,7 @@
 // Playback is a host call, not an <audio> element: the page sends an id and an
 // action, and the host resolves the file. Nothing here ever holds a path.
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { useI18n } from '../../i18n/LanguageProvider'
 import type { MessageKey } from '../../i18n/catalogue'
@@ -24,7 +24,7 @@ import {
   meetingArtifacts,
   meetingDetail,
   meetingInstallSkill,
-  summaryRequested,
+  onMeetingNotesReady,
   meetingOpenArtifact,
   meetingPrepareChat,
   meetingTranscript,
@@ -39,7 +39,6 @@ import {
 } from '../../meetings/client'
 import { useElapsedMs, useRecording } from '../../meetings/RecordingProvider'
 import { parkHandoff } from '../../meetings/handoff'
-import { keepSummaryPromise } from '../../meetings/autoSummary'
 import { errorText, formatWhen } from './MeetingsPage'
 import './meetings.css'
 
@@ -78,8 +77,6 @@ export default function MeetingDetailPage() {
   // The notes being previewed: its text is read once and rendered in a sandboxed
   // frame, so the page never navigates away from the meeting.
   const [preview, setPreview] = useState<{ name: string; html: string } | null>(null)
-  /** The promise is kept once, even if the effects run again. */
-  const summaryBusy = useRef(false)
   // Deleting a line takes its audio with it, so it asks first — and the question
   // names what will disappear rather than saying "delete this?".
   const [pendingDelete, setPendingDelete] = useState<
@@ -139,30 +136,21 @@ export default function MeetingDetailPage() {
     void reloadArtifacts(meetingId)
   }, [host, meetingId, reloadArtifacts, detail?.meeting.activeTranscriptVersion])
 
-  // The stop button promised notes. If the reader left the recorder page before
-  // the transcript landed, this page keeps that promise: it is the meeting they
-  // came back to look at.
+  // The notes turn runs on the host, so this page only listens: when the turn
+  // finishes, the artefacts it wrote are already on disk and one reload lists
+  // them. Nothing here can be missed by navigating away.
   useEffect(() => {
-    if (!host || !meetingId || summaryBusy.current) return
-    const version = detail?.meeting.activeTranscriptVersion ?? 0
-    if (version <= 0) return
-    let alive = true
-    void summaryRequested(meetingId)
-      .then(async (wanted) => {
-        if (!alive || !wanted) return
-        summaryBusy.current = true
-        const unnamed = (detail?.meeting.title ?? '').trim() === '未命名'
-        await keepSummaryPromise(meetingId, version, unnamed)
-        summaryBusy.current = false
-        navigate('/chat?meetingHandoff=1')
+    if (!host || !meetingId) return
+    let off: (() => void) | undefined
+    void onMeetingNotesReady((event) => {
+      if (event.meetingId === meetingId) void reloadArtifacts(meetingId)
+    })
+      .then((unlisten) => {
+        off = unlisten
       })
-      .catch(() => {
-        summaryBusy.current = false
-      })
-    return () => {
-      alive = false
-    }
-  }, [detail?.meeting.activeTranscriptVersion, detail?.meeting.title, host, meetingId, navigate])
+      .catch(() => {})
+    return () => off?.()
+  }, [host, meetingId, reloadArtifacts])
 
   // While a job runs, the row is the state: read it back until it settles,
   // rather than trusting an event that may arrive while this page is unmounted.

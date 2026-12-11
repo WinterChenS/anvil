@@ -182,7 +182,7 @@ impl CatalogState {
     /// opening at that moment gets the rows from the previous read instead of
     /// queueing behind a three-second process probe. Those rows are identical —
     /// only discovery can change them, and it has not committed yet.
-    fn snapshot_now(&self) -> Result<CatalogSnapshot, String> {
+    pub(crate) fn snapshot_now(&self) -> Result<CatalogSnapshot, String> {
         if self.scanning.load(Ordering::SeqCst) {
             if let Some(cached) = self.last.lock().ok().and_then(|slot| slot.clone()) {
                 return Ok(self.annotate(cached));

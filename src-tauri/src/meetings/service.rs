@@ -582,6 +582,38 @@ impl MeetingService {
         self.overlay()
     }
 
+    /// Meetings whose notes turn is due.
+    pub fn notes_candidates(&self, now_ms: i64) -> Result<Vec<String>> {
+        let mut inner = self.lock()?;
+        let store = self.open(&mut inner)?;
+        super::notes::waiting(&store, now_ms)
+    }
+
+    /// Take one of them, so a second supervisor leaves it alone.
+    pub fn claim_notes(&self, meeting_id: &str, now_ms: i64) -> Result<bool> {
+        let mut inner = self.lock()?;
+        let store = self.open(&mut inner)?;
+        super::notes::claim(store, meeting_id, now_ms)
+    }
+
+    /// Record how the turn ended and spend the promise.
+    pub fn finish_notes(&self, meeting_id: &str, sent: bool) -> Result<()> {
+        let mut inner = self.lock()?;
+        let store = self.open(&mut inner)?;
+        super::notes::finish(store, meeting_id, sent)
+    }
+
+    /// Folder of one meeting: where a notes turn runs and where it writes.
+    pub fn meeting_folder(&self, meeting_id: &str) -> Option<std::path::PathBuf> {
+        self.layout().item_dir(meeting_id).ok()
+    }
+
+    pub fn meeting_title(&self, meeting_id: &str) -> Result<String> {
+        let mut inner = self.lock()?;
+        let store = self.open(&mut inner)?;
+        Ok(store.meeting(meeting_id)?.title)
+    }
+
     /// Record a deletion for a meeting that is still being recorded.
     ///
     /// The live transcript is a preview; the one that counts is written after

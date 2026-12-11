@@ -305,6 +305,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .log
                     .info(&format!("titles: {error}")),
             }
+            // The notes asked for at the end of a meeting are a promise, not
+            // page state: a supervisor keeps it whether or not a window is open.
+            crate::meetings::notes::spawn(app.handle().clone());
             create_main_window(app)?;
             start_bundled_runtime(app);
             // A provider sign-in waits on a browser, not on the window. Closing

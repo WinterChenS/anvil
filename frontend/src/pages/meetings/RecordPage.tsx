@@ -43,7 +43,6 @@ import {
   type TranscriptView,
 } from '../../meetings/client'
 import { useRecording } from '../../meetings/RecordingProvider'
-import { keepSummaryPromise } from '../../meetings/autoSummary'
 import { errorText } from './MeetingsPage'
 import './meetings.css'
 
@@ -87,7 +86,6 @@ export default function RecordPage() {
   const [saveTitle, setSaveTitle] = useState('')
   // Set once the reader asked for notes at the end of the meeting; the handoff
   // happens when the transcript lands, which is long after this page's stop.
-  const [wantsSummary, setWantsSummary] = useState('')
   // Lines the reader struck out while the meeting runs. The transcript that
   // counts is written afterwards, so the mark is recorded as a time range and
   // shown here as a struck-through line until the final pass drops it.
@@ -95,10 +93,6 @@ export default function RecordPage() {
   const [pendingLiveDelete, setPendingLiveDelete] = useState<
     { atMs: number; text: string; startMs: number; endMs: number; removed?: string } | null
   >(null)
-  // Set when the reader left the name blank: the prompt then asks the agent to
-  // choose one, instead of the notes being filed under a placeholder.
-  const [namedByAgent, setNamedByAgent] = useState(false)
-  const handedOff = useRef('')
   const level = useRef(0)
 
   useEffect(() => {
@@ -162,6 +156,52 @@ export default function RecordPage() {
     return () => window.clearInterval(timer)
   }, [ended, host, recording.snapshot.meetingId, reloadFinished])
 
+  // The rolling transcript is what makes the card live: the host transcribes
+  // the sealed part of the file as it goes, and the page asks for the lines.
+  useEffect(() => {
+    if (!host || !active) return
+    let stopped = false
+    const pull = async () => {
+      try {
+        const view = await meetingLiveTranscript()
+        if (stopped) return
+        setLive(view.lines)
+        setLiveNote(
+          view.error ? errorText(t, view.error) : view.lagging ? t('meetings.liveLagging') : null,
+        )
+      } catch {
+        // A pass that fails is already reported by the host as a warning.
+      }
+    }
+    void pull()
+    const timer = window.setInterval(() => void pull(), 2000)
+    return () => {
+      stopped = true
+      window.clearInterval(timer)
+    }
+  }, [active, host, t])
+
+  // The meters run at animation rate while recording; the snapshot the whole
+  // provider re-renders on is far too slow to drive the ring.
+  useEffect(() => {
+    if (!host || !recording.active) return
+    let stopped = false
+    const pull = async () => {
+      try {
+        const view = await meetingLevels()
+        if (!stopped) level.current = Math.max(view.micLevel, view.systemLevel)
+      } catch {
+        // Losing the meter is not worth a message: the ring falls back to rest.
+      }
+    }
+    void pull()
+    const timer = window.setInterval(() => void pull(), 50)
+    return () => {
+      stopped = true
+      window.clearInterval(timer)
+    }
+  }, [host, recording.active])
+
   const begin = async () => {
     setFailure(null)
     setStartedAt(Date.now())
@@ -212,85 +252,20 @@ export default function RecordPage() {
     if (title !== meeting.title) {
       await renameMeeting(meeting.id, title).catch(() => {})
       setFinished({ meeting: { ...meeting, title }, activeJob: null, transcriptVersions: [] })
-      setWantsSummary(summary ? meeting.id : '')
-      setNamedByAgent(wanted === '')
+
     }
     if (summary) {
-      setWantsSummary(meeting.id)
-      // Stored on the host so the choice survives leaving this page: the
-      // transcript may land minutes after the recording ended.
+      // Stored on the host: the supervisor reads it when the transcript lands,
+      // which may be after this window is gone.
       await setSummaryRequested(meeting.id, true).catch(() => {})
+      // The meeting page is where the transcript and the notes appear.
+      navigate(`/meetings/${meeting.id}`)
     }
   }
 
-  // The turn is sent for the reader when the transcript they asked to be
-  // summarised actually exists — the same handoff the 交给 Agent button makes,
-  // minus the second press.
-  useEffect(() => {
-    if (!wantsSummary || handedOff.current === wantsSummary) return
-    if (finished?.meeting.id !== wantsSummary) return
-    const version = finished?.meeting.activeTranscriptVersion ?? 0
-    if (version <= 0) return
-    handedOff.current = wantsSummary
-    void (async () => {
-      try {
-        await keepSummaryPromise(wantsSummary, version, namedByAgent)
-        navigate('/chat?meetingHandoff=1')
-      } catch (error) {
-        setFailure(errorCode(error))
-      }
-    })()
-  }, [finished, namedByAgent, navigate, wantsSummary])
-
-  // The rolling transcript is what makes the card live: the host transcribes
-  // the sealed part of the file every twenty seconds, and the page asks for
-  // the lines while a recording runs.
-  useEffect(() => {
-    if (!host || !active) return
-    let stopped = false
-    const pull = async () => {
-      try {
-        const view = await meetingLiveTranscript()
-        if (stopped) return
-        setLive(view.lines)
-        // The host knows when the pass is behind or stopped working; saying so is
-        // better than a transcript that silently ends mid-sentence.
-        setLiveNote(view.error ? errorText(t, view.error) : view.lagging ? t('meetings.liveLagging') : null)
-      } catch {
-        // A pass that fails is already reported by the host as a warning.
-      }
-    }
-    void pull()
-    const timer = window.setInterval(() => void pull(), 2000)
-    return () => {
-      stopped = true
-      window.clearInterval(timer)
-    }
-  }, [active, host])
-
-  // The meters run at animation rate while recording; the snapshot the whole
-  // provider re-renders on is far too slow to drive the ring.
-  useEffect(() => {
-    if (!host || !recording.active) return
-    let stopped = false
-    const pull = async () => {
-      try {
-        const view = await meetingLevels()
-        if (!stopped) level.current = Math.max(view.micLevel, view.systemLevel)
-      } catch {
-        // Losing the meter is not worth a message: the ring falls back to rest.
-      }
-    }
-    void pull()
-    const timer = window.setInterval(() => void pull(), 50)
-    return () => {
-      stopped = true
-      window.clearInterval(timer)
-    }
-  }, [host, recording.active])
-
-  // The rolling lines are what the user watches during the meeting; the final
-  // pass replaces them the moment it lands.
+  // The notes are the host's job, not this page's: a supervisor claims the
+  // promise as soon as the transcript exists, whether or not anything is open.
+  // The page only has to record the choice and show the meeting.
   const shown: Array<{ atMs: number; text: string }> =
     transcript && transcript.segments.length > 0
       ? transcript.segments.map((segment) => ({ atMs: segment.startMs, text: segment.text }))
