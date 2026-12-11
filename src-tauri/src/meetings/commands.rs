@@ -61,7 +61,21 @@ pub fn meeting_start(
     service: State<'_, MeetingService>,
     request: StartRequest,
 ) -> Result<Snapshot, WireError> {
-    service.start(&request).map_err(WireError::from)
+    let started = service.start(&request).map_err(|error| {
+        crate::log::error(format!(
+            "meetings: a recording could not start: {} ({})",
+            error.code(),
+            error
+        ));
+        WireError::from(error)
+    });
+    if let Ok(snapshot) = &started {
+        crate::log::info(format!(
+            "meetings: recording {} started ({})",
+            snapshot.meeting_id, snapshot.mode
+        ));
+    }
+    started
 }
 
 #[tauri::command]

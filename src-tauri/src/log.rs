@@ -26,7 +26,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const FILE_SHARE_ALL: u32 = 0x0000_0007;
 
 /// Append-only host log.
+///
+/// Cheap to clone: every clone writes to the same file, which is what lets the
+/// background threads log through the process-wide handle while the UI keeps its
+/// own.
+#[derive(Clone)]
 pub struct HostLog {
+    inner: std::sync::Arc<Inner>,
+}
+
+struct Inner {
     path: PathBuf,
     file: Mutex<Option<File>>,
 }
@@ -44,27 +53,85 @@ impl HostLog {
         options.share_mode(FILE_SHARE_ALL);
         let file = options.open(&path)?;
         Ok(Self {
-            path,
-            file: Mutex::new(Some(file)),
+            inner: std::sync::Arc::new(Inner {
+                path,
+                file: Mutex::new(Some(file)),
+            }),
         })
     }
 
     /// Path of the log file, for evidence and diagnostics.
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.inner.path
     }
 
     /// Appends one UTC-timestamped line. Log failures are intentionally ignored:
     /// losing a diagnostic line must not break the UI.
     pub fn info(&self, message: &str) {
-        let line = format!("{} {message}\n", utc_timestamp(SystemTime::now()));
-        if let Ok(mut guard) = self.file.lock()
+        self.write("", message);
+    }
+
+    /// Something went wrong but the app can continue.
+    pub fn warn(&self, message: &str) {
+        self.write("warn: ", message);
+    }
+
+    /// Something failed. Written with the level in the line so a log can be
+    /// filtered without a parser: `error: meetings: transcription failed …`.
+    pub fn error(&self, message: &str) {
+        self.write("error: ", message);
+    }
+
+    fn write(&self, level: &str, message: &str) {
+        let line = format!(
+            "{} {level}{message}\n",
+            utc_timestamp(SystemTime::now())
+        );
+        if let Ok(mut guard) = self.inner.file.lock()
             && let Some(file) = guard.as_mut()
         {
             let _ = file.write_all(line.as_bytes());
             let _ = file.flush();
         }
+    }
+}
+
+/// The process-wide log, installed once at startup.
+///
+/// Background threads (the recorder, the live pass, the overlay poller) have no
+/// handle on the app state, and a failure there used to go to stderr, which a
+/// packaged Windows build does not have. This is how they reach the file the
+/// reader can send when something goes wrong.
+static GLOBAL: std::sync::OnceLock<HostLog> = std::sync::OnceLock::new();
+
+/// Install the log the free functions below write to.
+pub fn install(log: HostLog) {
+    let _ = GLOBAL.set(log);
+}
+
+fn global() -> Option<&'static HostLog> {
+    GLOBAL.get()
+}
+
+/// Log an error from anywhere in the host.
+pub fn error(message: impl AsRef<str>) {
+    if let Some(log) = global() {
+        log.error(message.as_ref());
+    }
+}
+
+/// Log a warning from anywhere in the host.
+pub fn warn(message: impl AsRef<str>) {
+    if let Some(log) = global() {
+        log.warn(message.as_ref());
+    }
+}
+
+/// Log a line from anywhere in the host.
+pub fn info(message: impl AsRef<str>) {
+    if let Some(log) = global() {
+        log.info(message.as_ref());
     }
 }
 

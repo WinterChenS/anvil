@@ -215,7 +215,7 @@ pub fn hide(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(WINDOW)
         && let Err(error) = window.hide()
     {
-        eprintln!("anvil: meetings: overlay could not hide: {error}");
+        crate::log::error(format!("meetings: the floating window could not hide: {error}"));
     }
 }
 
@@ -229,8 +229,14 @@ pub fn set_collapsed(app: &AppHandle, collapsed: bool) -> tauri::Result<()> {
         return Ok(());
     };
     let scale = window.scale_factor().unwrap_or(1.0);
-    let position = window.outer_position()?;
-    let size = window.outer_size()?;
+    let position = window.outer_position().map_err(|error| {
+        crate::log::error(format!("meetings: the float has no position: {error}"));
+        error
+    })?;
+    let size = window.outer_size().map_err(|error| {
+        crate::log::error(format!("meetings: the float has no size: {error}"));
+        error
+    })?;
     let from = Rect {
         x: position.x,
         y: position.y,
@@ -337,7 +343,7 @@ pub fn spawn(app: AppHandle) {
                     if app.get_webview_window(WINDOW).is_none()
                         && let Err(error) = show(&app)
                     {
-                        eprintln!("anvil: meetings: overlay could not open: {error}");
+                        crate::log::error(format!("meetings: the floating window could not open: {error}"));
                     }
                     continue;
                 }
@@ -369,7 +375,7 @@ pub fn spawn(app: AppHandle) {
                     if !visible
                         && let Err(error) = show(&app)
                     {
-                        eprintln!("anvil: meetings: overlay could not open: {error}");
+                        crate::log::error(format!("meetings: the floating window could not open: {error}"));
                     }
                 } else {
                     hide(&app);

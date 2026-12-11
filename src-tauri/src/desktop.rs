@@ -74,7 +74,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .with_telemetry(false)
                     .commit()
                 {
-                    eprintln!("onnxruntime: {error}");
+                    crate::log::error(format!(
+                        "meetings: the voice-activity runtime could not be loaded from {}: {error}",
+                        dll.display()
+                    ));
                 }
             }
         }
@@ -258,6 +261,26 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::skills::skill_remove
         ])
         .setup(|app| {
+            // From here on, background threads that have no state handle can log
+            // through the process-wide one — and a panic leaves a line behind
+            // instead of vanishing into a build with no console.
+            let log = app.state::<HostState>().config.log.clone();
+            crate::log::install(log.clone());
+            crate::log::info(format!(
+                "starting: anvil {} on {} {}",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ));
+            let panic_log = log.clone();
+            std::panic::set_hook(Box::new(move |info| {
+                let where_ = info
+                    .location()
+                    .map(|location| format!("{}:{}", location.file(), location.line()))
+                    .unwrap_or_else(|| "unknown location".to_string());
+                panic_log.error(&format!("panic at {where_}: {info}"));
+                eprintln!("anvil: panic at {where_}: {info}");
+            }));
             // Transcription runs on a background thread and reports through an
             // event; the service needs the window handle before any job starts.
             app.state::<MeetingService>()

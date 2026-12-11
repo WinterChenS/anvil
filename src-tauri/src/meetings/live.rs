@@ -205,6 +205,11 @@ fn run(
     let mut engine = match super::transcription::LiveEngine::load(model, language, threads) {
         Ok(engine) => engine,
         Err(error) => {
+            crate::log::error(format!(
+                "meetings: the live transcript cannot load the model: {} ({})",
+                error.code(),
+                error
+            ));
             live.fail(error.code());
             return;
         }
@@ -212,6 +217,9 @@ fn run(
     let mut segmenter = match silero::Segmenter::new(silero::Purpose::Live) {
         Ok(segmenter) => segmenter,
         Err(error) => {
+            crate::log::error(format!(
+                "meetings: the live transcript cannot start: it needs the voice-activity model ({error})"
+            ));
             live.fail(&error);
             return;
         }
@@ -259,6 +267,7 @@ fn run(
         let utterances = match segmenter.push(&samples) {
             Ok(utterances) => utterances,
             Err(error) => {
+                crate::log::error(format!("meetings: the live transcript stopped: {error}"));
                 live.fail(&error);
                 return;
             }
@@ -267,8 +276,21 @@ fn run(
             // The model hands back the audio it accepted, padding included, so
             // the piece is exactly what was spoken; no re-slicing the file, and
             // no temporary WAV either.
+            // A decode that starts and never finishes is what a native crash in
+            // the engine looks like from here, so both ends are written.
+            crate::log::info(format!(
+                "meetings: live decode started at {} ms ({} samples)",
+                utterance.start_ms,
+                utterance.samples.len()
+            ));
+            let started = std::time::Instant::now();
             match engine.transcribe(&utterance.samples) {
                 Ok(segments) => {
+                    crate::log::info(format!(
+                        "meetings: live decode finished in {:?}, {} line(s)",
+                        started.elapsed(),
+                        segments.len()
+                    ));
                     let base = utterance.start_ms as i64;
                     let placed: Vec<Segment> = segments
                         .iter()
@@ -281,7 +303,15 @@ fn run(
                         .collect();
                     live.push(&placed, base, utterance.end_ms as i64);
                 }
-                Err(error) => live.fail(error.code()),
+                Err(error) => {
+                    // One sentence failing is not fatal: say so and keep listening.
+                    crate::log::warn(format!(
+                        "meetings: a live sentence failed to decode: {} ({})",
+                        error.code(),
+                        error
+                    ));
+                    live.fail(error.code());
+                }
             }
         }
     }

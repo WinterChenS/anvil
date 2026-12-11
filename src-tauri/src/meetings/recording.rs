@@ -351,6 +351,7 @@ fn spawn_writer(
         written: 0,
         last_block: [None, None],
         in_gap: [false, false],
+        last_heartbeat: None,
     };
     std::thread::Builder::new()
         .name("meeting-writer".to_string())
@@ -360,6 +361,8 @@ fn spawn_writer(
 
 /// The writer's state, so the loop below stays readable.
 struct Writer {
+    /// When the last heartbeat was logged.
+    last_heartbeat: Option<Instant>,
     sink: WavSink,
     mic: VecDeque<f32>,
     system: VecDeque<f32>,
@@ -473,9 +476,32 @@ impl Writer {
         (now.saturating_duration_since(origin).as_secs_f64() * f64::from(RECORD_RATE)) as u64
     }
 
+    /// Log what the recorder is holding, once a minute.
+    ///
+    /// A crash after a long recording is usually memory or a writer that fell
+    /// behind; both show up here as queue depth and backlog growing between
+    /// heartbeats. Cheap enough to leave on.
+    fn heartbeat(&mut self, now: Instant) {
+        let last = self.last_heartbeat.get_or_insert(now);
+        if now.saturating_duration_since(*last) < std::time::Duration::from_secs(60) {
+            return;
+        }
+        *last = now;
+        let buffered = self.mic.len().max(if self.dual { self.system.len() } else { 0 });
+        let lag_ms = self.target(now).saturating_sub(self.written) * 1000 / u64::from(RECORD_RATE);
+        crate::log::info(format!(
+            "meetings: recording heartbeat: written {} frames, mic queue {}, system queue {}, writer {} ms behind",
+            self.written,
+            self.mic.len(),
+            self.system.len(),
+            lag_ms
+        ));
+    }
+
     /// Write the frames that are due. `force` drains everything buffered, which
     /// is what pause and stop need so no captured audio is lost.
     fn flush(&mut self, now: Instant, force: bool) -> Result<()> {
+        self.heartbeat(now);
         if self.origin.is_none() {
             if self.mic.is_empty() && self.system.is_empty() {
                 return self.sink.seal_if_due().map(|_| ());

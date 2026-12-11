@@ -585,10 +585,11 @@ export default function MeetingDetailPage() {
           <ol className="mtg-segments">
             {transcript.segments.map((segment) => (
               <li key={segment.segmentId} className="mtg-segment-row">
-                <button
-                  type="button"
+                {/* Not a button: text has to be selectable with a drag, and
+                    browsers do not let you select inside a button. Seeking is
+                    the timestamp's job. */}
+                <div
                   className="mtg-segment"
-                  onClick={() => void control('seek', segment.startMs)}
                   onMouseUp={(event) => {
                     // A selection inside this line offers to delete it: the text
                     // goes, and the stretch of audio it covered is silenced.
@@ -608,11 +609,17 @@ export default function MeetingDetailPage() {
                       y: event.clientY,
                     })
                   }}
-                  title={formatStamp(segment.startMs)}
                 >
-                  <span className="mtg-stamp">{formatStamp(segment.startMs)}</span>
+                  <button
+                    type="button"
+                    className="mtg-stamp mtg-stamp-button"
+                    onClick={() => void control('seek', segment.startMs)}
+                    title={t('meetings.seekHere')}
+                  >
+                    {formatStamp(segment.startMs)}
+                  </button>
                   <span className="mtg-segment-text">{segment.text}</span>
-                </button>
+                </div>
                 <button
                   type="button"
                   className="mtg-row-delete"

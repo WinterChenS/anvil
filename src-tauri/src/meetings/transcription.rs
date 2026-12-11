@@ -576,6 +576,33 @@ unsafe extern "C" fn progress_trampoline(
 /// Returns the segments plus the audio length the timestamps were clamped to;
 /// the caller publishes with that length so the store's range check and the
 /// file agree.
+/// Drop the parts of a decode where the model repeats itself.
+///
+/// Whisper loops on silence — the same sentence every couple of seconds for
+/// minutes — and the loop is invisible in a long transcript until someone reads
+/// it. A meeting does not repeat a whole line verbatim more than a handful of
+/// times, so anything past that is an artefact of the decoder, not of the room.
+/// Numbering is rebuilt because rows are dropped.
+fn collapse_loops(segments: Vec<Segment>) -> Vec<Segment> {
+    const MAX_REPEATS: usize = 3;
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut out: Vec<Segment> = Vec::with_capacity(segments.len());
+    for mut segment in segments {
+        let count = seen.entry(segment.text.trim().to_string()).or_insert(0);
+        *count += 1;
+        if *count > MAX_REPEATS {
+            crate::log::warn(format!(
+                "meetings: dropped a repeated decode: {:?}",
+                segment.text
+            ));
+            continue;
+        }
+        segment.segment_id = format!("seg-{:05}", out.len() + 1);
+        out.push(segment);
+    }
+    out
+}
+
 /// An engine that stays loaded.
 ///
 /// The live pass decodes one short utterance per pause, so loading 252 MiB of
@@ -635,6 +662,7 @@ impl LiveEngine {
         params.set_print_timestamps(false);
         params.set_suppress_blank(true);
         params.set_suppress_non_speech_tokens(true);
+        params.set_no_context(true);
         match self.language.as_str() {
             "zh" => {
                 params.set_language(Some("zh"));
@@ -676,7 +704,7 @@ impl LiveEngine {
                 text,
             });
         }
-        Ok(segments)
+        Ok(collapse_loops(segments))
     }
 }
 
@@ -831,6 +859,7 @@ pub fn transcribe_with_model(
         });
     }
 
+    let mut segments = collapse_loops(segments);
     if segments.is_empty() {
         return Err(Error::conflict(
             codes::INVALID_AUDIO,
@@ -1104,6 +1133,48 @@ mod tests {
             store.verify(),
             Err(Error::Conflict { ref code, .. }) if code == codes::MODEL_INVALID
         ));
+    }
+
+    #[test]
+    fn a_line_the_model_repeats_is_dropped_after_a_few_times() {
+        let line = |index: i64, text: &str| Segment {
+            segment_id: format!("seg-{index:05}"),
+            start_ms: index * 2_000,
+            end_ms: index * 2_000 + 1_500,
+            text: text.to_string(),
+        };
+        let mut segments = Vec::new();
+        for index in 0..12 {
+            segments.push(line(index, "这句话是普通话的词。"));
+        }
+        segments.push(line(12, "这句话是普通话的词。"));
+
+        let kept = collapse_loops(segments);
+        // Three is the cap: a meeting does not repeat a whole line verbatim more
+        // than a handful of times, and the transcript was nothing but the loop.
+        assert_eq!(kept.len(), 3);
+        // Numbering is rebuilt, because rows were dropped.
+        assert_eq!(kept[0].segment_id, "seg-00001");
+        assert_eq!(kept[2].segment_id, "seg-00003");
+    }
+
+    #[test]
+    fn different_lines_of_the_same_meeting_survive() {
+        let segments = vec![
+            Segment {
+                segment_id: "seg-00001".to_string(),
+                start_ms: 0,
+                end_ms: 1_000,
+                text: "第一是会议记录的准确性。".to_string(),
+            },
+            Segment {
+                segment_id: "seg-00002".to_string(),
+                start_ms: 1_000,
+                end_ms: 2_000,
+                text: "第二是转写的延迟。".to_string(),
+            },
+        ];
+        assert_eq!(collapse_loops(segments).len(), 2);
     }
 
     /// Where the per-sentence time goes, with the engine kept loaded.

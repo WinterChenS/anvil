@@ -363,13 +363,23 @@ impl MeetingService {
         if version <= 0 {
             return;
         }
-        if super::deletions::list(&self.layout(), meeting_id)
-            .map(|ranges| ranges.is_empty())
-            .unwrap_or(true)
-        {
-            return;
+        match super::deletions::list(&self.layout(), meeting_id) {
+            Ok(ranges) if ranges.is_empty() => return,
+            Ok(_) => {}
+            Err(error) => {
+                crate::log::warn(format!(
+                    "meetings: the deletion list of {meeting_id} could not be read: {error}"
+                ));
+                return;
+            }
         }
-        let _ = self.apply_deletions(meeting_id, version);
+        if let Err(error) = self.apply_deletions(meeting_id, version) {
+            crate::log::error(format!(
+                "meetings: applying the deletions of {meeting_id} failed: {} ({})",
+                error.code(),
+                error
+            ));
+        }
     }
 
     pub fn transcript(
@@ -844,6 +854,13 @@ impl MeetingService {
         let state = Arc::clone(&self.download);
         std::thread::spawn(move || {
             let outcome = models.install(&cancel, |_, _| {});
+            if let Err(error) = &outcome {
+                crate::log::error(format!(
+                    "meetings: the transcription model could not be installed: {} ({})",
+                    error.code(),
+                    error
+                ));
+            }
             if let Ok(mut download) = state.lock() {
                 download.running = false;
                 download.cancel = None;

@@ -225,6 +225,12 @@ pub fn run(ctx: JobContext) {
             finish(&mut store, &ctx, JOB_SUCCEEDED, 100, "", header.version);
         }
         Err(error) => {
+            crate::log::error(format!(
+                "meetings: publishing the transcript of {} failed: {} ({})",
+                ctx.meeting_id,
+                error.code(),
+                error
+            ));
             finish(&mut store, &ctx, JOB_FAILED, -1, error.code(), 0);
         }
     }

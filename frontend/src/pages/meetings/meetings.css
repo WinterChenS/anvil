@@ -1857,3 +1857,24 @@
   color: var(--muted);
   opacity: 0.65;
 }
+
+/* The timestamp seeks; the text is the thing you read and select. It is not
+   inside a button, so a drag selects rather than triggering a click. */
+.mtg-stamp-button {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-align: start;
+}
+
+.mtg-stamp-button:hover {
+  color: var(--accent);
+}
+
+.mtg-segment-row .mtg-segment {
+  cursor: default;
+  padding-right: 40px;
+}
