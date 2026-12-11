@@ -481,7 +481,7 @@ fn decode_block(bytes: &[u8], channels: u16, out: &mut Vec<f32>) {
 /// One core is left for the UI: the plan requires the page to stay interactive
 /// while a meeting is transcribed, and on the 4-core reference machine a
 /// four-thread job is what makes scrolling stutter.
-fn inference_threads() -> i32 {
+pub fn inference_threads() -> i32 {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -534,6 +534,110 @@ unsafe extern "C" fn progress_trampoline(
 /// Returns the segments plus the audio length the timestamps were clamped to;
 /// the caller publishes with that length so the store's range check and the
 /// file agree.
+/// An engine that stays loaded.
+///
+/// The live pass decodes one short utterance per pause, so loading 252 MiB of
+/// weights for each of them costs far more than the decode itself — it put the
+/// transcript a minute behind the meeting even though every individual pass was
+/// quick. This keeps the context alive for the length of the recording, the way
+/// the reference implementation keeps its worker alive.
+pub struct LiveEngine {
+    context: WhisperContext,
+    language: String,
+    threads: i32,
+}
+
+impl LiveEngine {
+    pub fn load(model: &Path, language: &str, threads: i32) -> Result<Self> {
+        let mut params = WhisperContextParameters::default();
+        params.use_gpu(false);
+        let context = WhisperContext::new_with_params(&model.to_string_lossy(), params).map_err(
+            |error| {
+                Error::conflict(
+                    codes::MODEL_INVALID,
+                    format!("the Whisper model could not be loaded: {error}"),
+                )
+            },
+        )?;
+        Ok(Self {
+            context,
+            language: language.to_string(),
+            threads,
+        })
+    }
+
+    /// Decode one utterance, already 16 kHz mono and already known to contain
+    /// speech — the VAD decided that before calling.
+    pub fn transcribe(&mut self, samples: &[f32]) -> Result<Vec<Segment>> {
+        if samples.is_empty() {
+            return Ok(Vec::new());
+        }
+        let audio_ms = (samples.len() as i64) * 1000 / i64::from(SAMPLE_RATE);
+        let mut state = self.context.create_state().map_err(|error| {
+            Error::conflict(
+                codes::MODEL_INVALID,
+                format!("the Whisper state could not be created: {error}"),
+            )
+        })?;
+
+        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        params.set_translate(false);
+        params.set_n_threads(if self.threads > 0 {
+            self.threads
+        } else {
+            inference_threads()
+        });
+        params.set_print_special(false);
+        params.set_print_progress(false);
+        params.set_print_realtime(false);
+        params.set_print_timestamps(false);
+        params.set_suppress_blank(true);
+        params.set_suppress_non_speech_tokens(true);
+        match self.language.as_str() {
+            "zh" => {
+                params.set_language(Some("zh"));
+                params.set_initial_prompt("以下是普通话的句子，用简体中文书写。");
+            }
+            "en" => params.set_language(Some("en")),
+            _ => params.set_language(None),
+        }
+
+        state.full(params, samples).map_err(|error| {
+            Error::conflict(
+                codes::INVALID_AUDIO,
+                format!("Whisper failed on this audio: {error}"),
+            )
+        })?;
+
+        let count = state.full_n_segments().map_err(|error| {
+            Error::conflict(codes::INVALID_AUDIO, format!("segment count: {error}"))
+        })?;
+        let mut segments = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let text = state
+                .full_get_segment_text(index)
+                .map_err(|error| {
+                    Error::conflict(codes::INVALID_AUDIO, format!("segment {index}: {error}"))
+                })?
+                .trim()
+                .to_string();
+            if text.is_empty() {
+                continue;
+            }
+            let start = state.full_get_segment_t0(index).unwrap_or(0) * 10;
+            let end = state.full_get_segment_t1(index).unwrap_or(0) * 10;
+            let (start, end) = clamp_span(start, end, audio_ms);
+            segments.push(Segment {
+                segment_id: format!("seg-{:05}", segments.len() + 1),
+                start_ms: start,
+                end_ms: end,
+                text,
+            });
+        }
+        Ok(segments)
+    }
+}
+
 pub fn transcribe_with_model(
     model: &Path,
     audio: &Path,

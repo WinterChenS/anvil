@@ -56,3 +56,6 @@ Thumbs.db
 
 # Staged for packaging, never committed: the Whisper weights.
 vendor/models/
+
+# Staged for packaging: ONNX Runtime for the VAD.
+vendor/onnxruntime/

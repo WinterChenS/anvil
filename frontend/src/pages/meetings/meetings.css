@@ -1640,3 +1640,13 @@
   width: 40%;
   animation: mtg-importing 1.1s var(--ease-standard) infinite;
 }
+
+/* The live pass runs on the same machine as the meeting; when it falls behind,
+   the page says so instead of leaving text that stops mid-sentence. */
+.mtg-live-note {
+  flex-basis: 100%;
+  margin: 0;
+  padding: 4px 0 0;
+  font-size: var(--text-xs-plus);
+  color: var(--warn);
+}

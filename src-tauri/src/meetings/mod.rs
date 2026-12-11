@@ -32,6 +32,7 @@ pub mod recording;
 pub mod service;
 pub mod store;
 pub mod transcription;
+pub mod silero;
 pub mod vad;
 pub mod wav;
 

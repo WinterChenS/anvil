@@ -63,6 +63,7 @@ export default function RecordPage() {
   const [transcript, setTranscript] = useState<TranscriptView | null>(null)
   const [panel, setPanel] = useState(false)
   const [live, setLive] = useState<LiveLine[]>([])
+  const [liveNote, setLiveNote] = useState<string | null>(null)
   const level = useRef(0)
 
   useEffect(() => {
@@ -157,7 +158,11 @@ export default function RecordPage() {
     const pull = async () => {
       try {
         const view = await meetingLiveTranscript()
-        if (!stopped) setLive(view.lines)
+        if (stopped) return
+        setLive(view.lines)
+        // The host knows when the pass is behind or stopped working; saying so is
+        // better than a transcript that silently ends mid-sentence.
+        setLiveNote(view.error ? errorText(t, view.error) : view.lagging ? t('meetings.liveLagging') : null)
       } catch {
         // A pass that fails is already reported by the host as a warning.
       }
@@ -236,6 +241,11 @@ export default function RecordPage() {
             <h2 id="mtg-live-title">{t('meetings.transcript')}</h2>
             <p>{t('meetings.transcriptByTime')}</p>
           </div>
+          {liveNote && (
+            <p className="mtg-live-note" role="status">
+              {liveNote}
+            </p>
+          )}
           <div className="mtg-stage-meta">
             <span className="mtg-stage-status" role="status">
               {active

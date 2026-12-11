@@ -4,7 +4,8 @@
     "resources": {
       "../frontend/dist/": "frontend/dist/",
       "bundle-runtime/pi/": "runtime/pi/",
-      "../vendor/models/ggml-small-q8_0.bin": "models/ggml-small-q8_0.bin"
+      "../vendor/models/ggml-small-q8_0.bin": "models/ggml-small-q8_0.bin",
+      "../vendor/onnxruntime/lib/onnxruntime.dll": "onnxruntime.dll"
     },
     "windows": {
       "nsis": {

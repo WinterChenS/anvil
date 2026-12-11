@@ -63,6 +63,23 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     // install directory, next to the executable; a build for a platform that
     // puts it elsewhere simply finds nothing here and falls back to the
     // download, which is the behaviour every build had before this.
+    // The VAD runs on ONNX Runtime, which is a DLL rather than a linked
+    // library. It ships beside the executable; without it the live transcript
+    // reports why it cannot start rather than taking the app down with it.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let dll = dir.join("onnxruntime.dll");
+            if dll.exists() {
+                if let Err(error) = ort::init_from(dll.to_string_lossy().into_owned())
+                    .with_telemetry(false)
+                    .commit()
+                {
+                    eprintln!("onnxruntime: {error}");
+                }
+            }
+        }
+    }
+
     let bundled_model = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("models").join("ggml-small-q8_0.bin")))

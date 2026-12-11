@@ -10,10 +10,14 @@
 //!
 //! Three decisions worth knowing:
 //!
-//! * **Windows, not streaming.** whisper.cpp has no incremental mode that keeps
-//!   its context across calls, so a "live" transcript is really a series of
-//!   short passes. 20 seconds is long enough for the model to see a full
-//!   sentence and short enough that the lag stays tolerable.
+//! * **Speech, not the clock.** whisper.cpp has no incremental mode that keeps
+//!   its context across calls, so a "live" transcript is a series of passes over
+//!   finished utterances. Cutting on a fixed window means the text for a
+//!   sentence that ended at second 3 waits until second 20 — so the cut is on
+//!   silence, decided by Silero VAD with the reference implementation's engine
+//!   and thresholds: a segment closes when the speaker pauses, and only then is
+//!   it sent. A sentence is in the transcript a second or two after it is
+//!   spoken, instead of up to a window later.
 //! * **Best effort.** A pass that fails, or that the user's CPU cannot keep up
 //!   with, must never affect the recording or the final transcript. Every error
 //!   is swallowed into `last_error`.
@@ -29,13 +33,21 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 
 use super::capture::RECORD_RATE;
+use super::silero;
 use super::layout::{MeetingLayout, probe_wav};
 use super::model::Segment;
 use super::wav::HEADER_BYTES;
 
-/// Audio per pass. Long enough for a sentence, short enough to stay behind the
-/// meeting by less than a minute on the reference CPU.
-pub const WINDOW_MS: u64 = 20_000;
+/// The end of the file is not trusted: the last moments may be the start of a
+/// word whose tail has not been written yet, and the VAD has to see the pause
+/// that closes a sentence in any case.
+const TAIL_MS: u64 = 700;
+
+/// How far the text may fall behind the audio before the page says so.
+const LAG_MS: u64 = 12_000;
+
+/// Never read more than this in one go; the buffer is a tail, not the file.
+const MAX_READ_MS: u64 = 25_000;
 
 /// Lines the ring keeps. The floating window shows the last two.
 const RING: usize = 8;
@@ -96,6 +108,17 @@ impl Live {
             }
             view.covered_ms = covered_ms;
             view.error = None;
+        }
+    }
+
+    #[must_use]
+    pub fn covered_ms(&self) -> i64 {
+        self.view.lock().map(|view| view.covered_ms).unwrap_or(0)
+    }
+
+    fn set_lagging(&self, lagging: bool) {
+        if let Ok(mut view) = self.view.lock() {
+            view.lagging = lagging;
         }
     }
 
@@ -161,7 +184,8 @@ impl Drop for Pass {
     }
 }
 
-/// The loop: wait for the writer to add a window, transcribe it, append.
+/// The loop: read what the recorder has written, let the VAD close sentences,
+/// send each finished one to the engine, append the text.
 fn run(
     layout: &MeetingLayout,
     meeting_id: &str,
@@ -172,7 +196,29 @@ fn run(
     let Ok(partial) = layout.partial_audio(meeting_id) else {
         return;
     };
-    let window = (WINDOW_MS * u64::from(RECORD_RATE) / 1000) as usize;
+    // Loaded once for the whole recording: reloading the weights per sentence
+    // costs more than the decode and puts the text a minute behind the meeting.
+    // The same thread count the final pass uses: one step short of the core
+    // count, so the page stays interactive. A single thread falls behind a
+    // conversation within a minute.
+    let threads = super::transcription::inference_threads();
+    let mut engine = match super::transcription::LiveEngine::load(model, language, threads) {
+        Ok(engine) => engine,
+        Err(error) => {
+            live.fail(error.code());
+            return;
+        }
+    };
+    let mut segmenter = match silero::Segmenter::new(silero::Purpose::Live) {
+        Ok(segmenter) => segmenter,
+        Err(error) => {
+            live.fail(&error);
+            return;
+        }
+    };
+    // Audio is fed in order and nothing is skipped, so the session's own clock is
+    // the meeting's clock: the VAD reports positions that need no correction.
+    let mut fed_ms: u64 = 0;
 
     loop {
         if live.stop.load(Ordering::Relaxed) {
@@ -189,45 +235,54 @@ fn run(
         if probe.duration_ms <= 0 {
             continue;
         }
-        // How many mono frames have been transcribed already. The pass never
-        // rewrites a window: overlapping windows would duplicate sentences.
-        let covered = live.snapshot().covered_ms.max(0) as u64;
-        let available = (probe.duration_ms as u64).saturating_sub(covered);
-        if available < WINDOW_MS {
+        let available = probe.duration_ms as u64;
+        if available <= fed_ms + TAIL_MS {
             continue;
         }
 
-        let start_ms = covered;
-        let span = match slice(partial.as_path(), start_ms, WINDOW_MS) {
-            Ok(samples) if samples.len() >= window / 2 => samples,
-            Ok(_) => continue,
+        let want = (available - fed_ms).min(MAX_READ_MS);
+        let samples = match slice(partial.as_path(), fed_ms, want) {
+            Ok(samples) => samples,
             Err(error) => {
-                live.fail(&error);
+                live.fail(error);
                 continue;
             }
         };
+        if samples.is_empty() {
+            continue;
+        }
+        fed_ms += (samples.len() as u64 * 1000) / u64::from(RECORD_RATE);
+        // More than a handful of seconds of audio waiting is a backlog worth
+        // admitting: on a slow machine the text trails the speaker.
+        live.set_lagging(fed_ms.saturating_sub(live.covered_ms().max(0) as u64) > LAG_MS);
 
-        match write_window(layout, meeting_id, covered, &span) {
-            Ok(path) => {
-                let outcome = super::transcription::transcribe_with_model(
-                    model,
-                    &path,
-                    language,
-                    Arc::new(AtomicBool::new(false)),
-                    |_| {},
-                    // One worker for the live pass: the machine is also running
-                    // the meeting and the rest of Anvil.
-                    1,
-                );
-                let _ = std::fs::remove_file(&path);
-                match outcome {
-                    Ok((segments, audio_ms)) => {
-                        live.push(&segments, start_ms as i64, (start_ms + audio_ms as u64) as i64);
-                    }
-                    Err(error) => live.fail(error.code()),
-                }
+        let utterances = match segmenter.push(&samples) {
+            Ok(utterances) => utterances,
+            Err(error) => {
+                live.fail(&error);
+                return;
             }
-            Err(error) => live.fail(&error),
+        };
+        for utterance in utterances {
+            // The model hands back the audio it accepted, padding included, so
+            // the piece is exactly what was spoken; no re-slicing the file, and
+            // no temporary WAV either.
+            match engine.transcribe(&utterance.samples) {
+                Ok(segments) => {
+                    let base = utterance.start_ms as i64;
+                    let placed: Vec<Segment> = segments
+                        .iter()
+                        .map(|segment| Segment {
+                            // One utterance is one line: the engine's timestamps
+                            // are relative to the piece, not to the meeting.
+                            start_ms: 0,
+                            ..segment.clone()
+                        })
+                        .collect();
+                    live.push(&placed, base, utterance.end_ms as i64);
+                }
+                Err(error) => live.fail(error.code()),
+            }
         }
     }
 }
@@ -262,23 +317,6 @@ fn slice(path: &Path, start_ms: u64, ms: u64) -> Result<Vec<f32>, &'static str> 
             (left + right).clamp(-1.0, 1.0)
         })
         .collect())
-}
-
-/// Write one slice as a mono 16 kHz WAV the engine accepts.
-fn write_window(
-    layout: &MeetingLayout,
-    meeting_id: &str,
-    start_ms: u64,
-    samples: &[f32],
-) -> Result<PathBuf, &'static str> {
-    let dir = layout.item_dir(meeting_id).map_err(|_| "storage_unavailable")?;
-    let path = dir.join(format!("live-{start_ms}.wav"));
-    let mut sink = super::wav::WavSink::create(&path, 1, RECORD_RATE)
-        .map_err(|_| "storage_unavailable")?;
-    let pcm: Vec<i16> = samples.iter().copied().map(super::wav::to_pcm).collect();
-    sink.write(&pcm).map_err(|_| "storage_unavailable")?;
-    sink.finish().map_err(|_| "storage_unavailable")?;
-    Ok(path)
 }
 
 #[cfg(test)]

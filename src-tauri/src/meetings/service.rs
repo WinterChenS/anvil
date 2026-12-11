@@ -789,17 +789,22 @@ impl MeetingService {
                         .map(|value| value != "false")
                         .unwrap_or(true)
                 };
-                if preview && model.status().installed {
-                    let language = language::resolve(
-                        &language::DEFAULT.to_string(),
-                        &language::system_locale(),
-                    );
-                    inner.live = Some(super::live::Pass::start(
-                        self.layout(),
-                        &id,
-                        model.path(),
-                        language,
-                    ));
+                // The weights may be the bundled copy rather than a download, so
+                // the pass is given the path that resolves, not the download
+                // location it would never find on a fresh install.
+                if preview {
+                    if let Some(weights) = model.resolved() {
+                        let language = language::resolve(
+                            &language::DEFAULT.to_string(),
+                            &language::system_locale(),
+                        );
+                        inner.live = Some(super::live::Pass::start(
+                            self.layout(),
+                            &id,
+                            weights,
+                            language,
+                        ));
+                    }
                 }
                 Ok(snapshot)
             }

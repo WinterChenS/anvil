@@ -22,3 +22,13 @@
 [build]
 target-dir = "D:/anvil-target"
 jobs = 2
+
+# `ort-sys` has no prebuilt package for windows-gnu: point it at the import
+# library `scripts/stage-onnxruntime.sh` generates, and let the DLL be loaded at
+# run time from the resource directory instead of linked in.
+[env]
+ORT_STRATEGY = "system"
+ORT_LIB_LOCATION = { value = "vendor/onnxruntime/lib", relative = true }
+# Tests and `cargo run` load the runtime from the staged copy; the packaged app
+# points `ort` at the DLL beside the executable instead (desktop.rs).
+ORT_DYLIB_PATH = { value = "vendor/onnxruntime/lib/onnxruntime.dll", relative = true }
