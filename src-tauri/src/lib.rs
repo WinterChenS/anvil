@@ -32,6 +32,7 @@ pub mod browser;
 pub mod bridge;
 pub mod bundled;
 pub mod connectors;
+pub mod crash;
 pub mod desktop;
 pub mod extensions;
 pub mod host;

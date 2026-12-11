@@ -23,12 +23,18 @@
 target-dir = "D:/anvil-target"
 jobs = 2
 
-# `ort-sys` has no prebuilt package for windows-gnu: point it at the import
-# library `scripts/stage-onnxruntime.sh` generates, and let the DLL be loaded at
-# run time from the resource directory instead of linked in.
-[env]
-ORT_STRATEGY = "system"
-ORT_LIB_LOCATION = { value = "vendor/onnxruntime/lib", relative = true }
-# Tests and `cargo run` load the runtime from the staged copy; the packaged app
-# points `ort` at the DLL beside the executable instead (desktop.rs).
-ORT_DYLIB_PATH = { value = "vendor/onnxruntime/lib/onnxruntime.dll", relative = true }
+# The ONNX Runtime variables are deliberately NOT here: `[env]` is global, and
+# exporting a Windows DLL path to a Linux or macOS build would break it. They are
+# set by `scripts/env-whisper.sh`, which is the windows-gnu build environment,
+# and by `scripts/env-rs.ps1` for the packaged build. Without them `ort-sys`
+# falls back to its own download, so a macOS or Linux build still compiles.
+
+# Link the GNU C++ runtime into the binary instead of importing it.
+#
+# whisper.cpp is C++ and its `std::ifstream` was resolving against whatever
+# `libstdc++-6.dll` Windows found first — on the machines that crashed, Git for
+# Windows' copy, built by a different GCC. Constructor vtables from two GCC
+# versions do not match, and the failure is an access violation exactly when the
+# model file is opened. Statically linking removes the question.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-arg=-static-libgcc", "-C", "link-arg=-static-libstdc++"]

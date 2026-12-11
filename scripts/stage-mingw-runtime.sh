@@ -12,6 +12,17 @@
 # adds them to the bundle.
 set -euo pipefail
 
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) ;;
+  *)
+    # Windows packaging only. Other platforms build the same code: the live
+    # transcript simply reports that the voice-activity runtime is missing and
+    # the rest of the app — recording, transcription, notes — is unaffected.
+    echo "$0: $(basename "$0") stages a Windows DLL; nothing to do on $(uname -s)" >&2
+    exit 0
+    ;;
+esac
+
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 mingw="${MINGW_ROOT:-/d/tools/mingw64}"
 out="$here/src-tauri/bundle-runtime/mingw"

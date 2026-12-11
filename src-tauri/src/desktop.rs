@@ -272,6 +272,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 std::env::consts::OS,
                 std::env::consts::ARCH
             ));
+            // Native faults have no panic; this is the only place they can be
+            // written down before the process goes.
+            crate::crash::install();
+            crate::crash::log_runtime_dlls();
             let panic_log = log.clone();
             std::panic::set_hook(Box::new(move |info| {
                 let where_ = info

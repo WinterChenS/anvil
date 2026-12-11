@@ -27,6 +27,15 @@ if [[ -z "${MINGW_ROOT:-}" ]]; then
   MINGW_ROOT="$(cd "$(dirname "$gxx")/.." && pwd)"
 fi
 
+# ONNX Runtime for the voice-activity model. `ort-sys` has no prebuilt package
+# for windows-gnu, so it is told to use the import library the staging script
+# generates, and the DLL is loaded at run time. These are set here rather than in
+# `.cargo/config.toml` because that file is read by every target: a Windows DLL
+# path must not leak into a Linux or macOS build.
+export ORT_STRATEGY="${ORT_STRATEGY:-system}"
+export ORT_LIB_LOCATION="${ORT_LIB_LOCATION:-$PWD/vendor/onnxruntime/lib}"
+export ORT_DYLIB_PATH="${ORT_DYLIB_PATH:-$PWD/vendor/onnxruntime/lib/onnxruntime.dll}"
+
 if [[ -z "${LIBCLANG_PATH:-}" ]]; then
   LIBCLANG_PATH="$(python -c "import clang, os; print(os.path.join(os.path.dirname(clang.__file__), 'native'))" 2>/dev/null || true)"
 fi

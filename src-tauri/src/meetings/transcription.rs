@@ -1135,6 +1135,34 @@ mod tests {
         ));
     }
 
+    /// Where the live pass runs is a plain 2 MiB thread; whisper's decode is the
+    /// only thing on it that recurses. This reproduces the two stack sizes so we
+    /// can see which one survives.
+    #[test]
+    #[ignore = "needs ANVIL_WHISPER_MODEL and ANVIL_WHISPER_WAV"]
+    fn decoding_on_a_small_stack() {
+        let model = std::env::var("ANVIL_WHISPER_MODEL").expect("ANVIL_WHISPER_MODEL");
+        let wav = std::env::var("ANVIL_WHISPER_WAV").expect("ANVIL_WHISPER_WAV");
+        let samples = read_audio(Path::new(&wav)).expect("audio");
+        for size_mb in [2_u64, 32] {
+            let copy = samples.clone();
+            let model = model.clone();
+            let handle = std::thread::Builder::new()
+                .stack_size(size_mb as usize * 1024 * 1024)
+                .spawn(move || {
+                    let mut engine =
+                        LiveEngine::load(Path::new(&model), "zh", inference_threads()).expect("load");
+                    engine.transcribe(&copy).map(|segments| segments.len())
+                })
+                .expect("spawn");
+            match handle.join() {
+                Ok(Ok(lines)) => println!("stack {size_mb} MiB: {lines} line(s)"),
+                Ok(Err(error)) => println!("stack {size_mb} MiB: error {}", error.code()),
+                Err(_) => println!("stack {size_mb} MiB: the thread did not survive"),
+            }
+        }
+    }
+
     #[test]
     fn a_line_the_model_repeats_is_dropped_after_a_few_times() {
         let line = |index: i64, text: &str| Segment {

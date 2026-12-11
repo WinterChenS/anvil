@@ -373,6 +373,49 @@ fn slice(path: &Path, start_ms: u64, ms: u64) -> Result<Vec<f32>, &'static str> 
 }
 
 #[cfg(test)]
+mod probe {
+    //! The live thread's exact order, as a test: VAD session first, then the
+    //! decoder, then audio through both. If this dies, the app's crash is here
+    //! and not in the UI.
+
+    use super::*;
+
+    #[test]
+    #[ignore = "needs ANVIL_WHISPER_MODEL and ANVIL_WHISPER_WAV"]
+    fn a_vad_session_and_a_decoder_in_one_thread() {
+        let model = std::env::var("ANVIL_WHISPER_MODEL").expect("ANVIL_WHISPER_MODEL");
+        let wav = std::env::var("ANVIL_WHISPER_WAV").expect("ANVIL_WHISPER_WAV");
+        let samples = super::super::transcription::read_audio(Path::new(&wav)).expect("audio");
+
+        let mut segmenter = silero::Segmenter::new(silero::Purpose::Live).expect("vad");
+        println!("vad: up");
+
+        let mut engine =
+            super::super::transcription::LiveEngine::load(Path::new(&model), "zh", 2).expect("load");
+        println!("whisper: up");
+
+        // Audio through the VAD first, the way the loop does it.
+        let mut utterances = Vec::new();
+        for block in samples.chunks(16_000) {
+            match segmenter.push(block) {
+                Ok(found) => utterances.extend(found),
+                Err(error) => println!("vad: {error}"),
+            }
+        }
+        println!("vad: {} utterance(s)", utterances.len());
+
+        for utterance in utterances.iter().take(3) {
+            println!("decode: {} samples", utterance.samples.len());
+            match engine.transcribe(&utterance.samples) {
+                Ok(segments) => println!("decode: {} line(s)", segments.len()),
+                Err(error) => println!("decode: error {}", error.code()),
+            }
+        }
+        println!("survived");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::meetings::model;
