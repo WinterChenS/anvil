@@ -45,6 +45,13 @@ pub struct Levels {
     pub revision: u64,
 }
 
+/// A title nobody chose. The page writes this when the user left the name blank,
+/// and the notes are allowed to replace it.
+fn unnamed(title: &str) -> bool {
+    let trimmed = title.trim();
+    trimmed.is_empty() || trimmed == "未命名" || trimmed == "Untitled"
+}
+
 /// Whether the floating recorder stays on screen when the app is in front.
 const OVERLAY_KEY: &str = "overlay.pinned";
 
@@ -115,8 +122,9 @@ pub struct OverlayView {
     /// Empty when nothing is being recorded.
     pub recording_id: String,
     pub state: String,
-    /// `left`, `right`, or `null` when the card is free.
-    pub edge: Option<String>,
+    /// Folded into the square. Filled in by the command, which can see the
+    /// window; the recorder itself does not know what shape it is drawn in.
+    pub collapsed: bool,
 }
 
 /// One published transcript, for the detail page.
@@ -502,8 +510,8 @@ impl MeetingService {
             pinned,
             recording_id,
             state,
-            // Filled in by the command, which can see the window's dock state.
-            edge: None,
+            // Filled in by the command, which can see the window's shape.
+            collapsed: false,
         })
     }
 
@@ -516,6 +524,77 @@ impl MeetingService {
             store.set_setting(OVERLAY_KEY, if pinned { "true" } else { "false" })?;
         }
         self.overlay()
+    }
+
+    /// Files this meeting produced: the notes the agent wrote, and any image it
+    /// exported beside them.
+    pub fn artifacts(&self, meeting_id: &str) -> Result<Vec<super::artifacts::Artifact>> {
+        {
+            let mut inner = self.lock()?;
+            let store = self.open(&mut inner)?;
+            // The row must exist, so a stale id reports not-found instead of
+            // returning an empty list that looks like "no notes yet".
+            store.meeting(meeting_id)?;
+        }
+        super::artifacts::list(&self.layout(), meeting_id)
+    }
+
+    /// One artifact by name, resolved inside this meeting's notes folder.
+    pub fn artifact_path(&self, meeting_id: &str, name: &str) -> Result<PathBuf> {
+        super::artifacts::resolve(&self.layout(), meeting_id, name)
+    }
+
+    /// Take the meeting's name from the notes it produced.
+    ///
+    /// Only when the user left it unnamed: a name someone typed is never
+    /// replaced by one a model chose.
+    pub fn adopt_title(&self, meeting_id: &str) -> Result<Option<String>> {
+        let current = {
+            let mut inner = self.lock()?;
+            let store = self.open(&mut inner)?;
+            store.meeting(meeting_id)?.title
+        };
+        if !unnamed(&current) {
+            return Ok(None);
+        }
+        let notes = super::artifacts::list(&self.layout(), meeting_id)?;
+        for artifact in notes.iter().filter(|artifact| artifact.kind == "html") {
+            let path = super::artifacts::resolve(&self.layout(), meeting_id, &artifact.name)?;
+            let Some(title) = super::artifacts::html_title(&path) else {
+                continue;
+            };
+            return self.rename(meeting_id, &title).map(|meeting| Some(meeting.title));
+        }
+        Ok(None)
+    }
+
+    /// Whether this meeting asked for an automatic summary when it ended.
+    ///
+    /// Stored per meeting rather than per session: the page that stops the
+    /// recording may be gone by the time the transcript lands, and the choice
+    /// has to outlive it.
+    pub fn summary_requested(&self, meeting_id: &str) -> Result<bool> {
+        let mut inner = self.lock()?;
+        let store = self.open(&mut inner)?;
+        Ok(store
+            .setting(&format!("summary.{meeting_id}"))?
+            .map(|value| value == "true")
+            .unwrap_or(false))
+    }
+
+    pub fn set_summary_requested(&self, meeting_id: &str, requested: bool) -> Result<bool> {
+        {
+            let mut inner = self.lock()?;
+            let store = self.open(&mut inner)?;
+            // The row must exist: a stale id would otherwise store a preference
+            // for a meeting that was deleted.
+            store.meeting(meeting_id)?;
+            store.set_setting(
+                &format!("summary.{meeting_id}"),
+                if requested { "true" } else { "false" },
+            )?;
+        }
+        self.summary_requested(meeting_id)
     }
 
     /// Whether the rolling preview runs while recording. On unless turned off.

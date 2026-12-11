@@ -17,19 +17,23 @@ import {
   type CSSProperties,
   type MutableRefObject,
 } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { useI18n } from '../../i18n/LanguageProvider'
 import Icon from '../../shell/Icon'
 import {
   errorCode,
   formatDuration,
+  renameMeeting,
   formatStamp,
   hasMeetingHost,
   languageSetting,
   meetingCapabilities,
   meetingDevices,
   meetingDetail,
+  meetingInstallSkill,
   meetingLevels,
+  meetingPrepareChat,
+  setSummaryRequested,
   meetingLiveTranscript,
   meetingTranscript,
   showMeetingOverlay,
@@ -40,8 +44,19 @@ import {
   type TranscriptView,
 } from '../../meetings/client'
 import { useRecording } from '../../meetings/RecordingProvider'
+import { parkHandoff } from '../../meetings/handoff'
 import { errorText } from './MeetingsPage'
 import './meetings.css'
+
+/** Time of day, to the second: what the header shows while a meeting runs. */
+function clockOf(epochMs: number): string {
+  const at = new Date(epochMs)
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}`
+}
+
+/** The placeholder a blank name becomes, so the agent knows to choose one. */
+const UNTITLED = '未命名'
 
 /** Which source a recording takes. */
 type Mode = 'dual' | 'mic'
@@ -49,6 +64,7 @@ type Mode = 'dual' | 'mic'
 export default function RecordPage() {
   const { t } = useI18n()
   const host = hasMeetingHost()
+  const navigate = useNavigate()
   const recording = useRecording()
 
   const [mode, setMode] = useState<Mode>('dual')
@@ -64,6 +80,19 @@ export default function RecordPage() {
   const [panel, setPanel] = useState(false)
   const [live, setLive] = useState<LiveLine[]>([])
   const [liveNote, setLiveNote] = useState<string | null>(null)
+  const [askSummary, setAskSummary] = useState(false)
+  // Wall clock for the header: the reader wants to know what time it is, not how
+  // long the counter has been running. Elapsed time still drives everything
+  // else, and the transcript keeps its own timestamps.
+  const [startedAt, setStartedAt] = useState<number | null>(null)
+  const [saveTitle, setSaveTitle] = useState('')
+  // Set once the reader asked for notes at the end of the meeting; the handoff
+  // happens when the transcript lands, which is long after this page's stop.
+  const [wantsSummary, setWantsSummary] = useState('')
+  // Set when the reader left the name blank: the prompt then asks the agent to
+  // choose one, instead of the notes being filed under a placeholder.
+  const [namedByAgent, setNamedByAgent] = useState(false)
+  const handedOff = useRef('')
   const level = useRef(0)
 
   useEffect(() => {
@@ -129,6 +158,7 @@ export default function RecordPage() {
 
   const begin = async () => {
     setFailure(null)
+    setStartedAt(Date.now())
     setFinished(null)
     setTranscript(null)
     const now = new Date()
@@ -144,10 +174,61 @@ export default function RecordPage() {
     if (!started) return
   }
 
-  const stop = async () => {
+  // Stopping asks one question first: a summary is a separate job on the same
+  // machine, and it should be the reader's choice rather than a surprise.
+  const stop = async (summary: boolean) => {
+    setAskSummary(false)
     const meeting = await recording.stop()
-    if (meeting) setFinished({ meeting, activeJob: null, transcriptVersions: [] })
+    if (!meeting) return
+    setFinished({ meeting, activeJob: null, transcriptVersions: [] })
+    // A name is optional. Blank is not "no title" but "you name it": the marker
+    // tells the agent to read the meeting and choose one, and the host adopts
+    // whatever it wrote into the notes.
+    const wanted = saveTitle.trim()
+    const title = wanted === '' ? UNTITLED : wanted
+    if (title !== meeting.title) {
+      await renameMeeting(meeting.id, title).catch(() => {})
+      setFinished({ meeting: { ...meeting, title }, activeJob: null, transcriptVersions: [] })
+      setWantsSummary(summary ? meeting.id : '')
+      setNamedByAgent(wanted === '')
+    }
+    if (summary) {
+      setWantsSummary(meeting.id)
+      // Stored on the host so the choice survives leaving this page: the
+      // transcript may land minutes after the recording ended.
+      await setSummaryRequested(meeting.id, true).catch(() => {})
+    }
   }
+
+  // The turn is sent for the reader when the transcript they asked to be
+  // summarised actually exists — the same handoff the 交给 Agent button makes,
+  // minus the second press.
+  useEffect(() => {
+    if (!wantsSummary || handedOff.current === wantsSummary) return
+    if (finished?.meeting.id !== wantsSummary) return
+    const version = finished?.meeting.activeTranscriptVersion ?? 0
+    if (version <= 0) return
+    handedOff.current = wantsSummary
+    void (async () => {
+      try {
+        await meetingInstallSkill()
+        const prepared = await meetingPrepareChat(wantsSummary, version)
+        parkHandoff({
+          meetingId: wantsSummary,
+          title: prepared.title,
+          version: prepared.version,
+          path: prepared.path,
+          prompt: namedByAgent
+            ? `${prepared.prompt}\n\n这场会议还没有名字。请根据内容给它起一个不超过 15 个字的名字，写在纪要第一行的 <title>…</title> 里。`
+            : prepared.prompt,
+          auto: true,
+        })
+        navigate('/chat?meetingHandoff=1')
+      } catch (error) {
+        setFailure(errorCode(error))
+      }
+    })()
+  }, [finished, namedByAgent, navigate, wantsSummary])
 
   // The rolling transcript is what makes the card live: the host transcribes
   // the sealed part of the file every twenty seconds, and the page asks for
@@ -255,9 +336,11 @@ export default function RecordPage() {
                   ? t('meetings.job.running')
                   : t('meetings.tstate.idle')}
             </span>
-            <span className="mtg-clock" aria-live="off">
+            <span className="mtg-clock" aria-live="off" title={t('meetings.clockHint')}>
               <Icon name="clock" size={14} />
-              {formatDuration(active ? recording.snapshot.activeMs : (finished?.meeting.durationMs ?? 0))}
+              {active && startedAt !== null
+                ? clockOf(startedAt + recording.snapshot.activeMs)
+                : formatDuration(finished?.meeting.durationMs ?? 0)}
             </span>
           </div>
         </header>
@@ -468,7 +551,7 @@ export default function RecordPage() {
               <button
                 type="button"
                 className="mtg-btn mtg-btn-danger mtg-btn-pill"
-                onClick={() => void stop()}
+                onClick={() => setAskSummary(true)}
                 disabled={recording.busy}
               >
                 <Icon name="stop" size={14} />
@@ -478,6 +561,53 @@ export default function RecordPage() {
           </div>
         </footer>
       </section>
+
+      {askSummary && (
+        <div className="mtg-backdrop">
+          <div
+            className="mtg-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="mtg-summary-title"
+            aria-describedby="mtg-summary-body"
+          >
+            <h2 id="mtg-summary-title" className="mtg-dialog-head">
+              {t('meetings.summary.title')}
+            </h2>
+            <p id="mtg-summary-body" className="mtg-dialog-body">
+              {t('meetings.summary.body')}
+            </p>
+            <label className="mtg-dialog-field" htmlFor="mtg-save-title">
+              <span>{t('meetings.summary.name')}</span>
+              <input
+                id="mtg-save-title"
+                type="text"
+                value={saveTitle}
+                onChange={(event) => setSaveTitle(event.target.value)}
+                placeholder={t('meetings.summary.namePlaceholder')}
+                maxLength={80}
+              />
+            </label>
+            <div className="mtg-dialog-actions">
+              <button
+                type="button"
+                className="mtg-btn"
+                onClick={() => void stop(false)}
+                autoFocus
+              >
+                {t('meetings.summary.skip')}
+              </button>
+              <button
+                type="button"
+                className="mtg-btn mtg-btn-primary"
+                onClick={() => void stop(true)}
+              >
+                {t('meetings.summary.confirm')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <p className="mtg-footnote">
         <Icon name="shield" size={15} />

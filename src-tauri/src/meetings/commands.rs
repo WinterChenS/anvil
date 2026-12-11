@@ -215,6 +215,116 @@ pub fn meeting_exit_choice(
     }
 }
 
+/// Files this meeting produced: the notes and whatever was exported beside them.
+#[tauri::command]
+pub fn meeting_artifacts(
+    service: State<'_, MeetingService>,
+    meeting_id: String,
+) -> Result<Vec<super::artifacts::Artifact>, WireError> {
+    service.artifacts(&meeting_id).map_err(WireError::from)
+}
+
+/// Take the meeting's name from its notes, when the user left it unnamed.
+#[tauri::command]
+pub fn meeting_adopt_title(
+    service: State<'_, MeetingService>,
+    meeting_id: String,
+) -> Result<Option<String>, WireError> {
+    service.adopt_title(&meeting_id).map_err(WireError::from)
+}
+
+/// Open one artifact in the reader's own application.
+#[tauri::command]
+pub fn meeting_open_artifact(
+    service: State<'_, MeetingService>,
+    meeting_id: String,
+    name: String,
+) -> Result<(), WireError> {
+    let path = service
+        .artifact_path(&meeting_id, &name)
+        .map_err(WireError::from)?;
+    open_with_os(&path).map_err(|message| WireError::new(super::model::codes::STORAGE_UNAVAILABLE, message))
+}
+
+/// The text of one artifact, so the page can show it without a second window.
+///
+/// Capped: a preview is a convenience, and a file the agent wrote should not be
+/// able to hand the webview a hundred megabytes.
+#[tauri::command]
+pub fn meeting_artifact_text(
+    service: State<'_, MeetingService>,
+    meeting_id: String,
+    name: String,
+) -> Result<String, WireError> {
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let path = service
+        .artifact_path(&meeting_id, &name)
+        .map_err(WireError::from)?;
+    let meta = std::fs::metadata(&path).map_err(|error| {
+        WireError::new(super::model::codes::STORAGE_UNAVAILABLE, error.to_string())
+    })?;
+    if meta.len() > LIMIT {
+        return Err(WireError::new(
+            super::model::codes::STORAGE_UNAVAILABLE,
+            "artifact is too large to preview".to_string(),
+        ));
+    }
+    std::fs::read_to_string(&path).map_err(|error| {
+        WireError::new(super::model::codes::STORAGE_UNAVAILABLE, error.to_string())
+    })
+}
+
+/// Hand a file to the platform's own opener.
+fn open_with_os(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", &path.to_string_lossy()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("open artifact: {error}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("open artifact: {error}"))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("open artifact: {error}"))
+    }
+}
+
+/// Whether this meeting asked for a summary when it ended.
+#[tauri::command]
+pub fn meeting_summary_requested(
+    service: State<'_, MeetingService>,
+    meeting_id: String,
+) -> Result<bool, WireError> {
+    service.summary_requested(&meeting_id).map_err(WireError::from)
+}
+
+#[tauri::command]
+pub fn meeting_set_summary_requested(
+    service: State<'_, MeetingService>,
+    meeting_id: String,
+    requested: bool,
+) -> Result<bool, WireError> {
+    service
+        .set_summary_requested(&meeting_id, requested)
+        .map_err(WireError::from)
+}
+
 /// The microphone and system meters, for the ring around the record button.
 #[tauri::command]
 pub fn meeting_levels(service: State<'_, MeetingService>) -> super::service::Levels {
@@ -250,14 +360,12 @@ pub fn meeting_overlay(
     service: State<'_, MeetingService>,
 ) -> Result<OverlayView, WireError> {
     let mut view = service.overlay().map_err(WireError::from)?;
-    // The dock state belongs to the window, not to the recorder, so it is read
-    // here where the window state is reachable.
-    view.edge = app
+    // The shape belongs to the window, not to the recorder, so it is read here
+    // where the window state is reachable.
+    view.collapsed = app
         .try_state::<super::overlay::OverlayState>()
-        .and_then(|state| match state.dock() {
-            super::overlay::Dock::Docked(edge) => Some(edge.as_str().to_string()),
-            super::overlay::Dock::Free => None,
-        });
+        .map(|state| state.collapsed())
+        .unwrap_or(false);
     Ok(view)
 }
 
@@ -270,27 +378,26 @@ pub fn meeting_overlay_set_pinned(
     service.set_overlay_pinned(pinned).map_err(WireError::from)
 }
 
-/// Debug hook: dock the floating card to an edge for layout inspection.
+/// Collapse the float to its square, or open it back into the card.
 #[tauri::command]
-pub fn meeting_overlay_debug_dock(app: tauri::AppHandle, edge: String) -> Result<(), WireError> {
-    let edge = match edge.as_str() {
-        "left" => super::overlay::Edge::Left,
-        "right" => super::overlay::Edge::Right,
-        other => {
-            return Err(WireError::new(
-                model::codes::INVALID_AUDIO,
-                format!("unknown edge '{other}'"),
-            ));
-        }
-    };
-    super::overlay::debug_dock(&app, edge);
-    Ok(())
+pub fn meeting_overlay_set_collapsed(
+    app: tauri::AppHandle,
+    collapsed: bool,
+) -> Result<bool, WireError> {
+    super::overlay::set_collapsed(&app, collapsed).map_err(|error| {
+        WireError::new(
+            model::codes::STORAGE_UNAVAILABLE,
+            format!("the floating window could not be reshaped: {error}"),
+        )
+    })?;
+    Ok(collapsed)
 }
 
 /// Bring the main window back from the overlay, and open that meeting.
 #[tauri::command]
 pub fn meeting_overlay_focus(app: tauri::AppHandle, meeting_id: String) {
-    super::overlay::focus_main(&app, &meeting_id);
+    super::overlay::focus_main(&app);
+    let _ = meeting_id;
 }
 
 /// Show the floating recorder now, for the page's 桌面悬浮 action.

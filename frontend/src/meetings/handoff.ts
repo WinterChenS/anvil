@@ -20,6 +20,14 @@ export interface MeetingHandoff {
   /** Skill the prompt asks the agent to follow. */
   skill: string
   prompt: string
+  /**
+   * Send the turn without waiting for a second press.
+   *
+   * Set when the user asked, at the end of the meeting, for the notes to be
+   * made automatically: pressing "generate" once already is the consent the
+   * composer would otherwise be asking for.
+   */
+  auto?: boolean
 }
 
 let pending: MeetingHandoff | null = null
@@ -34,6 +42,32 @@ export function takePendingHandoff(): MeetingHandoff | null {
   const handoff = pending
   pending = null
   return handoff
+}
+
+/**
+ * Park a handoff and hand the chat page the flag that collects it.
+ *
+ * One place for the three things that must agree: the store, the skill name in
+ * the prompt, and the query flag the chat page watches.
+ */
+export function parkHandoff(input: {
+  meetingId: string
+  title: string
+  version: number
+  path: string
+  /** The host's own opening message; it is the one the Skill was written for. */
+  prompt: string
+  auto?: boolean
+}): void {
+  setPendingHandoff({
+    meetingId: input.meetingId,
+    title: input.title,
+    version: input.version,
+    path: input.path,
+    skill: MEETING_HANDOFF_SKILL,
+    prompt: input.prompt,
+    auto: input.auto,
+  })
 }
 
 /** A file reference the composer can show as a chip. */

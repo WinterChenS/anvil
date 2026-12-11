@@ -1,14 +1,18 @@
-// The floating recorder's card.
+// The floating recorder's page.
 //
-// Two states, both decided by the host:
+// Two shapes, decided by the host and mirrored here:
 //
-// * **free** — a small card: the clock, the state, the last two transcribed
-//   lines, and the controls;
-// * **docked** — dragged against a screen edge, it collapses to a sliver that
-//   keeps only the clock and fades into the desktop.
+// * **card** — the clock, the state, the last two transcribed lines, and the
+//   controls; a 缩小 button in the top-right folds it away;
+// * **square** — the clock alone, with a 放大 button to open it again, and the
+//   pause/stop buttons underneath.
 //
-// Everything is semi-transparent so the meeting underneath stays readable, and
-// the whole card is a drag handle except the buttons.
+// There is no snapping any more: it docked itself to screen edges, which made it
+// hard to pull back out. The reader puts it where they want it.
+//
+// Double-clicking either shape asks for the main window. Everything is
+// semi-transparent so the meeting underneath stays readable, and the surfaces
+// are drag handles except the buttons.
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { invokeHost, isTauriHost } from '../host/tauri'
@@ -16,8 +20,9 @@ import {
   errorCode,
   formatDuration,
   meetingOverlay,
+  meetingOverlayCollapse,
   meetingOverlayFocus,
-  onMeetingDock,
+  onMeetingOverlayShape,
   pauseRecording,
   recordingSnapshot,
   resumeRecording,
@@ -46,8 +51,6 @@ const POLL_MS = 1000
 /** The transcript moves slower than the clock; nobody needs 1 Hz text. */
 const LIVE_MS = 2000
 
-type Edge = 'top' | 'left' | 'right' | null
-
 interface Preferences {
   resolved?: string
 }
@@ -55,7 +58,6 @@ interface Preferences {
 export default function Overlay() {
   const params = new URLSearchParams(window.location.search)
   const preview = params.get('preview') === '1'
-  const previewEdge = params.get('dock') as Edge
 
   const [snapshot, setSnapshot] = useState<RecordingSnapshot>(
     preview
@@ -74,25 +76,22 @@ export default function Overlay() {
         }
       : EMPTY_LIVE,
   )
-  const [edge, setEdge] = useState<Edge>(preview ? previewEdge : null)
+  const [collapsed, setCollapsed] = useState(params.get('shape') === 'square')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const revision = useRef(0)
   const host = isTauriHost()
 
-  const apply = useCallback(
-    (next: RecordingSnapshot) => {
-      if (!next) return
-      setSnapshot((current) => {
-        // A different recording is always the newer truth; within one, the
-        // revision decides. Same rule as the meeting page, so the two agree.
-        if (next.recordingId === current.recordingId && next.revision < revision.current) return current
-        revision.current = next.revision
-        return next
-      })
-    },
-    [],
-  )
+  const apply = useCallback((next: RecordingSnapshot) => {
+    if (!next) return
+    setSnapshot((current) => {
+      // A different recording is always the newer truth; within one, the
+      // revision decides. Same rule as the meeting page, so the two agree.
+      if (next.recordingId === current.recordingId && next.revision < revision.current) return current
+      revision.current = next.revision
+      return next
+    })
+  }, [])
 
   useEffect(() => {
     if (!host || preview) return
@@ -124,19 +123,19 @@ export default function Overlay() {
     }
   }, [apply, host, preview])
 
-  // Ask once on mount: an event sent while this page was still loading is gone,
-  // and the host docks the card before the page can listen.
+  // Ask once on mount: the host reshapes the window before the page can listen,
+  // so an event sent while this page was still loading would be lost.
   useEffect(() => {
     if (!host || preview) return
     void meetingOverlay()
-      .then((view: { edge?: 'left' | 'right' | null }) => setEdge(view.edge ?? null))
+      .then((view: { collapsed?: boolean }) => setCollapsed(Boolean(view.collapsed)))
       .catch(() => {})
   }, [host, preview])
 
   useEffect(() => {
     if (!host || preview) return
     let off: (() => void) | undefined
-    void onMeetingDock((payload) => setEdge(payload.edge as Edge))
+    void onMeetingOverlayShape((payload) => setCollapsed(payload.collapsed))
       .then((unlisten) => {
         off = unlisten
       })
@@ -172,24 +171,87 @@ export default function Overlay() {
     act(() => (paused ? resumeRecording(snapshot.recordingId) : pauseRecording(snapshot.recordingId)))
   const stop = () => act(() => stopRecording(snapshot.recordingId))
   const back = () => void meetingOverlayFocus(snapshot.meetingId).catch(() => {})
+  const reshape = (next: boolean) => {
+    setCollapsed(next)
+    void meetingOverlayCollapse(next).catch(() => setCollapsed(!next))
+  }
 
   if (!host || snapshot.state === 'idle' || snapshot.recordingId === '') {
     return null
   }
 
   const clock = formatDuration(snapshot.activeMs)
+  const status = error ? error : paused ? '已暂停' : '录音中'
 
-  // Docked: the clock, and nothing else. Each edge lays it out differently — a
-  // strip along the top is wide, a strip along a side is tall and reads
-  // vertically — so the page and the host agree on the shape, not just the edge.
-  if (edge) {
+  const pauseButton = (label: string) => (
+    <button
+      type="button"
+      className="ov-btn"
+      onClick={() => void toggle()}
+      disabled={busy}
+      aria-label={paused ? '继续录音' : '暂停录音'}
+      title={`${paused ? '继续' : '暂停'} · ${label}`}
+    >
+      {paused ? (
+        <svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true">
+          <path d="M8 5.5l10 6.5-10 6.5z" fill="currentColor" />
+        </svg>
+      ) : (
+        <svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true">
+          <rect x="7" y="6" width="3.4" height="12" rx="1" fill="currentColor" />
+          <rect x="13.6" y="6" width="3.4" height="12" rx="1" fill="currentColor" />
+        </svg>
+      )}
+    </button>
+  )
+
+  const stopButton = (label: string) => (
+    <button
+      type="button"
+      className="ov-btn ov-stop"
+      onClick={() => void stop()}
+      disabled={busy}
+      aria-label="结束录音"
+      title={`结束 · ${label}`}
+    >
+      <svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true">
+        <rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor" />
+      </svg>
+    </button>
+  )
+
+  // Folded: a square holding the clock, with the two buttons under it. A double
+  // click asks for the meeting back.
+  if (collapsed) {
     return (
-      <div className="ov-sliver" data-edge={edge} data-tauri-drag-region title="Anvil 录音">
-        <span className={paused ? 'ov-dot ov-dot-paused' : 'ov-dot'} aria-hidden="true" />
-        {/* Vertical writing mode, not a CSS transform: the strip is tall, and
-            the clock reads straight down it without fighting the layout. */}
-        <span className="ov-time">{clock}</span>
-        <span className="ov-sr">{paused ? '已暂停' : '录音中'}</span>
+      <div className="ov-shell" onDoubleClick={back} title="双击打开会议">
+        <div className="ov-square" data-paused={paused} data-tauri-drag-region>
+          <button
+            type="button"
+            className="ov-expand"
+            onClick={() => reshape(false)}
+            aria-label="放大"
+            title="放大"
+          >
+            <svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true">
+              <path
+                d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </button>
+          <span className={paused ? 'ov-dot ov-dot-paused' : 'ov-dot'} aria-hidden="true" />
+          <span className="ov-square-time">{clock}</span>
+          <span className="ov-sr">{status}</span>
+        </div>
+        <div className="ov-mini-actions">
+          {pauseButton(status)}
+          {stopButton(status)}
+        </div>
       </div>
     )
   }
@@ -197,53 +259,24 @@ export default function Overlay() {
   const recent = live.lines.slice(-2)
 
   return (
-    <div className="ov-card" data-paused={paused}>
+    <div className="ov-card" data-paused={paused} onDoubleClick={back} title="双击打开会议">
       <div className="ov-row" data-tauri-drag-region>
         <span className={paused ? 'ov-dot ov-dot-paused' : 'ov-dot'} aria-hidden="true" />
         <span className="ov-time">{clock}</span>
-        <span className="ov-state">{error ? error : paused ? '已暂停' : '录音中'}</span>
+        <span className="ov-state">{status}</span>
         <span className="ov-actions">
-          <button
-            type="button"
-            className="ov-btn"
-            onClick={() => void toggle()}
-            disabled={busy}
-            aria-label={paused ? '继续录音' : '暂停录音'}
-            title={paused ? '继续录音' : '暂停录音'}
-          >
-            {paused ? (
-              <svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true">
-                <path d="M8 5.5l10 6.5-10 6.5z" fill="currentColor" />
-              </svg>
-            ) : (
-              <svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true">
-                <rect x="7" y="6" width="3.4" height="12" rx="1" fill="currentColor" />
-                <rect x="13.6" y="6" width="3.4" height="12" rx="1" fill="currentColor" />
-              </svg>
-            )}
-          </button>
-          <button
-            type="button"
-            className="ov-btn ov-stop"
-            onClick={() => void stop()}
-            disabled={busy}
-            aria-label="结束录音"
-            title="结束录音"
-          >
-            <svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true">
-              <rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor" />
-            </svg>
-          </button>
+          {pauseButton(status)}
+          {stopButton(status)}
           <button
             type="button"
             className="ov-btn ov-quiet"
-            onClick={back}
-            aria-label="回到会议"
-            title="回到会议"
+            onClick={() => reshape(true)}
+            aria-label="缩小"
+            title="缩小"
           >
             <svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true">
               <path
-                d="M9 5l7 7-7 7"
+                d="M15 4h5v5M9 20H4v-5M20 4l-6 6M4 20l6-6"
                 fill="none"
                 stroke="currentColor"
                 strokeWidth="1.8"

@@ -2420,6 +2420,7 @@ export default function ChatPage() {
             draftRequest={draftRequest}
             handoff={handoff}
             onHandoffDone={() => setHandoff(null)}
+            onAutoSend={(text, attachment) => sendLive(text, [attachment])}
             onCompact={compactLiveContext}
             onNewSession={() => {
               history.startNew()
@@ -3440,6 +3441,7 @@ function Composer({
   draftRequest,
   handoff,
   onHandoffDone,
+  onAutoSend,
   onCompact,
   onNewSession,
   onExport,
@@ -3496,6 +3498,8 @@ function Composer({
   handoff?: MeetingHandoff | null
   /** Called after the handoff was applied or declined, so it cannot repeat. */
   onHandoffDone?: () => void
+  /** Send a handoff the user asked for at the end of a meeting. */
+  onAutoSend?: (text: string, attachment: { id: string; name: string; kind: 'file'; path: string }) => void
   /** Run the real context compaction; `/compact [instructions]` lands here. */
   onCompact?: (instructions?: string) => void
   /** `/new`: start a fresh conversation with the same runtime and model. */
@@ -3605,9 +3609,21 @@ function Composer({
     if (!handoff) return
     const next = handoffDraft(handoff, { text, attachments })
     if (next.apply) {
-      setText(next.text)
-      setAttachments([next.attachment])
-      caretTarget.current = next.text.length
+      if (handoff.auto && onAutoSend) {
+        // Asked for at the end of the meeting: the press that started the
+        // handoff is the consent the composer would otherwise ask for, so the
+        // turn goes out without a second one.
+        onAutoSend(next.text, {
+          id: next.attachment.id,
+          name: next.attachment.name,
+          kind: 'file',
+          path: next.attachment.path,
+        })
+      } else {
+        setText(next.text)
+        setAttachments([next.attachment])
+        caretTarget.current = next.text.length
+      }
     } else {
       onNotice(t('chat.handoffBusy'))
     }

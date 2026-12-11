@@ -27,19 +27,19 @@
 
 ## 三、纪要产物（HTML + 图片）
 
-- [ ] **Skill 要求产出 HTML，且页面内可导出 PNG**
+- [x] **Skill 要求产出 HTML，且页面内可导出 PNG**
   `src-tauri/src/meetings/skill/anvil-meeting-notes/SKILL.md`：
   - 产物必须是**单个 HTML 文件**，写到 `items/<会议id>/notes/<标题>.html`
   - 第一行（`<head>` 内）必须有 `<title>`，无名字的会议据此命名
   - 页面右上角有「导出 PNG」按钮，用 `foreignObject`→canvas 实现，不引外部依赖
   - 判据：装上 Skill 跑一次真实会议，文件夹里出现该 HTML，浏览器里点按钮能下载 PNG
 
-- [ ] **留空名称的会议，由产物里的 `<title>` 自动命名**
+- [x] **留空名称的会议，由产物里的 `<title>` 自动命名**
   新增 host 命令 `meeting_adopt_title(meetingId)`：标题为 `未命名` 且有 HTML 产物时，
   读取 `<title>` 并 `rename`。
   判据：`未命名` 的会议在产物落盘后标题变成产物里的名字；标题已知时不被覆盖。
 
-- [ ] **历史会议里能预览、打开源文件、导出 PNG**
+- [x] **历史会议里能预览、打开源文件、导出 PNG**（导出 PNG 由产物页内按钮完成）
   会议详情页新增「产物」区：
   - 列出 `items/<id>/notes/` 下的文件（名称、大小、时间）
   - 「预览」在应用内窗口打开（复用 overlay 的第二窗口机制或系统默认浏览器）
@@ -47,6 +47,23 @@
   - 「导出 PNG」打开带 `?export=1` 的产物，由页面自行导出
   判据：存入一个 HTML 后，三件事都能在历史会议里点到并成功。
   代码：新增 host 命令 `meeting_artifacts(meetingId)` + `MeetingDetailPage.tsx`
+
+## 三乙、悬浮窗（本轮新增要求）
+
+- [x] **去掉吸附**
+  不再贴边、不再收成条；由用户自己摆放。
+  判据：拖动窗口靠近屏幕边缘时形态不变。
+  代码：`src-tauri/src/meetings/overlay.rs`（Edge/Dock/decide 全部删除）
+
+- [x] **可折叠成方形浮窗**
+  卡片右上角「缩小」→ 120×164 的方形窗：上方方形区域只显示时间，右上角「放大」还原；
+  方形下方是暂停/停止两个按钮。缩放用 12 帧缓动（约 160 ms），保持右上角锚点不动。
+  判据：缩小后窗口为 120×164，放大回到 320×108，位置不跳。
+  代码：`overlay.rs` 的 `Collapsed`/`size_of`/`reshaped`/`animate`；`Overlay.tsx`
+
+- [x] **双击打开主窗口**
+  两种形态都支持双击 → `meeting_overlay_focus`。
+  判据：双击后主窗口恢复并置前。
 
 ## 四、转写内容与音频的删除
 

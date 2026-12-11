@@ -1,7 +1,8 @@
-/* The floating recorder: a translucent card, and a sliver when docked.
+/* The floating recorder: a translucent card, and a square when folded away.
    The window itself is transparent; everything visible is drawn here. */
 
 html,
+#root,
 body.overlay-body {
   margin: 0;
   padding: 0;
@@ -17,17 +18,6 @@ body.overlay-body {
 }
 
 .ov-card,
-.ov-sliver {
-  box-sizing: border-box;
-  /* Semi-transparent so the meeting underneath stays legible; the blur keeps
-     the text readable over whatever that is. */
-  background: color-mix(in oklab, var(--surface, #ffffff) 82%, transparent);
-  border: 1px solid color-mix(in oklab, var(--border-strong, #d6d9e0) 70%, transparent);
-  box-shadow: var(--shadow-lg, 0 24px 60px -24px rgba(0, 0, 0, 0.3));
-  backdrop-filter: blur(18px) saturate(140%);
-  -webkit-user-select: none;
-  user-select: none;
-}
 
 .ov-card {
   display: flex;
@@ -193,48 +183,6 @@ body.overlay-body {
 /* Docked against a screen edge: the clock, dimmed, nothing else.
    The host gives each edge its own window shape, so the layout follows:
    a wide strip along the top, a tall strip along a side. */
-.ov-sliver {
-  height: calc(100% - 4px);
-  margin: 2px;
-  border-radius: 10px;
-  opacity: 0.86;
-  -webkit-app-region: drag;
-}
-
-/* Along a side the strip is tall and narrow. The clock is turned a quarter turn
-   rather than set in vertical text: upright digits stacked one above another
-   read as a number scattered down the edge, while a turned clock reads as a
-   clock. */
-.ov-sliver {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 14px;
-  padding: 14px 0;
-}
-
-.ov-sliver .ov-time {
-  transform: rotate(90deg);
-  font-variant-numeric: tabular-nums;
-  letter-spacing: 0.06em;
-  white-space: nowrap;
-}
-
-.ov-sliver:hover {
-  opacity: 1;
-}
-
-.ov-sliver .ov-dot {
-  width: 6px;
-  height: 6px;
-}
-
-.ov-sliver .ov-time {
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--fg, #1a1d23);
-}
 
 /* Screen readers still get the state the sliver cannot show. */
 .ov-sr {
@@ -244,4 +192,110 @@ body.overlay-body {
   overflow: hidden;
   clip: rect(0 0 0 0);
   white-space: nowrap;
+}
+
+/* ------------------------------------------------------------ the two shapes */
+
+/* The shell is the whole window in the collapsed shape: the square, and the two
+   buttons under it. The host animates the window between shapes; the page only
+   has to be laid out so the same corner stays put. */
+#root {
+  height: 100%;
+}
+
+.ov-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  height: 100%;
+  padding: 2px;
+  box-sizing: border-box;
+  -webkit-app-region: drag;
+}
+
+.ov-square {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: 1;
+  border: 1px solid color-mix(in oklab, var(--border-strong, #d6d9e0) 70%, transparent);
+  border-radius: 14px;
+  background: color-mix(in oklab, var(--surface, #ffffff) 86%, transparent);
+  box-shadow: var(--shadow-lg, 0 24px 60px -24px rgba(0, 0, 0, 0.3));
+  backdrop-filter: blur(18px) saturate(140%);
+  opacity: 0.94;
+  transition: opacity 140ms ease;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.ov-square:hover {
+  opacity: 1;
+}
+
+.ov-square-time {
+  font-size: 22px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  color: var(--fg, #1a1d23);
+}
+
+.ov-square .ov-dot {
+  width: 7px;
+  height: 7px;
+}
+
+.ov-expand {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted, #6f7887);
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+  transition:
+    color 140ms ease,
+    background 140ms ease;
+}
+
+.ov-expand:hover {
+  color: var(--fg, #1a1d23);
+  background: color-mix(in oklab, var(--surface, #fff) 70%, transparent);
+}
+
+.ov-mini-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: center;
+  flex: none;
+  height: 38px;
+  -webkit-app-region: no-drag;
+}
+
+.ov-mini-actions .ov-btn {
+  width: 54px;
+  height: 38px;
+  border-radius: 10px;
+  background: color-mix(in oklab, var(--surface, #ffffff) 86%, transparent);
+  backdrop-filter: blur(18px) saturate(140%);
+  border: 1px solid color-mix(in oklab, var(--border-strong, #d6d9e0) 70%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ov-square,
+  .ov-expand {
+    transition: none;
+  }
 }

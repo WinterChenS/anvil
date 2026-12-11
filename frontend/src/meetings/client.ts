@@ -317,6 +317,45 @@ export interface LiveView {
   lagging?: boolean
 }
 
+/** One file a meeting produced: the notes the agent wrote, or an image beside them. */
+export interface Artifact {
+  name: string
+  path: string
+  /** `html` | `png` | `file` */
+  kind: string
+  bytes: number
+}
+
+export function meetingArtifacts(meetingId: string): Promise<Artifact[]> {
+  // A host from before this command existed answers null; a page that asks for
+  // files should see "none", not crash on a missing list.
+  return invokeHost<Artifact[]>('meeting_artifacts', { meetingId }).then((list) =>
+    Array.isArray(list) ? list : [],
+  )
+}
+
+/** Name an unnamed meeting from the `<title>` in its notes. */
+export function meetingAdoptTitle(meetingId: string): Promise<string | null> {
+  return invokeHost<string | null>('meeting_adopt_title', { meetingId })
+}
+
+export function meetingOpenArtifact(meetingId: string, name: string): Promise<void> {
+  return invokeHost<void>('meeting_open_artifact', { meetingId, name })
+}
+
+export function meetingArtifactText(meetingId: string, name: string): Promise<string> {
+  return invokeHost<string>('meeting_artifact_text', { meetingId, name })
+}
+
+/** Whether this meeting asked for an automatic summary when it ended. */
+export function summaryRequested(meetingId: string): Promise<boolean> {
+  return invokeHost<boolean>('meeting_summary_requested', { meetingId })
+}
+
+export function setSummaryRequested(meetingId: string, requested: boolean): Promise<boolean> {
+  return invokeHost<boolean>('meeting_set_summary_requested', { meetingId, requested })
+}
+
 /** Whether a recording also runs the rolling preview. */
 export function livePreview(): Promise<boolean> {
   return invokeHost<boolean>('meeting_live_preview')
@@ -344,17 +383,17 @@ export function meetingLiveTranscript(): Promise<LiveView> {
   return invokeHost<LiveView>('meeting_live_transcript')
 }
 
-/** Event the host sends the overlay when it docks to an edge or comes free. */
-export const MEETING_DOCK_EVENT = 'anvil://meeting-overlay-dock'
+/** Event the host sends the overlay when it changes shape. */
+export const MEETING_SHAPE_EVENT = 'anvil://meeting-overlay-shape'
 
-export interface MeetingDockEvent {
-  edge: 'top' | 'bottom' | 'left' | 'right' | null
+export interface MeetingShapeEvent {
+  collapsed: boolean
 }
 
-export function onMeetingDock(
-  handler: (event: MeetingDockEvent) => void,
+export function onMeetingOverlayShape(
+  handler: (event: MeetingShapeEvent) => void,
 ): Promise<() => void> {
-  return listenHost<MeetingDockEvent>(MEETING_DOCK_EVENT, handler)
+  return listenHost<MeetingShapeEvent>(MEETING_SHAPE_EVENT, handler)
 }
 
 /** The floating recorder's state: pinned, and what it controls. */
@@ -362,12 +401,17 @@ export interface OverlayView {
   pinned: boolean
   recordingId: string
   state: string
-  /** `left`, `right`, or `null` when the card is free. */
-  edge?: 'left' | 'right' | null
+  /** Folded into the square that keeps only the clock. */
+  collapsed?: boolean
 }
 
 export function meetingOverlay(): Promise<OverlayView> {
   return invokeHost<OverlayView>('meeting_overlay')
+}
+
+/** Fold the float into its square, or open it back into the card. */
+export function meetingOverlayCollapse(collapsed: boolean): Promise<boolean> {
+  return invokeHost<boolean>('meeting_overlay_set_collapsed', { collapsed })
 }
 
 export function setMeetingOverlayPinned(pinned: boolean): Promise<OverlayView> {

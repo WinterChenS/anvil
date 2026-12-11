@@ -16,6 +16,7 @@
 //!     transcripts/<n>.md      snapshot handed to a chat, one per version
 //! ```
 
+pub mod artifacts;
 pub mod capture;
 pub mod commands;
 pub mod devices;

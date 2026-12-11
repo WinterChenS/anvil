@@ -17,20 +17,25 @@ import {
   hasMeetingHost,
   isJobActive,
   isPlayable,
+  meetingAdoptTitle,
+  meetingArtifactText,
+  meetingArtifacts,
   meetingDetail,
   meetingInstallSkill,
+  meetingOpenArtifact,
   meetingPrepareChat,
   meetingTranscript,
   playback,
   renameMeeting,
   transcribeMeeting,
   onTranscription,
+  type Artifact,
   type MeetingDetail,
   type PlaybackState,
   type TranscriptView,
 } from '../../meetings/client'
 import { useElapsedMs, useRecording } from '../../meetings/RecordingProvider'
-import { MEETING_HANDOFF_SKILL, setPendingHandoff } from '../../meetings/handoff'
+import { parkHandoff } from '../../meetings/handoff'
 import { errorText, formatWhen } from './MeetingsPage'
 import './meetings.css'
 
@@ -65,10 +70,28 @@ export default function MeetingDetailPage() {
   const [busy, setBusy] = useState(false)
   const [renaming, setRenaming] = useState(false)
   const [handoffBusy, setHandoffBusy] = useState(false)
+  const [artifacts, setArtifacts] = useState<Artifact[]>([])
+  // The notes being previewed: its text is read once and rendered in a sandboxed
+  // frame, so the page never navigates away from the meeting.
+  const [preview, setPreview] = useState<{ name: string; html: string } | null>(null)
   const [moreBusy, setMoreBusy] = useState(false)
   const [draftTitle, setDraftTitle] = useState('')
   const playing = player?.state === 'playing'
   const job = detail?.activeJob ?? null
+
+  const reloadArtifacts = useCallback(async (id: string) => {
+    try {
+      const listed = await meetingArtifacts(id)
+      setArtifacts(Array.isArray(listed) ? listed : [])
+      // An unnamed meeting takes its name from the notes, once, when they exist.
+      if (listed.length > 0 && (detail?.meeting.title ?? '').trim() === '未命名') {
+        const adopted = await meetingAdoptTitle(id)
+        if (adopted) setFailure(null)
+      }
+    } catch {
+      // No notes is the normal case, not a failure worth a banner.
+    }
+  }, [detail?.meeting.title])
 
   const reload = useCallback(async () => {
     if (!host || !meetingId) return
@@ -90,6 +113,13 @@ export default function MeetingDetailPage() {
   useEffect(() => {
     void reload()
   }, [reload])
+
+  // The notes appear after a job this page does not run, so they are looked for
+  // on every load and while a job is still going.
+  useEffect(() => {
+    if (!host || !meetingId) return
+    void reloadArtifacts(meetingId)
+  }, [host, meetingId, reloadArtifacts, detail?.meeting.activeTranscriptVersion])
 
   // While a job runs, the row is the state: read it back until it settles,
   // rather than trusting an event that may arrive while this page is unmounted.
@@ -225,12 +255,11 @@ export default function MeetingDetailPage() {
     try {
       await meetingInstallSkill()
       const prepared = await meetingPrepareChat(meetingId, version)
-      setPendingHandoff({
+      parkHandoff({
         meetingId,
         title: prepared.title,
         version: prepared.version,
         path: prepared.path,
-        skill: MEETING_HANDOFF_SKILL,
         prompt: prepared.prompt,
       })
       navigate('/chat?meetingHandoff=1')
@@ -427,6 +456,51 @@ export default function MeetingDetailPage() {
         )}
       </section>
 
+      {artifacts.length > 0 && (
+        <section className="mtg-section" aria-label={t('meetings.artifacts')}>
+          <div className="mtg-transcript-head">
+            <span className="mtg-section-title">{t('meetings.artifacts')}</span>
+          </div>
+          <ul className="mtg-artifacts">
+            {artifacts.map((artifact) => (
+              <li key={artifact.name} className="mtg-artifact">
+                <span className="mtg-artifact-icon" aria-hidden="true">
+                  <Icon name={artifact.kind === 'html' ? 'file' : 'archive'} size={15} />
+                </span>
+                <span className="mtg-artifact-main">
+                  <span className="mtg-artifact-name">{artifact.name}</span>
+                  <span className="mtg-artifact-meta">{Math.max(1, Math.round(artifact.bytes / 1024))} KB</span>
+                </span>
+                {artifact.kind === 'html' && (
+                  <button
+                    type="button"
+                    className="mtg-btn"
+                    onClick={() =>
+                      void meetingArtifactText(meetingId, artifact.name)
+                        .then((html) => setPreview({ name: artifact.name, html }))
+                        .catch((error) => setFailure(errorCode(error)))
+                    }
+                  >
+                    {t('meetings.artifact.preview')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="mtg-btn mtg-btn-quiet"
+                  onClick={() =>
+                    void meetingOpenArtifact(meetingId, artifact.name).catch((error) =>
+                      setFailure(errorCode(error)),
+                    )
+                  }
+                >
+                  {t('meetings.artifact.open')}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
       <section className="mtg-section" aria-label={t('meetings.transcript')}>
         <div className="mtg-transcript-head">
           <span className="mtg-section-title">{t('meetings.transcript')}</span>
@@ -539,6 +613,37 @@ export default function MeetingDetailPage() {
           </div>
         )}
       </section>
+
+      {preview && (
+        <div className="mtg-backdrop">
+          <div className="mtg-preview" role="dialog" aria-modal="true" aria-label={preview.name}>
+            <header className="mtg-preview-head">
+              <span>{preview.name}</span>
+              <div className="mtg-preview-actions">
+                <button
+                  type="button"
+                  className="mtg-btn mtg-btn-quiet"
+                  onClick={() => void meetingOpenArtifact(meetingId, preview.name)}
+                >
+                  {t('meetings.artifact.open')}
+                </button>
+                <button type="button" className="mtg-btn" onClick={() => setPreview(null)}>
+                  {t('meetings.close')}
+                </button>
+              </div>
+            </header>
+            {/* The notes are a self-contained page the agent wrote. Scripts run so
+                its own 导出 PNG button works; the frame gets an opaque origin, so
+                it cannot reach this window or the host. */}
+            <iframe
+              className="mtg-preview-frame"
+              title={preview.name}
+              sandbox="allow-scripts allow-downloads"
+              srcDoc={preview.html}
+            />
+          </div>
+        </div>
+      )}
     </div>
   )
 }

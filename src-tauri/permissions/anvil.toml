@@ -606,6 +606,36 @@ description = "Allows stopping the import running in this process, leaving no ha
 commands.allow = ["meeting_cancel_import"]
 
 [[permission]]
+identifier = "allow-meeting-artifacts"
+description = "Allows listing the files a meeting produced."
+commands.allow = ["meeting_artifacts"]
+
+[[permission]]
+identifier = "allow-meeting-adopt-title"
+description = "Allows naming an unnamed meeting from the title in its notes."
+commands.allow = ["meeting_adopt_title"]
+
+[[permission]]
+identifier = "allow-meeting-open-artifact"
+description = "Allows opening one of a meeting's files in the reader's own application."
+commands.allow = ["meeting_open_artifact"]
+
+[[permission]]
+identifier = "allow-meeting-artifact-text"
+description = "Allows reading one of a meeting's files for an in-app preview."
+commands.allow = ["meeting_artifact_text"]
+
+[[permission]]
+identifier = "allow-meeting-summary-requested"
+description = "Allows reading whether a meeting asked for an automatic summary when it ended."
+commands.allow = ["meeting_summary_requested"]
+
+[[permission]]
+identifier = "allow-meeting-set-summary-requested"
+description = "Allows remembering whether a meeting asked for an automatic summary when it ended."
+commands.allow = ["meeting_set_summary_requested"]
+
+[[permission]]
 identifier = "allow-meeting-levels"
 description = "Allows reading the microphone and system meters while a recording runs."
 commands.allow = ["meeting_levels"]
@@ -646,9 +676,9 @@ description = "Allows the floating recorder to bring the main window back to tha
 commands.allow = ["meeting_overlay_focus"]
 
 [[permission]]
-identifier = "allow-meeting-overlay-debug-dock"
-description = "Debug hook: docks the floating recorder to an edge for layout inspection."
-commands.allow = ["meeting_overlay_debug_dock"]
+identifier = "allow-meeting-overlay-set-collapsed"
+description = "Allows folding the floating recorder into its square and back."
+commands.allow = ["meeting_overlay_set_collapsed"]
 
 [[permission]]
 identifier = "allow-meeting-exit-choice"
