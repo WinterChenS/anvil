@@ -31,6 +31,7 @@ import {
   meetingDevices,
   meetingDetail,
   meetingInstallSkill,
+  meetingMarkDeletion,
   meetingLevels,
   meetingPrepareChat,
   setSummaryRequested,
@@ -89,6 +90,13 @@ export default function RecordPage() {
   // Set once the reader asked for notes at the end of the meeting; the handoff
   // happens when the transcript lands, which is long after this page's stop.
   const [wantsSummary, setWantsSummary] = useState('')
+  // Lines the reader struck out while the meeting runs. The transcript that
+  // counts is written afterwards, so the mark is recorded as a time range and
+  // shown here as a struck-through line until the final pass drops it.
+  const [struck, setStruck] = useState<Set<string>>(new Set())
+  const [pendingLiveDelete, setPendingLiveDelete] = useState<
+    { atMs: number; text: string; startMs: number; endMs: number; removed?: string } | null
+  >(null)
   // Set when the reader left the name blank: the prompt then asks the agent to
   // choose one, instead of the notes being filed under a placeholder.
   const [namedByAgent, setNamedByAgent] = useState(false)
@@ -172,6 +180,23 @@ export default function RecordPage() {
       title,
     })
     if (!started) return
+  }
+
+  /** How much of the meeting a live line probably covers.
+   *
+   *  The live pass does not say; the estimate is what marks the audio, and the
+   *  final pass trims the text by the same proportion, so a slightly long range
+   *  costs a few characters rather than the line. */
+  const liveSpan = (line: { text: string }) => Math.max(2_000, line.text.length * 260)
+
+  const markLiveDelete = async () => {
+    const target = pendingLiveDelete
+    setPendingLiveDelete(null)
+    if (!target) return
+    const meetingId = recording.snapshot.meetingId
+    if (!meetingId) return
+    setStruck((previous) => new Set(previous).add(`${target.atMs}`))
+    await meetingMarkDeletion(meetingId, target.startMs, target.endMs).catch(() => {})
   }
 
   // Stopping asks one question first: a summary is a separate job on the same
@@ -349,10 +374,29 @@ export default function RecordPage() {
           {shown.length > 0 ? (
             <ol className="mtg-segments">
               {shown.map((line, index) => (
-                <li key={`${line.atMs}-${index}`}>
-                  <div className="mtg-segment mtg-segment-static">
+                <li key={`${line.atMs}-${index}`} className="mtg-segment-row">
+                  <div
+                    className="mtg-segment mtg-segment-static"
+                    onMouseUp={(event) => {
+                      if (!live.length) return
+                      const selection = window.getSelection()
+                      const picked = selection?.toString().trim() ?? ''
+                      if (!picked) return
+                      const node = event.currentTarget.querySelector('.mtg-segment-text')
+                      if (!node || !selection?.anchorNode || !node.contains(selection.anchorNode)) return
+                      const span = liveSpan(line)
+                      const chars = line.text.length || 1
+                      const from = line.text.indexOf(picked)
+                      const start = line.atMs + Math.round((span * Math.max(0, from)) / chars)
+                      const end = start + Math.round((span * picked.length) / chars)
+                      setPendingLiveDelete({ atMs: line.atMs, text: line.text, startMs: start, endMs: end, removed: picked })
+                      selection?.removeAllRanges()
+                    }}
+                  >
                     <span className="mtg-stamp">{formatStamp(line.atMs)}</span>
-                    <span className="mtg-segment-text">
+                    <span
+                      className={`mtg-segment-text${struck.has(`${line.atMs}`) ? ' is-struck' : ''}`}
+                    >
                       <TypedLine
                         text={line.text}
                         // Only the line that just arrived types itself: the rest
@@ -362,6 +406,24 @@ export default function RecordPage() {
                       />
                     </span>
                   </div>
+                  {live.length > 0 && (
+                    <button
+                      type="button"
+                      className="mtg-row-delete"
+                      onClick={() =>
+                        setPendingLiveDelete({
+                          atMs: line.atMs,
+                          text: line.text,
+                          startMs: line.atMs,
+                          endMs: line.atMs + liveSpan(line),
+                        })
+                      }
+                      aria-label={t('meetings.deleteLine')}
+                      title={t('meetings.deleteLine')}
+                    >
+                      <Icon name="trash" size={13} />
+                    </button>
+                  )}
                 </li>
               ))}
             </ol>
@@ -561,6 +623,30 @@ export default function RecordPage() {
           </div>
         </footer>
       </section>
+
+      {pendingLiveDelete && (
+        <div className="mtg-backdrop">
+          <div className="mtg-dialog" role="dialog" aria-modal="true" aria-labelledby="mtg-live-delete-title">
+            <h2 id="mtg-live-delete-title" className="mtg-dialog-head">
+              {t('meetings.deleteConfirmTitle')}
+            </h2>
+            <p className="mtg-dialog-body">
+              {pendingLiveDelete.removed
+                ? t('meetings.deleteConfirmSelection', { text: pendingLiveDelete.removed })
+                : t('meetings.deleteConfirmLine')}
+            </p>
+            <p className="mtg-dialog-body mtg-dialog-quote">{pendingLiveDelete.removed ?? pendingLiveDelete.text}</p>
+            <div className="mtg-dialog-actions">
+              <button type="button" className="mtg-btn" onClick={() => setPendingLiveDelete(null)} autoFocus>
+                {t('meetings.cancel')}
+              </button>
+              <button type="button" className="mtg-btn mtg-btn-danger" onClick={() => void markLiveDelete()}>
+                {t('meetings.delete')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {askSummary && (
         <div className="mtg-backdrop">

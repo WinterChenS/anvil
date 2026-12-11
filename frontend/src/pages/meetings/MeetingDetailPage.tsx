@@ -18,6 +18,8 @@ import {
   isJobActive,
   isPlayable,
   meetingAdoptTitle,
+  meetingDeleteLine,
+  meetingDeleteSelection,
   meetingArtifactText,
   meetingArtifacts,
   meetingDetail,
@@ -74,6 +76,18 @@ export default function MeetingDetailPage() {
   // The notes being previewed: its text is read once and rendered in a sandboxed
   // frame, so the page never navigates away from the meeting.
   const [preview, setPreview] = useState<{ name: string; html: string } | null>(null)
+  // Deleting a line takes its audio with it, so it asks first — and the question
+  // names what will disappear rather than saying "delete this?".
+  const [pendingDelete, setPendingDelete] = useState<
+    { kind: 'line'; segmentId: string; text: string } | { kind: 'selection'; segmentId: string; text: string; removed: string } | null
+  >(null)
+  const [selectionMenu, setSelectionMenu] = useState<{
+    segmentId: string
+    text: string
+    removed: string
+    x: number
+    y: number
+  } | null>(null)
   const [moreBusy, setMoreBusy] = useState(false)
   const [draftTitle, setDraftTitle] = useState('')
   const playing = player?.state === 'playing'
@@ -250,6 +264,25 @@ export default function MeetingDetailPage() {
    * stops the handoff — leaving half of it behind would offer a draft that
    * mentions a Skill which is not installed.
    */
+  const deletePending = async () => {
+    const target = pendingDelete
+    setPendingDelete(null)
+    if (!target || !transcript) return
+    const version = transcript.header.version
+    try {
+      if (target.kind === 'line') {
+        await meetingDeleteLine(meetingId, version, target.segmentId)
+      } else {
+        // The kept text is the line minus what was selected, once.
+        const kept = target.text.replace(target.removed, '')
+        await meetingDeleteSelection(meetingId, version, target.segmentId, kept)
+      }
+      await reload()
+    } catch (error) {
+      setFailure(errorCode(error))
+    }
+  }
+
   const handOff = async () => {
     setHandoffBusy(true)
     try {
@@ -551,15 +584,45 @@ export default function MeetingDetailPage() {
         {transcript ? (
           <ol className="mtg-segments">
             {transcript.segments.map((segment) => (
-              <li key={segment.segmentId}>
+              <li key={segment.segmentId} className="mtg-segment-row">
                 <button
                   type="button"
                   className="mtg-segment"
                   onClick={() => void control('seek', segment.startMs)}
+                  onMouseUp={(event) => {
+                    // A selection inside this line offers to delete it: the text
+                    // goes, and the stretch of audio it covered is silenced.
+                    const selection = window.getSelection()
+                    const picked = selection?.toString().trim() ?? ''
+                    if (!picked || !selection || selection.rangeCount === 0) {
+                      setSelectionMenu(null)
+                      return
+                    }
+                    const row = event.currentTarget.querySelector('.mtg-segment-text')
+                    if (!row || !selection.anchorNode || !row.contains(selection.anchorNode)) return
+                    setSelectionMenu({
+                      segmentId: segment.segmentId,
+                      text: segment.text,
+                      removed: picked,
+                      x: event.clientX,
+                      y: event.clientY,
+                    })
+                  }}
                   title={formatStamp(segment.startMs)}
                 >
                   <span className="mtg-stamp">{formatStamp(segment.startMs)}</span>
                   <span className="mtg-segment-text">{segment.text}</span>
+                </button>
+                <button
+                  type="button"
+                  className="mtg-row-delete"
+                  onClick={() =>
+                    setPendingDelete({ kind: 'line', segmentId: segment.segmentId, text: segment.text })
+                  }
+                  aria-label={t('meetings.deleteLine')}
+                  title={t('meetings.deleteLine')}
+                >
+                  <Icon name="trash" size={13} />
                 </button>
               </li>
             ))}
@@ -613,6 +676,55 @@ export default function MeetingDetailPage() {
           </div>
         )}
       </section>
+
+      {selectionMenu && (
+        <button
+          type="button"
+          className="mtg-selection-bubble"
+          style={{ left: selectionMenu.x, top: selectionMenu.y - 34 }}
+          onClick={() => {
+            setPendingDelete({
+              kind: 'selection',
+              segmentId: selectionMenu.segmentId,
+              text: selectionMenu.text,
+              removed: selectionMenu.removed,
+            })
+            setSelectionMenu(null)
+          }}
+        >
+          {t('meetings.deleteSelection')}
+        </button>
+      )}
+
+      {pendingDelete && (
+        <div className="mtg-backdrop">
+          <div className="mtg-dialog" role="dialog" aria-modal="true" aria-labelledby="mtg-delete-title">
+            <h2 id="mtg-delete-title" className="mtg-dialog-head">
+              {t('meetings.deleteConfirmTitle')}
+            </h2>
+            <p className="mtg-dialog-body">
+              {pendingDelete.kind === 'line'
+                ? t('meetings.deleteConfirmLine')
+                : t('meetings.deleteConfirmSelection', { text: pendingDelete.removed })}
+            </p>
+            <p className="mtg-dialog-body mtg-dialog-quote">
+              {pendingDelete.kind === 'line' ? pendingDelete.text : pendingDelete.removed}
+            </p>
+            <div className="mtg-dialog-actions">
+              <button type="button" className="mtg-btn" onClick={() => setPendingDelete(null)} autoFocus>
+                {t('meetings.cancel')}
+              </button>
+              <button
+                type="button"
+                className="mtg-btn mtg-btn-danger"
+                onClick={() => void deletePending()}
+              >
+                {t('meetings.delete')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {preview && (
         <div className="mtg-backdrop">

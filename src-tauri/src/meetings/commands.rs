@@ -215,6 +215,56 @@ pub fn meeting_exit_choice(
     }
 }
 
+/// Remember a deletion for a meeting that is still being recorded.
+#[tauri::command]
+pub fn meeting_mark_deletion(
+    service: State<'_, MeetingService>,
+    meeting_id: String,
+    start_ms: i64,
+    end_ms: i64,
+) -> Result<Vec<super::deletions::Range>, WireError> {
+    service
+        .mark_deletion(&meeting_id, start_ms, end_ms)
+        .map_err(WireError::from)
+}
+
+#[tauri::command]
+pub fn meeting_pending_deletions(
+    service: State<'_, MeetingService>,
+    meeting_id: String,
+) -> Result<Vec<super::deletions::Range>, WireError> {
+    service
+        .pending_deletions(&meeting_id)
+        .map_err(WireError::from)
+}
+
+/// Delete one line of transcript, and silence its audio.
+#[tauri::command]
+pub fn meeting_delete_line(
+    service: State<'_, MeetingService>,
+    meeting_id: String,
+    version: i64,
+    segment_id: String,
+) -> Result<(), WireError> {
+    service
+        .delete_line(&meeting_id, version, &segment_id)
+        .map_err(WireError::from)
+}
+
+/// Delete a selected part of one line, and silence what it covered.
+#[tauri::command]
+pub fn meeting_delete_selection(
+    service: State<'_, MeetingService>,
+    meeting_id: String,
+    version: i64,
+    segment_id: String,
+    text: String,
+) -> Result<(), WireError> {
+    service
+        .delete_selection(&meeting_id, version, &segment_id, &text)
+        .map_err(WireError::from)
+}
+
 /// Files this meeting produced: the notes and whatever was exported beside them.
 #[tauri::command]
 pub fn meeting_artifacts(

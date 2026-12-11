@@ -317,6 +317,44 @@ export interface LiveView {
   lagging?: boolean
 }
 
+/** A stretch of a meeting the reader marked for deletion. */
+export interface DeletionRange {
+  startMs: number
+  endMs: number
+}
+
+/** Remember a deletion; applied when the final transcript lands. */
+export function meetingMarkDeletion(
+  meetingId: string,
+  startMs: number,
+  endMs: number,
+): Promise<DeletionRange[]> {
+  return invokeHost<DeletionRange[]>('meeting_mark_deletion', { meetingId, startMs, endMs }).then(
+    (ranges) => (Array.isArray(ranges) ? ranges : []),
+  )
+}
+
+export function meetingPendingDeletions(meetingId: string): Promise<DeletionRange[]> {
+  return invokeHost<DeletionRange[]>('meeting_pending_deletions', { meetingId }).then((ranges) =>
+    Array.isArray(ranges) ? ranges : [],
+  )
+}
+
+/** Delete one transcript line, and silence the audio behind it. */
+export function meetingDeleteLine(meetingId: string, version: number, segmentId: string): Promise<void> {
+  return invokeHost<void>('meeting_delete_line', { meetingId, version, segmentId })
+}
+
+/** Delete part of a line: `text` is what remains. */
+export function meetingDeleteSelection(
+  meetingId: string,
+  version: number,
+  segmentId: string,
+  text: string,
+): Promise<void> {
+  return invokeHost<void>('meeting_delete_selection', { meetingId, version, segmentId, text })
+}
+
 /** One file a meeting produced: the notes the agent wrote, or an image beside them. */
 export interface Artifact {
   name: string

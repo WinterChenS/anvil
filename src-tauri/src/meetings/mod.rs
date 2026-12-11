@@ -18,6 +18,7 @@
 
 pub mod artifacts;
 pub mod capture;
+pub mod deletions;
 pub mod commands;
 pub mod devices;
 pub mod handoff;
@@ -27,6 +28,7 @@ pub mod language;
 pub mod layout;
 pub mod live;
 pub mod model;
+pub mod mute;
 pub mod overlay;
 pub mod playback;
 pub mod recording;

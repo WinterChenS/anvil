@@ -779,6 +779,35 @@ impl Store {
         Ok(out)
     }
 
+    /// Remove one segment from a version.
+    pub fn delete_segment(&self, meeting_id: &str, version: i64, segment_id: &str) -> Result<()> {
+        self.connection.execute(
+            "DELETE FROM transcript_segments
+             WHERE meeting_id = ?1 AND version = ?2 AND segment_id = ?3",
+            params![meeting_id, version, segment_id],
+        )?;
+        Ok(())
+    }
+
+    /// Replace the text of one segment: what deleting a selection leaves behind.
+    pub fn set_segment_text(
+        &self,
+        meeting_id: &str,
+        version: i64,
+        segment_id: &str,
+        text: &str,
+    ) -> Result<()> {
+        if text.trim().is_empty() {
+            return self.delete_segment(meeting_id, version, segment_id);
+        }
+        self.connection.execute(
+            "UPDATE transcript_segments SET text = ?4
+             WHERE meeting_id = ?1 AND version = ?2 AND segment_id = ?3",
+            params![meeting_id, version, segment_id, text],
+        )?;
+        Ok(())
+    }
+
     /// How many segments a version has.
     pub fn segment_count(&self, meeting_id: &str, version: i64) -> Result<i64> {
         Ok(self.connection.query_row(

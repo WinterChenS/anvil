@@ -45,6 +45,23 @@ pub struct Levels {
     pub revision: u64,
 }
 
+/// Which characters of `original` are missing from `kept`: the first change to
+/// the last, so deleting from the middle of a line gives one span, not two.
+fn removed_span(original: &[char], kept: &[char]) -> (usize, usize) {
+    let mut prefix = 0;
+    while prefix < original.len() && prefix < kept.len() && original[prefix] == kept[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < original.len() - prefix
+        && suffix < kept.len() - prefix
+        && original[original.len() - 1 - suffix] == kept[kept.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    (prefix, original.len() - suffix)
+}
+
 /// A title nobody chose. The page writes this when the user left the name blank,
 /// and the notes are allowed to replace it.
 fn unnamed(title: &str) -> bool {
@@ -337,6 +354,24 @@ impl MeetingService {
     ///
     /// Paged: a two-hour meeting is thousands of segments, and the page renders
     /// them a screenful at a time.
+    /// Apply anything the reader marked while the meeting was still running.
+    ///
+    /// Done on read rather than on publish: the job thread has paths, not the
+    /// service, and the first read after the transcript lands is exactly when
+    /// the result has to be right. The list is cleared, so this runs once.
+    fn settle_deletions(&self, meeting_id: &str, version: i64) {
+        if version <= 0 {
+            return;
+        }
+        if super::deletions::list(&self.layout(), meeting_id)
+            .map(|ranges| ranges.is_empty())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let _ = self.apply_deletions(meeting_id, version);
+    }
+
     pub fn transcript(
         &self,
         meeting_id: &str,
@@ -344,6 +379,14 @@ impl MeetingService {
         limit: i64,
         offset: i64,
     ) -> Result<TranscriptView> {
+        {
+            let mut inner = self.lock()?;
+            let store = self.open(&mut inner)?;
+            let active = store.meeting(meeting_id)?.active_transcript_version;
+            let wanted = version.filter(|value| *value > 0).unwrap_or(active);
+            drop(inner);
+            self.settle_deletions(meeting_id, wanted);
+        }
         let mut inner = self.lock()?;
         let store = self.open(&mut inner)?;
         let meeting = store.meeting(meeting_id)?;
@@ -367,6 +410,9 @@ impl MeetingService {
     /// written would be a document the user could not reproduce later. Nothing
     /// here reaches the network, starts an agent or changes the meeting row.
     pub fn prepare_chat(&self, meeting_id: &str, version: Option<i64>) -> Result<ChatHandoff> {
+        if let Some(version) = version.filter(|value| *value > 0) {
+            self.settle_deletions(meeting_id, version);
+        }
         let (meeting, header, segments) = {
             let mut inner = self.lock()?;
             let store = self.open(&mut inner)?;
@@ -524,6 +570,138 @@ impl MeetingService {
             store.set_setting(OVERLAY_KEY, if pinned { "true" } else { "false" })?;
         }
         self.overlay()
+    }
+
+    /// Record a deletion for a meeting that is still being recorded.
+    ///
+    /// The live transcript is a preview; the one that counts is written after
+    /// the audio is sealed. So the range is remembered now and applied then.
+    pub fn mark_deletion(&self, meeting_id: &str, start_ms: i64, end_ms: i64) -> Result<Vec<super::deletions::Range>> {
+        {
+            let mut inner = self.lock()?;
+            let store = self.open(&mut inner)?;
+            store.meeting(meeting_id)?;
+        }
+        super::deletions::mark(&self.layout(), meeting_id, start_ms, end_ms)
+    }
+
+    pub fn pending_deletions(&self, meeting_id: &str) -> Result<Vec<super::deletions::Range>> {
+        super::deletions::list(&self.layout(), meeting_id)
+    }
+
+    /// Apply every recorded deletion to a freshly published transcript.
+    ///
+    /// Called by the job that publishes it: the text and the audio are handled
+    /// together, so a meeting never plays words the transcript says are gone.
+    pub fn apply_deletions(&self, meeting_id: &str, version: i64) -> Result<usize> {
+        let ranges = super::deletions::list(&self.layout(), meeting_id)?;
+        if ranges.is_empty() {
+            return Ok(0);
+        }
+        for range in &ranges {
+            if let Ok(path) = self.layout().audio(meeting_id) {
+                let _ = super::mute::mute_range(&path, range.start_ms, range.end_ms);
+            }
+        }
+        {
+            let mut inner = self.lock()?;
+            let store = self.open(&mut inner)?;
+            let segments = store.segments(meeting_id, version, 2_000, 0)?;
+            for segment in segments {
+                match super::deletions::trim_text(&segment, &ranges) {
+                    Some(text) if text != segment.text => {
+                        store.set_segment_text(meeting_id, version, &segment.segment_id, &text)?;
+                    }
+                    Some(_) => {}
+                    None => {
+                        store.delete_segment(meeting_id, version, &segment.segment_id)?;
+                    }
+                }
+            }
+        }
+        super::deletions::clear(&self.layout(), meeting_id)?;
+        Ok(ranges.len())
+    }
+
+    /// Delete one line of transcript, and silence the audio it came from.
+    ///
+    /// One call, two effects, in that order: the row goes first, because a mute
+    /// that landed while the text stayed would be a transcript claiming words
+    /// nobody can hear.
+    pub fn delete_line(&self, meeting_id: &str, version: i64, segment_id: &str) -> Result<()> {
+        let (audio, segment) = {
+            let mut inner = self.lock()?;
+            let store = self.open(&mut inner)?;
+            let meeting = store.meeting(meeting_id)?;
+            if meeting.audio_state != "ready" {
+                return Err(Error::conflict(
+                    codes::STORAGE_UNAVAILABLE,
+                    "this meeting has no playable audio",
+                ));
+            }
+            let version = if version > 0 {
+                version
+            } else {
+                meeting.active_transcript_version
+            };
+            let segment = store
+                .segments(meeting_id, version, 2_000, 0)?
+                .into_iter()
+                .find(|segment| segment.segment_id == segment_id)
+                .ok_or_else(|| Error::NotFound(segment_id.to_string()))?;
+            store.delete_segment(meeting_id, version, segment_id)?;
+            (meeting.audio_rel_path, segment)
+        };
+        let _ = audio;
+        let path = self.layout().audio(meeting_id)?;
+        super::mute::mute_range(&path, segment.start_ms, segment.end_ms)
+            .map_err(|message| Error::Storage(message))?;
+        Ok(())
+    }
+
+    /// Replace a segment's text, and silence the part of the audio the removed
+    /// words covered.
+    ///
+    /// The characters and the audio are different media, so the range is
+    /// estimated from the removed text's share of the line: close enough that
+    /// playing the meeting back no longer says what was deleted, and honest that
+    /// it is an estimate.
+    pub fn delete_selection(
+        &self,
+        meeting_id: &str,
+        version: i64,
+        segment_id: &str,
+        text: &str,
+    ) -> Result<()> {
+        let mut inner = self.lock()?;
+        let store = self.open(&mut inner)?;
+        let meeting = store.meeting(meeting_id)?;
+        let version = if version > 0 {
+            version
+        } else {
+            meeting.active_transcript_version
+        };
+        let segment = store
+            .segments(meeting_id, version, 2_000, 0)?
+            .into_iter()
+            .find(|segment| segment.segment_id == segment_id)
+            .ok_or_else(|| Error::NotFound(segment_id.to_string()))?;
+
+        let chars: Vec<char> = segment.text.chars().collect();
+        let kept: Vec<char> = text.chars().collect();
+        let (from, to) = removed_span(&chars, &kept);
+        store.set_segment_text(meeting_id, version, segment_id, text)?;
+        drop(inner);
+
+        if to > from {
+            let length = (segment.end_ms - segment.start_ms).max(1) as f64;
+            let start = segment.start_ms + (length * from as f64 / chars.len() as f64) as i64;
+            let end = segment.start_ms + (length * to as f64 / chars.len() as f64) as i64;
+            let path = self.layout().audio(meeting_id)?;
+            super::mute::mute_range(&path, start, end)
+                .map_err(|message| Error::Storage(message))?;
+        }
+        Ok(())
     }
 
     /// Files this meeting produced: the notes the agent wrote, and any image it

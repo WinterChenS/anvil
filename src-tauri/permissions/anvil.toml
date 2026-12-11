@@ -606,6 +606,26 @@ description = "Allows stopping the import running in this process, leaving no ha
 commands.allow = ["meeting_cancel_import"]
 
 [[permission]]
+identifier = "allow-meeting-mark-deletion"
+description = "Allows remembering a stretch of a meeting to delete once its transcript is final."
+commands.allow = ["meeting_mark_deletion"]
+
+[[permission]]
+identifier = "allow-meeting-pending-deletions"
+description = "Allows reading which stretches of a meeting are marked for deletion."
+commands.allow = ["meeting_pending_deletions"]
+
+[[permission]]
+identifier = "allow-meeting-delete-line"
+description = "Allows deleting one transcript line and silencing its audio."
+commands.allow = ["meeting_delete_line"]
+
+[[permission]]
+identifier = "allow-meeting-delete-selection"
+description = "Allows deleting part of a transcript line and silencing the audio it covered."
+commands.allow = ["meeting_delete_selection"]
+
+[[permission]]
 identifier = "allow-meeting-artifacts"
 description = "Allows listing the files a meeting produced."
 commands.allow = ["meeting_artifacts"]

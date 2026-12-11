@@ -1782,3 +1782,78 @@
   border: 0;
   background: #ffffff;
 }
+
+/* ------------------------------------------------------------- deleting text */
+
+.mtg-segment-row {
+  position: relative;
+}
+
+/* The delete button only appears for the line under the pointer: a wall of
+   trash icons is not a transcript. */
+.mtg-row-delete {
+  position: absolute;
+  top: 50%;
+  right: var(--space-4);
+  transform: translateY(-50%);
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--muted);
+  opacity: 0;
+  pointer-events: none;
+  cursor: pointer;
+  transition:
+    opacity var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+}
+
+.mtg-segment-row:hover .mtg-row-delete,
+.mtg-row-delete:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.mtg-row-delete:hover {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+.mtg-selection-bubble {
+  position: fixed;
+  z-index: 30;
+  padding: 5px var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--r-full);
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+  color: var(--fg);
+  font-size: var(--text-xs-plus);
+  cursor: pointer;
+}
+
+.mtg-selection-bubble:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.mtg-dialog-quote {
+  padding-top: 0;
+  color: var(--muted);
+  font-style: italic;
+}
+
+/* A line struck out while the meeting runs: it is still on screen, because the
+   transcript that counts is written afterwards and the mark is a promise, not a
+   deletion yet. */
+.mtg-segment-text.is-struck {
+  text-decoration: line-through;
+  text-decoration-thickness: 1px;
+  color: var(--muted);
+  opacity: 0.65;
+}
