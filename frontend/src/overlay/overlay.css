@@ -17,7 +17,16 @@ body.overlay-body {
   color-scheme: dark;
 }
 
+/* The glass: one surface for both shapes, so they read as the same object. */
 .ov-card,
+.ov-square {
+  background: color-mix(in oklab, var(--surface, #ffffff) 88%, transparent);
+  border: 1px solid color-mix(in oklab, var(--border-strong, #d6d9e0) 70%, transparent);
+  box-shadow: var(--shadow-lg, 0 24px 60px -24px rgba(0, 0, 0, 0.3));
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-user-select: none;
+  user-select: none;
+}
 
 .ov-card {
   display: flex;
@@ -33,8 +42,6 @@ body.overlay-body {
   display: flex;
   align-items: center;
   gap: 8px;
-  /* The row is the drag handle; the buttons opt out below. */
-  -webkit-app-region: drag;
 }
 
 .ov-dot {
@@ -205,13 +212,10 @@ body.overlay-body {
 
 .ov-shell {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
   width: 100%;
   height: 100%;
   padding: 2px;
   box-sizing: border-box;
-  -webkit-app-region: drag;
 }
 
 .ov-square {
@@ -220,25 +224,38 @@ body.overlay-body {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 4px;
   flex: 1;
-  border: 1px solid color-mix(in oklab, var(--border-strong, #d6d9e0) 70%, transparent);
-  border-radius: 14px;
-  background: color-mix(in oklab, var(--surface, #ffffff) 86%, transparent);
-  box-shadow: var(--shadow-lg, 0 24px 60px -24px rgba(0, 0, 0, 0.3));
-  backdrop-filter: blur(18px) saturate(140%);
+  padding: 8px 0 6px;
+  border-radius: 16px;
   opacity: 0.94;
   transition: opacity 140ms ease;
-  -webkit-user-select: none;
-  user-select: none;
 }
 
 .ov-square:hover {
   opacity: 1;
 }
 
+.ov-square-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ov-square-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.ov-square-actions .ov-btn {
+  width: 38px;
+  height: 30px;
+  border-radius: 9px;
+  background: color-mix(in oklab, var(--fg, #1a1d23) 6%, transparent);
+}
+
 .ov-square-time {
-  font-size: 22px;
+  font-size: 20px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.01em;
@@ -275,22 +292,42 @@ body.overlay-body {
   background: color-mix(in oklab, var(--surface, #fff) 70%, transparent);
 }
 
-.ov-mini-actions {
-  display: flex;
-  gap: 6px;
-  justify-content: center;
-  flex: none;
-  height: 38px;
-  -webkit-app-region: no-drag;
+/* The right-click menu: the only way back to the meeting now that the arrow
+   button is gone. */
+.ov-menu {
+  position: fixed;
+  z-index: 10;
+  display: grid;
+  width: 100px;
+  padding: 3px;
+  border: 1px solid var(--border, #dcdfe5);
+  border-radius: 10px;
+  background: var(--surface, #ffffff);
+  box-shadow: var(--shadow-lg, 0 18px 40px -18px rgba(0, 0, 0, 0.35));
 }
 
-.ov-mini-actions .ov-btn {
-  width: 54px;
-  height: 38px;
-  border-radius: 10px;
-  background: color-mix(in oklab, var(--surface, #ffffff) 86%, transparent);
-  backdrop-filter: blur(18px) saturate(140%);
-  border: 1px solid color-mix(in oklab, var(--border-strong, #d6d9e0) 70%, transparent);
+.ov-menu button {
+  padding: 5px 7px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg, #1a1d23);
+  font-size: 11.5px;
+  text-align: start;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ov-menu button:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--fg, #1a1d23) 7%, transparent);
+}
+
+.ov-menu button.is-danger {
+  color: var(--danger, #c0392b);
+}
+
+.ov-menu button:disabled {
+  opacity: 0.5;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -299,3 +336,8 @@ body.overlay-body {
     transition: none;
   }
 }
+
+/* Dragging is the page's own: `-webkit-app-region: drag` runs the OS move loop,
+   which swallows the second click of a double click, so there is none left in
+   this stylesheet. The handlers in Overlay.tsx start the drag once the pointer
+   has actually moved. */

@@ -31,10 +31,11 @@ pub const SHAPE_EVENT: &str = "anvil://meeting-overlay-shape";
 const CARD_W: f64 = 320.0;
 const CARD_H: f64 = 108.0;
 
-/// The collapsed square, with the two buttons under it: 120 wide, 120 of square
-/// and a 44-high row of buttons.
-const SQUARE_W: f64 = 120.0;
-const SQUARE_H: f64 = 164.0;
+/// The collapsed square: the clock, the expand button and the two controls, all
+/// inside one frame. Small enough to sit out of the way, big enough that the
+/// time is readable at a glance.
+const SQUARE_W: f64 = 116.0;
+const SQUARE_H: f64 = 116.0;
 
 /// Smallest the window is ever allowed to be, for the platform's sake.
 const MIN: f64 = 96.0;
@@ -298,6 +299,22 @@ pub fn focus_main(app: &AppHandle) {
         let _ = main.set_focus();
     }
     let _ = app.emit_to(WINDOW, FOCUS_EVENT, serde_json::json!({}));
+
+    // A double click on this frameless window is also a non-client double click,
+    // which Windows answers by minimising it. Put it back: the reader asked to
+    // see the meeting, not to lose the float.
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        // Twice, a moment apart: the platform's own handling of the double click
+        // can land after the first attempt.
+        for wait in [400_u64, 1_100] {
+            std::thread::sleep(Duration::from_millis(wait));
+            if let Some(window) = handle.get_webview_window(WINDOW) {
+                let _ = window.unminimize();
+                let _ = window.show();
+            }
+        }
+    });
 }
 
 /// Start the policy poller. Runs for the life of the process.
@@ -366,11 +383,11 @@ mod tests {
         let card = size_of(false, 1.0);
         let square = size_of(true, 1.0);
         assert_eq!(card, (320, 108));
-        assert_eq!(square, (120, 164));
+        assert_eq!(square, (116, 116));
         // Collapsing must not make the window wider, or the reshape would push
         // it off the right edge for nothing.
         assert!(square.0 < card.0);
-        assert!(square.1 > card.1, "the buttons live under the square");
+        assert!(square.0 == square.1, "a square, as the reader asked");
     }
 
     #[test]
@@ -405,8 +422,8 @@ mod tests {
             Rect {
                 x: 1800,
                 y: 876,
-                width: 120,
-                height: 164
+                width: 116,
+                height: 116
             }
         );
         // Expanded from there it would hang off the bottom-right; clamp pulls it in.

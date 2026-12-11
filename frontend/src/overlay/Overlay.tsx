@@ -46,6 +46,10 @@ const IDLE: RecordingSnapshot = {
 
 const EMPTY_LIVE: LiveView = { lines: [], coveredMs: 0, lagging: false }
 
+/** The context menu's own size, so it can be kept inside a 116px window. */
+const MENU_W = 100
+const MENU_H = 86
+
 /** How often the card reads the recorder. */
 const POLL_MS = 1000
 /** The transcript moves slower than the clock; nobody needs 1 Hz text. */
@@ -81,6 +85,58 @@ export default function Overlay() {
   const [error, setError] = useState<string | null>(null)
   const revision = useRef(0)
   const host = isTauriHost()
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null)
+  const press = useRef<{ x: number; y: number } | null>(null)
+  /** Last left press, for the double-click the platform will not report. */
+  const lastTap = useRef<{ at: number; x: number; y: number } | null>(null)
+  /** The press that opened the menu must not also close it: on Windows the
+   *  down event can arrive after the context menu event. */
+  const ignoreCloseUntil = useRef(0)
+  const dragging = useRef(false)
+
+  // Drag by hand instead of with `-webkit-app-region: drag`: the platform's drag
+  // loop swallows the second click, which is why a double click never reached
+  // the page. Here a press only becomes a drag once the pointer has moved.
+  const beginPress = (event: React.PointerEvent) => {
+    // The webview's own context menu is off, and on some engines that also means
+    // no `contextmenu` event reaches the page: ask on the right press instead.
+    if (event.button === 2) {
+      event.preventDefault()
+      ignoreCloseUntil.current = Date.now() + 250
+      setMenu({ x: event.clientX, y: event.clientY })
+      return
+    }
+    if (event.button !== 0) return
+    // A frameless, always-on-top window does not get a `dblclick`: the presses
+    // arrive one by one. Two of them, close in time and place, are a double
+    // click — detected here rather than waited for.
+    const now = Date.now()
+    const tap = lastTap.current
+    if (tap && now - tap.at < 400 && Math.hypot(event.screenX - tap.x, event.screenY - tap.y) < 6) {
+      lastTap.current = null
+      press.current = null
+      back()
+      return
+    }
+    lastTap.current = { at: now, x: event.screenX, y: event.screenY }
+    press.current = { x: event.screenX, y: event.screenY }
+  }
+  const maybeDrag = (event: React.PointerEvent) => {
+    const start = press.current
+    if (!start || dragging.current || event.buttons === 0) return
+    if (Math.hypot(event.screenX - start.x, event.screenY - start.y) < 4) return
+    dragging.current = true
+    void invokeHost('plugin:window|start_dragging', { label: 'meeting-overlay' }).catch(() => {
+      dragging.current = false
+    })
+  }
+  const endPress = () => {
+    press.current = null
+    // The flag clears after the click, so a double click is not read as a drag.
+    window.setTimeout(() => {
+      dragging.current = false
+    }, 0)
+  }
 
   const apply = useCallback((next: RecordingSnapshot) => {
     if (!next) return
@@ -153,6 +209,25 @@ export default function Overlay() {
   }, [host])
 
   const paused = snapshot.state === 'paused'
+  const menuOpen = menu !== null
+
+  useEffect(() => {
+    if (!menuOpen) return
+    const close = () => {
+      if (Date.now() < ignoreCloseUntil.current) return
+      setMenu(null)
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') close()
+    }
+    // Capture on both, so a click on a menu item still runs its action first.
+    window.addEventListener('pointerdown', close, true)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('pointerdown', close, true)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [menuOpen])
 
   const act = async (run: () => Promise<unknown>) => {
     setBusy(true)
@@ -220,20 +295,69 @@ export default function Overlay() {
     </button>
   )
 
-  // Folded: a square holding the clock, with the two buttons under it. A double
-  // click asks for the meeting back.
+  // The right-click menu replaces the webview's own. A frameless window has no
+  // other way to reach 回到主窗口 once the arrow button is gone.
+  const contextMenu = () =>
+    menu && (
+      <div
+        className="ov-menu"
+        role="menu"
+        // The menu lives inside the window, and the window is small: it is
+        // clamped so every item stays reachable in both shapes.
+        style={{
+          left: Math.max(4, Math.min(menu.x, window.innerWidth - MENU_W - 4)),
+          top: Math.max(4, Math.min(menu.y, window.innerHeight - MENU_H - 4)),
+        }}
+      >
+        <button type="button" role="menuitem" onClick={back}>
+          回到主窗口
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          onClick={() => void toggle()}
+          disabled={busy}
+        >
+          {paused ? '继续录音' : '暂停录音'}
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          className="is-danger"
+          onClick={() => void stop()}
+          disabled={busy}
+        >
+          结束并保存
+        </button>
+      </div>
+    )
+
+  // Folded: one square holding everything — the clock, the expand button and the
+  // two controls. A double click asks for the meeting back.
   if (collapsed) {
     return (
-      <div className="ov-shell" onDoubleClick={back} title="双击打开会议">
-        <div className="ov-square" data-paused={paused} data-tauri-drag-region>
+      <div
+        className="ov-shell"
+        onPointerDown={beginPress}
+        onPointerMove={maybeDrag}
+        onPointerUp={endPress}
+        onDoubleClick={back}
+        onContextMenu={(event) => {
+          event.preventDefault()
+          setMenu({ x: event.clientX, y: event.clientY })
+        }}
+        title="双击打开会议"
+      >
+        <div className="ov-square" data-paused={paused}>
           <button
             type="button"
             className="ov-expand"
             onClick={() => reshape(false)}
+            onPointerDown={(event) => event.stopPropagation()}
             aria-label="放大"
             title="放大"
           >
-            <svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true">
               <path
                 d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"
                 fill="none"
@@ -244,14 +368,17 @@ export default function Overlay() {
               />
             </svg>
           </button>
-          <span className={paused ? 'ov-dot ov-dot-paused' : 'ov-dot'} aria-hidden="true" />
-          <span className="ov-square-time">{clock}</span>
+          <span className="ov-square-meta">
+            <span className={paused ? 'ov-dot ov-dot-paused' : 'ov-dot'} aria-hidden="true" />
+            <span className="ov-square-time">{clock}</span>
+          </span>
+          <span className="ov-square-actions">
+            {pauseButton(status)}
+            {stopButton(status)}
+          </span>
           <span className="ov-sr">{status}</span>
         </div>
-        <div className="ov-mini-actions">
-          {pauseButton(status)}
-          {stopButton(status)}
-        </div>
+        {contextMenu()}
       </div>
     )
   }
@@ -259,8 +386,20 @@ export default function Overlay() {
   const recent = live.lines.slice(-2)
 
   return (
-    <div className="ov-card" data-paused={paused} onDoubleClick={back} title="双击打开会议">
-      <div className="ov-row" data-tauri-drag-region>
+    <div
+      className="ov-card"
+      data-paused={paused}
+      onPointerDown={beginPress}
+      onPointerMove={maybeDrag}
+      onPointerUp={endPress}
+      onDoubleClick={back}
+      onContextMenu={(event) => {
+        event.preventDefault()
+        setMenu({ x: event.clientX, y: event.clientY })
+      }}
+      title="双击打开会议"
+    >
+      <div className="ov-row">
         <span className={paused ? 'ov-dot ov-dot-paused' : 'ov-dot'} aria-hidden="true" />
         <span className="ov-time">{clock}</span>
         <span className="ov-state">{status}</span>
@@ -288,7 +427,7 @@ export default function Overlay() {
         </span>
       </div>
 
-      <div className="ov-lines" data-tauri-drag-region aria-live="off">
+      <div className="ov-lines" aria-live="off">
         {recent.length === 0 ? (
           <p className="ov-line ov-line-muted">
             {live.error ? `转写暂时不可用（${live.error}）` : '正在听，第一段文字稍后出现…'}
@@ -302,6 +441,7 @@ export default function Overlay() {
           ))
         )}
       </div>
+      {contextMenu()}
     </div>
   )
 }
