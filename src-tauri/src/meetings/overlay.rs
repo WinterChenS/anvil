@@ -27,9 +27,10 @@ pub const FOCUS_EVENT: &str = "anvil://meeting-focus";
 /// Event telling the page which shape it is in.
 pub const SHAPE_EVENT: &str = "anvil://meeting-overlay-shape";
 
-/// The open card.
-const CARD_W: f64 = 320.0;
-const CARD_H: f64 = 108.0;
+/// The open card. Narrow on purpose: two lines of transcript and the clock, not
+/// a panel. The width is also what makes it easy to park out of the way.
+const CARD_W: f64 = 288.0;
+const CARD_H: f64 = 100.0;
 
 /// The collapsed square: the clock, the expand button and the two controls, all
 /// inside one frame. Small enough to sit out of the way, big enough that the
@@ -76,9 +77,13 @@ impl OverlayState {
 }
 
 /// Whether the float belongs on screen.
+///
+/// It follows the meeting window: while that window is in front the reader can
+/// see the recorder controls there, and the moment it is covered, minimised or
+/// left behind the float takes over. `pinned` keeps it up regardless.
 #[must_use]
-pub fn should_show(recording: bool, pinned: bool, main_minimised: bool) -> bool {
-    recording && (pinned || main_minimised)
+pub fn should_show(recording: bool, pinned: bool, main_in_front: bool) -> bool {
+    recording && (pinned || !main_in_front)
 }
 
 /// The size of a shape at a display scale.
@@ -345,9 +350,12 @@ pub fn spawn(app: AppHandle) {
                     hide(&app);
                     continue;
                 }
-                let minimised = app
+                // "In front" is focus, not just geometry: a window covered by
+                // another application is exactly when the float is worth having,
+                // and asking the OS about occlusion is unreliable for webviews.
+                let main_in_front = app
                     .get_webview_window("main")
-                    .and_then(|main| main.is_minimized().ok())
+                    .and_then(|main| main.is_focused().ok())
                     .unwrap_or(false);
                 let pinned = app
                     .try_state::<OverlayState>()
@@ -357,7 +365,7 @@ pub fn spawn(app: AppHandle) {
                     .get_webview_window(WINDOW)
                     .and_then(|window| window.is_visible().ok())
                     .unwrap_or(false);
-                if should_show(recording, pinned, minimised) {
+                if should_show(recording, pinned, main_in_front) {
                     if !visible
                         && let Err(error) = show(&app)
                     {
@@ -382,7 +390,7 @@ mod tests {
     fn the_two_shapes_are_the_card_and_a_square_plus_its_buttons() {
         let card = size_of(false, 1.0);
         let square = size_of(true, 1.0);
-        assert_eq!(card, (320, 108));
+        assert_eq!(card, (288, 100));
         assert_eq!(square, (116, 116));
         // Collapsing must not make the window wider, or the reshape would push
         // it off the right edge for nothing.
@@ -442,12 +450,12 @@ mod tests {
 
     #[test]
     fn the_float_appears_when_it_is_asked_for() {
-        // Pinned: stays up while the app is in front.
-        assert!(should_show(true, true, false));
-        // Not pinned: only once the main window is out of the way.
-        assert!(!should_show(true, false, false));
-        assert!(should_show(true, false, true));
+        // Pinned: stays up even while the meeting window is in front.
+        assert!(should_show(true, true, true));
+        // Not pinned: only once the meeting window is covered or behind.
+        assert!(!should_show(true, false, true));
+        assert!(should_show(true, false, false));
         // Nothing recording, nothing to show.
-        assert!(!should_show(false, true, true));
+        assert!(!should_show(false, true, false));
     }
 }

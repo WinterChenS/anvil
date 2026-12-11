@@ -31,10 +31,10 @@ body.overlay-body {
 .ov-card {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
   height: calc(100% - 8px);
   margin: 4px;
-  padding: 8px 8px 9px 12px;
+  padding: 6px 8px 7px 10px;
   border-radius: 14px;
 }
 
@@ -150,8 +150,10 @@ body.overlay-body {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  justify-content: flex-end;
-  gap: 2px;
+  /* Under the row, not pinned to the bottom: a gap in the middle of a two-line
+     card reads as a mistake, and the last line was being clipped by the edge. */
+  justify-content: flex-start;
+  gap: 1px;
   overflow: hidden;
   padding-right: 2px;
 }
