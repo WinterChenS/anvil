@@ -6,7 +6,7 @@
 
 | 项 | 结果 |
 |---|---|
-| NSIS 安装包产出 | **PASS**，`Anvil_0.1.42_x64-setup.exe`，295,700,702 字节 |
+| NSIS 安装包产出 | **PASS**，`Anvil_0.1.42_x64-setup.exe`，355,013,909 字节 |
 | 安装到独立目录并启动 | **PASS**，静默安装后目录含 anvil.exe、三个 MinGW 运行时 DLL、frontend、runtime |
 | 会议页在「数据目录在 C:」时可用 | **PASS**（修复后），不再报 `存储不可用` |
 | release 二进制启动 | **PASS**，`anvil.exe` 43,535,492 字节，窗口与工作台渲染 |
@@ -85,7 +85,7 @@ whisper.cpp 是 C++，在本机 windows-gnu 工具链下编译后，`anvil.exe` 
 产物校验：
 
 ```text
-6e8948bbf4e72873426e3e0e7dd02c22416c7c7c3aec80bddd21b1d410048607  Anvil_0.1.42_x64-setup.exe
+cef051c0645d7dafe801942d73c1a7153ee1228ba5065bdcd4b86044457eb33c  Anvil_0.1.42_x64-setup.exe
 ```
 
 （`dd2c0ba6…` 是会议页视觉重做后的包。更早的 `aba77716…` 功能正确但界面是线框风格；
@@ -141,3 +141,31 @@ cargo 打包时经 tauri.bundle.conf.json 的 resources 映射到 models/ggml-sm
 | 解出后 SHA-256 | `49c8fb02b65e6049d5fa6c04f81f53b867b5ec9540406812c643f177317f779f`，与 `MODEL_SHA256` 一致 |
 | 无网络/无下载时能否转写 | PASS：全新 profile 下 `转写` 直接开始，未触发下载（release 构建，资源在 exe 同目录） |
 | 运行时查找顺序 | 先用户下载的 `data/models/whisper/`，再 exe 旁的 `models/`；两者都没有才走下载 |
+
+## 实时链路：Silero VAD + ONNX Runtime（MT-04R）
+
+实时转写按参考实现（Meetily）的做法重做：VAD 换成 Silero ONNX 模型，参数与参考一致
+（0.50/0.35、redemption 500ms 实时 / 2000ms 批量、pre 300ms、post 400ms、min 250ms），
+引擎常驻，按停顿切句。
+
+| 资产 | 来源 | 大小 | SHA-256 |
+|---|---|---|---|
+| `onnxruntime.dll` | ONNX Runtime v1.22.0 win-x64 | 12,418,080 | `579b636403983254346a5c1d80bd28f1519cd1e284cd204f8d4ff41f8d711559` |
+| `ggml-base-q5_1.bin` | ggerganov/whisper.cpp | 59,707,625 | `422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898` |
+| `ggml-small-q8_0.bin` | ggerganov/whisper.cpp | 264,464,607 | `49c8fb02b65e6049d5fa6c04f81f53b867b5ec9540406812c643f177317f779f` |
+
+安装包内三者均已用 7-Zip 解出比对，哈希与上表一致。
+
+windows-gnu 工具链没有 `ort-sys` 预编译包，导入库由 `scripts/stage-onnxruntime.sh`
+用 MinGW 的 `gendef` + `dlltool` 从 DLL 生成（该 DLL 只导出 `OrtGetApiBase`）。
+
+### 本机实测（release）
+
+| 模型 | 28.5 秒音频耗时 | 相对实时 |
+|---|---|---|
+| small-q8_0 | 58.7 s | 0.5× |
+| base-q5_1 | 16.7 s | 1.7× |
+| tiny-q5_1 | 16.8 s | 1.7× |
+
+每句固定消耗一个 30 秒窗口（whisper 补零），本机约 8 秒/窗口，模型加载仅 90 ms。
+因此本机实时转写会落后并追赶，页面如实提示；普通笔记本约快 5–10 倍，可跟上。

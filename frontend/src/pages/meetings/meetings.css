@@ -1650,3 +1650,51 @@
   font-size: var(--text-xs-plus);
   color: var(--warn);
 }
+
+/* A live line arrives by being written, not by appearing: the ink is tinted with
+   the accent for the length of the sentence and settles to normal as it lands. */
+.mtg-segment-text .is-typing {
+  background-image: linear-gradient(90deg, var(--fg) 0%, var(--fg) 45%, var(--accent) 100%);
+  background-size: 220% 100%;
+  background-position: 100% 0;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: mtg-ink 1.1s linear both;
+}
+
+@keyframes mtg-ink {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: 0 0;
+  }
+}
+
+.mtg-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 1px;
+  vertical-align: -0.12em;
+  background: var(--accent);
+  animation: mtg-caret 1s steps(2, start) infinite;
+}
+
+@keyframes mtg-caret {
+  50% {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mtg-segment-text .is-typing {
+    background: none;
+    -webkit-text-fill-color: currentColor;
+  }
+
+  .mtg-caret {
+    display: none;
+  }
+}

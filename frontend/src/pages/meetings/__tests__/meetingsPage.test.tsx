@@ -392,7 +392,8 @@ describe('a recording in progress', () => {
     renderAt('/meetings')
 
     expect(await screen.findByText('先对齐一下本周的目标。')).toBeInTheDocument()
-    expect(screen.getByText('第二个议题是发布节奏。')).toBeInTheDocument()
+    // The newest line types itself in, so it is only whole once the caret is gone.
+    expect(await screen.findByText('第二个议题是发布节奏。', {}, { timeout: 3000 })).toBeInTheDocument()
     // Timestamps are the position in the meeting, not the time of day.
     expect(screen.getByText('[00:22]')).toBeInTheDocument()
     expect(screen.queryByText('等待会议开始')).toBeNull()

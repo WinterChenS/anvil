@@ -239,7 +239,6 @@ export default function RecordPage() {
         <header className="mtg-stage-head">
           <div>
             <h2 id="mtg-live-title">{t('meetings.transcript')}</h2>
-            <p>{t('meetings.transcriptByTime')}</p>
           </div>
           {liveNote && (
             <p className="mtg-live-note" role="status">
@@ -270,7 +269,15 @@ export default function RecordPage() {
                 <li key={`${line.atMs}-${index}`}>
                   <div className="mtg-segment mtg-segment-static">
                     <span className="mtg-stamp">{formatStamp(line.atMs)}</span>
-                    <span className="mtg-segment-text">{line.text}</span>
+                    <span className="mtg-segment-text">
+                      <TypedLine
+                        text={line.text}
+                        // Only the line that just arrived types itself: the rest
+                        // were read already, and re-typing them on every poll
+                        // would be a page that never settles.
+                        animate={live.length === shown.length && index === shown.length - 1}
+                      />
+                    </span>
                   </div>
                 </li>
               ))}
@@ -477,6 +484,42 @@ export default function RecordPage() {
         {t('meetings.consentNote')}
       </p>
     </div>
+  )
+}
+
+/** A line of live transcript, written out as it arrives.
+ *
+ *  The pass hands back a whole sentence at once, so without this the text pops in
+ *  and the eye has to find its place again. Typing it at reading speed, with a
+ *  gradient that runs from the accent colour to the normal ink, gives the line an
+ *  arrival. `prefers-reduced-motion` gets the text immediately. */
+function TypedLine({ text, animate }: { text: string; animate: boolean }) {
+  const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
+  const [shown, setShown] = useState(animate && !reduced ? 0 : text.length)
+
+  useEffect(() => {
+    if (!animate || reduced) {
+      setShown(text.length)
+      return
+    }
+    setShown(0)
+    let index = 0
+    // About 22 steps whatever the length: long sentences must not take longer
+    // than short ones to appear.
+    const step = Math.max(1, Math.ceil(text.length / 22))
+    const timer = window.setInterval(() => {
+      index = Math.min(text.length, index + step)
+      setShown(index)
+      if (index >= text.length) window.clearInterval(timer)
+    }, 30)
+    return () => window.clearInterval(timer)
+  }, [animate, reduced, text])
+
+  return (
+    <>
+      <span className={shown < text.length ? 'is-typing' : undefined}>{text.slice(0, shown)}</span>
+      {shown < text.length && <i className="mtg-caret" aria-hidden="true" />}
+    </>
   )
 }
 
