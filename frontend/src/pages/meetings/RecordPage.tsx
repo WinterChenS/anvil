@@ -30,10 +30,8 @@ import {
   meetingCapabilities,
   meetingDevices,
   meetingDetail,
-  meetingInstallSkill,
   meetingMarkDeletion,
   meetingLevels,
-  meetingPrepareChat,
   setSummaryRequested,
   meetingLiveTranscript,
   meetingTranscript,
@@ -45,7 +43,7 @@ import {
   type TranscriptView,
 } from '../../meetings/client'
 import { useRecording } from '../../meetings/RecordingProvider'
-import { parkHandoff } from '../../meetings/handoff'
+import { keepSummaryPromise } from '../../meetings/autoSummary'
 import { errorText } from './MeetingsPage'
 import './meetings.css'
 
@@ -236,18 +234,7 @@ export default function RecordPage() {
     handedOff.current = wantsSummary
     void (async () => {
       try {
-        await meetingInstallSkill()
-        const prepared = await meetingPrepareChat(wantsSummary, version)
-        parkHandoff({
-          meetingId: wantsSummary,
-          title: prepared.title,
-          version: prepared.version,
-          path: prepared.path,
-          prompt: namedByAgent
-            ? `${prepared.prompt}\n\n这场会议还没有名字。请根据内容给它起一个不超过 15 个字的名字，写在纪要第一行的 <title>…</title> 里。`
-            : prepared.prompt,
-          auto: true,
-        })
+        await keepSummaryPromise(wantsSummary, version, namedByAgent)
         navigate('/chat?meetingHandoff=1')
       } catch (error) {
         setFailure(errorCode(error))

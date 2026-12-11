@@ -19,11 +19,14 @@
   代码：`RecordPage.tsx`（`UNTITLED`、`saveTitle`、`namedByAgent`）
 
 - [x] **弹窗询问是否生成会议纪要，选是则转写完成后自动交给 Agent**
+  标记存在宿主（`summary.<id>`），由**先看到转写的页面**兑现：录制页还开着就由它兑现，
+  已经离开就由会议详情页兑现（`keepSummaryPromise`），兑现后清除标记，只发一次。
   转写落地（`activeTranscriptVersion > 0`）后自动 `prepareChat` + `parkHandoff({auto:true})`
-  并跳转 `/chat?meetingHandoff=1`，由聊天页直接发送该轮（不再需要用户按发送）。
+  并跳转 `/chat?meetingHandoff=1`，聊天页直接发送该轮（不需要用户按发送）。
   判据：停止录音并选「生成纪要」→ 转写完成后自动进入会话并发出请求。
-  代码：`RecordPage.tsx` 的 `stop()`/`wantsSummary`；`handoff.ts` 的 `parkHandoff`；
-  `ChatPage.tsx` 的 `onAutoSend`
+  代码：`meetings/autoSummary.ts`、`RecordPage.tsx`、`MeetingDetailPage.tsx`、
+  `handoff.ts`、`ChatPage.tsx` 的 `onAutoSend`
+  未覆盖：只在打开录制页或该会议详情页时兑现；一直停在历史列表则等下次打开该会议。
 
 ## 三、纪要产物（HTML + 图片）
 
