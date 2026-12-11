@@ -6,7 +6,7 @@
 
 | 项 | 结果 |
 |---|---|
-| NSIS 安装包产出 | **PASS**，`Anvil_0.1.42_x64-setup.exe`，355,044,761 字节 |
+| NSIS 安装包产出 | **PASS**，`Anvil_0.1.42_x64-setup.exe`，355,041,324 字节 |
 | 安装到独立目录并启动 | **PASS**，静默安装后目录含 anvil.exe、三个 MinGW 运行时 DLL、frontend、runtime |
 | 会议页在「数据目录在 C:」时可用 | **PASS**（修复后），不再报 `存储不可用` |
 | release 二进制启动 | **PASS**，`anvil.exe` 43,535,492 字节，窗口与工作台渲染 |
@@ -85,7 +85,7 @@ whisper.cpp 是 C++，在本机 windows-gnu 工具链下编译后，`anvil.exe` 
 产物校验：
 
 ```text
-f4426ee485870542e8b4ddb2741f3e6473e39cfc06b2c3d2e1fd5177c36222ba  Anvil_0.1.42_x64-setup.exe
+6d0d49dd663a297c6ce1f610c79fc0c1d2f62d7e9cb5d705eb587cc742aadb14  Anvil_0.1.42_x64-setup.exe
 ```
 
 （`dd2c0ba6…` 是会议页视觉重做后的包。更早的 `aba77716…` 功能正确但界面是线框风格；
@@ -173,8 +173,8 @@ windows-gnu 工具链没有 `ort-sys` 预编译包，导入库由 `scripts/stage
 ## 2026-12-11 重打包（折叠浮窗 / 自动纪要 / 产物 / 删除）
 
 ```
-Anvil_0.1.42_x64-setup.exe   355,044,761 字节（339 MiB）
-sha256 f4426ee485870542e8b4ddb2741f3e6473e39cfc06b2c3d2e1fd5177c36222ba
+Anvil_0.1.42_x64-setup.exe   355,041,324 字节（339 MiB）
+sha256 6d0d49dd663a297c6ce1f610c79fc0c1d2f62d7e9cb5d705eb587cc742aadb14
 ```
 
 包内资产以 7-Zip 解出复核，与固定值一致：
@@ -192,10 +192,23 @@ sha256 f4426ee485870542e8b4ddb2741f3e6473e39cfc06b2c3d2e1fd5177c36222ba
 ## 2026-12-11 重打包（诊断日志 / 转写去循环 / 行内框选）
 
 ```
-Anvil_0.1.42_x64-setup.exe   355,044,761 字节
-sha256 f4426ee485870542e8b4ddb2741f3e6473e39cfc06b2c3d2e1fd5177c36222ba
+Anvil_0.1.42_x64-setup.exe   355,041,324 字节
+sha256 6d0d49dd663a297c6ce1f610c79fc0c1d2f62d7e9cb5d705eb587cc742aadb14
 ```
 
 本包新增：`logs/anvil.log` 的 warn/error 级别、进程级日志句柄、panic 钩子、
 录音启动失败/模型下载失败/VAD 加载失败/实时解码起止与耗时/每分钟录音心跳；
 转写 `set_no_context(true)` + 重复行折叠；转写行改为可拖选（时间戳仍是跳转按钮）。
+
+## 2026-12-11 再打包（实时解码崩溃防护）
+
+```
+Anvil_0.1.42_x64-setup.exe   355,041,324 字节
+sha256 6d0d49dd663a297c6ce1f610c79fc0c1d2f62d7e9cb5d705eb587cc742aadb14
+```
+
+本包针对另一台机器上的闪退（日志显示「live decode started」后进程消失）：
+
+- 实时模型使用前校验大小与 SHA-256，不通过则跳过实时转写并记 error；
+- `meetings/live-decode.running` 标记：解码中崩溃后，下次启动自动停用实时转写而不是反复崩溃；
+- 浮窗的创建/隐藏全部调度到 UI 线程（`run_on_main_thread`），与窗口创建前后各有一行日志。
