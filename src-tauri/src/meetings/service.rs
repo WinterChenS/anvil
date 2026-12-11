@@ -1084,7 +1084,18 @@ impl MeetingService {
                 // the pass is given the path that resolves, not the download
                 // location it would never find on a fresh install.
                 if preview {
-                    if let Some(weights) = self.live_model_store().resolved() {
+                    // Hashing here is the difference between "the fast model is
+                    // corrupt" and a native crash inside the decoder: whisper
+                    // does not check, it reads.
+                    let live_store = self.live_model_store();
+                    if let Err(problem) = live_store.verify() {
+                        crate::log::error(format!(
+                            "meetings: the live transcription model failed its check ({}): {problem}",
+                            problem.code()
+                        ));
+                        return Ok(snapshot);
+                    }
+                    if let Some(weights) = live_store.resolved() {
                         let language = language::resolve(
                             &language::DEFAULT.to_string(),
                             &language::system_locale(),

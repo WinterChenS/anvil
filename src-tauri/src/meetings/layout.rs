@@ -24,6 +24,9 @@ pub struct MeetingLayout {
     root: PathBuf,
 }
 
+/// Name of the marker the live pass writes while it is decoding.
+const CRASH_MARK: &str = "live-decode.running";
+
 impl MeetingLayout {
     /// Bind to `<data>/meetings`. The directory is created and volume-checked by
     /// [`MeetingLayout::ensure`].
@@ -67,6 +70,15 @@ impl MeetingLayout {
 
     /// The folder for one meeting. Validates the id first, so a forged id can
     /// never become a path.
+    /// Where the live pass leaves a mark while it is inside a decode.
+    ///
+    /// Next to the meetings, not inside one: the flag is about this machine's
+    /// ability to run the model, and it must be readable before a meeting exists.
+    #[must_use]
+    pub fn live_mark(&self) -> PathBuf {
+        self.root().join(CRASH_MARK)
+    }
+
     pub fn item_dir(&self, id: &str) -> Result<PathBuf> {
         if !model::valid_id(id) {
             return Err(Error::InvalidId(id.to_string()));

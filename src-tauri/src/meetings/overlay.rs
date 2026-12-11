@@ -173,6 +173,21 @@ fn work_area(app: &AppHandle) -> Option<Area> {
     })
 }
 
+/// Run work on the UI thread.
+///
+/// Creating a webview window off the main thread is the kind of thing that works
+/// in a debug run and takes the process down in a packaged one: on Windows the
+/// window has to be built by the thread that owns the message loop. Everything
+/// the overlay poller does to the window goes through here.
+fn on_main(app: &AppHandle, what: &'static str, work: impl FnOnce(AppHandle) + Send + 'static) {
+    let handle = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || work(handle)) {
+        crate::log::error(format!(
+            "meetings: {what} could not be scheduled on the UI thread: {error}"
+        ));
+    }
+}
+
 /// Create the window if needed, then show it.
 pub fn show(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     if let Some(window) = app.get_webview_window(WINDOW) {
@@ -188,6 +203,7 @@ pub fn show(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     } else {
         "overlay.html"
     };
+    crate::log::info("meetings: opening the floating window");
     let window = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App(url.into()))
         .title("Anvil")
         .inner_size(CARD_W, CARD_H)
@@ -207,6 +223,7 @@ pub fn show(app: &AppHandle) -> tauri::Result<WebviewWindow> {
 
     place(app, &window);
     window.show()?;
+    crate::log::info("meetings: the floating window is up");
     Ok(window)
 }
 
@@ -221,6 +238,8 @@ pub fn hide(app: &AppHandle) {
 
 /// Give the card a shape, animated from the one it has.
 pub fn set_collapsed(app: &AppHandle, collapsed: bool) -> tauri::Result<()> {
+    // Called from the page, which runs on the UI thread already; kept here so a
+    // future caller cannot reshape the window from a worker.
     let Some(state) = app.try_state::<OverlayState>() else {
         return Ok(());
     };
@@ -340,10 +359,14 @@ pub fn spawn(app: AppHandle) {
             loop {
                 std::thread::sleep(TICK);
                 if always {
-                    if app.get_webview_window(WINDOW).is_none()
-                        && let Err(error) = show(&app)
-                    {
-                        crate::log::error(format!("meetings: the floating window could not open: {error}"));
+                    if app.get_webview_window(WINDOW).is_none() {
+                        on_main(&app, "opening the floating window", |handle| {
+                            if let Err(error) = show(&handle) {
+                                crate::log::error(format!(
+                                    "meetings: the floating window could not open: {error}"
+                                ));
+                            }
+                        });
                     }
                     continue;
                 }
@@ -353,7 +376,9 @@ pub fn spawn(app: AppHandle) {
                 };
                 let recording = service.active_recording().is_some();
                 if !recording {
-                    hide(&app);
+                    if app.get_webview_window(WINDOW).is_some() {
+                        on_main(&app, "hiding the floating window", |handle| hide(&handle));
+                    }
                     continue;
                 }
                 // "In front" is focus, not just geometry: a window covered by
@@ -372,13 +397,17 @@ pub fn spawn(app: AppHandle) {
                     .and_then(|window| window.is_visible().ok())
                     .unwrap_or(false);
                 if should_show(recording, pinned, main_in_front) {
-                    if !visible
-                        && let Err(error) = show(&app)
-                    {
-                        crate::log::error(format!("meetings: the floating window could not open: {error}"));
+                    if !visible {
+                        on_main(&app, "opening the floating window", |handle| {
+                            if let Err(error) = show(&handle) {
+                                crate::log::error(format!(
+                                    "meetings: the floating window could not open: {error}"
+                                ));
+                            }
+                        });
                     }
-                } else {
-                    hide(&app);
+                } else if visible {
+                    on_main(&app, "hiding the floating window", |handle| hide(&handle));
                 }
             }
         })

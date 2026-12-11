@@ -49,6 +49,14 @@ const LAG_MS: u64 = 12_000;
 /// Never read more than this in one go; the buffer is a tail, not the file.
 const MAX_READ_MS: u64 = 25_000;
 
+/// Written before a decode and removed after one.
+///
+/// If the process is gone and this file is still there, the last run died inside
+/// a decode — a native crash there leaves no Rust panic to catch. The next run
+/// then leaves the live pass off and says why, instead of crash-looping the app
+/// on a machine where the model cannot run.
+const CRASH_MARK: &str = "live-decode.running";
+
 /// Lines the ring keeps. The floating window shows the last two.
 const RING: usize = 8;
 
@@ -196,6 +204,16 @@ fn run(
     let Ok(partial) = layout.partial_audio(meeting_id) else {
         return;
     };
+    // Last time this machine tried, it died mid-decode. Recording without a live
+    // preview is bad; killing the app over it is worse.
+    let mark = layout.live_mark();
+    if mark.exists() {
+        crate::log::error(
+            "meetings: the previous run died inside a live decode; the live transcript is              disabled for this recording (the final transcript is unaffected)",
+        );
+        let _ = std::fs::remove_file(&mark);
+        return;
+    }
     // Loaded once for the whole recording: reloading the weights per sentence
     // costs more than the decode and puts the text a minute behind the meeting.
     // The same thread count the final pass uses: one step short of the core
@@ -283,9 +301,13 @@ fn run(
                 utterance.start_ms,
                 utterance.samples.len()
             ));
+            // The mark goes down before the decode and comes up after it: a
+            // process that dies here leaves it behind for the next run to find.
+            let _ = std::fs::write(&mark, b"1");
             let started = std::time::Instant::now();
             match engine.transcribe(&utterance.samples) {
                 Ok(segments) => {
+                    let _ = std::fs::remove_file(&mark);
                     crate::log::info(format!(
                         "meetings: live decode finished in {:?}, {} line(s)",
                         started.elapsed(),
@@ -304,6 +326,7 @@ fn run(
                     live.push(&placed, base, utterance.end_ms as i64);
                 }
                 Err(error) => {
+                    let _ = std::fs::remove_file(&mark);
                     // One sentence failing is not fatal: say so and keep listening.
                     crate::log::warn(format!(
                         "meetings: a live sentence failed to decode: {} ({})",
