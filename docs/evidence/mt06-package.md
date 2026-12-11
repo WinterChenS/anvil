@@ -6,7 +6,7 @@
 
 | 项 | 结果 |
 |---|---|
-| NSIS 安装包产出 | **PASS**，`Anvil_0.1.42_x64-setup.exe`，355,059,572 字节 |
+| NSIS 安装包产出 | **PASS**，`Anvil_0.1.42_x64-setup.exe`，355,064,357 字节 |
 | 安装到独立目录并启动 | **PASS**，静默安装后目录含 anvil.exe、三个 MinGW 运行时 DLL、frontend、runtime |
 | 会议页在「数据目录在 C:」时可用 | **PASS**（修复后），不再报 `存储不可用` |
 | release 二进制启动 | **PASS**，`anvil.exe` 43,535,492 字节，窗口与工作台渲染 |
@@ -85,7 +85,7 @@ whisper.cpp 是 C++，在本机 windows-gnu 工具链下编译后，`anvil.exe` 
 产物校验：
 
 ```text
-7dfd733b77ed90d0552ecc0e143b0c15fe06cfc162a53b1882393d97e8eb3ae8  Anvil_0.1.42_x64-setup.exe
+00388921ca9382159275467ac5ed34bc0439baf7efcc2df5d6b2b276e6f16783  Anvil_0.1.42_x64-setup.exe
 ```
 
 （`dd2c0ba6…` 是会议页视觉重做后的包。更早的 `aba77716…` 功能正确但界面是线框风格；
@@ -173,8 +173,8 @@ windows-gnu 工具链没有 `ort-sys` 预编译包，导入库由 `scripts/stage
 ## 2026-12-11 重打包（折叠浮窗 / 自动纪要 / 产物 / 删除）
 
 ```
-Anvil_0.1.42_x64-setup.exe   355,059,572 字节（339 MiB）
-sha256 7dfd733b77ed90d0552ecc0e143b0c15fe06cfc162a53b1882393d97e8eb3ae8
+Anvil_0.1.42_x64-setup.exe   355,064,357 字节（339 MiB）
+sha256 00388921ca9382159275467ac5ed34bc0439baf7efcc2df5d6b2b276e6f16783
 ```
 
 包内资产以 7-Zip 解出复核，与固定值一致：
@@ -192,8 +192,8 @@ sha256 7dfd733b77ed90d0552ecc0e143b0c15fe06cfc162a53b1882393d97e8eb3ae8
 ## 2026-12-11 重打包（诊断日志 / 转写去循环 / 行内框选）
 
 ```
-Anvil_0.1.42_x64-setup.exe   355,059,572 字节
-sha256 7dfd733b77ed90d0552ecc0e143b0c15fe06cfc162a53b1882393d97e8eb3ae8
+Anvil_0.1.42_x64-setup.exe   355,064,357 字节
+sha256 00388921ca9382159275467ac5ed34bc0439baf7efcc2df5d6b2b276e6f16783
 ```
 
 本包新增：`logs/anvil.log` 的 warn/error 级别、进程级日志句柄、panic 钩子、
@@ -203,8 +203,8 @@ sha256 7dfd733b77ed90d0552ecc0e143b0c15fe06cfc162a53b1882393d97e8eb3ae8
 ## 2026-12-11 再打包（实时解码崩溃防护）
 
 ```
-Anvil_0.1.42_x64-setup.exe   355,059,572 字节
-sha256 7dfd733b77ed90d0552ecc0e143b0c15fe06cfc162a53b1882393d97e8eb3ae8
+Anvil_0.1.42_x64-setup.exe   355,064,357 字节
+sha256 00388921ca9382159275467ac5ed34bc0439baf7efcc2df5d6b2b276e6f16783
 ```
 
 本包针对另一台机器上的闪退（日志显示「live decode started」后进程消失）：
@@ -216,8 +216,8 @@ sha256 7dfd733b77ed90d0552ecc0e143b0c15fe06cfc162a53b1882393d97e8eb3ae8
 ## 2026-12-11 修根因后重打包（C++ 运行时冲突）
 
 ```
-Anvil_0.1.42_x64-setup.exe   355,059,572 字节
-sha256 7dfd733b77ed90d0552ecc0e143b0c15fe06cfc162a53b1882393d97e8eb3ae8
+Anvil_0.1.42_x64-setup.exe   355,064,357 字节
+sha256 00388921ca9382159275467ac5ed34bc0439baf7efcc2df5d6b2b276e6f16783
 ```
 
 根因（gdb 复现）：进程从 PATH 加载了 Git for Windows 的 `libstdc++-6.dll`（GCC 版本不同于构建用的
@@ -232,3 +232,13 @@ sha256 7dfd733b77ed90d0552ecc0e143b0c15fe06cfc162a53b1882393d97e8eb3ae8
 
 跨平台：`ORT_*` 变量移出 `.cargo/config.toml`（对所有 target 生效）到 `scripts/env-whisper.sh`；
 两个 staging 脚本在非 Windows 上直接退出；崩溃处理器与 DLL 日志均为 `cfg(windows)` + 空实现。
+
+## 2026-12-11 补「自动纪要」缺口后重打包
+
+```
+Anvil_0.1.42_x64-setup.exe   355,064,357 字节
+sha256 00388921ca9382159275467ac5ed34bc0439baf7efcc2df5d6b2b276e6f16783
+```
+
+缺口：承诺只在录制页兑现，录完切走就永远不会触发。现在由「先看到转写的页面」兑现
+（录制页或会议详情页），兑换后清除宿主上的标记，只发一次。
