@@ -56,6 +56,19 @@ pub const MODEL_FILE: &str = "ggml-small-q8_0.bin";
 /// Licence of the weights and of whisper.cpp.
 pub const MODEL_LICENSE: &str = "MIT (whisper.cpp); weights: OpenAI Whisper, MIT";
 
+/// The model the live pass runs on.
+///
+/// A second model is a product decision and this is that decision: `small` is
+/// accurate and on a laptop it runs slower than realtime (measured here: 0.5×),
+/// which makes a live transcript a transcript of the past. `base-q5_1` is five
+/// times faster and its errors are the kind a person reads past — and the final
+/// whole-file pass still uses `small`, so nothing is lost where it matters.
+pub const LIVE_MODEL_ID: &str = "whisper-base-q5_1";
+pub const LIVE_MODEL_FILE: &str = "ggml-base-q5_1.bin";
+pub const LIVE_MODEL_BYTES: u64 = 59_707_625;
+pub const LIVE_MODEL_SHA256: &str =
+    "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898";
+
 /// 16 kHz mono, the only input Whisper accepts.
 const SAMPLE_RATE: i32 = 16_000;
 
@@ -98,22 +111,46 @@ impl ModelStatus {
 pub struct ModelStore {
     dir: PathBuf,
     bundled: Option<PathBuf>,
+    /// Which weights this store is about. Two exist now — one for the final
+    /// pass, one fast enough for the live pass — and everything below differs
+    /// only by these three values.
+    file: &'static str,
+    bytes: u64,
+    sha: &'static str,
+    label: &'static str,
 }
 
 impl ModelStore {
+    /// The live pass's weights: same directories, same rules, different file.
+    #[must_use]
+    pub fn live(data_root: &Path, bundled: Option<PathBuf>) -> Self {
+        Self {
+            dir: data_root.join("models").join("whisper"),
+            bundled,
+            file: LIVE_MODEL_FILE,
+            bytes: LIVE_MODEL_BYTES,
+            sha: LIVE_MODEL_SHA256,
+            label: "Whisper base (live)",
+        }
+    }
+
     #[must_use]
     pub fn new(data_root: &Path) -> Self {
         Self {
             dir: data_root.join("models").join("whisper"),
             bundled: None,
+            file: MODEL_FILE,
+            bytes: MODEL_BYTES,
+            sha: MODEL_SHA256,
+            label: "Whisper small",
         }
     }
 
     #[must_use]
     pub fn with_bundled(data_root: &Path, bundled: Option<PathBuf>) -> Self {
         Self {
-            dir: data_root.join("models").join("whisper"),
             bundled,
+            ..Self::new(data_root)
         }
     }
 
@@ -122,11 +159,11 @@ impl ModelStore {
     #[must_use]
     pub fn resolved(&self) -> Option<PathBuf> {
         let published = self.path();
-        if fs::metadata(&published).map(|m| m.len()).unwrap_or(0) == MODEL_BYTES {
+        if fs::metadata(&published).map(|m| m.len()).unwrap_or(0) == self.bytes {
             return Some(published);
         }
         let bundled = self.bundled.as_ref()?;
-        if fs::metadata(bundled).map(|m| m.len()).unwrap_or(0) == MODEL_BYTES {
+        if fs::metadata(bundled).map(|m| m.len()).unwrap_or(0) == self.bytes {
             return Some(bundled.clone());
         }
         None
@@ -140,14 +177,14 @@ impl ModelStore {
     /// The verified weights.
     #[must_use]
     pub fn path(&self) -> PathBuf {
-        self.dir.join(MODEL_FILE)
+        self.dir.join(self.file)
     }
 
     /// In-flight bytes. A crash leaves this behind; it is resumed, never
     /// published as-is.
     #[must_use]
     pub fn partial(&self) -> PathBuf {
-        self.dir.join(format!("{MODEL_FILE}.partial"))
+        self.dir.join(format!("{}.partial", self.file))
     }
 
     fn ensure_dir(&self) -> Result<()> {
@@ -174,21 +211,25 @@ impl ModelStore {
             .and_then(|path| fs::metadata(path).ok())
             .map(|meta| meta.len())
             .unwrap_or(0);
-        let bundled = published_len != MODEL_BYTES && bundled_len == MODEL_BYTES;
+        let bundled = published_len != self.bytes && bundled_len == self.bytes;
         ModelStatus {
-            id: MODEL_ID.to_string(),
-            file: MODEL_FILE.to_string(),
-            label: "Whisper small".to_string(),
+            id: if self.file == MODEL_FILE {
+                MODEL_ID.to_string()
+            } else {
+                LIVE_MODEL_ID.to_string()
+            },
+            file: self.file.to_string(),
+            label: self.label.to_string(),
             license: MODEL_LICENSE.to_string(),
-            bytes: MODEL_BYTES,
-            bytes_on_disk: if published_len == MODEL_BYTES {
+            bytes: self.bytes,
+            bytes_on_disk: if published_len == self.bytes {
                 published_len
             } else if bundled {
-                MODEL_BYTES
+                self.bytes
             } else {
                 published_len.max(partial_len)
             },
-            installed: published_len == MODEL_BYTES || bundled,
+            installed: published_len == self.bytes || bundled,
             downloading: false,
             error: None,
             bundled,
@@ -214,17 +255,18 @@ impl ModelStore {
         let meta = fs::metadata(&path).map_err(|_| {
             Error::conflict(codes::MODEL_MISSING, "the Whisper model is not installed")
         })?;
-        if meta.len() != MODEL_BYTES {
+        if meta.len() != self.bytes {
             return Err(Error::conflict(
                 codes::MODEL_INVALID,
                 format!(
-                    "model is {} bytes, expected {MODEL_BYTES}",
-                    meta.len()
+                    "model is {} bytes, expected {}",
+                    meta.len(),
+                    self.bytes
                 ),
             ));
         }
         let actual = sha256_file(&path)?;
-        if !actual.eq_ignore_ascii_case(MODEL_SHA256) {
+        if !actual.eq_ignore_ascii_case(self.sha) {
             return Err(Error::conflict(
                 codes::MODEL_INVALID,
                 format!("model hash {actual} does not match the pinned build"),
@@ -266,7 +308,7 @@ impl ModelStore {
 
         // Verify the temporary file before it can become the real one.
         let actual = sha256_file(&partial)?;
-        if !actual.eq_ignore_ascii_case(MODEL_SHA256) {
+        if !actual.eq_ignore_ascii_case(self.sha) {
             let _ = fs::remove_file(&partial);
             return Err(Error::conflict(
                 codes::MODEL_INVALID,
@@ -1062,6 +1104,38 @@ mod tests {
             store.verify(),
             Err(Error::Conflict { ref code, .. }) if code == codes::MODEL_INVALID
         ));
+    }
+
+    /// Where the per-sentence time goes, with the engine kept loaded.
+    ///
+    /// ```text
+    /// ANVIL_WHISPER_MODEL=<fast model> ANVIL_WHISPER_WAV=<5 s, 16 kHz mono wav> \
+    /// cargo test --release -p anvil --lib live_engine_keeps_up -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "needs ANVIL_WHISPER_MODEL and ANVIL_WHISPER_WAV"]
+    fn live_engine_keeps_up() {
+        let model = std::env::var("ANVIL_WHISPER_MODEL").expect("ANVIL_WHISPER_MODEL");
+        let wav = std::env::var("ANVIL_WHISPER_WAV").expect("ANVIL_WHISPER_WAV");
+        let samples = read_audio(Path::new(&wav)).expect("audio");
+        let audio_ms = samples.len() as f64 * 1000.0 / f64::from(SAMPLE_RATE);
+
+        let started = std::time::Instant::now();
+        let mut engine = LiveEngine::load(Path::new(&model), "zh", inference_threads()).expect("load");
+        println!("load: {:?}", started.elapsed());
+
+        for index in 0..3 {
+            let started = std::time::Instant::now();
+            let segments = engine.transcribe(&samples).expect("decode");
+            let took = started.elapsed();
+            println!(
+                "utterance {index}: {:.2}s audio in {:?} ({:.2}x realtime)",
+                audio_ms / 1000.0,
+                took,
+                audio_ms / 1000.0 / took.as_secs_f64()
+            );
+            assert!(!segments.is_empty());
+        }
     }
 
     /// End-to-end against the real engine. Ignored by default: the model is

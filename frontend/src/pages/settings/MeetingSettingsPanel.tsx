@@ -299,6 +299,9 @@ export default function MeetingSettingsPanel() {
 
         {model?.error ? <p className="msg-note is-error">{model.error}</p> : null}
         <p className="msg-note">{t('settings.meeting.model.note')}</p>
+        {/* Two models, two jobs: the fast one writes while the meeting runs, the
+            accurate one rewrites the whole file afterwards. */}
+        <p className="msg-note">{t('settings.meeting.model.split')}</p>
       </section>
 
       <section className="msg-card" data-testid="settings-meeting-overlay">

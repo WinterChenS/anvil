@@ -229,6 +229,23 @@ impl MeetingService {
         ModelStore::with_bundled(&self.data_root, self.bundled_model.clone())
     }
 
+    /// The live pass's weights, resolved the same way as the final pass's.
+    ///
+    /// Falls back to the accurate model when the fast one is not on disk: an
+    /// install from before the split must keep working, just further behind.
+    fn live_model_store(&self) -> ModelStore {
+        let bundled = self
+            .bundled_model
+            .as_ref()
+            .map(|path| path.with_file_name(super::transcription::LIVE_MODEL_FILE));
+        let store = ModelStore::live(&self.data_root, bundled);
+        if store.resolved().is_some() {
+            store
+        } else {
+            self.model_store()
+        }
+    }
+
     /// Give the service a window handle so background work can report progress.
     /// Called once from the Tauri setup hook; tests never call it and simply
     /// run without events.
@@ -793,7 +810,7 @@ impl MeetingService {
                 // the pass is given the path that resolves, not the download
                 // location it would never find on a fresh install.
                 if preview {
-                    if let Some(weights) = model.resolved() {
+                    if let Some(weights) = self.live_model_store().resolved() {
                         let language = language::resolve(
                             &language::DEFAULT.to_string(),
                             &language::system_locale(),
