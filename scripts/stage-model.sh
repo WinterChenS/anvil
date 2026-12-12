@@ -26,7 +26,9 @@ stage() {
   elif [ -n "${ANVIL_WHISPER_MODEL:-}" ] && [ "$(basename "$ANVIL_WHISPER_MODEL")" = "$file" ]; then
     source="$ANVIL_WHISPER_MODEL"
   else
-    for dir in "${LOCALAPPDATA:-}/Anvil/models/whisper" "/d/anvil-models/whisper" "/d/anvil-temp/models"; do
+    # `vendor/models` is the staging directory itself: if the file is already
+    # there, there is nothing to do (and nothing to fail on).
+    for dir in "${LOCALAPPDATA:-}/Anvil/models/whisper" "/d/anvil-models/whisper" "$vendor"; do
       if [ -f "$dir/$file" ]; then source="$dir/$file"; break; fi
     done
   fi
@@ -38,6 +40,10 @@ stage() {
 
   # Hardlink when both live on the same volume: the file is identical and
   # hundreds of megabytes is not worth copying twice.
+  if [ "$source" = "$target" ] && [ -f "$target" ]; then
+    echo "stage-model: $file already staged ($(stat -c '%s' "$target") bytes)"
+    return 0
+  fi
   rm -f "$target"
   if ! ln "$source" "$target" 2>/dev/null; then
     cp "$source" "$target"

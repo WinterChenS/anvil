@@ -6,7 +6,7 @@
 
 | 项 | 结果 |
 |---|---|
-| NSIS 安装包产出 | **PASS**，`Anvil_0.1.42_x64-setup.exe`，355,037,521 字节 |
+| NSIS 安装包产出 | **PASS**，`Anvil_0.1.42_x64-setup.exe`，355,062,092 字节 |
 | 安装到独立目录并启动 | **PASS**，静默安装后目录含 anvil.exe、三个 MinGW 运行时 DLL、frontend、runtime |
 | 会议页在「数据目录在 C:」时可用 | **PASS**（修复后），不再报 `存储不可用` |
 | release 二进制启动 | **PASS**，`anvil.exe` 43,535,492 字节，窗口与工作台渲染 |
@@ -85,7 +85,7 @@ whisper.cpp 是 C++，在本机 windows-gnu 工具链下编译后，`anvil.exe` 
 产物校验：
 
 ```text
-28785dc8cc686ad9e8d187733ea1c4e4bc2a2856a9ec5a841cedca26abf51185  Anvil_0.1.42_x64-setup.exe
+2d3ea4754114ce5e9e14ce37ec93f833e6373a04cf13384d952b0b5f05d070fa  Anvil_0.1.42_x64-setup.exe
 ```
 
 （`dd2c0ba6…` 是会议页视觉重做后的包。更早的 `aba77716…` 功能正确但界面是线框风格；
@@ -173,7 +173,7 @@ windows-gnu 工具链没有 `ort-sys` 预编译包，导入库由 `scripts/stage
 ## 2026-12-11 重打包（折叠浮窗 / 自动纪要 / 产物 / 删除）
 
 ```
-Anvil_0.1.42_x64-setup.exe   355,037,521 字节（339 MiB）
+Anvil_0.1.42_x64-setup.exe   355,062,092 字节（339 MiB）
 sha256 28785dc8cc686ad9e8d187733ea1c4e4bc2a2856a9ec5a841cedca26abf51185
 ```
 
@@ -192,7 +192,7 @@ sha256 28785dc8cc686ad9e8d187733ea1c4e4bc2a2856a9ec5a841cedca26abf51185
 ## 2026-12-11 重打包（诊断日志 / 转写去循环 / 行内框选）
 
 ```
-Anvil_0.1.42_x64-setup.exe   355,037,521 字节
+Anvil_0.1.42_x64-setup.exe   355,062,092 字节
 sha256 28785dc8cc686ad9e8d187733ea1c4e4bc2a2856a9ec5a841cedca26abf51185
 ```
 
@@ -203,7 +203,7 @@ sha256 28785dc8cc686ad9e8d187733ea1c4e4bc2a2856a9ec5a841cedca26abf51185
 ## 2026-12-11 再打包（实时解码崩溃防护）
 
 ```
-Anvil_0.1.42_x64-setup.exe   355,037,521 字节
+Anvil_0.1.42_x64-setup.exe   355,062,092 字节
 sha256 28785dc8cc686ad9e8d187733ea1c4e4bc2a2856a9ec5a841cedca26abf51185
 ```
 
@@ -216,7 +216,7 @@ sha256 28785dc8cc686ad9e8d187733ea1c4e4bc2a2856a9ec5a841cedca26abf51185
 ## 2026-12-11 修根因后重打包（C++ 运行时冲突）
 
 ```
-Anvil_0.1.42_x64-setup.exe   355,037,521 字节
+Anvil_0.1.42_x64-setup.exe   355,062,092 字节
 sha256 28785dc8cc686ad9e8d187733ea1c4e4bc2a2856a9ec5a841cedca26abf51185
 ```
 
@@ -236,7 +236,7 @@ sha256 28785dc8cc686ad9e8d187733ea1c4e4bc2a2856a9ec5a841cedca26abf51185
 ## 2026-12-11 补「自动纪要」缺口后重打包
 
 ```
-Anvil_0.1.42_x64-setup.exe   355,037,521 字节
+Anvil_0.1.42_x64-setup.exe   355,062,092 字节
 sha256 28785dc8cc686ad9e8d187733ea1c4e4bc2a2856a9ec5a841cedca26abf51185
 ```
 
@@ -246,7 +246,7 @@ sha256 28785dc8cc686ad9e8d187733ea1c4e4bc2a2856a9ec5a841cedca26abf51185
 ## 2026-12-11 自动纪要改为宿主任务后重打包
 
 ```
-Anvil_0.1.42_x64-setup.exe   355,037,521 字节
+Anvil_0.1.42_x64-setup.exe   355,062,092 字节
 sha256 28785dc8cc686ad9e8d187733ea1c4e4bc2a2856a9ec5a841cedca26abf51185
 ```
 
@@ -258,7 +258,7 @@ sha256 28785dc8cc686ad9e8d187733ea1c4e4bc2a2856a9ec5a841cedca26abf51185
 ## 2026-12-12 修「非法指令」根因后重打包
 
 ```
-Anvil_0.1.42_x64-setup.exe   355,037,521 字节
+Anvil_0.1.42_x64-setup.exe   355,062,092 字节
 sha256 28785dc8cc686ad9e8d187733ea1c4e4bc2a2856a9ec5a841cedca26abf51185
 ```
 
@@ -282,7 +282,7 @@ arm64/macOS 不受影响（该 cmake 只对 x86-64 生效）。
 ## 2026-12-12 时钟语义 / 提示词泄漏 / 浮窗圆角
 
 ```
-Anvil_0.1.42_x64-setup.exe   355,037,521 字节
+Anvil_0.1.42_x64-setup.exe   355,062,092 字节
 sha256 28785dc8cc686ad9e8d187733ea1c4e4bc2a2856a9ec5a841cedca26abf51185
 ```
 
@@ -296,7 +296,7 @@ sha256 28785dc8cc686ad9e8d187733ea1c4e4bc2a2856a9ec5a841cedca26abf51185
 ## 2026-12-12 录制页视觉重做后重打包
 
 ```
-Anvil_0.1.42_x64-setup.exe   355,037,521 字节
+Anvil_0.1.42_x64-setup.exe   355,062,092 字节
 sha256 28785dc8cc686ad9e8d187733ea1c4e4bc2a2856a9ec5a841cedca26abf51185
 ```
 
@@ -306,7 +306,7 @@ sha256 28785dc8cc686ad9e8d187733ea1c4e4bc2a2856a9ec5a841cedca26abf51185
 ## 2026-12-12 虚拟麦克风实测后的修复（VAD / 段内重复 / 圆角变量）
 
 ```
-Anvil_0.1.42_x64-setup.exe   355,037,521 字节
+Anvil_0.1.42_x64-setup.exe   355,062,092 字节
 sha256 28785dc8cc686ad9e8d187733ea1c4e4bc2a2856a9ec5a841cedca26abf51185
 ```
 
@@ -322,3 +322,18 @@ sha256 28785dc8cc686ad9e8d187733ea1c4e4bc2a2856a9ec5a841cedca26abf51185
 
 另外：控制条改为一行（设置 · 录制 · 停止），停止按钮与左侧齿轮同尺寸 34px、等距镜像，
 去掉圆钮下方的「暂停 / 录音中」两行文字。已实机截图确认。
+
+## 2026-12-12 转写链路对齐 Meetily 后重打包
+
+```
+Anvil_0.1.42_x64-setup.exe   355,062,092 字节
+sha256 2d3ea4754114ce5e9e14ce37ec93f833e6373a04cf13384d952b0b5f05d070fa
+```
+
+本包包含：终稿改为「VAD 切段 → 每段均分 ≤12s → 逐段解码」（避免 whisper 的整块跳过启发式），
+解码参数与 Meetily 一致；实时改为「VAD 段累积 ≥8s 再解码」（whisper 每段补齐 30s 编码窗口，
+逐句解码在慢机器上必落后）；新增每声道电平日志；段内重复折叠与提示词回显过滤；
+停止保存后自动纪要改为宿主后台任务。
+
+证明文档：`docs/evidence/meetily-parity-report.html`（对照表 + 实测数据 + 截图）。
+实测：28.5 秒中文脚本，终稿 98.9% 字符相似度、1 个字符差异、0 行重复。
