@@ -72,6 +72,10 @@
   --r-sm: 6px;
   --r-md: 8px;
   --r-lg: 12px;
+  /* A pill. Referenced from a dozen places before it existed, and an undefined
+     var in `border-radius` is not an error: it silently resolves to 0, which is
+     why several buttons and chips were squares. */
+  --r-full: 999px;
   --sidebar-w: 236px;
   --sidebar-w-collapsed: 60px;
   --flyout-w: 248px;

@@ -121,6 +121,29 @@ impl Segmenter {
     }
 }
 
+/// Where speech is, for a pass over a finished file.
+///
+/// The energy gate this replaces could not tell quiet speech from silence: a
+/// stretch of the recording at -43 dBFS was dropped whole, and with it the
+/// sentences in it. Silero answers the same question with a model.
+///
+/// Returns `None` when the model cannot run — the caller then falls back, since
+/// a slightly wrong span list is better than no transcript.
+pub fn spans(samples: &[f32]) -> Option<Vec<super::vad::Span>> {
+    let mut segmenter = Segmenter::new(Purpose::Batch).ok()?;
+    let utterances = segmenter.push(samples).ok()?;
+    let rate = VAD_RATE as u64;
+    let spans: Vec<super::vad::Span> = utterances
+        .into_iter()
+        .map(|utterance| super::vad::Span {
+            start_sample: (utterance.start_ms * rate / 1000) as usize,
+            end_sample: (utterance.end_ms * rate / 1000) as usize,
+        })
+        .filter(|span| span.end_sample > span.start_sample)
+        .collect();
+    if spans.is_empty() { None } else { Some(spans) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

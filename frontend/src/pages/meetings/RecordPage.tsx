@@ -75,6 +75,8 @@ export default function RecordPage() {
   const [finished, setFinished] = useState<MeetingDetail | null>(null)
   const [transcript, setTranscript] = useState<TranscriptView | null>(null)
   const [panel, setPanel] = useState(false)
+  /** When the audio panel opened, so its own click cannot close it. */
+  const panelOpenedAt = useRef(0)
   const [live, setLive] = useState<LiveLine[]>([])
   const [liveNote, setLiveNote] = useState<string | null>(null)
   const [askSummary, setAskSummary] = useState(false)
@@ -419,8 +421,6 @@ export default function RecordPage() {
             lives in the orb's own popover, so the stage itself carries one
             button and the state it is in. */}
         <footer className="mtg-stage" data-state={state}>
-          <div className="mtg-stage-left" />
-
           <div className="mtg-stage-center">
             <div className="mtg-orb">
               <StageWave level={level} active={active && !paused} />
@@ -430,7 +430,10 @@ export default function RecordPage() {
                 aria-label={t('meetings.audioSettings')}
                 title={t('meetings.audioSettings')}
                 aria-expanded={panel}
-                onClick={() => setPanel((open) => !open)}
+                onClick={() => {
+                  panelOpenedAt.current = Date.now()
+                  setPanel((open) => !open)
+                }}
                 data-open={panel}
               >
                 <Icon name="settings" size={16} />
@@ -441,7 +444,13 @@ export default function RecordPage() {
                     type="button"
                     className="mtg-panel-scrim"
                     aria-label={t('meetings.closePanel')}
-                    onClick={() => setPanel(false)}
+                    onClick={() => {
+                      // The scrim is mounted by the same click that opened the
+                      // panel; without this the two cancel out and the button
+                      // appears dead.
+                      if (Date.now() - panelOpenedAt.current < 250) return
+                      setPanel(false)
+                    }}
                   />
                   <section className="mtg-audio-panel" aria-label={t('meetings.audioSettings')}>
                     <header>
@@ -527,6 +536,18 @@ export default function RecordPage() {
                 </>
               )}
 
+              {active && (
+                <button
+                  type="button"
+                  className="mtg-orb-stop"
+                  onClick={() => setAskSummary(true)}
+                  disabled={recording.busy}
+                  aria-label={t('meetings.stopSave')}
+                  title={t('meetings.stopSave')}
+                >
+                  <span className="mtg-stop-square" aria-hidden="true" />
+                </button>
+              )}
               {active ? (
                 <button
                   type="button"
@@ -552,32 +573,9 @@ export default function RecordPage() {
               )}
             </div>
 
-            <span className="mtg-stage-label">
-              {active ? (paused ? t('meetings.resume') : t('meetings.pause')) : t('meetings.start')}
-            </span>
-            <span className="mtg-stage-state">
-              <i aria-hidden="true" />
-              {active
-                ? paused
-                  ? t('meetings.state.paused')
-                  : t('meetings.state.recording')
-                : t('meetings.state.idle')}
-            </span>
+
           </div>
 
-          <div className="mtg-stage-actions">
-            {active ? (
-              <button
-                type="button"
-                className="mtg-btn mtg-btn-danger mtg-btn-pill"
-                onClick={() => setAskSummary(true)}
-                disabled={recording.busy}
-              >
-                <Icon name="stop" size={14} />
-                {t('meetings.stopSave')}
-              </button>
-            ) : null}
-          </div>
         </footer>
       </section>
 
@@ -629,6 +627,9 @@ export default function RecordPage() {
                 onChange={(event) => setSaveTitle(event.target.value)}
                 placeholder={t('meetings.summary.namePlaceholder')}
                 maxLength={80}
+                // The name is what this dialog is for; focusing it keeps the
+                // focus ring off the buttons, where it read as a second border.
+                autoFocus
               />
             </label>
             <div className="mtg-dialog-actions">
@@ -636,7 +637,6 @@ export default function RecordPage() {
                 type="button"
                 className="mtg-btn"
                 onClick={() => void stop(false)}
-                autoFocus
               >
                 {t('meetings.summary.skip')}
               </button>

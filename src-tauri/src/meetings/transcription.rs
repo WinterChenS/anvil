@@ -603,6 +603,69 @@ fn is_prompt_echo(text: &str) -> bool {
     flat.contains(MARKER) || prompt.contains(&flat)
 }
 
+/// Collapse a segment whose text repeats itself.
+///
+/// Seen in a real transcript: `第三件是客户反馈的处理方式,第三件是客户反馈的处理方式。`
+/// - the decoder loops inside one decode, which `collapse_loops` cannot see
+/// because it only compares whole segments. Chunks are split on punctuation
+/// (keeping it), consecutive identical chunks are dropped, and a text that is
+/// simply one half written twice is halved.
+fn dedupe_within(text: &str) -> String {
+    fn chunks(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut current = String::new();
+        for ch in text.chars() {
+            current.push(ch);
+            if "，,。.！!？?；;、".contains(ch) {
+                out.push(std::mem::take(&mut current));
+            }
+        }
+        if !current.trim().is_empty() {
+            out.push(current);
+        }
+        out
+    }
+
+    /// The same chunk twice, ignoring how it was punctuated: a repeat is often
+    /// `…处理方式,` followed by `…处理方式。`.
+    fn bare(text: &str) -> String {
+        text.chars()
+            .filter(|ch| !ch.is_whitespace() && !"，,。.！!？?；;、".contains(*ch))
+            .collect()
+    }
+
+    let parts = chunks(text);
+    let mut kept: Vec<String> = Vec::with_capacity(parts.len());
+    for part in parts {
+        // Only a phrase worth calling a phrase is collapsed: "对，对，就是这个"
+        // is how people talk, while a whole clause twice is the decoder looping.
+        const MIN: usize = 4;
+        let repeated = kept
+            .last()
+            .map(|last| bare(last) == bare(&part) && bare(&part).chars().count() >= MIN)
+            .unwrap_or(false);
+        if repeated {
+            // Keep the later copy: it carries the punctuation the sentence ends on.
+            if let Some(last) = kept.last_mut() {
+                *last = part;
+            }
+        } else {
+            kept.push(part);
+        }
+    }
+
+    let joined: String = kept.concat();
+    // `AB` where A == B: the same phrase twice with no punctuation between.
+    let chars: Vec<char> = joined.chars().collect();
+    if chars.len() % 2 == 0 && !chars.is_empty() {
+        let (left, right) = chars.split_at(chars.len() / 2);
+        if left == right {
+            return left.iter().collect::<String>().trim().to_string();
+        }
+    }
+    joined.trim().to_string()
+}
+
 /// Drop the parts of a decode where the model repeats itself.
 ///
 /// Whisper loops on silence — the same sentence every couple of seconds for
@@ -841,7 +904,18 @@ pub fn transcribe_with_model(
         return Err(Error::conflict(codes::CANCELED, "transcription cancelled"));
     }
 
-    let spans = vad::speech_spans(&samples, SAMPLE_RATE as u32, &vad::VadConfig::default());
+    // Silero first: a model can hear quiet speech that an energy gate calls
+    // silence, and dropping a quiet passage loses whole sentences. The gate
+    // remains as the fallback for a machine where the runtime will not load.
+    let spans = match super::silero::spans(&samples) {
+        Some(spans) => spans,
+        None => {
+            crate::log::warn(
+                "meetings: the voice-activity model is unavailable; falling back to the energy gate for this transcript",
+            );
+            vad::speech_spans(&samples, SAMPLE_RATE as u32, &vad::VadConfig::default())
+        }
+    };
     // With no spans at all there is nothing for the span filter below to keep,
     // so every segment Whisper hallucinated on a silent file would survive and
     // be published as a transcript. The filter can only reject, so silent audio
@@ -902,8 +976,10 @@ pub fn transcribe_with_model(
         true
     });
     for (index, segment) in segments.iter_mut().enumerate() {
+        segment.text = dedupe_within(&segment.text);
         segment.segment_id = format!("seg-{:05}", index + 1);
     }
+    segments.retain(|segment| !segment.text.trim().is_empty());
     if segments.is_empty() {
         return Err(Error::conflict(
             codes::INVALID_AUDIO,
@@ -1205,6 +1281,19 @@ mod tests {
                 Err(_) => println!("stack {size_mb} MiB: the thread did not survive"),
             }
         }
+    }
+
+    #[test]
+    fn a_phrase_said_twice_in_one_segment_is_kept_once() {
+        assert_eq!(
+            dedupe_within("第三件是客户反馈的处理方式,第三件是客户反馈的处理方式。"),
+            "第三件是客户反馈的处理方式。"
+        );
+        // No separation at all: the halves are equal.
+        assert_eq!(dedupe_within("好的好的"), "好的");
+        // Ordinary speech is untouched, including a genuine short repeat.
+        assert_eq!(dedupe_within("第一是准确性，第二是延迟。"), "第一是准确性，第二是延迟。");
+        assert_eq!(dedupe_within("对，对，就是这个。"), "对，对，就是这个。");
     }
 
     #[test]

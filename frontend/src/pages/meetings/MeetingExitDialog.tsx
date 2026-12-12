@@ -99,8 +99,8 @@ export default function MeetingExitDialog() {
         aria-labelledby="mtg-exit-title"
         aria-describedby="mtg-exit-body"
       >
-        <h2 id="mtg-exit-title">{t('meetings.exitTitle')}</h2>
-        <p id="mtg-exit-body">{t('meetings.exitBody')}</p>
+        <h2 id="mtg-exit-title" className="mtg-dialog-head">{t('meetings.exitTitle')}</h2>
+        <p id="mtg-exit-body" className="mtg-dialog-body">{t('meetings.exitBody')}</p>
         {failure && (
           <p className="mtg-note-error" role="alert">
             {errorText(t, failure)}
