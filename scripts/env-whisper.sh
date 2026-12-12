@@ -32,6 +32,12 @@ fi
 # generates, and the DLL is loaded at run time. These are set here rather than in
 # `.cargo/config.toml` because that file is read by every target: a Windows DLL
 # path must not leak into a Linux or macOS build.
+# Pin ggml's instruction set to a portable baseline. Without this, ggml compiles
+# with `-march=native` for this machine and the binary crashes with an illegal
+# instruction (0xC000001D) on a laptop that lacks those extensions — see the
+# comment in scripts/whisper-portable.cmake.
+export CMAKE_PROJECT_INCLUDE="${CMAKE_PROJECT_INCLUDE:-$PWD/scripts/whisper-portable.cmake}"
+
 export ORT_STRATEGY="${ORT_STRATEGY:-system}"
 export ORT_LIB_LOCATION="${ORT_LIB_LOCATION:-$PWD/vendor/onnxruntime/lib}"
 export ORT_DYLIB_PATH="${ORT_DYLIB_PATH:-$PWD/vendor/onnxruntime/lib/onnxruntime.dll}"
