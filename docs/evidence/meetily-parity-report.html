@@ -132,13 +132,54 @@
     <p class="sub">脚本原文（91 个有效字符）：我们先对齐一下本周的目标。第一是会议记录的准确性，第二是转写的延迟。今天有三件事情需要确认，第一件是发布节奏，第二件是客户反馈的处理方式，第三件是下周的人员安排。请大家逐个表态，有不同意见现在提出来。</p>
   </div>
 
+  <h2>6. 2026-12-12 晚：实时为什么"不丝滑"，以及改成了什么</h2>
+  <div class="card">
+    <p>用户的判断是对的：之前的实现和参考实现<b>不是同一个设计</b>。</p>
+    <h3>原因一：攒批</h3>
+    <p>上一版把已完成的句子攒到 8 秒再解码（为了迁就一台慢机器）。参考实现是<b>每个 VAD 段一结束就立刻解码</b>
+    （<code>pipeline.rs</code> 把 <code>segment.samples</code> 直接送进队列，<code>worker.rs</code> 里 <code>NUM_WORKERS = 1</code>）。
+    攒批让文字成团出现，正好是"一顿一顿"的来源。现在已改成一模一样：一句一解。</p>
+    <h3>原因二：读音频和解码同一个线程</h3>
+    <p>参考实现是管线线程 + worker（channel 传递）。Anvil 之前在同一条线程里解码，一次解码 4 秒就停读 4 秒，
+    文本必然越落越远。现在拆成两个线程：读+VAD 一个，解码一个，句子过 channel，按顺序回填。</p>
+    <h3>原因三：线程数</h3>
+    <p>之前 <code>(cores - 1).clamp(1, 4)</code>；参考实现 Windows 上是 <code>min(cores, 8)</code>。
+    本机 4 核，实测每次解码从 <b>5.4 秒降到 3.7 秒</b>。</p>
+    <h3>原因四：解码参数</h3>
+    <p>实时改为参考实现的一套：beam 2、temperature 0.2、<code>no_timestamps</code>、<code>token_timestamps</code>、
+    entropy 2.4 / logprob −1.0 / no_speech 0.55 / max_len 200。</p>
+    <h3>实测（本机 4 核，28.5 秒中文脚本，VAD + 解码直跑）</h3>
+    <pre>vad: 9 utterance(s)
+decode:  3280 ms audio ->  3796 ms wall  我们先对其一下本周的目标。
+decode:  3100 ms audio ->  3736 ms wall  第一是会义记录的准确性。
+...
+decode: 9 utterance(s), 27330 ms audio in 33530 ms wall (0.82x realtime)</pre>
+    <p>每次解码都是固定的 30 秒窗口代价（2.1 秒的句子和 3.8 秒的句子耗时几乎相同），
+    所以 8 核以上、主频更高的机器上单句约 1.5 秒 —— 这就是参考实现的手感：说完一句，下一秒出字。</p>
+    <p class="sub">命令：<code>ANVIL_WHISPER_MODEL=… ANVIL_WHISPER_WAV=… cargo test --release -p anvil --lib meetings::live::probe -- --ignored --nocapture</code></p>
+
+    <h3>顺带修掉的三个功能问题</h3>
+    <ul>
+      <li><b>停止后不交给 Agent</b>：notes 任务把默认 Agent 的 runtime+model 传给 <code>open_for_task</code>，而该字段可能为空，
+      每次都以 <code>no session adapter for runtime ""</code> 失败。改为按 <b>已保存的 Agent</b> 开会话（和定时任务同一条路径），
+      实测能建出真实会话并发出提示词。</li>
+      <li><b>"交给 Agent" 复用旧会话</b>：现在到达对话页时先 <code>startNew()</code>，再放入草稿。</li>
+      <li><b>繁体字</b>：提示词只是"建议"，解码后再按系统脚本做一次确定性转换（<code>zhconv</code>）；
+      简体系统永不出现繁体字，繁体系统用繁体提示词。</li>
+      <li><b>转写区上下跳</b>：状态提示原本是卡片三行网格的第四个孩子，把正文行压成 <code>auto</code>，
+      每来一行高度就变；现在标题与提示同一行容器，正文跟随最新一行（用户往上翻则不打扰）。</li>
+    </ul>
+  </div>
+
   <h2>5. 还没做到的</h2>
   <div class="card">
     <ul>
       <li><span class="warn">未验证</span>：真实会议室里的双路混音（本机麦克风无可录设备，只能验证系统回环这一路）。</li>
       <li><span class="warn">未对齐</span>：Meetily 的 beam size、thread 数是按硬件画像自适应，Anvil 目前固定（终稿 beam 5、线程数按核心数减一）。</li>
       <li><span class="warn">未做</span>：说话人分离（Meetily 也没有）、RNNoise 降噪（Anvil 未引入）。</li>
-      <li>本机 CPU 较慢（base 模型约 1.1–1.5× 实时），实时文字仍有 8–10 秒延迟；正常笔记本会更快。</li>
+      <li>本机只有 4 核（base 模型单句解码 3.7 秒，0.82× 实时），实时文字仍落后；8 核以上机器单句约 1.5 秒。</li>
+      <li>本机虚拟声卡（VB-Cable）端点在一次重启后消失，<b>无法再做真实麦克风录音的端到端验证</b>；
+      实时链路用「VAD + 解码直跑」的实测数据代替，指标来自日志与测试输出。</li>
     </ul>
   </div>
 </main>

@@ -337,3 +337,20 @@ sha256 2d3ea4754114ce5e9e14ce37ec93f833e6373a04cf13384d952b0b5f05d070fa
 
 证明文档：`docs/evidence/meetily-parity-report.html`（对照表 + 实测数据 + 截图）。
 实测：28.5 秒中文脚本，终稿 98.9% 字符相似度、1 个字符差异、0 行重复。
+
+## 2026-12-12 实时链路改成参考实现形状后重打包
+
+```
+Anvil_0.1.42_x64-setup.exe   355,726,771 字节
+sha256 5b465fbf290a26b02e788c9aa7af4caa420a86782b641076db58d95008b8b4e8
+```
+
+本包包含：
+- 实时改为「每个 VAD 段立刻解码」（与参考实现一致），读音频与解码分两条线程，句子经 channel 按顺序回填；
+- 线程数 min(cores, 8)（参考实现 Windows 口径）；实时参数 beam 2 / temperature 0.2 / no_timestamps / token_timestamps / 阈值 2.4/-1.0/0.55；
+- 安装包图标使用主图标（`bundle.windows.nsis.installerIcon`，取出的图标已核对）；
+- 转写按系统脚本做确定性简繁转换（zhconv），繁体系统用繁体提示词；
+- 停止后自动纪要按已保存 Agent 开会话（原先是 runtime "" 直接失败）；
+- 「交给 Agent」进入对话页先开新会话，再放草稿；
+- 转写区不再上下跳（标题与提示同一行容器、正文自动跟随）；
+- 没有默认输入设备时退回第一个可用设备并在日志中写明。
