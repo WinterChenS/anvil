@@ -46,6 +46,15 @@ const TAIL_MS: u64 = 700;
 /// How far the text may fall behind the audio before the page says so.
 const LAG_MS: u64 = 12_000;
 
+/// Shortest chunk worth a decode.
+///
+/// `whisper.cpp` pads every input to a 30-second encoder window, so decoding a
+/// two-second utterance costs the same as decoding thirty — and on a laptop that
+/// is slower than realtime, which is what made the live text fall behind. Utterances
+/// are therefore gathered until there is about this much speech, and the timestamps
+/// are still the moment each part began.
+const MIN_CHUNK_MS: u64 = 8_000;
+
 /// Never read more than this in one go; the buffer is a tail, not the file.
 const MAX_READ_MS: u64 = 25_000;
 
@@ -245,6 +254,10 @@ fn run(
     // Audio is fed in order and nothing is skipped, so the session's own clock is
     // the meeting's clock: the VAD reports positions that need no correction.
     let mut fed_ms: u64 = 0;
+    /// Utterances waiting for a group large enough to be worth a decode.
+    let mut pending: Vec<silero::Utterance> = Vec::new();
+    /// Utterances waiting for a group large enough to be worth a decode.
+    let mut pending: Vec<silero::Utterance> = Vec::new();
 
     loop {
         if live.stop.load(Ordering::Relaxed) {
@@ -290,51 +303,70 @@ fn run(
                 return;
             }
         };
-        for utterance in utterances {
-            // The model hands back the audio it accepted, padding included, so
-            // the piece is exactly what was spoken; no re-slicing the file, and
-            // no temporary WAV either.
-            // A decode that starts and never finishes is what a native crash in
-            // the engine looks like from here, so both ends are written.
-            crate::log::info(format!(
-                "meetings: live decode started at {} ms ({} samples)",
-                utterance.start_ms,
-                utterance.samples.len()
-            ));
-            // The mark goes down before the decode and comes up after it: a
-            // process that dies here leaves it behind for the next run to find.
-            let _ = std::fs::write(&mark, b"1");
-            let started = std::time::Instant::now();
-            match engine.transcribe(&utterance.samples) {
-                Ok(segments) => {
-                    let _ = std::fs::remove_file(&mark);
-                    crate::log::info(format!(
-                        "meetings: live decode finished in {:?}, {} line(s)",
-                        started.elapsed(),
-                        segments.len()
-                    ));
-                    let base = utterance.start_ms as i64;
-                    let placed: Vec<Segment> = segments
-                        .iter()
-                        .map(|segment| Segment {
-                            // One utterance is one line: the engine's timestamps
-                            // are relative to the piece, not to the meeting.
-                            start_ms: 0,
-                            ..segment.clone()
-                        })
-                        .collect();
-                    live.push(&placed, base, utterance.end_ms as i64);
-                }
-                Err(error) => {
-                    let _ = std::fs::remove_file(&mark);
-                    // One sentence failing is not fatal: say so and keep listening.
-                    crate::log::warn(format!(
-                        "meetings: a live sentence failed to decode: {} ({})",
-                        error.code(),
-                        error
-                    ));
-                    live.fail(error.code());
-                }
+        // Gather utterances before decoding: `whisper.cpp` pads every input to a
+        // 30-second encoder window, so a two-second sentence costs the same as a
+        // thirty-second one. Decoding each short utterance put the live text
+        // minutes behind on a laptop; decoding a group of them does not.
+        pending.extend(utterances);
+        let pending_ms: u64 = pending
+            .iter()
+            .map(|utterance| (utterance.samples.len() as u64) * 1000 / u64::from(RECORD_RATE))
+            .sum();
+        if pending_ms < MIN_CHUNK_MS {
+            continue;
+        }
+
+        let start_ms = pending.first().map(|utterance| utterance.start_ms).unwrap_or(0);
+        let end_ms = pending
+            .last()
+            .map(|utterance| utterance.end_ms)
+            .unwrap_or(start_ms);
+        let mut joined: Vec<f32> = Vec::new();
+        for utterance in pending.drain(..) {
+            joined.extend_from_slice(&utterance.samples);
+        }
+
+        // The model hands back the audio it accepted, padding included, so the
+        // piece is exactly what was spoken; no re-slicing the file, no WAV.
+        // A decode that starts and never finishes is what a native crash in the
+        // engine looks like from here, so both ends are written.
+        crate::log::info(format!(
+            "meetings: live decode started at {start_ms} ms ({} samples)",
+            joined.len()
+        ));
+        // The mark goes down before the decode and comes up after it: a process
+        // that dies here leaves it behind for the next run to find.
+        let _ = std::fs::write(&mark, b"1");
+        let started = std::time::Instant::now();
+        match engine.transcribe(&joined) {
+            Ok(segments) => {
+                let _ = std::fs::remove_file(&mark);
+                crate::log::info(format!(
+                    "meetings: live decode finished in {:?}, {} line(s)",
+                    started.elapsed(),
+                    segments.len()
+                ));
+                let base = start_ms as i64;
+                let placed: Vec<Segment> = segments
+                    .iter()
+                    .map(|segment| Segment {
+                        // The engine's timestamps are relative to the piece, not
+                        // to the meeting; the piece began at `base`.
+                        start_ms: 0,
+                        ..segment.clone()
+                    })
+                    .collect();
+                live.push(&placed, base, end_ms as i64);
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&mark);
+                // One group failing is not fatal: say so and keep listening.
+                crate::log::warn(format!(
+                    "meetings: a live sentence failed to decode: {} ({})",
+                    error.code(),
+                    error
+                ));
+                live.fail(error.code());
             }
         }
     }

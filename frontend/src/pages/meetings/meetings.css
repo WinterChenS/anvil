@@ -972,8 +972,19 @@
   display: flex;
   align-items: center;
   gap: var(--space-4);
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   padding: 0 var(--space-1) var(--space-4);
+}
+
+.mtg-stage-meta {
+  flex: none;
+}
+
+.mtg-stage-head h2,
+.mtg-stage-head p {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .mtg-stage-head > div:first-child {
@@ -1690,9 +1701,8 @@
 /* The live pass runs on the same machine as the meeting; when it falls behind,
    the page says so instead of leaving text that stops mid-sentence. */
 .mtg-live-note {
-  flex-basis: 100%;
   margin: 0;
-  padding: 4px 0 0;
+  padding: 0 var(--space-1) var(--space-3);
   font-size: var(--text-xs-plus);
   color: var(--warn);
 }

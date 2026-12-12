@@ -312,11 +312,6 @@ export default function RecordPage() {
           <div>
             <h2 id="mtg-live-title">{t('meetings.transcript')}</h2>
           </div>
-          {liveNote && (
-            <p className="mtg-live-note" role="status">
-              {liveNote}
-            </p>
-          )}
           <div className="mtg-stage-meta">
             <span className="mtg-stage-status" role="status">
               {active
@@ -336,6 +331,11 @@ export default function RecordPage() {
             </span>
           </div>
         </header>
+        {liveNote && (
+          <p className="mtg-live-note" role="status">
+            {liveNote}
+          </p>
+        )}
 
         <div className="mtg-stage-body" tabIndex={0}>
           {shown.length > 0 ? (

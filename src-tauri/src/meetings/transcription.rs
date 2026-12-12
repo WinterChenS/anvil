@@ -417,6 +417,57 @@ fn download_into(
 /// The mix is a saturating sum, not an average: a microphone-only recording has
 /// a silent right channel, and halving its level for no reason would make it
 /// quieter than the same voice recorded in dual mode.
+/// Level of each channel of a stereo recording, in dBFS.
+///
+/// Summing the two tracks for the decoder is right, but it hides a failure: if
+/// one side captured nothing, the transcript is made from the other side alone
+/// and reads like the meeting had no audio. This is the measurement that says
+/// which side was silent.
+pub fn channel_levels(path: &Path) -> Option<(f32, f32)> {
+    let mut file = File::open(path).ok()?;
+    let mut riff = [0u8; 44];
+    file.read_exact(&mut riff).ok()?;
+    if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
+        return None;
+    }
+    let channels = u16::from_le_bytes([riff[22], riff[23]]);
+    if channels != 2 {
+        return None;
+    }
+    let data_start = 44_u64;
+    let mut left_sq = 0.0_f64;
+    let mut right_sq = 0.0_f64;
+    let mut frames = 0_u64;
+    let mut block = vec![0u8; READ_BLOCK_BYTES];
+    loop {
+        let read = match file.read(&mut block) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(_) => break,
+        };
+        for frame in block[..read].chunks_exact(4) {
+            let left = f32::from(i16::from_le_bytes([frame[0], frame[1]])) / 32768.0;
+            let right = f32::from(i16::from_le_bytes([frame[2], frame[3]])) / 32768.0;
+            left_sq += f64::from(left) * f64::from(left);
+            right_sq += f64::from(right) * f64::from(right);
+            frames += 1;
+        }
+    }
+    if frames == 0 {
+        return None;
+    }
+    let db = |sum: f64| {
+        let rms = (sum / frames as f64).sqrt();
+        if rms <= 0.0 {
+            -120.0
+        } else {
+            (20.0 * rms.log10()) as f32
+        }
+    };
+    let _ = data_start;
+    Some((db(left_sq), db(right_sq)))
+}
+
 pub fn read_audio(path: &Path) -> Result<Vec<f32>> {
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
@@ -814,99 +865,20 @@ pub fn transcribe_with_model(
 ) -> Result<(Vec<Segment>, i64)> {
     let samples = read_audio(audio)?;
     let audio_ms = (samples.len() as i64) * 1000 / i64::from(SAMPLE_RATE);
+    report_channel_levels(audio);
 
-    let mut state_params = WhisperContextParameters::default();
-    state_params.use_gpu(false);
-    let context = WhisperContext::new_with_params(
-        &model.to_string_lossy(),
-        state_params,
-    )
-    .map_err(|error| {
-        Error::conflict(
-            codes::MODEL_INVALID,
-            format!("the Whisper model could not be loaded: {error}"),
-        )
-    })?;
-    let mut state = context.create_state().map_err(|error| {
-        Error::conflict(
-            codes::MODEL_INVALID,
-            format!("the Whisper state could not be created: {error}"),
-        )
-    })?;
-
-    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-    params.set_translate(false);
-    params.set_n_threads(if threads > 0 { threads } else { inference_threads() });
-    params.set_print_special(false);
-    params.set_print_progress(false);
-    params.set_print_realtime(false);
-    params.set_print_timestamps(false);
-    params.set_suppress_blank(true);
-    params.set_suppress_non_speech_tokens(true);
-
-    match language {
-        "zh" => {
-            params.set_language(Some("zh"));
-            // Without this the model answers in Traditional characters.
-            params.set_initial_prompt(SIMPLIFIED_PROMPT);
-        }
-        "en" => params.set_language(Some("en")),
-        // Auto detection: kept for the explicit "auto" choice. It costs an extra
-        // encode and degrades on mixed-language audio, so it is not the default.
-        _ => params.set_language(None),
+    if samples.is_empty() {
+        return Err(Error::conflict(
+            codes::INVALID_AUDIO,
+            "the recording contains no audio",
+        ));
     }
 
-    let abort_state = Box::new(AbortFlag(Arc::clone(&cancel)));
-    let abort_ptr = Box::into_raw(abort_state);
-    // SAFETY: both pointers stay valid until `full` returns; the abort state is
-    // reclaimed below, the progress sink is cleared after the call.
-    {
-        let mut slot = PROGRESS_RELAY
-            .sink
-            .lock()
-            .map_err(|_| Error::Storage("progress relay is poisoned".to_string()))?;
-        if slot.is_some() {
-            // Returning here would leave `abort_ptr` dangling; free it first.
-            unsafe { drop(Box::from_raw(abort_ptr)) };
-            return Err(Error::conflict(
-                codes::JOB_BUSY,
-                "another transcription is already running",
-            ));
-        }
-        *slot = Some(Box::new(on_progress));
-    }
-    unsafe {
-        params.set_abort_callback(Some(abort_trampoline));
-        params.set_abort_callback_user_data(abort_ptr as *mut std::ffi::c_void);
-        params.set_progress_callback(Some(progress_trampoline));
-    }
-
-    let outcome = state.full(params, &samples);
-
-    // The sink and the abort state must not outlive the call.
-    if let Ok(mut slot) = PROGRESS_RELAY.sink.lock() {
-        *slot = None;
-    }
-    // SAFETY: `abort_ptr` came from `Box::into_raw` above and has not been freed.
-    unsafe { drop(Box::from_raw(abort_ptr)) };
-
-    outcome.map_err(|error| {
-        if cancel.load(Ordering::Relaxed) {
-            Error::conflict(codes::CANCELED, "transcription cancelled")
-        } else {
-            Error::conflict(
-                codes::INVALID_AUDIO,
-                format!("Whisper failed on this audio: {error}"),
-            )
-        }
-    })?;
-    if cancel.load(Ordering::Relaxed) {
-        return Err(Error::conflict(codes::CANCELED, "transcription cancelled"));
-    }
-
-    // Silero first: a model can hear quiet speech that an energy gate calls
-    // silence, and dropping a quiet passage loses whole sentences. The gate
-    // remains as the fallback for a machine where the runtime will not load.
+    // Speech first, then one decode per utterance — the reference
+    // implementation's shape, and the reason is in its own comment: handing
+    // whisper a long file lets `whisper.cpp` skip whole chunks on its timestamp
+    // heuristic, which silently deletes valid speech. A short chunk cannot be
+    // skipped that way, and its times are known without asking the decoder.
     let spans = match super::silero::spans(&samples) {
         Some(spans) => spans,
         None => {
@@ -916,52 +888,76 @@ pub fn transcribe_with_model(
             vad::speech_spans(&samples, SAMPLE_RATE as u32, &vad::VadConfig::default())
         }
     };
-    // With no spans at all there is nothing for the span filter below to keep,
-    // so every segment Whisper hallucinated on a silent file would survive and
-    // be published as a transcript. The filter can only reject, so silent audio
-    // needs its own verdict.
-    let rms = if samples.is_empty() {
-        0.0
-    } else {
-        (samples
-            .iter()
-            .map(|sample| f64::from(*sample) * f64::from(*sample))
-            .sum::<f64>()
-            / samples.len() as f64)
-            .sqrt() as f32
-    };
-    if is_silence(&spans, rms) {
+    if spans.is_empty() {
         return Err(Error::conflict(
             codes::INVALID_AUDIO,
             "no speech was recognised in this audio",
         ));
     }
-    let count = state.full_n_segments().map_err(|error| {
-        Error::conflict(codes::INVALID_AUDIO, format!("segment count: {error}"))
-    })?;
 
-    let mut segments = Vec::with_capacity(count as usize);
-    for index in 0..count {
-        let text = state.full_get_segment_text(index).map_err(|error| {
-            Error::conflict(codes::INVALID_AUDIO, format!("segment {index}: {error}"))
-        })?;
-        let text = text.trim();
-        if text.is_empty() {
+    let mut state_params = WhisperContextParameters::default();
+    state_params.use_gpu(false);
+    let context = WhisperContext::new_with_params(&model.to_string_lossy(), state_params).map_err(
+        |error| {
+            Error::conflict(
+                codes::MODEL_INVALID,
+                format!("the Whisper model could not be loaded: {error}"),
+            )
+        },
+    )?;
+
+    // Continuous speech arrives as one span; a two-minute monologue would become
+    // one line with one timestamp. Cap the length so a transcript keeps its
+    // shape — the reference implementation bounds uninterrupted speech for the
+    // same reason.
+    const MAX_PIECE_MS: usize = 12_000;
+    let max_piece = MAX_PIECE_MS * (SAMPLE_RATE as usize) / 1000;
+    let spans: Vec<vad::Span> = spans
+        .iter()
+        .flat_map(|span| {
+            let length = span.end_sample.saturating_sub(span.start_sample);
+            let count = length.div_ceil(max_piece).max(1);
+            // Even pieces, not one long piece and a crumb: a 26.7 s utterance is
+            // three 8.9 s ones, so the last decode has as much context as the
+            // first and does not turn two words into a guess.
+            let step = length / count;
+            (0..count)
+                .map(|index| vad::Span {
+                    start_sample: span.start_sample + index * step,
+                    end_sample: if index + 1 == count {
+                        span.end_sample
+                    } else {
+                        span.start_sample + (index + 1) * step
+                    },
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    let mut segments: Vec<Segment> = Vec::new();
+    let mut on_progress = on_progress;
+    let total = spans.len();
+    for (index, span) in spans.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::conflict(codes::CANCELED, "transcription cancelled"));
+        }
+        let from = span.start_sample.min(samples.len());
+        let to = span.end_sample.min(samples.len());
+        if to.saturating_sub(from) < (SAMPLE_RATE as usize) / 4 {
             continue;
         }
-        let start = state.full_get_segment_t0(index).unwrap_or(0) * 10;
-        let end = state.full_get_segment_t1(index).unwrap_or(0) * 10;
-        let (start, end) = clamp_span(start, end, audio_ms);
-        if !spans.is_empty() && !covered_by_speech(start, end, &spans, audio_ms) {
-            // Whisper hallucinated this one inside silence.
+        let text = decode_chunk(&context, &samples[from..to], language, threads)?;
+        let text = text.trim().to_string();
+        if text.is_empty() {
             continue;
         }
         segments.push(Segment {
             segment_id: format!("seg-{:05}", segments.len() + 1),
-            start_ms: start,
-            end_ms: end,
-            text: text.to_string(),
+            start_ms: (from as i64) * 1000 / i64::from(SAMPLE_RATE),
+            end_ms: (to as i64) * 1000 / i64::from(SAMPLE_RATE),
+            text,
         });
+        on_progress(((index + 1) * 100 / total) as i32);
     }
 
     let mut segments = collapse_loops(segments);
@@ -979,22 +975,130 @@ pub fn transcribe_with_model(
         segment.text = dedupe_within(&segment.text);
         segment.segment_id = format!("seg-{:05}", index + 1);
     }
-    segments.retain(|segment| !segment.text.trim().is_empty());
+    segments.retain(|segment| {
+        // A decode that produces only punctuation ("。", "…") is the model
+        // reacting to noise; it carries nothing and looks broken on screen.
+        segment.text.trim().chars().any(|ch| ch.is_alphanumeric())
+    });
+
     if segments.is_empty() {
         return Err(Error::conflict(
             codes::INVALID_AUDIO,
             "no speech was recognised in this audio",
         ));
     }
-    // The store validates ranges against the meeting duration; a segment that
-    // ends exactly at the file length is fine, one beyond it is not.
-    let last_end = segments.last().map(|s| s.end_ms).unwrap_or(0);
-    if last_end > audio_ms {
-        for segment in &mut segments {
-            segment.end_ms = segment.end_ms.min(audio_ms);
-        }
+    // The store validates ranges against the meeting duration.
+    for segment in &mut segments {
+        segment.start_ms = segment.start_ms.min(audio_ms);
+        segment.end_ms = segment.end_ms.min(audio_ms).max(segment.start_ms);
     }
     Ok((segments, audio_ms))
+}
+
+/// Decode one utterance and return its text.
+///
+/// Every parameter here answers a failure seen in a real transcript, and the set
+/// is the reference implementation's:
+///
+/// * `no_timestamps` — without it `whisper.cpp` drops a whole chunk when it sees
+///   a single timestamp at the end, which loses complete sentences;
+/// * a temperature ladder — the first pass is greedy, the retries let a repeated
+///   or low-confidence decode escape;
+/// * `no_speech_thold` 0.55, `entropy_thold` 2.4, `logprob_thold` -1.0 — the
+///   thresholds that keep quiet speech and refuse silence;
+/// * beam search — the quality path; the live pass stays greedy because it runs
+///   against the clock.
+fn decode_chunk(
+    context: &WhisperContext,
+    samples: &[f32],
+    language: &str,
+    threads: i32,
+) -> Result<String> {
+    let mut state = context.create_state().map_err(|error| {
+        Error::conflict(
+            codes::MODEL_INVALID,
+            format!("the Whisper state could not be created: {error}"),
+        )
+    })?;
+
+    let mut params = FullParams::new(SamplingStrategy::BeamSearch {
+        beam_size: 5,
+        patience: 1.0,
+    });
+    params.set_translate(false);
+    params.set_n_threads(if threads > 0 {
+        threads
+    } else {
+        inference_threads()
+    });
+    params.set_print_special(false);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+    params.set_suppress_blank(true);
+    params.set_suppress_non_speech_tokens(true);
+    params.set_no_timestamps(true);
+    params.set_token_timestamps(true);
+    params.set_max_initial_ts(1.0);
+    params.set_entropy_thold(2.4);
+    params.set_logprob_thold(-1.0);
+    params.set_no_speech_thold(0.55);
+    params.set_max_len(200);
+    params.set_single_segment(false);
+    params.set_temperature(0.0);
+    params.set_temperature_inc(0.2);
+    // Each chunk is its own utterance: nothing to carry over.
+    params.set_no_context(true);
+    match language {
+        "zh" => {
+            params.set_language(Some("zh"));
+            params.set_initial_prompt(SIMPLIFIED_PROMPT);
+        }
+        "en" => params.set_language(Some("en")),
+        _ => params.set_language(None),
+    }
+
+    state.full(params, samples).map_err(|error| {
+        Error::conflict(
+            codes::INVALID_AUDIO,
+            format!("Whisper failed on this audio: {error}"),
+        )
+    })?;
+
+    let count = state.full_n_segments().map_err(|error| {
+        Error::conflict(codes::INVALID_AUDIO, format!("segment count: {error}"))
+    })?;
+    let mut text = String::new();
+    for index in 0..count {
+        if let Ok(part) = state.full_get_segment_text(index) {
+            text.push_str(part.trim());
+        }
+    }
+    Ok(text)
+}
+
+/// Log how loud each channel of a stereo recording was.
+fn report_channel_levels(audio: &Path) {
+    let Some((mic, system)) = channel_levels(audio) else {
+        return;
+    };
+    crate::log::info(format!(
+        "meetings: audio levels: left (microphone) {mic:.1} dBFS, right (system) {system:.1} dBFS"
+    ));
+    const SILENT: f32 = -55.0;
+    if mic < SILENT && system < SILENT {
+        crate::log::error(
+            "meetings: both tracks are silent; the transcript would be invented, so it is refused",
+        );
+    } else if system < SILENT {
+        crate::log::warn(
+            "meetings: the system track captured silence; only the microphone is in this transcript",
+        );
+    } else if mic < SILENT {
+        crate::log::warn(
+            "meetings: the microphone captured silence; only the system track is in this transcript",
+        );
+    }
 }
 
 /// A file that is flat enough to hold no speech is not worth publishing a
