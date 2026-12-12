@@ -369,6 +369,76 @@ fn open_with_os(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
+/// Copy a meeting's recording wherever the user wants it.
+///
+/// The recording is the ground truth when a transcript looks wrong: channel
+/// levels, clipping, a microphone that never opened. Handing the WAV to someone
+/// else is the only way to check those without the app, so this is a plain save
+/// dialog and a byte-for-byte copy — no re-encode, no trimming.
+#[tauri::command]
+pub async fn meeting_export_audio(
+    app: tauri::AppHandle,
+    service: State<'_, MeetingService>,
+    meeting_id: String,
+) -> Result<Option<String>, WireError> {
+    let source = service.audio_path(&meeting_id).map_err(WireError::from)?;
+    if !source.is_file() {
+        return Err(WireError::from(super::Error::Storage(
+            "this meeting has no audio file".to_string(),
+        )));
+    }
+    let title = service.meeting_title(&meeting_id).unwrap_or_default();
+    let suggested = export_name(&title);
+
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Manager;
+        use tauri_plugin_dialog::DialogExt;
+        let mut dialog = app
+            .dialog()
+            .file()
+            .set_title("导出录音".to_string())
+            .set_file_name(&suggested)
+            .add_filter("WAV", &["wav"]);
+        if let Some(window) = app.get_webview_window("main") {
+            dialog = dialog.set_parent(&window);
+        }
+        dialog.blocking_save_file()
+    })
+    .await
+    .map_err(|error| WireError::from(super::Error::Storage(error.to_string())))?;
+
+    let Some(handle) = picked else {
+        return Ok(None);
+    };
+    let dest = handle
+        .into_path()
+        .map_err(|error| WireError::from(super::Error::Storage(error.to_string())))?;
+    std::fs::copy(&source, &dest).map_err(|error| {
+        WireError::from(super::Error::Storage(format!(
+            "could not copy the recording: {error}"
+        )))
+    })?;
+    Ok(Some(dest.to_string_lossy().to_string()))
+}
+
+/// A file name the save dialog can open with.
+///
+/// Windows refuses eight characters outright and trims the rest, so they are
+/// replaced rather than escaped. An unnamed meeting still gets a usable name.
+fn export_name(title: &str) -> String {
+    const BAD: [char; 9] = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+    let cleaned: String = title
+        .chars()
+        .map(|ch| if BAD.contains(&ch) || ch.is_control() { ' ' } else { ch })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').trim();
+    if cleaned.is_empty() {
+        "会议录音.wav".to_string()
+    } else {
+        format!("{cleaned}.wav")
+    }
+}
+
 /// Whether this meeting asked for a summary when it ended.
 #[tauri::command]
 pub fn meeting_summary_requested(

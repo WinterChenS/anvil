@@ -608,6 +608,15 @@ impl MeetingService {
         self.layout().item_dir(meeting_id).ok()
     }
 
+    /// The published WAV of a meeting.
+    ///
+    /// The path is computed, not checked: a meeting whose audio was quarantined
+    /// still has a meeting, and the caller decides whether the file's absence is
+    /// an error.
+    pub fn audio_path(&self, meeting_id: &str) -> Result<std::path::PathBuf> {
+        self.layout().audio(meeting_id)
+    }
+
     pub fn meeting_title(&self, meeting_id: &str) -> Result<String> {
         let mut inner = self.lock()?;
         let store = self.open(&mut inner)?;

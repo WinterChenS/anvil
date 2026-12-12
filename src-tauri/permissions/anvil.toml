@@ -757,6 +757,14 @@ identifier = "allow-meeting-prepare-chat"
 description = "Allows writing one published transcript into a Markdown snapshot the page can attach to a message."
 commands.allow = ["meeting_prepare_chat"]
 
+# Saving the recording is a copy, not a conversion: the file the user gets is the
+# file the app recorded, byte for byte, which is what makes it usable as evidence
+# when a transcript looks wrong.
+[[permission]]
+identifier = "allow-meeting-export-audio"
+description = "Allows copying one meeting's published WAV wherever the user saves it."
+commands.allow = ["meeting_export_audio"]
+
 [[permission]]
 identifier = "allow-meeting-install-skill"
 description = "Allows writing the bundled meeting-notes Skill into the runtime's skill folder, unless a copy is already there."

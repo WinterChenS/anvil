@@ -27,6 +27,7 @@ import {
   onMeetingNotesReady,
   meetingOpenArtifact,
   meetingPrepareChat,
+  exportAudio,
   meetingTranscript,
   playback,
   renameMeeting,
@@ -73,6 +74,8 @@ export default function MeetingDetailPage() {
   const [busy, setBusy] = useState(false)
   const [renaming, setRenaming] = useState(false)
   const [handoffBusy, setHandoffBusy] = useState(false)
+  const [exportBusy, setExportBusy] = useState(false)
+  const [notice, setNotice] = useState<string | null>(null)
   const [artifacts, setArtifacts] = useState<Artifact[]>([])
   // The notes being previewed: its text is read once and rendered in a sandboxed
   // frame, so the page never navigates away from the meeting.
@@ -300,6 +303,25 @@ export default function MeetingDetailPage() {
     }
   }
 
+  /**
+   * Save the recording next to wherever the user keeps audio.
+   *
+   * The point is to be able to check the transcript against what was actually
+   * captured — channel balance, clipping, a microphone that never opened — so
+   * the copy is byte-for-byte.
+   */
+  const exportRecording = async () => {
+    setExportBusy(true)
+    try {
+      const saved = await exportAudio(meetingId)
+      if (saved) setNotice(t('meetings.exportedTo', { path: saved }))
+    } catch (error) {
+      setFailure(errorCode(error))
+    } finally {
+      setExportBusy(false)
+    }
+  }
+
   const handOff = async () => {
     setHandoffBusy(true)
     try {
@@ -354,6 +376,13 @@ export default function MeetingDetailPage() {
   // A meeting can have a published version without its segments being on this
   // page yet (the read is still in flight); either one is enough to hand over.
   const hasTranscript = meeting.activeTranscriptVersion > 0 || transcript !== null
+  // `ready` is a sealed or imported file; `interrupted` is a capture that stopped
+  // abnormally but whose sealed part is still playable. Anything else (missing,
+  // still recording) has nothing worth saving.
+  const audioReady =
+    (meeting.audioState === 'ready' || meeting.audioState === 'interrupted') &&
+    meeting.audioRelPath !== ''
+
 
   return (
     <div className="mtg-page">
@@ -430,6 +459,16 @@ export default function MeetingDetailPage() {
         <div className="mtg-head-actions">
           <button
             type="button"
+            className="mtg-btn mtg-btn-quiet"
+            onClick={() => void exportRecording()}
+            disabled={exportBusy || !audioReady}
+            title={audioReady ? undefined : t('meetings.exportNeedsAudio')}
+          >
+            <Icon name="download" size={14} />
+            {exportBusy ? t('meetings.exporting') : t('meetings.exportAudio')}
+          </button>
+          <button
+            type="button"
             className="mtg-btn"
             onClick={() => void handOff()}
             disabled={!hasTranscript || handoffBusy}
@@ -453,6 +492,11 @@ export default function MeetingDetailPage() {
         </div>
       </header>
 
+      {notice && (
+        <p className="mtg-hint" role="status">
+          {notice}
+        </p>
+      )}
       {live && gaps > 0 && (
         <p className="mtg-hint">{t('meetings.gapWarning', { count: gaps })}</p>
       )}

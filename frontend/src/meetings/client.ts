@@ -391,6 +391,15 @@ export function meetingArtifactText(meetingId: string, name: string): Promise<st
 }
 
 /** Whether this meeting asked for an automatic summary when it ended. */
+/**
+ * Save the meeting's recording where the user points.
+ *
+ * Resolves to the path written, or `null` when the dialog was cancelled.
+ */
+export function exportAudio(meetingId: string): Promise<string | null> {
+  return invokeHost<string | null>('meeting_export_audio', { meetingId })
+}
+
 export function summaryRequested(meetingId: string): Promise<boolean> {
   return invokeHost<boolean>('meeting_summary_requested', { meetingId })
 }

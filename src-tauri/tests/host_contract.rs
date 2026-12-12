@@ -959,6 +959,7 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-meeting-transcribe",
             "allow-meeting-cancel-transcription",
             "allow-meeting-prepare-chat",
+            "allow-meeting-export-audio",
             "allow-meeting-install-skill"
         ]
     );

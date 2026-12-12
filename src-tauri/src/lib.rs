@@ -215,5 +215,6 @@ pub const APP_COMMANDS: &[&str] = &[
     // MT-05: hand a published transcript to a conversation as a Markdown file,
     // and install the Skill that turns that file into notes.
     "meeting_prepare_chat",
+    "meeting_export_audio",
     "meeting_install_skill",
 ];
