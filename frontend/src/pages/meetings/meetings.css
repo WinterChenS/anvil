@@ -900,16 +900,14 @@
 /* The recording card: transcript above, console as its floor.
    The console is three columns so the orb sits on the true centre of the card
    whatever the actions on either side are. */
+/* No frame: the page itself is the surface. A bordered card inside a bordered
+   window was two rectangles for one idea, and the header row read as a second
+   title under the page title. */
 .mtg-stage-card {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
   min-height: 0;
   flex: 1;
-  border: 1px solid var(--border);
-  border-radius: var(--r-lg);
-  background: var(--surface);
-  box-shadow: var(--shadow-sm);
-  overflow: hidden;
 }
 
 .mtg-stage-head {
@@ -917,8 +915,7 @@
   align-items: center;
   gap: var(--space-4);
   flex-wrap: wrap;
-  padding: var(--space-5) var(--space-7);
-  border-bottom: 1px solid var(--border);
+  padding: 0 var(--space-1) var(--space-4);
 }
 
 .mtg-stage-head > div:first-child {
@@ -956,6 +953,7 @@
 .mtg-stage-body {
   min-height: 0;
   overflow: auto;
+  padding: 0 var(--space-1);
 }
 
 .mtg-stage-body:focus-visible {
@@ -999,12 +997,19 @@
 }
 
 /* A transcript line on the record page is read, not clicked. */
+/* Rows read as text, not as table lines: no separators, just air, and a soft
+   hover so the pointer knows which line it is on. */
 .mtg-segment-static {
   display: grid;
   grid-template-columns: 62px minmax(0, 1fr);
   gap: var(--space-5);
-  padding: var(--space-4) var(--space-7);
-  border-top: 1px solid var(--border);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--r-md);
+  transition: background var(--motion-fast) var(--ease-standard);
+}
+
+.mtg-segment-static:hover {
+  background: var(--surface-2);
 }
 
 /* ------------------------------------------------------------- the console */
@@ -1014,15 +1019,18 @@
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
   gap: var(--space-4);
-  padding: var(--space-3) var(--space-7) var(--space-5);
-  border-top: 1px solid var(--border);
-  background: var(--surface-2);
+  /* A bar, not a full-width panel: with one button in the middle and one action
+     at the end, stretching it across the window left two empty thirds. */
+  width: min(560px, 100%);
+  margin: var(--space-4) auto var(--space-2);
+  padding: var(--space-3) var(--space-5);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  background: var(--surface);
+  box-shadow: var(--shadow-xs);
 }
 
 .mtg-stage-left {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
   min-width: 0;
 }
 

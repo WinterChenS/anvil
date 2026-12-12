@@ -35,7 +35,6 @@ import {
   setSummaryRequested,
   meetingLiveTranscript,
   meetingTranscript,
-  showMeetingOverlay,
   type AudioDeviceInfo,
   type LanguageSetting,
   type LiveLine,
@@ -420,17 +419,7 @@ export default function RecordPage() {
             lives in the orb's own popover, so the stage itself carries one
             button and the state it is in. */}
         <footer className="mtg-stage" data-state={state}>
-          <div className="mtg-stage-left">
-            <button
-              type="button"
-              className="mtg-text-btn"
-              onClick={() => void showMeetingOverlay().catch(() => {})}
-              disabled={!host}
-            >
-              <Icon name="external" size={14} />
-              {t('meetings.desktopOverlay')}
-            </button>
-          </div>
+          <div className="mtg-stage-left" />
 
           <div className="mtg-stage-center">
             <div className="mtg-orb">
