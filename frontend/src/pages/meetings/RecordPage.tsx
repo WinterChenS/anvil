@@ -266,6 +266,9 @@ export default function RecordPage() {
   // The notes are the host's job, not this page's: a supervisor claims the
   // promise as soon as the transcript exists, whether or not anything is open.
   // The page only has to record the choice and show the meeting.
+  /** The moment a transcript position happened, for the row's own stamp. */
+  const baseAt = startedAt ?? (finished ? Date.parse(finished.meeting.createdAt) : null)
+
   const shown: Array<{ atMs: number; text: string }> =
     transcript && transcript.segments.length > 0
       ? transcript.segments.map((segment) => ({ atMs: segment.startMs, text: segment.text }))
@@ -323,11 +326,12 @@ export default function RecordPage() {
                   ? t('meetings.job.running')
                   : t('meetings.tstate.idle')}
             </span>
-            <span className="mtg-clock" aria-live="off" title={t('meetings.clockHint')}>
+            {/* The meeting's own clock, from zero: how far into the recording
+                this is. The time of day belongs on the lines, where a reader
+                wants to know when something was said. */}
+            <span className="mtg-clock" aria-live="off">
               <Icon name="clock" size={14} />
-              {active && startedAt !== null
-                ? clockOf(startedAt + recording.snapshot.activeMs)
-                : formatDuration(finished?.meeting.durationMs ?? 0)}
+              {formatDuration(active ? recording.snapshot.activeMs : (finished?.meeting.durationMs ?? 0))}
             </span>
           </div>
         </header>
@@ -355,7 +359,9 @@ export default function RecordPage() {
                       selection?.removeAllRanges()
                     }}
                   >
-                    <span className="mtg-stamp">{formatStamp(line.atMs)}</span>
+                    <span className="mtg-stamp">
+                      {baseAt && Number.isFinite(baseAt) ? clockOf(baseAt + line.atMs) : formatStamp(line.atMs)}
+                    </span>
                     <span
                       className={`mtg-segment-text${struck.has(`${line.atMs}`) ? ' is-struck' : ''}`}
                     >

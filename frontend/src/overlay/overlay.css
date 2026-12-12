@@ -1,6 +1,16 @@
 /* The floating recorder: a translucent card, and a square when folded away.
    The window itself is transparent; everything visible is drawn here. */
 
+/* The overlay page does not load the app's base stylesheet, so nothing sets
+   `box-sizing`. Without it the card's `height: calc(100% - 8px)` plus its own
+   padding is taller than the window, the page clips the overflow, and the two
+   bottom corners lose the radius that is drawn there. */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
 html,
 #root,
 body.overlay-body {

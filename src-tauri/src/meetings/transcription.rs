@@ -576,6 +576,33 @@ unsafe extern "C" fn progress_trampoline(
 /// Returns the segments plus the audio length the timestamps were clamped to;
 /// the caller publishes with that length so the store's range check and the
 /// file agree.
+/// The instruction whisper is given so it answers in Simplified characters.
+///
+/// Chinese models otherwise answer in Traditional. The catch, seen in a real
+/// transcript: on a quiet stretch the decoder can *write the instruction out* as
+/// if someone had said it — a line reading 这位置是一个小时，但是不需要用简体中文书写。
+pub const SIMPLIFIED_PROMPT: &str = "以下是普通话的句子，用简体中文书写。";
+
+/// Is this line the instruction coming back, rather than something said?
+///
+/// The model paraphrases, so this compares on the characters that carry the
+/// instruction and ignores punctuation and spacing. A meeting where someone
+/// really says "用简体中文书写" is rare enough that dropping it is the safer
+/// mistake - the alternative leaves nonsense at the top of real transcripts.
+fn is_prompt_echo(text: &str) -> bool {
+    let flat: String = text.chars().filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation() && !"，。、；：？！".contains(*c)).collect();
+    if flat.is_empty() {
+        return false;
+    }
+    let prompt: String = SIMPLIFIED_PROMPT
+        .chars()
+        .filter(|c| !c.is_whitespace() && !"，。、；：？！".contains(*c))
+        .collect();
+    // A fragment of the instruction is still an echo.
+    const MARKER: &str = "简体中文书写";
+    flat.contains(MARKER) || prompt.contains(&flat)
+}
+
 /// Drop the parts of a decode where the model repeats itself.
 ///
 /// Whisper loops on silence — the same sentence every couple of seconds for
@@ -666,7 +693,7 @@ impl LiveEngine {
         match self.language.as_str() {
             "zh" => {
                 params.set_language(Some("zh"));
-                params.set_initial_prompt("以下是普通话的句子，用简体中文书写。");
+                params.set_initial_prompt(SIMPLIFIED_PROMPT);
             }
             "en" => params.set_language(Some("en")),
             _ => params.set_language(None),
@@ -704,7 +731,11 @@ impl LiveEngine {
                 text,
             });
         }
-        Ok(collapse_loops(segments))
+        let kept: Vec<Segment> = collapse_loops(segments)
+            .into_iter()
+            .filter(|segment| !is_prompt_echo(&segment.text))
+            .collect();
+        Ok(kept)
     }
 }
 
@@ -754,7 +785,7 @@ pub fn transcribe_with_model(
         "zh" => {
             params.set_language(Some("zh"));
             // Without this the model answers in Traditional characters.
-            params.set_initial_prompt("以下是普通话的句子，用简体中文书写。");
+            params.set_initial_prompt(SIMPLIFIED_PROMPT);
         }
         "en" => params.set_language(Some("en")),
         // Auto detection: kept for the explicit "auto" choice. It costs an extra
@@ -860,6 +891,19 @@ pub fn transcribe_with_model(
     }
 
     let mut segments = collapse_loops(segments);
+    segments.retain(|segment| {
+        if is_prompt_echo(&segment.text) {
+            crate::log::warn(format!(
+                "meetings: dropped a line the model echoed from its own instruction: {:?}",
+                segment.text
+            ));
+            return false;
+        }
+        true
+    });
+    for (index, segment) in segments.iter_mut().enumerate() {
+        segment.segment_id = format!("seg-{:05}", index + 1);
+    }
     if segments.is_empty() {
         return Err(Error::conflict(
             codes::INVALID_AUDIO,
@@ -1161,6 +1205,17 @@ mod tests {
                 Err(_) => println!("stack {size_mb} MiB: the thread did not survive"),
             }
         }
+    }
+
+    #[test]
+    fn the_instruction_is_not_transcript() {
+        // The exact line a real meeting produced from nothing.
+        assert!(is_prompt_echo("这位置是一个小时，但是不需要用简体中文书写。"));
+        assert!(is_prompt_echo("以下是普通话的句子"));
+        assert!(is_prompt_echo("用简体中文书写。"));
+        // Something a person might actually say is left alone.
+        assert!(!is_prompt_echo("第一是会议记录的准确性。"));
+        assert!(!is_prompt_echo(""));
     }
 
     #[test]
