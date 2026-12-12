@@ -310,6 +310,11 @@ export interface LiveLine {
 }
 
 /** The rolling transcript of the recording in progress. */
+export interface LiveLine {
+  atMs: number
+  text: string
+}
+
 export interface LiveView {
   lines: LiveLine[]
   coveredMs: number

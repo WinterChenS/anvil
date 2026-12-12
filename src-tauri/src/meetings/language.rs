@@ -83,6 +83,42 @@ pub fn language_of_locale(locale: &str) -> &'static str {
     }
 }
 
+/// Which Chinese script the system writes in.
+///
+/// The model was trained on both and answers in whichever it prefers, so a
+/// Simplified meeting comes back with 個 and 這 in it. The rule is the reader's:
+/// the transcript is written in the script the operating system is set to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Script {
+    Simplified,
+    Traditional,
+}
+
+/// The script this machine is configured for.
+#[must_use]
+pub fn system_script() -> Script {
+    script_of_locale(&system_locale())
+}
+
+/// The script a locale asks for.
+///
+/// Both a script subtag (`zh-Hant-TW`, `zh-Hans-CN`) and a region-only locale
+/// (`zh-TW`, `zh-CN`) have to work: Windows reports the latter, macOS usually
+/// the former. Hong Kong, Macau and Taiwan are Traditional; everything else
+/// Chinese, including a bare `zh`, is Simplified — that is what most installs
+/// use and what this app's own copy is written in.
+#[must_use]
+pub fn script_of_locale(locale: &str) -> Script {
+    for part in locale.trim().to_ascii_lowercase().split(['-', '_', '.', '@']) {
+        match part {
+            "hant" | "tw" | "hk" | "mo" => return Script::Traditional,
+            "hans" | "cn" | "sg" | "my" => return Script::Simplified,
+            _ => {}
+        }
+    }
+    Script::Simplified
+}
+
 /// Read the operating system's locale.
 #[must_use]
 pub fn system_locale() -> String {
@@ -184,6 +220,27 @@ mod tests {
         assert!(json.contains("\"setting\":\"system\""), "{json}");
         assert!(json.contains("\"effective\":\"zh\""), "{json}");
         assert!(json.contains("\"system\":\"zh-CN\""), "{json}");
+    }
+
+    /// The script a locale asks for. Simplified is the common case, but a
+    /// Traditional Windows must not be given Simplified text — the reader's
+    /// system is the rule, not this build's own language.
+    #[test]
+    fn a_locale_decides_the_script() {
+        for locale in ["zh-TW", "zh-HK", "zh-MO", "zh-Hant", "zh-Hant-TW"] {
+            assert_eq!(
+                script_of_locale(locale),
+                Script::Traditional,
+                "{locale} should be Traditional"
+            );
+        }
+        for locale in ["zh-CN", "zh-SG", "zh-Hans", "zh", "", "en-US"] {
+            assert_eq!(
+                script_of_locale(locale),
+                Script::Simplified,
+                "{locale} should be Simplified"
+            );
+        }
     }
 
     /// The machine this runs on has a real locale; the mapping is what matters.

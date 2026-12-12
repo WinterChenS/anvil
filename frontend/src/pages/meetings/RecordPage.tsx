@@ -78,6 +78,31 @@ export default function RecordPage() {
   /** When the audio panel opened, so its own click cannot close it. */
   const panelOpenedAt = useRef(0)
   const [live, setLive] = useState<LiveLine[]>([])
+  const liveBodyRef = useRef<HTMLDivElement | null>(null)
+  /** Whether the reader is at the bottom of the transcript. */
+  const followLive = useRef(true)
+
+  // A transcript that grows must not scroll away from the reader: new lines push
+  // the list down, and the view stays where it was — which is exactly where the
+  // old lines were, so the new ones land off-screen. Follow the bottom unless the
+  // reader scrolled up to read something.
+  useEffect(() => {
+    const body = liveBodyRef.current
+    if (!body) return
+    body.onscroll = () => {
+      const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 48
+      followLive.current = atBottom
+    }
+    return () => {
+      body.onscroll = null
+    }
+  }, [])
+
+  useEffect(() => {
+    const body = liveBodyRef.current
+    if (!body || !followLive.current) return
+    body.scrollTop = body.scrollHeight
+  }, [live.length])
   const [liveNote, setLiveNote] = useState<string | null>(null)
   const [askSummary, setAskSummary] = useState(false)
   // Wall clock for the header: the reader wants to know what time it is, not how
@@ -308,6 +333,10 @@ export default function RecordPage() {
       )}
 
       <section className="mtg-stage-card" aria-labelledby="mtg-live-title">
+        {/* Header and the "lagging" note travel together: the card is a grid of
+            three rows, and a fourth child would land in an implicit row — the
+            body would shrink to its content and jump on every new line. */}
+        <div className="mtg-stage-top">
         <header className="mtg-stage-head">
           <div>
             <h2 id="mtg-live-title">{t('meetings.transcript')}</h2>
@@ -336,8 +365,9 @@ export default function RecordPage() {
             {liveNote}
           </p>
         )}
+        </div>
 
-        <div className="mtg-stage-body" tabIndex={0}>
+        <div className="mtg-stage-body" tabIndex={0} ref={liveBodyRef}>
           {shown.length > 0 ? (
             <ol className="mtg-segments">
               {shown.map((line, index) => (

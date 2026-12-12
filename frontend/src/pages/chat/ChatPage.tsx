@@ -622,17 +622,6 @@ export default function ChatPage() {
    */
   const [handoff, setHandoff] = useState<MeetingHandoff | null>(null)
   const handoffSeen = useRef(false)
-  useEffect(() => {
-    if (handoffSeen.current) return
-    const params = new URLSearchParams(location.search)
-    if (params.get('meetingHandoff') !== '1') return
-    // The flag is consumed once per page, and dropped from the address right
-    // away: a reload, a bookmark or a second visit must not insert again.
-    handoffSeen.current = true
-    const pending = takePendingHandoff()
-    if (pending) setHandoff(pending)
-    navigate('/chat', { replace: true })
-  }, [location.search, navigate])
 
   // Off by default: a plain question/answer turn has no execution steps worth
   // a card. Settings → General can turn it back on for tool-heavy runs.
@@ -687,6 +676,25 @@ export default function ChatPage() {
     permission,
     thinking,
   })
+
+  useEffect(() => {
+    if (handoffSeen.current) return
+    const params = new URLSearchParams(location.search)
+    if (params.get('meetingHandoff') !== '1') return
+    // The flag is consumed once per page, and dropped from the address right
+    // away: a reload, a bookmark or a second visit must not insert again.
+    handoffSeen.current = true
+    const pending = takePendingHandoff()
+    if (pending) {
+      // The notes belongs in a conversation of its own: the page may still be
+      // showing the one from yesterday, and drafting the meeting into it would
+      // bury the request under that history. `startNew` is what the sidebar's
+      // "new conversation" does; the draft below opens the session.
+      live.startNew()
+      setHandoff(pending)
+    }
+    navigate('/chat', { replace: true })
+  }, [location.search, navigate, live.startNew])
   // The catalog is already loaded for the composer's model picker; its skill
   // rows are the same ones the host resolves when a turn is sent.
   const catalog = useCatalog(!sample)

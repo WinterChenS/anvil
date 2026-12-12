@@ -46,15 +46,9 @@ const TAIL_MS: u64 = 700;
 /// How far the text may fall behind the audio before the page says so.
 const LAG_MS: u64 = 12_000;
 
-/// Shortest chunk worth a decode.
-///
-/// `whisper.cpp` pads every input to a 30-second encoder window, so decoding a
-/// two-second utterance costs the same as decoding thirty — and on a laptop that
-/// is slower than realtime, which is what made the live text fall behind. Utterances
-/// are therefore gathered until there is about this much speech, and the timestamps
-/// are still the moment each part began.
-const MIN_CHUNK_MS: u64 = 8_000;
-
+/// The reference's rule, and now this one's: a VAD segment is decoded the moment
+/// it closes. Nothing is batched, nothing is pre-empted, because that is what
+/// makes the text arrive while the meeting is still being listened to.
 /// Never read more than this in one go; the buffer is a tail, not the file.
 const MAX_READ_MS: u64 = 25_000;
 
@@ -172,7 +166,7 @@ impl Pass {
         let language = language.to_string();
         let thread = std::thread::Builder::new()
             .name("meeting-live".to_string())
-            .spawn(move || run(&layout, &id, &model, &language, &thread_live))
+            .spawn(move || run(&layout, &id, &model, &language, thread_live))
             .ok();
         Self { live, thread }
     }
@@ -208,7 +202,7 @@ fn run(
     meeting_id: &str,
     model: &Path,
     language: &str,
-    live: &Live,
+    live: Arc<Live>,
 ) {
     let Ok(partial) = layout.partial_audio(meeting_id) else {
         return;
@@ -223,24 +217,28 @@ fn run(
         let _ = std::fs::remove_file(&mark);
         return;
     }
-    // Loaded once for the whole recording: reloading the weights per sentence
-    // costs more than the decode and puts the text a minute behind the meeting.
-    // The same thread count the final pass uses: one step short of the core
-    // count, so the page stays interactive. A single thread falls behind a
-    // conversation within a minute.
-    let threads = super::transcription::inference_threads();
-    let mut engine = match super::transcription::LiveEngine::load(model, language, threads) {
-        Ok(engine) => engine,
-        Err(error) => {
-            crate::log::error(format!(
-                "meetings: the live transcript cannot load the model: {} ({})",
-                error.code(),
-                error
-            ));
-            live.fail(error.code());
-            return;
-        }
-    };
+    // Reading and decoding are separate threads, the way the reference pipeline
+    // is built: VAD segments go over a queue and the decoder takes them one at a
+    // time. On one thread a four-second decode stopped the reader for four
+    // seconds, so the text fell behind the audio by every decode's length.
+    let (queue, work) = std::sync::mpsc::channel::<silero::Utterance>();
+    let decode_mark = mark.clone();
+    let decode_model = model.to_path_buf();
+    let decode_language = language.to_string();
+    let decode_live = Arc::clone(&live);
+    let decoder = std::thread::Builder::new()
+        .name("meeting-live-decode".to_string())
+        .spawn(move || {
+            decode_loop(
+                work,
+                &decode_model,
+                &decode_language,
+                &decode_live,
+                &decode_mark,
+            )
+        })
+        .ok();
+
     let mut segmenter = match silero::Segmenter::new(silero::Purpose::Live) {
         Ok(segmenter) => segmenter,
         Err(error) => {
@@ -254,18 +252,14 @@ fn run(
     // Audio is fed in order and nothing is skipped, so the session's own clock is
     // the meeting's clock: the VAD reports positions that need no correction.
     let mut fed_ms: u64 = 0;
-    /// Utterances waiting for a group large enough to be worth a decode.
-    let mut pending: Vec<silero::Utterance> = Vec::new();
-    /// Utterances waiting for a group large enough to be worth a decode.
-    let mut pending: Vec<silero::Utterance> = Vec::new();
 
     loop {
         if live.stop.load(Ordering::Relaxed) {
-            return;
+            break;
         }
         std::thread::sleep(TICK);
         if live.stop.load(Ordering::Relaxed) {
-            return;
+            break;
         }
 
         let Ok(probe) = probe_wav(&partial) else {
@@ -300,67 +294,92 @@ fn run(
             Err(error) => {
                 crate::log::error(format!("meetings: the live transcript stopped: {error}"));
                 live.fail(&error);
-                return;
+                break;
             }
         };
-        // Gather utterances before decoding: `whisper.cpp` pads every input to a
-        // 30-second encoder window, so a two-second sentence costs the same as a
-        // thirty-second one. Decoding each short utterance put the live text
-        // minutes behind on a laptop; decoding a group of them does not.
-        pending.extend(utterances);
-        let pending_ms: u64 = pending
-            .iter()
-            .map(|utterance| (utterance.samples.len() as u64) * 1000 / u64::from(RECORD_RATE))
-            .sum();
-        if pending_ms < MIN_CHUNK_MS {
-            continue;
+        for utterance in utterances {
+            if queue.send(utterance).is_err() {
+                break;
+            }
         }
+    }
 
-        let start_ms = pending.first().map(|utterance| utterance.start_ms).unwrap_or(0);
-        let end_ms = pending
-            .last()
-            .map(|utterance| utterance.end_ms)
-            .unwrap_or(start_ms);
-        let mut joined: Vec<f32> = Vec::new();
-        for utterance in pending.drain(..) {
-            joined.extend_from_slice(&utterance.samples);
+    // Closing the queue is what tells the decoder to finish; the final
+    // transcription runs after this returns, so the join keeps the engine free.
+    drop(queue);
+    if let Some(decoder) = decoder {
+        let _ = decoder.join();
+    }
+}
+
+/// The decoder: one engine, one sentence at a time, in the order they were said.
+///
+/// This is the reference's worker, minus the pool — their `NUM_WORKERS` is 1 too.
+fn decode_loop(
+    work: std::sync::mpsc::Receiver<silero::Utterance>,
+    model: &Path,
+    language: &str,
+    live: &Live,
+    mark: &Path,
+) {
+    if mark.exists() {
+        // Left behind by a process that died inside a decode. The live pass is
+        // off for this recording; the final transcript is unaffected.
+        crate::log::error(
+            "meetings: the previous run died inside a live decode; the live transcript is disabled for this recording (the final transcript is unaffected)",
+        );
+        let _ = std::fs::remove_file(mark);
+        return;
+    }
+    let threads = super::transcription::inference_threads();
+    let mut engine = match super::transcription::LiveEngine::load(model, language, threads) {
+        Ok(engine) => engine,
+        Err(error) => {
+            crate::log::error(format!(
+                "meetings: the live transcript cannot load the model: {} ({})",
+                error.code(),
+                error
+            ));
+            live.fail(error.code());
+            return;
         }
+    };
 
-        // The model hands back the audio it accepted, padding included, so the
-        // piece is exactly what was spoken; no re-slicing the file, no WAV.
-        // A decode that starts and never finishes is what a native crash in the
-        // engine looks like from here, so both ends are written.
+    while let Ok(utterance) = work.recv() {
+        if live.stop.load(Ordering::Relaxed) {
+            return;
+        }
         crate::log::info(format!(
-            "meetings: live decode started at {start_ms} ms ({} samples)",
-            joined.len()
+            "meetings: live decode started at {} ms ({} samples)",
+            utterance.start_ms,
+            utterance.samples.len()
         ));
         // The mark goes down before the decode and comes up after it: a process
         // that dies here leaves it behind for the next run to find.
-        let _ = std::fs::write(&mark, b"1");
+        let _ = std::fs::write(mark, b"1");
         let started = std::time::Instant::now();
-        match engine.transcribe(&joined) {
+        match engine.transcribe(&utterance.samples) {
             Ok(segments) => {
-                let _ = std::fs::remove_file(&mark);
+                let _ = std::fs::remove_file(mark);
                 crate::log::info(format!(
                     "meetings: live decode finished in {:?}, {} line(s)",
                     started.elapsed(),
                     segments.len()
                 ));
-                let base = start_ms as i64;
+                // One utterance is one line: the engine's timestamps are relative
+                // to the piece, not to the meeting.
                 let placed: Vec<Segment> = segments
                     .iter()
                     .map(|segment| Segment {
-                        // The engine's timestamps are relative to the piece, not
-                        // to the meeting; the piece began at `base`.
                         start_ms: 0,
                         ..segment.clone()
                     })
                     .collect();
-                live.push(&placed, base, end_ms as i64);
+                live.push(&placed, utterance.start_ms as i64, utterance.end_ms as i64);
             }
             Err(error) => {
-                let _ = std::fs::remove_file(&mark);
-                // One group failing is not fatal: say so and keep listening.
+                let _ = std::fs::remove_file(mark);
+                // One sentence failing is not fatal: say so and keep listening.
                 crate::log::warn(format!(
                     "meetings: a live sentence failed to decode: {} ({})",
                     error.code(),
@@ -423,7 +442,12 @@ mod probe {
         println!("vad: up");
 
         let mut engine =
-            super::super::transcription::LiveEngine::load(Path::new(&model), "zh", 2).expect("load");
+            super::super::transcription::LiveEngine::load(
+                Path::new(&model),
+                "zh",
+                super::super::transcription::inference_threads(),
+            )
+            .expect("load");
         println!("whisper: up");
 
         // Audio through the VAD first, the way the loop does it.
@@ -436,12 +460,36 @@ mod probe {
         }
         println!("vad: {} utterance(s)", utterances.len());
 
-        for utterance in utterances.iter().take(3) {
-            println!("decode: {} samples", utterance.samples.len());
+        // Every utterance, with its wall time: this is the number that decides
+        // whether the live text keeps up. One decode per sentence, in order, no
+        // batching — the same shape the reference pipeline has.
+        let mut audio_ms = 0_u64;
+        let mut decode_ms = 0_u128;
+        for utterance in &utterances {
+            let started = std::time::Instant::now();
             match engine.transcribe(&utterance.samples) {
-                Ok(segments) => println!("decode: {} line(s)", segments.len()),
+                Ok(segments) => {
+                    let text: String = segments.iter().map(|s| s.text.clone()).collect();
+                    println!(
+                        "decode: {:>5} ms audio -> {:>5} ms wall  {}",
+                        utterance.samples.len() as u64 * 1000 / 16_000,
+                        started.elapsed().as_millis(),
+                        text.trim()
+                    );
+                    audio_ms += utterance.samples.len() as u64 * 1000 / 16_000;
+                    decode_ms += started.elapsed().as_millis();
+                }
                 Err(error) => println!("decode: error {}", error.code()),
             }
+        }
+        if audio_ms > 0 {
+            println!(
+                "decode: {} utterance(s), {} ms audio in {} ms wall ({:.2}x realtime)",
+                utterances.len(),
+                audio_ms,
+                decode_ms,
+                audio_ms as f64 / decode_ms.max(1) as f64
+            );
         }
         println!("survived");
     }

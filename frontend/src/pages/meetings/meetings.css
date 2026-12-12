@@ -968,6 +968,14 @@
   flex: 1;
 }
 
+/* The card is a three-row grid (head, transcript, console). Header and the
+   lagging note share the first row so the transcript row is the only thing that
+   flexes; a fourth child would have taken an implicit row and made the list
+   change height on every new line. */
+.mtg-stage-top {
+  min-width: 0;
+}
+
 .mtg-stage-head {
   display: flex;
   align-items: center;
@@ -1029,6 +1037,9 @@
   min-height: 0;
   overflow: auto;
   padding: 0 var(--space-1);
+  /* A scrolling transcript must not grow the card: its height is the grid row,
+     and the content scrolls inside it. */
+  contain: content;
 }
 
 .mtg-stage-body:focus-visible {
@@ -1178,9 +1189,14 @@
   place-items: center;
   width: 54px;
   height: 54px;
+  /* An explicit pill radius, not 50%: the percentage is resolved against the
+     used box, and a webview that rounds the box differently turns the button
+     into a square with the corners barely touched. */
+  border-radius: 999px;
+  aspect-ratio: 1 / 1;
+  flex: none;
   padding: 0;
   border: 0;
-  border-radius: 50%;
   background: var(--accent);
   color: var(--on-accent);
   box-shadow: var(--shadow-sm);

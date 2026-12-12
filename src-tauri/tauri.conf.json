@@ -32,6 +32,7 @@
     },
     "windows": {
       "nsis": {
+        "installerIcon": "icons/icon.ico",
         "displayLanguageSelector": true,
         "installerHooks": "./windows/hooks.nsh"
       }

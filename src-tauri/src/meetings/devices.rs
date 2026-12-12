@@ -147,7 +147,21 @@ pub(crate) fn resolve(host: &cpal::Host, kind: &str, id: &str) -> Result<cpal::D
     } else {
         host.default_output_device()
     };
-    fallback.ok_or_else(|| {
+    if let Some(device) = fallback {
+        return Ok(device);
+    }
+    // No system default is a normal state, not a broken one: a machine whose only
+    // input is a virtual cable has no default at all, and refusing to record from
+    // the one device present helps nobody. The first device is named in the log so
+    // a wrong pick is visible rather than mysterious.
+    devices.into_iter().next().map(|device| {
+        if let Ok(name) = device.name() {
+            crate::log::warn(format!(
+                "meetings: no default {kind} device; recording from \"{name}\" instead"
+            ));
+        }
+        device
+    }).ok_or_else(|| {
         Error::conflict(
             codes::DEVICE_UNAVAILABLE,
             format!("no default {kind} device"),

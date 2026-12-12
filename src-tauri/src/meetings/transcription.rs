@@ -578,7 +578,9 @@ pub fn inference_threads() -> i32 {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    (cores.saturating_sub(1)).clamp(1, 4) as i32
+    // The reference's ceiling on Windows: `min(cpu_cores, 8)`. Four was a guess
+    // that halved the decode speed on an eight-core machine.
+    cores.clamp(1, 8) as i32
 }
 
 /// Cancellation state handed to whisper.cpp.
@@ -634,6 +636,35 @@ unsafe extern "C" fn progress_trampoline(
 /// if someone had said it — a line reading 这位置是一个小时，但是不需要用简体中文书写。
 pub const SIMPLIFIED_PROMPT: &str = "以下是普通话的句子，用简体中文书写。";
 
+/// The same instruction for a Traditional system.
+pub const TRADITIONAL_PROMPT: &str = "以下是普通話的句子，用繁體中文書寫。";
+
+/// The instruction for this machine.
+fn script_prompt() -> &'static str {
+    match super::language::system_script() {
+        super::language::Script::Traditional => TRADITIONAL_PROMPT,
+        super::language::Script::Simplified => SIMPLIFIED_PROMPT,
+    }
+}
+
+/// Write a Chinese line in the script this machine is configured for.
+///
+/// Asking in the prompt narrows the model's choice but does not decide it: on
+/// real audio a Simplified meeting still came back with 個 and 開 in it. This
+/// decides it — the characters are converted after the decode, so a Simplified
+/// system never shows Traditional text and a Traditional one never shows
+/// Simplified. Only Chinese runs through the converter; everything else is
+/// returned untouched.
+fn conform_script(text: &str) -> String {
+    if !text.chars().any(|ch| matches!(ch, '\u{4e00}'..='\u{9fff}')) {
+        return text.to_string();
+    }
+    match super::language::system_script() {
+        super::language::Script::Traditional => zhconv::zhconv(text, zhconv::Variant::ZhTW),
+        super::language::Script::Simplified => zhconv::zhconv(text, zhconv::Variant::ZhHans),
+    }
+}
+
 /// Is this line the instruction coming back, rather than something said?
 ///
 /// The model paraphrases, so this compares on the characters that carry the
@@ -651,7 +682,15 @@ fn is_prompt_echo(text: &str) -> bool {
         .collect();
     // A fragment of the instruction is still an echo.
     const MARKER: &str = "简体中文书写";
-    flat.contains(MARKER) || prompt.contains(&flat)
+    const MARKER_TW: &str = "繁體中文書寫";
+    let traditional: String = TRADITIONAL_PROMPT
+        .chars()
+        .filter(|c| !c.is_whitespace() && !"，。、；：？！".contains(*c))
+        .collect();
+    flat.contains(MARKER)
+        || flat.contains(MARKER_TW)
+        || prompt.contains(&flat)
+        || traditional.contains(&flat)
 }
 
 /// Collapse a segment whose text repeats itself.
@@ -790,13 +829,27 @@ impl LiveEngine {
             )
         })?;
 
-        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        // The reference's live configuration, exactly: beam search rather than
+        // greedy, temperature 0.2, and timestamps off so whisper.cpp cannot skip
+        // a chunk it thinks it has already transcribed.
+        let mut params = FullParams::new(SamplingStrategy::BeamSearch {
+            beam_size: 2,
+            patience: 1.0,
+        });
         params.set_translate(false);
         params.set_n_threads(if self.threads > 0 {
             self.threads
         } else {
             inference_threads()
         });
+        params.set_no_timestamps(true);
+        params.set_token_timestamps(true);
+        params.set_temperature(0.2);
+        params.set_max_initial_ts(1.0);
+        params.set_entropy_thold(2.4);
+        params.set_logprob_thold(-1.0);
+        params.set_no_speech_thold(0.55);
+        params.set_max_len(200);
         params.set_print_special(false);
         params.set_print_progress(false);
         params.set_print_realtime(false);
@@ -807,7 +860,7 @@ impl LiveEngine {
         match self.language.as_str() {
             "zh" => {
                 params.set_language(Some("zh"));
-                params.set_initial_prompt(SIMPLIFIED_PROMPT);
+                params.set_initial_prompt(script_prompt());
             }
             "en" => params.set_language(Some("en")),
             _ => params.set_language(None),
@@ -829,10 +882,9 @@ impl LiveEngine {
                 .full_get_segment_text(index)
                 .map_err(|error| {
                     Error::conflict(codes::INVALID_AUDIO, format!("segment {index}: {error}"))
-                })?
-                .trim()
-                .to_string();
-            if text.is_empty() {
+                })?;
+            let text = conform_script(text.trim());
+            if text.trim().is_empty() {
                 continue;
             }
             let start = state.full_get_segment_t0(index).unwrap_or(0) * 10;
@@ -947,8 +999,8 @@ pub fn transcribe_with_model(
             continue;
         }
         let text = decode_chunk(&context, &samples[from..to], language, threads)?;
-        let text = text.trim().to_string();
-        if text.is_empty() {
+        let text = conform_script(text.trim());
+        if text.trim().is_empty() {
             continue;
         }
         segments.push(Segment {

@@ -89,6 +89,7 @@ windows-sys = { workspace = true, features = [
 # the version the upstream reference implements and this evidence was gathered
 # against.
 symphonia = { version = "0.5.4", features = ["aac", "mp3", "isomp4", "flac", "wav", "pcm"] }
+zhconv = "0.4"
 
 # macOS only. A child webview is created with `NSViewMinYMargin`, which makes
 # AppKit move it on its own whenever the window resizes — after the page has

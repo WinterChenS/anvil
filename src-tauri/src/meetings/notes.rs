@@ -190,11 +190,29 @@ fn send_turn(app: &AppHandle, service: &MeetingService, meeting_id: &str) -> Res
         .meeting_folder(meeting_id)
         .map(|path| path.to_string_lossy().to_string())
         .unwrap_or_default();
-    let (runtime_id, model_id) = default_model(app);
-
-    let opened = session
-        .open_for_task(runtime_id, model_id, cwd, Some(format!("会议纪要 · {title}")))
-        .map_err(Error::Storage)?;
+    let heading = Some(format!("会议纪要 · {title}"));
+    let opened = match default_agent(app) {
+        Some(agent_id) => match session.open_for_agent(&agent_id, cwd.clone(), heading.clone()) {
+            Ok(opened) => opened,
+            Err(error) => {
+                // A catalog agent that cannot be read is not a reason to drop the
+                // notes: fall through to the runtime+model pair.
+                crate::log::warn(format!(
+                    "meetings: the notes conversation could not open as agent {agent_id} ({error}); using the default model pair"
+                ));
+                let (runtime_id, model_id) = default_model(app);
+                session
+                    .open_for_task(runtime_id, model_id, cwd.clone(), heading.clone())
+                    .map_err(Error::Storage)?
+            }
+        },
+        None => {
+            let (runtime_id, model_id) = default_model(app);
+            session
+                .open_for_task(runtime_id, model_id, cwd.clone(), heading)
+                .map_err(Error::Storage)?
+        }
+    };
 
     let context = vec![anvil_session::model::ContextRef {
         kind: anvil_session::model::ContextKind::File,
@@ -210,6 +228,22 @@ fn send_turn(app: &AppHandle, service: &MeetingService, meeting_id: &str) -> Res
         "meetingId": meeting_id,
     }));
     Ok(())
+}
+
+/// The saved agent that should write the notes.
+///
+/// Preferred over a runtime+model pair: the default agent may carry an empty
+/// model (a runtime that chooses its own), and passing that pair through made
+/// every notes turn fail with `no session adapter for runtime ""`.
+fn default_agent(app: &AppHandle) -> Option<String> {
+    let catalog = app.try_state::<crate::catalog::CatalogState>()?;
+    let snapshot = catalog.snapshot_now().ok()?;
+    snapshot
+        .agents
+        .iter()
+        .find(|agent| agent.is_default && agent.enabled)
+        .or_else(|| snapshot.agents.first())
+        .map(|agent| agent.id.clone())
 }
 
 /// The runtime and model a background turn should use.

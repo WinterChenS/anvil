@@ -621,6 +621,34 @@ pub(crate) fn open_for_task(
     })
 }
 
+/// Open a conversation as a saved agent, for a background turn.
+///
+/// The agent path is the one that works when the catalog's default agent has no
+/// model of its own — a runtime that picks its model internally (Pi does). Passing
+/// that empty model to [`SessionState::open_for_task`] produced runtime `""` and a
+/// failed notes turn.
+pub(crate) fn open_for_agent(
+    &self,
+    agent_id: &str,
+    cwd: String,
+    title: Option<String>,
+) -> Result<SessionSummary, String> {
+    let (agent, skills) = self.agent_config(agent_id)?;
+    let memory = if agent.memory {
+        self.memory_prompt(&agent)?
+    } else {
+        String::new()
+    };
+    let roster = crate::subagents::roster_for(&agent.delegation_policy, agent.concurrency);
+    let notes = join_notes(&self.memory_notes(), &roster);
+    let spec = spec_for_agent(agent, skills, memory, cwd, title, &notes);
+    self.with_writer(|service| {
+        service
+            .open(&spec)
+            .map_err(|error| error.to_wire().to_string())
+    })
+}
+
     pub(crate) fn send(
         &self,
         session_id: &str,
