@@ -2,7 +2,7 @@ import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { TauriInternals } from '../../../host/tauri'
-import type { RecordingSnapshot } from '../../../meetings/client'
+import type { Meeting, RecordingSnapshot } from '../../../meetings/client'
 import {
   RecordingProvider,
   shouldApplySnapshot,
@@ -163,5 +163,80 @@ describe('the shared recording state', () => {
     await waitFor(() =>
       expect(screen.getByTestId('snapshot')).toHaveTextContent('recording:rec-2:1'),
     )
+  })
+})
+
+/** Two stop buttons pressed inside one frame, as a double click would. */
+function StopTwiceProbe({ results }: { results: Array<Meeting | null> }) {
+  const recording = useRecording()
+  return (
+    <div>
+      <span data-testid="stopping">{recording.stopping ? 'ending' : 'idle'}</span>
+      <button
+        type="button"
+        onClick={() => {
+          void recording.stop().then((meeting) => results.push(meeting))
+          void recording.stop().then((meeting) => results.push(meeting))
+        }}
+      >
+        stop twice
+      </button>
+    </div>
+  )
+}
+
+function installStopHost(sealed: Meeting) {
+  const calls: string[] = []
+  let live = true
+  const internals = {
+    invoke: async (command: string) => {
+      calls.push(command)
+      if (command === 'meeting_recording_snapshot') return live ? firstRecording(40) : idle
+      if (command === 'meeting_stop') {
+        live = false
+        return sealed
+      }
+      return null
+    },
+  }
+  ;(window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__ =
+    internals as unknown as TauriInternals
+  return calls
+}
+
+describe('ending the one shared recording', () => {
+  it('sends one stop to the host however many entries press it', async () => {
+    const sealed: Meeting = {
+      id: 'mtg-1',
+      title: '周会',
+      source: 'recorded',
+      createdAt: '2026-12-13T02:30:00Z',
+      updatedAt: '2026-12-13T02:30:00Z',
+      durationMs: 61_000,
+      audioState: 'ready',
+      audioRelPath: 'audio.wav',
+      activeTranscriptVersion: 0,
+      lastErrorCode: '',
+      recordingMode: 'dual',
+      inputDevice: '',
+      outputDevice: '',
+    }
+    const calls = installStopHost(sealed)
+    const results: Array<Meeting | null> = []
+    render(
+      <RecordingProvider>
+        <StopTwiceProbe results={results} />
+      </RecordingProvider>,
+    )
+
+    // Wait for the snapshot: without a recording id there is nothing to stop.
+    await waitFor(() => expect(calls).toContain('meeting_recording_snapshot'))
+    await userEvent.click(screen.getByRole('button', { name: 'stop twice' }))
+
+    await waitFor(() => expect(results).toHaveLength(2))
+    // Both callers were handed the same meeting from the same host call.
+    expect(results[0]).toBe(sealed)
+    expect(results[1]).toBe(sealed)
+    expect(calls.filter((command) => command === 'meeting_stop')).toHaveLength(1)
   })
 })
