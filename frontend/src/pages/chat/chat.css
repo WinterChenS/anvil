@@ -3707,15 +3707,21 @@ body.is-resizing-rail * {
 .chat-history {
   display: flex;
   flex-direction: column;
-  flex: 1;
+  flex: 1 1 auto;
   min-height: 0;
+  /* The list, not the sidebar, is the only thing that scrolls. The panel used
+     to open with a border-top on top of the new-chat box and the search box:
+     three stacked frames between the tools and the conversations, all saying
+     the same thing. The heading now carries the grouping on its own. No
+     `overflow` here: the scroller clips its own content, and clipping this box
+     would cut the focus ring off the controls that sit 2px from its edge. */
   margin-top: var(--space-6);
   padding-top: var(--space-5);
-  border-top: 1px solid var(--border);
 }
 
 .chat-history-head {
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: space-between;
   padding: 0 var(--space-4) var(--space-3);
@@ -3737,21 +3743,26 @@ body.is-resizing-rail * {
 
 .chat-history-new-btn {
   display: flex;
+  /* The controls keep their height. Without this the column's negative free
+     space was shared by the whole stack, so a long list squeezed the new-chat
+     row and the search field instead of scrolling under them. */
+  flex: none;
   align-items: center;
   gap: var(--space-2);
   width: calc(100% - var(--space-4));
   margin: 0 var(--space-2) var(--space-3);
   padding: var(--space-2) var(--space-3);
-  border: 1px dashed var(--border-strong);
+  /* Frameless on purpose: the plus and the label are the affordance, and the
+     hover fill is the same one a nav row uses. */
+  border: 1px solid transparent;
   border-radius: var(--r-sm);
-  background: var(--surface);
+  background: transparent;
   color: var(--fg-2);
   font-size: var(--text-xs);
   cursor: pointer;
 }
 
 .chat-history-new-btn:hover:not(:disabled) {
-  border-style: solid;
   background: var(--surface-3);
   color: var(--fg);
 }
@@ -3763,19 +3774,23 @@ body.is-resizing-rail * {
 
 .chat-history-search {
   display: flex;
+  flex: none;
   align-items: center;
   gap: var(--space-3);
   height: 28px;
   margin: 0 var(--space-2) var(--space-3);
   padding: 0 var(--space-3);
-  border: 1px solid var(--border);
+  /* A filled field rather than a third outlined box: it is the one control in
+     this stack that needs to read as an input, so it keeps the only frame. */
+  border: 1px solid transparent;
   border-radius: var(--r-sm);
-  background: var(--surface);
+  background: var(--surface-3);
   color: var(--muted);
 }
 
 .chat-history-search:focus-within {
   border-color: var(--border-strong);
+  background: var(--surface);
   box-shadow: 0 0 0 2px var(--surface-3);
 }
 
@@ -3792,6 +3807,7 @@ body.is-resizing-rail * {
 /* The answer to "did that work?". A confirmation is quiet; a refusal is not:
    the reader asked for something and needs to know it did not happen. */
 .chat-history-notice {
+  flex: none;
   margin: 0 var(--space-2) var(--space-2);
   padding: var(--space-2) var(--space-3);
   border: 1px solid var(--border);
@@ -3811,11 +3827,14 @@ body.is-resizing-rail * {
    quietly, because it is not part of the everyday list. */
 .chat-history-archived-toggle {
   display: flex;
+  flex: none;
   align-items: center;
   gap: var(--space-2);
   margin: 0 var(--space-2) var(--space-2);
   padding: var(--space-2) var(--space-3);
-  border: 1px dashed var(--border);
+  /* Quiet until it is on: this is the way back from archiving, not an
+     everyday action, and a dashed box gave it the same weight as the list. */
+  border: 1px solid transparent;
   border-radius: var(--r-xs);
   background: transparent;
   color: var(--muted);
@@ -3825,13 +3844,12 @@ body.is-resizing-rail * {
 }
 
 .chat-history-archived-toggle:hover {
+  background: var(--surface-3);
   color: var(--fg-2);
-  border-color: color-mix(in oklab, var(--accent) 40%, var(--border));
 }
 
 .chat-history-archived-toggle.is-on {
-  border-style: solid;
-  background: var(--surface-2);
+  background: var(--surface-3);
   color: var(--fg-2);
 }
 
@@ -4085,6 +4103,9 @@ body.is-resizing-rail * {
 .chat-history-actions-trigger {
   display: grid;
   place-items: center;
+  /* The column is reserved for every row, hovered or not, and it never
+     shrinks: opening the menu must not move the title. */
+  flex: 0 0 22px;
   width: 22px;
   align-self: stretch;
   padding: 0;

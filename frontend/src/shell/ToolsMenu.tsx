@@ -83,7 +83,7 @@ export default function ToolsMenu({ sample = false }: { sample?: boolean }) {
         aria-label={t('nav.tools')}
         onClick={() => setOpen((value) => !value)}
       >
-        <Icon name="layers" size={15} />
+        <Icon name="layers" size={16} />
         <span>{t('nav.tools')}</span>
         <Icon name="chevDown" size={12} />
       </button>
@@ -122,7 +122,7 @@ export default function ToolsMenu({ sample = false }: { sample?: boolean }) {
               }}
             >
               <span className="nav-flyout-icon">
-                <Icon name={routeIcon(route)} size={14} />
+                <Icon name={routeIcon(route)} size={16} />
               </span>
               <span>
                 <b>{t(route.navKey)}</b>

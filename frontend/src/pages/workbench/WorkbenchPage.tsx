@@ -622,7 +622,9 @@ function ActivityHeatmap({
             </div>
           </div>
           <div className="wb-activity-foot">
-            <span>{view.foot || t('workbench.activity.foot')}</span>
+            {/* The source note already sits under the summary number; printing
+                it again here only repeated the explanation. The legend keeps
+                this row, on the right, where it is read with the cells. */}
             <span className="wb-activity-legend">
               <span>{t('workbench.activity.less')}</span>
               {[0, 1, 2, 3, 4].map((level) => (
@@ -973,7 +975,10 @@ export default function WorkbenchPage() {
           <StatusCard view={view} />
         </div>
       </div>
-      <span className="wb-tech-marker" data-testid="page-marker">
+      {/* Same treatment as the other nine screens: the marker stays in the
+          document (and the accessibility tree) for route diagnostics, but it
+          is not part of the page a reader sees. */}
+      <span className="sr-only" id="route-marker" data-testid="page-marker">
         {WORKBENCH_ROUTE.marker}
       </span>
     </div>

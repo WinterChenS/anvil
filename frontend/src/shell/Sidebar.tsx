@@ -74,7 +74,7 @@ export default function Sidebar({
         aria-label={t('topbar.search')}
         onClick={onOpenSearch}
       >
-        <Icon name="search" size={15} />
+        <Icon name="search" size={16} />
         <span>{t('topbar.search')}</span>
       </button>
 
@@ -94,7 +94,7 @@ export default function Sidebar({
               data-route-path={route.path}
               data-group={route.group}
             >
-              <Icon name={routeIcon(route)} size={15} />
+              <Icon name={routeIcon(route)} size={16} />
               <span>{t(route.navKey)}</span>
               {count === null ? null : (
                 <span className="nav-count" data-testid="nav-count-chat">

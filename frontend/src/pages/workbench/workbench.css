@@ -1,4 +1,8 @@
 .wb-page {
+  /* The card border is the page's one boundary; separators inside a card are
+     the same token mixed towards the surface so they stay lighter than it in
+     both themes. */
+  --wb-hairline: color-mix(in oklab, var(--border) 70%, transparent);
   display: flex;
   flex-direction: column;
   gap: var(--space-9);
@@ -27,7 +31,9 @@
 
 .wb-page-head {
   display: flex;
-  align-items: flex-start;
+  /* Title and the two existing actions share one text baseline; the description
+     stays directly under the title. Before this the buttons floated 10px high. */
+  align-items: baseline;
   gap: var(--space-8);
 }
 
@@ -51,7 +57,6 @@
   display: flex;
   gap: var(--space-3);
   flex: none;
-  padding-top: var(--space-1);
 }
 
 .wb-notice {
@@ -143,7 +148,7 @@
 
 .wb-stat {
   padding: var(--space-7) var(--space-8);
-  border-right: 1px solid var(--border);
+  border-right: 1px solid var(--wb-hairline);
   min-width: 0;
 }
 
@@ -198,7 +203,7 @@
   align-items: center;
   gap: var(--space-5);
   padding: var(--space-6) var(--space-8);
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--wb-hairline);
 }
 
 .wb-card-head h3 {
@@ -229,6 +234,14 @@
   text-align: center;
 }
 
+/* A live card with nothing in it is one sentence, so it should not reserve the
+   height of a placeholder panel. The "no source" view (no host at all) keeps
+   the roomier box: that one is explaining an absence, not reporting an empty
+   result, and the difference between a measured 0 and "no data" stays intact. */
+[data-workbench-mode='live'] .wb-empty {
+  padding-block: var(--space-4);
+}
+
 /* rows */
 
 .wb-list {
@@ -242,7 +255,7 @@
   align-items: flex-start;
   gap: var(--space-5);
   padding: var(--space-5) var(--space-8);
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--wb-hairline);
   min-width: 0;
 }
 
@@ -408,6 +421,7 @@
 
 .wb-activity-metrics b {
   font-size: var(--text-lg);
+  font-variant-numeric: tabular-nums;
 }
 
 .wb-activity-metrics small {
@@ -496,7 +510,7 @@
 
 .wb-activity-foot {
   display: flex;
-  justify-content: space-between;
+  justify-content: flex-end;
   align-items: center;
   gap: var(--space-6);
   margin-top: var(--space-5);
@@ -548,7 +562,7 @@
   grid-template-columns: 52px minmax(0, 1fr);
   gap: var(--space-5);
   padding: var(--space-4) 0 var(--space-4) var(--space-6);
-  border-left: 1px solid var(--border);
+  border-left: 1px solid var(--wb-hairline);
 }
 
 .wb-timeline-item::before {
@@ -633,7 +647,7 @@
   flex-direction: column;
   gap: var(--space-2);
   padding: var(--space-5) var(--space-8);
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--wb-hairline);
   background: var(--surface-2);
   color: var(--muted);
   font-size: var(--text-2xs);
@@ -648,7 +662,7 @@
 
 .wb-hairline {
   height: 1px;
-  background: var(--border);
+  background: var(--wb-hairline);
 }
 
 .wb-select {
@@ -677,7 +691,7 @@
   }
 
   .wb-stat:nth-child(-n + 2) {
-    border-bottom: 1px solid var(--border);
+    border-bottom: 1px solid var(--wb-hairline);
   }
 
   .wb-activity-summary {
@@ -694,6 +708,7 @@
 @media (max-width: 620px) {
   .wb-page-head {
     flex-direction: column;
+    align-items: flex-start;
     gap: var(--space-5);
   }
 
@@ -711,7 +726,7 @@
 
   .wb-stat {
     border-right: 0;
-    border-bottom: 1px solid var(--border);
+    border-bottom: 1px solid var(--wb-hairline);
   }
 
   .wb-stat:last-child {
@@ -724,18 +739,8 @@
     padding-right: var(--space-5);
   }
 
-  .wb-activity-foot > span:first-child {
-    display: none;
-  }
-
   .wb-activity-metrics {
     gap: var(--space-6);
   }
 }
 
-.wb-tech-marker {
-  color: var(--muted);
-  font-family: var(--font-mono);
-  font-size: var(--text-2xs);
-  text-align: right;
-}

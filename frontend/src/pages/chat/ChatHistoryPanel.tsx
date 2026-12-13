@@ -523,7 +523,11 @@ function SessionRow({
           type="button"
           className={`chat-history-item${active ? ' is-active' : ''}`}
           onClick={onOpen}
-          title={t('chat.history.open')}
+          // The full name, not "open": titles are truncated with an ellipsis to
+          // keep the list scannable, and this is the only way to read the rest
+          // without opening the conversation. Keyboard focus reads the same
+          // text as the button's accessible name.
+          title={session.title}
         >
           <span className="chat-history-branch" aria-hidden="true">
             <Icon name="branch" size={10} />

@@ -90,6 +90,7 @@ html[data-window-chrome="linux"] .main {
 
 .brand {
   display: flex;
+  flex: none;
   flex-direction: column;
   align-items: flex-start;
   gap: var(--space-2);
@@ -177,6 +178,7 @@ html[data-window-chrome="linux"] .main {
 }
 
 .nav-group {
+  flex: none;
   margin-top: var(--space-6);
 }
 
@@ -193,7 +195,10 @@ html[data-window-chrome="linux"] .main {
   align-items: center;
   gap: var(--space-4);
   width: 100%;
-  padding: var(--space-3) var(--space-4);
+  /* One inset on both sides. Kept as two longhands so a later vertical tweak
+     cannot quietly make the row asymmetric against the hover plate. */
+  padding-block: var(--space-3);
+  padding-inline: var(--space-4);
   border: 1px solid transparent;
   border-radius: var(--r-sm);
   background: transparent;
@@ -213,6 +218,15 @@ html[data-window-chrome="linux"] .main {
   transition: color var(--motion-base) var(--ease-standard);
 }
 
+/* The leading glyph owns a fixed 16px column. Without it every label started
+   wherever its own 15px artwork happened to end, so the text edge moved by a
+   pixel from row to row. The trailing chevron is a disclosure mark, not an
+   entry icon, so it keeps its own size. */
+.nav-item > svg:first-child {
+  width: 16px;
+  height: 16px;
+}
+
 .nav-item:hover {
   background: var(--surface-3);
   color: var(--fg);
@@ -223,11 +237,14 @@ html[data-window-chrome="linux"] .main {
 }
 
 .nav-item.is-active {
-  background: var(--surface);
-  border-color: var(--border);
+  /* A quiet plate, not a raised card. The row only has to say "you are here",
+     and the 600 weight carries that; the old surface + border + shadow made the
+     current item look like a button floating above its own section. Focus is
+     still the global 2px outline, which is a separate signal from selection. */
+  background: var(--accent-soft);
+  border-color: transparent;
   color: var(--fg);
-  font-weight: 550;
-  box-shadow: var(--shadow-sm);
+  font-weight: 600;
 }
 
 .nav-item.is-active svg {
@@ -247,6 +264,7 @@ html[data-window-chrome="linux"] .main {
 
 .nav-compact {
   position: relative;
+  flex: none;
   margin-top: var(--space-2);
 }
 
