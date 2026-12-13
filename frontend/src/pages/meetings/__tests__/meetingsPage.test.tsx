@@ -4,6 +4,7 @@ import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it } from 'vitest'
 import { AppRoutes } from '../../../App'
 import type { TauriInternals } from '../../../host/tauri'
+import { resetArchiveMemory } from '../MeetingsPage'
 
 interface Call {
   command: string
@@ -151,6 +152,9 @@ function renderAt(path: string) {
 
 afterEach(() => {
   cleanup()
+  // The archive remembers its own filter and scroll for the session; every test
+  // window starts from a fresh one.
+  resetArchiveMemory()
   delete (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__
 })
 
@@ -215,6 +219,51 @@ describe('the archive', () => {
     await screen.findByText('产品周会')
     await userEvent.click(screen.getByRole('link', { name: /新录制/ }))
     expect(await screen.findByRole('button', { name: '开始录制' })).toBeInTheDocument()
+  })
+
+  it('keeps the row actions out of sight but in the keyboard path', async () => {
+    installHost()
+    const { container } = renderAt('/meetings/history')
+    await screen.findByText('产品周会')
+
+    const actions = container.querySelectorAll<HTMLElement>('.mtg-row-actions')
+    expect(actions).toHaveLength(2)
+    // Hidden by opacity on hover, never removed: a key still lands on them, and
+    // the row shows them as soon as it has focus.
+    const remove = within(actions[0]).getByRole('button', { name: '删除会议 产品周会' })
+    remove.focus()
+    expect(remove).toHaveFocus()
+    expect(within(actions[0]).getAllByRole('button')).toHaveLength(2)
+  })
+
+  it('comes back from a meeting with the filter and the scroll it left', async () => {
+    installHost()
+    const { container } = renderAt('/meetings/history')
+    await screen.findByText('产品周会')
+
+    await userEvent.type(screen.getByRole('searchbox', { name: '搜索会议名称' }), '访谈')
+    await waitFor(() => expect(screen.queryByText('产品周会')).not.toBeInTheDocument())
+
+    // The archive scrolls in the shell's page element, so that is what moves.
+    const shellPage = container.querySelector('.page') as HTMLElement
+    shellPage.scrollTop = 420
+    shellPage.dispatchEvent(new Event('scroll'))
+
+    await userEvent.click(screen.getByRole('button', { name: '打开会议 客户访谈' }))
+    await screen.findByRole('link', { name: /返回会议/ })
+    // A real page element clamps its scroll when a long list is replaced by a
+    // short page: whatever the reason, the position is gone by now.
+    shellPage.scrollTop = 0
+
+    await userEvent.click(screen.getByRole('link', { name: /返回会议/ }))
+    await screen.findByRole('button', { name: '开始录制' })
+    await userEvent.click(screen.getByRole('link', { name: /历史会议/ }))
+
+    // The same view, not a fresh list.
+    expect(await screen.findByText('客户访谈')).toBeInTheDocument()
+    expect(screen.getByRole('searchbox', { name: '搜索会议名称' })).toHaveValue('访谈')
+    expect(screen.queryByText('产品周会')).not.toBeInTheDocument()
+    await waitFor(() => expect(shellPage.scrollTop).toBe(420))
   })
 })
 

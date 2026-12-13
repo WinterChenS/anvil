@@ -99,14 +99,29 @@ body.overlay-body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 11px;
-  color: var(--muted, #6b7280);
+  /* "录音中" and "已暂停" are the two facts this window exists to carry; they
+     were the quietest thing on it. */
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--fg-2, #3a3f47);
+}
+
+.ov-card[data-paused='true'] .ov-state {
+  color: var(--warn, #c80);
 }
 
 .ov-actions {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+
+/* The button centres its box, not its glyph: an inline SVG sits on the text
+   baseline and rides a pixel high in every one of these controls. */
+.ov-btn svg,
+.ov-expand svg {
+  display: block;
 }
 
 .ov-btn {
@@ -304,6 +319,11 @@ body.overlay-body {
   background: color-mix(in oklab, var(--surface, #fff) 70%, transparent);
 }
 
+.ov-expand:focus-visible {
+  outline: 2px solid var(--accent, #4a6cf7);
+  outline-offset: 1px;
+}
+
 /* The right-click menu: the only way back to the meeting now that the arrow
    button is gone. */
 .ov-menu {
@@ -331,6 +351,14 @@ body.overlay-body {
 }
 
 .ov-menu button:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--fg, #1a1d23) 7%, transparent);
+}
+
+/* The menu is the only way to reach these actions from the keyboard once the
+   arrow button is gone: no focus style meant no way to see where you were. */
+.ov-menu button:focus-visible {
+  outline: 2px solid var(--accent, #4a6cf7);
+  outline-offset: -2px;
   background: color-mix(in oklab, var(--fg, #1a1d23) 7%, transparent);
 }
 

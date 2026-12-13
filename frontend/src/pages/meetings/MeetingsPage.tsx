@@ -96,13 +96,29 @@ export function formatWhen(iso: string): string {
   return `${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`
 }
 
+/**
+ * What the reader left behind when an archive turned into a meeting.
+ *
+ * A module-level cache rather than storage: it lives as long as the window, and
+ * the host's files are the only thing this app persists on purpose. Coming back
+ * to the archive from a meeting is the same view it was, not a fresh list.
+ */
+const archiveMemory: { query: string; scrollTop: number } = { query: '', scrollTop: 0 }
+
+/** Forget what the archive remembered: a test window starts like a new one. */
+export function resetArchiveMemory() {
+  archiveMemory.query = ''
+  archiveMemory.scrollTop = 0
+}
+
 export default function MeetingsPage() {
   const { t } = useI18n()
   const navigate = useNavigate()
   const host = hasMeetingHost()
 
+  const rootRef = useRef<HTMLDivElement | null>(null)
   const [page, setPage] = useState<{ items: Meeting[]; total: number }>({ items: [], total: 0 })
-  const [query, setQuery] = useState('')
+  const [query, setQuery] = useState(() => archiveMemory.query)
   const [importing, setImporting] = useState(false)
   const [failure, setFailure] = useState<string | null>(null)
   const [loading, setLoading] = useState(host)
@@ -129,6 +145,32 @@ export default function MeetingsPage() {
     if (!pendingDelete) return
     cancelDelete.current?.focus()
   }, [pendingDelete])
+
+  // The archive scrolls inside the shell's page element, not inside this list:
+  // that element is the one that moves, so that is the one to remember.
+  useEffect(() => {
+    const pageElement = rootRef.current?.closest('.page') as HTMLElement | null
+    if (!pageElement) return
+    const save = () => {
+      archiveMemory.scrollTop = pageElement.scrollTop
+    }
+    pageElement.addEventListener('scroll', save, { passive: true })
+    return () => pageElement.removeEventListener('scroll', save)
+  }, [])
+
+  // Restored once the rows exist: scrolling a list that is still empty lands at
+  // zero, and the position would be lost in a way that looks like forgetting.
+  const restored = useRef(false)
+  useEffect(() => {
+    if (restored.current || loading) return
+    restored.current = true
+    const pageElement = rootRef.current?.closest('.page') as HTMLElement | null
+    if (pageElement) pageElement.scrollTop = archiveMemory.scrollTop
+  }, [loading])
+
+  useEffect(() => {
+    archiveMemory.query = query
+  }, [query])
 
   // The dialog comes first and shows nothing on the page: browsing is not work
   // the app is doing. Progress appears only once a path comes back.
@@ -174,7 +216,7 @@ export default function MeetingsPage() {
   )
 
   return (
-    <div className="mtg-page">
+    <div className="mtg-page" ref={rootRef}>
       <header className="mtg-head">
         <div>
           <h1>{t('meetings.history')}</h1>

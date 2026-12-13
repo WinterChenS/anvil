@@ -19,6 +19,7 @@ import {
 } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useI18n } from '../../i18n/LanguageProvider'
+import type { MessageKey } from '../../i18n/catalogue'
 import Icon from '../../shell/Icon'
 import {
   errorCode,
@@ -57,6 +58,46 @@ const UNTITLED = '未命名'
 
 /** Which source a recording takes. */
 type Mode = 'dual' | 'mic'
+
+/** How a level reading is described. `none` is not silence: no number arrived
+ *  at all, and reading the two as the same thing is how a working recording
+ *  came to be labelled quiet. */
+export type SignalState = 'none' | 'quiet' | 'live'
+
+const SIGNAL_KEYS: Record<SignalState, MessageKey> = {
+  none: 'meetings.signal.none',
+  quiet: 'meetings.signal.quiet',
+  live: 'meetings.signal.live',
+}
+
+/** The level that fills a bar, in RMS.
+ *
+ *  Calibrated against an authorised test take: a speaking voice through the
+ *  machine microphone measured about 0.0385 RMS, and on a linear scale that is
+ *  a bar that does not visibly move — which is how a recording that was working
+ *  came to read as silence. The square root of the ratio puts 0.0385 at about
+ *  half the bar and a voice close to the microphone near the top. This maps a
+ *  level for display; it draws no waveform and touches no recording gain. */
+export const SIGNAL_FULL_SCALE = 0.15
+
+/** Below this a channel is digitally silent, not merely quiet. */
+export const SIGNAL_QUIET = 0.002
+
+export function signalScale(value: number | null): number {
+  if (value === null || !Number.isFinite(value) || value <= 0) return 0
+  return Math.min(1, Math.sqrt(value / SIGNAL_FULL_SCALE))
+}
+
+export function signalOf(value: number | null): SignalState {
+  if (value === null || !Number.isFinite(value)) return 'none'
+  return value <= SIGNAL_QUIET ? 'quiet' : 'live'
+}
+
+/** Paint one bar from a reading, outside React: this runs twenty times a second
+ *  and a render per sample would cost more than the pixel it moves. */
+function paintBar(bar: HTMLElement | null, value: number | null) {
+  bar?.style.setProperty('--level', signalScale(value).toFixed(3))
+}
 
 export default function RecordPage() {
   const { t } = useI18n()
@@ -105,6 +146,22 @@ export default function RecordPage() {
   }, [live.length])
   const [liveNote, setLiveNote] = useState<string | null>(null)
   const [askSummary, setAskSummary] = useState(false)
+  // A step that failed after the recording itself was safe: renaming it, or
+  // asking for the notes. Said on its own line, so it cannot read as "the audio
+  // was lost".
+  const [notice, setNotice] = useState<string | null>(null)
+  /** The last reading from `meetingLevels`, per channel, and whether there was
+   *  one. The bars are painted from this ref; only the words re-render. */
+  const levels = useRef<{ mic: number | null; system: number | null }>({ mic: null, system: null })
+  const micBar = useRef<HTMLElement | null>(null)
+  const systemBar = useRef<HTMLElement | null>(null)
+  const [signal, setSignal] = useState<{ mic: SignalState; system: SignalState }>({
+    mic: 'none',
+    system: 'none',
+  })
+  /** Guards the stop request itself: a second press while the first is in
+   *  flight would ask the host to close a recording it already closed. */
+  const stopping = useRef(false)
   // Wall clock for the header: the reader wants to know what time it is, not how
   // long the counter has been running. Elapsed time still drives everything
   // else, and the transcript keeps its own timestamps.
@@ -208,16 +265,41 @@ export default function RecordPage() {
   }, [active, host, t])
 
   // The meters run at animation rate while recording; the snapshot the whole
-  // provider re-renders on is far too slow to drive the ring.
+  // provider re-renders on is far too slow to drive them. One sampler feeds the
+  // ring and both bars: one reading, so the two channels can be compared without
+  // a second timer, and neither is invented when the host says nothing.
   useEffect(() => {
-    if (!host || !recording.active) return
+    if (!host || !recording.active || paused) return
     let stopped = false
+    const paint = () => {
+      const reading = levels.current
+      level.current = Math.max(reading.mic ?? 0, reading.system ?? 0)
+      paintBar(micBar.current, reading.mic)
+      paintBar(systemBar.current, reading.system)
+    }
     const pull = async () => {
       try {
         const view = await meetingLevels()
-        if (!stopped) level.current = Math.max(view.micLevel, view.systemLevel)
+        if (stopped) return
+        levels.current = { mic: view.micLevel, system: view.systemLevel }
+        paint()
+        // Only the words re-render, and only when the class changes: a bar at
+        // 0.4 and one at 0.5 are the same sentence.
+        setSignal((previous) => {
+          const next = { mic: signalOf(view.micLevel), system: signalOf(view.systemLevel) }
+          return previous.mic === next.mic && previous.system === next.system ? previous : next
+        })
       } catch {
-        // Losing the meter is not worth a message: the ring falls back to rest.
+        if (stopped) return
+        // Losing the meter is not worth a message, but a reading that never
+        // arrived is not silence either.
+        levels.current = { mic: null, system: null }
+        paint()
+        setSignal((previous) =>
+          previous.mic === 'none' && previous.system === 'none'
+            ? previous
+            : { mic: 'none', system: 'none' },
+        )
       }
     }
     void pull()
@@ -225,8 +307,19 @@ export default function RecordPage() {
     return () => {
       stopped = true
       window.clearInterval(timer)
+      // Stopped, paused or moved to another meeting: the old level is not a
+      // level of anything that is being captured now.
+      levels.current = { mic: null, system: null }
+      level.current = 0
+      paintBar(micBar.current, null)
+      paintBar(systemBar.current, null)
+      setSignal((previous) =>
+        previous.mic === 'none' && previous.system === 'none'
+          ? previous
+          : { mic: 'none', system: 'none' },
+      )
     }
-  }, [host, recording.active])
+  }, [host, paused, recording.active])
 
   const begin = async () => {
     setFailure(null)
@@ -264,28 +357,47 @@ export default function RecordPage() {
   }
 
   // Stopping asks one question first: a summary is a separate job on the same
-  // machine, and it should be the reader's choice rather than a surprise.
+  // machine, and it should be the reader's choice rather than a surprise. The
+  // stop itself is sent once, after the choice.
   const stop = async (summary: boolean) => {
+    if (stopping.current) return
+    stopping.current = true
     setAskSummary(false)
-    const meeting = await recording.stop()
-    if (!meeting) return
-    setFinished({ meeting, activeJob: null, transcriptVersions: [] })
-    // A name is optional. Blank is not "no title" but "you name it": the marker
-    // tells the agent to read the meeting and choose one, and the host adopts
-    // whatever it wrote into the notes.
-    const wanted = saveTitle.trim()
-    const title = wanted === '' ? UNTITLED : wanted
-    if (title !== meeting.title) {
-      await renameMeeting(meeting.id, title).catch(() => {})
-      setFinished({ meeting: { ...meeting, title }, activeJob: null, transcriptVersions: [] })
-
-    }
-    if (summary) {
-      // Stored on the host: the supervisor reads it when the transcript lands,
-      // which may be after this window is gone.
-      await setSummaryRequested(meeting.id, true).catch(() => {})
-      // The meeting page is where the transcript and the notes appear.
-      navigate(`/meetings/${meeting.id}`)
+    setNotice(null)
+    try {
+      const meeting = await recording.stop()
+      if (!meeting) return
+      setFinished({ meeting, activeJob: null, transcriptVersions: [] })
+      // A name is optional. Blank is not "no title" but "you name it": the marker
+      // tells the agent to read the meeting and choose one, and the host adopts
+      // whatever it wrote into the notes.
+      const wanted = saveTitle.trim()
+      const title = wanted === '' ? UNTITLED : wanted
+      if (title !== meeting.title) {
+        try {
+          await renameMeeting(meeting.id, title)
+          setFinished({ meeting: { ...meeting, title }, activeJob: null, transcriptVersions: [] })
+        } catch {
+          // The audio is sealed and safe either way: only the name did not take,
+          // and the page says so instead of leaving the old name unexplained.
+          setNotice(t('meetings.renameFailed'))
+        }
+      }
+      if (summary) {
+        // Stored on the host: the supervisor reads it when the transcript lands,
+        // which may be after this window is gone.
+        try {
+          await setSummaryRequested(meeting.id, true)
+          // The meeting page is where the transcript and the notes appear.
+          navigate(`/meetings/${meeting.id}`)
+        } catch {
+          // Saved, but no notes were queued. Staying here keeps the reason on
+          // screen; leaving would drop it with the page.
+          setNotice(t('meetings.summaryFailed'))
+        }
+      }
+    } finally {
+      stopping.current = false
     }
   }
 
@@ -301,6 +413,16 @@ export default function RecordPage() {
       : live
 
   const state = recording.snapshot.state
+  // Nothing has been captured yet. Standby is the one screen where the card
+  // used to say the same nothing three times — a status chip, a zero clock and
+  // an empty-state block — so the header keeps quiet and the empty state says
+  // the only useful thing.
+  const standby = !active && !ended && !finished
+  // What is being captured now is the host's answer, not the picker's: the mode
+  // that counts is the one recorded on the snapshot while a recording runs.
+  const dual = canDual && (active ? recording.snapshot.mode === 'dual' : mode === 'dual')
+  const inputLabel =
+    inputs.find((device) => device.id === inputDevice)?.name ?? t('meetings.deviceDefault')
   return (
     <div className="mtg-page mtg-record">
       <header className="mtg-head">
@@ -341,27 +463,32 @@ export default function RecordPage() {
           <div>
             <h2 id="mtg-live-title">{t('meetings.transcript')}</h2>
           </div>
-          <div className="mtg-stage-meta">
-            <span className="mtg-stage-status" role="status">
-              {active
-                ? paused
-                  ? t('meetings.state.paused')
-                  : t('meetings.state.recording')
-                : finished
-                  ? t('meetings.job.running')
-                  : t('meetings.tstate.idle')}
-            </span>
-            {/* The meeting's own clock, from zero: how far into the recording
-                this is. The time of day belongs on the lines, where a reader
-                wants to know when something was said. */}
-            <span className="mtg-clock" aria-live="off">
-              <Icon name="clock" size={14} />
-              {formatDuration(active ? recording.snapshot.activeMs : (finished?.meeting.durationMs ?? 0))}
-            </span>
-          </div>
+          {!standby && (
+            <div className="mtg-stage-meta">
+              <span className="mtg-stage-status" role="status">
+                {active
+                  ? paused
+                    ? t('meetings.state.paused')
+                    : t('meetings.state.recording')
+                  : finished
+                    ? t('meetings.job.running')
+                    : t('meetings.tstate.idle')}
+              </span>
+              {/* The meeting's own clock, from zero: how far into the recording
+                  this is. The time of day belongs on the lines, where a reader
+                  wants to know when something was said. */}
+              <span className="mtg-clock" aria-live="off">
+                <Icon name="clock" size={14} />
+                {formatDuration(active ? recording.snapshot.activeMs : (finished?.meeting.durationMs ?? 0))}
+              </span>
+            </div>
+          )}
         </header>
-        {liveNote && (
-          <p className="mtg-live-note" role="status">
+        {/* The lagging note has a slot of its own, filled or not: a paragraph
+            that appears mid-recording would push the transcript down and move
+            the line the reader was on. */}
+        {active && (
+          <p className="mtg-live-note" role="status" data-empty={liveNote ? 'false' : 'true'}>
             {liveNote}
           </p>
         )}
@@ -396,13 +523,12 @@ export default function RecordPage() {
                     <span
                       className={`mtg-segment-text${struck.has(`${line.atMs}`) ? ' is-struck' : ''}`}
                     >
-                      <TypedLine
-                        text={line.text}
-                        // Only the line that just arrived types itself: the rest
-                        // were read already, and re-typing them on every poll
-                        // would be a page that never settles.
-                        animate={live.length === shown.length && index === shown.length - 1}
-                      />
+                      {/* One piece, at once. The live pass hands back a whole
+                          sentence, and writing it out changed the text node on
+                          every step: a sentence being selected lost the
+                          selection, and the reader waited for the end of a line
+                          that had already arrived. */}
+                      {line.text}
                     </span>
                   </div>
                   {live.length > 0 && (
@@ -441,7 +567,7 @@ export default function RecordPage() {
               <p>
                 {active || finished
                   ? t('meetings.livePending')
-                  : t('meetings.transcriptEmptyInfo')}
+                  : t('meetings.liveIdleInfo')}
               </p>
             </div>
           )}
@@ -451,9 +577,52 @@ export default function RecordPage() {
             lives in the orb's own popover, so the stage itself carries one
             button and the state it is in. */}
         <footer className="mtg-stage" data-state={state}>
+          {/* Two channels, two bars, one sampler: only a dual recording has two
+              sources whose levels can be told apart, and only then is a single
+              mixed meter misleading. */}
+          {dual && active && !paused && (
+            <div className="mtg-meters" data-testid="mtg-meters" aria-hidden="true">
+              <div className="mtg-meter" data-channel="mic" data-signal={signal.mic}>
+                <span className="mtg-meter-name">{t('meetings.meter.mic')}</span>
+                <span className="mtg-meter-track">
+                  <i ref={micBar} />
+                </span>
+                <span className="mtg-meter-word">{t(SIGNAL_KEYS[signal.mic])}</span>
+              </div>
+              <div className="mtg-meter" data-channel="system" data-signal={signal.system}>
+                <span className="mtg-meter-name">{t('meetings.meter.system')}</span>
+                <span className="mtg-meter-track">
+                  <i ref={systemBar} />
+                </span>
+                <span className="mtg-meter-word">{t(SIGNAL_KEYS[signal.system])}</span>
+              </div>
+            </div>
+          )}
           <div className="mtg-stage-center">
             <div className="mtg-orb">
               <StageWave level={level} active={active && !paused} />
+              {/* Standby: what would be captured, and a second way into the same
+                  panel. The console carries no other configuration, so the two
+                  facts a reader needs before pressing start belong beside the
+                  gear that changes them. */}
+              {standby && (
+                <button
+                  type="button"
+                  className="mtg-orb-capture"
+                  aria-label={t('meetings.captureSummary')}
+                  aria-expanded={panel}
+                  onClick={() => {
+                    panelOpenedAt.current = Date.now()
+                    setPanel((open) => !open)
+                  }}
+                  data-open={panel}
+                >
+                  <span className="mtg-orb-capture-mode">
+                    {dual ? t('meetings.mode.dual') : t('meetings.mode.mic')}
+                  </span>
+                  <span className="mtg-orb-capture-device">{inputLabel}</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="mtg-orb-gear"
@@ -485,7 +654,7 @@ export default function RecordPage() {
                   <section className="mtg-audio-panel" aria-label={t('meetings.audioSettings')}>
                     <header>
                       <h3>{t('meetings.audioSettings')}</h3>
-                      <span>{mode === 'dual' && canDual ? t('meetings.mode.dual') : t('meetings.mode.mic')}</span>
+                      <span>{dual ? t('meetings.mode.dual') : t('meetings.mode.mic')}</span>
                     </header>
 
                     {canDual && (
@@ -576,6 +745,9 @@ export default function RecordPage() {
                   title={t('meetings.stopSave')}
                 >
                   <span className="mtg-stop-square" aria-hidden="true" />
+                  <span className="mtg-orb-verb" aria-hidden="true">
+                    {t('meetings.stopEllipsis')}
+                  </span>
                 </button>
               )}
               {active ? (
@@ -588,6 +760,9 @@ export default function RecordPage() {
                   aria-label={paused ? t('meetings.resume') : t('meetings.pause')}
                 >
                   <Icon name={paused ? 'play' : 'pause'} size={18} />
+                  <span className="mtg-orb-verb" aria-hidden="true">
+                    {paused ? t('meetings.resume') : t('meetings.pause')}
+                  </span>
                 </button>
               ) : (
                 <button
@@ -599,6 +774,9 @@ export default function RecordPage() {
                   aria-label={t('meetings.start')}
                 >
                   <span className="mtg-orb-dot" aria-hidden="true" />
+                  <span className="mtg-orb-verb" aria-hidden="true">
+                    {t('meetings.startVerb')}
+                  </span>
                 </button>
               )}
             </div>
@@ -648,6 +826,13 @@ export default function RecordPage() {
             <p id="mtg-summary-body" className="mtg-dialog-body">
               {t('meetings.summary.body')}
             </p>
+            {/* What the recorder is doing right now: the two ways of ending are
+                the same dialog, and "still recording" or "paused" is the fact
+                that decides whether anything is still being captured. */}
+            <p className="mtg-dialog-state" data-state={paused ? 'paused' : 'recording'} role="status">
+              <span className={paused ? 'mtg-dot mtg-dot-paused' : 'mtg-dot'} aria-hidden="true" />
+              {paused ? t('meetings.summary.statePaused') : t('meetings.summary.stateRecording')}
+            </p>
             <label className="mtg-dialog-field" htmlFor="mtg-save-title">
               <span>{t('meetings.summary.name')}</span>
               <input
@@ -663,10 +848,14 @@ export default function RecordPage() {
               />
             </label>
             <div className="mtg-dialog-actions">
+              {/* Stopping is one host command: the busy flag closes the window
+                  between the press and the answer, so a second press cannot
+                  send a second stop. */}
               <button
                 type="button"
                 className="mtg-btn"
                 onClick={() => void stop(false)}
+                disabled={recording.busy}
               >
                 {t('meetings.summary.skip')}
               </button>
@@ -674,6 +863,7 @@ export default function RecordPage() {
                 type="button"
                 className="mtg-btn mtg-btn-primary"
                 onClick={() => void stop(true)}
+                disabled={recording.busy}
               >
                 {t('meetings.summary.confirm')}
               </button>
@@ -682,47 +872,17 @@ export default function RecordPage() {
         </div>
       )}
 
+      {notice && (
+        <p className="mtg-note mtg-note-warn" role="status">
+          {notice}
+        </p>
+      )}
+
       <p className="mtg-footnote">
         <Icon name="shield" size={15} />
         {t('meetings.consentNote')}
       </p>
     </div>
-  )
-}
-
-/** A line of live transcript, written out as it arrives.
- *
- *  The pass hands back a whole sentence at once, so without this the text pops in
- *  and the eye has to find its place again. Typing it at reading speed, with a
- *  gradient that runs from the accent colour to the normal ink, gives the line an
- *  arrival. `prefers-reduced-motion` gets the text immediately. */
-function TypedLine({ text, animate }: { text: string; animate: boolean }) {
-  const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
-  const [shown, setShown] = useState(animate && !reduced ? 0 : text.length)
-
-  useEffect(() => {
-    if (!animate || reduced) {
-      setShown(text.length)
-      return
-    }
-    setShown(0)
-    let index = 0
-    // About 22 steps whatever the length: long sentences must not take longer
-    // than short ones to appear.
-    const step = Math.max(1, Math.ceil(text.length / 22))
-    const timer = window.setInterval(() => {
-      index = Math.min(text.length, index + step)
-      setShown(index)
-      if (index >= text.length) window.clearInterval(timer)
-    }, 30)
-    return () => window.clearInterval(timer)
-  }, [animate, reduced, text])
-
-  return (
-    <>
-      <span className={shown < text.length ? 'is-typing' : undefined}>{text.slice(0, shown)}</span>
-      {shown < text.length && <i className="mtg-caret" aria-hidden="true" />}
-    </>
   )
 }
 
