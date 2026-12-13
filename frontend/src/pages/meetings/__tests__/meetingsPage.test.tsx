@@ -235,9 +235,8 @@ describe('the recorder', () => {
     const calls = installHost()
     renderAt('/meetings')
 
-    // The pickers live in the orb's audio panel now: open it the way a person
-    // would, then choose.
-    await userEvent.click(await screen.findByRole('button', { name: '音频设置' }))
+    // The picker is on the page itself: opening the recorder is when the devices
+    // are the subject, so there is nothing to open first.
     const input = await screen.findByRole('combobox', { name: '输入设备' })
     await waitFor(() => expect(within(input).getByRole('option', { name: 'USB 麦克风' })).toBeInTheDocument())
     await userEvent.selectOptions(input, 'in-2')
@@ -267,23 +266,25 @@ describe('the recorder', () => {
   })
 })
 
-describe('the audio settings panel', () => {
-  // The design moved configuration off the console and into the orb's popover.
-  // The stage carries state; the panel carries the devices.
-  it('opens from the orb, holds the devices, and closes on Escape', async () => {
+describe('the preparation column', () => {
+  // The design moved configuration onto the page itself: before a recording
+  // starts, the mode and the devices are the subject of the screen — not a
+  // popover behind the button that starts it.
+  it('holds mode, devices, language and both ways in, before anything runs', async () => {
     installHost()
     renderAt('/meetings')
 
-    const gear = await screen.findByRole('button', { name: '音频设置' })
-    expect(screen.queryByRole('combobox', { name: '输入设备' })).toBeNull()
-
-    await userEvent.click(gear)
-    expect(await screen.findByRole('combobox', { name: '输入设备' })).toBeInTheDocument()
+    expect(await screen.findByRole('group', { name: '录音模式' })).toBeInTheDocument()
+    expect(screen.getByRole('combobox', { name: '输入设备' })).toBeInTheDocument()
     expect(screen.getByRole('combobox', { name: '输出设备' })).toBeInTheDocument()
     expect(screen.getByText('转写语言')).toBeInTheDocument()
-
-    await userEvent.keyboard('{Escape}')
-    await waitFor(() => expect(screen.queryByRole('combobox', { name: '输入设备' })).toBeNull())
+    expect(screen.getByRole('button', { name: '开始录制' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '导入录音' })).toBeInTheDocument()
+    // The choices are this recording's, not the next one's defaults.
+    expect(screen.getByText(/只作用于这次录制/)).toBeInTheDocument()
+    // Nothing ticks before the meeting starts: no clock, no empty transcript.
+    expect(screen.queryByText('00:00')).toBeNull()
+    expect(screen.queryByText('等待会议开始')).toBeNull()
   })
 })
 
