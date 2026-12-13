@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -60,6 +60,18 @@ const overview: WorkbenchOverview = {
       status: 'running',
       preview: '',
     },
+    {
+      id: 's-2',
+      title: '整理竞品定价页',
+      agent: '研究员',
+      model: 'auto/gpt-5',
+      updatedAt: '2026-11-20T18:00:00Z',
+      turns: 4,
+      messages: 9,
+      pending: 1,
+      status: 'idle',
+      preview: '',
+    },
   ],
   artifacts: [
     {
@@ -104,7 +116,7 @@ const overview: WorkbenchOverview = {
     ledger: true,
     catalog: true,
     filesystem: true,
-    schedules: false,
+    schedules: true,
     connectors: false,
     quota: false,
   },
@@ -120,26 +132,90 @@ afterEach(() => {
   delete (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__
 })
 
-function installHost(value: WorkbenchOverview | Error = overview) {
+interface HostOptions {
+  /** `undefined` keeps the default row; `Error` makes the read fail. */
+  value?: WorkbenchOverview | Error
+  /** Runtimes and models the catalog scan reports. */
+  runtimes?: string[]
+  models?: string[]
+}
+
+function installHost(options: HostOptions | WorkbenchOverview | Error = {}) {
+  const settings: HostOptions =
+    options instanceof Error || ('today' in options)
+      ? { value: options as WorkbenchOverview | Error }
+      : (options as HostOptions)
   const calls: Array<{ command: string; args?: Record<string, unknown> }> = []
   const internals = {
     invoke: async (command: string, args?: Record<string, unknown>) => {
       calls.push({ command, args })
       if (command === 'workbench_overview') {
-        if (value instanceof Error) throw value
-        return value
+        if (settings.value instanceof Error) throw settings.value
+        return settings.value ?? overview
+      }
+      if (command === 'catalog_snapshot' || command === 'catalog_sync_inventory') {
+        const runtimes = settings.runtimes ?? []
+        return {
+          runtimes: runtimes.map((status, index) => ({
+            id: `pi:${index}`,
+            runtimeId: 'pi',
+            displayName: 'Pi Agent',
+            version: '1.5.0',
+            installPath: 'D://tools//pi.cmd',
+            installSource: 'path',
+            configPath: null,
+            status,
+            capabilities: {
+              models: 'supported',
+              tools: 'supported',
+              images: 'unsupported',
+              subagents: 'unsupported',
+            },
+            health: {},
+            lastSeen: '2026-11-21T00:00:00Z',
+            firstSeen: '2026-11-21T00:00:00Z',
+            snapshotState: 'ok',
+            adapterRegistered: true,
+          })),
+          models: (settings.models ?? []).map((modelId) => ({
+            runtimeId: 'pi',
+            modelId,
+            displayName: modelId,
+            origin: 'runtime',
+            protocol: 'openai',
+            endpoint: null,
+            verified: true,
+            verifiedAt: '2026-11-21T00:00:00Z',
+            isDefault: true,
+            enabled: true,
+            updatedAt: '2026-11-21T00:00:00Z',
+            hasCredential: true,
+          })),
+          agents: [],
+          skills: [],
+          tools: [],
+          mcp: [],
+          syncs: [],
+          adapterFailures: [],
+          scannedAt: '2026-11-21T00:00:00Z',
+          scanning: false,
+        }
       }
       if (command === 'session_list') return { sessions: [], total: 0, nextCursor: null }
       if (command === 'session_projects') return []
-      if (command === 'catalog_snapshot') {
-        return { runtimes: [], models: [], agents: [], skills: [], tools: [], mcp: [], syncs: [], adapterFailures: [], scannedAt: null }
-      }
       return null
     },
   }
   ;(window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__ =
     internals as unknown as TauriInternals
   return calls
+}
+
+async function openActivity() {
+  const page = screen.getByTestId('workbench-page')
+  await waitFor(() => expect(page.getAttribute('data-workbench-mode')).toBe('live'))
+  await userEvent.setup().click(within(page).getByTestId('workbench-activity-toggle'))
+  return page
 }
 
 const statText = (key: string) =>
@@ -149,7 +225,7 @@ describe('the workbench renders real ledger data', () => {
   it('replaces the empty state with the host numbers and no fixture values', async () => {
     const calls = installHost()
     renderAt()
-    await waitFor(() => expect(screen.getByTestId('workbench-page').getAttribute('data-workbench-mode')).toBe('live'))
+    await openActivity()
     expect(calls.some((call) => call.command === 'workbench_overview')).toBe(true)
     expect(statText('sessions')).toContain('3')
     expect(statText('sessions')).toContain('+2')
@@ -162,11 +238,21 @@ describe('the workbench renders real ledger data', () => {
     expect(screen.getByTestId('workbench-sources')).toBeInTheDocument()
   })
 
+  it('summarises the week next to the collapsed toggle', async () => {
+    installHost()
+    renderAt()
+    const page = screen.getByTestId('workbench-page')
+    await waitFor(() => expect(page.getAttribute('data-workbench-mode')).toBe('live'))
+    expect(within(page).getByTestId('workbench-activity-summary')).toHaveTextContent(
+      '本周 3 个会话 · 128 次工具调用',
+    )
+  })
+
   it('draws the heatmap from the backend cells and explains one day on hover', async () => {
     installHost()
-    const user = userEvent.setup()
     renderAt()
-    await waitFor(() => expect(screen.getByTestId('workbench-page').getAttribute('data-workbench-mode')).toBe('live'))
+    await openActivity()
+    const user = userEvent.setup()
     const cell = document.querySelector('[data-date="2026-11-21"]') as HTMLElement
     expect(cell).toHaveAttribute('data-count', '5')
     expect(cell).toHaveAttribute('data-level', '2')
@@ -180,10 +266,10 @@ describe('the workbench renders real ledger data', () => {
 
   it('reads a different real range when the range select changes', async () => {
     const calls = installHost()
-    const user = userEvent.setup()
     renderAt()
+    await openActivity()
     await waitFor(() => expect(calls.some((call) => call.command === 'workbench_overview')).toBe(true))
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Bot 工作活跃度' }), '12')
+    await userEvent.setup().selectOptions(screen.getByRole('combobox', { name: 'Bot 工作活跃度' }), '12')
     await waitFor(() =>
       expect(calls.some((call) => call.command === 'workbench_overview' && call.args?.weeks === 12)).toBe(true),
     )
@@ -192,29 +278,42 @@ describe('the workbench renders real ledger data', () => {
     ).toBeTypeOf('number')
   })
 
-  it('lists real chats, artifacts and agents, and resumes the exact session', async () => {
+  it('lists real chats, artifacts and bots, and resumes the exact session', async () => {
     installHost()
     const user = userEvent.setup()
     renderAt()
-    await waitFor(() => expect(screen.getByText('生成季度审计报告')).toBeInTheDocument())
-    expect(screen.getByText('audit-report.md')).toBeInTheDocument()
-    expect(screen.getByText('本地文件')).toBeInTheDocument()
-    expect(screen.getAllByText('审计助手').length).toBeGreaterThan(0)
-    expect(screen.getByText('待确认')).toBeInTheDocument()
-    const resume = screen.getAllByRole('button', { name: '继续' })[0]
-    await user.click(resume)
+    const page = screen.getByTestId('workbench-page')
+    await waitFor(() => expect(page.getAttribute('data-workbench-state')).toBe('readyHistory'))
+    const chats = within(page).getByTestId('workbench-recent-chats')
+    expect(within(chats).getByText('生成季度审计报告')).toBeInTheDocument()
+    expect(within(chats).getByText('整理竞品定价页')).toBeInTheDocument()
+    expect(within(page).getByTestId('workbench-recent-artifacts')).toHaveTextContent('audit-report.md')
+    expect(within(page).getByTestId('workbench-recent-artifacts')).toHaveTextContent('18 KB')
+    expect(within(page).getByTestId('workbench-next-available')).toHaveTextContent('审计助手')
+    expect(within(chats).getAllByText('待确认')).toHaveLength(2)
+    expect(within(chats).getByText('进行中')).toBeInTheDocument()
+    await user.click(within(page).getAllByRole('button', { name: '继续 生成季度审计报告' })[0])
     expect(window.localStorage.getItem('anvil.chat.session')).toBe('s-1')
   })
 
   it('says plainly what has no source instead of showing a convincing zero', async () => {
     installHost()
     renderAt()
-    await waitFor(() => expect(screen.getByTestId('workbench-page').getAttribute('data-workbench-mode')).toBe('live'))
+    await openActivity()
     expect(screen.getByText('还没有定时任务；也可以直接让 Bot 用一句话创建')).toBeInTheDocument()
     expect(screen.getByText('未接入')).toBeInTheDocument()
     expect(screen.getByText('未配置')).toBeInTheDocument()
-    expect(screen.getByText('pi 1.5.0 · 1/2 可用')).toBeInTheDocument()
     expect(screen.getByText('3/4 已连接')).toBeInTheDocument()
+  })
+
+  it('leaves the runtime sentence to the sidebar', async () => {
+    installHost()
+    renderAt()
+    const page = screen.getByTestId('workbench-page')
+    await waitFor(() => expect(page.getAttribute('data-workbench-mode')).toBe('live'))
+    await userEvent.setup().click(within(page).getByTestId('workbench-activity-toggle'))
+    expect(within(page).queryByText('pi 1.5.0 · 1/2 可用')).toBeNull()
+    expect(within(page).queryByText('本地运行时')).toBeNull()
   })
 
   it('does not print a measured zero when the runtime reported no tokens', async () => {
@@ -223,36 +322,47 @@ describe('the workbench renders real ledger data', () => {
       stats: { ...overview.stats, tokens: 0, tokensInput: 0, tokensOutput: 0, tokensReported: false, toolSuccessRate: null },
     })
     renderAt()
-    await waitFor(() => expect(screen.getByTestId('workbench-page').getAttribute('data-workbench-mode')).toBe('live'))
+    await openActivity()
     expect(statText('tokens')).toContain('—')
     expect(statText('tokens')).toContain('运行时未回报 Token 用量')
     expect(statText('toolCalls')).toContain('工具未回报执行结果')
+    expect(document.querySelector('[data-stat="tokens"]')).toHaveAttribute('data-state', 'missing')
   })
 
-  it('shows honest empty cards for an empty ledger', async () => {
+  it('shows an honest empty first screen for an empty ledger', async () => {
     installHost({
-      ...overview,
-      stats: {
-        ...overview.stats,
-        sessionsThisWeek: 0,
-        sessionsDelta: 0,
-        activeSessions: 0,
-        toolCalls: 0,
-        toolSuccessRate: null,
-        pendingApprovals: 0,
-        tokensReported: false,
+      value: {
+        ...overview,
+        stats: {
+          ...overview.stats,
+          sessionsThisWeek: 0,
+          sessionsDelta: 0,
+          activeSessions: 0,
+          toolCalls: 0,
+          toolSuccessRate: null,
+          pendingApprovals: 0,
+          tokensReported: false,
+        },
+        activity: { ...overview.activity, cells: cells.map((cell) => ({ ...cell, count: 0 })), total: 0, activeDays: 0, longestStreak: 0 },
+        chats: [],
+        artifacts: [],
+        agents: [],
       },
-      activity: { ...overview.activity, cells: cells.map((cell) => ({ ...cell, count: 0 })), total: 0, activeDays: 0, longestStreak: 0 },
-      chats: [],
-      artifacts: [],
-      agents: [],
+      runtimes: ['available'],
+      models: ['auto/gpt-5'],
     })
     renderAt()
-    await waitFor(() => expect(screen.getByTestId('workbench-page').getAttribute('data-workbench-mode')).toBe('live'))
-    expect(screen.getByText('还没有会话，新建一个开始')).toBeInTheDocument()
-    expect(screen.getByText('最近的会话还没有写出文件')).toBeInTheDocument()
-    expect(screen.getByText('尚未配置 Bot')).toBeInTheDocument()
+    const page = screen.getByTestId('workbench-page')
+    await waitFor(() => expect(page.getAttribute('data-workbench-state')).toBe('readyEmpty'))
+    expect(screen.queryByTestId('workbench-attention')).toBeNull()
+    expect(within(page).getByTestId('workbench-new-chat')).toHaveTextContent('新建对话')
+    expect(within(page).getByTestId('workbench-next-hint')).toHaveTextContent('还没有产出和定时任务')
+    expect(within(page).getByTestId('workbench-next-available')).toHaveTextContent('还没有配置 Bot')
     expect(screen.queryByText('迁移工程师')).toBeNull()
+
+    await userEvent.setup().click(within(page).getByTestId('workbench-activity-toggle'))
+    expect(document.querySelector('[data-stat="sessions"]')).toHaveAttribute('data-state', 'zero')
+    expect(screen.getByText('还没有定时任务；也可以直接让 Bot 用一句话创建')).toBeInTheDocument()
   })
 
   it('reports a read failure instead of silently falling back to fixtures', async () => {
@@ -261,13 +371,15 @@ describe('the workbench renders real ledger data', () => {
     await waitFor(() => expect(screen.getByTestId('workbench-failed')).toBeInTheDocument())
     expect(screen.getByTestId('workbench-failed').textContent).toContain('ledger is locked')
     expect(screen.getByTestId('workbench-page').getAttribute('data-workbench-mode')).toBe('empty')
-    expect(screen.getByRole('button', { name: '新建对话' })).toBeDisabled()
+    expect(screen.getByTestId('workbench-page').getAttribute('data-workbench-state')).toBe('failed')
+    expect(screen.getByTestId('workbench-recheck')).toBeInTheDocument()
   })
 
   it('keeps the isolated sample entry independent of the host', async () => {
     installHost()
     renderAt('/?sample=workbench')
     expect(screen.getByTestId('sample-banner')).toBeInTheDocument()
+    await userEvent.setup().click(screen.getByTestId('workbench-activity-toggle'))
     expect(screen.getByText('34')).toBeInTheDocument()
     expect(screen.getByTestId('workbench-page').getAttribute('data-workbench-mode')).toBe('sample')
   })

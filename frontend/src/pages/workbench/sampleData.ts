@@ -9,6 +9,8 @@ export interface WorkbenchStat {
 export interface WorkbenchChat {
   title: string
   meta: string
+  /** The stamp part of `meta`, for the page's "last active" line. */
+  time: string
   status?: 'pending'
 }
 
@@ -33,7 +35,9 @@ export interface WorkbenchSchedule {
 }
 
 export interface WorkbenchStatusRow {
-  labelKey: 'workbench.status.runtime' | 'workbench.status.mcp' | 'workbench.status.connectors'
+  // The runtime is the sidebar footer's line, not the workbench's: one fact,
+  // one place. Only the services the page actually reports stay here.
+  labelKey: 'workbench.status.mcp' | 'workbench.status.connectors'
   value: string
 }
 
@@ -55,19 +59,23 @@ export const sampleWorkbench = {
     {
       title: 'API 迁移评估：v1 → v2 兼容性',
       meta: '迁移工程师 · claude-sonnet-4.5 · 12 分钟前 · 18 轮',
+      time: '12 分钟前',
       status: 'pending',
     },
     {
       title: '周报数据核对与图表生成',
       meta: '数据分析师 · gpt-5.1 · 1 小时前 · 9 轮 · 产出 3 个文件',
+      time: '1 小时前',
     },
     {
       title: '整理竞品定价页并输出对比',
       meta: '研究员 · gemini-3-pro · 昨天 18:40 · 24 轮 · 引用 11 条',
+      time: '昨天 18:40',
     },
     {
       title: '飞书文档结构整理',
       meta: '文档助手 · claude-haiku-4.5 · 周一 09:12 · 6 轮',
+      time: '周一 09:12',
     },
   ] satisfies WorkbenchChat[],
   artifacts: [
@@ -100,8 +108,7 @@ export const sampleWorkbench = {
     { time: '16:30', title: '依赖漏洞扫描', sub: '16 分钟后运行 · 输出到资源库', state: 'now' },
     { time: '21:00', title: '飞书文档同步', sub: '每周一至周五', state: 'upcoming' },
   ] satisfies WorkbenchSchedule[],
-  status: [
-    { labelKey: 'workbench.status.runtime', value: 'sandbox-02 · 空闲' },
+  services: [
     { labelKey: 'workbench.status.mcp', value: '3 / 4 已连接' },
     { labelKey: 'workbench.status.connectors', value: '5 个可用' },
   ] satisfies WorkbenchStatusRow[],
