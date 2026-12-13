@@ -2451,45 +2451,33 @@ button.chat-badge:hover {
   position: relative;
   max-width: 760px;
   margin: 0 auto;
-  border: 1px solid var(--border-strong);
+  /* One quiet edge, not a raised card: a permanent --shadow-md put the field on
+     the same plane as the answer above it and made the transcript read as
+     background. The shadow returns only while the field has focus. */
+  border: 1px solid var(--border);
   border-radius: var(--r-lg);
   background: var(--surface);
-  box-shadow: var(--shadow-md);
+  box-shadow: var(--shadow-xs);
 }
 
+/* Focus is one ring in the brand colour plus a short shadow. The old state
+   stacked a 3px halo under --shadow-md, which read as two competing edges. */
 .chat-composer:focus-within {
-  border-color: color-mix(in oklab, var(--accent) 55%, var(--border-strong));
-  box-shadow: var(--shadow-md), 0 0 0 3px color-mix(in oklab, var(--accent) 10%, transparent);
+  border-color: color-mix(in oklab, var(--accent) 45%, var(--border-strong));
+  box-shadow: var(--shadow-sm), 0 0 0 2px color-mix(in oklab, var(--accent) 45%, transparent);
 }
 
-/* While a turn runs the field is the one place waiting happens. A travelling
-   gradient on the border says "still working" without a spinner or a banner;
-   it is removed the moment the answer lands. */
+/* While a turn runs the field says so with a static tinted edge. The
+   travelling gradient that used to live here competed with the answer for
+   attention and turned the composer into decoration; the stop button and the
+   run state already tell the reader what is happening. */
 .chat-composer.is-working {
-  border-color: transparent;
-  background:
-    linear-gradient(var(--surface), var(--surface)) padding-box,
-    linear-gradient(90deg, var(--accent), var(--success), var(--warn), var(--accent)) border-box;
-  background-size: 100% 100%, 300% 100%;
-  box-shadow: var(--shadow-md), 0 0 0 3px color-mix(in oklab, var(--accent) 18%, transparent),
-    0 0 18px color-mix(in oklab, var(--success) 16%, transparent);
-  animation: chat-composer-glow 2.8s linear infinite;
+  border-color: color-mix(in oklab, var(--accent) 40%, var(--border));
 }
 
 .chat-composer.is-working:focus-within {
-  border-color: transparent;
-}
-
-@keyframes chat-composer-glow {
-  from { background-position: 0 0, 0% 0; }
-  to { background-position: 0 0, 200% 0; }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .chat-composer.is-working {
-    animation: none;
-    background-position: 0 0, 35% 0;
-  }
+  border-color: color-mix(in oklab, var(--accent) 45%, var(--border-strong));
+  box-shadow: var(--shadow-sm), 0 0 0 2px color-mix(in oklab, var(--accent) 45%, transparent);
 }
 
 .chat-composer textarea {
@@ -5294,6 +5282,64 @@ body.is-resizing-rail * {
   font-size: var(--text-sm);
   line-height: 1.6;
   white-space: pre;
+}
+
+/* ---- Live answer scale ---------------------------------------------------
+   The generic `.chat-prose` values (13.5px / 1.55 in --fg-2) were chosen for
+   the compact prose inside cards and reasoning rows. The answer is the thing
+   the reader is here for, so the live transcript — and only it, which is why
+   every rule below repeats `.chat-live-text` — gets a reading scale of its
+   own. Subagent text and state messages keep the compact values.
+
+   15px on a fixed 24px line: the absolute leading is what makes paragraphs
+   12px apart land on the same rhythm as the lines inside them. */
+.chat-prose.chat-live-text.chat-markdown {
+  color: var(--fg);
+  font-size: var(--text-xl);
+  line-height: 24px;
+}
+
+/* Direct children only: a paragraph inside a list item or a quote keeps its
+   own spacing instead of inheriting the paragraph rhythm. */
+.chat-prose.chat-live-text.chat-markdown > p {
+  margin: 0 0 var(--space-6);
+}
+
+.chat-prose.chat-live-text.chat-markdown li {
+  margin-bottom: var(--space-2);
+}
+
+/* Headings step 18/16/15 so the third level does not shout: it is the same
+   size as the body and separates itself by weight and colour alone. */
+.chat-prose.chat-live-text.chat-markdown h1,
+.chat-prose.chat-live-text.chat-markdown h2 {
+  margin: var(--space-10) 0 var(--space-4);
+}
+
+.chat-prose.chat-live-text.chat-markdown h1 {
+  font-size: 18px;
+}
+
+.chat-prose.chat-live-text.chat-markdown h2 {
+  font-size: 16px;
+}
+
+.chat-prose.chat-live-text.chat-markdown h3,
+.chat-prose.chat-live-text.chat-markdown h4,
+.chat-prose.chat-live-text.chat-markdown h5,
+.chat-prose.chat-live-text.chat-markdown h6 {
+  margin: var(--space-8) 0 var(--space-3);
+  font-size: 15px;
+}
+
+/* A block that opens or closes the answer does not need to push against the
+   header above it or leave a hole under it. */
+.chat-prose.chat-live-text.chat-markdown > :first-child {
+  margin-top: 0;
+}
+
+.chat-prose.chat-live-text.chat-markdown > :last-child {
+  margin-bottom: 0;
 }
 
 /* ---- Live reasoning ----------------------------------------------------- */
