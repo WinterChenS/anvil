@@ -101,13 +101,16 @@
 .st-page-head {
   display: flex;
   align-items: flex-start;
-  gap: var(--space-10);
+  /* Title and description on one side, the actions on the other; a narrow
+     window wraps the actions under the words instead of narrowing them. */
+  flex-wrap: wrap;
+  gap: var(--space-6) var(--space-10);
   margin-bottom: var(--space-7);
 }
 
 .st-page-head > div:first-child {
   min-width: 0;
-  flex: 1;
+  flex: 1 1 320px;
 }
 
 .st-page-head h1 {
@@ -232,6 +235,20 @@
   color: var(--fg-2);
 }
 
+/* A stored setting, a finished job and a refused one look different: the reader
+   has to be able to tell "saved" from "could not save" without reading twice. */
+.st-notice-bar.is-ok {
+  border-color: color-mix(in oklab, var(--success) 28%, var(--border));
+  background: var(--success-soft);
+  color: var(--fg-2);
+}
+
+.st-notice-bar.is-error {
+  border-color: color-mix(in oklab, var(--danger) 30%, var(--border));
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
 .st-layout {
   display: grid;
   grid-template-columns: 188px minmax(0, 1fr);
@@ -327,9 +344,20 @@
 .st-row {
   display: flex;
   align-items: center;
-  gap: var(--space-6);
+  /* Name and explanation, then the control. The row wraps in a narrow window:
+     the control goes under the words rather than beside a column of one word. */
+  flex-wrap: wrap;
+  gap: var(--space-3) var(--space-6);
   padding: var(--space-5) var(--space-8);
   border-bottom: 1px solid var(--border);
+}
+
+/* The card head inside settings follows the same column: title, then the
+   description, then the actions on the right. Scoped so the shared card shape
+   used by other pages is unchanged. */
+.st-content .card-head {
+  flex-wrap: wrap;
+  row-gap: var(--space-2);
 }
 
 .st-row:last-child {
@@ -341,7 +369,7 @@
 }
 
 .st-row-main {
-  flex: 1;
+  flex: 1 1 220px;
   min-width: 0;
 }
 
@@ -362,6 +390,7 @@
   align-items: center;
   gap: var(--space-2);
   flex: none;
+  margin-left: auto;
 }
 
 .st-input,

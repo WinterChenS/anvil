@@ -7,7 +7,7 @@
 // the runtime has no switch for are saved too, but the page says so rather than
 // showing a switch that changes nothing.
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useI18n } from '../../i18n/LanguageProvider'
 import type { MessageKey } from '../../i18n/catalogue'
@@ -44,6 +44,28 @@ interface Editor {
   /** `null` while the user is creating a new agent. */
   id: string | null
   draft: CatalogAgentDraft
+  /** The draft as it was opened: what saving would replace, so the difference
+   *  between the two is exactly what is not on disk yet. */
+  base: CatalogAgentDraft
+}
+
+/** Which field a rejected save sends the cursor to. */
+type FocusField = 'name' | 'slug' | 'description' | 'model'
+
+const ARRAY_FIELDS = ['tools', 'skills'] as const
+
+/** Whether two drafts would write the same bot.
+ *
+ *  Tools and skills are compared as sets: the order they were ticked in is not
+ *  part of what the host stores, and a re-ordered list is not a change. */
+function sameDraft(left: CatalogAgentDraft, right: CatalogAgentDraft): boolean {
+  const asSet = (values: string[]) => [...values].sort().join('\u0000')
+  const keys = Object.keys(left) as Array<keyof CatalogAgentDraft>
+  for (const key of keys) {
+    if ((ARRAY_FIELDS as readonly string[]).includes(key)) continue
+    if (left[key] !== right[key]) return false
+  }
+  return ARRAY_FIELDS.every((key) => asSet(left[key] ?? []) === asSet(right[key] ?? []))
 }
 
 const CONTEXT_WINDOWS = ['200K', '400K', '1M']
@@ -143,6 +165,14 @@ export default function AgentsLive() {
     (snapshot?.skills ?? []).filter((skill) => skill.runtimeId === runtimeId && skill.state !== 'broken')
 
   const [editorState, setEditorState] = useState<Editor | null>(null)
+  /** Edits that are not on disk yet, kept per bot: switching to another row and
+   *  back must not silently drop them. */
+  const [unsaved, setUnsaved] = useState<Record<string, CatalogAgentDraft>>({})
+  /** The field a rejected save hands the cursor to, and a counter so asking for
+   *  the same field twice still moves it. */
+  const [focusField, setFocusField] = useState<{ field: FocusField; at: number } | null>(null)
+  const errorBar = useRef<HTMLDivElement | null>(null)
+  const [errorAt, setErrorAt] = useState(0)
   const [tab, setTab] = useState<AgentTab>('basic')
   const [query, setQuery] = useState('')
   const [notice, setNotice] = useState('')
@@ -164,7 +194,10 @@ export default function AgentsLive() {
   // selection during render instead of in an effect: the first paint after the
   // catalog arrives must already have the tabs, not one frame of an empty pane.
   const editor: Editor | null =
-    editorState ?? (agents.length > 0 ? { id: agents[0].id, draft: agentToDraft(agents[0]) } : null)
+    editorState ??
+    (agents.length > 0
+      ? { id: agents[0].id, draft: agentToDraft(agents[0]), base: agentToDraft(agents[0]) }
+      : null)
 
   useEffect(() => {
     if (tab !== 'runs' || !editor?.id) return
@@ -207,8 +240,27 @@ export default function AgentsLive() {
       return base ? { ...base, draft: { ...base.draft, ...change } } : current
     })
 
+  /** Park the open draft if it has unsaved edits, so another row can be opened. */
+  const stash = () => {
+    const current = editorState
+    if (!current?.id || sameDraft(current.draft, current.base)) return
+    const id = current.id
+    const parked = current.draft
+    setUnsaved((previous) => ({ ...previous, [id]: parked }))
+  }
+
   const select = (agent: CatalogAgent) => {
-    setEditorState({ id: agent.id, draft: agentToDraft(agent) })
+    // Re-opening the row that is already open (the narrow layout goes back to
+    // the list and returns) must not discard what was typed on it.
+    const reopened = editorState?.id === agent.id ? editorState : null
+    stash()
+    const opened = agentToDraft(agent)
+    // A row that was edited and left without saving reopens with those edits.
+    setEditorState({
+      id: agent.id,
+      draft: reopened?.draft ?? unsaved[agent.id] ?? opened,
+      base: opened,
+    })
     setTab('basic')
     setNotice('')
     setError('')
@@ -216,6 +268,7 @@ export default function AgentsLive() {
   }
 
   const begin = (groupKind: 'main' | 'sub' = 'main') => {
+    stash()
     // One runtime is bundled with the app, so a new bot is bound to it instead of
     // asking a question with a single honest answer. A saved bot keeps whatever
     // runtime it already had; editing must not rewrite it behind the reader.
@@ -237,38 +290,47 @@ export default function AgentsLive() {
             : editor?.id ?? 'default'
           : '',
     }
-    setEditorState({ id: null, draft })
+    setEditorState({ id: null, draft, base: draft })
     setTab('basic')
     setNotice('')
     setError('')
     setMobilePane('detail')
   }
 
+  /** A save that stopped on a field: say why and put the cursor in it. */
+  const reject = (field: FocusField, message: string) => {
+    setError(message)
+    // The field that stopped the save is the one to fix; the basic tab holds
+    // the name, the slug, the description and the model, so show it first.
+    setTab('basic')
+    setFocusField({ field, at: Date.now() })
+  }
+
   const save = async () => {
     if (!editor) return
     const { draft } = editor
     if (!draft.name.trim()) {
-      setError(t('agents.live.nameRequired'))
+      reject('name', t('agents.live.nameRequired'))
       return
     }
     if (!draft.slug.trim()) {
-      setError(t('agents.validation.slugRequired'))
+      reject('slug', t('agents.validation.slugRequired'))
       return
     }
     if (!/^[a-z0-9-]+$/.test(draft.slug)) {
-      setError(t('agents.validation.slugInvalid'))
+      reject('slug', t('agents.validation.slugInvalid'))
       return
     }
     if (draft.groupKind === 'sub' && !draft.description.trim()) {
       // The description is the whole selection input: pi drops a file without
       // one, and the parent has nothing to choose the agent by.
-      setError(t('agents.validation.subDescription'))
+      reject('description', t('agents.validation.subDescription'))
       return
     }
     if (!draft.modelId) {
       // The runtime is the bundled one; the only binding left to choose is the
       // model, so that is the one the error names.
-      setError(t('agents.validation.modelRequired'))
+      reject('model', t('agents.validation.modelRequired'))
       return
     }
     setSaving(true)
@@ -283,14 +345,27 @@ export default function AgentsLive() {
         next.agents.find((agent) => agent.id === draft.id) ??
         next.agents.find((agent) => agent.slug === draft.slug) ??
         null
-      setEditorState(
-        saved && (saved.id === editor.id || saved.slug === draft.slug)
-          ? { id: saved.id, draft: agentToDraft(saved) }
-          : editor,
-      )
+      if (saved && (saved.id === editor.id || saved.slug === draft.slug)) {
+        const asSaved = agentToDraft(saved)
+        // The edits are on disk now: nothing left to restore, and the row as
+        // saved is the new baseline.
+        setUnsaved((previous) => {
+          const rest = { ...previous }
+          delete rest[saved.id]
+          if (draft.id) delete rest[draft.id]
+          return rest
+        })
+        setEditorState({ id: saved.id, draft: asSaved, base: asSaved })
+      } else {
+        setEditorState(editor)
+      }
       setNotice(t('agents.live.savedPersona'))
     } catch (cause) {
+      // The fields stay as they are: nothing was written, and retyping a
+      // persona because the host refused it is the failure this page cannot
+      // afford. The banner holds the reason and takes the focus with it.
       setError(cause instanceof Error ? cause.message : String(cause))
+      setErrorAt((count) => count + 1)
     } finally {
       setSaving(false)
     }
@@ -312,6 +387,7 @@ export default function AgentsLive() {
       setNotice(t('agents.live.deleted'))
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
+      setErrorAt((count) => count + 1)
     } finally {
       setSaving(false)
     }
@@ -330,6 +406,16 @@ export default function AgentsLive() {
   }
 
   const draft = editor?.draft ?? null
+  /** Anything typed but not written. The save button is weighed by this, and the
+   *  hero says it in words so a reader knows the row is not what is on screen. */
+  const dirty = editor ? !sameDraft(editor.draft, editor.base) : false
+
+  // A rejected save left its reason in the banner: the cursor follows it. Field
+  // errors go to the field itself, which the same handler has already shown.
+  useEffect(() => {
+    if (errorAt === 0) return
+    errorBar.current?.focus()
+  }, [errorAt])
   const selected = editor?.id ? agents.find((agent) => agent.id === editor.id) ?? null : null
   // Delegation policy belongs to the parent. A sub agent cannot have children
   // of its own in pi, so the 子 Agent tab must not list the selected sub agent
@@ -372,9 +458,11 @@ export default function AgentsLive() {
             <Icon name="upload" size={14} />
             {t('agents.import')}
           </button>
+          {/* Secondary weight: creating a bot is a different job from finishing
+              the one in the editor, and only one of them can be the loud one. */}
           <button
             type="button"
-            className="agents-btn agents-btn-primary"
+            className="agents-btn"
             data-testid="agents-live-new"
             disabled={saving || runtimes.length === 0}
             onClick={() => begin('main')}
@@ -391,7 +479,15 @@ export default function AgentsLive() {
         </div>
       ) : null}
       {error ? (
-        <div className="agents-notice-bar is-error" role="alert" data-testid="agents-live-error">
+        <div
+          className="agents-notice-bar is-error"
+          role="alert"
+          data-testid="agents-live-error"
+          // The reason a save was refused lands here, so the cursor has to be
+          // able to reach it (and be moved to it by the save that failed).
+          ref={errorBar}
+          tabIndex={-1}
+        >
           {error}
         </div>
       ) : null}
@@ -470,14 +566,31 @@ export default function AgentsLive() {
                   <div className="agents-hero-main">
                     <h2>{draft.name || t('agents.live.new')}</h2>
                     <p>{draft.description || t('agents.form.description')}</p>
+                    {/* Name first, then the four settings that change what the
+                        bot does. Model ids and the reader's own names stay as
+                        they are; the permission is the one that always has to
+                        be legible, because it is the one that bounds the bot. */}
                     <div className="agents-chips">
-                      <span className="agents-chip">{draft.modelId || t('agents.form.model')}</span>
-                      <span className="agents-chip">{THINKING_LABELS[draft.thinking]}</span>
-                      <span className="agents-chip">{t('agents.permissionChip', { level: t(PERMISSION_KEYS[draft.permission]) })}</span>
-                      <span className="agents-chip">{t('agents.skills', { count: draft.skills.length })}</span>
+                      <span className="agents-chip" data-kind="model">
+                        {draft.modelId || t('chat.live.noModel')}
+                      </span>
+                      <span className="agents-chip" data-kind="thinking">
+                        {THINKING_LABELS[draft.thinking]}
+                      </span>
+                      <span className="agents-chip" data-kind="permission">
+                        {t('agents.permissionChip', { level: t(PERMISSION_KEYS[draft.permission]) })}
+                      </span>
+                      <span className="agents-chip" data-kind="skills">
+                        {t('agents.skills', { count: draft.skills.length })}
+                      </span>
                     </div>
                   </div>
                   <div className="agents-hero-actions">
+                    {dirty ? (
+                      <span className="agents-dirty" role="status" data-testid="agent-dirty">
+                        {t('agents.live.unsaved')}
+                      </span>
+                    ) : null}
                     <button
                       type="button"
                       className="agents-btn agents-btn-sm"
@@ -489,14 +602,19 @@ export default function AgentsLive() {
                       <Icon name="message" size={13} />
                       {t('agents.startChat')}
                     </button>
+                    {/* Save carries the accent only while there is something to
+                        save: a permanently primary button claims work that is
+                        already done. */}
                     <button
                       type="button"
-                      className="agents-btn agents-btn-sm agents-btn-primary"
+                      className={`agents-btn agents-btn-sm${dirty ? ' agents-btn-primary' : ''}`}
                       data-testid="agent-save"
+                      data-dirty={dirty ? 'true' : 'false'}
+                      aria-busy={saving}
                       disabled={saving}
                       onClick={() => void save()}
                     >
-                      {t('agents.save')}
+                      {saving ? t('agents.live.saving') : t('agents.save')}
                     </button>
                     {selected && !selected.isDefault ? (
                       <button
@@ -531,7 +649,14 @@ export default function AgentsLive() {
 
                 <div role="tabpanel" id={`agent-pane-${tab}`} aria-labelledby={`agent-tab-${tab}`}>
                   {tab === 'basic' ? (
-                    <BasicPanel draft={draft} patch={patch} models={draftModels} t={t} />
+                    <BasicPanel
+                      draft={draft}
+                      patch={patch}
+                      models={draftModels}
+                      focus={focusField}
+                      onFocused={() => setFocusField(null)}
+                      t={t}
+                    />
                   ) : null}
                   {tab === 'prompt' ? (
                     <PromptPanel draft={draft} patch={patch} skills={draftSkills} t={t} />
@@ -598,7 +723,10 @@ function AgentRow({
           {agent.isDefault ? <span className="agents-ready"><i />{t('agents.live.builtIn')}</span> : null}
         </span>
         <span className="agents-item-sub">
-          {t('agents.listMeta', { model: agent.modelId, count: agent.skills.length })}
+          {t('agents.listMeta', {
+            model: agent.modelId || t('chat.live.noModel'),
+            count: agent.skills.length,
+          })}
         </span>
       </span>
     </button>
@@ -609,19 +737,42 @@ function BasicPanel({
   draft,
   patch,
   models,
+  focus,
+  onFocused,
   t,
 }: {
   draft: CatalogAgentDraft
   patch: (change: Partial<CatalogAgentDraft>) => void
   models: CatalogModel[]
+  /** The field a refused save pointed at, if any. */
+  focus: { field: 'name' | 'slug' | 'description' | 'model'; at: number } | null
+  onFocused: () => void
   t: Translate
 }) {
+  const nameField = useRef<HTMLInputElement | null>(null)
+  const slugField = useRef<HTMLInputElement | null>(null)
+  const descriptionField = useRef<HTMLTextAreaElement | null>(null)
+  const modelField = useRef<HTMLSelectElement | null>(null)
+
+  useEffect(() => {
+    if (!focus) return
+    const fields: Record<typeof focus.field, HTMLElement | null> = {
+      name: nameField.current,
+      slug: slugField.current,
+      description: descriptionField.current,
+      model: modelField.current,
+    }
+    fields[focus.field]?.focus()
+    onFocused()
+  }, [focus, onFocused])
+
   return (
     <div className="agents-panel">
       <div className="agents-form-grid">
         <label className="agents-field">
           <span>{t('agents.form.name')}</span>
           <input
+            ref={nameField}
             data-testid="agent-field-name"
             aria-label={t('agents.form.name')}
             value={draft.name}
@@ -631,6 +782,7 @@ function BasicPanel({
         <label className="agents-field">
           <span>{t('agents.form.slug')}</span>
           <input
+            ref={slugField}
             className="mono"
             data-testid="agent-field-slug"
             aria-label={t('agents.form.slug')}
@@ -661,6 +813,7 @@ function BasicPanel({
       <label className="agents-field">
         <span>{t('agents.form.description')}</span>
         <textarea
+          ref={descriptionField}
           rows={2}
           aria-label={t('agents.form.description')}
           value={draft.description}
@@ -671,6 +824,7 @@ function BasicPanel({
         <label className="agents-field agents-field-wide">
           <span>{t('agents.form.model')}</span>
           <select
+            ref={modelField}
             aria-label={t('agents.form.model')}
             data-testid="agents-live-model"
             value={draft.modelId}

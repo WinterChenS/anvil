@@ -50,7 +50,10 @@ export default function MeetingSettingsPanel() {
   const [overlay, setOverlay] = useState<OverlayView | null>(null)
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
-  const [notice, setNotice] = useState('')
+  /** A result that is not a failure: `saved` for a stored setting, `ok` for a
+   *  model that finished downloading or verifying. Kept apart so a save and a
+   *  model job do not read as the same event. */
+  const [notice, setNotice] = useState<{ text: string; kind: 'saved' | 'ok' } | null>(null)
 
   const alive = useRef(true)
   useEffect(() => {
@@ -99,10 +102,10 @@ export default function MeetingSettingsPanel() {
     return () => window.clearInterval(timer)
   }, [model?.downloading])
 
-  const flash = (message: string) => {
-    setNotice(message)
+  const flash = (message: string, kind: 'saved' | 'ok' = 'saved') => {
+    setNotice({ text: message, kind })
     window.setTimeout(() => {
-      if (alive.current) setNotice('')
+      if (alive.current) setNotice(null)
     }, 2600)
   }
 
@@ -136,12 +139,12 @@ export default function MeetingSettingsPanel() {
   return (
     <div className="st-stack" data-testid="settings-meeting">
       {notice ? (
-        <div className="st-notice-bar" role="status">
-          {notice}
+        <div className="st-notice-bar" role="status" data-testid="settings-meeting-notice" data-kind={notice.kind}>
+          {notice.text}
         </div>
       ) : null}
       {error ? (
-        <div className="st-notice-bar is-error" role="alert">
+        <div className="st-notice-bar is-error" role="alert" data-testid="settings-meeting-error">
           {error}
         </div>
       ) : null}
@@ -164,25 +167,27 @@ export default function MeetingSettingsPanel() {
                 : t('settings.meeting.loading')}
             </div>
           </div>
-          <select
-            className="msg-select"
-            aria-label={t('settings.meeting.language.title')}
-            value={language?.setting ?? 'system'}
-            disabled={!language || busy === 'language'}
-            onChange={(event) => {
-              const next = event.target.value
-              void run('language', async () => {
-                setLanguage(await setLanguageSetting(next))
-                flash(t('settings.meeting.saved'))
-              })
-            }}
-          >
-            {LANGUAGES.map((entry) => (
-              <option key={entry.id} value={entry.id}>
-                {t(entry.key)}
-              </option>
-            ))}
-          </select>
+          <div className="msg-row-control">
+            <select
+              className="msg-select"
+              aria-label={t('settings.meeting.language.title')}
+              value={language?.setting ?? 'system'}
+              disabled={!language || busy === 'language'}
+              onChange={(event) => {
+                const next = event.target.value
+                void run('language', async () => {
+                  setLanguage(await setLanguageSetting(next))
+                  flash(t('settings.meeting.saved'))
+                })
+              }}
+            >
+              {LANGUAGES.map((entry) => (
+                <option key={entry.id} value={entry.id}>
+                  {t(entry.key)}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
 
         <div className="msg-row">
@@ -190,23 +195,25 @@ export default function MeetingSettingsPanel() {
             <div className="msg-row-title">{t('settings.meeting.preview.title')}</div>
             <div className="msg-row-sub">{t('settings.meeting.preview.sub')}</div>
           </div>
-          <button
-            type="button"
-            className="st-switch"
-            role="switch"
-            aria-checked={preview ?? false}
-            aria-label={t('settings.meeting.preview.title')}
-            disabled={preview === null || busy === 'preview'}
-            onClick={() => {
-              const next = !(preview ?? false)
-              void run('preview', async () => {
-                setPreview(await setLivePreview(next))
-                flash(t('settings.meeting.saved'))
-              })
-            }}
-          >
-            <span />
-          </button>
+          <div className="msg-row-control">
+            <button
+              type="button"
+              className="st-switch"
+              role="switch"
+              aria-checked={preview ?? false}
+              aria-label={t('settings.meeting.preview.title')}
+              disabled={preview === null || busy === 'preview'}
+              onClick={() => {
+                const next = !(preview ?? false)
+                void run('preview', async () => {
+                  setPreview(await setLivePreview(next))
+                  flash(t('settings.meeting.saved'))
+                })
+              }}
+            >
+              <span />
+            </button>
+          </div>
         </div>
 
         <p className="msg-note">{t('settings.meeting.preview.note')}</p>
@@ -220,14 +227,7 @@ export default function MeetingSettingsPanel() {
 
         <div className="msg-row">
           <div className="msg-row-main">
-            <div className="msg-row-title">
-              {model?.label ?? t('settings.meeting.loading')}
-              {model?.installed ? (
-                <span className="msg-pill" data-state="ready">
-                  {t('settings.meeting.model.ready')}
-                </span>
-              ) : null}
-            </div>
+            <div className="msg-row-title">{model?.label ?? t('settings.meeting.loading')}</div>
             <div className="msg-row-sub">
               {model
                 ? model.bundled
@@ -247,41 +247,64 @@ export default function MeetingSettingsPanel() {
                 : t('settings.meeting.loading')}
             </div>
           </div>
-          {model?.downloading ? (
-            <button
-              type="button"
-              className="msg-btn"
-              disabled={busy === 'model'}
-              onClick={() =>
-                void run('model', async () => {
-                  setModel(await cancelModelDownload())
-                })
-              }
-            >
-              {t('settings.meeting.model.cancel')}
-            </button>
-          ) : model?.bundled && model.installed ? (
-            // Shipped with the app: nothing to fetch, nothing to offer.
-            <span className="msg-pill" data-state="ready">
-              {t('settings.meeting.model.included')}
-            </span>
-          ) : (
-            <button
-              type="button"
-              className="msg-btn"
-              data-tone={model?.installed ? 'quiet' : 'primary'}
-              disabled={!model || busy === 'model'}
-              onClick={() =>
-                void run('model', async () => {
-                  setModel(await installModel())
-                  flash(t('settings.meeting.model.done'))
-                })
-              }
-            >
-              <Icon name="download" size={13} />
-              {model?.installed ? t('settings.meeting.model.verify') : t('settings.meeting.model.install')}
-            </button>
-          )}
+          {/* One statement of readiness, in the control column: it used to be
+              said twice (a pill beside the name and another beside the state),
+              which read as two different facts. */}
+          <div className="msg-row-control">
+            {model?.downloading ? (
+              <button
+                type="button"
+                className="msg-btn"
+                disabled={busy === 'model'}
+                onClick={() =>
+                  void run('model', async () => {
+                    setModel(await cancelModelDownload())
+                  })
+                }
+              >
+                {t('settings.meeting.model.cancel')}
+              </button>
+            ) : model?.installed ? (
+              <>
+                <span className="msg-pill" data-state="ready">
+                  {t('settings.meeting.model.ready')}
+                </span>
+                {/* Shipped with the app: nothing to fetch, nothing to verify. */}
+                {model.bundled ? null : (
+                  <button
+                    type="button"
+                    className="msg-btn"
+                    data-tone="quiet"
+                    disabled={busy === 'model'}
+                    onClick={() =>
+                      void run('model', async () => {
+                        setModel(await installModel())
+                        flash(t('settings.meeting.model.done'), 'ok')
+                      })
+                    }
+                  >
+                    {t('settings.meeting.model.verify')}
+                  </button>
+                )}
+              </>
+            ) : (
+              <button
+                type="button"
+                className="msg-btn"
+                data-tone="primary"
+                disabled={!model || busy === 'model'}
+                onClick={() =>
+                  void run('model', async () => {
+                    setModel(await installModel())
+                    flash(t('settings.meeting.model.done'), 'ok')
+                  })
+                }
+              >
+                <Icon name="download" size={13} />
+                {t('settings.meeting.model.install')}
+              </button>
+            )}
+          </div>
         </div>
 
         {model?.downloading ? (
@@ -311,23 +334,25 @@ export default function MeetingSettingsPanel() {
             <div className="msg-row-title">{t('settings.meeting.overlay.pinned')}</div>
             <div className="msg-row-sub">{t('settings.meeting.overlay.pinnedSub')}</div>
           </div>
-          <button
-            type="button"
-            className="st-switch"
-            role="switch"
-            aria-checked={overlay?.pinned ?? false}
-            aria-label={t('settings.meeting.overlay.pinned')}
-            disabled={!overlay || busy === 'overlay'}
-            onClick={() => {
-              const next = !(overlay?.pinned ?? false)
-              void run('overlay', async () => {
-                setOverlay(await setMeetingOverlayPinned(next))
-                flash(t('settings.meeting.saved'))
-              })
-            }}
-          >
-            <span />
-          </button>
+          <div className="msg-row-control">
+            <button
+              type="button"
+              className="st-switch"
+              role="switch"
+              aria-checked={overlay?.pinned ?? false}
+              aria-label={t('settings.meeting.overlay.pinned')}
+              disabled={!overlay || busy === 'overlay'}
+              onClick={() => {
+                const next = !(overlay?.pinned ?? false)
+                void run('overlay', async () => {
+                  setOverlay(await setMeetingOverlayPinned(next))
+                  flash(t('settings.meeting.saved'))
+                })
+              }}
+            >
+              <span />
+            </button>
+          </div>
         </div>
 
         <p className="msg-note">{t('settings.meeting.overlay.note')}</p>

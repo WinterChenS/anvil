@@ -375,3 +375,144 @@ describe('agents live page — prototype parity and real persona', () => {
     expect(await screen.findByTestId('location-probe')).toHaveTextContent('/chat?agent=default')
   })
 })
+
+describe('the editor while a change is open', () => {
+  it('weighs the save button by whether there is anything to save', async () => {
+    renderPage()
+    await screen.findByTestId('agents-live-list')
+
+    // Nothing typed: the accent belongs to nothing here, and the row is what is
+    // on screen.
+    const save = screen.getByTestId('agent-save')
+    expect(save).toHaveAttribute('data-dirty', 'false')
+    expect(save.className).not.toContain('agents-btn-primary')
+    expect(screen.queryByTestId('agent-dirty')).toBeNull()
+
+    await userEvent.type(screen.getByTestId('agent-field-name'), '·编辑')
+    expect(screen.getByTestId('agent-dirty')).toHaveTextContent('有未保存的更改')
+    expect(screen.getByTestId('agent-save')).toHaveAttribute('data-dirty', 'true')
+    expect(screen.getByTestId('agent-save').className).toContain('agents-btn-primary')
+
+    await userEvent.click(screen.getByTestId('agent-save'))
+    await waitFor(() => expect(mocks.saveCatalogAgent).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(screen.queryByTestId('agent-dirty')).toBeNull())
+    expect(screen.getByTestId('agent-save')).toHaveAttribute('data-dirty', 'false')
+  })
+
+  it('keeps what was typed while the reader looks at another tab', async () => {
+    renderPage()
+    await screen.findByTestId('agents-live-list')
+
+    await userEvent.type(screen.getByTestId('agent-field-name'), '·二号')
+    await userEvent.click(screen.getByRole('tab', { name: '指令与工具' }))
+    await userEvent.type(screen.getByLabelText('System prompt'), '别改我')
+    await userEvent.click(screen.getByRole('tab', { name: '基础配置' }))
+
+    expect(screen.getByTestId('agent-field-name')).toHaveValue('Default Agent·二号')
+    await userEvent.click(screen.getByTestId('agent-save'))
+    await waitFor(() => expect(mocks.saveCatalogAgent).toHaveBeenCalledTimes(1))
+    // One save wrote both edits, and the second tab's text went with them.
+    expect(mocks.saveCatalogAgent.mock.calls[0][0]).toMatchObject({
+      name: 'Default Agent·二号',
+      systemPrompt: '别改我',
+    })
+  })
+
+  it('restores unsaved edits after switching bot and back, without saving', async () => {
+    renderPage()
+    await screen.findByTestId('agents-live-list')
+
+    await userEvent.type(screen.getByTestId('agent-field-name'), '·草稿')
+    await userEvent.click(screen.getByTestId('agents-live-row-agent-1'))
+    // The other bot opens as it is stored: no edit leaks across rows.
+    expect(screen.getByTestId('agent-field-name')).toHaveValue('代码助手')
+    expect(screen.queryByTestId('agent-dirty')).toBeNull()
+
+    await userEvent.click(screen.getByTestId('agents-live-row-default'))
+    expect(screen.getByTestId('agent-field-name')).toHaveValue('Default Agent·草稿')
+    expect(screen.getByTestId('agent-dirty')).toBeInTheDocument()
+    // Restoring a draft is not a write.
+    expect(mocks.saveCatalogAgent).not.toHaveBeenCalled()
+  })
+
+  it('keeps the fields and reports the reason when the host refuses a save', async () => {
+    mocks.saveCatalogAgent.mockRejectedValueOnce(new Error('磁盘写入失败'))
+    renderPage()
+    await screen.findByTestId('agents-live-list')
+
+    await userEvent.type(screen.getByTestId('agent-field-name'), '·改名')
+    await userEvent.click(screen.getByTestId('agent-save'))
+
+    const banner = await screen.findByTestId('agents-live-error')
+    expect(banner).toHaveTextContent('磁盘写入失败')
+    // Nothing was written, so nothing is retyped: the field still holds the edit
+    // and the button still says there is one.
+    expect(screen.getByTestId('agent-field-name')).toHaveValue('Default Agent·改名')
+    expect(screen.getByTestId('agent-dirty')).toBeInTheDocument()
+    expect(banner).toHaveFocus()
+
+    await userEvent.click(screen.getByTestId('agent-save'))
+    await waitFor(() => expect(mocks.saveCatalogAgent).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(screen.queryByTestId('agents-live-error')).toBeNull())
+    expect(mocks.saveCatalogAgent.mock.calls[1][0]).toMatchObject({ name: 'Default Agent·改名' })
+  })
+
+  it('takes the reader back to the field that stopped the save', async () => {
+    renderPage()
+    await screen.findByTestId('agents-live-list')
+
+    await userEvent.clear(screen.getByTestId('agent-field-name'))
+    await userEvent.click(screen.getByRole('tab', { name: '权限边界' }))
+    await userEvent.click(screen.getByTestId('agent-save'))
+
+    expect(screen.getByTestId('agents-live-error')).toHaveTextContent('请填写 Bot 名称')
+    // The field lives on the basic tab, so the page switches back to it and the
+    // cursor lands in the input, not on the button.
+    expect(screen.getByTestId('agent-field-name')).toHaveFocus()
+    expect(mocks.saveCatalogAgent).not.toHaveBeenCalled()
+  })
+
+  it('names the missing model instead of leaving the summary blank', async () => {
+    mocks.loadCatalog.mockResolvedValue({
+      ...snapshot,
+      agents: [agent('default', 'Default Agent', { modelId: '' })],
+    } as CatalogSnapshot)
+    renderPage()
+    await screen.findByTestId('agents-live-list')
+
+    const detail = screen.getByTestId('agents-detail')
+    expect(within(detail).getByText('未启用模型（设置 → 模型 里启用）')).toBeInTheDocument()
+    // The list row says it too: an empty value there read as an empty gap.
+    expect(screen.getByTestId('agents-live-row-default')).toHaveTextContent('未启用模型')
+  })
+
+  it('keeps the draft open when the narrow layout goes back to the list', async () => {
+    const original = window.matchMedia
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes('900px'),
+      media: query,
+      onchange: null,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      dispatchEvent: () => false,
+    })) as unknown as typeof window.matchMedia
+    try {
+      renderPage()
+      await screen.findByTestId('agents-live-list')
+      expect(screen.getByTestId('agents-layout')).toHaveAttribute('data-mobile-pane', 'detail')
+
+      await userEvent.type(screen.getByTestId('agent-field-name'), '·窄窗')
+      await userEvent.click(screen.getByTestId('agents-back'))
+      expect(screen.getByTestId('agents-layout')).toHaveAttribute('data-mobile-pane', 'list')
+
+      await userEvent.click(screen.getByTestId('agents-live-row-default'))
+      expect(screen.getByTestId('agents-layout')).toHaveAttribute('data-mobile-pane', 'detail')
+      // Going back to the list is navigation, not a discard.
+      expect(screen.getByTestId('agent-field-name')).toHaveValue('Default Agent·窄窗')
+    } finally {
+      window.matchMedia = original
+    }
+  })
+})

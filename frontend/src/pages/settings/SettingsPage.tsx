@@ -41,6 +41,11 @@ import {
 type SectionId = 'general' | 'models' | 'runtime' | 'meeting' | 'observability' | 'memory' | 'security'
 type ObsTab = 'usage' | 'traces' | 'executions'
 
+/** What the page-level bar is reporting. A saved setting, a job that finished
+ *  and one that failed are three different events and must not share a tone. */
+type NoticeKind = 'info' | 'ok' | 'error'
+type Notice = { text: string; kind: NoticeKind }
+
 const SECTIONS: Array<{ id: SectionId; icon: string; labelKey: MessageKey; keywords: string }> = [
   { id: 'general', icon: 'settings', labelKey: 'settings.nav.general', keywords: '通用 工作区 外观 通知' },
   { id: 'models', icon: 'brain', labelKey: 'settings.nav.models', keywords: '模型 供应商 API 密钥 目录' },
@@ -64,7 +69,7 @@ export default function SettingsPage() {
   const navigate = useNavigate()
   const section = sectionFromHash(location.hash)
   const [navQuery, setNavQuery] = useState('')
-  const [notice, setNotice] = useState('')
+  const [notice, setNotice] = useState<Notice | null>(null)
 
   const sections = SECTIONS.filter((entry) => {
     const query = navQuery.trim().toLowerCase()
@@ -76,7 +81,7 @@ export default function SettingsPage() {
   // fixtures disappear as soon as the user opens another section.
   const base = sample ? '/__sample/settings' : '/settings'
   const open = (id: SectionId) => navigate({ pathname: base, search: location.search, hash: id === 'general' ? '' : `#${id}` })
-  const announce = (message: string) => setNotice(message)
+  const announce = (message: string, kind: NoticeKind = 'info') => setNotice({ text: message, kind })
 
   return (
     <section className="st-page" data-testid="settings-page" data-sample={sample ? 'true' : 'false'}>
@@ -96,7 +101,16 @@ export default function SettingsPage() {
           {t('settings.sampleBanner')}
         </div>
       ) : null}
-      {notice ? <div className="st-notice-bar" data-testid="settings-notice" role="status">{notice}</div> : null}
+      {notice ? (
+        <div
+          className={`st-notice-bar is-${notice.kind}`}
+          data-testid="settings-notice"
+          data-kind={notice.kind}
+          role={notice.kind === 'error' ? 'alert' : 'status'}
+        >
+          {notice.text}
+        </div>
+      ) : null}
 
       <div className="st-layout">
         <nav className="st-nav" aria-label={t('settings.nav.label')}>
@@ -251,7 +265,7 @@ function GeneralPanel({
   sample: boolean
   language: 'zh-CN' | 'en-US'
   onLanguage: (language: 'zh-CN' | 'en-US') => void
-  onNotice: (message: string) => void
+  onNotice: (message: string, kind?: NoticeKind) => void
 }) {
   const { t } = useI18n()
   return (
@@ -292,7 +306,7 @@ function GeneralPanel({
   )
 }
 
-function NotificationsCard({ sample, onNotice }: { sample: boolean; onNotice: (message: string) => void }) {
+function NotificationsCard({ sample, onNotice }: { sample: boolean; onNotice: (message: string, kind?: NoticeKind) => void }) {
   const { t } = useI18n()
   return (
     <Card title={t('settings.notify.title')} testId="settings-notifications">
@@ -315,7 +329,7 @@ function NotificationsCard({ sample, onNotice }: { sample: boolean; onNotice: (m
   )
 }
 
-function ModelsPanel({ sample, onNotice }: { sample: boolean; onNotice: (message: string) => void }) {
+function ModelsPanel({ sample, onNotice }: { sample: boolean; onNotice: (message: string, kind?: NoticeKind) => void }) {
   const { t } = useI18n()
   const catalog = useCatalog(!sample)
   const [query, setQuery] = useState('')
@@ -419,7 +433,7 @@ function ModelsPanel({ sample, onNotice }: { sample: boolean; onNotice: (message
   )
 }
 
-function RuntimePanel({ sample, onNotice }: { sample: boolean; onNotice: (message: string) => void }) {
+function RuntimePanel({ sample, onNotice }: { sample: boolean; onNotice: (message: string, kind?: NoticeKind) => void }) {
   const { t } = useI18n()
   const catalog = useCatalog(!sample)
   const [permission, setPermission] = useState('balanced')
@@ -574,7 +588,7 @@ function RuntimePanel({ sample, onNotice }: { sample: boolean; onNotice: (messag
   )
 }
 
-function ObservabilityPanel({ sample, onNotice }: { sample: boolean; onNotice: (message: string) => void }) {
+function ObservabilityPanel({ sample, onNotice }: { sample: boolean; onNotice: (message: string, kind?: NoticeKind) => void }) {
   const { t } = useI18n()
   const [tab, setTab] = useState<ObsTab>('usage')
   const [period, setPeriod] = useState<AuditPeriod>('7')
@@ -614,9 +628,9 @@ function ObservabilityPanel({ sample, onNotice }: { sample: boolean; onNotice: (
     setExporting(true)
     try {
       const result = await exportSessionAudit(period)
-      onNotice(t('settings.obs.exported', { count: result.rows, path: result.path }))
+      onNotice(t('settings.obs.exported', { count: result.rows, path: result.path }), 'ok')
     } catch (cause) {
-      onNotice(t('settings.obs.exportFailed', { message: describeSessionError(cause) }))
+      onNotice(t('settings.obs.exportFailed', { message: describeSessionError(cause) }), 'error')
     } finally {
       setExporting(false)
     }
@@ -1022,7 +1036,7 @@ function formatDuration(ms: number): string {
   return `${Math.round(ms / 60_000)}m`
 }
 
-function SecurityPanel({ sample, onNotice }: { sample: boolean; onNotice: (message: string) => void }) {
+function SecurityPanel({ sample, onNotice }: { sample: boolean; onNotice: (message: string, kind?: NoticeKind) => void }) {
   const { t } = useI18n()
   const [auditMask, setAuditMask] = useBoolPreference(PREF_AUDIT_MASK, true)
   const [auditPeriod, setAuditPeriod] = useState<AuditPeriod>('30')
@@ -1035,9 +1049,9 @@ function SecurityPanel({ sample, onNotice }: { sample: boolean; onNotice: (messa
     setExporting(true)
     try {
       const result = await exportSessionAudit(auditPeriod, auditMask)
-      onNotice(t('settings.security.exportDone', { count: result.rows, path: result.path }))
+      onNotice(t('settings.security.exportDone', { count: result.rows, path: result.path }), 'ok')
     } catch (cause) {
-      onNotice(t('settings.security.exportFailed', { message: describeSessionError(cause) }))
+      onNotice(t('settings.security.exportFailed', { message: describeSessionError(cause) }), 'error')
     } finally {
       setExporting(false)
     }

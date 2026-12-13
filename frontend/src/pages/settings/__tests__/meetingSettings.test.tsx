@@ -3,7 +3,7 @@
 // and the 264 MB model that has to be fetched once. Each test below drives one of
 // them against a host and checks what was asked for and what the user sees.
 
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -22,6 +22,8 @@ function installHost(
     bytesOnDisk?: number
     liveEnabled?: boolean
     pinned?: boolean
+    /** The model ships inside the installer instead of being fetched once. */
+    bundled?: boolean
   } = {},
 ): Call[] {
   const calls: Call[] = []
@@ -34,6 +36,7 @@ function installHost(
     bytesOnDisk: options.bytesOnDisk ?? (options.installed ? 264_464_607 : 0),
     installed: options.installed ?? true,
     downloading: options.downloading ?? false,
+    bundled: options.bundled ?? false,
     error: null,
   })
   const internals = {
@@ -152,5 +155,23 @@ describe('the meeting settings pane', () => {
       expect(calls.some((call) => call.command === 'meeting_overlay_set_pinned')).toBe(true)
     })
     await waitFor(() => expect(toggle).toHaveAttribute('aria-checked', 'true'))
+  })
+
+  it('says the model is ready once, and keeps where it came from under the name', async () => {
+    installHost({ installed: true, bundled: true })
+    renderAt('/settings#meeting')
+
+    const card = await screen.findByTestId('settings-meeting-model')
+    // One readiness statement in the row. It used to carry two — a pill beside
+    // the name and another beside the state — which read as two different facts.
+    expect(card.querySelectorAll('.msg-pill')).toHaveLength(1)
+    expect(within(card).getAllByText('已就绪')).toHaveLength(1)
+    // The title is the field's value and nothing else; the line under it is
+    // where the source, the licence and the cost are explained.
+    expect(card.querySelector('.msg-row-title')?.textContent).toBe('Whisper small')
+    const sub = card.querySelector('.msg-row-sub')?.textContent ?? ''
+    expect(sub).toContain('随安装包提供')
+    expect(sub).toContain('252 MB')
+    expect(sub).toContain('MIT')
   })
 })

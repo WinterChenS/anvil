@@ -109,6 +109,31 @@ describe('settings sections', () => {
     expect(window.localStorage.getItem('anvil.chat.showUsage')).toBe('0')
   })
 
+  it('switches the theme from the pane and stays where the reader is', async () => {
+    const user = userEvent.setup()
+    renderAt('/settings')
+    expect(screen.getByTestId('settings-workspace')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('radio', { name: '深色' }))
+    await waitFor(() => expect(document.documentElement.dataset.theme).toBe('dark'))
+    // The choice is stored under the page's own key, and the pane did not move.
+    expect(window.localStorage.getItem('anvil.theme')).toBe('dark')
+    expect(screen.getByTestId('settings-workspace')).toBeInTheDocument()
+    expect(screen.getByTestId('settings-nav-general')).toHaveAttribute('aria-current', 'true')
+  })
+
+  it('switches the language from the pane and stays where the reader is', async () => {
+    const user = userEvent.setup()
+    renderAt('/settings')
+    await user.selectOptions(screen.getByLabelText('界面语言'), 'en-US')
+    await waitFor(() => expect(document.documentElement.lang).toBe('en-US'))
+    // Every label is re-rendered, the section is not left, and the anchor in the
+    // address stays what it was.
+    expect(screen.getByTestId('settings-workspace')).toBeInTheDocument()
+    expect(screen.getByTestId('settings-nav-general')).toHaveAttribute('aria-current', 'true')
+    expect(window.location.hash).toBe('')
+  })
+
   it('applies settings immediately, so there is no save button', () => {
     renderAt('/settings')
     // Every control writes its preference on change; a page-level save would

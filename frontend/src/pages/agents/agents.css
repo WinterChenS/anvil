@@ -380,10 +380,13 @@
   color: var(--fg);
 }
 
+/* Name first, then the buttons: the row wraps rather than squeezing the name
+   into a column of one character, and the actions keep their own weight. */
 .agents-hero {
   display: flex;
   align-items: flex-start;
-  gap: var(--space-6);
+  flex-wrap: wrap;
+  gap: var(--space-4) var(--space-6);
   padding: var(--space-8) var(--space-8) var(--space-6);
   border-bottom: 1px solid var(--border);
 }
@@ -396,14 +399,19 @@
 }
 
 .agents-hero-main {
+  /* A floor wide enough for the name and one chip line; below it the whole block
+     wraps under the avatar instead of shrinking to a sliver. */
+  flex: 1 1 220px;
   min-width: 0;
-  flex: 1;
 }
 
 .agents-hero h2 {
   margin: 0 0 var(--space-1);
   font-size: var(--text-xl);
   font-weight: 580;
+  /* The bot's own name is what identifies it; a long one wraps instead of
+     pushing the permission off the card. */
+  overflow-wrap: anywhere;
 }
 
 .agents-hero-main > p {
@@ -418,6 +426,9 @@
   align-items: center;
   gap: var(--space-2);
   flex-wrap: wrap;
+  /* Chips are a wrapped paragraph of facts, not a single clipped row: the row
+     gap keeps two lines from touching when they run out of width. */
+  row-gap: var(--space-2);
   margin-top: var(--space-4);
 }
 
@@ -430,15 +441,41 @@
   border-radius: var(--r-xs);
   background: var(--surface-2);
   color: var(--fg-2);
-  font-size: var(--text-2xs);
+  font-size: var(--text-xs);
   white-space: nowrap;
+}
+
+/* The permission bounds everything the bot may do, so it carries more weight
+   than the three facts beside it: readable in both themes, never a whisper. */
+.agents-chip[data-kind='permission'] {
+  border-color: color-mix(in oklab, var(--accent) 36%, var(--border));
+  background: var(--accent-soft);
+  color: var(--fg);
+  font-weight: 600;
 }
 
 .agents-hero-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: var(--space-2);
   flex: none;
+  /* Pinned to the right edge of the hero even after it wraps under the name. */
+  margin-left: auto;
+}
+
+/* The save button says "保存中…" while it is in flight; the width is reserved so
+   the row does not resize under the pointer that just pressed it. */
+.agents-hero-actions [data-testid='agent-save'] {
+  min-width: 68px;
+}
+
+.agents-dirty {
+  margin-right: var(--space-2);
+  color: var(--muted);
+  font-size: var(--text-xs);
+  white-space: nowrap;
 }
 
 .agents-tabs {
@@ -487,6 +524,11 @@
 }
 
 .agents-panel {
+  display: flex;
+  flex-direction: column;
+  /* 16px between fields: a label belongs to the field under it, not to the one
+     above, and the gap is what separates the two groups. */
+  gap: var(--space-8);
   padding: var(--space-8);
 }
 
@@ -499,13 +541,15 @@
 .agents-form-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-6);
+  gap: var(--space-8) var(--space-6);
 }
 
 .agents-field {
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
+  /* The label sits 6px above the field and the hint 4px below it; a uniform gap
+     cannot say both, and spreading it pushed the hint away from its field. */
+  gap: 0;
   min-width: 0;
 }
 
@@ -519,6 +563,7 @@
   color: var(--fg-2);
   font-size: var(--text-xs-plus);
   font-weight: 500;
+  margin-bottom: 6px;
 }
 
 .agents-field input,
@@ -570,6 +615,7 @@
   color: var(--muted);
   font-size: var(--text-2xs);
   line-height: 1.55;
+  margin-top: 4px;
 }
 
 /* Avatars on offer for an agent. Eight tiles wrap onto one row on the form's
