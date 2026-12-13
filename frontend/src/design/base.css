@@ -126,7 +126,11 @@ kbd,
 :focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
-  border-radius: var(--r-xs);
+  /* Deliberately no `border-radius` here. At equal specificity this rule comes
+     after the component sheets, so it overrode every element's own corner: a
+     46px round play button turned square while focused, and cards, fields and
+     nav rows lost their shape. The outline already follows the element's own
+     radius, so focus never changes geometry. */
 }
 
 * {
