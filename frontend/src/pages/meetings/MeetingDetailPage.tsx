@@ -250,8 +250,20 @@ export default function MeetingDetailPage() {
   }, [host, meetingId, playing])
 
   const control = async (action: 'play' | 'pause' | 'seek' | 'close', positionMs?: number) => {
+    // A seek only moves a stream that is still open. Once the file has played to
+    // its end the host keeps a finished player: seeking it answers with a stale
+    // conflict, the page paints "this recording already ended" and the clocks
+    // stay at 0 — which is not what "start from this line" means. A position the
+    // host cannot seek to is a position to start from, so ask for a new play.
+    // The same holds before anything played, and for a state this build does not
+    // know yet: anything but playing or paused cannot be moved.
+    const moving =
+      player !== null &&
+      player.meetingId === meetingId &&
+      (player.state === 'playing' || player.state === 'paused')
+    const verb = action === 'seek' && !moving ? 'play' : action
     try {
-      setPlayer(await playback(meetingId, action, positionMs))
+      setPlayer(await playback(meetingId, verb, positionMs))
     } catch (error) {
       setFailure(errorCode(error))
     }

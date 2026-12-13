@@ -61,6 +61,10 @@ interface HostOptions {
   lines?: Record<number, { startMs: number; endMs: number; text: string }[]>
   /** Position the host reports for `play`, then one per `status` read. */
   playback?: { play: number; status?: number[] }
+  /** What the host answers before anything was asked: an ended player, say. */
+  playbackState?: { state: string; positionMs?: number }
+  /** Refuse `play` with this stable code, as a busy host does. */
+  failPlay?: string
   /** The host's `recordingMode` enum value. */
   mode?: string
 }
@@ -74,7 +78,10 @@ function installHost(options: HostOptions = {}): Call[] {
   const versions = Object.keys(totals).map(Number)
   const calls: Call[] = []
   // What the host would say about playback if asked: the page only mirrors it.
-  const playing = { state: 'idle', positionMs: 0 }
+  const playing = {
+    state: options.playbackState?.state ?? 'idle',
+    positionMs: options.playbackState?.positionMs ?? 0,
+  }
   const internals = {
     invoke: async (command: string, args?: Record<string, unknown>) => {
       calls.push({ command, args })
@@ -94,8 +101,13 @@ function installHost(options: HostOptions = {}): Call[] {
         case 'meeting_playback': {
           const action = String(args?.action ?? '')
           if (action === 'play') {
+            if (options.failPlay) throw { code: options.failPlay, message: options.failPlay }
             playing.state = 'playing'
-            playing.positionMs = options.playback?.play ?? 0
+            // `play` with a position starts there, as the host does.
+            playing.positionMs =
+              typeof args?.positionMs === 'number'
+                ? Number(args.positionMs)
+                : (options.playback?.play ?? 0)
           } else if (action === 'pause') {
             playing.state = 'paused'
           } else if (action === 'seek') {
@@ -386,6 +398,68 @@ describe('the line the audio is inside', () => {
     } finally {
       proto.scrollIntoView = original
     }
+  })
+})
+
+describe('starting from a line after the audio has ended', () => {
+  // The regression: after the file played to its end the host keeps a finished
+  // player, `seek` on it answers with a stale conflict, and the page showed
+  // "this recording already ended" over clocks frozen at 00:00. The reader asked
+  // to hear the line from 01:19, which is a new playback, not a seek.
+  const lines = {
+    1: [
+      { startMs: 0, endMs: 5_000, text: 'first line' },
+      { startMs: 79_000, endMs: 85_000, text: 'last line' },
+    ],
+  }
+  const asked = (calls: Call[], action: string) =>
+    calls.filter(
+      (call) => call.command === 'meeting_playback' && String(call.args?.action ?? '') === action,
+    )
+
+  it('starts a new playback at the stamp instead of seeking a finished player', async () => {
+    const calls = installHost({ lines, playbackState: { state: 'finished', positionMs: 85_000 } })
+    const { container } = renderAt(`/meetings/${MEETING_ID}`)
+    await screen.findByText('last line')
+
+    await userEvent.click(screen.getByRole('button', { name: '[01:19]' }))
+
+    // Nothing was sent to the ended player; the host was asked to play from the
+    // place the reader pointed at.
+    expect(asked(calls, 'seek')).toHaveLength(0)
+    const plays = asked(calls, 'play')
+    expect(plays).toHaveLength(1)
+    expect(plays[0].args?.positionMs).toBe(79_000)
+    // And the line under the stamp is the current one again.
+    await waitFor(() => expect(activeLine(container)).toBe('last line'))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('still seeks while the audio is running', async () => {
+    const calls = installHost({ lines, playback: { play: 500 } })
+    const { container } = renderAt(`/meetings/${MEETING_ID}`)
+    await screen.findByText('first line')
+
+    await startPlayback()
+    await waitFor(() => expect(activeLine(container)).toBe('first line'))
+
+    await userEvent.click(screen.getByRole('button', { name: '[01:19]' }))
+    await waitFor(() => expect(asked(calls, 'seek')).toHaveLength(1))
+    expect(asked(calls, 'seek')[0].args?.positionMs).toBe(79_000)
+    // One play for the whole interaction: a seek is not restarted.
+    expect(asked(calls, 'play')).toHaveLength(1)
+    await waitFor(() => expect(activeLine(container)).toBe('last line'))
+  })
+
+  it('reports a start the host refuses, the way a refused seek was reported', async () => {
+    // No player yet, and the host will not open one: the failure belongs in the
+    // same banner as before this change, not silently in the console.
+    installHost({ lines, failPlay: 'recording_busy' })
+    renderAt(`/meetings/${MEETING_ID}`)
+    await screen.findByText('last line')
+
+    await userEvent.click(screen.getByRole('button', { name: '[01:19]' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('已经有一个录音在进行。')
   })
 })
 
