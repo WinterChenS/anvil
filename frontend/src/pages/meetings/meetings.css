@@ -47,6 +47,12 @@
   flex-wrap: wrap;
 }
 
+/* Deleting the meeting is not one of the three actions beside it: distance is the
+   whole separation, so the row keeps its one visual weight. */
+.mtg-head-actions .mtg-btn-far {
+  margin-left: var(--space-4);
+}
+
 /* ----------------------------------------------------------------- buttons */
 
 .mtg-btn {
@@ -473,10 +479,13 @@
 
 /* ------------------------------------------------------------------ player */
 
+/* One line, one baseline: the round button, both clocks and the track are
+   centred on the same axis, so the thumb never sits below the number it
+   belongs to. */
 .mtg-player {
   display: flex;
   align-items: center;
-  gap: var(--space-6);
+  gap: var(--space-4);
   padding: var(--space-6) var(--space-7);
 }
 
@@ -517,21 +526,6 @@
   cursor: default;
 }
 
-.mtg-player-body {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-}
-
-.mtg-player-row {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--space-4);
-}
-
 .mtg-time {
   font-family: var(--font-mono);
   font-size: var(--text-sm);
@@ -540,16 +534,33 @@
   white-space: nowrap;
 }
 
+/* The current clock sits left of the track and the length right of it: each one
+   is pinned to its own end of the track, so a growing hour does not push the
+   slider around while it plays. */
+.mtg-player .mtg-time {
+  flex: none;
+  min-width: 5ch;
+  text-align: right;
+}
+
+.mtg-player .mtg-time-total {
+  text-align: left;
+}
+
 .mtg-time-total {
   color: var(--muted);
 }
 
 .mtg-seek {
-  width: 100%;
-  height: 4px;
+  flex: 1;
+  min-width: 0;
+  /* A range input is 4px of track to look at and, at that height, 4px to hit.
+     The box is taller than the track it draws: the thumb keeps its size, the
+     hit area and the focus ring stop hugging a hairline. */
+  height: 16px;
   margin: 0;
   border-radius: 99px;
-  background: var(--surface-3);
+  background: transparent;
   accent-color: var(--accent);
   cursor: pointer;
 }
@@ -598,6 +609,15 @@
   padding: var(--space-2) 0;
 }
 
+/* A published version can hold no lines: the card closes up around this one
+   sentence instead of a toolbar over blank space. */
+.mtg-transcript-empty {
+  margin: 0;
+  padding: var(--space-5) var(--space-7) var(--space-6);
+  color: var(--muted);
+  font-size: var(--text-md);
+}
+
 .mtg-segment {
   display: grid;
   grid-template-columns: 62px minmax(0, 1fr);
@@ -611,6 +631,19 @@
   text-align: left;
   cursor: pointer;
   transition: background var(--motion-fast) var(--ease-standard);
+}
+
+/* Reading a finished transcript is reading prose: the body measure of the rest
+   of the product (15px/24px) with 12px between lines, which is what makes the
+   eye stay on a line while the audio runs. Scoped to the detail page: the live
+   transcript on the recorder keeps its own rhythm until that page is worked on. */
+.mtg-detail .mtg-segment {
+  padding-block: var(--space-3);
+}
+
+.mtg-detail .mtg-segment-text {
+  font-size: var(--text-xl);
+  line-height: 1.6;
 }
 
 .mtg-segment:hover {
@@ -665,12 +698,24 @@
   color: var(--fg);
 }
 
+/* Source, length, start and mode: one line of secondary text, not four chips
+   competing with the title. The dot belongs to the part after it, so a wrapped
+   line never ends with a separator. */
 .mtg-meta-row {
   display: flex;
-  align-items: center;
-  gap: var(--space-2);
+  align-items: baseline;
   flex-wrap: wrap;
-  margin-top: var(--space-3);
+  margin-top: var(--space-2);
+  color: var(--muted);
+  font-size: var(--text-md);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+}
+
+.mtg-meta-part + .mtg-meta-part::before {
+  content: '·';
+  padding: 0 var(--space-3);
+  color: var(--border-strong);
 }
 
 .mtg-rename {
@@ -1859,6 +1904,17 @@
 
 .mtg-segment-row {
   position: relative;
+  /* The highlight is scrolled into view with `nearest`; this keeps the line off
+     the very edge of the page when it arrives. */
+  scroll-margin-block: var(--space-8);
+}
+
+/* The line the audio is inside. A 2px rule on the left and a tinted surface: the
+   mark has to sit next to a text selection and a struck-out line without being
+   mistaken for either, and an inset shadow keeps the time column from moving. */
+.mtg-segment-row.is-active .mtg-segment {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 
 /* The bulk bar sits above the list and says how to use the checkboxes; without
@@ -1976,7 +2032,13 @@
   border: 0;
   background: transparent;
   color: inherit;
-  font: inherit;
+  /* A form control does not inherit the page font, and the inherited body font
+     would drop the mono/tabular metrics the stamp is read with — the time
+     column then jitters as the clock advances. */
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  line-height: 24px;
   cursor: pointer;
   text-align: start;
 }

@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -54,6 +54,15 @@ interface HostOptions {
   totals?: Record<number, number>
   /** Reject any page past the first with this stable code. */
   failMore?: string
+  /**
+   * Explicit lines per version, for tests about times: generated lines are one
+   * second long and start at zero, which leaves no room for a gap.
+   */
+  lines?: Record<number, { startMs: number; endMs: number; text: string }[]>
+  /** Position the host reports for `play`, then one per `status` read. */
+  playback?: { play: number; status?: number[] }
+  /** The host's `recordingMode` enum value. */
+  mode?: string
 }
 
 /**
@@ -64,13 +73,15 @@ function installHost(options: HostOptions = {}): Call[] {
   const totals = options.totals ?? { 1: 1 }
   const versions = Object.keys(totals).map(Number)
   const calls: Call[] = []
+  // What the host would say about playback if asked: the page only mirrors it.
+  const playing = { state: 'idle', positionMs: 0 }
   const internals = {
     invoke: async (command: string, args?: Record<string, unknown>) => {
       calls.push({ command, args })
       switch (command) {
         case 'meeting_detail':
           return {
-            meeting,
+            meeting: { ...meeting, recordingMode: options.mode ?? meeting.recordingMode },
             activeJob: null,
             transcriptVersions: versions.map((version) => ({
               meetingId: MEETING_ID,
@@ -80,6 +91,22 @@ function installHost(options: HostOptions = {}): Call[] {
               createdAt: '',
             })),
           }
+        case 'meeting_playback': {
+          const action = String(args?.action ?? '')
+          if (action === 'play') {
+            playing.state = 'playing'
+            playing.positionMs = options.playback?.play ?? 0
+          } else if (action === 'pause') {
+            playing.state = 'paused'
+          } else if (action === 'seek') {
+            playing.state = playing.state === 'idle' ? 'paused' : playing.state
+            playing.positionMs = Number(args?.positionMs ?? 0)
+          } else if (action === 'status' && options.playback?.status?.length) {
+            playing.state = 'playing'
+            playing.positionMs = options.playback.status.shift() as number
+          }
+          return { meetingId: MEETING_ID, durationMs: meeting.durationMs, ...playing }
+        }
         case 'meeting_transcript': {
           const version = Number(args?.version ?? 1)
           const limit = Number(args?.limit ?? 500)
@@ -87,15 +114,17 @@ function installHost(options: HostOptions = {}): Call[] {
           if (options.failMore && offset > 0) {
             throw { code: options.failMore, message: options.failMore }
           }
-          const total = totals[version] ?? 0
+          const explicit = options.lines?.[version]
+          const total = explicit ? explicit.length : (totals[version] ?? 0)
           const end = Math.min(offset + limit, total)
           const segments = []
           for (let index = offset + 1; index <= end; index += 1) {
+            const line = explicit?.[index - 1]
             segments.push({
               segmentId: `seg-${version}-${index}`,
-              startMs: (index - 1) * 1000,
-              endMs: index * 1000,
-              text: `v${version} seg ${index}`,
+              startMs: line ? line.startMs : (index - 1) * 1000,
+              endMs: line ? line.endMs : index * 1000,
+              text: line ? line.text : `v${version} seg ${index}`,
             })
           }
           return {
@@ -240,5 +269,180 @@ describe('recording the meeting being read', () => {
     expect(calls.some((call) => call.command === 'meeting_recording_snapshot')).toBe(true)
     expect(screen.queryByRole('group', { name: '录音控制' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '继续' })).not.toBeInTheDocument()
+  })
+})
+
+/** The play button is the only way into playback from this page. */
+const startPlayback = () => userEvent.click(screen.getByRole('button', { name: '播放' }))
+
+const activeLine = (container: HTMLElement) =>
+  container.querySelector('.mtg-segment-row.is-active .mtg-segment-text')?.textContent ?? null
+
+describe('the line the audio is inside', () => {
+  it('does not treat the resting position as the first line', async () => {
+    installHost({ lines: { 1: [{ startMs: 0, endMs: 1000, text: 'first line' }] } })
+    const { container } = renderAt(`/meetings/${MEETING_ID}`)
+
+    await screen.findByText('first line')
+    // The player's resting 0 is the absence of a position, not the first second
+    // of the recording: a fresh page must not paint its first line as current.
+    expect(container.querySelector('.mtg-segment-row.is-active')).toBeNull()
+
+    await startPlayback()
+    await waitFor(() => expect(activeLine(container)).toBe('first line'))
+  })
+
+  it('drops the mark in a gap and picks it up on the next line', async () => {
+    installHost({
+      lines: {
+        1: [
+          { startMs: 0, endMs: 1000, text: 'first line' },
+          { startMs: 3000, endMs: 4000, text: 'second line' },
+        ],
+      },
+      playback: { play: 500, status: [2000, 3500] },
+    })
+    const { container } = renderAt(`/meetings/${MEETING_ID}`)
+    await screen.findByText('first line')
+
+    await startPlayback()
+    await waitFor(() => expect(activeLine(container)).toBe('first line'))
+    // 1.0s–3.0s has no line: the previous mark must not stay behind.
+    await waitFor(() => expect(container.querySelector('.mtg-segment-row.is-active')).toBeNull(), { timeout: 3000 })
+    await waitFor(() => expect(activeLine(container)).toBe('second line'), { timeout: 3000 })
+  })
+
+  it('moves the mark at a shared boundary and clears it past the end', async () => {
+    installHost({
+      lines: {
+        1: [
+          { startMs: 0, endMs: 1000, text: 'first line' },
+          { startMs: 1000, endMs: 2000, text: 'second line' },
+        ],
+      },
+      playback: { play: 900, status: [1000, 2000] },
+    })
+    const { container } = renderAt(`/meetings/${MEETING_ID}`)
+    await screen.findByText('first line')
+
+    await startPlayback()
+    await waitFor(() => expect(activeLine(container)).toBe('first line'))
+    // 1000ms is the second line's first millisecond, not the first line's last.
+    await waitFor(() => expect(activeLine(container)).toBe('second line'), { timeout: 3000 })
+    // The last line ends at 2000ms; past it there is no current line at all.
+    await waitFor(() => expect(container.querySelector('.mtg-segment-row.is-active')).toBeNull(), { timeout: 3000 })
+  })
+
+  it('derives the mark from the version on screen', async () => {
+    installHost({
+      totals: { 1: 1, 2: 1 },
+      lines: {
+        1: [{ startMs: 0, endMs: 5000, text: 'v1 line' }],
+        2: [{ startMs: 20_000, endMs: 25_000, text: 'v2 line' }],
+      },
+      playback: { play: 500 },
+    })
+    const { container } = renderAt(`/meetings/${MEETING_ID}`)
+    await screen.findByText('v1 line')
+    await startPlayback()
+    await waitFor(() => expect(activeLine(container)).toBe('v1 line'))
+
+    await userEvent.selectOptions(screen.getByRole('combobox', { name: '转写版本' }), '2')
+    await screen.findByText('v2 line')
+    // The other version has nothing at 0.5s: the old mark does not carry over.
+    expect(container.querySelector('.mtg-segment-row.is-active')).toBeNull()
+  })
+
+  it('follows the line until the reader scrolls away', async () => {
+    const scrolled: string[] = []
+    const proto = Element.prototype as unknown as {
+      scrollIntoView?: (options?: ScrollIntoViewOptions) => void
+    }
+    const original = proto.scrollIntoView
+    proto.scrollIntoView = function scrollIntoView(this: Element) {
+      scrolled.push(this.getAttribute('data-segment-id') ?? '')
+    }
+    try {
+      installHost({
+        lines: {
+          1: [
+            { startMs: 0, endMs: 1000, text: 'first line' },
+            { startMs: 1000, endMs: 2000, text: 'second line' },
+          ],
+        },
+        playback: { play: 500, status: [1500] },
+      })
+      const { container } = renderAt(`/meetings/${MEETING_ID}`)
+      await screen.findByText('first line')
+
+      await startPlayback()
+      await waitFor(() => expect(scrolled).toEqual(['seg-1-1']))
+
+      // Scrolling is the reader taking the position back: the next line changes
+      // the mark but must not pull the view with it.
+      fireEvent.wheel(container.querySelector('.mtg-segments') as Element)
+      await waitFor(() => expect(activeLine(container)).toBe('second line'), { timeout: 3000 })
+      expect(scrolled).toEqual(['seg-1-1'])
+    } finally {
+      proto.scrollIntoView = original
+    }
+  })
+})
+
+describe('the meeting header', () => {
+  it('reads the four facts as one line of secondary text', async () => {
+    installHost()
+    renderAt(`/meetings/${MEETING_ID}`)
+    await screen.findByText('v1 seg 1')
+
+    const meta = document.querySelector('.mtg-meta-row') as HTMLElement
+    // The mode is a host enum, so it reads in words instead of leaking `DUAL`.
+    expect(meta).toHaveTextContent('麦克风＋系统声音')
+    expect(meta.textContent ?? '').not.toMatch(/DUAL/i)
+    // One line of text, not four equally weighted chips.
+    expect(meta.querySelectorAll('.mtg-badge')).toHaveLength(0)
+    // The stored duration keeps its own precision (30 minutes, not "半小时").
+    expect(meta).toHaveTextContent('30:00')
+  })
+
+  it('shows a mode it does not know exactly as the host wrote it', async () => {
+    installHost({ mode: 'stereo' })
+    renderAt(`/meetings/${MEETING_ID}`)
+    await screen.findByText('v1 seg 1')
+
+    const meta = document.querySelector('.mtg-meta-row') as HTMLElement
+    expect(meta).toHaveTextContent('stereo')
+    // An unknown mode must not be dressed up as one of the two known ones.
+    expect(meta.textContent ?? '').not.toContain('麦克风')
+  })
+})
+
+describe('a version with no lines', () => {
+  it('closes the card up around one line of text', async () => {
+    installHost({ totals: { 1: 0 } })
+    const { container } = renderAt(`/meetings/${MEETING_ID}`)
+
+    expect(await screen.findByText('这一版转写没有内容。')).toBeInTheDocument()
+    // Nothing to tick, so nothing offers a selection that cannot exist.
+    expect(screen.queryByRole('button', { name: '多选' })).not.toBeInTheDocument()
+    expect(container.querySelector('.mtg-segments')).toBeNull()
+  })
+})
+
+describe('choosing several lines', () => {
+  it('puts the focus on the way out and counts what was ticked', async () => {
+    installHost({ totals: { 1: 3 } })
+    const { container } = renderAt(`/meetings/${MEETING_ID}`)
+    await screen.findByText('v1 seg 1')
+
+    await userEvent.click(screen.getByRole('button', { name: '多选' }))
+    const cancel = screen.getByRole('button', { name: '取消多选' })
+    // The button that opened the mode is gone: focus has to land on the exit.
+    expect(document.activeElement).toBe(cancel)
+    // The bar explains the boxes before anything is ticked.
+    expect(container.querySelector('.mtg-bulk-bar')).toHaveTextContent('勾选要删除的句子')
+
+    await userEvent.click(screen.getAllByRole('checkbox')[0])
+    expect(container.querySelector('.mtg-bulk-bar')).toHaveTextContent('已选 1 句')
   })
 })

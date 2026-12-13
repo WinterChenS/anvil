@@ -3,7 +3,7 @@
 // Playback is a host call, not an <audio> element: the page sends an id and an
 // action, and the host resolves the file. Nothing here ever holds a path.
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { useI18n } from '../../i18n/LanguageProvider'
 import type { MessageKey } from '../../i18n/catalogue'
@@ -59,6 +59,18 @@ const JOB_KEYS: Record<string, MessageKey> = {
   interrupted: 'meetings.job.interrupted',
 }
 
+/**
+ * `recordingMode` is a host enum, not user text.
+ *
+ * Printing it uppercased leaked `DUAL` into the header; a value the catalogue
+ * does not know is shown as the host wrote it, so an unknown mode never
+ * pretends to be one of the two known ones.
+ */
+const MODE_KEYS: Record<string, MessageKey> = {
+  mic: 'meetings.mode.mic',
+  dual: 'meetings.mode.dual',
+}
+
 export default function MeetingDetailPage() {
   const { t } = useI18n()
   const navigate = useNavigate()
@@ -105,6 +117,30 @@ export default function MeetingDetailPage() {
   const [draftTitle, setDraftTitle] = useState('')
   const playing = player?.state === 'playing'
   const job = detail?.activeJob ?? null
+  // The transcript list is only ever scrolled to follow playback, never owned by
+  // it: the reader's own scrolling, a selection or a menu takes the position
+  // back until they ask the player to move again.
+  const listRef = useRef<HTMLOListElement | null>(null)
+  const following = useRef(true)
+  const bulkCancelRef = useRef<HTMLButtonElement | null>(null)
+
+  /**
+   * Which line the audio is inside, or none.
+   *
+   * Two guards before the range test: the host's position only counts while it
+   * names this very meeting, and the default position of a player that never
+   * started is not a position at all. Everything else is derived from the
+   * loaded page of segments, so a gap between lines, a version change and a
+   * position past what has been paged in all come out as "no mark" without a
+   * remembered id to clean up.
+   */
+  const activeSegmentId = useMemo(() => {
+    if (!detail || !transcript || !player) return null
+    if (player.meetingId !== detail.meeting.id || player.state === 'idle') return null
+    const at = player.positionMs
+    const hit = transcript.segments.find((segment) => segment.startMs <= at && at < segment.endMs)
+    return hit?.segmentId ?? null
+  }, [detail, transcript, player])
 
   const reloadArtifacts = useCallback(async (id: string) => {
     try {
@@ -184,6 +220,21 @@ export default function MeetingDetailPage() {
       .catch(() => {})
     return () => unlisten?.()
   }, [host, meetingId, reload])
+
+  // Entering bulk mode takes the focus to the way out: the button that opened it
+  // is gone, and a keyboard user must not be dropped on the page body.
+  useEffect(() => {
+    if (bulk) bulkCancelRef.current?.focus()
+  }, [bulk])
+
+  // `nearest` is the whole courtesy: a line already on screen stays where the
+  // reader put it, and only the change of line can move the view.
+  useEffect(() => {
+    if (!activeSegmentId || !following.current) return
+    const rows = listRef.current?.querySelectorAll<HTMLElement>('.mtg-segment-row')
+    const row = [...(rows ?? [])].find((item) => item.dataset.segmentId === activeSegmentId)
+    row?.scrollIntoView?.({ block: 'nearest' })
+  }, [activeSegmentId])
 
   // The host owns the position; the page only reads it while something plays.
   useEffect(() => {
@@ -395,10 +446,21 @@ export default function MeetingDetailPage() {
   const audioReady =
     (meeting.audioState === 'ready' || meeting.audioState === 'interrupted') &&
     meeting.audioRelPath !== ''
-
+  // The four facts about a meeting read as one line of secondary text, in the
+  // order they matter. The stored values keep their own precision: the duration
+  // is what the host recorded, and the stamp is the local time it started.
+  const modeKey = meeting.recordingMode ? MODE_KEYS[meeting.recordingMode] : undefined
+  const meta = [
+    meeting.source === 'imported'
+      ? t('meetings.source.imported')
+      : t('meetings.source.recorded'),
+    formatDuration(duration),
+    formatWhen(meeting.createdAt),
+    meeting.recordingMode ? (modeKey ? t(modeKey) : meeting.recordingMode) : '',
+  ].filter((part) => part !== '')
 
   return (
-    <div className="mtg-page">
+    <div className="mtg-page mtg-detail">
       <Link className="mtg-back" to="/meetings">
         ← {t('meetings.back')}
       </Link>
@@ -422,18 +484,11 @@ export default function MeetingDetailPage() {
             <h1>{meeting.title || t('meetings.untitled')}</h1>
           )}
           <div className="mtg-meta-row">
-            <span className="mtg-badge mtg-badge-quiet">
-              {meeting.source === 'imported'
-                ? t('meetings.source.imported')
-                : t('meetings.source.recorded')}
-            </span>
-            <span className="mtg-badge mtg-badge-quiet">{formatDuration(duration)}</span>
-            <span className="mtg-badge mtg-badge-quiet">{formatWhen(meeting.createdAt)}</span>
-            {meeting.recordingMode && (
-              <span className="mtg-badge mtg-badge-quiet">
-                {meeting.recordingMode.toUpperCase()}
+            {meta.map((part, index) => (
+              <span key={`${index}-${part}`} className="mtg-meta-part">
+                {part}
               </span>
-            )}
+            ))}
           </div>
         </div>
         {live && (
@@ -499,7 +554,7 @@ export default function MeetingDetailPage() {
           >
             {t('meetings.rename')}
           </button>
-          <button type="button" className="mtg-btn mtg-btn-quiet" onClick={() => void remove()}>
+          <button type="button" className="mtg-btn mtg-btn-quiet mtg-btn-far" onClick={() => void remove()}>
             {t('meetings.deleteShort')}
           </button>
         </div>
@@ -530,29 +585,31 @@ export default function MeetingDetailPage() {
             <button
               type="button"
               className="mtg-play"
-              onClick={() => void control(playing ? 'pause' : 'play')}
+              onClick={() => {
+                following.current = true
+                void control(playing ? 'pause' : 'play')
+              }}
               aria-label={playing ? t('meetings.pause') : t('meetings.play')}
             >
               <Icon name={playing ? 'pause' : 'play'} size={16} />
             </button>
-            <div className="mtg-player-body">
-              <div className="mtg-player-row">
-                <span className="mtg-time" aria-live="off">
-                  {formatDuration(position)}
-                </span>
-                <span className="mtg-time mtg-time-total">{formatDuration(duration)}</span>
-              </div>
-              <input
-                className="mtg-seek"
-                type="range"
-                min={0}
-                max={cipher}
-                step={100}
-                value={Math.min(position, cipher)}
-                aria-label={t('meetings.seek')}
-                onChange={(event) => void control('seek', Number(event.target.value))}
-              />
-            </div>
+            {/* One row, one baseline: the button, the two clocks and the track
+                are centred on the same line, so the thumb never floats above
+                the number it belongs to. */}
+            <span className="mtg-time" aria-live="off">
+              {formatDuration(position)}
+            </span>
+            <input
+              className="mtg-seek"
+              type="range"
+              min={0}
+              max={cipher}
+              step={100}
+              value={Math.min(position, cipher)}
+              aria-label={t('meetings.seek')}
+              onChange={(event) => void control('seek', Number(event.target.value))}
+            />
+            <span className="mtg-time mtg-time-total">{formatDuration(duration)}</span>
           </div>
         ) : (
           <div className="mtg-player">
@@ -631,11 +688,13 @@ export default function MeetingDetailPage() {
           {transcript && bulk && (
             <>
               <button
+                ref={bulkCancelRef}
                 type="button"
                 className="mtg-btn mtg-btn-quiet"
                 onClick={() => {
                   setPicked(new Set())
                   setBulk(false)
+                  following.current = true
                 }}
               >
                 {t('meetings.bulkCancel')}
@@ -655,13 +714,15 @@ export default function MeetingDetailPage() {
               )}
             </>
           )}
-          {transcript && !bulk && (
+          {transcript && !bulk && transcript.segments.length > 0 && (
             <button
               type="button"
               className="mtg-btn mtg-btn-quiet"
               onClick={() => {
                 setPicked(new Set())
                 setBulk(true)
+                // Ticking lines is reading at the reader's pace, not the audio's.
+                following.current = false
               }}
             >
               {t('meetings.bulkSelect')}
@@ -695,88 +756,114 @@ export default function MeetingDetailPage() {
         </div>
 
         {transcript ? (
-          <ol className="mtg-segments">
-            {bulk && (
-              <li className="mtg-bulk-bar" role="note">
-                <span>
-                  {picked.size === 0
-                    ? t('meetings.bulkHint')
-                    : t('meetings.bulkSelected', { count: picked.size })}
-                </span>
-              </li>
-            )}
-            {transcript.segments.map((segment) => (
-              <li
-                key={segment.segmentId}
-                className={`mtg-segment-row${bulk ? ' is-bulk' : ''}`}
-              >
-                {/* Not a button: text has to be selectable with a drag, and
-                    browsers do not let you select inside a button. Seeking is
-                    the timestamp's job. */}
-                <div
-                  className="mtg-segment"
-                  onMouseUp={(event) => {
-                    // A selection inside this line offers to delete it: the text
-                    // goes, and the stretch of audio it covered is silenced.
-                    const selection = window.getSelection()
-                    const picked = selection?.toString().trim() ?? ''
-                    if (!picked || !selection || selection.rangeCount === 0) {
-                      setSelectionMenu(null)
-                      return
-                    }
-                    const row = event.currentTarget.querySelector('.mtg-segment-text')
-                    if (!row || !selection.anchorNode || !row.contains(selection.anchorNode)) return
-                    setSelectionMenu({
-                      segmentId: segment.segmentId,
-                      text: segment.text,
-                      removed: picked,
-                      x: event.clientX,
-                      y: event.clientY,
-                    })
-                  }}
+          transcript.segments.length > 0 ? (
+            <ol
+              ref={listRef}
+              className="mtg-segments"
+              // A wheel or a drag is the reader taking the position back.
+              onWheel={() => {
+                following.current = false
+              }}
+              onTouchMove={() => {
+                following.current = false
+              }}
+            >
+              {bulk && (
+                <li className="mtg-bulk-bar" role="note">
+                  <span>
+                    {picked.size === 0
+                      ? t('meetings.bulkHint')
+                      : t('meetings.bulkSelected', { count: picked.size })}
+                  </span>
+                </li>
+              )}
+              {transcript.segments.map((segment) => (
+                <li
+                  key={segment.segmentId}
+                  data-segment-id={segment.segmentId}
+                  aria-current={segment.segmentId === activeSegmentId ? 'true' : undefined}
+                  className={`mtg-segment-row${bulk ? ' is-bulk' : ''}${
+                    segment.segmentId === activeSegmentId ? ' is-active' : ''
+                  }`}
                 >
-                  <button
-                    type="button"
-                    className="mtg-stamp mtg-stamp-button"
-                    onClick={() => void control('seek', segment.startMs)}
-                    title={t('meetings.seekHere')}
-                  >
-                    {formatStamp(segment.startMs)}
-                  </button>
-                  <span className="mtg-segment-text">{segment.text}</span>
-                </div>
-                {bulk ? (
-                  <label className="mtg-pick">
-                    <input
-                      type="checkbox"
-                      checked={picked.has(segment.segmentId)}
-                      onChange={() =>
-                        setPicked((previous) => {
-                          const next = new Set(previous)
-                          if (next.has(segment.segmentId)) next.delete(segment.segmentId)
-                          else next.add(segment.segmentId)
-                          return next
-                        })
+                  {/* Not a button: text has to be selectable with a drag, and
+                      browsers do not let you select inside a button. Seeking is
+                      the timestamp's job. */}
+                  <div
+                    className="mtg-segment"
+                    onMouseUp={(event) => {
+                      // A selection inside this line offers to delete it: the text
+                      // goes, and the stretch of audio it covered is silenced.
+                      const selection = window.getSelection()
+                      const picked = selection?.toString().trim() ?? ''
+                      if (!picked || !selection || selection.rangeCount === 0) {
+                        setSelectionMenu(null)
+                        return
                       }
-                      aria-label={t('meetings.pickLine')}
-                    />
-                  </label>
-                ) : (
-                  <button
-                    type="button"
-                    className="mtg-row-delete"
-                    onClick={() =>
-                      setPendingDelete({ kind: 'line', segmentId: segment.segmentId, text: segment.text })
-                    }
-                    aria-label={t('meetings.deleteLine')}
-                    title={t('meetings.deleteLine')}
+                      const row = event.currentTarget.querySelector('.mtg-segment-text')
+                      if (!row || !selection.anchorNode || !row.contains(selection.anchorNode)) return
+                      // Reading with the mouse in hand outranks the audio's place.
+                      following.current = false
+                      setSelectionMenu({
+                        segmentId: segment.segmentId,
+                        text: segment.text,
+                        removed: picked,
+                        x: event.clientX,
+                        y: event.clientY,
+                      })
+                    }}
                   >
-                    <Icon name="trash" size={13} />
-                  </button>
-                )}
-              </li>
-            ))}
-          </ol>
+                    <button
+                      type="button"
+                      className="mtg-stamp mtg-stamp-button"
+                      onClick={() => {
+                        following.current = true
+                        void control('seek', segment.startMs)
+                      }}
+                      title={t('meetings.seekHere')}
+                    >
+                      {formatStamp(segment.startMs)}
+                    </button>
+                    <span className="mtg-segment-text">{segment.text}</span>
+                  </div>
+                  {bulk ? (
+                    <label className="mtg-pick">
+                      <input
+                        type="checkbox"
+                        checked={picked.has(segment.segmentId)}
+                        onChange={() =>
+                          setPicked((previous) => {
+                            const next = new Set(previous)
+                            if (next.has(segment.segmentId)) next.delete(segment.segmentId)
+                            else next.add(segment.segmentId)
+                            return next
+                          })
+                        }
+                        aria-label={t('meetings.pickLine')}
+                      />
+                    </label>
+                  ) : (
+                    <button
+                      type="button"
+                      className="mtg-row-delete"
+                      onClick={() =>
+                        setPendingDelete({ kind: 'line', segmentId: segment.segmentId, text: segment.text })
+                      }
+                      aria-label={t('meetings.deleteLine')}
+                      title={t('meetings.deleteLine')}
+                    >
+                      <Icon name="trash" size={13} />
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ol>
+          ) : (
+            // A published version can hold no lines at all — a pass over silence,
+            // an empty take. The card closes up and says so in one quiet line
+            // instead of a toolbar over blank space.
+            <p className="mtg-transcript-empty">{t('meetings.noTranscriptLines')}</p>
+          )
         ) : job && isJobActive(job) ? (
           // An import lands here with the job already queued. A blank "no
           // transcript yet" while a minute-long pass runs reads as idle; this
