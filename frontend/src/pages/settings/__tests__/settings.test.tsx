@@ -48,7 +48,7 @@ describe('settings sections', () => {
     expect(screen.getByTestId('theme-status')).toBeInTheDocument()
     // One language control only: the general pane's select is the real one.
     expect(screen.getAllByLabelText('界面语言')).toHaveLength(1)
-    expect(screen.getByTestId('settings-notifications-empty')).toHaveTextContent('通知通道尚未接入（G1）')
+    expect(screen.getByTestId('settings-notifications-empty')).toHaveTextContent('通知通道尚未接入，这里不会显示任何已启用的通知。')
     expect(screen.getByLabelText('本地工作区名称')).toBeDisabled()
     expect(screen.queryByTestId('settings-provider-row')).toBeNull()
     // Time follows the machine; a second clock to configure was only a place

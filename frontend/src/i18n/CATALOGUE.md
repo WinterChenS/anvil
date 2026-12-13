@@ -41,10 +41,10 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `topbar.notice.help` | 帮助将在后续任务接入 | Help will be connected in a later task |
 | `topbar.runtime.notConnected` | 运行时未接入 | Runtime not connected |
 | `document.titleFormat` | {title} · Anvil | {title} · Anvil |
-| `placeholder.badge` | R0-01 · shell | R0-01 · shell |
-| `placeholder.description` | 共用壳已锁定 {path} 路由。页面正文由 {task} 按原型 {source} 实现，R0-01 只交付壳层。 | The shared shell owns the {path} route. The page body will be implemented by {task} from prototype {source}; R0-01 only delivers the shell. |
+| `placeholder.badge` | 共用壳 | Shared shell |
+| `placeholder.description` | 共用壳已锁定 {path} 路由。这个地址还没有页面内容；侧栏、顶栏、滚动容器与焦点仍然可用。 | The shared shell owns the {path} route. There is no page content here yet; the sidebar, topbar, scroll container and focus still work. |
 | `placeholder.card.title` | 路由占位 | Route placeholder |
-| `placeholder.card.sub` | {task} 实现页面内容 | {task} implements the page content |
+| `placeholder.card.sub` | 页面内容尚未实现 | Page content is not implemented yet |
 | `placeholder.body` | 当前地址 {path} 已由共用壳承载；侧栏、顶栏、滚动容器、焦点与导航行为可用。 | The shared shell hosts {path}; sidebar, topbar, scroll container, focus and navigation are available. |
 | `placeholder.note` | 业务内容、弹窗与数据状态不在本任务范围。 | Business content, dialogs and data states are outside this task. |
 | `placeholder.fallback` | 未找到路由 {path} | Unknown route {path} |
@@ -73,7 +73,7 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `workbench.greeting.morning` | 早上好 | Good morning |
 | `workbench.greeting.afternoon` | 下午好 | Good afternoon |
 | `workbench.greeting.evening` | 晚上好 | Good evening |
-| `workbench.subtitle.empty` | 尚未接入运行时；完成 G1/G2 后会显示真实会话、任务与产出。 | Runtime not connected; real chats, schedules and artifacts arrive with G1/G2. |
+| `workbench.subtitle.empty` | 尚未接入运行时；接上后会显示真实会话、任务与产出。 | Runtime not connected; real chats, schedules and artifacts appear once it is connected. |
 | `workbench.subtitle.sample` | 4 个会话仍在进行，2 个定时任务将在今天运行。上次离开时，「API 迁移评估」正在等待你确认一条写文件操作。 | 4 chats are active and 2 schedules run today. The API migration review was waiting for a file-write approval. |
 | `workbench.action.configureAgent` | 配置 Agent | Configure agent |
 | `workbench.action.newChat` | 新建对话 | New chat |
@@ -81,7 +81,7 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `workbench.action.continue` | 继续 | Continue |
 | `workbench.action.manage` | 管理 | Manage |
 | `workbench.action.all` | 全部 | All |
-| `workbench.action.unavailable` | 未接入（G1/G2） | Not connected (G1/G2) |
+| `workbench.action.unavailable` | 未接入 | Not connected |
 | `workbench.action.sampleNotice` | 样例模式：业务操作未接入，不会产生真实结果。 | Sample mode: business actions are not connected and produce no real result. |
 | `workbench.sampleBanner` | 原型样例数据 · 仅用于设计对照，不是真实状态 | Prototype sample data · design comparison only, not real state |
 | `workbench.stats.title` | 概览 | Overview |
@@ -419,7 +419,7 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `agents.emptyDetail` | 尚未接入 Agent 详情 | No agent details connected yet |
 | `agents.emptyDetailBody` | 接入运行时并选择 Agent 后，可在这里查看配置。 | Connect a runtime and select an agent to inspect its configuration. |
 | `agents.sampleBanner` | 原型样例数据 · 仅用于设计对照，不是真实状态 | Prototype sample data · design reference only, not a real state |
-| `agents.action.unavailable` | 未接入（G1） | Not connected (G1) |
+| `agents.action.unavailable` | 未接入 | Not connected |
 | `agents.notice.save` | 样例模式：保存未接入。 | Sample mode: save is not connected. |
 | `agents.notice.chat` | 样例模式：发起对话未接入。 | Sample mode: starting a chat is not connected. |
 | `agents.notice.create` | 样例模式：创建未接入。 | Sample mode: creation is not connected. |
@@ -589,7 +589,7 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `skills.status.draft` | 草稿 | Draft |
 | `skills.status.unsaved` | 未保存 | Unsaved |
 | `skills.status.needsTest` | 待测试 | Needs test |
-| `skills.action.unavailable` | 未接入（G1） | Not connected (G1) |
+| `skills.action.unavailable` | 未接入 | Not connected |
 | `skills.notice.save` | 样例模式：保存未接入。 | Sample mode: save is not connected. |
 | `skills.notice.enable` | 样例模式：启用未接入。 | Sample mode: enabling is not connected. |
 | `skills.notice.disable` | 样例模式：停用未接入。 | Sample mode: disabling is not connected. |
@@ -706,7 +706,7 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `mcp.reconnect` | 重连全部 | Reconnect all |
 | `mcp.add` | 添加服务 | Add server |
 | `mcp.sampleBanner` | 原型样例数据 · 仅用于设计对照，不是真实状态 | Prototype sample data · design reference only, not a real state |
-| `mcp.action.unavailable` | 未接入（G1） | Not connected (G1) |
+| `mcp.action.unavailable` | 未接入 | Not connected |
 | `mcp.stats.connected` | 已连接服务 | Connected servers |
 | `mcp.stats.connectedSub` | 1 个未连接 | 1 disconnected |
 | `mcp.stats.tools` | 暴露工具 | Exposed tools |

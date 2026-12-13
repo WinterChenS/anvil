@@ -5,6 +5,13 @@ import { CATALOGUES, MESSAGE_KEYS, formatMessage, translate } from '../catalogue
 
 const srcRoot = resolve(process.cwd(), 'src')
 
+/**
+ * Stage and task codes (`G1`, `R0-04`, `MT-02`, `F07`, `U03`) are internal
+ * bookkeeping. Every value here reaches a person — a button title, a field
+ * placeholder, an empty state — so no value may contain one.
+ */
+const STAGE_CODE = /(^|[^\p{L}\p{N}])(G\d+|R\d+(-\d+)?|MT-\d+|F\d{2}|U\d{2})(?![A-Za-z0-9])/u
+
 function filesUnder(dir: string): string[] {
   const out: string[] = []
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -25,6 +32,24 @@ describe('i18n catalogue', () => {
     const en = Object.keys(CATALOGUES['en-US']).sort()
     expect(en).toEqual(zh)
     expect(new Set(MESSAGE_KEYS).size).toBe(MESSAGE_KEYS.length)
+  })
+
+  it('keeps stage and task codes out of every user-facing string', () => {
+    for (const [language, catalogue] of Object.entries(CATALOGUES)) {
+      for (const [key, value] of Object.entries(catalogue)) {
+        expect(value, `${language} ${key}`).not.toMatch(STAGE_CODE)
+      }
+    }
+  })
+
+  it('says only that a module is not connected, never why, in its disabled copy', () => {
+    // The header buttons of these modules are disabled until the feature
+    // exists; their `title` is the whole explanation a reader gets.
+    for (const module of ['agents', 'skills', 'mcp', 'connectors', 'schedules', 'library', 'settings']) {
+      const key = `${module}.action.unavailable`
+      expect(CATALOGUES['zh-CN'][key as never], key).toBe('未接入')
+      expect(CATALOGUES['en-US'][key as never], key).toBe('Not connected')
+    }
   })
 
   it('throws instead of silently returning a key when a message is missing', () => {

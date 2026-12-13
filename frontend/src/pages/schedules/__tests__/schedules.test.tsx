@@ -33,7 +33,9 @@ describe('schedules normal entry', () => {
     expect(screen.getByTestId('schedule-stat-success')).toHaveTextContent('—')
     expect(screen.getByTestId('schedule-stat-duration')).toHaveTextContent('—')
     expect(screen.getByTestId('schedule-empty')).toHaveTextContent('尚未接入定时任务')
-    expect(screen.getByTestId('schedule-detail-empty')).toHaveTextContent('尚未接入定时任务')
+    // The right-hand panel is the run record, so it says nothing about
+    // whether schedules exist at all (see the copy test in schedulesLive).
+    expect(screen.getByTestId('schedule-detail-empty')).toHaveTextContent('还没有运行记录')
     expect(screen.getByRole('button', { name: '全部暂停' })).toBeDisabled()
     expect(screen.getByRole('button', { name: '新建任务' })).toBeDisabled()
     expect(screen.queryByTestId('schedule-row')).toBeNull()

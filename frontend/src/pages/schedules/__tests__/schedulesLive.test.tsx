@@ -102,6 +102,45 @@ function renderSchedules() {
   )
 }
 
+/** A profile that has never had a schedule: no tasks, no runs, no trend. */
+const emptyView: ScheduleView = {
+  schedules: [],
+  runs: [],
+  stats: {
+    total: 0,
+    enabled: 0,
+    running: 0,
+    todayRuns: 0,
+    weekRuns: 0,
+    weekFailed: 0,
+    successRate: null,
+    avgDurationMs: null,
+    nextRunAt: null,
+  },
+  trend: [],
+}
+
+/** A task that exists but has not fired yet: runs empty, last status empty. */
+const neverRunView: ScheduleView = {
+  schedules: [{ ...view.schedules[0], lastRunAt: '', lastStatus: '', lastDurationMs: 0 }],
+  runs: [],
+  stats: {
+    total: 1,
+    enabled: 1,
+    running: 0,
+    todayRuns: 0,
+    weekRuns: 0,
+    weekFailed: 0,
+    successRate: null,
+    avgDurationMs: null,
+    nextRunAt: '2026-11-24T01:00:00Z',
+  },
+  trend: [
+    { date: '2026-11-20', runs: 0, failed: 0 },
+    { date: '2026-11-21', runs: 0, failed: 0 },
+  ],
+}
+
 beforeEach(() => {
   window.localStorage.clear()
   document.documentElement.lang = 'zh-CN'
@@ -187,5 +226,56 @@ describe('live schedule rows', () => {  it('keeps a long task name in its own co
     expect(await screen.findByText('正在读取运行记录…')).toBeInTheDocument()
     finish(view)
     await waitFor(() => expect(screen.getAllByTestId('schedule-row')).toHaveLength(1))
+  })
+})
+
+describe('empty schedules copy', () => {
+  it('gives the three cards three different messages', async () => {
+    installHost(async () => emptyView)
+    renderSchedules()
+    await waitFor(() => expect(screen.getByTestId('schedule-empty')).toBeInTheDocument())
+
+    const list = screen.getByTestId('schedule-empty')
+    const detail = screen.getByTestId('schedule-detail-empty')
+    const trend = screen.getByTestId('schedule-trend')
+
+    expect(list).toHaveTextContent('尚未接入定时任务')
+    expect(detail).toHaveTextContent('还没有运行记录')
+    expect(detail).toHaveTextContent('任务第一次跑完后，这里会显示每次的计划、执行与结果。')
+    // The run panel explains runs; whether any schedule exists at all is the
+    // list card's story, and it keeps the invitation to create the first one.
+    expect(detail).not.toHaveTextContent('尚未接入定时任务')
+    expect(trend).toHaveTextContent('尚无运行记录。')
+
+    const headlines = [
+      within(list).getByText('尚未接入定时任务').textContent,
+      within(detail).getByText('还没有运行记录').textContent,
+      within(trend).getByText('尚无运行记录。').textContent,
+    ]
+    expect(new Set(headlines).size).toBe(3)
+  })
+
+  it('pairs every one of those sentences in English', async () => {
+    window.localStorage.setItem('anvil.language', 'en-US')
+    installHost(async () => emptyView)
+    renderSchedules()
+    await waitFor(() => expect(document.documentElement.lang).toBe('en-US'))
+    expect(screen.getByTestId('schedule-empty')).toHaveTextContent('No schedules connected yet')
+    expect(screen.getByTestId('schedule-detail-empty')).toHaveTextContent('No runs yet')
+    expect(screen.getByTestId('schedule-detail-empty')).toHaveTextContent(
+      "Once a task runs for the first time, each run's plan, execution and result show up here.",
+    )
+    expect(screen.getByTestId('schedule-trend')).toHaveTextContent('No runs recorded yet.')
+  })
+
+  it('reads a task that has never run as a task without runs', async () => {
+    installHost(async () => neverRunView)
+    renderSchedules()
+    await waitFor(() => expect(screen.getAllByTestId('schedule-row')).toHaveLength(1))
+    // A task exists, so the panel describes it; only its run list is empty.
+    expect(screen.queryByTestId('schedule-detail-empty')).toBeNull()
+    const runs = within(screen.getByTestId('schedule-detail')).getByTestId('schedule-runs')
+    expect(runs).toHaveTextContent('还没有运行记录')
+    expect(screen.getByTestId('schedule-trend')).toHaveTextContent('尚无运行记录。')
   })
 })
