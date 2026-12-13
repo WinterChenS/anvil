@@ -83,6 +83,17 @@
   color: var(--border-strong);
 }
 
+/* The conversation's project, when it has one: the only second line the header
+   shows in live mode. */
+.chat-subline-project {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .chat-head-actions {
   display: flex;
   align-items: center;
@@ -1363,11 +1374,26 @@ button.chat-badge:hover {
   word-break: break-word;
 }
 
-/* A conversation that does not exist yet: no transcript, so the field moves to
-   the middle and the workspace chip it will run in sits right above it. */
+/* A conversation that does not exist yet: no transcript, so the heading, the
+   field and the one line under it move into the middle together and the
+   workspace chip it will run in sits right above them. */
 .chat-thread-col.is-blank {
   justify-content: center;
-  padding-bottom: 5vh;
+  /* The group's centre lands a little above the optical middle (≈44% of the
+     available height): the padding is part of the group, so half of it — 6%
+     here — is what moves the field up. This is the one place the welcome state
+     is positioned; nothing in the markup guesses at a height. */
+  padding-bottom: 12vh;
+}
+
+/* A short window has no room to centre a group in: it would push the field up
+   into the header. Under 660px of height the group sits at the bottom, where
+   the field is on every other page. */
+@media (max-height: 660px) {
+  .chat-thread-col.is-blank {
+    justify-content: flex-end;
+    padding-bottom: 0;
+  }
 }
 
 /* There is nothing to scroll, and an empty scroll area would still take the
@@ -1378,6 +1404,65 @@ button.chat-badge:hover {
 
 .chat-thread-col.is-blank .chat-composer-wrap {
   padding-top: 0;
+}
+
+/* The welcome heading is part of the group the field sits in: it lines up with
+   the composer's own 760px column rather than the window's edges. */
+.chat-welcome-head {
+  width: 100%;
+  max-width: calc(760px + 2 * var(--space-12));
+  margin: 0 auto;
+  padding: 0 var(--space-12);
+  box-sizing: border-box;
+}
+
+.chat-welcome-title {
+  margin: 0 0 var(--space-6);
+  padding: 0 var(--space-1);
+  color: var(--fg);
+  font-family: var(--font-display);
+  font-size: var(--text-2xl);
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+}
+
+/* The one line about the environment, under the field it belongs to. While the
+   page is not ready this, and the action at its end, are all there is to read
+   there: no panel repeats it in the transcript. */
+.chat-ready-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  max-width: 760px;
+  margin: var(--space-3) auto 0;
+  padding: 0 var(--space-1);
+  color: var(--muted);
+  font-size: var(--text-xs-plus);
+  line-height: 1.5;
+}
+.chat-ready-hint.is-failed,
+.chat-ready-hint.is-noRuntime {
+  color: var(--warn);
+}
+.chat-ready-text {
+  min-width: 0;
+}
+.chat-ready-action {
+  flex: none;
+}
+.chat-ready-details {
+  flex-basis: 100%;
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+.chat-ready-details summary {
+  cursor: pointer;
+}
+.chat-ready-details p {
+  margin: var(--space-2) 0 0;
+  overflow-wrap: anywhere;
 }
 
 /* queued messages: one card per message, stacked above the composer */

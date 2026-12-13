@@ -18,6 +18,7 @@ import {
   useChatSession,
   withStoredAnswer,
   type AgentChoice,
+  type ChatStatus,
   type ModelChoice,
   type TurnFailure,
   type TurnPart,
@@ -34,6 +35,7 @@ import {
   installPiSubagent,
   piSubagentStatus,
   type CatalogSkill,
+  type CatalogStatus,
   type PiSubagentStatus,
 } from '../../catalog/client'
 import ChatDialogs, { type ChatDialogKind, type ExportRequest } from './ChatDialogs'
@@ -167,7 +169,8 @@ interface LiveComposer {
   /** Saved runtime+model bindings; the first entry is the derived default. */
   agents: AgentChoice[]
   onModel: (choice: ModelChoice) => void
-  onSend: (text: string, context: ContextRef[]) => void
+  /** Resolves `true` once the host accepted the turn; a refusal keeps the draft. */
+  onSend: (text: string, context: ContextRef[]) => Promise<boolean>
   /** Queue a message for the turn that is already running. */
   onQueue: (text: string, context: ContextRef[]) => void
   onStop: () => void
@@ -210,6 +213,127 @@ function storedThinking(): ThinkingLevel {
 /** `runtime::model` is unique even when two runtimes publish the same id. */
 function modelKey(choice: ModelChoice): string {
   return `${choice.runtimeId}::${choice.modelId}`
+}
+
+/**
+ * What still stands between this page and the first message.
+ *
+ * One conclusion, derived only from reads the page already makes: the session
+ * boot (`status`), the model list the composer sends with, and the catalog
+ * snapshot the model picker already loads. The welcome heading, the line under
+ * the field and the one action they offer all read this value, so the page can
+ * no longer say 「未启用模型」 in the panel, 「接入运行时」 in the field and
+ * 「打开设置」 in a third place at the same time.
+ */
+export type ChatReadiness = 'ready' | 'checking' | 'failed' | 'noRuntime' | 'noModel'
+
+/** The one line each not-ready state prints under the field. */
+const READINESS_LABEL: Record<Exclude<ChatReadiness, 'ready'>, MessageKey> = {
+  checking: 'chat.ready.checking',
+  failed: 'chat.ready.failed',
+  noRuntime: 'chat.ready.noRuntime',
+  noModel: 'chat.ready.noModel',
+}
+
+export interface ChatReadinessInput {
+  /** The session boot: `loading` until the ledger answers. */
+  status: ChatStatus
+  /** Usable (installed, authenticated or not) runtimes in the last scan. */
+  runtimes: number
+  /** Models the composer may actually send with. */
+  models: number
+  /** Discovery has not finished, so an empty runtime list means "not read yet". */
+  scanning: boolean
+  /** A manual model sync is in flight. */
+  syncing: boolean
+  /** The catalog read that supplied `runtimes`. */
+  catalogStatus: CatalogStatus
+}
+
+export function chatReadiness(input: ChatReadinessInput): ChatReadiness {
+  // Without a host there is nothing to ask: reporting "no runtime" would claim
+  // a scan that never ran, so this is a failed check, not a missing install.
+  if (input.status === 'unavailable') return 'failed'
+  if (input.status === 'loading') return 'checking'
+  if (input.status === 'error') return 'failed'
+  // A model is the only thing a send needs: once one is on screen the page is
+  // ready, whatever a background scan is still doing.
+  if (input.models > 0) return 'ready'
+  if (input.syncing) return 'checking'
+  // `idle`/`loading` mean "nothing read yet" — never "nothing installed".
+  if (input.catalogStatus === 'idle' || input.catalogStatus === 'loading') return 'checking'
+  if (input.scanning) return 'checking'
+  if (input.catalogStatus !== 'ready') return 'failed'
+  // The scan finished with a usable runtime but no model turned on is a
+  // configuration step in 设置 → 模型; no usable runtime at all is a broken or
+  // absent install, and it is fixed in 设置 → 运行时.
+  return input.runtimes > 0 ? 'noModel' : 'noRuntime'
+}
+
+/**
+ * The composer draft, kept per conversation so a round trip through 设置 does
+ * not throw away what the reader wrote.
+ *
+ * Keyed by conversation (and `new` for the page that has none), so a file
+ * attached in one chat can never reappear above the field of another.
+ */
+const DRAFT_KEY = 'anvil.chat.draft'
+
+interface DraftSnapshot {
+  text: string
+  attachments: Attachment[]
+}
+
+function draftStoreKey(draftKey: string): string {
+  return `${DRAFT_KEY}.${draftKey}`
+}
+
+function readDraft(draftKey: string): DraftSnapshot | null {
+  try {
+    const raw = window.localStorage.getItem(draftStoreKey(draftKey))
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<DraftSnapshot>
+    if (typeof parsed.text !== 'string') return null
+    return { text: parsed.text, attachments: Array.isArray(parsed.attachments) ? parsed.attachments : [] }
+  } catch {
+    // A corrupt row is the same as no row: the field still works.
+    return null
+  }
+}
+
+function writeDraft(draftKey: string, snapshot: DraftSnapshot): void {
+  try {
+    const key = draftStoreKey(draftKey)
+    if (!snapshot.text && snapshot.attachments.length === 0) window.localStorage.removeItem(key)
+    else window.localStorage.setItem(key, JSON.stringify(snapshot))
+  } catch {
+    // Best effort, like every other preference.
+  }
+}
+
+/**
+ * Set when the reader leaves the page for 设置, so the return trip puts the
+ * caret back in the field they were writing in instead of on the sidebar.
+ * `sessionStorage`: the intent belongs to this window, not to the next launch.
+ */
+const COMPOSER_FOCUS_KEY = 'anvil.chat.focusComposer'
+
+function markComposerFocusOnReturn(): void {
+  try {
+    window.sessionStorage.setItem(COMPOSER_FOCUS_KEY, '1')
+  } catch {
+    // Without storage the composer still works; it just does not take focus.
+  }
+}
+
+function takeComposerFocusOnReturn(): boolean {
+  try {
+    const hit = window.sessionStorage.getItem(COMPOSER_FOCUS_KEY) === '1'
+    if (hit) window.sessionStorage.removeItem(COMPOSER_FOCUS_KEY)
+    return hit
+  } catch {
+    return false
+  }
 }
 
 /** A byte count as the reader thinks of it. */
@@ -1126,14 +1250,52 @@ export default function ChatPage() {
 
   // Live mode is the real desktop path: the ledger holds the conversation.
   // Sample mode keeps the prototype data and every control inert.
-  // The composer waits for the model list: a chat with no model can only fail.
-  const liveReady = !sample && live.status === 'ready' && live.models.length > 0
   const liveSession = live.current?.session ?? null
+  // One conclusion for the whole page. The catalog is the same read the model
+  // picker uses; `usableRuntimeIds` keeps the runtimes whose models the
+  // composer is allowed to offer, so a damaged install reads as "no runtime"
+  // instead of "no model" — the two settings sections that fix them differ.
+  const readiness: ChatReadiness = sample
+    ? 'ready'
+    : chatReadiness({
+        status: live.status,
+        runtimes:
+          catalog.snapshot?.runtimes.filter(
+            (runtime) => runtime.status === 'available' || runtime.status === 'unauthenticated',
+          ).length ?? 0,
+        models: live.models.length,
+        scanning: catalog.snapshot?.scanning === true,
+        syncing: live.syncing,
+        catalogStatus: catalog.status,
+      })
+  const liveReady = readiness === 'ready'
+  // The host answered and can hold a draft, even when no model is enabled yet:
+  // the field must not be a dead end just because the picker is empty.
+  const composerLive = !sample && live.status === 'ready'
+  // Why the check did not finish, when the host said so. Shown on request, not
+  // printed under the field: the line there says what to do, not what broke.
+  // A window with no host has no error to report — the missing host *is* the
+  // reason, and saying so beats a disclosure that opens onto nothing.
+  const readinessDetail =
+    live.error ??
+    catalog.error ??
+    (readiness === 'failed' ? t('chat.ready.detailNoHost') : null)
   // A conversation that does not exist yet. Nothing has been said, so there is
-  // no transcript to scroll: the page becomes a welcome screen — where it will
-  // run, then the field — instead of a large empty column with a field pinned
-  // to the bottom.
-  const blankPage = liveReady && liveSession === null
+  // no transcript to scroll: the page becomes the welcome group — heading,
+  // field and the one line that says what is missing — instead of a large empty
+  // column with a field pinned to the bottom.
+  //
+  // Deliberately not gated on `liveReady`: a disabled field is still a dead end,
+  // and the draft has to survive the trip to 设置 and back.
+  const blankPage = !sample && liveSession === null
+  // A heading that says "not yet" belongs to a conclusion, not to a check still
+  // running: flipping it on every visit for a frame or two was a flicker, and
+  // the line under the field already says the check is in progress.
+  const notReady = readiness === 'failed' || readiness === 'noRuntime' || readiness === 'noModel'
+  // Which conversation the field's draft belongs to. `new` is a slot of its
+  // own: a draft written before the first message must not appear above the
+  // field of the conversation that message created.
+  const draftKey = sample ? 'sample' : (liveSession?.id ?? 'new')
   // Who is speaking. A session opened with a saved agent answers under that
   // agent's own name and avatar; a session running a plain model answers as
   // Anvil. The session row remembers the agent *slug* it was opened with, so a
@@ -1783,13 +1945,30 @@ export default function ChatPage() {
 
   const sendLive = (text: string, context: ContextRef[]) => {
     // `send` resolves with the failure message (when there is one) instead of
-    // rejecting, so a failed turn never becomes an unhandled rejection.
-    void live.send(text, context).then((failure) => {
+    // rejecting, so a failed turn never becomes an unhandled rejection. The
+    // boolean is what the composer puts a refused sentence back with: a turn
+    // the host never took is not a turn the reader meant to lose.
+    return live.send(text, context).then((failure) => {
       if (failure) setNotice(t('chat.live.failed', { message: failure }))
       // The ledger gained a session and a turn: the sidebar list is stale until
       // it re-reads, and a list that lags a send looks like lost history.
       void history.refresh()
+      return !failure
     })
+  }
+
+  // "Check again" is the one action the failed state offers, so it re-runs both
+  // reads that feed the conclusion: the catalog scan (which re-probes runtimes)
+  // and the model list the composer sends with. `reload` is the cheap re-read of
+  // the snapshot the scan just wrote — no second probe.
+  const recheckEnvironment = () => {
+    void live
+      .syncModels()
+      .then(() => catalog.reload())
+      .catch(() => {
+        // The hint already says the check did not finish; a toast on top of it
+        // would be the second message this task removes.
+      })
   }
 
   const stopLive = () => {
@@ -1915,16 +2094,12 @@ export default function ChatPage() {
         </Link>
         <div className="chat-head-main">
           <h1 className="chat-title">
-            {/* A title only claims a conversation when there is one to name. */}
-            {sample
-              ? sampleChat.title
-              : liveSession
-                ? liveSession.title
-                : live.status === 'ready'
-                  ? t('chat.live.title')
-                  : t('chat.normal.title')}
+            {/* The name of the conversation, once. The page's own label stands
+                in when there is nothing to name, and the welcome heading below
+                carries the rest — the header used to print 「对话」 twice. */}
+            {sample ? sampleChat.title : liveSession ? liveSession.title : t('chat.live.title')}
           </h1>
-          <div className="chat-subline">
+          <div className="chat-subline" data-testid="chat-subline">
             {sample ? (
               <>
                 <span>{sampleChat.agent}</span>
@@ -1935,9 +2110,14 @@ export default function ChatPage() {
                 <span className="sep">/</span>
                 <span className="mono">{t(`chat.composer.permission.${sampleChat.permission}` as MessageKey)}</span>
               </>
-            ) : liveSession ? null : (
-              <span>{live.status === 'unavailable' ? t('chat.normal.subtitle') : t('chat.live.title')}</span>
-            )}
+            ) : liveSession?.projectPath ? (
+              // The second line is for the conversation's project, and only
+              // when it has one: an empty line under the title is noise.
+              <span className="chat-subline-project" title={liveSession.projectPath}>
+                <Icon name="folder" size={11} />
+                {liveSession.projectPath.replace(/[\\/]+$/, '').split(/[\\/]/).pop()}
+              </span>
+            ) : null}
           </div>
         </div>
         <div className="chat-head-actions">
@@ -1970,19 +2150,21 @@ export default function ChatPage() {
           {/* No language switch here: the UI follows the system locale and the
               choice lives in 设置 → 语言. A one-click toggle in the page header
               was easy to hit by accident and made the header look like a demo. */}
-          {/* Exporting needs a real conversation: the prototype still opens the
-              dialog, and the live page writes the file through the host. */}
-          <button
-            type="button"
-            className="chat-iconbtn chat-export"
-            aria-label={t('chat.export')}
-            title={sample || liveSession ? t('chat.export') : t('chat.action.unavailable')}
-            disabled={!sample && !liveSession}
-            onClick={(event) => openDialog('export', event.currentTarget)}
-          >
-            <Icon name="download" size={15} />
-            <span className="chat-export-label">{t('chat.export')}</span>
-          </button>
+          {/* Exporting needs a real conversation, and the control appears with
+              it: a disabled 「导出」 on an empty page was one more thing to read
+              that could not do anything. */}
+          {sample || liveSession ? (
+            <button
+              type="button"
+              className="chat-iconbtn chat-export"
+              aria-label={t('chat.export')}
+              title={t('chat.export')}
+              onClick={(event) => openDialog('export', event.currentTarget)}
+            >
+              <Icon name="download" size={15} />
+              <span className="chat-export-label">{t('chat.export')}</span>
+            </button>
+          ) : null}
           <button
             type="button"
             className={`chat-iconbtn${railOpen ? ' is-on' : ''}`}
@@ -2059,45 +2241,7 @@ export default function ChatPage() {
                   />
                 ))}
               </div>
-            ) : live.status === 'loading' ? (
-              <div className="chat-empty" data-testid="chat-loading" role="status">
-                <span className="chat-empty-icon">
-                  <Icon name="refresh" size={22} />
-                </span>
-                <h2>{t('chat.live.loading')}</h2>
-              </div>
-            ) : live.status === 'error' ? (
-              <div className="chat-empty" data-testid="chat-error" role="alert">
-                <span className="chat-empty-icon">
-                  <Icon name="alert" size={22} />
-                </span>
-                <h2>{t('chat.live.emptyTitle')}</h2>
-                <p>{t('chat.live.error', { message: live.error ?? '' })}</p>
-              </div>
-            ) : live.status === 'ready' && live.models.length === 0 ? (
-              // A ready page with no model is not "connecting": the scan has
-              // finished and nothing is enabled. Saying otherwise leaves the
-              // reader watching a spinner that will never end.
-              <div className="chat-empty" data-testid="chat-connecting" role="status">
-                <span className="chat-empty-icon">
-                  <Icon name="brain" size={22} />
-                </span>
-                <h2>{t('chat.live.noModel')}</h2>
-                {/* Straight to the section that fixes it: landing on the
-                    general page left the user hunting for the model list. */}
-                <Link to="/settings#models" className="chat-btn chat-btn-sm">
-                  {t('chat.live.openSettings')}
-                </Link>
-              </div>
-            ) : live.status === 'unavailable' ? (
-              <div className="chat-empty" data-testid="chat-empty" role="status">
-                <span className="chat-empty-icon">
-                  <Icon name="message" size={22} />
-                </span>
-                <h2>{t('chat.empty.title')}</h2>
-                <p>{t('chat.empty.body')}</p>
-              </div>
-            ) : liveSession ? (
+            ) : blankPage ? null : liveSession ? (
               <div className="chat-thread-inner" data-testid="chat-message-list" aria-label={liveSession.title}>
                 {transcript.map((message) =>
                   message.role === 'user' && wakeOf(message.meta) ? (
@@ -2299,15 +2443,7 @@ export default function ChatPage() {
                     newest question at the top and leaves the answer room. */}
                 <div className="chat-thread-tail" data-testid="chat-thread-tail" ref={tailRef} aria-hidden="true" />
               </div>
-            ) : blankPage ? null : (
-              <div className="chat-empty" data-testid="chat-empty" role="status">
-                <span className="chat-empty-icon">
-                  <Icon name="message" size={22} />
-                </span>
-                <h2>{t('chat.live.emptyTitle')}</h2>
-                <p>{t('chat.live.emptyBody')}</p>
-              </div>
-            )}
+            ) : null}
           </div>
           <ConversationMinimap turns={minimapTurns} containerRef={threadRef} />
           </div>
@@ -2343,10 +2479,25 @@ export default function ChatPage() {
             </div>
           ) : null}
 
+          {blankPage ? (
+            // The heading belongs to the group the field sits in, not to the
+            // header: one title for the page's name, one for the thing the
+            // reader is about to do.
+            <div className="chat-welcome-head" data-testid="chat-welcome">
+              <h2 className="chat-welcome-title" data-testid="chat-welcome-title">
+                {t(notReady ? 'chat.blank.blocked' : 'chat.blank.title')}
+              </h2>
+            </div>
+          ) : null}
+
           <Composer
             sample={sample}
+            readiness={readiness}
+            readinessDetail={readinessDetail}
+            onRecheck={recheckEnvironment}
+            draftKey={draftKey}
             live={
-              liveReady
+              composerLive
                 ? {
                     models: live.models,
                     model: live.model,
@@ -2389,7 +2540,7 @@ export default function ChatPage() {
             workspaceLabel={
               workspace.isDefault ? t('workspace.defaultName') : workspace.name
             }
-            showWorkspace={sample || blankPage}
+            showWorkspace={sample || (blankPage && composerLive)}
             onMention={liveReady ? live.mention : undefined}
             skills={catalog.snapshot?.skills ?? []}
             runtimeId={live.current?.session.runtimeId ?? live.model?.runtimeId ?? ''}
@@ -3421,6 +3572,10 @@ function WorkerReport({ report, at }: { report: WakeReport; at: string }) {
 function Composer({
   sample,
   live,
+  readiness,
+  readinessDetail,
+  onRecheck,
+  draftKey,
   language,
   pickedAgent,
   setPickedAgent,
@@ -3457,6 +3612,14 @@ function Composer({
 }: {
   sample: boolean
   live: LiveComposer | null
+  /** What still stands between this field and a sent message. */
+  readiness: ChatReadiness
+  /** Why the check did not finish, shown under 详情 when there is one. */
+  readinessDetail: string | null
+  /** Re-run the two reads the conclusion is drawn from. */
+  onRecheck: () => void
+  /** Which conversation's draft this field holds; see `DRAFT_KEY`. */
+  draftKey: string
   language: string
   pickedAgent: string
   setPickedAgent: (id: string) => void
@@ -3518,11 +3681,39 @@ function Composer({
   contextAside?: ReactNode
 }) {
   const { t } = useI18n()
+  // The host answered, so the field may hold a draft. Sending is gated
+  // separately (`canSend`): a chat with no model cannot start a turn, but it
+  // can still keep what the reader writes while they go and enable one.
   const enabled = sample || live !== null
+  const canSend = readiness === 'ready'
   // Enter or Ctrl/Cmd+Enter sends — the reader picks in settings. Read here, in
   // the composer, so the setting takes effect in an already-open conversation.
   const [sendShortcut] = useSendShortcut()
-  const [text, setText] = useState(sample ? sampleChat.composerDraft : '')
+  /**
+   * The draft, tagged with the conversation it belongs to.
+   *
+   * The tag is not bookkeeping for its own sake: the key changes while this
+   * field stays mounted — the first send creates a conversation, the sidebar
+   * opens another — and a plain string would show the previous conversation's
+   * paragraph in the new one for a frame, then save it there. Reading the other
+   * slot during the render that switches keeps the field honest without
+   * remounting the textarea (a remount would drop the caret after every first
+   * message, and the DOM node is what `useAutoGrow` measures).
+   */
+  const [draft, setDraft] = useState<{ key: string; text: string }>(() => ({
+    key: draftKey,
+    text: sample ? sampleChat.composerDraft : (readDraft(draftKey)?.text ?? ''),
+  }))
+  const text = draft.key === draftKey ? draft.text : (readDraft(draftKey)?.text ?? '')
+  const setText = (next: SetStateAction<string>) => {
+    setDraft((current) => ({
+      key: draftKey,
+      text:
+        typeof next === 'function'
+          ? next(current.key === draftKey ? current.text : (readDraft(draftKey)?.text ?? ''))
+          : next,
+    }))
+  }
   // One action button serves both jobs. A draft always wins: typing while a
   // turn streams queues the message, and the stop action appears only once the
   // field is empty. That keeps "send" and "stop" from ever competing for the
@@ -3543,7 +3734,48 @@ function Composer({
   const composerPlusRef = useRef<HTMLButtonElement>(null)
   /** Where the caret must land after React rewrites the draft. */
   const caretTarget = useRef<number | null>(null)
+  /** The one action the not-ready line offers, so Enter can hand it focus. */
+  const readyActionRef = useRef<HTMLElement | null>(null)
+  /** Callback ref: the action is an anchor in two states and a button in one. */
+  const bindReadyAction = (node: HTMLElement | null) => {
+    readyActionRef.current = node
+  }
   const imageHover = useImageHoverPreview()
+
+  // Arriving back from 设置 puts the caret back in the field: the reader came
+  // back to finish the sentence, not to hunt for the input. Read once, on mount.
+  useEffect(() => {
+    if (takeComposerFocusOnReturn()) textareaRef.current?.focus()
+  }, [])
+
+  // The draft outlives this page. 设置 → 模型 is a round trip, and the paragraph
+  // the reader wrote before it must still be in the field when they come back.
+  // One slot per conversation, so a file attached in one chat can never
+  // reappear above the field of another.
+  //
+  // The first pass after the key changes writes nothing: the chips still belong
+  // to the conversation the reader just left for one commit, and saving them
+  // here would copy them into the new slot before the effect below reads that
+  // slot's own value.
+  const writtenFor = useRef<string | null>(null)
+  useEffect(() => {
+    if (sample) return
+    if (writtenFor.current !== draftKey) {
+      writtenFor.current = draftKey
+      return
+    }
+    writeDraft(draftKey, { text, attachments })
+  }, [sample, draftKey, text, attachments])
+
+  // Attachments live on the page (a queued message and a meeting handoff fill
+  // them too), so the chips follow the conversation here: opening another one
+  // starts from that conversation's chips, not from the ones on screen.
+  const chipsFor = useRef(draftKey)
+  useEffect(() => {
+    if (sample || chipsFor.current === draftKey) return
+    chipsFor.current = draftKey
+    setAttachments(readDraft(draftKey)?.attachments ?? [])
+  }, [sample, draftKey, setAttachments])
 
   // The "+" drawer is a popover: pressing anywhere outside it (or on the button
   // that opened it) dismisses it. Both pointerdown and mousedown are watched in
@@ -3718,23 +3950,46 @@ function Composer({
       onNotice(t('chat.notice.send'))
       return
     }
+    // Nothing leaves this page until the environment is ready. The words stay
+    // exactly where they are — the reader pressed send, so the caret goes to
+    // the one action that unblocks them instead of throwing the draft away.
+    if (!canSend) {
+      onNotice(t('chat.notice.notReady'))
+      readyActionRef.current?.focus()
+      return
+    }
     if (!live || !text.trim()) return
+    const sent = text
+    // The chips were the turn's context, and that turn is being handed to the
+    // host: leaving them above an empty field reads as "these will go with the
+    // next message too", which is not what happened. The transcript keeps the
+    // record (each user message prints its own chips) and the rail lists them.
+    const sentAttachments = attachments
+    // Emptying the field is what forgets the saved draft: the write-back below
+    // stores an empty slot as "no draft". It happens on this commit, not when
+    // the host answers, so nothing that lands later — an accepted turn, a slow
+    // one, a refusal — can reach back into the slot the reader is already
+    // filling again.
+    setText('')
+    setAttachments([])
+    caretTarget.current = 0
+    closeMentions()
     // A turn that is still streaming does not refuse the message: it goes to
     // the queue above the field, where the reader can send it into the live
     // run, edit it, or withdraw it before it is ever sent.
     if (live.running) {
-      live.onQueue(text, refs(text))
-    } else {
-      live.onSend(text, refs(text))
+      live.onQueue(sent, refs(sent))
+      return
     }
-    setText('')
-    // The chips were the turn's context, and that turn has been handed to the
-    // host: leaving them above an empty field reads as "these will go with the
-    // next message too", which is not what happened. The transcript keeps the
-    // record (each user message prints its own chips) and the rail lists them.
-    setAttachments([])
-    caretTarget.current = 0
-    closeMentions()
+    void live
+      .onSend(sent, refs(sent))
+      .catch(() => false)
+      .then((accepted) => {
+        // A refusal is not a reason to lose the sentence: it goes back into the
+        // saved draft, never into a field the reader may already be using.
+        if (accepted || readDraft(draftKey)) return
+        writeDraft(draftKey, { text: sent, attachments: sentAttachments })
+      })
   }
 
   // `@` at the end of the draft opens the picker; everything after it is the
@@ -4185,8 +4440,7 @@ function Composer({
             data-testid="chat-composer"
             rows={2}
             value={shown}
-            disabled={!enabled}
-            placeholder={enabled ? t('chat.composer.placeholder') : t('chat.composer.normalPlaceholder')}
+            placeholder={canSend ? t('chat.composer.placeholder') : t('chat.composer.draftPlaceholder')}
             aria-label={t('chat.composer.placeholder')}
             aria-expanded={mentionOpen}
             aria-controls={mentionOpen ? 'chat-mention-list' : undefined}
@@ -4196,7 +4450,6 @@ function Composer({
                 : undefined
             }
             onChange={(event) => {
-              if (!enabled) return
               const value = event.target.value
               if (!sample) {
                 // A chip must not be renameable: an edit that lands inside
@@ -4481,36 +4734,88 @@ function Composer({
           />
           {contextAside}
           <div className="chat-composer-actions">
-            <button
-              type={stopMode ? 'button' : 'submit'}
-              className="chat-send"
-              data-testid="chat-send"
-              data-mode={stopMode ? 'stop' : 'send'}
-              aria-label={t(stopMode ? 'chat.composer.stop' : 'chat.composer.send')}
-              title={
-                stopMode
-                  ? t('chat.composer.stop')
-                  : liveRunning
-                    ? t(
-                        sendShortcut === 'enter'
-                          ? 'chat.composer.queueTip.enter'
-                          : 'chat.composer.queueTip.ctrlEnter',
-                      )
-                    : t(
-                        sendShortcut === 'enter'
-                          ? 'chat.composer.sendTip.enter'
-                          : 'chat.composer.sendTip.ctrlEnter',
-                      )
-              }
-              disabled={stopMode ? !live?.running : !enabled || !hasDraft}
-              onClick={stopMode ? () => live?.onStop() : undefined}
-            >
-              <Icon name={stopMode ? 'pause' : 'send'} size={13} />
-              <span>{t(stopMode ? 'chat.composer.stop' : 'chat.composer.send')}</span>
-            </button>
+            {/* One prominent action at a time: while the environment is not
+                ready the line under the field carries it, so a send button that
+                cannot send is not printed at all. */}
+            {canSend || stopMode ? (
+              <button
+                type={stopMode ? 'button' : 'submit'}
+                className="chat-send"
+                data-testid="chat-send"
+                data-mode={stopMode ? 'stop' : 'send'}
+                aria-label={t(stopMode ? 'chat.composer.stop' : 'chat.composer.send')}
+                title={
+                  stopMode
+                    ? t('chat.composer.stop')
+                    : liveRunning
+                      ? t(
+                          sendShortcut === 'enter'
+                            ? 'chat.composer.queueTip.enter'
+                            : 'chat.composer.queueTip.ctrlEnter',
+                        )
+                      : t(
+                          sendShortcut === 'enter'
+                            ? 'chat.composer.sendTip.enter'
+                            : 'chat.composer.sendTip.ctrlEnter',
+                        )
+                }
+                disabled={stopMode ? !live?.running : !hasDraft}
+                onClick={stopMode ? () => live?.onStop() : undefined}
+              >
+                <Icon name={stopMode ? 'pause' : 'send'} size={13} />
+                <span>{t(stopMode ? 'chat.composer.stop' : 'chat.composer.send')}</span>
+              </button>
+            ) : null}
           </div>
         </div>
       </form>
+      {/* The one line about the environment, under the field it belongs to.
+          Never two: this replaces the panels that used to repeat the same
+          conclusion in the transcript while the field said something else. */}
+      {readiness === 'ready' ? null : (
+        <div
+          className={`chat-ready-hint is-${readiness}`}
+          data-testid="chat-ready-hint"
+          data-state={readiness}
+          role="status"
+          aria-live="polite"
+        >
+          <Icon
+            name={readiness === 'checking' ? 'refresh' : readiness === 'failed' ? 'alert' : 'brain'}
+            size={12}
+          />
+          <span className="chat-ready-text">{t(READINESS_LABEL[readiness])}</span>
+          {readiness === 'checking' ? null : readiness === 'failed' ? (
+            <button
+              type="button"
+              className="chat-btn chat-btn-sm chat-ready-action"
+              data-testid="chat-ready-recheck"
+              ref={bindReadyAction}
+              onClick={onRecheck}
+            >
+              {t('chat.ready.recheck')}
+            </button>
+          ) : (
+            <Link
+              className="chat-btn chat-btn-sm chat-ready-action"
+              data-testid="chat-ready-action"
+              ref={bindReadyAction}
+              to={readiness === 'noRuntime' ? '/settings#runtime' : '/settings#models'}
+              // The trip is why the draft is kept; the return puts the caret back
+              // in the field, which is what "返回后重查并恢复光标" asks for.
+              onClick={markComposerFocusOnReturn}
+            >
+              {t(readiness === 'noRuntime' ? 'chat.ready.setupRuntime' : 'chat.ready.chooseModel')}
+            </Link>
+          )}
+          {readiness === 'failed' && readinessDetail ? (
+            <details className="chat-ready-details" data-testid="chat-ready-details">
+              <summary>{t('chat.ready.details')}</summary>
+              <p>{readinessDetail}</p>
+            </details>
+          ) : null}
+        </div>
+      )}
       <span className="sr-only">{language}</span>
     </div>
   )
