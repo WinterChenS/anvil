@@ -781,6 +781,24 @@
   color: var(--muted);
 }
 
+/* The confirmation after a stop from the float: the recording is over, so the
+   dock has no live controls left, only the way into the transcript. */
+.mtg-dock-saved {
+  font-size: var(--text-xs-plus);
+  font-weight: 550;
+  color: var(--fg);
+}
+
+.mtg-dock-saved + .mtg-dock-btn {
+  margin-left: var(--space-1);
+}
+
+.mtg-dock-failed {
+  max-width: 220px;
+  font-size: var(--text-xs);
+  color: var(--danger);
+}
+
 /* ----------------------------------------------------------------- dialogs */
 
 .mtg-backdrop {
@@ -1101,9 +1119,12 @@
 /* ------------------------------------------------------------- the console */
 
 .mtg-stage {
-  display: flex;
+  /* Three columns, the middle one sized to the orb: the notes choice on the
+     left and the stop button on the right must not push the one button that
+     matters off the centre of the bar. */
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
-  justify-content: center;
   gap: var(--space-4);
   /* A bar, not a full-width panel: with one button in the middle and one action
      at the end, stretching it across the window left two empty thirds. */
@@ -1118,6 +1139,175 @@
 
 .mtg-stage-left {
   min-width: 0;
+}
+
+.mtg-stage-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+/* The notes choice while the meeting runs: a switch rather than a dialog at the
+   end, because ending the recording must not wait for an answer. */
+.mtg-stage-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--text-xs-plus);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: color var(--motion-fast) var(--ease-standard);
+}
+
+.mtg-stage-switch:hover:not(:disabled) {
+  color: var(--fg);
+}
+
+.mtg-stage-switch[aria-checked='true'] {
+  color: var(--fg);
+}
+
+.mtg-stage-switch:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.mtg-stage-switch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: var(--r-sm);
+}
+
+.mtg-switch-track {
+  position: relative;
+  flex: none;
+  width: 28px;
+  height: 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-full);
+  background: var(--surface-2);
+  transition:
+    background var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard);
+}
+
+.mtg-switch-track i {
+  position: absolute;
+  top: 50%;
+  left: 2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--muted);
+  transform: translateY(-50%);
+  transition:
+    transform var(--motion-fast) var(--ease-emphasized),
+    background var(--motion-fast) var(--ease-standard);
+}
+
+.mtg-stage-switch[aria-checked='true'] .mtg-switch-track {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.mtg-stage-switch[aria-checked='true'] .mtg-switch-track i {
+  background: var(--on-accent);
+  transform: translate(12px, -50%);
+}
+
+/* What is left once the file is sealed: the name, the notes, the transcript. */
+.mtg-saved {
+  display: grid;
+  gap: var(--space-3);
+  width: min(560px, 100%);
+  margin: 0 auto;
+  padding: var(--space-4) var(--space-5);
+  border: 1px solid color-mix(in oklab, var(--accent) 28%, var(--border));
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-xs);
+}
+
+.mtg-saved-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.mtg-saved-head h2 {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.mtg-saved-head h2 svg {
+  color: var(--success);
+}
+
+.mtg-saved-row {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.mtg-saved-field {
+  display: grid;
+  gap: var(--space-1);
+  flex: 1;
+  min-width: 160px;
+}
+
+.mtg-saved-field > span {
+  font-size: var(--text-xs-plus);
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.mtg-saved-field input {
+  height: 34px;
+  padding: 0 var(--space-4);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: var(--text-base);
+  font-family: inherit;
+}
+
+.mtg-saved-field input::placeholder {
+  color: var(--muted);
+}
+
+.mtg-saved-field input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.mtg-saved-note {
+  margin: 0;
+  font-size: var(--text-xs-plus);
+  color: var(--fg-2);
+}
+
+.mtg-saved-note.mtg-note-error {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid color-mix(in oklab, var(--danger) 30%, var(--border));
+  border-radius: var(--r-sm);
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .mtg-stage-center {
@@ -1990,53 +2180,10 @@
   padding-right: 40px;
 }
 
-/* The stop action belongs to the same object as the record button: a filled
-   pill with the same rounded language, instead of a bordered button that read
-   as a second form control beside it. */
-/* Mirrors the gear: same size, same distance from the button, on the other side. */
-.mtg-orb-stop {
-  position: absolute;
-  z-index: 2;
-  top: 50%;
-  left: calc(50% + 42px);
-  transform: translateY(-50%);
-  display: grid;
-  place-items: center;
-  width: 34px;
-  height: 34px;
-  padding: 0;
-  /* A visible circle, unlike the gear: a bare red square floating beside the
-     button does not read as something to press. */
-  border: 1px solid var(--border);
-  border-radius: 50%;
-  background: var(--surface-2);
-  cursor: pointer;
-  transition:
-    background var(--motion-fast) var(--ease-standard),
-    border-color var(--motion-fast) var(--ease-standard),
-    transform var(--motion-fast) var(--ease-emphasized);
-}
-
-.mtg-orb-stop:hover:not(:disabled) {
-  background: var(--surface);
-  border-color: var(--border-strong);
-}
-
-.mtg-orb-stop:active:not(:disabled) {
-  transform: translateY(-50%) scale(0.92);
-}
-
-.mtg-orb-stop:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 3px;
-}
-
-.mtg-orb-stop:disabled {
-  opacity: 0.55;
-  cursor: default;
-}
-
+/* The stop action carries words as well as the square: it names what it does,
+   and it is where "ending" is said while the host seals the file. */
 .mtg-stop-btn {
+  white-space: nowrap;
   display: inline-flex;
   align-items: center;
   gap: var(--space-3);
@@ -2074,11 +2221,11 @@
   cursor: default;
 }
 
-.mtg-stop-square {
-  width: 12px;
-  height: 12px;
-  border-radius: 3px;
-  background: var(--danger);
+/* The spinner inherits the pill's ink, not the page accent: on the inverse
+   surface the accent ring is nearly invisible. */
+.mtg-stop-btn .mtg-spinner {
+  border-color: color-mix(in oklab, var(--surface) 35%, transparent);
+  border-top-color: var(--surface);
 }
 
 /* The centre column is the orb alone now; the label and the state line under it

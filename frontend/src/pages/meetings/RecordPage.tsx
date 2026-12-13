@@ -17,7 +17,7 @@ import {
   type CSSProperties,
   type MutableRefObject,
 } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link } from 'react-router-dom'
 import { useI18n } from '../../i18n/LanguageProvider'
 import Icon from '../../shell/Icon'
 import {
@@ -27,17 +27,20 @@ import {
   formatStamp,
   hasMeetingHost,
   languageSetting,
+  meetingArtifacts,
   meetingCapabilities,
   meetingDevices,
   meetingDetail,
   meetingMarkDeletion,
   meetingLevels,
+  summaryRequested,
   setSummaryRequested,
   meetingLiveTranscript,
   meetingTranscript,
   type AudioDeviceInfo,
   type LanguageSetting,
   type LiveLine,
+  type Meeting,
   type MeetingDetail,
   type TranscriptView,
 } from '../../meetings/client'
@@ -61,7 +64,6 @@ type Mode = 'dual' | 'mic'
 export default function RecordPage() {
   const { t } = useI18n()
   const host = hasMeetingHost()
-  const navigate = useNavigate()
   const recording = useRecording()
 
   const [mode, setMode] = useState<Mode>('dual')
@@ -104,14 +106,25 @@ export default function RecordPage() {
     body.scrollTop = body.scrollHeight
   }, [live.length])
   const [liveNote, setLiveNote] = useState<string | null>(null)
-  const [askSummary, setAskSummary] = useState(false)
   // Wall clock for the header: the reader wants to know what time it is, not how
   // long the counter has been running. Elapsed time still drives everything
   // else, and the transcript keeps its own timestamps.
   const [startedAt, setStartedAt] = useState<number | null>(null)
+  // Ending is one press: the stop goes to the host immediately and nothing is
+  // asked on the way. What is still a choice afterwards — the name, the notes —
+  // is offered on the card that appears once the file is sealed.
+  const [saved, setSaved] = useState<Meeting | null>(null)
+  const [stopFailed, setStopFailed] = useState(false)
   const [saveTitle, setSaveTitle] = useState('')
-  // Set once the reader asked for notes at the end of the meeting; the handoff
-  // happens when the transcript lands, which is long after this page's stop.
+  const [nameError, setNameError] = useState<string | null>(null)
+  const [nameSaved, setNameSaved] = useState(false)
+  /** What the host knows about this meeting's notes; the request is its own job. */
+  const [notesState, setNotesState] = useState<'none' | 'requested' | 'existing' | 'failed'>('none')
+  const [notesError, setNotesError] = useState<string | null>(null)
+  /** The notes choice made while recording, kept on the host per meeting. */
+  const [summaryWanted, setSummaryWanted] = useState(false)
+  /** Set once the reader has answered, so a slow host read cannot overrule it. */
+  const wantedTouched = useRef(false)
   // Lines the reader struck out while the meeting runs. The transcript that
   // counts is written afterwards, so the mark is recorded as a time range and
   // shown here as a struck-through line until the final pass drops it.
@@ -228,11 +241,42 @@ export default function RecordPage() {
     }
   }, [host, recording.active])
 
+  // The notes choice made while recording belongs to the meeting, not to this
+  // screen: the floating control and the host's own supervisor read the same
+  // answer, so the console shows what the host says instead of a second copy.
+  useEffect(() => {
+    if (!host || !active) return
+    const meetingId = recording.snapshot.meetingId
+    if (!meetingId) return
+    let stopped = false
+    void summaryRequested(meetingId)
+      .then((wanted) => {
+        if (!stopped && !wantedTouched.current) setSummaryWanted(wanted)
+      })
+      .catch(() => {
+        // A host that cannot answer leaves the choice at its default; the
+        // answer after the save is what actually decides.
+      })
+    return () => {
+      stopped = true
+    }
+  }, [active, host, recording.snapshot.meetingId])
+
   const begin = async () => {
     setFailure(null)
     setStartedAt(Date.now())
     setFinished(null)
     setTranscript(null)
+    // The previous meeting's card is about the meeting that just ended.
+    setSaved(null)
+    setStopFailed(false)
+    setSaveTitle('')
+    setNameError(null)
+    setNameSaved(false)
+    setNotesState('none')
+    setNotesError(null)
+    setSummaryWanted(false)
+    wantedTouched.current = false
     const now = new Date()
     const title = `${t('meetings.defaultTitle')} ${String(now.getHours()).padStart(2, '0')}:${String(
       now.getMinutes(),
@@ -263,35 +307,110 @@ export default function RecordPage() {
     await meetingMarkDeletion(meetingId, target.startMs, target.endMs).catch(() => {})
   }
 
-  // Stopping asks one question first: a summary is a separate job on the same
-  // machine, and it should be the reader's choice rather than a surprise.
-  const stop = async (summary: boolean) => {
-    setAskSummary(false)
+  // Stopping asks nothing: the file is sealed first, and only what is left
+  // afterwards — a name, the notes — is a choice. Both of those are separate
+  // jobs on the host, so each keeps its own outcome and its own retry.
+
+  /** What the host already knows about this meeting's notes.
+   *
+   *  A file on disk wins over a promise: asking again would start a second turn
+   *  for work that is done. A very short recording can land here with both
+   *  already true — its final transcript, and the notes, can arrive before the
+   *  reader has chosen anything. */
+  const readNotes = async (meetingId: string): Promise<'existing' | 'requested' | 'none'> => {
+    const files = await meetingArtifacts(meetingId).catch(() => [])
+    if (files.some((file) => file.kind === 'html')) return 'existing'
+    const wanted = await summaryRequested(meetingId).catch(() => false)
+    return wanted ? 'requested' : 'none'
+  }
+
+  /** Ask for the notes, and only that: a retry repeats this step alone. */
+  const requestNotes = async (meetingId: string) => {
+    setNotesError(null)
+    const known = await readNotes(meetingId)
+    if (known !== 'none') {
+      setNotesState(known)
+      return
+    }
+    try {
+      // Stored on the host: the supervisor reads it when the transcript lands,
+      // which may be long after this window is gone.
+      await setSummaryRequested(meetingId, true)
+      setNotesState('requested')
+    } catch (failure) {
+      setNotesError(errorCode(failure))
+      setNotesState('failed')
+    }
+  }
+
+  /**
+   * End the recording.
+   *
+   * One press, one stop, no question in between. A host that hands nothing
+   * back did not save anything, so the controls stay live and the note under
+   * them says whether the recorder is still running.
+   */
+  const end = async () => {
+    if (recording.stopping) return
+    setStopFailed(false)
+    setNameError(null)
+    setNameSaved(false)
+    setNotesError(null)
+    setNotesState('none')
     const meeting = await recording.stop()
-    if (!meeting) return
+    if (!meeting) {
+      setStopFailed(true)
+      return
+    }
+    setSaved(meeting)
     setFinished({ meeting, activeJob: null, transcriptVersions: [] })
+    const known = await readNotes(meeting.id)
+    if (known !== 'none') {
+      setNotesState(known)
+      return
+    }
+    if (summaryWanted) {
+      // Chosen while recording. The host may have missed that write, so the
+      // promise is made again now that the meeting is certainly saved.
+      await requestNotes(meeting.id)
+    }
+  }
+
+  /** Name the meeting, on its own: a failed rename leaves the notes alone. */
+  const saveName = async () => {
+    if (!saved) return
+    setNameError(null)
+    setNameSaved(false)
     // A name is optional. Blank is not "no title" but "you name it": the marker
     // tells the agent to read the meeting and choose one, and the host adopts
     // whatever it wrote into the notes.
     const wanted = saveTitle.trim()
     const title = wanted === '' ? UNTITLED : wanted
-    if (title !== meeting.title) {
-      await renameMeeting(meeting.id, title).catch(() => {})
-      setFinished({ meeting: { ...meeting, title }, activeJob: null, transcriptVersions: [] })
-
+    if (title === saved.title) {
+      setNameSaved(true)
+      return
     }
-    if (summary) {
-      // Stored on the host: the supervisor reads it when the transcript lands,
-      // which may be after this window is gone.
-      await setSummaryRequested(meeting.id, true).catch(() => {})
-      // The meeting page is where the transcript and the notes appear.
-      navigate(`/meetings/${meeting.id}`)
+    try {
+      const renamed = await renameMeeting(saved.id, title)
+      setSaved(renamed)
+      setFinished((current) => (current ? { ...current, meeting: renamed } : current))
+      setNameSaved(true)
+    } catch (failure) {
+      setNameError(errorCode(failure))
     }
   }
 
-  // The notes are the host's job, not this page's: a supervisor claims the
-  // promise as soon as the transcript exists, whether or not anything is open.
-  // The page only has to record the choice and show the meeting.
+  /** The notes choice is a preference, not a question at the end. */
+  const setWanted = async (wanted: boolean) => {
+    wantedTouched.current = true
+    setSummaryWanted(wanted)
+    const meetingId = recording.snapshot.meetingId
+    if (!meetingId) return
+    // A write that fails here is not lost: the choice is sent again once the
+    // meeting is saved.
+    await setSummaryRequested(meetingId, wanted).catch(() => {})
+  }
+
   /** The moment a transcript position happened, for the row's own stamp. */
   const baseAt = startedAt ?? (finished ? Date.parse(finished.meeting.createdAt) : null)
 
@@ -326,7 +445,7 @@ export default function RecordPage() {
           {errorText(t, failure)}
         </p>
       )}
-      {recording.error && (
+      {recording.error && !stopFailed && (
         <p className="mtg-note mtg-note-error" role="alert">
           {errorText(t, recording.error)}
         </p>
@@ -447,10 +566,31 @@ export default function RecordPage() {
           )}
         </div>
 
-        {/* The console is the card's floor. Everything that shapes the capture
-            lives in the orb's own popover, so the stage itself carries one
-            button and the state it is in. */}
+        {/* The console is the card's floor: the notes choice on the left, the
+            one button in the middle, ending on the right. Everything that
+            shapes the capture lives in the orb's own popover. */}
         <footer className="mtg-stage" data-state={state}>
+          <div className="mtg-stage-left">
+            {active && (
+              // Asking for the notes is a preference, not a question at the
+              // end: it is set here while the meeting runs, so ending the
+              // recording never has to wait for an answer.
+              <button
+                type="button"
+                role="switch"
+                aria-checked={summaryWanted}
+                className="mtg-stage-switch"
+                onClick={() => void setWanted(!summaryWanted)}
+                disabled={recording.stopping}
+              >
+                <span className="mtg-switch-track" aria-hidden="true">
+                  <i />
+                </span>
+                {t('meetings.summary.wanted')}
+              </button>
+            )}
+          </div>
+
           <div className="mtg-stage-center">
             <div className="mtg-orb">
               <StageWave level={level} active={active && !paused} />
@@ -566,18 +706,6 @@ export default function RecordPage() {
                 </>
               )}
 
-              {active && (
-                <button
-                  type="button"
-                  className="mtg-orb-stop"
-                  onClick={() => setAskSummary(true)}
-                  disabled={recording.busy}
-                  aria-label={t('meetings.stopSave')}
-                  title={t('meetings.stopSave')}
-                >
-                  <span className="mtg-stop-square" aria-hidden="true" />
-                </button>
-              )}
               {active ? (
                 <button
                   type="button"
@@ -602,12 +730,117 @@ export default function RecordPage() {
                 </button>
               )}
             </div>
-
-
           </div>
 
+          <div className="mtg-stage-actions">
+            {active && (
+              // Ending is one press and one call: nothing is asked on the way,
+              // and while the host is sealing the file the same button says so
+              // instead of staying pressable.
+              <button
+                type="button"
+                className="mtg-stop-btn"
+                onClick={() => void end()}
+                disabled={recording.stopping}
+                aria-busy={recording.stopping}
+                aria-label={recording.stopping ? t('meetings.stopping') : t('meetings.stopSave')}
+                title={recording.stopping ? t('meetings.stopping') : t('meetings.stopSave')}
+              >
+                {recording.stopping ? (
+                  <span className="mtg-spinner" aria-hidden="true" />
+                ) : (
+                  <Icon name="stop" size={14} />
+                )}
+                <span>{recording.stopping ? t('meetings.stopping') : t('meetings.stopSave')}</span>
+              </button>
+            )}
+          </div>
         </footer>
       </section>
+
+      {stopFailed && (
+        <p className="mtg-note mtg-note-error" role="alert">
+          {recording.error
+            ? t('meetings.stopFailed', { message: errorText(t, recording.error) })
+            : t('meetings.stopRefused')}
+          {active ? ` ${t('meetings.stopStillRunning')}` : ''}
+        </p>
+      )}
+
+      {saved && (
+        // Only what is left once the file is sealed: a name, the notes, and the
+        // way into the transcript. Both of those are separate jobs on the host,
+        // so each reports its own failure and can be retried on its own.
+        <section className="mtg-saved" aria-labelledby="mtg-saved-title">
+          <header className="mtg-saved-head">
+            <h2 id="mtg-saved-title">
+              <Icon name="check" size={15} />
+              {t('meetings.stopSaved')}
+            </h2>
+            <Link className="mtg-btn" to={`/meetings/${saved.id}`}>
+              {t('meetings.openTranscript')}
+              <Icon name="chevron" size={12} />
+            </Link>
+          </header>
+
+          <div className="mtg-saved-row">
+            <label className="mtg-saved-field" htmlFor="mtg-save-title">
+              <span>{t('meetings.summary.name')}</span>
+              <input
+                id="mtg-save-title"
+                type="text"
+                value={saveTitle}
+                onChange={(event) => setSaveTitle(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') void saveName()
+                }}
+                placeholder={t('meetings.summary.namePlaceholder')}
+                maxLength={80}
+              />
+            </label>
+            <button type="button" className="mtg-btn" onClick={() => void saveName()}>
+              {t('meetings.saveName')}
+            </button>
+            {(notesState === 'none' || notesState === 'failed') && (
+              <button
+                type="button"
+                className="mtg-btn mtg-btn-primary"
+                onClick={() => void requestNotes(saved.id)}
+              >
+                {notesState === 'failed'
+                  ? t('meetings.summary.retry')
+                  : t('meetings.summary.confirm')}
+              </button>
+            )}
+          </div>
+
+          {nameSaved && (
+            <p className="mtg-saved-note" role="status">
+              {t('meetings.nameSaved')}
+            </p>
+          )}
+          {nameError && (
+            <p className="mtg-saved-note mtg-note-error" role="alert">
+              {t('meetings.nameFailed', { message: errorText(t, nameError) })}
+            </p>
+          )}
+          {notesState === 'requested' && (
+            <p className="mtg-saved-note" role="status">
+              {t('meetings.summary.requested')}
+            </p>
+          )}
+          {notesState === 'existing' && (
+            <p className="mtg-saved-note" role="status">
+              {t('meetings.summary.existing')}
+            </p>
+          )}
+          {notesState === 'failed' && (
+            <p className="mtg-saved-note mtg-note-error" role="alert">
+              {t('meetings.summary.failed', { message: errorText(t, notesError) })}
+            </p>
+          )}
+        </section>
+      )}
 
       {pendingLiveDelete && (
         <div className="mtg-backdrop">
@@ -627,55 +860,6 @@ export default function RecordPage() {
               </button>
               <button type="button" className="mtg-btn mtg-btn-danger" onClick={() => void markLiveDelete()}>
                 {t('meetings.delete')}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {askSummary && (
-        <div className="mtg-backdrop">
-          <div
-            className="mtg-dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="mtg-summary-title"
-            aria-describedby="mtg-summary-body"
-          >
-            <h2 id="mtg-summary-title" className="mtg-dialog-head">
-              {t('meetings.summary.title')}
-            </h2>
-            <p id="mtg-summary-body" className="mtg-dialog-body">
-              {t('meetings.summary.body')}
-            </p>
-            <label className="mtg-dialog-field" htmlFor="mtg-save-title">
-              <span>{t('meetings.summary.name')}</span>
-              <input
-                id="mtg-save-title"
-                type="text"
-                value={saveTitle}
-                onChange={(event) => setSaveTitle(event.target.value)}
-                placeholder={t('meetings.summary.namePlaceholder')}
-                maxLength={80}
-                // The name is what this dialog is for; focusing it keeps the
-                // focus ring off the buttons, where it read as a second border.
-                autoFocus
-              />
-            </label>
-            <div className="mtg-dialog-actions">
-              <button
-                type="button"
-                className="mtg-btn"
-                onClick={() => void stop(false)}
-              >
-                {t('meetings.summary.skip')}
-              </button>
-              <button
-                type="button"
-                className="mtg-btn mtg-btn-primary"
-                onClick={() => void stop(true)}
-              >
-                {t('meetings.summary.confirm')}
               </button>
             </div>
           </div>
