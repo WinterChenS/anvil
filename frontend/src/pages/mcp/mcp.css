@@ -296,6 +296,20 @@
   flex: none;
 }
 
+/* Two states share one slot: "删除" and "确认删除", and the probe button while
+   it is running. Without a floor the row reflows and the status jumps left. */
+.mcp-card-actions .mcp-btn {
+  min-width: 76px;
+}
+
+.mcp-card-actions [data-testid='mcp-remove'] {
+  min-width: 88px;
+}
+
+.mcp-card-actions .mcp-btn[aria-busy='true'] {
+  opacity: 0.6;
+}
+
 .mcp-status {
   display: inline-flex;
   align-items: center;
@@ -788,9 +802,12 @@
 }
 
 .mcp-error {
+  margin: 0;
+  padding: 0 var(--space-5) var(--space-3);
   color: var(--danger);
   font-size: var(--text-2xs);
   line-height: 1.55;
+  overflow-wrap: anywhere;
 }
 
 .mcp-dialog-foot {

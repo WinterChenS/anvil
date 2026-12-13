@@ -453,6 +453,17 @@
   font-size: var(--text-2xs);
 }
 
+/* The path is already shortened in the middle; the tail can still be wider
+   than the card, so the end ellipsis is the second line of defence. */
+.lib-sub-path {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+  white-space: nowrap;
+}
+
 .lib-tags {
   display: flex;
   align-items: center;

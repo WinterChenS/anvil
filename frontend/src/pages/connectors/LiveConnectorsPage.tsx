@@ -71,6 +71,31 @@ function accountOf(connector: ConnectorRecord): string {
   return config.operatorId ? `operator · ${config.operatorId}` : '钉钉文档'
 }
 
+/**
+ * What the card's last line says, and whether it is bad news.
+ *
+ * A failed connector names the error instead of the call count — that is the
+ * only thing worth reading before pressing the button next to it.
+ */
+function footOf(
+  connector: ConnectorRecord,
+  state: string,
+  t: (key: MessageKey, values?: Record<string, string | number>) => string,
+  language: string,
+): { text: string; warn: boolean } {
+  if (connector.lastError && state === 'failed') return { text: connector.lastError, warn: true }
+  if (connector.calls > 0) {
+    return {
+      text: t('connectors.foot.calls', { count: connector.calls, time: shortTime(connector.lastCallAt, language) }),
+      warn: false,
+    }
+  }
+  if (connector.probedAt) {
+    return { text: t('connectors.foot.probed', { time: shortTime(connector.probedAt, language) }), warn: false }
+  }
+  return { text: t('connectors.foot.unprobed'), warn: false }
+}
+
 /** Connectors, once there is a host to read them from. */
 export default function LiveConnectorsPage() {
   const { t, language } = useI18n()
@@ -340,12 +365,14 @@ export default function LiveConnectorsPage() {
           <div className="cx-grid" data-testid="connector-grid">
             {cards.map((connector) => {
               const state = statusOf(connector)
+              const foot = footOf(connector, state, t, language)
               return (
                 <article
                   key={connector.id}
                   className="cx-card"
                   data-testid="connector-card"
                   data-connector={connector.id}
+                  data-state={state}
                 >
                   <div className="cx-card-head">
                     <span className="cx-logo">
@@ -353,7 +380,9 @@ export default function LiveConnectorsPage() {
                     </span>
                     <div className="cx-card-title">
                       <div className="cx-card-name-row">
-                        <h3>{connector.name}</h3>
+                        {/* User-given names run long; one line keeps the status
+                            badge beside the name instead of on a second row. */}
+                        <h3 className="cx-card-name" title={connector.name}>{connector.name}</h3>
                         <span className={`cx-status is-${state}`}>
                           <i aria-hidden="true" />
                           {t(STATUS_KEYS[state])}
@@ -363,7 +392,7 @@ export default function LiveConnectorsPage() {
                     </div>
                   </div>
                   <div className="cx-card-body">
-                    <div className="cx-account mono">{accountOf(connector)}</div>
+                    <div className="cx-account mono" title={accountOf(connector)}>{accountOf(connector)}</div>
                     <div className="cx-scopes">
                       {connector.capabilities.map((capability) => (
                         <span key={capability} className="cx-tag">
@@ -374,14 +403,8 @@ export default function LiveConnectorsPage() {
                     </div>
                   </div>
                   <div className="cx-card-foot">
-                    <span className={`cx-foot-copy mono${state === 'failed' ? ' is-warn' : ''}`}>
-                      {connector.lastError && state === 'failed'
-                        ? connector.lastError
-                        : connector.calls > 0
-                          ? t('connectors.foot.calls', { count: connector.calls, time: shortTime(connector.lastCallAt, language) })
-                          : connector.probedAt
-                            ? t('connectors.foot.probed', { time: shortTime(connector.probedAt, language) })
-                            : t('connectors.foot.unprobed')}
+                    <span className={`cx-foot-copy mono${foot.warn ? ' is-warn' : ''}`} title={foot.text}>
+                      {foot.text}
                     </span>
                     <button
                       type="button"
@@ -394,7 +417,11 @@ export default function LiveConnectorsPage() {
                         setDetail(connector)
                       }}
                     >
-                      {state === 'connected' ? t('connectors.action.configure') : t('connectors.action.verify')}
+                      {/* A disabled connector cannot be verified into service:
+                          its next step is the form, not another probe. */}
+                      {state === 'declared' || state === 'failed'
+                        ? t('connectors.action.verify')
+                        : t('connectors.action.configure')}
                     </button>
                   </div>
                 </article>

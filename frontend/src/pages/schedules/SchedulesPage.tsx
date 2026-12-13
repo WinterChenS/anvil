@@ -507,7 +507,10 @@ export default function SchedulesPage() {
                     >
                       <td>
                         <div className="sc-row-title">
-                          {task.name}
+                          {/* Task names are written by people and can be long;
+                              the name gives way, the badge and the switch do
+                              not. */}
+                          <span className="sc-title-name" title={task.name}>{task.name}</span>
                           {task.pendingNote ? <span className="sc-badge is-accent">{task.pendingNote}</span> : null}
                         </div>
                         <div className="sc-row-sub">{task.meta}</div>
@@ -515,7 +518,7 @@ export default function SchedulesPage() {
                       <td>
                         <div className="sc-cell">
                           <code className="sc-cron">{task.cron}</code>
-                          <span className="sc-row-sub">{task.when}</span>
+                          <span className="sc-row-sub sc-time">{task.when}</span>
                         </div>
                       </td>
                       <td>
@@ -567,8 +570,8 @@ export default function SchedulesPage() {
                 <div className="sc-detail-head">
                   <span className="sc-agent-badge">{current.badgeChar}</span>
                   <div className="sc-detail-title">
-                    <h2>{current.name}</h2>
-                    <div className="sc-row-sub">{current.when}</div>
+                    <h2 title={current.name}>{current.name}</h2>
+                    <div className="sc-row-sub sc-time">{current.when}</div>
                   </div>
                   <span className={`sc-badge ${isPaused(current) ? 'is-warn' : 'is-success'}`}>
                     <i aria-hidden="true" />{isPaused(current) ? t('schedules.state.paused') : t('schedules.state.enabled')}
@@ -610,7 +613,7 @@ export default function SchedulesPage() {
                       {current.runs.length > 0 ? (
                         current.runs.map((run, index) => (
                           <div key={`${run.time}-${run.label}-${index}`} className="sc-run-line">
-                            <span className="sc-row-sub">{run.time}</span>
+                            <span className="sc-row-sub sc-time">{run.time}</span>
                             <span className={`sc-badge is-${run.label}`}><i aria-hidden="true" />{t(RUN_LABEL_KEYS[run.label])}</span>
                             <span className="sc-run-duration mono">{run.duration}</span>
                           </div>

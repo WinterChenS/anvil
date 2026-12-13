@@ -47,6 +47,17 @@ const STAT_LABEL_KEYS: Record<(typeof sampleStats)[number]['key'], MessageKey> =
   latency: 'mcp.stats.latency',
 }
 
+/**
+ * The host stores wire states (`declared`, `needs_auth`, `failed`, `missing_url`
+ * …); the page speaks the three words the rest of the app uses. Filtering on
+ * the raw value meant the status picker never matched a real server.
+ */
+function liveStatus(state: string): McpStatus {
+  if (state === 'connected') return 'connected'
+  if (state === 'needs_auth') return 'needsAuth'
+  return 'disconnected'
+}
+
 export default function McpPage() {
   const { t } = useI18n()
   const sample = useMcpSample()
@@ -69,13 +80,13 @@ export default function McpPage() {
   const liveServices = liveServers.filter((server) =>
     (!query || `${server.name} ${server.runtimeId} ${server.command ?? ''} ${server.url ?? ''}`.toLowerCase().includes(query)) &&
     (transport === 'all' || server.transport === transport) &&
-    (status === 'all' || server.state === status),
+    (status === 'all' || liveStatus(server.state) === status),
   )
   const runtimeChoices = (catalog.snapshot?.runtimes ?? [])
     .filter((runtime) => runtime.capabilities.mcp !== 'unsupported')
     .map((runtime) => ({ id: runtime.runtimeId, label: runtime.displayName }))
   const keyOf = (server: CatalogMcp) => `${server.runtimeId}:${server.name}`
-  const liveConnected = liveServers.filter((server) => server.state === 'connected').length
+  const liveConnected = liveServers.filter((server) => liveStatus(server.state) === 'connected').length
   const liveTools = Object.values(probeResults).reduce((total, report) => total + (report.ok ? report.tools.length : 0), 0)
   const services = sample ? sampleServices.filter((service) => {
     const matchesSearch = !query || service.name.toLowerCase().includes(query) ||
@@ -276,7 +287,7 @@ export default function McpPage() {
       <section className="mcp-logs" data-testid="mcp-logs" aria-label={t('mcp.logs.title')}>
         <div className="mcp-logs-head">
           <h2>{t('mcp.logs.title')}</h2>
-          <span>{sample ? t('mcp.logs.recent', { count: sampleLogs.length }) : ''}</span>
+          <span>{sample ? t('mcp.logs.recent', { count: sampleLogs.length }) : t('mcp.logs.live')}</span>
           <button type="button" className="mcp-btn mcp-btn-sm" data-testid="mcp-logs-refresh" onClick={() => void reconnect('mcp.logs.notice')}>
             <Icon name="refresh" size={13} />
             {t('mcp.logs.refresh')}
@@ -338,16 +349,26 @@ function LiveMcpCard({
 }) {
   const { t } = useI18n()
   const [confirming, setConfirming] = useState(false)
+  // The probe carries the state it just observed, which is fresher than the
+  // stored row — `needs_auth` must not read as a plain failure. Older hosts omit
+  // it, so ok/failed is the fallback.
+  const state = report ? report.state ?? (report.ok ? 'connected' : 'failed') : server.state
+  const status = liveStatus(state)
   return (
-    <section className={`mcp-card is-${server.state}`} data-testid="mcp-card" data-service={`${server.runtimeId}:${server.name}`}>
+    <section className={`mcp-card is-${status}`} data-testid="mcp-card" data-service={`${server.runtimeId}:${server.name}`}>
       <div className="mcp-card-head">
         <div>
-          <h2 className="mono">{server.name}</h2>
+          <h2 className="mono" title={server.name}>{server.name}</h2>
           <span className="mcp-card-desc mono">{server.source}</span>
         </div>
         <div className="mcp-card-actions">
-          <span className={`mcp-status is-${report ? (report.ok ? 'connected' : 'disconnected') : 'disconnected'}`} data-state={report ? (report.ok ? 'connected' : 'failed') : server.state}>{report ? (report.ok ? 'connected' : 'failed') : server.state}</span>
-          <button type="button" className="mcp-btn mcp-btn-sm" data-testid="mcp-probe" disabled={probing} onClick={onProbe}>{probing ? '…' : t('mcp.action.probe')}</button>
+          <span className={`mcp-status is-${status}`} data-state={state}>
+            <i aria-hidden="true" />
+            {t(STATUS_KEYS[status])}
+          </span>
+          <button type="button" className="mcp-btn mcp-btn-sm" data-testid="mcp-probe" disabled={probing} aria-busy={probing} onClick={onProbe}>
+            {t('mcp.action.probe')}
+          </button>
           <button
             type="button"
             className={`mcp-btn mcp-btn-sm${confirming ? ' mcp-btn-danger' : ''}`}
@@ -359,6 +380,9 @@ function LiveMcpCard({
           </button>
         </div>
       </div>
+      {/* The reason a probe failed belongs beside the action that failed, not
+          at the bottom of the card under a tool list the user cannot reach. */}
+      {report && !report.ok && report.detail ? <p className="mcp-error" data-testid="mcp-probe-error">{report.detail}</p> : null}
       <div className="mcp-card-config">
         <code className="mono">{server.command ?? server.url ?? '—'}</code>
         <div className="mcp-tags">
@@ -375,7 +399,6 @@ function LiveMcpCard({
           {report.tools.map((tool) => <div key={tool} className="mcp-tool" data-testid="mcp-tool" role="listitem"><code>{tool}</code></div>)}
         </div>
       ) : null}
-      {report && !report.ok && report.detail ? <p className="mcp-error" data-testid="mcp-probe-error">{report.detail}</p> : null}
     </section>
   )
 }

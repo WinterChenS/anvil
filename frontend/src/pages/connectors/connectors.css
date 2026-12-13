@@ -460,6 +460,33 @@
   color: var(--accent);
 }
 
+/* Live cards only: sample cards keep their own layout. A user-given name runs
+   long, so the name gives way and the status badge keeps its place; a long
+   error message must not push the action out of the foot row. */
+.cx-page[data-sample='false'] .cx-card-name-row {
+  flex-wrap: nowrap;
+}
+
+.cx-page[data-sample='false'] .cx-card-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cx-page[data-sample='false'] .cx-card-name-row .cx-status {
+  flex: none;
+}
+
+.cx-page[data-sample='false'] .cx-card-foot .cx-foot-copy {
+  min-width: 0;
+  flex: 1;
+}
+
+.cx-page[data-sample='false'] .cx-card-foot .cx-btn {
+  flex: none;
+}
+
 .cx-empty {
   display: flex;
   flex-direction: column;

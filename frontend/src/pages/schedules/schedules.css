@@ -312,6 +312,10 @@
 
 .sc-table {
   width: 100%;
+  /* Fixed layout: the task column takes whatever the measured columns leave,
+     so a long name truncates instead of pushing the plan and the result away. */
+  table-layout: fixed;
+  min-width: 620px;
   border-collapse: collapse;
   font-size: var(--text-sm);
 }
@@ -359,7 +363,22 @@
 }
 
 .sc-col-task {
-  width: 38%;
+  width: auto;
+}
+
+.sc-table th:nth-child(2),
+.sc-table td:nth-child(2) {
+  width: 176px;
+}
+
+.sc-table th:nth-child(3),
+.sc-table td:nth-child(3) {
+  width: 156px;
+}
+
+.sc-table th:nth-child(4),
+.sc-table td:nth-child(4) {
+  width: 138px;
 }
 
 .sc-col-switch {
@@ -371,8 +390,27 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  flex-wrap: wrap;
+  min-width: 0;
+  flex-wrap: nowrap;
   font-size: var(--text-sm);
+}
+
+.sc-title-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sc-row-title .sc-badge {
+  flex: none;
+}
+
+/* Times: the digits must not jump when a minute or a day changes. */
+.sc-time,
+.sc-cron,
+.sc-run-duration {
+  font-variant-numeric: tabular-nums;
 }
 
 .sc-row-sub {
@@ -381,6 +419,9 @@
   color: var(--muted);
   font-size: var(--text-2xs);
   line-height: 1.5;
+  /* Fixed column widths: a long token wraps instead of spilling into the
+     neighbouring column. */
+  overflow-wrap: anywhere;
 }
 
 .sc-cell {
@@ -393,6 +434,7 @@
   flex-direction: row;
   align-items: center;
   gap: var(--space-3);
+  white-space: nowrap;
 }
 
 .sc-cron {

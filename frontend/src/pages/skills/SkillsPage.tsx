@@ -327,18 +327,23 @@ function LiveSkillCard({ skill }: { skill: CatalogSkill }) {
       <div className="skills-card-open">
         <span className="skills-card-head">
           <span className="skills-ico"><Icon name="puzzle" size={16} /></span>
-          <span>
-            <span className="skills-card-name">{skill.name}</span>
+          <span className="skills-card-head-copy">
+            {/* Names come from the skill's own folder, so they can be long
+                strings of words; one line keeps the icon, name and meta aligned
+                and the tooltip still reads the whole value. */}
+            <span className="skills-card-name" title={skill.name}>{skill.name}</span>
             <span className="skills-card-meta mono">{skill.runtimeId} · {skill.state}</span>
           </span>
         </span>
         <span className="skills-card-body">
           <span className="skills-card-desc">{skill.description || skill.path}</span>
-          <span className="skills-pills"><span className="skills-chip mono">{skill.state}</span></span>
+          {/* The state already sits beside the runtime above; what is missing
+              for an invalid row is why the host rejected it. */}
+          {skill.reason ? <span className="skills-card-reason">{skill.reason}</span> : null}
         </span>
       </div>
       <div className="skills-card-foot">
-        <span className="skills-card-foot-copy mono" title={skill.path}>{skill.path}</span>
+        <span className="skills-card-path mono" title={skill.path}>{skill.path}</span>
       </div>
     </article>
   )
@@ -351,8 +356,8 @@ function SkillCard({ skill, onEdit, onNotice }: { skill: SkillRecord; onEdit: (t
       <button type="button" className="skills-card-open" aria-label={t('skills.card.open', { name: skill.name })} onClick={(event) => onEdit(event.currentTarget)}>
         <span className="skills-card-head">
           <span className="skills-ico"><Icon name={skill.icon} size={16} /></span>
-          <span>
-            <span className="skills-card-name">{skill.name}</span>
+          <span className="skills-card-head-copy">
+            <span className="skills-card-name" title={skill.name}>{skill.name}</span>
             <span className="skills-card-meta">{skill.version ? t('skills.meta', { version: skill.version, source: t(SOURCE_KEYS[skill.source]) }) : t('skills.status.draft')}</span>
           </span>
         </span>

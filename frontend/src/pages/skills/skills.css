@@ -1290,22 +1290,37 @@
   display: flex;
   align-items: flex-start;
   gap: var(--space-4);
+  min-width: 0;
+}
+
+/* The icon stays put; only the text column shrinks. */
+.skills-card-head-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
 }
 
 .skills-card-name {
   display: block;
+  overflow: hidden;
   color: var(--fg);
   font-size: var(--text-base);
   font-weight: 550;
   line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .skills-card-meta {
   display: block;
+  overflow: hidden;
   margin-top: 2px;
   color: var(--muted);
   font-family: var(--font-mono);
   font-size: var(--text-2xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .skills-card-body {
@@ -1322,6 +1337,14 @@
   line-height: 1.6;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;
+}
+
+/* Why the host rejected this skill: the state word alone is not actionable. */
+.skills-card-reason {
+  color: var(--warn);
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .skills-pills {
@@ -1350,6 +1373,17 @@
   overflow: hidden;
   color: var(--muted);
   font-size: var(--text-2xs);
+  white-space: nowrap;
+}
+
+/* A real skill's path is long and its tail names the folder that matters. */
+.skills-card-path {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 

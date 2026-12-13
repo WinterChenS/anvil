@@ -83,6 +83,21 @@ function relativeTime(stamp: string, language: string): string {
   return relative.format(Math.round(seconds / 86_400), 'day')
 }
 
+/**
+ * `D:\anvil\library\...\plan.md`
+ *
+ * A deep path says the least in its middle: the drive and the file name are
+ * what distinguishes two files, so the middle is where the ellipsis goes. The
+ * full value stays available as the element's title.
+ */
+function middleOfPath(path: string, head = 18, tail = 26): string {
+  // Code points, not UTF-16 units: a path with a CJK or emoji folder name must
+  // not be cut in the middle of a character.
+  const characters = Array.from(path)
+  if (characters.length <= head + tail + 1) return path
+  return `${characters.slice(0, head).join('')}…${characters.slice(-tail).join('')}`
+}
+
 export default function LibraryPage() {
   const { t, language } = useI18n()
   const sample = useLibrarySample()
@@ -402,8 +417,18 @@ export default function LibraryPage() {
                   <button type="button" className="lib-card-open" aria-label={t('library.card.open', { name: asset.name })} onClick={() => setDetail(asset)}>
                     <AssetThumb asset={asset} />
                     <span className="lib-meta">
-                      <span className="lib-name">{asset.name}</span>
-                      <span className="lib-sub">{asset.session} · {asset.meta}</span>
+                      <span className="lib-name" title={asset.name}>{asset.name}</span>
+                      <span className="lib-sub">
+                        {/* An imported file has no chat to point at. Its "source"
+                            label would only repeat the "imported" tag, so the
+                            line carries where the file really lives instead. */}
+                        {asset.source === 'library' && asset.path ? (
+                          <span className="lib-sub-path mono" title={asset.path}>{middleOfPath(asset.path)}</span>
+                        ) : (
+                          asset.session
+                        )}{' '}
+                        · {asset.meta}
+                      </span>
                       <span className="lib-tags">
                         {asset.tags.map((tag) => <span key={tag} className="lib-tag">{tag}</span>)}
                         {asset.references ? <span className="lib-ref">{t('library.references', { count: asset.references })}</span> : null}
