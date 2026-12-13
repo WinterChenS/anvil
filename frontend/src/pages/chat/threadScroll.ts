@@ -60,3 +60,57 @@ export function tailHeightFor(
   const reachable = scrollHeight - clientHeight
   return Math.max(0, currentTail + (targetTop - reachable))
 }
+
+/**
+ * A place in the transcript, independent of the column's width.
+ *
+ * `id` is the message the reader is looking at (the `data-anchor` every message
+ * row carries) and `offset` is how far its top sits below the scroller's top
+ * edge — negative when the row starts above the fold. Scroll pixels alone are
+ * not stable: opening the right pane re-wraps the prose and every line below
+ * the change moves, which is why the reader used to end up somewhere else.
+ */
+export interface ScrollAnchor {
+  id: string
+  offset: number
+}
+
+/** Rows the transcript can anchor on. */
+export const ANCHOR_SELECTOR = '[data-anchor]'
+
+/**
+ * The first row whose bottom is still below the scroller's top edge.
+ *
+ * That is the message the reader's eye is on, whether it starts inside the
+ * viewport or slightly above it (a tall answer). Returns `null` when the
+ * transcript has no rows yet.
+ */
+export function captureAnchor(node: HTMLElement | null): ScrollAnchor | null {
+  if (!node) return null
+  const top = node.getBoundingClientRect().top
+  for (const row of node.querySelectorAll<HTMLElement>(ANCHOR_SELECTOR)) {
+    const id = row.dataset.anchor
+    if (!id) continue
+    const box = row.getBoundingClientRect()
+    if (box.bottom - top <= 0) continue
+    return { id, offset: box.top - top }
+  }
+  return null
+}
+
+/**
+ * Put `anchor` back under the same relative offset, clamped to the reachable
+ * range. Returns `false` when that row is not on screen (another session, a
+ * compacted transcript), so the caller can fall back to its own placement.
+ */
+export function restoreAnchor(node: HTMLElement | null, anchor: ScrollAnchor | null): boolean {
+  if (!node || !anchor) return false
+  const row = Array.from(node.querySelectorAll<HTMLElement>(ANCHOR_SELECTOR)).find(
+    (candidate) => candidate.dataset.anchor === anchor.id,
+  )
+  if (!row) return false
+  const top = node.getBoundingClientRect().top
+  const next = node.scrollTop + (row.getBoundingClientRect().top - top) - anchor.offset
+  node.scrollTop = Math.max(0, Math.min(bottomOffset(node), next))
+  return true
+}

@@ -1664,6 +1664,68 @@ describe('chat context and approvals', () => {
     }
   })
 
+  it('answers the approval card from the keyboard and calls the host once', async () => {
+    // Same card, same decisions, no pointer: a focused control must carry the
+    // decision for people who never touch the mouse.
+    for (const [label, decision, key] of [
+      ['允许本次', 'allow', '{Enter}'],
+      ['拒绝', 'deny', '{ }'],
+    ] as const) {
+      cleanup()
+      const host = installToolHost()
+      render(
+        <MemoryRouter initialEntries={['/chat']}>
+          <AppRoutes />
+        </MemoryRouter>,
+      )
+      await sendOnce('run it')
+      const card = await screen.findByTestId('chat-approval')
+      const button = within(card).getByRole('button', { name: label })
+      button.focus()
+      expect(button).toHaveFocus()
+      await userEvent.keyboard(key)
+      await waitFor(() =>
+        expect(host.args('session_approve')).toMatchObject({
+          sessionId: 'pi-1',
+          approvalId: 'pi-1:a1-0',
+          decision,
+        }),
+      )
+      expect(host.calls.filter((call) => call === 'session_approve')).toHaveLength(1)
+      await waitFor(() => expect(screen.queryByTestId('chat-approval')).toBeNull())
+    }
+  })
+
+  it('settles a stop that races the turn finishing, without a stale approval card', async () => {
+    // The reader presses 停止 while the host is already finishing the turn. The
+    // page must end on one settled transcript: one send, one abort, no card
+    // left up asking a question the run can no longer answer.
+    const host = installToolHost()
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+    await sendOnce('run it')
+    const card = await screen.findByTestId('chat-approval')
+    const action = screen.getByTestId('chat-send')
+    await waitFor(() => expect(action).toHaveAttribute('data-mode', 'stop'))
+    await userEvent.click(action)
+
+    await waitFor(() =>
+      expect(host.calls.filter((call) => call === 'session_abort')).toHaveLength(1),
+    )
+    // The host reports the turn as completed while the page is settling: the
+    // card belongs to a run that is over, so it goes away either way.
+    await waitFor(() => expect(screen.queryByTestId('chat-approval')).toBeNull(), {
+      timeout: 4000,
+    })
+    await waitFor(() => expect(screen.getByTestId('chat-send')).toHaveAttribute('data-mode', 'send'))
+    expect(card).not.toBeInTheDocument()
+    expect(host.calls.filter((call) => call === 'session_send')).toHaveLength(1)
+    expect(host.calls.filter((call) => call === 'session_approve')).toHaveLength(0)
+  })
+
   it('drops the approval card once the turn has already failed', async () => {
     installToolHost({ fail: true })
     render(

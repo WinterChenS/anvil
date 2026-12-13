@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import {
   bottomOffset,
+  captureAnchor,
   distanceFromBottom,
   FOLLOW_THRESHOLD,
   isNearBottom,
   isOurScroll,
+  restoreAnchor,
   tailHeightFor,
   topOffsetFor,
 } from '../threadScroll'
@@ -67,5 +69,70 @@ describe('thread follow arithmetic', () => {
     expect(tailHeightFor(200, 1200, 600, 0)).toBe(0)
     // A shrinking requirement shrinks the tail back down, never below zero.
     expect(tailHeightFor(200, 900, 600, 100)).toBe(0)
+  })
+})
+
+/** A scroller with rows whose viewport positions depend on `scrollTop`. */
+function anchoredScroller(scrollTop: number, rows: { id: string; top: number; bottom: number }[]) {
+  // Backed by a field, so a restore write is visible to the next measurement —
+  // the same feedback loop a real scroller has.
+  const state = { scrollTop }
+  const node = {
+    clientHeight: 100,
+    scrollHeight: 900,
+    get scrollTop() {
+      return state.scrollTop
+    },
+    set scrollTop(value: number) {
+      state.scrollTop = value
+    },
+    getBoundingClientRect: () => ({ top: 50 }),
+    querySelectorAll: () =>
+      rows.map((row) => ({
+        dataset: { anchor: row.id },
+        getBoundingClientRect: () => ({
+          top: 50 + row.top - state.scrollTop,
+          bottom: 50 + row.bottom - state.scrollTop,
+        }),
+      })) as unknown as NodeListOf<HTMLElement>,
+  } as unknown as HTMLElement
+  return node
+}
+
+describe('reading position anchors', () => {
+  it('anchors on the first row still visible, including one that starts above the fold', () => {
+    const node = anchoredScroller(300, [
+      { id: 'm1', top: 0, bottom: 200 }, // entirely above: bottom is -100
+      { id: 'm2', top: 200, bottom: 400 }, // starts above, still visible
+      { id: 'm3', top: 400, bottom: 600 },
+    ])
+    expect(captureAnchor(node)).toEqual({ id: 'm2', offset: -100 })
+  })
+
+  it('returns null when there is nothing to anchor on', () => {
+    expect(captureAnchor(null)).toBeNull()
+    expect(captureAnchor(anchoredScroller(0, []))).toBeNull()
+  })
+
+  it('restores the row under the same offset after the content re-wraps', () => {
+    // Same row, 40px lower because the column got narrower.
+    const node = anchoredScroller(300, [
+      { id: 'm1', top: 0, bottom: 240 },
+      { id: 'm2', top: 240, bottom: 480 },
+      { id: 'm3', top: 480, bottom: 720 },
+    ])
+    expect(restoreAnchor(node, { id: 'm2', offset: -100 })).toBe(true)
+    expect(node.scrollTop).toBe(340)
+    // ...and the measurement now reports the same relative place.
+    expect(captureAnchor(node)).toEqual({ id: 'm2', offset: -100 })
+  })
+
+  it('clamps to the reachable range and refuses an id that is not on screen', () => {
+    const node = anchoredScroller(0, [{ id: 'm1', top: 100, bottom: 300 }])
+    // An offset that would put the row far above the viewport clamps at the top.
+    expect(restoreAnchor(node, { id: 'm1', offset: 5000 })).toBe(true)
+    expect(node.scrollTop).toBe(0)
+    expect(restoreAnchor(node, { id: 'gone', offset: 0 })).toBe(false)
+    expect(restoreAnchor(node, null)).toBe(false)
   })
 })

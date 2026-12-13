@@ -247,7 +247,10 @@ button.chat-badge:hover {
   flex: 1;
   min-height: 0;
   min-width: 0;
-  transition: grid-template-columns var(--motion-slow) var(--ease-standard);
+  /* No `grid-template-columns` transition. Animating the column width re-laid
+     out the whole conversation once per frame: the prose wrapped again and
+     again, and every intermediate width moved the reader's line. The final
+     width now applies in one frame; only the pane's own content fades. */
 }
 
 .chat-layout.rail-open {
@@ -741,6 +744,96 @@ button.chat-badge:hover {
   font-size: var(--text-xs-plus);
   line-height: 1.7;
   white-space: pre;
+}
+
+/* The live tool row is a grid so the five parts line up from one card to the
+   next: icon, name, target, state, caret. A flex row let a long argument push
+   the caret off the edge, which is exactly the row the reader wants to open.
+   Scoped to live: the sample transcript keeps its frozen prototype layout. */
+.chat-tool.is-live .chat-tool-row {
+  display: grid;
+  grid-template-columns: 20px minmax(0, max-content) minmax(0, 1fr) auto 14px;
+  align-items: center;
+}
+
+.chat-tool.is-live .chat-tool-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* One line for the target: the full value is in the title and in the details
+   below, so the row never grows to several lines mid-transcript. */
+.chat-tool.is-live .chat-tool-arg {
+  min-width: 0;
+}
+
+/* Waiting, failed, unknown and done each carry their own icon, word and tone;
+   a reader can tell them apart without opening the card. */
+.chat-tool-status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: 18px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-xs);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.chat-tool-status.is-ok {
+  color: var(--fg-2);
+}
+
+.chat-tool-status.is-pending {
+  border-color: color-mix(in oklab, var(--warn) 26%, var(--border));
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.chat-tool-status.is-failed {
+  border-color: color-mix(in oklab, var(--danger) 24%, var(--border));
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.chat-tool-status.is-unknown {
+  border-style: dashed;
+  color: var(--muted);
+}
+
+.chat-tool-detail {
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.chat-tool-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  height: 28px;
+  padding: 0 var(--space-3) 0 var(--space-6);
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+/* The copy control belongs to the details, so the same hover/focus rule that
+   reveals a message's copy button applies to it. */
+.chat-tool-detail:hover .chat-copy-btn,
+.chat-tool-detail:focus-within .chat-copy-btn {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.chat-tool-detail .chat-tool-body {
+  border-top: 0;
+  background: transparent;
+  padding-top: 0;
 }
 
 /* delegated agents */
@@ -3156,6 +3249,25 @@ button.chat-badge:hover {
   overflow: hidden;
   border-left: 1px solid var(--border);
   background: var(--surface);
+  /* The pane arrives at its final width immediately (the grid above), so the
+     only motion left is the content fading in. Dragging the edge must not
+     fade anything: the width changes every pointer move. */
+  opacity: 0;
+  transition: opacity var(--motion-slow) var(--ease-standard);
+}
+
+.chat-layout.rail-open .chat-rail {
+  opacity: 1;
+}
+
+body.is-resizing-rail .chat-rail {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-rail {
+    transition: none;
+  }
 }
 
 /* The drag edge. It sits inside the pane rather than straddling the border:

@@ -196,16 +196,19 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `workbench.sources.title` | 数据说明 | About this data |
 | `chat.back` | 返回工作台 | Back to dashboard |
 | `chat.normal.title` | 尚未接入会话 | No chat connected |
-| `chat.normal.subtitle` | 完成 G1/G2 后会在这里显示真实会话。 | Real chats will appear here after G1/G2. |
-| `chat.empty.title` | 尚未接入运行时/会话 | No runtime or chat connected |
-| `chat.empty.body` | 当前没有可显示的对话。接入运行时后，消息、思考、工具调用和产出会出现在这里。 | There is no conversation to show. Messages, thinking, tool calls, and artifacts will appear here after a runtime is connected. |
+| `chat.empty.title` | 未连接到本机运行时 | Not connected to the local runtime |
+| `chat.empty.body` | 这个页面不在 Anvil 桌面窗口中，读不到本机的会话记录。请从桌面客户端打开对话。 | This page is not running in the Anvil desktop window, so it cannot read the local session store. Open chats from the desktop app. |
+| `chat.live.loading` | 正在检查运行时与模型… | Checking runtime and models… |
+| `chat.live.errorTitle` | 会话读取失败 | Could not load sessions |
+| `chat.live.noModel` | 尚未启用模型 | No model enabled |
+| `chat.model.none` | 未选择模型 | No model selected |
 | `chat.sampleBanner` | 原型样例数据 · 仅用于设计对照，不是真实状态 | Prototype sample data · design reference only, not a real state |
 | `chat.badge.clarification` | 1 项待澄清 | 1 clarification |
 | `chat.badge.pendingAuth` | 1 项待授权 | 1 approval |
 | `chat.badge.confirmed` | 已确认 | Confirmed |
 | `chat.export` | 导出 | Export |
 | `chat.more` | 更多操作 | More actions |
-| `chat.action.unavailable` | 未接入（G1/G2） | Not connected (G1/G2) |
+| `chat.action.unavailable` | 当前不可用 | Unavailable right now |
 | `chat.sample.notice` | 样例模式：业务操作未接入，不会产生真实结果。 | Sample mode: business actions are not connected and produce no real result. |
 | `chat.notice.send` | 样例模式：消息发送未接入，不会生成回复。 | Sample mode: sending is not connected; no reply will be generated. |
 | `chat.notice.stop` | 样例模式：停止生成未接入。 | Sample mode: stop is not connected. |
@@ -229,8 +232,12 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `chat.message.cite` | 引用 {num} | Source {num} |
 | `chat.thinking.toggle` | 展开或收起思考 | Toggle thinking |
 | `chat.tool.toggle` | 展开或收起工具结果 | Toggle tool output |
-| `chat.tool.pending` | 待确认 | Pending |
+| `chat.tool.pending` | 执行中 | Running |
 | `chat.tool.failed` | 工具失败 | Tool failed |
+| `chat.tool.done` | 完成 | Done |
+| `chat.tool.unknown` | 结果未知 | Result unknown |
+| `chat.tool.output` | 完整输出 | Full output |
+| `chat.tool.copy` | 复制工具输出 | Copy tool output |
 | `chat.clarification.kicker` | THIL · 内容确认 | THIL · Content decision |
 | `chat.clarification.view` | 查看 3 个方案 | View 3 options |
 | `chat.confirm.title` | 需要确认：写入 1 个文件 | Approval needed: write 1 file |
@@ -263,7 +270,7 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `chat.history.delete` | 删除 | Delete |
 | `chat.history.open` | 打开会话 | Open chat |
 | `chat.composer.placeholder` | 继续追问，或 @ 引用文件与 Agent… | Ask a follow-up, or @ mention files and agents… |
-| `chat.composer.normalPlaceholder` | 接入运行时后可发送消息 | Chat is unavailable until a runtime is connected |
+| `chat.composer.normalPlaceholder` | 暂时无法发送消息 | Sending is unavailable right now |
 | `chat.composer.project.current` | 当前项目 | Current project |
 | `chat.composer.project.none` | 无项目 | No project |
 | `chat.composer.project.change` | 更换项目目录 | Change project folder |

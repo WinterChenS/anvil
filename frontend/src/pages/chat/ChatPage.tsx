@@ -71,10 +71,13 @@ import {
 import { BROWSER_SHOW_EVENT, listenHost, type BrowserShowPayload } from '../../host/tauri'
 import {
   bottomOffset,
+  captureAnchor,
   isNearBottom,
   isOurScroll,
+  restoreAnchor,
   tailHeightFor,
   topOffsetFor,
+  type ScrollAnchor,
 } from './threadScroll'
 import { ExtensionUiCard } from './ExtensionUiCard'
 import { useAutoGrow } from './useAutoGrow'
@@ -523,7 +526,9 @@ export function TurnPartsList({
           return <ThinkingDisclosure key={part.key} text={part.text} running={live && part === last} />
         }
         if (part.kind === 'tool') {
-          return <LiveToolCard key={part.key} tool={part.tool} />
+          // `live` means the turn is still running: a call without a result is
+          // waiting there, and unknown everywhere else.
+          return <LiveToolCard key={part.key} tool={part.tool} settled={!live} />
         }
         if (part.kind === 'agent') {
           // Nothing in the transcript. A delegation is the parent's own work,
@@ -703,7 +708,7 @@ export default function ChatPage() {
   // The rail starts closed on purpose: it is reference material for the turn,
   // not part of the conversation, and an always-open panel took a third of the
   // window before the reader asked for it. The header toggle is the only way in.
-  const [railOpen, setRailOpen] = useState(false)
+  const [railOpen, setRailOpenState] = useState(false)
   const [railTab, setRailTab] = useState<RailTab>('browser')
   // The turn the rail sent the reader back to; highlighted briefly so the jump
   // is visible instead of leaving them to guess which bubble moved.
@@ -801,6 +806,48 @@ export default function ChatPage() {
   // Bumped when a conversation opens or another message is sent: a lift that is
   // still running belongs to the transcript it started in.
   const liftToken = useRef(0)
+  /**
+   * Opening or closing the rail re-wraps the prose, so pixels move even though
+   * the reader did not. The row under the reader's eye is captured first and
+   * put back once the column has its final width (the layout no longer
+   * animates, so that is a single frame).
+   */
+  const railAnchorRef = useRef<ScrollAnchor | null>(null)
+  const setRailOpen = useCallback((next: boolean | ((open: boolean) => boolean)) => {
+    railAnchorRef.current = captureAnchor(threadRef.current)
+    setRailOpenState(next)
+  }, [])
+  /**
+   * Where each conversation was left. An id plus an offset survives a window
+   * resize, a reopened pane and a trip to another conversation; a scrollTop
+   * does not.
+   */
+  const scrollMemory = useRef(new Map<string, { anchor: ScrollAnchor; follow: boolean }>())
+  const scrollSaveTimer = useRef<number | null>(null)
+  const saveScrollPosition = useCallback(() => {
+    if (sample) return
+    const node = threadRef.current
+    const sessionId = live.current?.session.id
+    if (!node || !sessionId) return
+    const anchor = captureAnchor(node)
+    if (!anchor) return
+    scrollMemory.current.set(sessionId, { anchor, follow: isNearBottom(node) })
+  }, [sample, live.current?.session.id])
+  const scheduleScrollSave = useCallback(() => {
+    if (scrollSaveTimer.current !== null) window.clearTimeout(scrollSaveTimer.current)
+    // Measuring on every scroll event would read a rect per row at pointer
+    // rate; one save after the reader stops is enough to remember the place.
+    scrollSaveTimer.current = window.setTimeout(() => {
+      scrollSaveTimer.current = null
+      saveScrollPosition()
+    }, 120)
+  }, [saveScrollPosition])
+  useEffect(
+    () => () => {
+      if (scrollSaveTimer.current !== null) window.clearTimeout(scrollSaveTimer.current)
+    },
+    [],
+  )
   // The bubble that was just sent, for the one-shot rise animation. State, not
   // a class toggled behind React's back: the next render would drop that class
   // halfway through the animation.
@@ -1295,23 +1342,54 @@ export default function ChatPage() {
     if (live.current?.session.id !== currentId) return
     placedIdRef.current = currentId
     liftToken.current += 1
-    followRef.current = true
     skipFollowRef.current = true
     // Seed the signature from the messages already in the thread, so the next
     // send counts as new (otherwise the first send would look like "first
     // render" and skip the pin-to-top entirely).
     lastUserIdRef.current = lastUserKey
+    // A conversation the reader had scrolled up in comes back where they left
+    // it. Someone who was at the bottom is still following, so the default
+    // "land on the newest message" is the right place for them.
+    const saved = scrollMemory.current.get(currentId)
+    const savedAnchor = saved && !saved.follow ? saved.anchor : null
+    const restored = savedAnchor ? restoreAnchor(node, savedAnchor) : false
+    followRef.current = restored ? false : true
     const bottom = bottomOffset(node)
-    expectedScrollRef.current = bottom
-    node.scrollTop = bottom
+    expectedScrollRef.current = restored ? node.scrollTop : bottom
+    if (!restored) node.scrollTop = bottom
     // Images, code blocks and fonts can still grow the column after this frame;
-    // one more pass lands on the real tail instead of a short first guess.
+    // one more pass lands on the real tail (or the same reading line) instead
+    // of a short first guess.
     requestAnimationFrame(() => {
       if (placedIdRef.current !== currentId) return
       const again = threadRef.current
-      if (again) again.scrollTop = bottomOffset(again)
+      if (!again) return
+      if (savedAnchor) {
+        if (restoreAnchor(again, savedAnchor)) expectedScrollRef.current = again.scrollTop
+      } else {
+        again.scrollTop = bottomOffset(again)
+      }
     })
   })
+
+  // The rail changes the transcript's width in one frame; put the row the
+  // reader was on back under the same offset in the next one. Without this the
+  // prose re-wrapped under them and the turn they were reading scrolled away.
+  useLayoutEffect(() => {
+    if (sample) return
+    const anchor = railAnchorRef.current
+    if (!anchor) return
+    railAnchorRef.current = null
+    const node = threadRef.current
+    if (!node || !restoreAnchor(node, anchor)) return
+    expectedScrollRef.current = node.scrollTop
+    requestAnimationFrame(() => {
+      const again = threadRef.current
+      if (!again) return
+      if (restoreAnchor(again, anchor)) expectedScrollRef.current = again.scrollTop
+      saveScrollPosition()
+    })
+  }, [railOpen, sample, saveScrollPosition])
 
   // A new turn re-arms the follow, even if the last one ended while the reader
   // was reading an earlier message.
@@ -1464,6 +1542,10 @@ export default function ChatPage() {
 
   const onThreadScroll = () => {
     const node = threadRef.current
+    // Remembering the place is independent of who owns the follow: the reader
+    // can scroll while a turn runs or after it ended, and both are positions
+    // to come back to.
+    scheduleScrollSave()
     if (!node || !live.running) return
     if (Date.now() < ignoreScrollUntilRef.current) return
     if (isOurScroll(node, expectedScrollRef.current)) {
@@ -1920,25 +2002,25 @@ export default function ChatPage() {
               ? sampleChat.title
               : liveSession
                 ? liveSession.title
-                : live.status === 'ready'
-                  ? t('chat.live.title')
-                  : t('chat.normal.title')}
+                : live.status === 'unavailable'
+                  ? t('chat.normal.title')
+                  : t('chat.live.title')}
           </h1>
-          <div className="chat-subline">
-            {sample ? (
-              <>
-                <span>{sampleChat.agent}</span>
-                <span className="sep">/</span>
-                <span className="mono">{sampleChat.model}</span>
-                <span className="sep">/</span>
-                <span className="mono">{THINKING_LABELS[sampleChat.thinkingLevel]}</span>
-                <span className="sep">/</span>
-                <span className="mono">{t(`chat.composer.permission.${sampleChat.permission}` as MessageKey)}</span>
-              </>
-            ) : liveSession ? null : (
-              <span>{live.status === 'unavailable' ? t('chat.normal.subtitle') : t('chat.live.title')}</span>
-            )}
-          </div>
+          {/* The subline is a second line of *different* information. Without a
+              conversation there is nothing beside the page name to report here,
+              and repeating the title below it (the empty page used to read
+              "对话" twice) only made the header look like a mistake. */}
+          {sample ? (
+            <div className="chat-subline">
+              <span>{sampleChat.agent}</span>
+              <span className="sep">/</span>
+              <span className="mono">{sampleChat.model}</span>
+              <span className="sep">/</span>
+              <span className="mono">{THINKING_LABELS[sampleChat.thinkingLevel]}</span>
+              <span className="sep">/</span>
+              <span className="mono">{t(`chat.composer.permission.${sampleChat.permission}` as MessageKey)}</span>
+            </div>
+          ) : null}
         </div>
         <div className="chat-head-actions">
           <button
@@ -2071,7 +2153,7 @@ export default function ChatPage() {
                 <span className="chat-empty-icon">
                   <Icon name="alert" size={22} />
                 </span>
-                <h2>{t('chat.live.emptyTitle')}</h2>
+                <h2>{t('chat.live.errorTitle')}</h2>
                 <p>{t('chat.live.error', { message: live.error ?? '' })}</p>
               </div>
             ) : live.status === 'ready' && live.models.length === 0 ? (
@@ -2110,6 +2192,7 @@ export default function ChatPage() {
                     <article
                       className={`chat-msg chat-msg-user${focusRing(message.runId)}`}
                       data-testid="chat-message-user"
+                      data-anchor={message.id}
                       data-run={message.runId}
                       data-turn-anchor={turnId(message)}
                       data-fresh={message.id === freshId ? 'true' : undefined}
@@ -2175,6 +2258,7 @@ export default function ChatPage() {
                     <article
                       className={`chat-msg${focusRing(message.runId)}`}
                       data-testid="chat-message-agent"
+                      data-anchor={message.id}
                       data-run={message.runId}
                       key={message.id}
                     >
@@ -3149,6 +3233,7 @@ function ComposerMenu({
   groups,
   disabled,
   danger,
+  emptyLabel,
   headAction,
   onPick,
   width = 320,
@@ -3162,6 +3247,8 @@ function ComposerMenu({
   groups: MenuGroup[]
   disabled?: boolean
   danger?: boolean
+  /** Shown while nothing is picked, instead of an empty trigger. */
+  emptyLabel?: string
   /** An action pinned to the top-right of the open menu: the model picker's
    *  refresh belongs beside the list it refreshes, not in the composer bar. */
   headAction?: {
@@ -3181,7 +3268,11 @@ function ComposerMenu({
   const popRef = useRef<HTMLDivElement>(null)
 
   const options = groups.flatMap((group) => group.options)
-  const currentLabel = options.find((option) => option.value === value)?.label ?? value
+  // A trigger with no pick yet must still say what it is waiting for. A blank
+  // button beside the field read as broken, and the long "enable a model in
+  // Settings" sentence did not belong on a compact control.
+  const empty = value === '' && emptyLabel ? emptyLabel : ''
+  const currentLabel = options.find((option) => option.value === value)?.label ?? (empty || value)
 
   const place = () => {
     const rect = triggerRef.current?.getBoundingClientRect()
@@ -4077,7 +4168,9 @@ function Composer({
             options: [
               {
                 value: '',
-                label: live ? t('chat.live.noModel') : t('chat.composer.normalPlaceholder'),
+                // The picker speaks for the picker: a short "no model selected"
+                // belongs on the control, not the enable-it-elsewhere sentence.
+                label: t('chat.model.none'),
                 disabled: true,
               },
             ],
@@ -4431,6 +4524,7 @@ function Composer({
             label={t('chat.composer.model')}
             icon="sparkle"
             value={modelValue}
+            emptyLabel={t('chat.model.none')}
             groups={modelGroups}
             disabled={!enabled}
             headAction={
@@ -4726,15 +4820,41 @@ function LiveTurnTimeline({
 /** One tool call of the live turn, collapsed until the user opens it. */
 function LiveToolCard({
   tool,
+  settled = false,
 }: {
   tool: { id?: string; name: string; args: string; ok: boolean | null; output: string; images?: PiImage[] }
+  /** The turn is over: a call with no result will never get one. */
+  settled?: boolean
 }) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
-  const status = tool.ok === null ? 'pending' : tool.ok ? 'ok' : 'failed'
+  const [copied, setCopied] = useState(false)
+  const timer = useRef<number | null>(null)
+  useEffect(
+    () => () => {
+      if (timer.current !== null) window.clearTimeout(timer.current)
+    },
+    [],
+  )
+  // Three states, not two: a call with no result is *waiting* while its turn
+  // runs and *unknown* once the turn is over. Both used to read as "running",
+  // so a crashed run left a spinner on a call that had already ended.
+  const status = tool.ok === null ? (settled ? 'unknown' : 'pending') : tool.ok ? 'ok' : 'failed'
+  const statusLabel =
+    status === 'pending'
+      ? t('chat.tool.pending')
+      : status === 'failed'
+        ? t('chat.tool.failed')
+        : status === 'unknown'
+          ? t('chat.tool.unknown')
+          : t('chat.tool.done')
+  const statusIcon = status === 'pending' ? 'clock' : status === 'failed' ? 'alert' : status === 'unknown' ? 'help' : 'check'
+  // The fold is for context, not for the record: one click shows the whole
+  // output, and the copy control hands the same text to the clipboard.
+  const body = tool.output || tool.args
   return (
     <section
-      className={`chat-tool${open ? ' is-open' : ''}`}
+      className={`chat-tool is-live${open ? ' is-open' : ''}`}
       data-testid="chat-live-tool"
       data-status={status}
       aria-expanded={open}
@@ -4744,9 +4864,13 @@ function LiveToolCard({
           <Icon name={tool.name === 'command' ? 'terminal' : 'file'} size={12} />
         </span>
         <span className="chat-tool-name">{tool.name}</span>
-        <span className="chat-tool-arg">{tool.args}</span>
-        {status === 'pending' ? <span className="chat-badge chat-tone-warn">{t('chat.tool.pending')}</span> : null}
-        {status === 'failed' ? <span className="chat-badge chat-tone-danger">{t('chat.tool.failed')}</span> : null}
+        <span className="chat-tool-arg" title={tool.args}>
+          {tool.args}
+        </span>
+        <span className={`chat-tool-status is-${status}`} data-testid="chat-tool-status">
+          <Icon name={statusIcon} size={10} />
+          <span>{statusLabel}</span>
+        </span>
         <span className="chat-tool-caret" aria-hidden="true">
           <Icon name="chevDown" size={10} />
         </span>
@@ -4763,7 +4887,31 @@ function LiveToolCard({
           ))}
         </div>
       ) : null}
-      {open ? <pre className="chat-tool-body">{tool.output || tool.args}</pre> : null}
+      {open ? (
+        <div className="chat-tool-detail" data-testid="chat-tool-detail">
+          <div className="chat-tool-detail-head">
+            <span>{t('chat.tool.output')}</span>
+            <button
+              type="button"
+              className="chat-copy-btn"
+              data-testid="chat-tool-copy"
+              aria-label={copied ? t('chat.markdown.copied') : t('chat.tool.copy')}
+              title={copied ? t('chat.markdown.copied') : t('chat.tool.copy')}
+              onClick={() => {
+                void copyText(body).then((ok) => {
+                  if (!ok) return
+                  setCopied(true)
+                  if (timer.current !== null) window.clearTimeout(timer.current)
+                  timer.current = window.setTimeout(() => setCopied(false), 1600)
+                })
+              }}
+            >
+              <Icon name={copied ? 'check' : 'copy'} size={12} />
+            </button>
+          </div>
+          <pre className="chat-tool-body">{body}</pre>
+        </div>
+      ) : null}
     </section>
   )
 }
