@@ -17,12 +17,15 @@
 }
 
 .wb-sample-banner {
-  padding: var(--space-4) var(--space-6);
+  flex: none;
+  max-width: 34ch;
+  padding: var(--space-3) var(--space-5);
   border: 1px dashed var(--border-strong);
   border-radius: var(--r-sm);
   background: var(--warn-soft);
   color: var(--fg-2);
-  font-size: var(--text-xs-plus);
+  font-size: var(--text-xs);
+  line-height: 1.5;
 }
 
 .wb-page-head {
@@ -47,11 +50,239 @@
   line-height: 1.65;
 }
 
-.wb-page-actions {
+/* ---------- first screen: attention, then work, then numbers ---------- */
+
+/* The two work blocks share one skeleton: title and one line at the left, the
+   action at the right. Keeping the action in the head row is what puts it near
+   the top of the page instead of under a column of cards — the 160px budget in
+   `firstScreen.test.tsx` measures exactly these boxes. */
+.wb-attention,
+.wb-next {
   display: flex;
+  flex-direction: column;
+  padding: var(--space-8);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+
+.wb-attention {
   gap: var(--space-3);
+  border-color: color-mix(in oklab, var(--warn) 38%, var(--border));
+  background: var(--warn-soft);
+}
+
+.wb-attention-head,
+.wb-next-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-8);
+}
+
+.wb-attention-copy,
+.wb-next-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.wb-attention-head h2,
+.wb-next-head h2 {
+  font-size: var(--text-xl);
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.wb-attention-item {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin-top: var(--space-2);
+  color: var(--fg);
+  font-size: var(--text-md);
+  font-weight: 550;
+}
+
+.wb-attention-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-attention-meta {
+  margin-top: var(--space-1);
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+
+.wb-attention-remaining {
+  color: var(--warn);
+  font-size: var(--text-xs-plus);
+}
+
+/* The callout's own tint would swallow a warn-toned badge. */
+.wb-attention .wb-badge {
+  background: var(--surface);
+}
+
+.wb-attention-actions,
+.wb-next-actions {
+  display: flex;
   flex: none;
-  padding-top: var(--space-1);
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-3);
+}
+
+.wb-next-desc {
+  margin-top: var(--space-2);
+  color: var(--muted);
+  font-size: var(--text-md);
+  line-height: 1.55;
+}
+
+.wb-next-details {
+  margin-top: var(--space-5);
+  color: var(--muted);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+.wb-next-details summary {
+  color: var(--fg-2);
+  cursor: pointer;
+}
+
+.wb-next-details p {
+  margin-top: var(--space-2);
+}
+
+/* Continuing an old conversation still needs a model; this is the same C1
+   conclusion, reported quietly because the resume action stays primary. */
+.wb-next-note {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin-top: var(--space-5);
+  color: var(--warn);
+  font-size: var(--text-xs);
+}
+
+.wb-next-available {
+  margin-top: var(--space-5);
+  color: var(--fg-2);
+  font-size: var(--text-md);
+}
+
+.wb-next-hint {
+  margin-top: var(--space-2);
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+
+/* 3 : 2 — the conversations carry the work, the artifacts support it. */
+.wb-next-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: var(--space-9);
+  margin-top: var(--space-8);
+}
+
+.wb-next-column {
+  min-width: 0;
+}
+
+.wb-next-column-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-4);
+}
+
+.wb-next-column-head h3 {
+  font-size: var(--text-md-plus);
+  font-weight: 560;
+}
+
+/* The rows sit inside the block's own padding, so they drop theirs: one inset
+   per level instead of two. */
+.wb-next .wb-row {
+  padding-left: 0;
+  padding-right: 0;
+}
+
+.wb-next .wb-list {
+  margin-top: var(--space-3);
+}
+
+.wb-row-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-row-project {
+  color: var(--fg-2);
+}
+
+/* ---------- activity: collapsed by default ---------- */
+
+.wb-log {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.wb-log-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-5);
+  padding: var(--space-6) var(--space-8);
+}
+
+.wb-log-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  height: 28px;
+  padding: 0 var(--space-4);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--fg-2);
+  font-size: var(--text-xs-plus);
+  cursor: pointer;
+  transition:
+    background var(--motion-base) var(--ease-standard),
+    color var(--motion-base) var(--ease-standard);
+}
+
+.wb-log-toggle:hover {
+  background: var(--surface-2);
+  color: var(--fg);
+}
+
+.wb-log-summary {
+  color: var(--muted);
+  font-size: var(--text-xs-plus);
+}
+
+.wb-log-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-9);
+  padding: var(--space-8);
+  border-top: 1px solid var(--border);
+}
+
+.wb-log-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--space-9);
 }
 
 .wb-notice {
@@ -173,20 +404,6 @@
 }
 
 /* cards */
-
-.wb-split {
-  display: grid;
-  grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
-  gap: var(--space-9);
-  align-items: start;
-}
-
-.wb-stack {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-9);
-  min-width: 0;
-}
 
 .wb-card {
   min-width: 0;
@@ -313,6 +530,7 @@
 .wb-badge {
   display: inline-flex;
   align-items: center;
+  flex: none;
   gap: var(--space-1);
   height: var(--space-10);
   padding: 0 var(--space-3);
@@ -661,8 +879,8 @@
   font-size: var(--text-xs-plus);
 }
 
-@media (max-width: 1180px) {
-  .wb-split {
+@media (max-width: 880px) {
+  .wb-next-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }
@@ -689,6 +907,10 @@
     width: 100%;
     justify-content: space-between;
   }
+
+  .wb-log-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 @media (max-width: 620px) {
@@ -697,12 +919,22 @@
     gap: var(--space-5);
   }
 
-  .wb-page-actions {
-    width: 100%;
+  .wb-attention-head,
+  .wb-next-head {
+    flex-direction: column;
+    gap: var(--space-5);
   }
 
-  .wb-page-actions .btn {
-    flex: 1;
+  .wb-attention-actions,
+  .wb-next-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .wb-attention,
+  .wb-next,
+  .wb-log-panel {
+    padding: var(--space-5);
   }
 
   .wb-stat-grid {

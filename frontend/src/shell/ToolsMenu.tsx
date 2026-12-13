@@ -20,6 +20,9 @@ export default function ToolsMenu({ sample = false }: { sample?: boolean }) {
   const triggerRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const location = useLocation()
+  // Five sections behind one entry: the trigger wears the active one's glyph so
+  // the sidebar still answers "where am I" once the flyout closes.
+  const activeTool = TOOL_ROUTES.find((route) => route.path === location.pathname)
 
   useEffect(() => {
     setOpen(false)
@@ -83,7 +86,9 @@ export default function ToolsMenu({ sample = false }: { sample?: boolean }) {
         aria-label={t('nav.tools')}
         onClick={() => setOpen((value) => !value)}
       >
-        <Icon name="layers" size={15} />
+        <span className="nav-tool-icon" data-icon={activeTool ? routeIcon(activeTool) : 'layers'}>
+          <Icon name={activeTool ? routeIcon(activeTool) : 'layers'} size={15} />
+        </span>
         <span>{t('nav.tools')}</span>
         <Icon name="chevDown" size={12} />
       </button>
@@ -121,7 +126,7 @@ export default function ToolsMenu({ sample = false }: { sample?: boolean }) {
                 }
               }}
             >
-              <span className="nav-flyout-icon">
+              <span className="nav-flyout-icon" data-icon={routeIcon(route)}>
                 <Icon name={routeIcon(route)} size={14} />
               </span>
               <span>

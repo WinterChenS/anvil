@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -105,6 +105,47 @@ describe('shell keyboard access', () => {
       await user.click(item)
       expect(screen.getByTestId('page-marker')).toHaveTextContent(route.marker)
       expect(trigger).toHaveAttribute('aria-expanded', 'false')
+    }
+  })
+})
+
+describe('route switching keeps the sidebar still (W1)', () => {
+  it('holds the sidebar DOM and the focus across ten switches', async () => {
+    const user = userEvent.setup()
+    renderAt('/')
+    const sidebar = document.getElementById('sidebar')
+    const entries = Array.from(sidebar?.querySelectorAll('[data-nav-entry]') ?? [])
+    expect(entries.length).toBeGreaterThan(0)
+
+    for (let index = 0; index < 10; index += 1) {
+      const path = index % 2 === 0 ? '/agents' : '/'
+      const id = path === '/agents' ? 'nav-agents' : 'nav-workbench'
+      const link = document.getElementById(id) as HTMLElement
+      expect(link).not.toBeNull()
+      link.focus()
+      await user.keyboard('{Enter}')
+      await waitFor(() =>
+        expect(screen.getByTestId(path === '/agents' ? 'agents-page' : 'workbench-page')).toBeInTheDocument(),
+      )
+      // Same node, same focus: the sidebar is a sibling of the routed page and
+      // must never be re-created by a navigation.
+      expect(document.getElementById('sidebar')).toBe(sidebar)
+      expect(document.getElementById(id)).toBe(link)
+      expect(document.activeElement).toBe(link)
+      expect(Array.from(sidebar?.querySelectorAll('[data-nav-entry]') ?? [])).toEqual(entries)
+    }
+  })
+
+  it('never moves focus into the collapsed activity block', async () => {
+    const user = userEvent.setup()
+    renderAt('/')
+    const toggle = screen.getByTestId('workbench-activity-toggle')
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    toggle.focus()
+    for (let index = 0; index < 8; index += 1) {
+      await user.tab()
+      const active = document.activeElement as HTMLElement | null
+      expect(active?.closest('[data-wb-slot="activity"]')).toBeNull()
     }
   })
 })
