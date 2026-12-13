@@ -336,7 +336,7 @@ describe('ending a recording', () => {
     const host = installHost({ recording })
     renderAt('/meetings')
 
-    await userEvent.click(await screen.findByRole('button', { name: '结束并保存' }))
+    await userEvent.click(await screen.findByRole('button', { name: '结束录制' }))
     const dialog = await screen.findByRole('dialog')
     expect(dialog).toHaveTextContent('仍在录制')
     expect(within(dialog).getByRole('button', { name: '结束并保存' })).toBeInTheDocument()
@@ -344,6 +344,32 @@ describe('ending a recording', () => {
     // The name is what the dialog is for, and nothing has been stopped yet:
     // the question comes before the stop, in that order.
     expect(within(dialog).getByLabelText('会议名称')).toHaveFocus()
+    expect(of(host.calls, 'meeting_stop')).toHaveLength(0)
+  })
+
+  it('gives the stop control a name the dialog does not already use', async () => {
+    const host = installHost({ recording })
+    renderAt('/meetings')
+
+    // Exactly one button on the page answers to "结束并保存" — the dialog's
+    // answer — so it cannot be on screen before the dialog opens. The stop
+    // control used to carry that name too, which left two identical targets in
+    // the accessibility tree while only one of them saved anything.
+    expect(await screen.findByRole('button', { name: '结束录制' })).toBeInTheDocument()
+    expect(screen.queryAllByRole('button', { name: '结束并保存' })).toHaveLength(0)
+
+    const stop = screen.getByRole('button', { name: '结束录制' })
+    // The accessible name begins with what the reader sees on the button, and
+    // the title says what pressing it actually does.
+    expect(stop).toHaveTextContent('结束…')
+    expect(stop.getAttribute('aria-label')?.startsWith('结束')).toBe(true)
+    expect(stop).toHaveAttribute('title', '结束后选择保存或生成纪要')
+
+    await userEvent.click(stop)
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getAllByRole('button', { name: '结束并保存' })).toHaveLength(1)
+    expect(screen.getAllByRole('button', { name: '结束并保存' })).toHaveLength(1)
+    // The press asked the question; it did not stop the recording behind it.
     expect(of(host.calls, 'meeting_stop')).toHaveLength(0)
   })
 
@@ -355,7 +381,7 @@ describe('ending a recording', () => {
     // and the button keeps its centre when the word changes.
     const pause = await screen.findByRole('button', { name: '暂停' })
     expect(pause).toHaveTextContent('暂停')
-    const stop = screen.getByRole('button', { name: '结束并保存' })
+    const stop = screen.getByRole('button', { name: '结束录制' })
     expect(stop).toHaveTextContent('结束…')
 
     host.set({ ...recording, state: 'paused', revision: 10 })
@@ -386,7 +412,7 @@ describe('ending a recording', () => {
     installHost({ recording: { ...recording, state: 'paused' } })
     renderAt('/meetings')
 
-    await userEvent.click(await screen.findByRole('button', { name: '结束并保存' }))
+    await userEvent.click(await screen.findByRole('button', { name: '结束录制' }))
     expect(await screen.findByRole('dialog')).toHaveTextContent('已暂停')
   })
 
@@ -394,7 +420,7 @@ describe('ending a recording', () => {
     const host = installHost({ recording, slowStop: true })
     renderAt('/meetings')
 
-    await userEvent.click(await screen.findByRole('button', { name: '结束并保存' }))
+    await userEvent.click(await screen.findByRole('button', { name: '结束录制' }))
     const dialog = await screen.findByRole('dialog')
 
     // Two presses on the same answer before the frame is painted — what a
@@ -418,7 +444,7 @@ describe('ending a recording', () => {
     installHost({ recording, rename: 'fail' })
     renderAt('/meetings')
 
-    await userEvent.click(await screen.findByRole('button', { name: '结束并保存' }))
+    await userEvent.click(await screen.findByRole('button', { name: '结束录制' }))
     const dialog = await screen.findByRole('dialog')
     const name = within(dialog).getByLabelText('会议名称')
     await userEvent.clear(name)
@@ -434,7 +460,7 @@ describe('ending a recording', () => {
     const host = installHost({ recording, summary: 'fail' })
     renderAt('/meetings')
 
-    await userEvent.click(await screen.findByRole('button', { name: '结束并保存' }))
+    await userEvent.click(await screen.findByRole('button', { name: '结束录制' }))
     const dialog = await screen.findByRole('dialog')
     await userEvent.click(within(dialog).getByRole('button', { name: '结束并生成纪要' }))
 

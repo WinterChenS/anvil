@@ -1431,11 +1431,18 @@
   position: absolute;
   z-index: 2;
   top: 50%;
+  /* Its right edge sits 8px clear of the gear's circle (the gear is 34px wide,
+     42px from the centre), so the two controls read as neighbours, not as one.
+     Both lines are cut with an ellipsis before they could reach the knob. */
   right: calc(50% + 84px);
   transform: translateY(-50%);
   display: grid;
   gap: 2px;
-  max-width: 150px;
+  /* Stated, not shrink-to-fit. An absolutely positioned box with a fixed
+     `right` and no width is sized by the room left of that offset; the orb is
+     108px wide and the offset is 138px, so that room is negative and the box
+     collapsed to a single glyph — present in the DOM, invisible on screen. */
+  width: 150px;
   padding: var(--space-2) var(--space-3);
   border: 1px solid transparent;
   border-radius: var(--r-md);
@@ -1549,8 +1556,10 @@
   }
 }
 
-/* A narrow window has no room beside the orb: the gear still opens the panel. */
-@media (max-width: 960px) {
+/* Only the compact layout has no room beside the orb: there the console is
+   narrower than the summary, the gear and the orb together, and the summary
+   would hang outside the bar. The gear still opens the same panel. */
+@media (max-width: 620px) {
   .mtg-orb-capture {
     display: none;
   }

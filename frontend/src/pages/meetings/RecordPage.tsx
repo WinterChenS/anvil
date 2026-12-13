@@ -741,8 +741,12 @@ export default function RecordPage() {
                   className="mtg-orb-stop"
                   onClick={() => setAskSummary(true)}
                   disabled={recording.busy}
-                  aria-label={t('meetings.stopSave')}
-                  title={t('meetings.stopSave')}
+                  // The name has to start with the word on screen, and it cannot
+                  // be the same name as the dialog's answer: two buttons called
+                  // "结束并保存" left the accessibility tree with two identical
+                  // targets and no way to tell which one saves.
+                  aria-label={t('meetings.stopRecording')}
+                  title={t('meetings.stopHint')}
                 >
                   <span className="mtg-stop-square" aria-hidden="true" />
                   <span className="mtg-orb-verb" aria-hidden="true">
