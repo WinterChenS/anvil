@@ -11,7 +11,7 @@
 | MT-04 | 本地转写（VAD → Whisper）、实时滚动转写 | PASS | 真音频实测，终稿相似度 98.9% |
 | MT-04R | 与参考实现（Meetily）对齐：切分、参数、线程、管线 | PASS | 逐文件对照表 + 实测耗时 |
 | MT-05 | 纪要：Skill、产物 HTML、自动交给 Agent、标题回收 | **PASS（链路）/ BLOCKED（落盘复核）** | 会话能建出并发出；沙箱内 Pi 未登录，未能等到产物 |
-| MT-06 | 详情页、删除、导出录音、安装包 | PASS | 导出文件 sha256 与源文件一致；包已重打 |
+| MT-06 | 详情页、逐句/批量删除、导出录音、安装包 | PASS | 批量删除后对应录音 RMS 归零、段数归零、文件长度不变；导出 sha256 一致 |
 | — | 实时转写的真机麦克风端到端 | **BLOCKED** | 本机音频端点丢失，见第五节 |
 
 一句话：**功能链路通了，测试全绿，真机录音的端到端只差本机声卡。**
@@ -37,7 +37,7 @@ cargo test --locked --workspace --no-fail-fast
 
 | 测试目标 | 通过 | 失败 | 忽略 | 用时 |
 |---|---|---|---|---|
-| `anvil` lib（含 meetings） | 196 | 0 | 7 | 4.16 s |
+| `anvil` lib（含 meetings） | 197 | 0 | 7 | 4.20 s |
 | `anvil` main | 0 | 0 | 0 | — |
 | `host_contract` | 31 | 0 | 0 | 0.09 s |
 | `bundled_pi_status` | 6 | 0 | 0 | 0.02 s |
@@ -45,9 +45,9 @@ cargo test --locked --workspace --no-fail-fast
 | `anvil-catalog` 集成（3 个） | 44 | 0 | 0 | 1.35 s |
 | `anvil-devtools` lib | 47 | 0 | 0 | 0.04 s |
 | 其余 crate / examples | 302 | 0 | 4 | — |
-| **合计** | **728** | **0** | **11** | — |
+| **合计** | **729** | **0** | **11** | — |
 
-会议模块单独跑：**134 通过 / 0 失败 / 7 忽略**（`cargo test -p anvil --lib meetings::`，3.40 s）。
+会议模块单独跑：**135 通过 / 0 失败 / 7 忽略**（`cargo test -p anvil --lib meetings::`，3.40 s）。
 
 前端（`npm --prefix frontend test`，退出码 0）：
 
@@ -106,7 +106,19 @@ cargo test --release -p anvil --lib meetings::live::probe -- --ignored --nocaptu
 
 与原文比对：91 个有效字符，编辑距离 **1**，相似度 **98.9%**，重复行 0，提示词回显 0。
 
-### 4.3 导出录音（MT-06）
+### 4.3 批量删除（MT-06）
+
+106 秒录音，剩两行时进入「多选」勾选两行 → 「删除所选 2 句」→ 确认：
+
+```
+before: rms 1–8 s 0.0410 | rms 19–26 s 0.0508 | 3 segments | 6,785,792 B
+after:  rms 1–8 s 0.0000 | rms 19–26 s 0.0000 | 0 segments | 6,785,792 B
+```
+
+时长 106.03 s 不变；只有选中区间变成数字静音。截图与流程见
+`docs/evidence/meetily-parity-report.html` 第 7 节。
+
+### 4.4 导出录音（MT-06）
 
 | 项 | 值 |
 |---|---|
@@ -129,8 +141,8 @@ cargo test --release -p anvil --lib meetings::live::probe -- --ignored --nocaptu
 ## 六、安装包
 
 ```
-Anvil_0.1.42_x64-setup.exe   355,722,550 字节
-sha256 9562db0e962a010f2da1e1f92618998de5d3f6550de3f788c3aba410c302afa3
+Anvil_0.1.42_x64-setup.exe   355,715,142 字节
+sha256 5986fcd818198467e994ee22df8faeed4647ed48fd8c4b7c78905b9f9ffd70d8
 ```
 
 内含：两个 Whisper 模型、`onnxruntime.dll`、`frontend/dist`、Pi 运行时、三个 MinGW DLL。
