@@ -1,7 +1,7 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { cleanup, configure, fireEvent, getConfig, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppRoutes } from '../../App'
 import type { TauriInternals } from '../../host/tauri'
 import {
@@ -348,6 +348,37 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   clearHost()
+})
+
+// A turn is not finished when `session_send` answers. The page still finishes
+// its ledger poll (one 120 ms tick), waits for the warm-rail read it paces at
+// 400 ms, and only then writes the stored answer into the transcript. With the
+// 600 ms the host double spends inside `session_send`, a settled answer lands
+// ~850 ms after the click, so an assertion waiting for the finished turn had
+// under 200 ms left inside testing-library's 1 s default budget and lost that
+// race as soon as the host was busy: slowing the double by 1.5x reproduces the
+// failures (`Unable to find role="heading" and name "结论"`, `Unable to find an
+// element by: [data-testid="chat-message-agent"]`) on unchanged production code.
+//
+// The waits themselves are event-based and stay bounded; only the budget they
+// run in is raised, and only while this file runs. A global bump would hide the
+// same missing margin in every suite.
+//
+// The per-test budget needs the same treatment: a case here drives a turn from
+// click to settled answer, so its duration is that ~850 ms plus every keystroke
+// `userEvent` types and every render in between. Measured on this host, idle
+// `runs /compact through the runtime` takes 1.3 s and the deny/cancel loop 2.1 s;
+// on a host that is also running other agents' builds they reached 5.0 s and hit
+// vitest's 5 s default (an `Error: Test timed out in 5000ms`, never an assertion).
+const PREVIOUS_ASYNC_BUDGET_MS = getConfig().asyncUtilTimeout
+vi.setConfig({ testTimeout: 20_000 })
+
+beforeAll(() => {
+  configure({ asyncUtilTimeout: 5_000 })
+})
+
+afterAll(() => {
+  configure({ asyncUtilTimeout: PREVIOUS_ASYNC_BUDGET_MS })
 })
 
 /** Catalog plus a session: enough to drive the composer's Skill pickers. */
@@ -1231,7 +1262,7 @@ function installReplayHost(): Host {
 
 describe('each turn only shows its own output', () => {
   it('does not replay the previous answer into the next turn', async () => {
-    installReplayHost()
+    const host = installReplayHost()
     render(
       <MemoryRouter initialEntries={['/chat']}>
         <AppRoutes />
@@ -1251,9 +1282,17 @@ describe('each turn only shows its own output', () => {
     )
 
     await send('second')
-    const streaming = await screen.findByTestId('chat-message-streaming')
-    // Several poll ticks: the leftover rows from turn one are readable now.
-    await new Promise((resolve) => setTimeout(resolve, 320))
+    await screen.findByTestId('chat-message-streaming')
+    // Turn one's rows are readable in the ledger now, and every poll serves them
+    // again. Wait for the polls themselves rather than for 320 ms of wall clock:
+    // the assertion means "several reads happened and none of them replayed turn
+    // one", which stays true on a loaded host only if the wait tracks the reads.
+    const reads = () => host.calls.filter((call) => call === 'session_events').length
+    const readsBefore = reads()
+    await waitFor(() => expect(reads()).toBeGreaterThanOrEqual(readsBefore + 2))
+    // Re-queried: the bubble that must not carry turn one's words is the one on
+    // screen now, not a node captured before the polls ran.
+    const streaming = screen.getByTestId('chat-message-streaming')
     expect(within(streaming).queryByText(/第一轮的回答/)).toBeNull()
 
     // Let the turn finish: a poll still running after the test would read the
