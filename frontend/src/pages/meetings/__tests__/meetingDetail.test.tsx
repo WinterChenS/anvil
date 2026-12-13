@@ -54,8 +54,6 @@ interface HostOptions {
   totals?: Record<number, number>
   /** Reject any page past the first with this stable code. */
   failMore?: string
-  /** What `meeting_stop` answers; a promise holds the answer back. */
-  stop?: () => Promise<unknown> | unknown
 }
 
 /**
@@ -113,7 +111,7 @@ function installHost(options: HostOptions = {}): Call[] {
           }
         }
         case 'meeting_stop':
-          return options.stop ? await options.stop() : meeting
+          return meeting
         case 'meeting_recording_snapshot':
           return options.recording ?? idle
         default:
@@ -221,40 +219,6 @@ describe('recording the meeting being read', () => {
       const stop = calls.find((call) => call.command === 'meeting_stop')
       expect((stop?.args as { recordingId?: string })?.recordingId).toBe('rec-live')
     })
-  })
-
-  it('says it is ending while the host seals the file, and sends one stop', async () => {
-    // The third entry to the same stop: the header of the meeting being read.
-    let release: (value: unknown) => void = () => {}
-    const held = new Promise((resolve) => {
-      release = resolve
-    })
-    const calls = installHost({
-      recording: snapshot({
-        recordingId: 'rec-live',
-        meetingId: MEETING_ID,
-        mode: 'dual',
-        state: 'recording',
-        activeMs: 65_000,
-        revision: 9,
-      }),
-      stop: () => held,
-    })
-    renderAt(`/meetings/${MEETING_ID}`)
-
-    await userEvent.click(await screen.findByRole('button', { name: '结束' }))
-    // Same shared state as the page and the floating control: the button says
-    // what is happening and cannot send a second stop.
-    const busy = await screen.findByRole('button', { name: '正在结束…' })
-    expect(busy).toBeDisabled()
-    await userEvent.click(busy)
-    expect(calls.filter((call) => call.command === 'meeting_stop')).toHaveLength(1)
-
-    release(meeting)
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: '结束' })).toBeEnabled()
-    })
-    expect(calls.filter((call) => call.command === 'meeting_stop')).toHaveLength(1)
   })
 
   it('does not borrow the controls of a recording from another meeting', async () => {

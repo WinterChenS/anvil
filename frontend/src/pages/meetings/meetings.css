@@ -781,24 +781,6 @@
   color: var(--muted);
 }
 
-/* The confirmation after a stop from the float: the recording is over, so the
-   dock has no live controls left, only the way into the transcript. */
-.mtg-dock-saved {
-  font-size: var(--text-xs-plus);
-  font-weight: 550;
-  color: var(--fg);
-}
-
-.mtg-dock-saved + .mtg-dock-btn {
-  margin-left: var(--space-1);
-}
-
-.mtg-dock-failed {
-  max-width: 220px;
-  font-size: var(--text-xs);
-  color: var(--danger);
-}
-
 /* ----------------------------------------------------------------- dialogs */
 
 .mtg-backdrop {
@@ -960,14 +942,10 @@
 
 /* The recorder fills the window: the transcript card takes the slack and the
    console stays at the bottom, like a control panel rather than a form that
-   happens to end halfway down. Scoped with `:has` so no other page changes.
-   `height` rather than only `min-height` is what makes the transcript scroll
-   inside the card: with a minimum, a long meeting grew the page and pushed the
-   console below the fold. */
+   happens to end halfway down. Scoped with `:has` so no other page changes. */
 .page-inner:has(> .mtg-record) {
   display: flex;
   flex-direction: column;
-  height: 100%;
   min-height: 100%;
 }
 
@@ -977,136 +955,17 @@
   min-height: 0;
 }
 
-/* The preparation column: the meeting is not running, so the page gives its
-   space to the choices that shape it — and none to a clock. */
-.mtg-prep {
-  display: flex;
-  flex: 1;
-  align-items: center;
-  justify-content: center;
-  min-height: 0;
-  padding: var(--space-2) 0 var(--space-10);
-}
-
-.mtg-prep-card {
-  display: grid;
-  gap: var(--space-5);
-  width: min(480px, 100%);
-  padding: var(--space-8);
-  border: 1px solid var(--border);
-  border-radius: var(--r-lg);
-  background: var(--surface);
-  box-shadow: var(--shadow-xs);
-}
-
-.mtg-prep-title {
-  margin: 0;
-  font-size: var(--text-lg);
-  font-weight: 600;
-  color: var(--fg);
-}
-
-.mtg-prep-field {
-  display: grid;
-  gap: var(--space-2);
-  min-width: 0;
-}
-
-.mtg-field-label {
-  font-size: var(--text-xs-plus);
-  font-weight: 500;
-  color: var(--muted);
-}
-
-.mtg-prep .mtg-chip-select {
-  max-width: none;
-  height: 36px;
-}
-
-.mtg-prep-meta {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--space-3);
-  padding-top: var(--space-3);
-  border-top: 1px solid var(--border);
-  font-size: var(--text-xs);
-  color: var(--muted);
-}
-
-.mtg-prep-meta > :last-child {
-  color: var(--fg-2);
-  text-align: end;
-}
-
-.mtg-prep-note {
-  margin: 0;
-  font-size: var(--text-xs);
-  line-height: 1.6;
-  color: var(--muted);
-}
-
-.mtg-prep-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  flex-wrap: wrap;
-}
-
-/* The recorder's own primary action is one step bigger than a page button. */
-.mtg-prep-start {
-  height: 40px;
-  padding: 0 var(--space-7);
-}
-
-.mtg-prep-importing {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  padding: var(--space-3) var(--space-4);
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
-  background: var(--surface-2);
-  font-size: var(--text-xs-plus);
-  color: var(--fg-2);
-}
-
-.mtg-prep-importing-copy {
-  min-width: 0;
-  flex: 1;
-}
-
-.mtg-prep-consent {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--space-3);
-  margin: 0;
-  padding-top: var(--space-4);
-  border-top: 1px solid var(--border);
-  font-size: var(--text-xs-plus);
-  line-height: 1.6;
-  color: var(--muted);
-}
-
-.mtg-prep-consent svg {
-  flex: none;
-  margin-top: 2px;
-}
-
-/* The recording card: transcript above, console as its floor. */
+/* The recording card: transcript above, console as its floor.
+   The console is three columns so the orb sits on the true centre of the card
+   whatever the actions on either side are. */
 /* No frame: the page itself is the surface. A bordered card inside a bordered
    window was two rectangles for one idea, and the header row read as a second
    title under the page title. */
 .mtg-stage-card {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
-  /* A floor, so a short window scrolls the page instead of crushing the
-     transcript to nothing. */
-  min-height: 320px;
+  min-height: 0;
   flex: 1;
-  /* The console's own breakpoint is written against this card: a container
-     cannot ask about its own width, and the card is the console's parent. */
-  container-type: inline-size;
 }
 
 /* The card is a three-row grid (head, transcript, console). Header and the
@@ -1166,88 +1025,12 @@
 .mtg-stage-status {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-2);
   padding: 4px var(--space-4);
   border-radius: var(--r-full);
   background: var(--surface-2);
   color: var(--fg-2);
   font-size: var(--text-xs);
   line-height: 1;
-}
-
-/* The state is a word, and the dot only repeats it in a colour a glance can
-   catch: a recording that is paused must not look like one that is running. */
-.mtg-stage-status[data-state='recording'] {
-  background: var(--danger-soft);
-  color: var(--danger);
-}
-
-.mtg-stage-status[data-state='paused'] {
-  background: var(--warn-soft);
-  color: var(--warn);
-}
-
-.mtg-state-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
-}
-
-.mtg-stage-status[data-state='recording'] .mtg-state-dot {
-  animation: mtg-pulse 1.6s var(--ease-standard) infinite;
-}
-
-@keyframes mtg-pulse {
-  50% {
-    opacity: 0.3;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .mtg-stage-status[data-state='recording'] .mtg-state-dot {
-    animation: none;
-  }
-}
-
-/* The transcript scrolls inside the wrapper so the way back to the live edge can
-   float above it without being scrolled away with the lines. The explicit row
-   keeps the box the size of the card instead of the size of the transcript. */
-.mtg-stage-body-wrap {
-  position: relative;
-  display: grid;
-  grid-template-rows: minmax(0, 1fr);
-  min-height: 0;
-}
-
-.mtg-follow-btn {
-  position: absolute;
-  left: 50%;
-  bottom: var(--space-4);
-  z-index: 3;
-  transform: translateX(-50%);
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  height: 30px;
-  padding: 0 var(--space-5);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--r-full);
-  background: var(--surface);
-  box-shadow: var(--shadow-md);
-  color: var(--fg);
-  font-size: var(--text-xs-plus);
-  font-weight: 500;
-  cursor: pointer;
-}
-
-.mtg-follow-btn:hover {
-  background: var(--surface-2);
-}
-
-.mtg-follow-btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
 }
 
 .mtg-stage-body {
@@ -1315,323 +1098,127 @@
   background: var(--surface-2);
 }
 
-
 /* ------------------------------------------------------------- the console */
 
-.mtg-console {
-  /* Sources on the left, the one round control in the middle, the ending on the
-     right. The centre column is sized to its button so the sources can never
-     push the control that matters off the middle of the bar. */
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+.mtg-stage {
+  display: flex;
   align-items: center;
-  gap: var(--space-6);
-  width: min(720px, 100%);
+  justify-content: center;
+  gap: var(--space-4);
+  /* A bar, not a full-width panel: with one button in the middle and one action
+     at the end, stretching it across the window left two empty thirds. */
+  width: min(560px, 100%);
   margin: var(--space-4) auto var(--space-2);
-  padding: var(--space-4) var(--space-6);
+  padding: var(--space-3) var(--space-5);
   border: 1px solid var(--border);
   border-radius: 20px;
   background: var(--surface);
   box-shadow: var(--shadow-xs);
 }
 
-.mtg-console-sources {
+.mtg-stage-left {
   min-width: 0;
 }
 
-/* One row per source: a name, a state written as a word rather than a colour,
-   and the bar. The bar is the only thing that moves. */
-.mtg-srcs {
-  display: grid;
-  gap: var(--space-2);
-  min-width: 0;
-}
-
-.mtg-src {
-  display: grid;
-  grid-template-columns: 132px minmax(72px, 1fr);
-  align-items: center;
-  gap: var(--space-3);
-  min-width: 0;
-}
-
-.mtg-src-head {
-  display: flex;
-  align-items: baseline;
-  gap: var(--space-2);
-  min-width: 0;
-}
-
-.mtg-src-label {
-  font-size: var(--text-xs);
-  color: var(--fg-2);
-  white-space: nowrap;
-}
-
-.mtg-src-note {
-  font-size: var(--text-xs);
-  color: var(--muted);
-  white-space: nowrap;
-}
-
-.mtg-src[data-missing] .mtg-src-note {
-  color: var(--danger);
-}
-
-.mtg-src-track {
-  position: relative;
-  height: 6px;
-  border-radius: var(--r-full);
-  background: var(--surface-2);
-  overflow: hidden;
-}
-
-.mtg-src-track i {
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: 0;
-  border-radius: inherit;
-  background: var(--danger);
-  transition: width 90ms linear;
-}
-
-/* Silence is drawn as an empty bar in the neutral ink: a source that is open
-   and picking up nothing must not look like a source that is working. */
-.mtg-src[data-quiet] .mtg-src-track i {
-  background: var(--border-strong);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .mtg-src-track i {
-    transition: none;
-  }
-}
-
-/* The notes choice while the meeting runs: a switch rather than a dialog at the
-   end, because ending the recording must not wait for an answer. */
-.mtg-stage-switch {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  font-size: var(--text-xs-plus);
-  font-family: inherit;
-  text-align: left;
-  cursor: pointer;
-  transition: color var(--motion-fast) var(--ease-standard);
-}
-
-.mtg-stage-switch:hover:not(:disabled) {
-  color: var(--fg);
-}
-
-.mtg-stage-switch[aria-checked='true'] {
-  color: var(--fg);
-}
-
-.mtg-stage-switch:disabled {
-  opacity: 0.55;
-  cursor: default;
-}
-
-.mtg-stage-switch:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 3px;
-  border-radius: var(--r-sm);
-}
-
-/* A track wide enough to read as a switch rather than as the dot of a radio
-   button: two states are told apart by the knob's side and the track's fill. */
-.mtg-switch-track {
-  position: relative;
-  flex: none;
-  width: 34px;
-  height: 18px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--r-full);
-  background: var(--surface-2);
-  transition:
-    background var(--motion-fast) var(--ease-standard),
-    border-color var(--motion-fast) var(--ease-standard);
-}
-
-.mtg-switch-track i {
-  position: absolute;
-  top: 50%;
-  left: 2px;
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
-  background: var(--muted);
-  transform: translateY(-50%);
-  transition:
-    transform var(--motion-fast) var(--ease-emphasized),
-    background var(--motion-fast) var(--ease-standard);
-}
-
-.mtg-stage-switch[aria-checked='true'] .mtg-switch-track {
-  border-color: var(--accent);
-  background: var(--accent);
-}
-
-.mtg-stage-switch[aria-checked='true'] .mtg-switch-track i {
-  background: var(--on-accent);
-  transform: translate(16px, -50%);
-}
-
-
-/* What is left once the file is sealed: one card, one primary action. */
-.mtg-saved {
-  display: grid;
-  gap: var(--space-4);
-  width: min(480px, 100%);
-  margin: 0 auto;
-  padding: var(--space-6) var(--space-7);
-  border: 1px solid color-mix(in oklab, var(--accent) 28%, var(--border));
-  border-radius: var(--r-lg);
-  background: var(--surface);
-  box-shadow: var(--shadow-xs);
-}
-
-.mtg-saved-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-4);
-  flex-wrap: wrap;
-}
-
-.mtg-saved-head h2 {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  margin: 0;
-  font-size: var(--text-md);
-  font-weight: 600;
-  color: var(--fg);
-}
-
-.mtg-saved-head h2 svg {
-  color: var(--success);
-}
-
-.mtg-saved-meta {
-  margin: 0;
-  font-size: var(--text-xs-plus);
-  color: var(--muted);
-  overflow-wrap: anywhere;
-}
-
-/* The name and its button share one row so the field is as wide as the card:
-   a 160px input inside a paragraph of controls is what made the card cramped. */
-.mtg-saved-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: end;
-  gap: var(--space-3);
-}
-
-.mtg-saved-field {
-  display: grid;
-  gap: var(--space-1);
-  min-width: 0;
-}
-
-.mtg-saved-field > span {
-  font-size: var(--text-xs-plus);
-  font-weight: 500;
-  color: var(--muted);
-}
-
-.mtg-saved-field input {
-  height: 34px;
-  padding: 0 var(--space-4);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--r-md);
-  background: var(--surface);
-  color: var(--fg);
-  font-size: var(--text-base);
-  font-family: inherit;
-}
-
-.mtg-saved-field input::placeholder {
-  color: var(--muted);
-}
-
-.mtg-saved-field input:focus {
-  outline: none;
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-}
-
-.mtg-saved-note {
-  margin: 0;
-  font-size: var(--text-xs-plus);
-  color: var(--fg-2);
-}
-
-.mtg-saved-note.mtg-note-error {
-  padding: var(--space-2) var(--space-3);
-  border: 1px solid color-mix(in oklab, var(--danger) 30%, var(--border));
-  border-radius: var(--r-sm);
-  background: var(--danger-soft);
-  color: var(--danger);
-}
-
-.mtg-saved-secondary {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  flex-wrap: wrap;
-}
-
-/* Pause and continue: one round button with its word under it. While recording
-   it is a quiet secondary control — the ending owns the red — and while paused
-   it carries the accent, because continuing is then the action worth taking. */
-.mtg-console-center {
+.mtg-stage-center {
   display: grid;
   justify-items: center;
-  gap: var(--space-2);
-  min-width: 0;
+  gap: 2px;
+  min-width: 132px;
+  font-size: var(--text-sm);
+  font-weight: 550;
+  color: var(--fg);
+}
+
+
+
+
+
+
+/* The orb: a ring of bars around the one button that matters. The ring is
+   absolutely positioned and pointer-transparent so the button keeps its hit
+   area, and so the gear beside it stays clickable. */
+.mtg-orb {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 108px;
+  height: 104px;
+}
+
+.mtg-wave {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  color: var(--muted);
+}
+
+.mtg-wave i {
+  position: absolute;
+  inset: 0 auto 0 calc(50% - 1px);
+  width: 2px;
+  transform: rotate(var(--angle));
+}
+
+.mtg-wave i::after {
+  content: '';
+  position: absolute;
+  bottom: calc(50% + 34px);
+  width: 2px;
+  height: 16px;
+  border-radius: 2px;
+  background: currentColor;
+  transform: scaleY(var(--bar, 0.16));
+  transform-origin: center bottom;
+  opacity: var(--bar-opacity, 0.48);
+  transition:
+    transform 120ms ease-out,
+    opacity 180ms ease;
+}
+
+.mtg-stage[data-state='recording'] .mtg-wave,
+.mtg-stage[data-state='paused'] .mtg-wave {
+  color: var(--accent);
 }
 
 .mtg-orb-btn {
+  position: relative;
+  z-index: 1;
   display: grid;
   place-items: center;
-  width: 44px;
-  height: 44px;
-  padding: 0;
+  width: 54px;
+  height: 54px;
   /* An explicit pill radius, not 50%: the percentage is resolved against the
      used box, and a webview that rounds the box differently turns the button
      into a square with the corners barely touched. */
   border-radius: 999px;
   aspect-ratio: 1 / 1;
   flex: none;
-  border: 1px solid var(--border-strong);
-  background: var(--surface);
-  color: var(--fg);
+  padding: 0;
+  border: 0;
+  background: var(--accent);
+  color: var(--on-accent);
+  box-shadow: var(--shadow-sm);
   cursor: pointer;
   transition:
     background var(--motion-fast) var(--ease-standard),
-    border-color var(--motion-fast) var(--ease-standard),
-    transform var(--motion-fast) var(--ease-emphasized);
+    transform var(--motion-fast) var(--ease-emphasized),
+    box-shadow var(--motion-fast) var(--ease-standard);
 }
 
 .mtg-orb-btn:hover:not(:disabled) {
-  background: var(--surface-2);
-  border-color: var(--muted);
+  background: var(--accent-hover);
+  box-shadow: var(--shadow-md);
 }
 
 .mtg-orb-btn:active:not(:disabled) {
-  transform: scale(0.94);
+  transform: scale(0.93);
 }
 
 .mtg-orb-btn:focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: 3px;
+  outline-offset: 4px;
 }
 
 .mtg-orb-btn:disabled {
@@ -1640,59 +1227,138 @@
 }
 
 .mtg-orb-btn[data-state='recording'] {
-  border-color: color-mix(in oklab, var(--danger) 40%, var(--border));
-  color: var(--danger);
+  background: var(--danger);
 }
 
 .mtg-orb-btn[data-state='paused'] {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: var(--on-accent);
+  background: var(--warn);
 }
 
-.mtg-orb-btn[data-state='paused']:hover:not(:disabled) {
-  border-color: var(--accent-hover);
-  background: var(--accent-hover);
+.mtg-orb-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--on-accent);
 }
 
-.mtg-orb-label {
+/* The capture settings live beside the button, not across the console: the
+   console carries state, the popover carries configuration. */
+.mtg-orb-gear {
+  position: absolute;
+  /* Above the ring: an aria-hidden overlay that paints over a control hides it
+     from the accessibility tree as well as from the eye. */
+  z-index: 2;
+  top: 50%;
+  right: calc(50% + 42px);
+  transform: translateY(-50%);
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition:
+    color var(--motion-fast) var(--ease-standard),
+    background var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard);
+}
+
+.mtg-orb-gear:hover,
+.mtg-orb-gear[data-open='true'] {
+  color: var(--fg);
+  background: var(--surface);
+  border-color: var(--border);
+}
+
+.mtg-orb-gear:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.mtg-panel-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  border: 0;
+  background: transparent;
+  cursor: default;
+}
+
+.mtg-audio-panel {
+  position: absolute;
+  left: 50%;
+  bottom: calc(50% + 46px);
+  z-index: 41;
+  display: grid;
+  gap: var(--space-3);
+  width: min(300px, 78vw);
+  transform: translateX(-50%);
+  padding: var(--space-5);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  text-align: start;
+}
+
+.mtg-audio-panel header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.mtg-audio-panel h3 {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.mtg-audio-panel header > span,
+.mtg-panel-field > span {
   font-size: var(--text-xs);
-  font-weight: 500;
+  font-weight: 400;
   color: var(--muted);
 }
 
-.mtg-console-actions {
+.mtg-panel-field {
+  display: grid;
+  gap: 5px;
+}
+
+.mtg-panel-field .mtg-chip-select {
+  max-width: none;
+}
+
+.mtg-panel-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-top: var(--space-1);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+
+.mtg-panel-meta > :last-child {
+  color: var(--fg-2);
+  text-align: end;
+}
+
+.mtg-stage-actions {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: var(--space-4);
+  gap: var(--space-3);
   flex-wrap: wrap;
   min-width: 0;
-}
-
-/* The console cannot ask about its own width, so the card is the query
-   container, and it is the console's width that the breakpoint describes. */
-@container (max-width: 640px) {
-  .mtg-console {
-    grid-template-columns: auto minmax(0, 1fr);
-    gap: var(--space-3) var(--space-4);
-    padding: var(--space-4);
-  }
-
-  .mtg-console-sources {
-    grid-column: 1 / -1;
-  }
-
-  .mtg-console-center {
-    grid-row: 2;
-    grid-column: 1;
-    justify-items: start;
-  }
-
-  .mtg-console-actions {
-    grid-row: 2;
-    grid-column: 2;
-  }
 }
 
 .mtg-text-btn {
@@ -1765,6 +1431,23 @@
 .mtg-search:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+}
+
+@media (max-width: 760px) {
+  .mtg-stage {
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: center;
+    padding: var(--space-4);
+  }
+
+  .mtg-stage-center {
+    grid-row: 1;
+  }
+
+  .mtg-stage-left,
+  .mtg-stage-actions {
+    justify-content: center;
+  }
 }
 
 /* Device pickers and the capture-mode switch.
@@ -2033,36 +1716,58 @@
 
 /* The live pass runs on the same machine as the meeting; when it falls behind,
    the page says so instead of leaving text that stops mid-sentence. */
-/* The slot keeps its height whether or not it has anything to say: a warning
-   that only sometimes exists would push the transcript down when it appears. */
 .mtg-live-note {
   margin: 0;
-  min-height: 21px;
   padding: 0 var(--space-1) var(--space-3);
   font-size: var(--text-xs-plus);
   color: var(--warn);
 }
 
-
-/* A line arrives whole: the live pass hands back a finished sentence, and typing
-   it out only delayed the reading. A short fade marks the arrival and then gets
-   out of the way. */
-.mtg-record .mtg-segment-row {
-  animation: mtg-line-in 120ms var(--ease-standard) both;
+/* A live line arrives by being written, not by appearing: the ink is tinted with
+   the accent for the length of the sentence and settles to normal as it lands. */
+.mtg-segment-text .is-typing {
+  background-image: linear-gradient(90deg, var(--fg) 0%, var(--fg) 45%, var(--accent) 100%);
+  background-size: 220% 100%;
+  background-position: 100% 0;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: mtg-ink 1.1s linear both;
 }
 
-@keyframes mtg-line-in {
+@keyframes mtg-ink {
   from {
-    opacity: 0;
+    background-position: 100% 0;
   }
   to {
-    opacity: 1;
+    background-position: 0 0;
+  }
+}
+
+.mtg-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 1px;
+  vertical-align: -0.12em;
+  background: var(--accent);
+  animation: mtg-caret 1s steps(2, start) infinite;
+}
+
+@keyframes mtg-caret {
+  50% {
+    opacity: 0;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .mtg-record .mtg-segment-row {
-    animation: none;
+  .mtg-segment-text .is-typing {
+    background: none;
+    -webkit-text-fill-color: currentColor;
+  }
+
+  .mtg-caret {
+    display: none;
   }
 }
 
@@ -2285,21 +1990,64 @@
   padding-right: 40px;
 }
 
-/* The stop action carries words as well as the square: it names what it does,
-   and it is where "ending" is said while the host seals the file. */
+/* The stop action belongs to the same object as the record button: a filled
+   pill with the same rounded language, instead of a bordered button that read
+   as a second form control beside it. */
+/* Mirrors the gear: same size, same distance from the button, on the other side. */
+.mtg-orb-stop {
+  position: absolute;
+  z-index: 2;
+  top: 50%;
+  left: calc(50% + 42px);
+  transform: translateY(-50%);
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  /* A visible circle, unlike the gear: a bare red square floating beside the
+     button does not read as something to press. */
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--surface-2);
+  cursor: pointer;
+  transition:
+    background var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-emphasized);
+}
+
+.mtg-orb-stop:hover:not(:disabled) {
+  background: var(--surface);
+  border-color: var(--border-strong);
+}
+
+.mtg-orb-stop:active:not(:disabled) {
+  transform: translateY(-50%) scale(0.92);
+}
+
+.mtg-orb-stop:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.mtg-orb-stop:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .mtg-stop-btn {
-  white-space: nowrap;
   display: inline-flex;
   align-items: center;
   gap: var(--space-3);
   height: 36px;
   padding: 0 var(--space-6);
-  border: 1px solid transparent;
+  border: 0;
   border-radius: var(--r-full);
-  /* Ending is the red action of this screen. The pause button beside it is a
-     quiet outline, so the colour matches what the row does: stop. */
-  background: var(--danger);
-  color: var(--on-accent);
+  /* Inverse of the page, not another red: the record button owns the accent, and
+     two red controls side by side read as two primary actions. */
+  background: var(--fg);
+  color: var(--surface);
   font-size: var(--text-sm);
   font-weight: 550;
   cursor: pointer;
@@ -2309,7 +2057,7 @@
 }
 
 .mtg-stop-btn:hover:not(:disabled) {
-  background: color-mix(in oklab, var(--danger) 86%, var(--fg));
+  background: color-mix(in oklab, var(--fg) 84%, var(--surface));
 }
 
 .mtg-stop-btn:active:not(:disabled) {
@@ -2326,9 +2074,15 @@
   cursor: default;
 }
 
-/* The spinner inherits the pill's ink, not the page accent: on a red pill the
-   accent ring is nearly invisible. */
-.mtg-stop-btn .mtg-spinner {
-  border-color: color-mix(in oklab, var(--on-accent) 35%, transparent);
-  border-top-color: var(--on-accent);
+.mtg-stop-square {
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  background: var(--danger);
+}
+
+/* The centre column is the orb alone now; the label and the state line under it
+   said what the button and the header already say. */
+.mtg-stage-center {
+  min-width: 0;
 }

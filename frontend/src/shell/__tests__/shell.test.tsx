@@ -1,14 +1,8 @@
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
-import userEvent from '@testing-library/user-event'
-import { readFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { cleanup, render, screen, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it } from 'vitest'
 import { AppRoutes } from '../../App'
-import type { TauriInternals } from '../../host/tauri'
-import { PRIMARY_ROUTES, PRODUCT_ROUTES, ROUTE_ICONS, SHELL_ROUTES, SIDE_NAV_ROUTES, TOOL_ROUTES } from '../routes'
-
-const shellCss = readFileSync(join(resolve(process.cwd(), 'src', 'shell'), 'shell.css'), 'utf8')
+import { PRIMARY_ROUTES, PRODUCT_ROUTES, SHELL_ROUTES, SIDE_NAV_ROUTES, TOOL_ROUTES } from '../routes'
 
 function renderAt(path: string) {
   return render(
@@ -161,88 +155,5 @@ describe('shared shell', () => {
     const status = screen.getByRole('status')
     expect(status).toHaveTextContent('未找到路由 /unknown/route')
     expect(status).toHaveAttribute('data-route-status', 'fallback')
-  })
-})
-
-describe('sidebar first screen (W1)', () => {
-  it('keeps a 27px brand mark and the two fixed rows above the navigation', () => {
-    const { container } = renderAt('/')
-    const sidebar = container.querySelector('.sidebar') as HTMLElement
-    const brand = sidebar.querySelector('.brand') as HTMLElement
-    const mark = sidebar.querySelector('.brand-mark-img') as HTMLElement
-    expect(mark).toHaveAttribute('src', '/brand-mark.png')
-    // The 132×42 wordmark is gone: the mark plus the name is one nav row.
-    expect(sidebar.querySelector('.brand-logo')).toBeNull()
-    expect(brand).toHaveTextContent('Anvil')
-    expect(shellCss).toMatch(/\.brand-mark-img\s*\{[^}]*width:\s*27px/s)
-    expect(shellCss).toMatch(/\.brand-mark-img\s*\{[^}]*height:\s*27px/s)
-
-    // Brand, global search, new chat: fixed above the scrolling history.
-    const order = Array.from(
-      sidebar.querySelectorAll<HTMLElement>('.brand, .sidebar-search, .sidebar-new-chat, .nav-group, .chat-history'),
-    ).map((node) => ['brand', 'sidebar-search', 'sidebar-new-chat', 'nav-group', 'chat-history'].find((name) => node.classList.contains(name)))
-    expect(order).toEqual(['brand', 'sidebar-search', 'sidebar-new-chat', 'nav-group', 'chat-history'])
-    // One new-chat action in the sidebar: the panel keeps its own for the drawer.
-    expect(shellCss).toContain('.sidebar .chat-history-new-btn {')
-    expect(shellCss).toMatch(/\.sidebar \.chat-history-new-btn\s*\{[^}]*display:\s*none/s)
-  })
-
-  it('starts a new conversation from the top row', async () => {
-    const internals = {
-      invoke: async (command: string) => {
-        if (command === 'session_list') return { sessions: [], total: 0, nextCursor: null }
-        if (command === 'session_projects') return []
-        return null
-      },
-    }
-    ;(window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__ =
-      internals as unknown as TauriInternals
-    window.localStorage.setItem('anvil.chat.session', 'old-session')
-    const user = userEvent.setup()
-    renderAt('/agents')
-    const button = screen.getByTestId('sidebar-new-chat')
-    expect(button).toBeEnabled()
-    await user.click(button)
-    await waitFor(() => expect(screen.getByTestId('chat-page')).toBeInTheDocument())
-    expect(window.localStorage.getItem('anvil.chat.session')).toBeNull()
-    delete (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__
-  })
-
-  it('enables the top row only when a conversation can actually be created', () => {
-    renderAt('/')
-    const button = screen.getByTestId('sidebar-new-chat')
-    expect(button).toBeDisabled()
-    expect(button).toHaveAttribute('title', '未接入（G1/G2）')
-  })
-
-  it('keeps workspace and runtime in the footer, and out of the page body', async () => {
-    const user = userEvent.setup()
-    const { container } = renderAt('/')
-    const foot = container.querySelector('.sidebar-foot') as HTMLElement
-    expect(foot.className).not.toContain('is-collapsed')
-    expect(within(foot).getByText('本地运行时')).toBeInTheDocument()
-    expect(within(foot).getByText('未检测')).toBeInTheDocument()
-    expect(within(foot).getByText('本地工作区')).toBeInTheDocument()
-    expect(within(foot).getByText('未连接账号')).toBeInTheDocument()
-    // The workbench reports the consequence (a failed check), not the same line
-    // — and that holds inside its expanded activity panel as well.
-    await user.click(screen.getByTestId('workbench-activity-toggle'))
-    const page = screen.getByTestId('workbench-page')
-    expect(within(page).queryByText('本地运行时')).toBeNull()
-    expect(within(page).queryByText('未检测到已就绪的运行时')).toBeNull()
-  })
-
-  it('gives each tool section its own glyph, and the active one to the trigger', () => {
-    const { container } = renderAt('/')
-    const glyphs = Array.from(container.querySelectorAll('#tools-menu [data-icon]')).map((node) =>
-      node.getAttribute('data-icon'),
-    )
-    expect(glyphs).toEqual(TOOL_ROUTES.map((route) => ROUTE_ICONS[route.id]))
-    expect(new Set(glyphs).size).toBe(TOOL_ROUTES.length)
-    expect(container.querySelector('#nav-tools-trigger [data-icon]')).toHaveAttribute('data-icon', 'layers')
-    cleanup()
-
-    const mcp = renderAt('/mcp')
-    expect(mcp.container.querySelector('#nav-tools-trigger [data-icon]')).toHaveAttribute('data-icon', 'plug')
   })
 })

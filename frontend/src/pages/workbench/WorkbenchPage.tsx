@@ -1,11 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type FocusEvent, type MouseEvent } from 'react'
-import { Link, useLocation, useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { WORKBENCH_ROUTE } from '../../shell/routes'
-import Icon from '../../shell/Icon'
 import { useI18n } from '../../i18n/LanguageProvider'
 import { useChatHistory } from '../../chat/ChatHistoryProvider'
-import { runnableRuntimes, useCatalog } from '../../catalog/useCatalog'
-import { chatReadiness, type ChatReadiness } from '../chat/ChatPage'
 import type { MessageKey } from '../../i18n/catalogue'
 import {
   formatBytes,
@@ -35,13 +32,6 @@ function clockOf(stamp: string): string {
   return new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' }).format(new Date(time))
 }
 
-/** The last path segment: a project is named by its folder, not its full path. */
-function folderName(path: string): string {
-  if (!path) return ''
-  const parts = path.split(/[\\/]/).filter(Boolean)
-  return parts[parts.length - 1] ?? ''
-}
-
 function scheduleStatus(
   row: { lastStatus: string; enabled: boolean },
   t: (key: MessageKey) => string,
@@ -55,31 +45,10 @@ function scheduleStatus(
 type StatKey = 'sessions' | 'toolCalls' | 'tokens' | 'pending'
 type ButtonMode = 'sample' | 'live' | 'unavailable'
 
-/**
- * What the page can say about a number.
- *
- * `zero` is a measured zero, `missing` means the source that would count it does
- * not exist in this build, and `failed` means the read itself failed. They used
- * to share one "0" cell, which let a broken ledger look like a quiet week.
- */
-type StatState = 'value' | 'zero' | 'missing'
-
-/** Which read the numbers came from; the stats render differently for each. */
-type ReadPhase = 'sample' | 'live' | 'loading' | 'failed'
-
-/**
- * The five first-screen situations W1 defines.
- *
- * `checking` is transient and never one of the four named states: it only owns
- * the block while the first read is in flight.
- */
-type NextState = 'checking' | 'failed' | 'noRuntime' | 'noModel' | 'readyEmpty' | 'readyHistory'
-
 interface StatView {
   key: StatKey
   value: string
   sub: string
-  state: StatState
 }
 
 interface CellView {
@@ -103,23 +72,16 @@ interface ActivityView {
 interface ChatView {
   id: string
   title: string
-  /** `agent · time · turns`, the line the chat page's header would show. */
   meta: string
-  /** Just the stamp part of `meta`, for the "last active" line. */
-  time: string
-  /** Folder the session ran in; empty when the ledger row has none. */
-  project: string
-  pending: number
-  running: boolean
+  badge?: string
 }
 
 interface ArtifactView {
   name: string
   ext: string
-  /** Conversation that wrote the file — the closest thing to a project label. */
-  session: string
-  size: string
-  time: string
+  meta: string
+  badge: string
+  tone?: 'success'
 }
 
 interface AgentView {
@@ -137,37 +99,36 @@ interface ScheduleView {
   state: 'done' | 'now' | 'upcoming'
 }
 
-/** One row of the "services and quota" list. Runtime lives in the sidebar. */
-interface ServiceView {
+interface StatusView {
   label: string
   value: string
   live: boolean
 }
 
-/** Everything the page renders. Both the sample fixtures and the real ledger
+/** Everything the cards render. Both the sample fixtures and the real ledger
  *  are mapped into this shape, so no card can accidentally render a fixture
  *  when the real entry is open. */
 interface WorkbenchView {
+  subtitle: string
   greetingName?: string
   stats: StatView[]
   activity: ActivityView
-  /** Up to five, newest first; the real ledger only sends five. */
   chats: ChatView[]
   artifacts: ArtifactView[]
   agents: AgentView[]
   schedules: ScheduleView[]
-  services: ServiceView[]
+  status: StatusView[]
   quota: string
-  /** Ledger-wide unresolved approvals, not just the rows on screen. */
-  pendingTotal: number
   empty: {
     chats: string
     artifacts: string
+    agents: string
     schedules: string
-    services: string
+    status: string
     activity: string
   }
   foot: string
+  artifactSubtitle: string
   sourceNote: string
 }
 
@@ -258,12 +219,12 @@ function sampleView(
     }
   }
   return {
+    subtitle: '',
     greetingName: sampleWorkbench.greetingName,
     stats: sampleWorkbench.stats.map((stat) => ({
       key: stat.key,
       value: stat.value,
       sub: t(stat.sub as MessageKey),
-      state: 'value',
     })),
     activity: {
       cells,
@@ -274,18 +235,18 @@ function sampleView(
       monthLabels: monthLabels(cells, language),
     },
     chats: sampleWorkbench.chats.map((chat) => ({
-      id: chat.title,
+      id: '',
       title: chat.title,
       meta: chat.meta,
-      time: chat.time,
-      project: '',
-      pending: chat.status === 'pending' ? 1 : 0,
-      running: false,
+      badge: chat.status ? 'pending' : undefined,
     })),
-    artifacts: sampleWorkbench.artifacts.map((artifact) => {
-      const [session = '', size = '', time = ''] = artifact.meta.split(' · ')
-      return { name: artifact.name, ext: artifact.extension, session, size, time }
-    }),
+    artifacts: sampleWorkbench.artifacts.map((artifact) => ({
+      name: artifact.name,
+      ext: artifact.extension,
+      meta: artifact.meta,
+      badge: artifact.status,
+      tone: artifact.status === 'published' ? 'success' : undefined,
+    })),
     agents: sampleWorkbench.agents.map((agent) => ({
       initial: agent.initial,
       name: agent.name,
@@ -294,15 +255,11 @@ function sampleView(
       label: '',
     })),
     schedules: sampleWorkbench.schedules.map((schedule) => ({ ...schedule })),
-    services: sampleWorkbench.services.map((row) => ({
-      label: t(row.labelKey),
-      value: row.value,
-      live: true,
-    })),
+    status: sampleWorkbench.status.map((row) => ({ label: '', value: row.value, live: true })),
     quota: sampleWorkbench.quota,
-    pendingTotal: sampleWorkbench.chats.filter((chat) => chat.status === 'pending').length,
-    empty: { chats: '', artifacts: '', schedules: '', services: '', activity: '' },
+    empty: { chats: '', artifacts: '', agents: '', schedules: '', status: '', activity: '' },
     foot: '',
+    artifactSubtitle: '',
     sourceNote: '',
   }
 }
@@ -312,7 +269,6 @@ function liveView(
   overview: WorkbenchOverview,
   t: (key: MessageKey, params?: Record<string, string | number>) => string,
   language: string,
-  projectOf: (sessionId: string) => string,
 ): WorkbenchView {
   const { stats, activity, status, sources } = overview
   const cells: CellView[] = activity.cells.map((cell) => ({
@@ -328,28 +284,25 @@ function liveView(
   }))
   const count = (value: number) => formatCount(value, language)
   const signed = `${stats.sessionsDelta >= 0 ? '+' : ''}${count(stats.sessionsDelta)}`
-  const ledger = sources.ledger
   return {
+    subtitle: t('workbench.subtitle.live', {
+      sessions: count(stats.sessionsThisWeek),
+      tools: count(stats.toolCalls),
+      active: count(stats.activeSessions),
+    }),
     stats: [
       {
         key: 'sessions',
         value: count(stats.sessionsThisWeek),
-        sub:
-          stats.sessionsThisWeek > 0
-            ? t('workbench.stats.sessionsDeltaLive', { delta: signed })
-            : t('workbench.stats.zeroSessions'),
-        state: !ledger ? 'missing' : stats.sessionsThisWeek > 0 ? 'value' : 'zero',
+        sub: t('workbench.stats.sessionsDeltaLive', { delta: signed }),
       },
       {
         key: 'toolCalls',
         value: count(stats.toolCalls),
         sub:
-          stats.toolCalls === 0
-            ? t('workbench.stats.zeroTools')
-            : stats.toolSuccessRate === null
-              ? t('workbench.stats.successRateMissing')
-              : t('workbench.stats.successRateLive', { rate: stats.toolSuccessRate.toFixed(1) }),
-        state: !ledger ? 'missing' : stats.toolCalls > 0 ? 'value' : 'zero',
+          stats.toolSuccessRate === null
+            ? t('workbench.stats.successRateMissing')
+            : t('workbench.stats.successRateLive', { rate: stats.toolSuccessRate.toFixed(1) }),
       },
       {
         key: 'tokens',
@@ -360,16 +313,11 @@ function liveView(
               output: formatTokens(stats.tokensOutput, language),
             })
           : t('workbench.stats.tokensMissing'),
-        state: !stats.tokensReported ? 'missing' : stats.tokens > 0 ? 'value' : 'zero',
       },
       {
         key: 'pending',
         value: count(stats.pendingApprovals),
-        sub:
-          stats.pendingApprovals > 0
-            ? t('workbench.stats.pendingSubLive')
-            : t('workbench.stats.zeroPending'),
-        state: !ledger ? 'missing' : stats.pendingApprovals > 0 ? 'value' : 'zero',
+        sub: t('workbench.stats.pendingSubLive'),
       },
     ],
     activity: {
@@ -380,28 +328,30 @@ function liveView(
       streak: count(activity.longestStreak),
       monthLabels: monthLabels(cells, language),
     },
-    chats: overview.chats.map((chat) => {
-      const time = relativeTime(chat.updatedAt, language) || chat.updatedAt
-      return {
-        id: chat.id,
-        title: chat.title || t('workbench.chats.untitled'),
-        meta: t('workbench.chats.meta', {
-          agent: chat.agent || chat.model || '—',
-          time,
-          turns: count(chat.turns),
-        }),
-        time,
-        project: folderName(projectOf(chat.id)),
-        pending: chat.pending,
-        running: chat.status === 'running',
-      }
-    }),
+    chats: overview.chats.map((chat) => ({
+      id: chat.id,
+      title: chat.title || t('workbench.chats.untitled'),
+      meta: t('workbench.chats.meta', {
+        agent: chat.agent || chat.model || '—',
+        time: relativeTime(chat.updatedAt, language) || chat.updatedAt,
+        turns: count(chat.turns),
+      }),
+      badge:
+        chat.pending > 0
+          ? t('workbench.status.pending')
+          : chat.status === 'running'
+            ? t('workbench.chats.running')
+            : undefined,
+    })),
     artifacts: overview.artifacts.map((artifact) => ({
       name: artifact.name,
       ext: artifact.ext.toUpperCase() || 'FILE',
-      session: artifact.session,
-      size: formatBytes(artifact.bytes, language),
-      time: relativeTime(artifact.at, language) || artifact.at,
+      meta: t('workbench.artifacts.meta', {
+        session: artifact.session || '—',
+        size: formatBytes(artifact.bytes, language),
+        time: relativeTime(artifact.at, language) || artifact.at,
+      }),
+      badge: t('workbench.status.localFile'),
     })),
     agents: overview.agents.map((agent) => ({
       initial: agent.initial || 'A',
@@ -423,7 +373,18 @@ function liveView(
       }),
       state: row.enabled ? 'upcoming' : 'done',
     })),
-    services: [
+    status: [
+      {
+        label: t('workbench.status.runtime'),
+        value: status.runtimeTotal
+          ? t('workbench.status.runtimeValue', {
+              label: status.runtimeLabel || '—',
+              ready: count(status.runtimeReady),
+              total: count(status.runtimeTotal),
+            })
+          : t('workbench.status.noRuntime'),
+        live: sources.catalog && status.runtimeReady > 0,
+      },
       {
         label: t('workbench.status.mcp'),
         value: t('workbench.status.mcpValue', {
@@ -441,52 +402,94 @@ function liveView(
       },
     ],
     quota: sources.quota ? '—' : t('workbench.status.quotaUnavailable'),
-    pendingTotal: stats.pendingApprovals,
     empty: {
       chats: t('workbench.chats.emptyLive'),
       artifacts: t('workbench.artifacts.emptyLive'),
+      agents: t('workbench.agents.emptyLive'),
       schedules: t('workbench.schedules.unavailable'),
-      services: t('workbench.status.empty'),
+      status: t('workbench.status.empty'),
       activity: t('workbench.activity.emptyLive'),
     },
     foot: t('workbench.activity.footLive'),
+    artifactSubtitle: t('workbench.artifacts.subtitleLive', { count: count(overview.artifacts.length) }),
     sourceNote: t('workbench.sources.note'),
   }
 }
 
-function WorkbenchStats({ view, phase }: { view: WorkbenchView | null; phase: ReadPhase }) {
+function ActionButton({
+  labelKey,
+  mode,
+  onAction,
+  primary = false,
+  small = false,
+}: {
+  labelKey: MessageKey
+  mode: ButtonMode
+  onAction: () => void
+  primary?: boolean
+  small?: boolean
+}) {
+  const { t } = useI18n()
+  const className = `btn${primary ? ' btn-primary' : ''}${small ? ' btn-sm' : ''}`
+  if (mode === 'unavailable') {
+    return (
+      <button type="button" className={className} disabled title={t('workbench.action.unavailable')}>
+        {t(labelKey)}
+      </button>
+    )
+  }
+  return (
+    <button
+      type="button"
+      className={className}
+      title={mode === 'sample' ? t('workbench.action.sampleNotice') : undefined}
+      onClick={onAction}
+    >
+      {t(labelKey)}
+    </button>
+  )
+}
+
+/** One card action: sample mode only emits a notice, the real entry navigates. */
+function CardAction({
+  labelKey,
+  path,
+  actions,
+}: {
+  labelKey: MessageKey
+  path: string
+  actions: Actions
+}) {
+  const { t } = useI18n()
+  return (
+    <ActionButton
+      labelKey={labelKey}
+      mode={actions.mode}
+      small
+      onAction={() =>
+        actions.mode === 'sample'
+          ? actions.notice(t('workbench.action.sampleNotice'))
+          : actions.go(path)
+      }
+    />
+  )
+}
+
+function WorkbenchStats({ view }: { view: WorkbenchView | null }) {
   const { t } = useI18n()
   return (
     <section className="wb-stats" aria-labelledby="wb-stats-title">
-      <h3 id="wb-stats-title" className="sr-only">
+      <h2 id="wb-stats-title" className="sr-only">
         {t('workbench.stats.title')}
-      </h3>
+      </h2>
       <div className="wb-stat-grid">
         {Object.entries(STAT_LABELS).map(([key, labelKey]) => {
           const stat = view?.stats.find((entry) => entry.key === key)
-          const state: StatState | 'failed' | 'loading' =
-            phase === 'failed' ? 'failed' : phase === 'loading' ? 'loading' : (stat?.state ?? 'missing')
-          const value =
-            state === 'failed' || state === 'loading' || state === 'missing' ? '—' : (stat?.value ?? '—')
-          const sub =
-            state === 'failed'
-              ? t('workbench.stats.readFailed')
-              : state === 'loading'
-                ? t('workbench.loading')
-                : state === 'missing'
-                  ? (stat?.sub ?? t('workbench.stats.emptySub'))
-                  : (stat?.sub ?? '')
           return (
-            <div
-              className="wb-stat"
-              key={key}
-              data-stat={key}
-              data-state={state}
-              data-source={phase === 'sample' ? 'sample' : phase}
-            >
+            <div className="wb-stat" key={key} data-stat={key} data-source={view ? 'live' : 'empty'}>
               <div className="wb-stat-label">{t(labelKey)}</div>
-              <div className="wb-stat-value">{value}</div>
-              <div className="wb-stat-sub">{sub}</div>
+              <div className="wb-stat-value">{stat?.value ?? '0'}</div>
+              <div className="wb-stat-sub">{stat ? stat.sub || t('workbench.stats.emptySub') : t('workbench.stats.emptySub')}</div>
             </div>
           )
         })}
@@ -640,12 +643,141 @@ function ActivityHeatmap({
   )
 }
 
-function SchedulesList({ view }: { view: WorkbenchView | null }) {
+function ChatsCard({ view, actions }: { view: WorkbenchView | null; actions: Actions }) {
+  const { t } = useI18n()
+  return (
+    <section className="wb-card" aria-labelledby="wb-chats-title">
+      <div className="wb-card-head">
+        <h3 id="wb-chats-title">{t('workbench.chats.title')}</h3>
+        <span className="wb-card-sub">{t('workbench.chats.subtitle')}</span>
+        <div className="wb-card-actions">
+          <CardAction labelKey="workbench.action.allChats" path="/chat" actions={actions} />
+        </div>
+      </div>
+      {!view || view.chats.length === 0 ? (
+        <div className="wb-card-body">
+          <p className="wb-empty">{view ? view.empty.chats : t('workbench.chats.empty')}</p>
+        </div>
+      ) : (
+        <ul className="wb-list">
+          {view.chats.map((chat, index) => (
+            <li className="wb-row" key={chat.id || `${chat.title}-${index}`}>
+              <span className="wb-row-icon" aria-hidden="true">
+                ◌
+              </span>
+              <div className="wb-row-main">
+                <div className="wb-row-title">
+                  {chat.title}
+                  {chat.badge ? <span className="wb-badge wb-badge-warn">{chat.badge}</span> : null}
+                </div>
+                <div className="wb-row-sub">{chat.meta}</div>
+              </div>
+              <ActionButton
+                labelKey="workbench.action.continue"
+                mode={actions.mode}
+                small
+                onAction={() =>
+                  actions.mode === 'sample'
+                    ? actions.notice(t('workbench.action.sampleNotice'))
+                    : actions.resume(chat.id)
+                }
+              />
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  )
+}
+
+function ArtifactsCard({ view, actions }: { view: WorkbenchView | null; actions: Actions }) {
+  const { t } = useI18n()
+  return (
+    <section className="wb-card" aria-labelledby="wb-artifacts-title">
+      <div className="wb-card-head">
+        <h3 id="wb-artifacts-title">{t('workbench.artifacts.title')}</h3>
+        {view ? (
+          <span className="wb-card-sub">{view.artifactSubtitle || t('workbench.artifacts.subtitle')}</span>
+        ) : null}
+        <div className="wb-card-actions">
+          <CardAction labelKey="workbench.action.all" path="/library" actions={actions} />
+        </div>
+      </div>
+      {!view || view.artifacts.length === 0 ? (
+        <div className="wb-card-body">
+          <p className="wb-empty">{view ? view.empty.artifacts : t('workbench.artifacts.empty')}</p>
+        </div>
+      ) : (
+        <ul className="wb-list">
+          {view.artifacts.map((artifact, index) => (
+            <li className="wb-row" key={`${artifact.name}-${index}`}>
+              <span className="wb-file-ext" aria-hidden="true">
+                {artifact.ext}
+              </span>
+              <div className="wb-row-main">
+                <div className="wb-row-title">{artifact.name}</div>
+                <div className="wb-row-sub">{artifact.meta}</div>
+              </div>
+              <span className={`wb-badge${artifact.tone === 'success' ? ' wb-badge-success' : ''}`}>
+                {artifact.badge === 'published'
+                  ? t('workbench.status.published')
+                  : artifact.badge === 'draft'
+                    ? t('workbench.status.draft')
+                    : artifact.badge}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  )
+}
+
+function AgentsCard({ view, actions }: { view: WorkbenchView | null; actions: Actions }) {
+  const { t } = useI18n()
+  return (
+    <section className="wb-card" aria-labelledby="wb-agents-title">
+      <div className="wb-card-head">
+        <h3 id="wb-agents-title">{t('workbench.agents.title')}</h3>
+        <div className="wb-card-actions">
+          <CardAction labelKey="workbench.action.manage" path="/agents" actions={actions} />
+        </div>
+      </div>
+      {!view || view.agents.length === 0 ? (
+        <div className="wb-card-body">
+          <p className="wb-empty">{view ? view.empty.agents : t('workbench.agents.empty')}</p>
+        </div>
+      ) : (
+        <ul className="wb-list">
+          {view.agents.map((agent) => (
+            <li className="wb-row" key={agent.name}>
+              <span className="wb-agent-badge" aria-hidden="true">
+                {agent.initial}
+              </span>
+              <div className="wb-row-main">
+                <div className="wb-row-title">{agent.name}</div>
+                <div className="wb-row-sub">{agent.meta}</div>
+              </div>
+              <span className={`wb-badge${agent.ready ? ' wb-badge-success' : ''}`}>
+                {agent.label || t('workbench.agents.ready')}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  )
+}
+
+function SchedulesCard({ view, actions }: { view: WorkbenchView | null; actions: Actions }) {
   const { t } = useI18n()
   return (
     <section className="wb-card" aria-labelledby="wb-schedules-title">
       <div className="wb-card-head">
         <h3 id="wb-schedules-title">{t('workbench.schedules.title')}</h3>
+        <div className="wb-card-actions">
+          <CardAction labelKey="workbench.action.all" path="/schedules" actions={actions} />
+        </div>
       </div>
       {!view || view.schedules.length === 0 ? (
         <div className="wb-card-body">
@@ -655,7 +787,7 @@ function SchedulesList({ view }: { view: WorkbenchView | null }) {
         <div className="wb-card-body">
           <div className="wb-timeline">
             {view.schedules.map((schedule) => (
-              <div className={`wb-timeline-item is-${schedule.state}`} key={`${schedule.time}-${schedule.title}`}>
+              <div className={`wb-timeline-item is-${schedule.state}`} key={schedule.time}>
                 <div className="wb-timeline-time">{schedule.time}</div>
                 <div>
                   <div className="wb-timeline-title">{schedule.title}</div>
@@ -670,24 +802,22 @@ function SchedulesList({ view }: { view: WorkbenchView | null }) {
   )
 }
 
-/** MCP, connectors and quota. The runtime is the sidebar footer's sentence, not
- *  this page's: one fact, one place. */
-function ServicesCard({ view }: { view: WorkbenchView | null }) {
+function StatusCard({ view }: { view: WorkbenchView | null }) {
   const { t } = useI18n()
   return (
-    <section className="wb-card" aria-labelledby="wb-services-title">
+    <section className="wb-card" aria-labelledby="wb-status-title">
       <div className="wb-card-head">
-        <h3 id="wb-services-title">{t('workbench.status.title')}</h3>
+        <h3 id="wb-status-title">{t('workbench.status.title')}</h3>
       </div>
       <div className="wb-card-body">
-        {!view || view.services.length === 0 ? (
-          <p className="wb-empty">{view ? view.empty.services : t('workbench.status.empty')}</p>
+        {!view || view.status.length === 0 ? (
+          <p className="wb-empty">{view ? view.empty.status : t('workbench.status.empty')}</p>
         ) : (
           <div className="wb-status-list">
-            {view.services.map((row, index) => (
+            {view.status.map((row, index) => (
               <div className="wb-status-row" key={`${row.label}-${index}`}>
                 <span className={`wb-live-dot${row.live ? '' : ' is-off'}`} aria-hidden="true" />
-                <span>{row.label}</span>
+                <span>{row.label || t(sampleWorkbench.status[index]?.labelKey ?? 'workbench.status.runtime')}</span>
                 <span className="wb-status-value">{row.value}</span>
               </div>
             ))}
@@ -709,346 +839,6 @@ function ServicesCard({ view }: { view: WorkbenchView | null }) {
   )
 }
 
-/**
- * The first thing the page offers, per W1.
- *
- * Order is fixed: something a person has to approve, then work that can be
- * continued, then statistics. The block below is shared by the three "nothing
- * to continue yet" states, so finishing the configuration turns the same box
- * into 「新建对话」 instead of moving the reader elsewhere.
- */
-function NextBlock({
-  state,
-  view,
-  actions,
-  readiness,
-  readinessDetail,
-  models,
-  firstAction,
-  onRecheck,
-}: {
-  state: NextState
-  view: WorkbenchView | null
-  actions: Actions
-  readiness: ChatReadiness
-  readinessDetail: string | null
-  models: number
-  firstAction: boolean
-  onRecheck: () => void
-}) {
-  const { t } = useI18n()
-  const titleKey: MessageKey =
-    state === 'checking'
-      ? 'chat.ready.checking'
-      : state === 'failed'
-        ? 'chat.ready.failed'
-        : state === 'noRuntime'
-          ? 'chat.ready.noRuntime'
-          : state === 'noModel'
-            ? 'chat.ready.noModel'
-            : 'workbench.next.title'
-  const descKey: MessageKey | null =
-    state === 'failed'
-      ? 'workbench.next.failedDesc'
-      : state === 'noRuntime'
-        ? 'workbench.next.noRuntimeDesc'
-        : state === 'noModel'
-          ? 'workbench.next.noModelDesc'
-          : state === 'readyEmpty'
-            ? 'workbench.next.newDesc'
-            : null
-  const last = view?.chats[0]
-  const ready = view?.agents.filter((agent) => agent.ready) ?? []
-  const sample = actions.mode === 'sample'
-
-  return (
-    <section
-      className="wb-next"
-      data-wb-slot="next"
-      data-testid="workbench-next"
-      data-state={state}
-      aria-labelledby="wb-next-title"
-    >
-      <div className="wb-next-head">
-        <div className="wb-next-copy">
-          <h2 id="wb-next-title">{t(titleKey)}</h2>
-          {state === 'readyHistory' && last ? (
-            <p className="wb-next-desc" data-testid="workbench-next-desc">
-              {t('workbench.next.lastAt', { time: last.time })}
-            </p>
-          ) : descKey ? (
-            <p className="wb-next-desc" data-testid="workbench-next-desc">
-              {t(descKey)}
-            </p>
-          ) : null}
-        </div>
-        <div className="wb-next-actions" data-testid="workbench-next-actions">
-          {state === 'checking' ? null : state === 'failed' ? (
-            <button
-              type="button"
-              className="btn btn-primary"
-              data-testid="workbench-recheck"
-              {...(firstAction ? { 'data-first-action': '' } : {})}
-              onClick={onRecheck}
-            >
-              <Icon name="refresh" size={13} />
-              {t('chat.ready.recheck')}
-            </button>
-          ) : state === 'noRuntime' || state === 'noModel' ? (
-            <Link
-              className="btn btn-primary"
-              data-testid="workbench-setup"
-              {...(firstAction ? { 'data-first-action': '' } : {})}
-              to={state === 'noRuntime' ? '/settings#runtime' : '/settings#models'}
-            >
-              {t(state === 'noRuntime' ? 'chat.ready.setupRuntime' : 'chat.ready.chooseModel')}
-            </Link>
-          ) : (
-            <>
-              {state === 'readyHistory' && last ? (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  data-testid="workbench-resume-last"
-                  title={sample ? t('workbench.action.sampleNotice') : undefined}
-                  {...(firstAction ? { 'data-first-action': '' } : {})}
-                  onClick={() =>
-                    sample ? actions.notice(t('workbench.action.sampleNotice')) : actions.resume(last.id)
-                  }
-                >
-                  {t('workbench.next.resume')}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  data-testid="workbench-new-chat"
-                  title={sample ? t('workbench.action.sampleNotice') : undefined}
-                  {...(firstAction ? { 'data-first-action': '' } : {})}
-                  onClick={() =>
-                    sample ? actions.notice(t('workbench.action.sampleNotice')) : actions.newChat()
-                  }
-                >
-                  <Icon name="plus" size={13} />
-                  {t('workbench.action.newChat')}
-                </button>
-              )}
-              {state === 'readyHistory' ? (
-                <button
-                  type="button"
-                  className="btn"
-                  data-testid="workbench-new-chat"
-                  onClick={() =>
-                    sample ? actions.notice(t('workbench.action.sampleNotice')) : actions.newChat()
-                  }
-                >
-                  {t('workbench.action.newChat')}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() =>
-                    sample ? actions.notice(t('workbench.action.sampleNotice')) : actions.go('/agents')
-                  }
-                >
-                  {t('workbench.action.configureAgent')}
-                </button>
-              )}
-            </>
-          )}
-        </div>
-      </div>
-
-      {state === 'failed' && readinessDetail ? (
-        <details className="wb-next-details" data-testid="workbench-failed">
-          <summary>{t('chat.ready.details')}</summary>
-          <p>{t('workbench.failed', { detail: readinessDetail })}</p>
-        </details>
-      ) : null}
-
-      {view && readiness !== 'ready' && state === 'readyHistory' ? (
-        // Continuing an old conversation still needs a model: say why the next
-        // send would fail, without taking the primary action from the resume.
-        <p className="wb-next-note" data-testid="workbench-readiness-note" data-state={readiness}>
-          <Icon name="alert" size={12} />
-          <span>{t(stateKeyFor(readiness))}</span>
-        </p>
-      ) : null}
-
-      {state === 'readyEmpty' || state === 'readyHistory' ? (
-        <p className="wb-next-available" data-testid="workbench-next-available">
-          {ready.length > 0
-            ? t('workbench.next.available', { names: ready.slice(0, 3).map((agent) => agent.name).join(' · ') })
-            : t('workbench.next.noAgents')}
-          {models > 0 ? ` · ${t('workbench.next.models', { count: models })}` : ''}
-        </p>
-      ) : null}
-
-      {state === 'readyEmpty' ? (
-        <p className="wb-next-hint" data-testid="workbench-next-hint">
-          {t('workbench.next.emptyHint')}
-        </p>
-      ) : null}
-
-      {state === 'readyHistory' ? (
-        <div className="wb-next-grid">
-          <section className="wb-next-column" aria-labelledby="wb-recent-chats-title">
-            <div className="wb-next-column-head">
-              <h3 id="wb-recent-chats-title">{t('workbench.chats.title')}</h3>
-              <span className="wb-card-sub">{t('workbench.chats.subtitle')}</span>
-            </div>
-            <ul className="wb-list" data-testid="workbench-recent-chats">
-              {(view?.chats ?? []).slice(0, 5).map((chat) => (
-                <li className="wb-row" key={chat.id} data-chat-id={chat.id}>
-                  <div className="wb-row-main">
-                    <div className="wb-row-title">
-                      <span className="wb-row-name">{chat.title}</span>
-                      {chat.pending > 0 ? (
-                        <span className="wb-badge wb-badge-warn">{t('workbench.status.pending')}</span>
-                      ) : null}
-                      {chat.running ? <span className="wb-badge">{t('workbench.chats.running')}</span> : null}
-                    </div>
-                    <div className="wb-row-sub">
-                      {chat.project ? <span className="wb-row-project">{chat.project}</span> : null}
-                      {chat.project ? ' · ' : ''}
-                      {chat.meta}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    aria-label={`${t('workbench.action.continue')} ${chat.title}`}
-                    title={sample ? t('workbench.action.sampleNotice') : undefined}
-                    onClick={() =>
-                      sample ? actions.notice(t('workbench.action.sampleNotice')) : actions.resume(chat.id)
-                    }
-                  >
-                    {t('workbench.action.continue')}
-                  </button>
-                </li>
-              ))}
-            </ul>
-            {view && view.chats.length === 0 ? <p className="wb-empty">{view.empty.chats}</p> : null}
-          </section>
-          <section className="wb-next-column" aria-labelledby="wb-recent-artifacts-title">
-            <div className="wb-next-column-head">
-              <h3 id="wb-recent-artifacts-title">{t('workbench.artifacts.title')}</h3>
-            </div>
-            {view && view.artifacts.length > 0 ? (
-              <ul className="wb-list" data-testid="workbench-recent-artifacts">
-                {view.artifacts.slice(0, 5).map((artifact, index) => (
-                  <li className="wb-row" key={`${artifact.name}-${index}`}>
-                    <span className="wb-file-ext" aria-hidden="true">
-                      {artifact.ext}
-                    </span>
-                    <div className="wb-row-main">
-                      <div className="wb-row-title">{artifact.name}</div>
-                      <div className="wb-row-sub">
-                        {artifact.session ? `${artifact.session} · ` : ''}
-                        {artifact.size} · {artifact.time}
-                      </div>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="wb-empty">{view ? view.empty.artifacts : t('workbench.artifacts.empty')}</p>
-            )}
-          </section>
-        </div>
-      ) : null}
-    </section>
-  )
-}
-
-/** The C1 label for a readiness the page is only reporting, not acting on. */
-function stateKeyFor(readiness: ChatReadiness): MessageKey {
-  if (readiness === 'checking') return 'chat.ready.checking'
-  if (readiness === 'failed') return 'chat.ready.failed'
-  if (readiness === 'noRuntime') return 'chat.ready.noRuntime'
-  if (readiness === 'noModel') return 'chat.ready.noModel'
-  return 'workbench.next.title'
-}
-
-/** Something waiting for a person: the top item, the remaining count, a jump. */
-function AttentionBlock({
-  view,
-  actions,
-  firstAction,
-}: {
-  view: WorkbenchView
-  actions: Actions
-  firstAction: boolean
-}) {
-  const { t } = useI18n()
-  const top = view.chats.find((chat) => chat.pending > 0)
-  const remaining = Math.max(0, view.pendingTotal - (top?.pending ?? 0))
-  const sample = actions.mode === 'sample'
-  return (
-    <section
-      className="wb-attention"
-      data-wb-slot="attention"
-      data-testid="workbench-attention"
-      data-pending={view.pendingTotal}
-      aria-labelledby="wb-attention-title"
-    >
-      <div className="wb-attention-head">
-        <div className="wb-attention-copy">
-          <h2 id="wb-attention-title">{t('workbench.attention.title')}</h2>
-          {top ? (
-            <p className="wb-attention-item" data-testid="workbench-attention-item">
-              <span className="wb-attention-title">{top.title}</span>
-              <span className="wb-badge wb-badge-warn">
-                {t('workbench.attention.pending', { count: top.pending })}
-              </span>
-              {top.running ? <span className="wb-badge">{t('workbench.chats.running')}</span> : null}
-            </p>
-          ) : (
-            <p className="wb-attention-item" data-testid="workbench-attention-item">
-              {t('workbench.attention.other', { count: view.pendingTotal })}
-            </p>
-          )}
-          {top ? <p className="wb-attention-meta">{top.meta}</p> : null}
-        </div>
-        <div className="wb-attention-actions">
-          {top ? (
-            <button
-              type="button"
-              className="btn btn-primary"
-              data-testid="workbench-attention-open"
-              title={sample ? t('workbench.action.sampleNotice') : undefined}
-              {...(firstAction ? { 'data-first-action': '' } : {})}
-              onClick={() =>
-                sample ? actions.notice(t('workbench.action.sampleNotice')) : actions.resume(top.id)
-              }
-            >
-              {t('workbench.attention.open')}
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="btn btn-primary"
-              data-testid="workbench-attention-open"
-              {...(firstAction ? { 'data-first-action': '' } : {})}
-              onClick={() =>
-                sample ? actions.notice(t('workbench.action.sampleNotice')) : actions.go('/chat')
-              }
-            >
-              {t('workbench.attention.all')}
-            </button>
-          )}
-        </div>
-      </div>
-      {remaining > 0 ? (
-        <p className="wb-attention-remaining" data-testid="workbench-attention-count">
-          {t('workbench.attention.remaining', { count: remaining })}
-        </p>
-      ) : null}
-    </section>
-  )
-}
-
 export default function WorkbenchPage() {
   const { t, language } = useI18n()
   const navigate = useNavigate()
@@ -1060,11 +850,6 @@ export default function WorkbenchPage() {
   const [loading, setLoading] = useState(false)
   const [failed, setFailed] = useState('')
   const [notice, setNotice] = useState('')
-  const [reloadSeq, setReloadSeq] = useState(0)
-  const [logOpen, setLogOpen] = useState(false)
-  // The same catalog read the chat page's model picker uses, so the workbench
-  // reaches the same readiness conclusion instead of inventing a second one.
-  const catalog = useCatalog(host && !sample)
 
   useEffect(() => {
     if (sample || !host) return
@@ -1087,52 +872,16 @@ export default function WorkbenchPage() {
     return () => {
       cancelled = true
     }
-  }, [sample, host, weeks, reloadSeq])
-
-  // Project folders are not on the overview row, but the ledger list the shell
-  // already holds has them: a row is enriched by session id, never invented.
-  const projectsBySession = useMemo(() => {
-    const map = new Map<string, string>()
-    for (const session of history.sessions) map.set(session.id, session.projectPath ?? '')
-    return map
-  }, [history.sessions])
-
-  const usableRuntimes = runnableRuntimes(catalog.snapshot)
-  const usableModelCount = (catalog.snapshot?.models ?? []).filter(
-    (model) =>
-      model.enabled && usableRuntimes.some((runtime) => runtime.runtimeId === model.runtimeId),
-  ).length
-
-  const readiness: ChatReadiness = sample
-    ? 'ready'
-    : chatReadiness({
-        // The workbench's own boot: the host answered the overview or it did not.
-        status: !host ? 'unavailable' : failed ? 'error' : overview ? 'ready' : 'loading',
-        runtimes: usableRuntimes.length,
-        models: usableModelCount,
-        scanning: catalog.snapshot?.scanning === true,
-        syncing: catalog.refreshing,
-        catalogStatus: catalog.status,
-      })
-  const readinessDetail =
-    failed ||
-    catalog.error ||
-    (!host ? t('chat.ready.detailNoHost') : null)
+  }, [sample, host, weeks])
 
   const view = useMemo(() => {
     if (sample) return sampleView(weeks, language, t)
     if (!overview) return null
-    return liveView(overview, t, language, (id) => projectsBySession.get(id) ?? '')
-  }, [sample, overview, weeks, language, t, projectsBySession])
-
-  const phase: ReadPhase = sample ? 'sample' : failed || !host ? 'failed' : overview ? 'live' : 'loading'
-  const hasWork = Boolean(view && (view.chats.length > 0 || view.artifacts.length > 0))
-  const state: NextState = hasWork ? 'readyHistory' : readiness === 'ready' ? 'readyEmpty' : readiness
-  const attention = view && view.pendingTotal > 0 ? view : null
-  const mode: ButtonMode = sample ? 'sample' : view ? 'live' : 'unavailable'
+    return liveView(overview, t, language)
+  }, [sample, overview, weeks, language, t])
 
   const actions: Actions = {
-    mode,
+    mode: sample ? 'sample' : view ? 'live' : 'unavailable',
     notice: setNotice,
     go: (path) => navigate(path),
     newChat: () => {
@@ -1151,107 +900,79 @@ export default function WorkbenchPage() {
     },
   }
 
-  const recheck = () => {
-    setReloadSeq((value) => value + 1)
-    void catalog.reload().catch(() => {
-      // The block already says the check did not finish.
-    })
-  }
-
-  // The head says what the page is, not what the numbers are: the week's
-  // counts live in the activity panel, one disclosure away.
-  const subtitle = sample
-    ? t('workbench.subtitle.sample')
-    : state === 'readyHistory'
-      ? t('workbench.subtitle.continue')
-      : t('workbench.subtitle.intro')
-
   const greeting = t(greetingKey())
   const greetingText = view?.greetingName ? `${t('workbench.greeting.afternoon')}，${view.greetingName}` : greeting
   const refreshing = host && !sample && loading && Boolean(overview)
-  const summaryStat = (key: StatKey) => view?.stats.find((stat) => stat.key === key)
 
   return (
-    <div
-      className="wb-page"
-      data-testid="workbench-page"
-      data-workbench-mode={sample ? 'sample' : view ? 'live' : 'empty'}
-      data-workbench-state={state}
-    >
+    <div className="wb-page" data-testid="workbench-page" data-workbench-mode={sample ? 'sample' : view ? 'live' : 'empty'}>
+      {sample ? (
+        <div className="wb-sample-banner" role="status" data-testid="sample-banner">
+          {t('workbench.sampleBanner')}
+        </div>
+      ) : null}
       <header className="wb-page-head">
         <div>
           <h1>{greetingText}</h1>
-          <p className="wb-page-desc">{subtitle}</p>
+          <p className="wb-page-desc">
+            {view ? view.subtitle || t('workbench.subtitle.sample') : t('workbench.subtitle.empty')}
+          </p>
         </div>
-        {/* In the head row, not above it: the sample entry is a design
-            comparison, and a banner that pushed the first action down would
-            make both images measure the same layout differently. */}
-        {sample ? (
-          <div className="wb-sample-banner" role="status" data-testid="sample-banner">
-            {t('workbench.sampleBanner')}
-          </div>
-        ) : null}
+        <div className="wb-page-actions">
+          <ActionButton
+            labelKey="workbench.action.configureAgent"
+            mode={actions.mode}
+            onAction={() =>
+              actions.mode === 'sample'
+                ? actions.notice(t('workbench.action.sampleNotice'))
+                : actions.go('/agents')
+            }
+          />
+          <ActionButton
+            labelKey="workbench.action.newChat"
+            mode={actions.mode}
+            primary
+            onAction={() =>
+              actions.mode === 'sample' ? actions.notice(t('workbench.action.sampleNotice')) : actions.newChat()
+            }
+          />
+        </div>
       </header>
       {notice ? (
         <p className="wb-notice" role="status" data-testid="workbench-notice">
           {notice}
         </p>
       ) : null}
+      {host && !sample && loading && !overview ? (
+        <p className="wb-notice" role="status" data-testid="workbench-loading">
+          {t('workbench.loading')}
+        </p>
+      ) : null}
+      {failed ? (
+        <p className="wb-notice wb-notice-error" role="alert" data-testid="workbench-failed">
+          {t('workbench.failed', { detail: failed })}
+        </p>
+      ) : null}
 
-      {attention ? <AttentionBlock view={attention} actions={actions} firstAction /> : null}
-
-      <NextBlock
-        state={state}
+      <WorkbenchStats view={view} />
+      <ActivityHeatmap
         view={view}
-        actions={actions}
-        readiness={readiness}
-        readinessDetail={readinessDetail}
-        models={usableModelCount}
-        firstAction={!attention}
-        onRecheck={recheck}
+        weeks={weeks}
+        onWeeks={setWeeks}
+        refreshing={refreshing}
       />
 
-      {/* Labelled by its toggle: the block holds one control while closed, so
-          the disclosure *is* its heading. Duplicating the activity title as a
-          hidden h2 also made the heatmap's own heading ambiguous. */}
-      <section className="wb-log" data-wb-slot="activity" data-testid="workbench-activity">
-        <div className="wb-log-head">
-          <button
-            type="button"
-            className="wb-log-toggle"
-            data-testid="workbench-activity-toggle"
-            aria-expanded={logOpen}
-            aria-controls="wb-activity-panel"
-            onClick={() => setLogOpen((open) => !open)}
-          >
-            <Icon name={logOpen ? 'chevDown' : 'chevron'} size={12} />
-            {t(logOpen ? 'workbench.activity.toggleOpen' : 'workbench.activity.toggle')}
-          </button>
-          <span className="wb-log-summary" data-testid="workbench-activity-summary">
-            {phase === 'failed' || phase === 'loading'
-              ? ''
-              : summaryStat('sessions')?.state === 'zero'
-                ? t('workbench.activity.summaryNone')
-                : t('workbench.activity.summary', {
-                    sessions: summaryStat('sessions')?.value ?? '0',
-                    tools: summaryStat('toolCalls')?.value ?? '0',
-                  })}
-          </span>
+      <div className="wb-split">
+        <div className="wb-stack">
+          <ChatsCard view={view} actions={actions} />
+          <ArtifactsCard view={view} actions={actions} />
         </div>
-        {/* Nothing inside is rendered while collapsed, so the heatmap's 371
-            buttons are not merely hidden but out of the tab order. */}
-        {logOpen ? (
-          <div className="wb-log-panel" id="wb-activity-panel" data-testid="workbench-activity-panel">
-            <WorkbenchStats view={view} phase={phase} />
-            <ActivityHeatmap view={view} weeks={weeks} onWeeks={setWeeks} refreshing={refreshing} />
-            <div className="wb-log-split">
-              <SchedulesList view={view} />
-              <ServicesCard view={view} />
-            </div>
-          </div>
-        ) : null}
-      </section>
-
+        <div className="wb-stack">
+          <AgentsCard view={view} actions={actions} />
+          <SchedulesCard view={view} actions={actions} />
+          <StatusCard view={view} />
+        </div>
+      </div>
       <span className="wb-tech-marker" data-testid="page-marker">
         {WORKBENCH_ROUTE.marker}
       </span>

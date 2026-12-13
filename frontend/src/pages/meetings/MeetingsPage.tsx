@@ -74,52 +74,6 @@ export function errorText(t: (key: MessageKey) => string, code: string | null): 
   return key ? t(key) : code
 }
 
-/**
- * The import flow: pick a file, then decode it with a way out.
- *
- * It lives beside the archive because two screens offer the same action — the
- * archive and the recorder's preparation step — and the two must not drift:
- * the picker is the dialog, progress belongs to the decode, and cancelling an
- * import is not a failure.
- */
-export function useMeetingImport(onImported: (meeting: Meeting) => void | Promise<void>) {
-  const host = hasMeetingHost()
-  const [importing, setImporting] = useState(false)
-  const [failure, setFailure] = useState<string | null>(null)
-
-  const start = useCallback(async () => {
-    setFailure(null)
-    if (!host) return
-    let path: string | null = null
-    try {
-      path = await pickAudio()
-    } catch (error) {
-      setFailure(errorCode(error))
-      return
-    }
-    // The dialog was dismissed: nothing was chosen, so nothing is happening.
-    if (!path) return
-
-    setImporting(true)
-    try {
-      await onImported(await importMeeting(path))
-    } catch (error) {
-      const code = errorCode(error)
-      // Cancelling an import is not a failure.
-      if (code !== 'canceled') setFailure(code)
-    } finally {
-      setImporting(false)
-    }
-  }, [host, onImported])
-
-  const cancel = useCallback(async () => {
-    // A cancel that fails has nothing to report: the import reports its own end.
-    await cancelImport().catch(() => {})
-  }, [])
-
-  return { importing, failure, start, cancel }
-}
-
 /** `18.4 KB`, `1.2 MB` — one decimal above a kilobyte. */
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
@@ -149,6 +103,7 @@ export default function MeetingsPage() {
 
   const [page, setPage] = useState<{ items: Meeting[]; total: number }>({ items: [], total: 0 })
   const [query, setQuery] = useState('')
+  const [importing, setImporting] = useState(false)
   const [failure, setFailure] = useState<string | null>(null)
   const [loading, setLoading] = useState(host)
   const [pendingDelete, setPendingDelete] = useState<Meeting | null>(null)
@@ -166,18 +121,6 @@ export default function MeetingsPage() {
     }
   }, [host])
 
-  // The dialog comes first and shows nothing on the page: browsing is not work
-  // the app is doing. Progress appears only once a path comes back.
-  const importFlow = useMeetingImport(
-    useCallback(
-      async (meeting: Meeting) => {
-        navigate(`/meetings/${meeting.id}`)
-        await reload()
-      },
-      [navigate, reload],
-    ),
-  )
-
   useEffect(() => {
     void reload()
   }, [reload])
@@ -186,6 +129,34 @@ export default function MeetingsPage() {
     if (!pendingDelete) return
     cancelDelete.current?.focus()
   }, [pendingDelete])
+
+  // The dialog comes first and shows nothing on the page: browsing is not work
+  // the app is doing. Progress appears only once a path comes back.
+  const importFile = async () => {
+    setFailure(null)
+    if (!host) return
+    let path: string | null = null
+    try {
+      path = await pickAudio()
+    } catch (error) {
+      setFailure(errorCode(error))
+      return
+    }
+    if (!path) return
+
+    setImporting(true)
+    try {
+      const meeting = await importMeeting(path)
+      navigate(`/meetings/${meeting.id}`)
+      await reload()
+    } catch (error) {
+      const code = errorCode(error)
+      // Cancelling an import is not a failure.
+      if (code !== 'canceled') setFailure(code)
+    } finally {
+      setImporting(false)
+    }
+  }
 
   const remove = async (meeting: Meeting) => {
     setPendingDelete(null)
@@ -213,16 +184,12 @@ export default function MeetingsPage() {
           <button
             type="button"
             className="mtg-btn"
-            onClick={() => void importFlow.start()}
-            disabled={!host || importFlow.importing}
-            aria-busy={importFlow.importing}
+            onClick={() => void importFile()}
+            disabled={!host || importing}
+            aria-busy={importing}
           >
-            {importFlow.importing ? (
-              <span className="mtg-spinner" aria-hidden="true" />
-            ) : (
-              <Icon name="upload" size={14} />
-            )}
-            {importFlow.importing ? t('meetings.importing') : t('meetings.import')}
+            {importing ? <span className="mtg-spinner" aria-hidden="true" /> : <Icon name="upload" size={14} />}
+            {importing ? t('meetings.importing') : t('meetings.import')}
           </button>
           <Link className="mtg-btn mtg-btn-primary" to="/meetings">
             <Icon name="mic" size={14} />
@@ -237,16 +204,11 @@ export default function MeetingsPage() {
           {errorText(t, failure)}
         </p>
       )}
-      {importFlow.failure && (
-        <p className="mtg-note mtg-note-error" role="alert">
-          {errorText(t, importFlow.failure)}
-        </p>
-      )}
 
       {/* Import is one long call: the picker, then a decode and a copy that can
           take a while on a long recording. It has no percentage to report, so it
           reports that it is working, and offers the one useful action. */}
-      {importFlow.importing && (
+      {importing && (
         <div className="mtg-importing" role="status" aria-live="polite">
           <span className="mtg-spinner" aria-hidden="true" />
           <div className="mtg-importing-copy">
@@ -256,11 +218,7 @@ export default function MeetingsPage() {
           <span className="mtg-importing-bar" aria-hidden="true">
             <i />
           </span>
-          <button
-            type="button"
-            className="mtg-btn mtg-btn-quiet"
-            onClick={() => void importFlow.cancel()}
-          >
+          <button type="button" className="mtg-btn mtg-btn-quiet" onClick={() => void cancelImport()}>
             {t('meetings.cancel')}
           </button>
         </div>

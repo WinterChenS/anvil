@@ -55,24 +55,11 @@ export default function Sidebar({
     history.startNew()
   }
 
-  // A new conversation is a state of the chat page, so the shell asks for it the
-  // same way it asks for a session.
-  const startNewChat = () => {
-    history.startNew()
-    if (location.pathname !== '/chat') navigate('/chat')
-  }
-  const newChatEnabled = chatSample || isTauriHost()
-
   return (
     <aside className="sidebar" id="sidebar">
-      {/* The wordmark image was 132px wide and 42px tall: it read as a banner
-          above the navigation rather than as its heading. The mark plus the
-          name does the same job in one 27px line. */}
       <Link className="brand" to="/" aria-label="Anvil">
+        <img className="brand-logo" src="/brand-logo.png" alt="Anvil" />
         <img className="brand-mark-img" src="/brand-mark.png" alt="" aria-hidden="true" />
-        <span className="brand-word" aria-hidden="true">
-          Anvil
-        </span>
       </Link>
 
       {/* Search lives here now that the topbar is gone. It keeps the nav row's
@@ -89,23 +76,6 @@ export default function Sidebar({
       >
         <Icon name="search" size={15} />
         <span>{t('topbar.search')}</span>
-      </button>
-
-      {/* Starting a conversation is a primary action, so it sits in the fixed
-          top row instead of inside the scrolling history: the panel keeps its
-          copy of it for the drawer variant only (see shell.css). */}
-      <button
-        type="button"
-        id="sidebar-new-chat"
-        className="nav-item sidebar-new-chat"
-        data-testid="sidebar-new-chat"
-        aria-label={t('chat.history.newChat')}
-        title={newChatEnabled ? t('chat.history.newChat') : t('chat.action.unavailable')}
-        disabled={!newChatEnabled}
-        onClick={startNewChat}
-      >
-        <Icon name="plus" size={15} />
-        <span>{t('chat.history.newChat')}</span>
       </button>
 
       <div className="nav-group">
@@ -153,7 +123,12 @@ export default function Sidebar({
                 activeId: history.activeId,
                 runningId: history.runningId,
                 onOpen: history.open,
-                onNew: startNewChat,
+                onNew: () => {
+                  // A new conversation is a state of the chat page, so the
+                  // shell asks for it the same way it asks for a session.
+                  history.startNew()
+                  if (location.pathname !== '/chat') navigate('/chat')
+                },
                 onRename: (id, title) => void history.rename(id, title),
                 onPin: (id) => {
                   const row = history.sessions.find((session) => session.id === id)
@@ -172,9 +147,10 @@ export default function Sidebar({
         }
       />
 
-      <div className="sidebar-foot">
-        {/* Workspace and runtime state, the two things the reader needs from
-            every screen. The workbench no longer repeats either of them. */}
+      <div className="sidebar-foot is-collapsed">
+        {/* The local-runtime / local-workspace footer cards are parked for now;
+            keeping them in the DOM (visually hidden) preserves the history
+            list's height and the shell contract tests. */}
         <div className="runtime-mini" aria-label={t('runtime.title')}>
           <span className="runtime-mini-icon" aria-hidden="true">
             π

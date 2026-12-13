@@ -90,10 +90,13 @@ html[data-window-chrome="linux"] .main {
 
 .brand {
   display: flex;
-  align-items: center;
-  gap: var(--space-4);
-  /* The wordmark image took four fifths of the 236px sidebar and 42px of its
-     height; the mark at 27px plus the name reads as the brand in one nav row. */
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  /* Was 172px wide with 14px under it: the wordmark took four fifths of a
+     236px sidebar and pushed the first nav item down. At 132px it still reads
+     as the brand without competing with the navigation, which is what the
+     sidebar is for. */
   padding: var(--space-2) var(--space-4) var(--space-2);
   border-radius: var(--r-sm);
 }
@@ -102,24 +105,24 @@ html[data-window-chrome="linux"] .main {
   background: var(--surface-3);
 }
 
-.brand-word {
-  font-family: var(--font-display);
-  font-size: var(--text-xl);
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  color: var(--fg);
+.brand-logo {
+  display: block;
+  width: 100%;
+  max-width: 132px;
+  height: auto;
 }
 
 .brand-mark-img {
-  display: block;
-  width: 27px;
-  height: 27px;
+  display: none;
+  width: var(--space-12);
+  height: var(--space-12);
   flex: none;
 }
 
 /* The artwork's ink is dark navy, which vanishes on the dark theme's sidebar.
    Inverting turns that ink light; the hue rotation restores the orange spark
    (inverted orange is blue; rotating 180 degrees brings it back). */
+[data-theme='dark'] .brand-logo,
 [data-theme='dark'] .brand-mark-img {
   filter: invert(1) hue-rotate(180deg);
 }
@@ -251,15 +254,9 @@ html[data-window-chrome="linux"] .main {
   text-align: left;
 }
 
-.nav-compact-trigger > svg:last-child {
+.nav-compact-trigger svg:last-child {
   margin-left: auto;
   transition: transform var(--motion-base) var(--ease-standard);
-}
-
-.nav-tool-icon {
-  display: inline-grid;
-  place-items: center;
-  flex: none;
 }
 
 .nav-compact.is-open .nav-compact-trigger {
@@ -267,7 +264,7 @@ html[data-window-chrome="linux"] .main {
   color: var(--fg);
 }
 
-.nav-compact.is-open .nav-compact-trigger > svg:last-child {
+.nav-compact.is-open .nav-compact-trigger svg:last-child {
   transform: translateX(var(--space-1));
 }
 
@@ -342,13 +339,32 @@ html[data-window-chrome="linux"] .main {
   line-height: 1.4;
 }
 
-/* Workspace and runtime state, under the history list. The list is the only
-   scroller in the column: it fills the space this footer leaves, so the two
-   fixed rows above it never scroll away. */
 .sidebar-foot {
   margin-top: auto;
   padding-top: var(--space-5);
   border-top: 1px solid var(--border);
+}
+
+/* Parking the local-runtime / local-workspace cards: keep them in the DOM for
+   the shell contract, but stop painting them (and stop them stealing height
+   from the conversation history). The build marker stays as it was. */
+.sidebar-foot.is-collapsed {
+  padding-top: 0;
+  border-top: 0;
+}
+.sidebar-foot.is-collapsed .runtime-mini,
+.sidebar-foot.is-collapsed .user-chip {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  /* The cards carry their own padding; without clearing it the hidden box
+     still measures the padding and shows up as a 16px sliver. */
+  padding: 0;
+  margin: 0;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .runtime-mini,
@@ -435,33 +451,6 @@ html[data-window-chrome="linux"] .main {
   height: 100%;
   overflow: hidden;
   background: var(--bg);
-}
-
-/* Starting a conversation is a primary action, so W1 moved it into the fixed
-   top row. The history panel keeps its own copy for the drawer variant; in the
-   sidebar it would be the same action twice, three rows apart. */
-.sidebar .chat-history-new-btn {
-  display: none;
-}
-
-.sidebar-new-chat {
-  flex: none;
-  margin-bottom: var(--space-2);
-  border-color: var(--border);
-  background: var(--surface);
-  /* A button, not a link: it must not inherit the browser's control font. */
-  font-family: inherit;
-  font-size: var(--text-md);
-  text-align: left;
-}
-
-.sidebar-new-chat:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-
-.sidebar-new-chat:disabled:hover {
-  background: var(--surface);
 }
 
 /* Search row in the sidebar. It borrows `.nav-item` for its metrics so the
@@ -657,13 +646,15 @@ html[data-window-chrome="linux"] .main {
 
   .brand {
     padding: var(--space-2) 0 var(--space-6);
-    justify-content: center;
   }
 
-  .brand-word,
+  .brand-mark-img {
+    display: block;
+  }
+
+  .brand-logo,
   .nav-label,
-  /* The tool trigger's glyph keeps its box: only the label goes. */
-  .nav-item > span:not(.nav-tool-icon),
+  .nav-item > span,
   .nav-count,
   .user-chip-copy,
   .runtime-mini > span:last-child,
@@ -690,9 +681,7 @@ html[data-window-chrome="linux"] .main {
     justify-content: center;
   }
 
-  /* Direct child only: the tool glyph is an svg inside a span and used to be
-     switched off by this rule (`svg:last-child` matches any last-child svg). */
-  .nav-compact-trigger > svg:last-child {
+  .nav-compact-trigger svg:last-child {
     display: none;
   }
 

@@ -461,16 +461,11 @@ export default function MeetingDetailPage() {
               type="button"
               className="mtg-dock-btn mtg-dock-stop"
               onClick={() => void stopLive()}
-              disabled={recording.stopping || liveSaving}
-              aria-busy={recording.stopping}
-              aria-label={recording.stopping ? t('meetings.stopping') : t('meetings.stop')}
+              disabled={recording.busy || liveSaving}
+              aria-label={t('meetings.stop')}
             >
-              {recording.stopping ? (
-                <span className="mtg-spinner" aria-hidden="true" />
-              ) : (
-                <Icon name="stop" size={13} />
-              )}
-              <span>{recording.stopping ? t('meetings.stopping') : t('meetings.stop')}</span>
+              <Icon name="stop" size={13} />
+              <span>{t('meetings.stop')}</span>
             </button>
           </div>
         )}

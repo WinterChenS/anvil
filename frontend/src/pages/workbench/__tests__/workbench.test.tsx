@@ -20,28 +20,27 @@ beforeEach(() => {
 
 afterEach(cleanup)
 
-/** The one block the first screen offers; W1's four states all render it. */
-function nextBlock() {
-  return within(screen.getByTestId('workbench-page')).getByTestId('workbench-next')
-}
-
 describe('workbench normal entry', () => {
-  it('opens on the work block, not on statistics', async () => {
+  it('renders the page header, stats, activity, lists, status and actions', async () => {
     renderAt('/')
-    const page = screen.getByTestId('workbench-page')
     expect(screen.getByRole('heading', { level: 1 })).toBeInTheDocument()
-    // Without a desktop host nothing can be checked, and the page says so where
-    // the first action is — not in a card at the bottom of a long scroll.
-    expect(page.getAttribute('data-workbench-state')).toBe('failed')
-    expect(within(nextBlock()).getByTestId('workbench-recheck')).toHaveTextContent('重新检查')
-    expect(within(page).getByTestId('workbench-failed')).toHaveTextContent('没有连上桌面宿主')
-    // Statistics and the year heatmap are closed, so the page holds no numbers
-    // and no tab stops inside the activity block.
-    expect(within(page).queryByTestId('workbench-activity-panel')).toBeNull()
-    expect(document.querySelector('[data-stat]')).toBeNull()
-    expect(screen.queryByRole('gridcell')).toBeNull()
+    expect(screen.getByRole('heading', { name: '概览' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Bot 工作活跃度' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: '继续对话' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: '最近产出' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: '我的 Bot' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: '今日定时任务' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: '运行状态' })).toBeInTheDocument()
     expect(screen.queryByTestId('sample-banner')).toBeNull()
     expect(screen.queryByTestId('nav-count-chat')).toBeNull()
+    await waitFor(() => expect(screen.getAllByText('尚未接入运行时').length).toBeGreaterThan(0))
+    // Scoped to the page: the shell sidebar now always shows the conversation
+    // list, and its own empty state shares this wording.
+    const page = screen.getByTestId('workbench-page')
+    expect(within(page).getByText('尚未接入会话')).toBeInTheDocument()
+    expect(within(page).getByText('尚未接入产出物')).toBeInTheDocument()
+    expect(within(page).getByText('尚未接入 Bot')).toBeInTheDocument()
+    expect(within(page).getByText('尚未接入定时任务')).toBeInTheDocument()
   })
 
   it('does not show prototype fixtures in the normal entry', () => {
@@ -51,75 +50,45 @@ describe('workbench normal entry', () => {
     }
   })
 
-  it('offers only actions it can carry out', async () => {
+  it('disables actions that are not connected', async () => {
     const user = userEvent.setup()
     renderAt('/')
-    const page = screen.getByTestId('workbench-page')
-    // The retry, and the disclosure. No "all chats", no "manage": those would
-    // be dead controls on an entry that has read nothing.
-    expect(within(page).getAllByRole('button').map((button) => button.textContent?.trim())).toEqual([
-      '重新检查',
-      '查看活跃度',
-    ])
-    await user.click(within(page).getByTestId('workbench-recheck'))
-    await waitFor(() => expect(screen.getByTestId('workbench-next')).toHaveAttribute('data-state', 'failed'))
+    const newChat = screen.getByRole('button', { name: '新建对话' })
+    expect(newChat).toBeDisabled()
+    expect(screen.getByRole('button', { name: '配置 Bot' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '全部会话' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '管理' })).toBeDisabled()
+    for (const button of screen.getAllByRole('button', { name: '全部' })) expect(button).toBeDisabled()
+    await user.click(newChat)
     expect(screen.queryByText(/样例模式/)).toBeNull()
-  })
-
-  it('keeps the activity numbers one keystroke away', async () => {
-    const user = userEvent.setup()
-    renderAt('/')
-    const page = screen.getByTestId('workbench-page')
-    const toggle = within(page).getByTestId('workbench-activity-toggle')
-    expect(toggle).toHaveAttribute('aria-expanded', 'false')
-    await user.click(toggle)
-    expect(toggle).toHaveAttribute('aria-expanded', 'true')
-    // Read failed, so every cell says so instead of printing a convincing zero.
-    for (const key of ['sessions', 'toolCalls', 'tokens', 'pending']) {
-      expect(document.querySelector(`[data-stat="${key}"]`)).toHaveAttribute('data-state', 'failed')
-    }
-    expect(within(page).getByRole('heading', { name: 'Bot 工作活跃度' })).toBeInTheDocument()
   })
 })
 
 describe('workbench sample entry', () => {
   it('shows prototype data only through the isolated sample URL', async () => {
-    const user = userEvent.setup()
     renderAt('/?sample=workbench')
     expect(screen.getByTestId('sample-banner')).toHaveTextContent('原型样例数据')
-    // The banner shares the heading row, so the sample entry measures the same
-    // first-screen layout as the product entry.
-    expect(screen.getByTestId('sample-banner').closest('.wb-page-head')).not.toBeNull()
     expect(screen.getByTestId('nav-count-chat')).toHaveTextContent('4')
-    expect(screen.getByText(/陈羽/)).toBeInTheDocument()
-    // The sample opens on work it can continue, with the fixture bots named.
-    const page = screen.getByTestId('workbench-page')
-    expect(page.getAttribute('data-workbench-state')).toBe('readyHistory')
-    expect(within(page).getByTestId('workbench-attention')).toHaveTextContent('API 迁移评估：v1 → v2 兼容性')
-    expect(within(page).getByTestId('workbench-recent-chats')).toHaveTextContent('迁移工程师')
-    expect(within(page).getByTestId('workbench-recent-artifacts')).toHaveTextContent('v1-to-v2-migration-plan.md')
-
-    await user.click(within(page).getByTestId('workbench-activity-toggle'))
     expect(screen.getByText('34')).toBeInTheDocument()
     expect(screen.getByText('1,284')).toBeInTheDocument()
     expect(screen.getByText('6.2M')).toBeInTheDocument()
     expect(screen.getByText('1,489')).toBeInTheDocument()
+    expect(screen.getByText(/陈羽/)).toBeInTheDocument()
+    expect(screen.getByText('迁移工程师')).toBeInTheDocument()
+    expect(screen.getByText('v1-to-v2-migration-plan.md')).toBeInTheDocument()
     expect(screen.getByText('依赖漏洞扫描')).toBeInTheDocument()
   })
 
-  it('also reaches the sample through the isolated path alias', async () => {
-    const user = userEvent.setup()
+  it('also reaches the sample through the isolated path alias', () => {
     renderAt('/__sample/workbench')
     expect(screen.getByTestId('sample-banner')).toBeInTheDocument()
-    await user.click(screen.getByTestId('workbench-activity-toggle'))
     expect(screen.getByText('34')).toBeInTheDocument()
   })
 
   it('never fakes success for sample actions', async () => {
     const user = userEvent.setup()
     renderAt('/?sample=workbench')
-    const page = screen.getByTestId('workbench-page')
-    const newChat = within(page).getByTestId('workbench-new-chat')
+    const newChat = screen.getByRole('button', { name: '新建对话' })
     expect(newChat).not.toBeDisabled()
     await user.click(newChat)
     expect(screen.getByTestId('workbench-notice')).toHaveTextContent('样例模式：业务操作未接入')
@@ -228,12 +197,9 @@ describe('workbench i18n', () => {
   it('renders English normal state without Chinese residue', async () => {
     window.localStorage.setItem('anvil.language', 'en-US')
     renderAt('/')
-    await waitFor(() => expect(screen.getByRole('button', { name: 'View activity' })).toBeInTheDocument())
-    // No host: C1's "the check did not finish" is what a window can say.
-    expect(
-      within(screen.getByTestId('workbench-next')).getByRole('heading', { name: 'The runtime check did not finish' }),
-    ).toBeInTheDocument()
-    expect(screen.getByTestId('workbench-recheck')).toHaveTextContent('Check again')
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Bot activity' })).toBeInTheDocument())
+    expect(screen.getByRole('heading', { name: 'Continue conversations' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'New chat' })).toBeDisabled()
     await waitFor(() => expect(document.documentElement.lang).toBe('en-US'))
     expect(document.body.textContent).not.toMatch(/[\u4e00-\u9fff]/)
   })

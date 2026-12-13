@@ -11,9 +11,8 @@ describe('workbench responsive rules', () => {
     expect(css).toMatch(/@media \(max-width: 620px\)\s*\{[\s\S]*?\.wb-stat-grid\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/)
   })
 
-  it('keeps the 3:2 continue grid down to 880px and stacks it below', () => {
-    expect(css).toMatch(/\.wb-next-grid\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*3fr\)\s*minmax\(0,\s*2fr\)/s)
-    expect(css).toMatch(/@media \(max-width: 880px\)\s*\{[\s\S]*?\.wb-next-grid\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/)
+  it('collapses the two-column workbench split below 1180px', () => {
+    expect(css).toMatch(/@media \(max-width: 1180px\)\s*\{[\s\S]*?\.wb-split\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/)
   })
 
   it('has no fixed layout width above the compact 360px viewport', () => {

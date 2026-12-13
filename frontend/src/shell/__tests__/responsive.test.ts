@@ -26,18 +26,6 @@ describe('shell responsiveness', () => {
     expect(tokensCss).toContain('--sidebar-w-collapsed: 60px;')
   })
 
-  it('keeps the tools glyph when the sidebar collapses to icons', () => {
-    // `.nav-item > span` hides the row labels at 900px and below; the tool
-    // trigger's glyph lives in such a span, so it has to be excluded or the
-    // row is left with an invisible control.
-    expect(shellCss).toMatch(/\.nav-item > span:not\(\.nav-tool-icon\)/)
-    expect(shellCss).toMatch(/\.nav-tool-icon\s*\{[^}]*display:\s*inline-grid/s)
-    // The chevron rules must be child-scoped too: a bare `svg:last-child` also
-    // matched the glyph, which is the only child of its own span.
-    expect(shellCss).not.toMatch(/\.nav-compact-trigger svg:last-child/)
-    expect(shellCss).toMatch(/\.nav-compact-trigger > svg:last-child/)
-  })
-
   it('keeps the shell free of a topbar strip', () => {
     // The page owns its title; a strip repeating it only cost vertical space.
     expect(shellCss).not.toMatch(/\.topbar\s*\{/)

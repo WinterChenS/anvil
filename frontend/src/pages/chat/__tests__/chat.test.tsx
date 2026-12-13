@@ -27,21 +27,11 @@ describe('chat normal entry', () => {
     renderAt('/chat')
     expect(screen.getByTestId('chat-page')).toBeInTheDocument()
     expect(screen.getByRole('link', { name: '返回工作台' })).toHaveAttribute('href', '/')
-    expect(screen.getByRole('heading', { level: 1, name: '对话' })).toBeInTheDocument()
-    // One title for the page and one for the thing the reader is doing: the
-    // header used to print 「对话」 twice, and the transcript a third message
-    // that contradicted the field's placeholder.
-    expect(screen.getByTestId('chat-welcome-title')).toHaveTextContent('还不能开始对话')
-    // A window without a host cannot check anything, so the one action offered
-    // is the check itself — not a settings page with nothing to install.
-    expect(screen.getByTestId('chat-ready-hint')).toHaveAttribute('data-state', 'failed')
-    expect(screen.getByTestId('chat-ready-hint')).toHaveTextContent('没能检查运行环境')
-    expect(screen.getByTestId('chat-ready-recheck')).toHaveTextContent('重新检查')
+    expect(screen.getByRole('heading', { name: '尚未接入会话' })).toBeInTheDocument()
+    expect(screen.getByTestId('chat-empty')).toHaveTextContent('尚未接入运行时/会话')
     expect(screen.queryByTestId('sample-banner')).toBeNull()
-    // The field takes a draft even here: writing is not the blocked part.
-    expect(screen.getByTestId('chat-composer')).toBeEnabled()
-    // ...and the dead send button is gone instead of standing there disabled.
-    expect(screen.queryByTestId('chat-send')).toBeNull()
+    expect(screen.getByTestId('chat-composer')).toBeDisabled()
+    expect(screen.getByTestId('chat-send')).toBeDisabled()
     // The two actions are now one button; no separate stop control remains.
     expect(screen.queryByTestId('chat-stop')).toBeNull()
     expect(screen.getByTestId('chat-history-empty')).toHaveTextContent('尚未接入会话')
@@ -364,10 +354,10 @@ describe('chat i18n', () => {
     window.localStorage.setItem('anvil.language', 'en-US')
     renderAt('/chat')
     await waitFor(() => expect(document.documentElement.lang).toBe('en-US'))
-    expect(screen.getByRole('heading', { level: 1, name: 'Conversation' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'No chat connected' })).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Back to dashboard' })).toBeInTheDocument()
-    expect(screen.getByTestId('chat-composer')).toHaveAttribute('placeholder', 'Write your question; send it once the runtime is ready')
-    expect(screen.getByTestId('chat-ready-recheck')).toHaveAccessibleName('Check again')
+    expect(screen.getByTestId('chat-composer')).toHaveAttribute('placeholder', 'Chat is unavailable until a runtime is connected')
+    expect(screen.getByTestId('chat-send')).toHaveAccessibleName('Send')
     expect(screen.getByTestId('chat-history')).toHaveTextContent('History')
     expect(screen.getByTestId('chat-history-empty')).toHaveTextContent('No chats connected yet')
   })

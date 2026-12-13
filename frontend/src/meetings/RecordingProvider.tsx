@@ -85,14 +85,6 @@ interface RecordingValue {
   snapshot: RecordingSnapshot
   /** The host is starting, saving or already changing state. */
   busy: boolean
-  /**
-   * The stop that is in flight.
-   *
-   * Separate from {@link busy} because three different screens carry a stop
-   * button and only this one operation needs to be shared: it is what lets the
-   * page, the floating control and the meeting page say "ending" together.
-   */
-  stopping: boolean
   /** Last failure, as a stable code the page translates. */
   error: string | null
   /** True while a recording (paused or not) is being captured. */
@@ -110,7 +102,6 @@ const RecordingContext = createContext<RecordingValue | null>(null)
 export function RecordingProvider({ children }: { children: ReactNode }) {
   const [snapshot, setSnapshot] = useState<RecordingSnapshot>(IDLE_SNAPSHOT)
   const [busy, setBusy] = useState(false)
-  const [stopping, setStopping] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const applied = useRef<{ recordingId: string; revision: number }>({
     recordingId: IDLE_SNAPSHOT.recordingId,
@@ -188,56 +179,27 @@ export function RecordingProvider({ children }: { children: ReactNode }) {
     }
   }, [apply, snapshot.recordingId])
 
-  const endRecording = useCallback(async () => {
+  const stop = useCallback(async () => {
     if (!snapshot.recordingId) return null
     setBusy(true)
-    setStopping(true)
-    setError(null)
     try {
       const meeting = await stopRecording(snapshot.recordingId)
       // The host has sealed the file; the next poll reports `idle`.
       await reload()
-      // A host that answers with nothing did not hand back a meeting, so the
-      // page must not tell the reader the recording was saved.
-      return meeting ?? null
+      return meeting
     } catch (failure) {
       setError(errorCode(failure))
       await reload()
       return null
     } finally {
-      setStopping(false)
       setBusy(false)
     }
   }, [reload, snapshot.recordingId])
-
-  // The stop that is already on its way to the host, if any.
-  const stoppingPromise = useRef<Promise<Meeting | null> | null>(null)
-
-  /**
-   * End the recording, once.
-   *
-   * All three stop buttons go through here. Two of them can be pressed inside
-   * one frame — a double click, or the page and the floating control in the
-   * same task — and the second press must join the first call rather than ask
-   * the host to seal the same file twice.
-   */
-  const stop = useCallback(() => {
-    const running = stoppingPromise.current
-    if (running) return running
-    const pending = endRecording()
-    stoppingPromise.current = pending
-    const clear = () => {
-      if (stoppingPromise.current === pending) stoppingPromise.current = null
-    }
-    void pending.then(clear, clear)
-    return pending
-  }, [endRecording])
 
   const value = useMemo<RecordingValue>(
     () => ({
       snapshot,
       busy,
-      stopping,
       error,
       active: snapshot.state !== 'idle' && snapshot.recordingId !== '',
       start,
@@ -247,7 +209,7 @@ export function RecordingProvider({ children }: { children: ReactNode }) {
       reload,
       clearError: () => setError(null),
     }),
-    [busy, error, pause, reload, resume, snapshot, start, stop, stopping],
+    [busy, error, pause, reload, resume, snapshot, start, stop],
   )
 
   return <RecordingContext.Provider value={value}>{children}</RecordingContext.Provider>
