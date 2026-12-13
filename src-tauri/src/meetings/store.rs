@@ -790,6 +790,31 @@ impl Store {
         Ok(out)
     }
 
+    /// One segment, by id.
+    ///
+    /// A bulk delete asks for a known set of rows; reading the whole page and
+    /// filtering it would also work, but the page is capped at 2000 rows and a
+    /// long meeting can exceed that.
+    pub fn segment(&self, meeting_id: &str, version: i64, segment_id: &str) -> Result<Option<Segment>> {
+        let mut statement = self.connection.prepare(
+            "SELECT segment_id, start_ms, end_ms, text
+             FROM transcript_segments
+             WHERE meeting_id = ?1 AND version = ?2 AND segment_id = ?3",
+        )?;
+        let mut rows = statement.query_map(params![meeting_id, version, segment_id], |row| {
+            Ok(Segment {
+                segment_id: row.get(0)?,
+                start_ms: row.get(1)?,
+                end_ms: row.get(2)?,
+                text: row.get(3)?,
+            })
+        })?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
     /// Remove one segment from a version.
     pub fn delete_segment(&self, meeting_id: &str, version: i64, segment_id: &str) -> Result<()> {
         self.connection.execute(
@@ -1227,6 +1252,50 @@ mod tests {
         assert_eq!(claimed.status, JOB_RUNNING);
         // The queue is empty now: the second claim has nothing to take.
         assert!(store.claim_next_job(AT).expect("claim").is_none());
+    }
+
+    /// A bulk delete asks for rows by id, and a long meeting has more rows than
+    /// one page holds — so the lookup must not be "read the page, then filter".
+    #[test]
+    fn a_segment_is_readable_by_id_and_several_can_be_removed() {
+        let mut store = Store::open_in_memory().expect("store");
+        let id = model::new_id();
+        recorded(&mut store, &id, AUDIO_READY);
+        store.set_duration(&id, 60_000, AT).expect("duration");
+        let segments: Vec<Segment> = (0..3)
+            .map(|index| Segment {
+                segment_id: String::new(),
+                start_ms: index * 2_000,
+                end_ms: (index + 1) * 2_000,
+                text: format!("第{}段", index + 1),
+            })
+            .collect();
+        store
+            .publish_transcript(&id, "whisper-small", "zh", 60_000, &segments, AT)
+            .expect("publish");
+
+        let found = store
+            .segment(&id, 1, "seg-00002")
+            .expect("by id")
+            .expect("present");
+        assert_eq!(found.text, "第2段");
+        assert_eq!((found.start_ms, found.end_ms), (2_000, 4_000));
+        assert!(store.segment(&id, 1, "seg-99999").expect("by id").is_none());
+
+        store.delete_segment(&id, 1, "seg-00001").expect("delete 1");
+        store.delete_segment(&id, 1, "seg-00003").expect("delete 3");
+        assert_eq!(store.segment_count(&id, 1).expect("count"), 1);
+        assert_eq!(
+            store.segments(&id, 1, 10, 0).expect("left")[0].text,
+            "第2段"
+        );
+
+        // A second version is separate: deleting from one must not touch the other.
+        store
+            .publish_transcript(&id, "whisper-small", "zh", 60_000, &segments, AT)
+            .expect("publish v2");
+        assert_eq!(store.segment_count(&id, 1).expect("v1"), 1);
+        assert_eq!(store.segment_count(&id, 2).expect("v2"), 3);
     }
 
     #[test]

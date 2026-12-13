@@ -933,6 +933,7 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-meeting-mark-deletion",
             "allow-meeting-pending-deletions",
             "allow-meeting-delete-line",
+            "allow-meeting-delete-lines",
             "allow-meeting-delete-selection",
             "allow-meeting-artifacts",
             "allow-meeting-adopt-title",

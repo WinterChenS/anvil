@@ -391,6 +391,15 @@ export function meetingArtifactText(meetingId: string, name: string): Promise<st
 }
 
 /** Whether this meeting asked for an automatic summary when it ended. */
+/** Delete several transcript lines and silence their audio. */
+export function meetingDeleteLines(
+  meetingId: string,
+  version: number,
+  segmentIds: string[],
+): Promise<number> {
+  return invokeHost<number>('meeting_delete_lines', { meetingId, version, segmentIds })
+}
+
 /**
  * Save the meeting's recording where the user points.
  *

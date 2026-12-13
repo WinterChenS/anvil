@@ -620,6 +620,14 @@ identifier = "allow-meeting-delete-line"
 description = "Allows deleting one transcript line and silencing its audio."
 commands.allow = ["meeting_delete_line"]
 
+# A selection is one action: every ticked row goes, and the audio under each one
+# is silenced. Separate from the single-line permission because a page that may
+# delete one row should not silently gain the right to delete fifty.
+[[permission]]
+identifier = "allow-meeting-delete-lines"
+description = "Allows deleting several transcript lines at once and silencing their audio."
+commands.allow = ["meeting_delete_lines"]
+
 [[permission]]
 identifier = "allow-meeting-delete-selection"
 description = "Allows deleting part of a transcript line and silencing the audio it covered."

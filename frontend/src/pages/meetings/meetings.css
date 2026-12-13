@@ -1861,6 +1861,45 @@
   position: relative;
 }
 
+/* The bulk bar sits above the list and says how to use the checkboxes; without
+   it, a column of empty boxes has no explanation. */
+.mtg-bulk-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-7);
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+
+/* The checkbox column only exists while choosing: a transcript is for reading. */
+.mtg-segment-row.is-bulk .mtg-segment {
+  grid-template-columns: 62px minmax(0, 1fr);
+  padding-left: var(--space-3);
+}
+
+.mtg-pick {
+  position: absolute;
+  left: var(--space-3);
+  top: 50%;
+  transform: translateY(-50%);
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+}
+
+.mtg-pick input {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.mtg-segment-row.is-bulk .mtg-segment {
+  padding-left: calc(var(--space-7) + 18px);
+}
+
 /* The delete button only appears for the line under the pointer: a wall of
    trash icons is not a transcript. */
 .mtg-row-delete {

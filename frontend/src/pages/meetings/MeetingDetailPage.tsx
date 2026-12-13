@@ -19,6 +19,7 @@ import {
   isPlayable,
   meetingAdoptTitle,
   meetingDeleteLine,
+  meetingDeleteLines,
   meetingDeleteSelection,
   meetingArtifactText,
   meetingArtifacts,
@@ -83,8 +84,16 @@ export default function MeetingDetailPage() {
   // Deleting a line takes its audio with it, so it asks first — and the question
   // names what will disappear rather than saying "delete this?".
   const [pendingDelete, setPendingDelete] = useState<
-    { kind: 'line'; segmentId: string; text: string } | { kind: 'selection'; segmentId: string; text: string; removed: string } | null
+    | { kind: 'line'; segmentId: string; text: string }
+    | { kind: 'selection'; segmentId: string; text: string; removed: string }
+    | { kind: 'bulk'; segmentIds: string[] }
+    | null
   >(null)
+  // Selecting several lines is a different mode, not a different button: a
+  // checkbox on every line would clutter the reading view, so the boxes only
+  // exist once the reader asked to choose.
+  const [bulk, setBulk] = useState(false)
+  const [picked, setPicked] = useState<Set<string>>(() => new Set())
   const [selectionMenu, setSelectionMenu] = useState<{
     segmentId: string
     text: string
@@ -290,7 +299,11 @@ export default function MeetingDetailPage() {
     if (!target || !transcript) return
     const version = transcript.header.version
     try {
-      if (target.kind === 'line') {
+      if (target.kind === 'bulk') {
+        await meetingDeleteLines(meetingId, version, target.segmentIds)
+        setPicked(new Set())
+        setBulk(false)
+      } else if (target.kind === 'line') {
         await meetingDeleteLine(meetingId, version, target.segmentId)
       } else {
         // The kept text is the line minus what was selected, once.
@@ -615,6 +628,45 @@ export default function MeetingDetailPage() {
               ))}
             </select>
           )}
+          {transcript && bulk && (
+            <>
+              <button
+                type="button"
+                className="mtg-btn mtg-btn-quiet"
+                onClick={() => {
+                  setPicked(new Set())
+                  setBulk(false)
+                }}
+              >
+                {t('meetings.bulkCancel')}
+              </button>
+              {/* Only after something is ticked: an empty bulk delete is a button
+                  that can only fail. */}
+              {picked.size > 0 && (
+                <button
+                  type="button"
+                  className="mtg-btn mtg-btn-danger"
+                  onClick={() =>
+                    setPendingDelete({ kind: 'bulk', segmentIds: [...picked] })
+                  }
+                >
+                  {t('meetings.bulkDelete', { count: picked.size })}
+                </button>
+              )}
+            </>
+          )}
+          {transcript && !bulk && (
+            <button
+              type="button"
+              className="mtg-btn mtg-btn-quiet"
+              onClick={() => {
+                setPicked(new Set())
+                setBulk(true)
+              }}
+            >
+              {t('meetings.bulkSelect')}
+            </button>
+          )}
           {/* With a transcript on screen a second pass runs underneath it, so the
               head carries the progress. Without one, the body card owns it. */}
           {job && isJobActive(job) && transcript ? (
@@ -644,8 +696,20 @@ export default function MeetingDetailPage() {
 
         {transcript ? (
           <ol className="mtg-segments">
+            {bulk && (
+              <li className="mtg-bulk-bar" role="note">
+                <span>
+                  {picked.size === 0
+                    ? t('meetings.bulkHint')
+                    : t('meetings.bulkSelected', { count: picked.size })}
+                </span>
+              </li>
+            )}
             {transcript.segments.map((segment) => (
-              <li key={segment.segmentId} className="mtg-segment-row">
+              <li
+                key={segment.segmentId}
+                className={`mtg-segment-row${bulk ? ' is-bulk' : ''}`}
+              >
                 {/* Not a button: text has to be selectable with a drag, and
                     browsers do not let you select inside a button. Seeking is
                     the timestamp's job. */}
@@ -681,17 +745,35 @@ export default function MeetingDetailPage() {
                   </button>
                   <span className="mtg-segment-text">{segment.text}</span>
                 </div>
-                <button
-                  type="button"
-                  className="mtg-row-delete"
-                  onClick={() =>
-                    setPendingDelete({ kind: 'line', segmentId: segment.segmentId, text: segment.text })
-                  }
-                  aria-label={t('meetings.deleteLine')}
-                  title={t('meetings.deleteLine')}
-                >
-                  <Icon name="trash" size={13} />
-                </button>
+                {bulk ? (
+                  <label className="mtg-pick">
+                    <input
+                      type="checkbox"
+                      checked={picked.has(segment.segmentId)}
+                      onChange={() =>
+                        setPicked((previous) => {
+                          const next = new Set(previous)
+                          if (next.has(segment.segmentId)) next.delete(segment.segmentId)
+                          else next.add(segment.segmentId)
+                          return next
+                        })
+                      }
+                      aria-label={t('meetings.pickLine')}
+                    />
+                  </label>
+                ) : (
+                  <button
+                    type="button"
+                    className="mtg-row-delete"
+                    onClick={() =>
+                      setPendingDelete({ kind: 'line', segmentId: segment.segmentId, text: segment.text })
+                    }
+                    aria-label={t('meetings.deleteLine')}
+                    title={t('meetings.deleteLine')}
+                  >
+                    <Icon name="trash" size={13} />
+                  </button>
+                )}
               </li>
             ))}
           </ol>
@@ -773,11 +855,15 @@ export default function MeetingDetailPage() {
             <p className="mtg-dialog-body">
               {pendingDelete.kind === 'line'
                 ? t('meetings.deleteConfirmLine')
-                : t('meetings.deleteConfirmSelection', { text: pendingDelete.removed })}
+                : pendingDelete.kind === 'bulk'
+                  ? t('meetings.deleteConfirmBulk', { count: pendingDelete.segmentIds.length })
+                  : t('meetings.deleteConfirmSelection', { text: pendingDelete.removed })}
             </p>
-            <p className="mtg-dialog-body mtg-dialog-quote">
-              {pendingDelete.kind === 'line' ? pendingDelete.text : pendingDelete.removed}
-            </p>
+            {pendingDelete.kind !== 'bulk' && (
+              <p className="mtg-dialog-body mtg-dialog-quote">
+                {pendingDelete.kind === 'line' ? pendingDelete.text : pendingDelete.removed}
+              </p>
+            )}
             <div className="mtg-dialog-actions">
               <button type="button" className="mtg-btn" onClick={() => setPendingDelete(null)} autoFocus>
                 {t('meetings.cancel')}
@@ -787,7 +873,7 @@ export default function MeetingDetailPage() {
                 className="mtg-btn mtg-btn-danger"
                 onClick={() => void deletePending()}
               >
-                {t('meetings.delete')}
+                {t('meetings.deleteShort')}
               </button>
             </div>
           </div>

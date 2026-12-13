@@ -230,6 +230,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::meetings::commands::meeting_mark_deletion,
             crate::meetings::commands::meeting_pending_deletions,
             crate::meetings::commands::meeting_delete_line,
+            crate::meetings::commands::meeting_delete_lines,
             crate::meetings::commands::meeting_delete_selection,
             crate::meetings::commands::meeting_artifacts,
             crate::meetings::commands::meeting_adopt_title,

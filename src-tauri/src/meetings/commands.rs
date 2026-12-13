@@ -252,6 +252,19 @@ pub fn meeting_pending_deletions(
         .map_err(WireError::from)
 }
 
+/// Delete several lines at once: one selection, one confirmation, one action.
+#[tauri::command]
+pub fn meeting_delete_lines(
+    service: State<'_, MeetingService>,
+    meeting_id: String,
+    version: i64,
+    segment_ids: Vec<String>,
+) -> Result<usize, WireError> {
+    service
+        .delete_lines(&meeting_id, version, &segment_ids)
+        .map_err(WireError::from)
+}
+
 /// Delete one line of transcript, and silence its audio.
 #[tauri::command]
 pub fn meeting_delete_line(

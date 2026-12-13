@@ -696,9 +696,7 @@ impl MeetingService {
                 meeting.active_transcript_version
             };
             let segment = store
-                .segments(meeting_id, version, 2_000, 0)?
-                .into_iter()
-                .find(|segment| segment.segment_id == segment_id)
+                .segment(meeting_id, version, segment_id)?
                 .ok_or_else(|| Error::NotFound(segment_id.to_string()))?;
             store.delete_segment(meeting_id, version, segment_id)?;
             (meeting.audio_rel_path, segment)
@@ -708,6 +706,49 @@ impl MeetingService {
         super::mute::mute_range(&path, segment.start_ms, segment.end_ms)
             .map_err(|message| Error::Storage(message))?;
         Ok(())
+    }
+
+    /// Delete several segments at once: one action, one confirmation.
+    ///
+    /// The transcript rows go first and the audio second, because the rows are
+    /// what the reader sees: if silencing fails half-way, the meeting says what
+    /// was deleted and the log carries the error, rather than the reverse.
+    pub fn delete_lines(&self, meeting_id: &str, version: i64, segment_ids: &[String]) -> Result<usize> {
+        if segment_ids.is_empty() {
+            return Ok(0);
+        }
+        let spans = {
+            let mut inner = self.lock()?;
+            let store = self.open(&mut inner)?;
+            let meeting = store.meeting(meeting_id)?;
+            if meeting.audio_state != "ready" {
+                return Err(Error::conflict(
+                    codes::STORAGE_UNAVAILABLE,
+                    "this meeting has no playable audio",
+                ));
+            }
+            let version = if version > 0 {
+                version
+            } else {
+                meeting.active_transcript_version
+            };
+            let mut spans = Vec::with_capacity(segment_ids.len());
+            for segment_id in segment_ids {
+                // A stale id (the row was deleted in another window) is skipped
+                // rather than failing the whole selection.
+                let Some(segment) = store.segment(meeting_id, version, segment_id)? else {
+                    continue;
+                };
+                store.delete_segment(meeting_id, version, segment_id)?;
+                spans.push((segment.start_ms, segment.end_ms));
+            }
+            spans
+        };
+        let path = self.layout().audio(meeting_id)?;
+        for (start, end) in &spans {
+            super::mute::mute_range(&path, *start, *end).map_err(Error::Storage)?;
+        }
+        Ok(spans.len())
     }
 
     /// Replace a segment's text, and silence the part of the audio the removed

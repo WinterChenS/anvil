@@ -188,6 +188,7 @@ pub const APP_COMMANDS: &[&str] = &[
     "meeting_mark_deletion",
     "meeting_pending_deletions",
     "meeting_delete_line",
+    "meeting_delete_lines",
     "meeting_delete_selection",
     "meeting_artifacts",
     "meeting_adopt_title",

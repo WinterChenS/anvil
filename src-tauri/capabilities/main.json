@@ -133,6 +133,7 @@
     "allow-meeting-mark-deletion",
     "allow-meeting-pending-deletions",
     "allow-meeting-delete-line",
+    "allow-meeting-delete-lines",
     "allow-meeting-delete-selection",
     "allow-meeting-artifacts",
     "allow-meeting-adopt-title",
