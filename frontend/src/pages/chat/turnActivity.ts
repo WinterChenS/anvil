@@ -1,0 +1,226 @@
+// One turn's parts, projected into the rows the transcript draws.
+//
+// The projection is a single left-to-right scan of the original parts, run
+// again for every phase: nothing is regrouped from an earlier projection. A
+// node never copies, reorders or rewrites a part, it points at it, so flattening
+// a projection returns the input with the same order, the same keys and the
+// same object references. That invariant is what keeps the transcript, the
+// stored answer, the tool cards and the approval rows all reading one dataset —
+// collapsing a row here must not change what the turn actually contains.
+//
+// No text is produced here. Labels, plurals and punctuation belong to the
+// component and its i18n catalogue; this module only decides structure,
+// categories and numbers, and never guesses from rendered strings, arguments,
+// command lines or output.
+
+import type { LiveTool, TurnPart } from '../../chat/useChatSession'
+
+/**
+ * Where the turn stands, as the caller established it.
+ *
+ * `unverified` is the escape hatch for a transcript whose state cannot be
+ * trusted (no runId, a ledger that has not caught up, mixed runIds): the caller
+ * decides that and asks for the untouched rows.
+ */
+export type ActivityPhase = 'live' | 'completed' | 'aborted' | 'failed' | 'unverified'
+
+/** The parts that can be folded into a process row. */
+export type ProcessPart = Extract<TurnPart, { kind: 'thinking' | 'tool' }>
+
+/**
+ * One display row.
+ *
+ * `original` is the untouched path: text, steer, extension questions, context
+ * compaction, sub-agent hand-offs and any tool that must stay visible.
+ */
+export type DisplayNode =
+  | { kind: 'original'; part: TurnPart }
+  | { kind: 'batch'; key: string; members: readonly ProcessPart[] }
+  | { kind: 'summary'; key: string; members: readonly ProcessPart[] }
+
+/** What a tool call is, judged only by its verified name. */
+export type ToolCategory = 'command' | 'read' | 'search' | 'edit' | 'other'
+
+/** The four states a tool call can be displayed in. */
+export type ToolStatus = 'ok' | 'failed' | 'pending' | 'unknown'
+
+type NamedCategory = Exclude<ToolCategory, 'other'>
+
+/**
+ * Tool names the host has verified, grouped by what they do.
+ *
+ * The list is deliberately closed. A tool's arguments, its command text and its
+ * output say nothing reliable about the work: one shell call can hide several
+ * commands behind pipes and newlines, and an unknown tool may be anything. A
+ * name that is not listed counts as `other` rather than being guessed at.
+ */
+const TOOL_NAMES: Readonly<Record<NamedCategory, readonly string[]>> = {
+  command: ['command', 'bash', 'shell', 'run', 'exec'],
+  read: ['read', 'view', 'cat', 'open'],
+  search: ['search', 'grep', 'glob', 'find'],
+  edit: ['edit', 'write', 'patch', 'apply_patch', 'create'],
+}
+
+const CATEGORY_BY_NAME = new Map<string, ToolCategory>(
+  (Object.keys(TOOL_NAMES) as NamedCategory[]).flatMap((category) =>
+    TOOL_NAMES[category].map((name) => [name, category] as const),
+  ),
+)
+
+/** Which kind of work a verified tool name does. Never reads the arguments. */
+export function toolCategory(name: string): ToolCategory {
+  return CATEGORY_BY_NAME.get(name.trim().toLowerCase()) ?? 'other'
+}
+
+/**
+ * A call's state, with the turn's phase deciding the unresolved case.
+ *
+ * A call without a result is only *waiting* while the turn it belongs to is
+ * still running; once the turn is over it will never get a result, and showing
+ * it as running is how a crashed run ends up with a spinner on screen forever.
+ */
+export function toolStatus(tool: Pick<LiveTool, 'ok'>, phase: ActivityPhase): ToolStatus {
+  if (tool.ok === true) return 'ok'
+  if (tool.ok === false) return 'failed'
+  return phase === 'live' ? 'pending' : 'unknown'
+}
+
+/**
+ * The numbers a folded row is allowed to show.
+ *
+ * Flat fields rather than nested maps so a label can read them directly. Every
+ * field counts this node only: a folded row never speaks for calls that were
+ * peeled out of it as their own rows.
+ */
+export interface ActivityCounts {
+  readonly thinking: number
+  readonly tools: number
+  readonly ok: number
+  readonly failed: number
+  readonly pending: number
+  readonly unknown: number
+  readonly command: number
+  readonly read: number
+  readonly search: number
+  readonly edit: number
+  readonly other: number
+}
+
+function emptyCounts(): { -readonly [K in keyof ActivityCounts]: number } {
+  return {
+    thinking: 0,
+    tools: 0,
+    ok: 0,
+    failed: 0,
+    pending: 0,
+    unknown: 0,
+    command: 0,
+    read: 0,
+    search: 0,
+    edit: 0,
+    other: 0,
+  }
+}
+
+/** Count the parts of one display node. Never spans nodes. */
+export function countParts(parts: readonly TurnPart[], phase: ActivityPhase): ActivityCounts {
+  const counts = emptyCounts()
+  for (const part of parts) {
+    if (part.kind === 'thinking') {
+      counts.thinking += 1
+      continue
+    }
+    if (part.kind !== 'tool') continue
+    counts.tools += 1
+    counts[toolStatus(part.tool, phase)] += 1
+    counts[toolCategory(part.tool.name)] += 1
+  }
+  return counts
+}
+
+/** Count a node's own content: its members, or the single part it kept as is. */
+export function countNode(node: DisplayNode, phase: ActivityPhase): ActivityCounts {
+  return countParts(node.kind === 'original' ? [node.part] : node.members, phase)
+}
+
+/** Expand a projection back into parts, in order. */
+export function flattenActivity(nodes: readonly DisplayNode[]): readonly TurnPart[] {
+  const parts: TurnPart[] = []
+  for (const node of nodes) {
+    if (node.kind === 'original') {
+      parts.push(node.part)
+      continue
+    }
+    for (const member of node.members) parts.push(member)
+  }
+  return parts
+}
+
+function hasImages(tool: LiveTool): boolean {
+  return (tool.images?.length ?? 0) > 0
+}
+
+/**
+ * Tools that may share a live row.
+ *
+ * A running turn folds whatever consecutive calls are ordinary. A failure is
+ * not ordinary: it has to be readable without opening a parent row. Neither is
+ * a call that returned pictures, because the pictures are the answer itself.
+ */
+function joinsLiveBatch(part: TurnPart): part is Extract<TurnPart, { kind: 'tool' }> {
+  return part.kind === 'tool' && part.tool.ok !== false && !hasImages(part.tool)
+}
+
+/**
+ * What a settled row may absorb: the displayable reasoning around a call and
+ * the calls that actually finished.
+ *
+ * Unknown and failed results stay out for the same reason they do while live,
+ * and an image stays out so its card is never one click away behind a summary.
+ */
+function joinsSummary(part: TurnPart): part is ProcessPart {
+  if (part.kind === 'thinking') return true
+  return part.kind === 'tool' && part.tool.ok === true && !hasImages(part.tool)
+}
+
+/**
+ * Project one turn's parts for one phase.
+ *
+ * Callers pass `unverified` whenever they cannot vouch for the turn's state;
+ * the rows are then handed back untouched, in order, which is also the shape
+ * the other phases fall back to for every part they cannot fold.
+ *
+ * The returned `key` is the first member's original `part.key` (a `runId:seq`
+ * identity). Array indices, tool names, arguments, outputs and counts are never
+ * keys: two calls to the same tool must stay two rows.
+ */
+export function projectActivity(
+  parts: readonly TurnPart[],
+  phase: ActivityPhase,
+): readonly DisplayNode[] {
+  if (phase === 'unverified') {
+    return parts.map((part): DisplayNode => ({ kind: 'original', part }))
+  }
+  const kind = phase === 'live' ? 'batch' : 'summary'
+  const folds = phase === 'live' ? joinsLiveBatch : joinsSummary
+  const nodes: DisplayNode[] = []
+  let buffer: ProcessPart[] = []
+  // A boundary flushes first so the buffer closes where the boundary starts.
+  // Anything that is not folded is therefore its own row at its own position,
+  // and the parts after it begin a new group.
+  const flush = () => {
+    if (buffer.length === 0) return
+    nodes.push({ kind, key: buffer[0].key, members: buffer })
+    buffer = []
+  }
+  for (const part of parts) {
+    if (folds(part)) {
+      buffer.push(part)
+      continue
+    }
+    flush()
+    nodes.push({ kind: 'original', part })
+  }
+  flush()
+  return nodes
+}
