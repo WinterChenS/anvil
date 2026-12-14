@@ -481,7 +481,9 @@ describe('the editor while a change is open', () => {
     await screen.findByTestId('agents-live-list')
 
     const detail = screen.getByTestId('agents-detail')
-    expect(within(detail).getByText('未启用模型（设置 → 模型 里启用）')).toBeInTheDocument()
+    // Same sentence the chat page's empty state uses: LIVE-03 shortened it, and
+    // the bot card must not keep its own longer wording.
+    expect(within(detail).getByText('尚未启用模型')).toBeInTheDocument()
     // The list row says it too: an empty value there read as an empty gap.
     expect(screen.getByTestId('agents-live-row-default')).toHaveTextContent('未启用模型')
   })
