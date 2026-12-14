@@ -374,7 +374,11 @@ const PREVIOUS_ASYNC_BUDGET_MS = getConfig().asyncUtilTimeout
 vi.setConfig({ testTimeout: 20_000 })
 
 beforeAll(() => {
-  configure({ asyncUtilTimeout: 5_000 })
+  // A turn lands after the stand-in sleeps for the send, plus the page's ledger
+  // poll and its rail warm-up, so the budget is about waiting for a round, not
+  // about finding an element. 10s covers a four-core box with no GPU (measured
+  // 5.2s for `/compact` there) while a real regression still fails quickly.
+  configure({ asyncUtilTimeout: 10_000 })
 })
 
 afterAll(() => {
