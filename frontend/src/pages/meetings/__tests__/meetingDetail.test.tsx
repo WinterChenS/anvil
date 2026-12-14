@@ -181,6 +181,27 @@ afterEach(() => {
   delete (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__
 })
 
+describe('leaving a meeting', () => {
+  it('goes back to the history list, while loading and once loaded', async () => {
+    installHost()
+    renderAt(`/meetings/${MEETING_ID}`)
+
+    // Before the meeting is read: the page still offers the one way out, and it
+    // points at the archive. `/meetings` is the recorder, not the list.
+    const loading = screen.getByRole('link', { name: /返回会议/ })
+    expect(loading).toHaveAttribute('href', '/meetings/history')
+    expect(screen.getByText('正在读取会议…')).toBeInTheDocument()
+
+    // And once it lands: the same target. The reader goes back to the list they
+    // opened the meeting from, which keeps its own filter and position.
+    await screen.findByText('v1 seg 1')
+    expect(screen.getByRole('link', { name: /返回会议/ })).toHaveAttribute(
+      'href',
+      '/meetings/history',
+    )
+  })
+})
+
 describe('a long transcript', () => {
   it('loads the rest of it a page at a time', async () => {
     const calls = installHost({ totals: { 1: 600 } })

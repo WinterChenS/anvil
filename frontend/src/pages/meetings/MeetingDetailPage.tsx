@@ -429,7 +429,7 @@ export default function MeetingDetailPage() {
   if (!detail) {
     return (
       <div className="mtg-page">
-        <Link className="mtg-back" to="/meetings">
+        <Link className="mtg-back" to="/meetings/history">
           ← {t('meetings.back')}
         </Link>
         <p className="mtg-note">{failure ? errorText(t, failure) : t('meetings.loading')}</p>
@@ -473,7 +473,10 @@ export default function MeetingDetailPage() {
 
   return (
     <div className="mtg-page mtg-detail">
-      <Link className="mtg-back" to="/meetings">
+      {/* The way back is the archive, in both states: `/meetings` is the
+          recorder, so leaving a meeting to it would drop the reader in the
+          wrong room. The archive keeps its own filter and position. */}
+      <Link className="mtg-back" to="/meetings/history">
         ← {t('meetings.back')}
       </Link>
 

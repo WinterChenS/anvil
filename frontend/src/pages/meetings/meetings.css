@@ -1424,65 +1424,6 @@
   outline-offset: 3px;
 }
 
-/* Standby only: the mode and the microphone that will be captured, beside the
-   gear that changes them. It opens the same popover — one panel, two ways in,
-   no second settings surface to keep in step. */
-.mtg-orb-capture {
-  position: absolute;
-  z-index: 2;
-  top: 50%;
-  /* Its right edge sits 8px clear of the gear's circle (the gear is 34px wide,
-     42px from the centre), so the two controls read as neighbours, not as one.
-     Both lines are cut with an ellipsis before they could reach the knob. */
-  right: calc(50% + 84px);
-  transform: translateY(-50%);
-  display: grid;
-  gap: 2px;
-  /* Stated, not shrink-to-fit. An absolutely positioned box with a fixed
-     `right` and no width is sized by the room left of that offset; the orb is
-     108px wide and the offset is 138px, so that room is negative and the box
-     collapsed to a single glyph — present in the DOM, invisible on screen. */
-  width: 150px;
-  padding: var(--space-2) var(--space-3);
-  border: 1px solid transparent;
-  border-radius: var(--r-md);
-  background: transparent;
-  text-align: end;
-  cursor: pointer;
-  transition:
-    background var(--motion-fast) var(--ease-standard),
-    border-color var(--motion-fast) var(--ease-standard);
-}
-
-.mtg-orb-capture:hover,
-.mtg-orb-capture[data-open='true'] {
-  background: var(--surface-2);
-  border-color: var(--border);
-}
-
-.mtg-orb-capture:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-.mtg-orb-capture-mode,
-.mtg-orb-capture-device {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.mtg-orb-capture-mode {
-  font-size: var(--text-sm);
-  font-weight: 550;
-  color: var(--fg-2);
-}
-
-.mtg-orb-capture-device {
-  font-size: var(--text-xs);
-  color: var(--muted);
-}
-
 /* A dual recording has two sources and one mixed meter cannot say which of them
    is speaking. Only then, and only while the capture is running, the two levels
    are drawn side by side from the one reading the sampler already takes. */
@@ -1553,15 +1494,6 @@
 @media (prefers-reduced-motion: reduce) {
   .mtg-meter-track i {
     transition: none;
-  }
-}
-
-/* Only the compact layout has no room beside the orb: there the console is
-   narrower than the summary, the gear and the orb together, and the summary
-   would hang outside the bar. The gear still opens the same panel. */
-@media (max-width: 620px) {
-  .mtg-orb-capture {
-    display: none;
   }
 }
 

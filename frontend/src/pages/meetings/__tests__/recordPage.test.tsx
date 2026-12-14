@@ -312,22 +312,38 @@ describe('the card before a recording starts', () => {
     expect(screen.queryByText('转写内容将在这里逐段出现。')).toBeNull()
   })
 
-  it('shows what would be captured beside the gear, and opens the same panel', async () => {
+  it('carries the gear and the circle, and nothing else on standby', async () => {
     installHost()
-    renderAt('/meetings')
+    const { container } = renderAt('/meetings')
 
-    const summary = await screen.findByRole('button', { name: '录音模式与设备' })
-    expect(summary).toHaveTextContent('麦克风＋系统声音')
-    expect(summary).toHaveTextContent('内置麦克风')
-    expect(summary).toHaveAttribute('aria-expanded', 'false')
+    const start = await screen.findByRole('button', { name: '开始录制' })
+    // Standby is two controls: the one that starts, and the gear beside it. The
+    // summary that used to spell out the mode and the microphone is gone, and so
+    // is the word under the circle — neither said anything the panel does not.
+    expect(container.querySelector('.mtg-orb-capture')).toBeNull()
+    expect(screen.queryByRole('button', { name: '录音模式与设备' })).toBeNull()
+    // The console itself: the shell's sidebar carries a "开始" of its own, so the
+    // absence is asserted where the word used to be.
+    const console_ = container.querySelector('.mtg-stage') as HTMLElement
+    expect(within(console_).queryByText('开始')).toBeNull()
+    expect(start).not.toHaveTextContent('开始')
 
-    await userEvent.click(summary)
-    // The panel is the one the gear opens: no second settings surface.
-    expect(await screen.findByRole('combobox', { name: '输入设备' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '录音模式与设备' })).toHaveAttribute(
-      'aria-expanded',
-      'true',
-    )
+    // The gear is the one way in, and it is in the keyboard path.
+    const gear = screen.getByRole('button', { name: '音频设置' })
+    expect(gear).toHaveAccessibleName('音频设置')
+    gear.focus()
+    expect(gear).toHaveFocus()
+    expect(gear).toHaveAttribute('aria-expanded', 'false')
+
+    await userEvent.click(gear)
+    expect(gear).toHaveAttribute('aria-expanded', 'true')
+    // The panel behind it still holds both choices the summary used to name.
+    expect(await screen.findByRole('group', { name: '录音模式' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '麦克风＋系统声音' })).toBeInTheDocument()
+    expect(screen.getByRole('combobox', { name: '输入设备' })).toBeInTheDocument()
+    expect(screen.getByRole('combobox', { name: '输出设备' })).toBeInTheDocument()
+    // Nothing on the page is duplicated beside the console.
+    expect(container.querySelector('.mtg-orb-capture')).toBeNull()
   })
 })
 
@@ -391,8 +407,10 @@ describe('ending a recording', () => {
     cleanup()
     installHost()
     renderAt('/meetings')
+    // Standby is the one state that carries no word: the circle alone, because
+    // the gear beside it is the only setting the screen holds.
     const start = await screen.findByRole('button', { name: '开始录制' })
-    expect(start).toHaveTextContent('开始')
+    expect(start).not.toHaveTextContent('开始')
   })
 
   it('keeps a slot for the lagging note so the transcript does not jump', async () => {

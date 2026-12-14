@@ -256,12 +256,12 @@ describe('the archive', () => {
     shellPage.scrollTop = 0
 
     await userEvent.click(screen.getByRole('link', { name: /返回会议/ }))
-    await screen.findByRole('button', { name: '开始录制' })
-    await userEvent.click(screen.getByRole('link', { name: /历史会议/ }))
+    // Straight back to the list, not to the recorder: `/meetings` is where a
+    // recording starts, and a reader leaving a meeting is done with neither.
+    expect(await screen.findByRole('searchbox', { name: '搜索会议名称' })).toHaveValue('访谈')
 
     // The same view, not a fresh list.
     expect(await screen.findByText('客户访谈')).toBeInTheDocument()
-    expect(screen.getByRole('searchbox', { name: '搜索会议名称' })).toHaveValue('访谈')
     expect(screen.queryByText('产品周会')).not.toBeInTheDocument()
     await waitFor(() => expect(shellPage.scrollTop).toBe(420))
   })

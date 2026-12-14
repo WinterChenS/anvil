@@ -421,8 +421,6 @@ export default function RecordPage() {
   // What is being captured now is the host's answer, not the picker's: the mode
   // that counts is the one recorded on the snapshot while a recording runs.
   const dual = canDual && (active ? recording.snapshot.mode === 'dual' : mode === 'dual')
-  const inputLabel =
-    inputs.find((device) => device.id === inputDevice)?.name ?? t('meetings.deviceDefault')
   return (
     <div className="mtg-page mtg-record">
       <header className="mtg-head">
@@ -601,28 +599,9 @@ export default function RecordPage() {
           <div className="mtg-stage-center">
             <div className="mtg-orb">
               <StageWave level={level} active={active && !paused} />
-              {/* Standby: what would be captured, and a second way into the same
-                  panel. The console carries no other configuration, so the two
-                  facts a reader needs before pressing start belong beside the
-                  gear that changes them. */}
-              {standby && (
-                <button
-                  type="button"
-                  className="mtg-orb-capture"
-                  aria-label={t('meetings.captureSummary')}
-                  aria-expanded={panel}
-                  onClick={() => {
-                    panelOpenedAt.current = Date.now()
-                    setPanel((open) => !open)
-                  }}
-                  data-open={panel}
-                >
-                  <span className="mtg-orb-capture-mode">
-                    {dual ? t('meetings.mode.dual') : t('meetings.mode.mic')}
-                  </span>
-                  <span className="mtg-orb-capture-device">{inputLabel}</span>
-                </button>
-              )}
+              {/* The gear is the only way into the audio settings: the console
+                  carries the one button that starts or stops the capture, and
+                  nothing else that merely repeats what the panel says. */}
               <button
                 type="button"
                 className="mtg-orb-gear"
@@ -775,12 +754,12 @@ export default function RecordPage() {
                   data-state="idle"
                   onClick={() => void begin()}
                   disabled={!host || recording.busy}
+                  // The circle alone: the word that used to sit under it said
+                  // nothing the button's own name does not, and the gear beside
+                  // it is the only setting the standby screen carries.
                   aria-label={t('meetings.start')}
                 >
                   <span className="mtg-orb-dot" aria-hidden="true" />
-                  <span className="mtg-orb-verb" aria-hidden="true">
-                    {t('meetings.startVerb')}
-                  </span>
                 </button>
               )}
             </div>
