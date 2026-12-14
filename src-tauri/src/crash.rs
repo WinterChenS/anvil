@@ -61,6 +61,15 @@ pub fn install() {
     }
 }
 
+/// Nothing to install where the OS has no unhandled-exception filter to ask.
+///
+/// The caller is the startup path, which is the same on every platform; keeping
+/// the function present (rather than guarding the call) means the Linux and
+/// macOS builds compile without carrying a Windows-only condition at the call
+/// site, and a future platform can fill this in without touching startup.
+#[cfg(not(windows))]
+pub fn install() {}
+
 /// Write down which copy of the C++ runtime the process actually loaded.
 ///
 /// whisper.cpp is C++. If the loader picks up a `libstdc++-6.dll` built by a
