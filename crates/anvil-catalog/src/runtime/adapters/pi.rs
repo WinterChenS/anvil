@@ -314,10 +314,13 @@ impl PiAdapter {
     }
 
     fn read_mcp(agent_dir: &Path) -> Result<Vec<McpRecord>> {
-        let Some(text) = common::read_text(&Self::mcp_file(agent_dir), 4 << 20) else {
+        let path = Self::mcp_file(agent_dir);
+        let Some(text) = common::read_text(&path, 4 << 20) else {
             return Ok(Vec::new());
         };
-        mcp::from_pi_json("pi", &text, "~/.pi/agent/mcp.json")
+        // Name the file that was read: under the bundled runtime it lives in
+        // the Anvil data directory, so `~/.pi/agent/mcp.json` would be a lie.
+        mcp::from_pi_json("pi", &text, &path.display().to_string())
     }
 }
 

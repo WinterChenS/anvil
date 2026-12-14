@@ -255,7 +255,10 @@ pub fn from_pi_json(runtime_id: &str, text: &str, source: &str) -> Result<Vec<Mc
 /// Where a runtime reads its own MCP declarations from.
 fn config_path(runtime_id: &str, home: &Path) -> Result<PathBuf> {
     match runtime_id {
-        "pi" => Ok(home.join(".pi").join("agent").join("mcp.json")),
+        // Pi's agent directory follows the bundled runtime and
+        // `PI_CODING_AGENT_DIR`; writing to `~/.pi/agent` on a bundled install
+        // put the declaration where the running runtime never reads it.
+        "pi" => Ok(crate::providers::config_dir(home).join("mcp.json")),
         "claude" => Ok(home.join(".claude.json")),
         "codex" => Ok(home.join(".codex").join("config.toml")),
         "opencode" => Ok(home.join(".config").join("opencode").join("opencode.json")),
@@ -718,7 +721,7 @@ pub fn header_values(runtime_id: &str, home: &Path, name: &str) -> Vec<(String, 
 ///
 /// Remote MCP servers that use OAuth (Box, Sentry, Linear…) have no header in
 /// `mcp.json` and no secret in the declaration: the runtime signed in once, and
-/// keeps the session in its own auth store. pi writes `~/.pi/agent/mcp-auth.json`
+/// keeps the session in its own auth store. pi writes `<agent dir>/mcp-auth.json`
 /// keyed by `mcp__<server>|<url>`, with the live token under `tokens`.
 ///
 /// Without this the probe sent an unauthenticated `initialize` to a server that
@@ -730,7 +733,7 @@ pub fn header_values(runtime_id: &str, home: &Path, name: &str) -> Vec<(String, 
 pub fn oauth_token(runtime_id: &str, home: &Path, name: &str, url: &str) -> Option<String> {
     let auth_file = match runtime_id {
         // The auth store sits next to `mcp.json`, in the same agent directory.
-        "pi" => home.join(".pi").join("agent").join("mcp-auth.json"),
+        "pi" => crate::providers::config_dir(home).join("mcp-auth.json"),
         // The other adapters have no OAuth store this build can read.
         _ => return None,
     };
@@ -1107,6 +1110,54 @@ fn resolve(base: &str, endpoint: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    /// Serialises the pi-path tests because one of them overrides the
+    /// process-wide `PI_CODING_AGENT_DIR` that `providers::config_dir` reads.
+    fn agent_dir_lock() -> MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Sets or clears `PI_CODING_AGENT_DIR` for the lifetime of a test and
+    /// restores whatever the test process inherited on drop.
+    struct AgentDirEnv {
+        previous: Option<OsString>,
+    }
+
+    impl AgentDirEnv {
+        fn unset() -> Self {
+            let previous = std::env::var_os("PI_CODING_AGENT_DIR");
+            // SAFETY (edition 2024): callers hold `agent_dir_lock`, so no test
+            // in this module observes the variable while it is changed.
+            unsafe { std::env::remove_var("PI_CODING_AGENT_DIR") };
+            Self { previous }
+        }
+
+        fn set(path: &Path) -> Self {
+            let previous = std::env::var_os("PI_CODING_AGENT_DIR");
+            // SAFETY (edition 2024): callers hold `agent_dir_lock`, so no test
+            // in this module observes the variable while it is changed.
+            unsafe { std::env::set_var("PI_CODING_AGENT_DIR", path) };
+            Self { previous }
+        }
+    }
+
+    impl Drop for AgentDirEnv {
+        fn drop(&mut self) {
+            // SAFETY (edition 2024): the guard is dropped while the test still
+            // owns `agent_dir_lock`.
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var("PI_CODING_AGENT_DIR", value),
+                    None => std::env::remove_var("PI_CODING_AGENT_DIR"),
+                }
+            }
+        }
+    }
 
     #[test]
     fn codex_import_keeps_env_names_only() {
@@ -1209,6 +1260,8 @@ DEMO_REGION = "eu"
     }
     #[test]
     fn removing_a_server_edits_the_runtime_config() {
+        let _lock = agent_dir_lock();
+        let _env = AgentDirEnv::unset();
         let home = std::env::temp_dir().join(format!(
             "anvil-mcp-remove-{}-{}",
             std::process::id(),
@@ -1241,6 +1294,92 @@ DEMO_REGION = "eu"
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// On a bundled install (ADR 0009) Pi's agent directory is the Anvil data
+    /// directory, exported as `PI_CODING_AGENT_DIR`. The MCP page must write
+    /// and probe there, not in `~/.pi/agent`, which the bundled runtime never
+    /// reads.
+    #[test]
+    fn pi_mcp_paths_follow_the_agent_directory_overrides() {
+        let _lock = agent_dir_lock();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or_default();
+        let home =
+            std::env::temp_dir().join(format!("anvil-mcp-env-home-{}-{stamp}", std::process::id()));
+        let agent_dir = std::env::temp_dir().join(format!(
+            "anvil-mcp-env-agent-{}-{stamp}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&agent_dir);
+        std::fs::create_dir_all(home.join(".pi").join("agent")).expect("home");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        let _env = AgentDirEnv::set(&agent_dir);
+
+        write_config(
+            "pi",
+            &home,
+            "box",
+            "http",
+            None,
+            &[],
+            Some("https://mcp.box.example/mcp"),
+            &[],
+        )
+        .expect("write config");
+
+        let written = agent_dir.join("mcp.json");
+        assert!(
+            written.is_file(),
+            "config must land in the resolved agent dir"
+        );
+        assert!(
+            !home.join(".pi").join("agent").join("mcp.json").exists(),
+            "the legacy ~/.pi/agent file must not be written"
+        );
+
+        let url = "https://mcp.box.example/mcp";
+        let auth = serde_json::json!({
+            format!("mcp__box|{url}"): {
+                "serverUrl": url,
+                "tokens": { "access_token": "at-bundled", "token_type": "Bearer" }
+            }
+        });
+        std::fs::write(
+            agent_dir.join("mcp-auth.json"),
+            serde_json::to_vec(&auth).expect("json"),
+        )
+        .expect("auth file");
+        assert_eq!(
+            oauth_token("pi", &home, "box", url).as_deref(),
+            Some("at-bundled"),
+            "probes must read the session from the resolved agent dir"
+        );
+        assert!(
+            header_values("pi", &home, "box").is_empty(),
+            "header lookup also resolves the same config file"
+        );
+
+        remove_config("pi", &home, "box").expect("remove config");
+        let left: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&written).expect("read written config"))
+                .expect("json");
+        assert!(
+            left.get("mcpServers")
+                .and_then(|servers| servers.as_object())
+                .is_some_and(|servers| !servers.contains_key("box")),
+            "{left:?}"
+        );
+        assert!(
+            !home.join(".pi").join("agent").join("mcp.json").exists(),
+            "removal must not create the legacy file"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&agent_dir);
+    }
+
     #[test]
     fn config_values_escape_windows_paths() {
         // A Windows temp path is full of backslashes; curl rejects a single one
@@ -1256,6 +1395,8 @@ DEMO_REGION = "eu"
     /// works everywhere else.
     #[test]
     fn the_runtime_oauth_session_is_used_for_a_remote_probe() {
+        let _lock = agent_dir_lock();
+        let _env = AgentDirEnv::unset();
         let home = std::env::temp_dir().join(format!(
             "anvil-mcp-auth-{}-{:?}",
             std::process::id(),

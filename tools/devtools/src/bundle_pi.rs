@@ -46,6 +46,7 @@ pub const RESOURCE_DIR: &str = "runtime/pi";
 
 const PI_CLI_TAIL: &str = "dist/bundle/cli.js";
 const PI_AI_TAIL: &str = "dist/providers/all.js";
+const PI_MCP_TAIL: &str = "dist/index.js";
 const SUBAGENT_TAIL: &str = "examples/extensions/subagent";
 
 /// One release target: the repo's target id, the Node archive for it, and the
@@ -245,6 +246,7 @@ pub struct Manifest {
     pub pi_version: String,
     pub cli: String,
     pub pi_ai: String,
+    pub pi_mcp: String,
     pub subagent_source: String,
     pub package_dir: String,
     pub licenses: Vec<String>,
@@ -280,6 +282,7 @@ pub struct Layout {
     pub package_dir: PathBuf,
     pub cli: PathBuf,
     pub pi_ai: PathBuf,
+    pub pi_mcp: PathBuf,
     pub subagent: PathBuf,
 }
 
@@ -308,6 +311,21 @@ impl Layout {
         } else {
             flat_ai
         };
+        let flat_mcp = PathBuf::from("pi")
+            .join("node_modules")
+            .join("@earendil-works")
+            .join("pi-mcp")
+            .join(PI_MCP_TAIL);
+        let nested_mcp = package_dir
+            .join("node_modules")
+            .join("@earendil-works")
+            .join("pi-mcp")
+            .join(PI_MCP_TAIL);
+        let pi_mcp = if nested_mcp.is_file() && !flat_mcp.is_file() {
+            nested_mcp
+        } else {
+            flat_mcp
+        };
         Self {
             node: if target.platform == "windows" {
                 PathBuf::from("node").join("node.exe")
@@ -319,6 +337,7 @@ impl Layout {
             package_dir: package_dir.clone(),
             cli: package_dir.join(PI_CLI_TAIL),
             pi_ai,
+            pi_mcp,
             subagent: package_dir.join(SUBAGENT_TAIL),
         }
     }
@@ -411,7 +430,15 @@ pub fn verify_tree(root: &Path, target: &Target) -> Result<Manifest, Vec<String>
         ));
     }
 
-    // 5. The sub-agent extension the app manages.
+    // 5. Pi's built-in MCP client, which the MCP page configures.
+    if !root.join(&layout.pi_mcp).is_file() {
+        problems.push(format!(
+            "{}: the pi-mcp bundle is missing (MCP servers cannot connect)",
+            layout.pi_mcp.display()
+        ));
+    }
+
+    // 6. The sub-agent extension the app manages.
     for name in SUBAGENT_FILES {
         let path = root.join(&layout.subagent).join(name);
         if !path.is_file() {
@@ -451,6 +478,7 @@ pub fn verify_tree(root: &Path, target: &Target) -> Result<Manifest, Vec<String>
         pi_version: version,
         cli: path_string(&layout.cli),
         pi_ai: path_string(&layout.pi_ai),
+        pi_mcp: path_string(&layout.pi_mcp),
         subagent_source: path_string(&layout.subagent),
         package_dir: path_string(&layout.package_dir),
         licenses,
@@ -1038,6 +1066,7 @@ mod tests {
         );
         write_file(&root.join(&layout.cli), b"// cli");
         write_file(&root.join(&layout.pi_ai), b"export {}");
+        write_file(&root.join(&layout.pi_mcp), b"export {}");
         for name in SUBAGENT_FILES {
             write_file(&root.join(&layout.subagent).join(name), b"//");
         }
@@ -1105,6 +1134,20 @@ mod tests {
             problems
                 .iter()
                 .any(|problem| problem.contains("pi CLI is missing")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn a_missing_pi_mcp_is_rejected() {
+        let root = complete_tree("missing-pi-mcp", win());
+        let layout = Layout::for_target(win());
+        std::fs::remove_file(root.join(&layout.pi_mcp)).expect("remove pi-mcp");
+        let problems = verify_tree(&root, win()).expect_err("missing pi-mcp must fail");
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("pi-mcp") && problem.contains("missing")),
             "{problems:?}"
         );
     }
