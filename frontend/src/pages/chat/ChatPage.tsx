@@ -95,6 +95,28 @@ import { Markdown } from './Markdown'
 import { chatClock, chatStamp } from './time'
 import { ConversationMinimap, type MinimapTurn } from './ConversationMinimap'
 import {
+  ActivityPanel,
+  ActivityRow,
+  ActivityStep,
+  ActivitySteps,
+  activityIcon,
+  describeActivity,
+  stepAction,
+  type IconName,
+} from './ActivityRows'
+import {
+  countParts,
+  projectActivity,
+  toolCategory,
+  toolStatus,
+  toolTarget,
+  type ActivityPhase,
+  type DisplayNode,
+  type ToolCategory,
+  type ToolStatus,
+} from './turnActivity'
+import { useActivityDisclosure, type DisclosureApi } from './useActivityDisclosure'
+import {
   chipEditPosition,
   InlineDraft,
   insertSkill,
@@ -501,113 +523,262 @@ function UsageLine({ usage }: { usage: TurnUsage }) {
   )
 }
 
+/** The four states in one place, so a step row and a card never disagree. */
+function toolStateLabel(status: ToolStatus, t: (key: MessageKey) => string): string {
+  return status === 'pending'
+    ? t('chat.tool.pending')
+    : status === 'failed'
+      ? t('chat.tool.failed')
+      : status === 'unknown'
+        ? t('chat.tool.unknown')
+        : t('chat.tool.done')
+}
+
+/** Each category keeps one shape in a list of steps. */
+const STEP_ICON: Readonly<Record<ToolCategory, IconName>> = {
+  command: 'terminal',
+  read: 'file',
+  search: 'search',
+  edit: 'pen',
+  other: 'terminal',
+}
+
+/**
+ * One turn's parts, in order.
+ *
+ * `unverified` — the default whenever the caller cannot vouch for the turn —
+ * draws the original rows: a reasoning disclosure and a card per call. A live
+ * turn draws the compact rows instead: adjacent ordinary calls share one row
+ * that opens into their list, a single call opens straight into its detail, and
+ * reasoning is a row of its own that stays folded while it streams.
+ *
+ * The rows render the same parts; nothing here reorders, copies or drops one,
+ * so folding a row cannot change what the turn contains.
+ */
 export function TurnPartsList({
   parts,
   live = false,
+  phase,
+  disclosure,
   sources = 0,
   onCite,
   onAnswerUi,
 }: {
   parts: TurnPart[]
   live?: boolean
+  /** The turn's state, as the caller established it. Defaults from `live`. */
+  phase?: ActivityPhase
+  /** The reader's disclosure state; a list rendered on its own keeps its own. */
+  disclosure?: DisclosureApi
   sources?: number
   onCite?: () => void
   onAnswerUi?: (request: UiRequest, answer: UiAnswer) => void
 }) {
-  const { t } = useI18n()
+  const { t, language } = useI18n()
+  // Declared before the empty guard so the hook order never depends on the
+  // number of parts a turn happens to have.
+  const ownDisclosure = useActivityDisclosure('turn')
+  const gate = disclosure ?? ownDisclosure
   if (parts.length === 0) return null
   const last = parts[parts.length - 1]
+  const activity: ActivityPhase = phase ?? (live ? 'live' : 'unverified')
+  const renderOriginal = (part: TurnPart): ReactNode => {
+    if (part.kind === 'thinking') {
+      // Only the tail of the reasoning is still being written; earlier
+      // bursts collapse as soon as a tool call or the answer follows them.
+      return <ThinkingDisclosure key={part.key} text={part.text} running={live && part === last} />
+    }
+    if (part.kind === 'tool') {
+      // `live` means the turn is still running: a call without a result is
+      // waiting there, and unknown everywhere else.
+      return <LiveToolCard key={part.key} tool={part.tool} settled={!live} />
+    }
+    if (part.kind === 'agent') {
+      // Nothing in the transcript. A delegation is the parent's own work,
+      // but the child's words are not the parent's answer: printing even
+      // one row here made a reply read as if it had stopped mid-sentence
+      // and started again. The composer's control and its panel carry the
+      // whole story.
+      return null
+    }
+    if (part.kind === 'compaction') {
+      // The runtime compacted its own context mid-turn. The row says so
+      // where it happened: the answer below it was produced from a smaller
+      // context than the transcript above it.
+      const label =
+        part.state === 'running'
+          ? t('chat.compact.autoRunning')
+          : part.state === 'failed'
+            ? t('chat.compact.autoFailed')
+            : part.reason === 'overflow'
+              ? t('chat.compact.autoOverflow')
+              : t('chat.compact.autoDone')
+      const detail =
+        part.state === 'running'
+          ? t('chat.compact.autoRunningDetail')
+          : part.state === 'failed'
+            ? part.error || undefined
+            : part.tokensBefore !== null && part.tokensAfter !== null
+              ? t('chat.compact.autoDoneDetail', {
+                  before: part.tokensBefore.toLocaleString(),
+                  after: part.tokensAfter.toLocaleString(),
+                })
+              : undefined
+      return (
+        <CompactDivider
+          key={part.key}
+          state={part.state}
+          label={label}
+          detail={detail}
+          testId="chat-compact-auto"
+        />
+      )
+    }
+    if (part.kind === 'steer') {
+      // A steer stays inside the agent's message, right under its header:
+      // the avatar is the paragraph break. While this is the last thing in
+      // a running turn the agent has not acted on it yet, so the border
+      // marches; once work follows, it settles into a solid line.
+      const waiting = live && part === last
+      return (
+        <div
+          className="chat-steer-note"
+          key={part.key}
+          data-state={waiting ? 'waiting' : 'accepted'}
+          data-testid="chat-steer-note"
+        >
+          <span>{t('chat.subagent.steerLabel')}</span>
+          <p>{part.text}</p>
+        </div>
+      )
+    }
+    if (part.kind === 'extension_ui') {
+      // The runtime is blocked on this answer; the card is how it gets one.
+      return (
+        <ExtensionUiCard
+          key={part.key}
+          request={part.request}
+          answer={part.answer}
+          onAnswer={onAnswerUi}
+        />
+      )
+    }
+    // The answer is a part like any other: when the runtime reasons or runs
+    // a tool again, that text stays where it was written instead of being
+    // hoisted into one block at the end of the turn.
+    return (
+      <div className="chat-prose chat-live-text chat-markdown" key={part.key} data-testid="chat-live-text">
+        <Markdown text={part.text} sources={sources} onCite={onCite ?? (() => undefined)} />
+        {live && part === last ? <span className="chat-caret" aria-hidden="true" /> : null}
+      </div>
+    )
+  }
+
+  if (activity !== 'live') {
+    return (
+      <div className="chat-parts" data-testid="chat-turn-parts">
+        {parts.map(renderOriginal)}
+      </div>
+    )
+  }
+
+  /** One call inside a group, or on its own when it is the whole group. */
+  const renderStep = (
+    part: Extract<TurnPart, { kind: 'tool' }>,
+    standalone = false,
+  ): ReactNode => {
+    const category = toolCategory(part.tool.name)
+    const status = toolStatus(part.tool, 'live')
+    return (
+      <ActivityStep
+        key={part.key}
+        testId="chat-live-tool"
+        icon={STEP_ICON[category]}
+        action={stepAction(category, t)}
+        // A tool with no readable argument still says what it is.
+        target={toolTarget(part.tool) || part.tool.name}
+        status={status}
+        statusLabel={toolStateLabel(status, t)}
+        open={gate.stepOpen(part.key)}
+        onToggle={() => gate.toggleStep(part.key)}
+        standalone={standalone}
+      >
+        <ToolDetail tool={part.tool} />
+      </ActivityStep>
+    )
+  }
+
+  // Reachable only with a `batch` node: this branch is the live projection.
+  const renderBatch = (node: Extract<DisplayNode, { kind: 'batch' | 'summary' }>): ReactNode => {
+    const counts = countParts(node.members, 'live')
+    const label = describeActivity(counts, 'live', t, language)
+    const icon = activityIcon(counts)
+    if (node.members.length === 1) {
+      // One call needs nothing between the reader and its output.
+      const only = node.members[0]
+      return only.kind === 'tool' ? renderStep(only, true) : renderOriginal(only)
+    }
+    const memberKeys = node.members.map((member) => member.key)
+    // A group that was a single call a moment ago keeps the state the reader
+    // gave that call: its key is the same first part.
+    const fallback = gate.stepOpen(memberKeys[0])
+    const open = gate.nodeOpen(node.key, memberKeys, fallback)
+    const toggle = () => gate.toggleNode(node.key, memberKeys, fallback)
+    if (!open) {
+      return (
+        <ActivityRow
+          key={node.key}
+          testId="chat-activity-group"
+          icon={icon}
+          label={label}
+          live={counts.pending > 0}
+          open={false}
+          onToggle={toggle}
+        />
+      )
+    }
+    return (
+      <ActivityPanel
+        key={node.key}
+        testId="chat-activity-group"
+        icon={icon}
+        label={label}
+        open
+        onToggle={toggle}
+      >
+        <ActivitySteps>
+          {node.members.map((member) =>
+            // A live batch holds calls only; the type also covers a settled
+            // summary, whose reasoning keeps its own row.
+            member.kind === 'tool' ? renderStep(member) : renderOriginal(member),
+          )}
+        </ActivitySteps>
+      </ActivityPanel>
+    )
+  }
+
   return (
     <div className="chat-parts" data-testid="chat-turn-parts">
-      {parts.map((part) => {
-        if (part.kind === 'thinking') {
-          // Only the tail of the reasoning is still being written; earlier
-          // bursts collapse as soon as a tool call or the answer follows them.
-          return <ThinkingDisclosure key={part.key} text={part.text} running={live && part === last} />
-        }
-        if (part.kind === 'tool') {
-          // `live` means the turn is still running: a call without a result is
-          // waiting there, and unknown everywhere else.
-          return <LiveToolCard key={part.key} tool={part.tool} settled={!live} />
-        }
-        if (part.kind === 'agent') {
-          // Nothing in the transcript. A delegation is the parent's own work,
-          // but the child's words are not the parent's answer: printing even
-          // one row here made a reply read as if it had stopped mid-sentence
-          // and started again. The composer's control and its panel carry the
-          // whole story.
-          return null
-        }
-        if (part.kind === 'compaction') {
-          // The runtime compacted its own context mid-turn. The row says so
-          // where it happened: the answer below it was produced from a smaller
-          // context than the transcript above it.
-          const label =
-            part.state === 'running'
-              ? t('chat.compact.autoRunning')
-              : part.state === 'failed'
-                ? t('chat.compact.autoFailed')
-                : part.reason === 'overflow'
-                  ? t('chat.compact.autoOverflow')
-                  : t('chat.compact.autoDone')
-          const detail =
-            part.state === 'running'
-              ? t('chat.compact.autoRunningDetail')
-              : part.state === 'failed'
-                ? part.error || undefined
-                : part.tokensBefore !== null && part.tokensAfter !== null
-                  ? t('chat.compact.autoDoneDetail', {
-                      before: part.tokensBefore.toLocaleString(),
-                      after: part.tokensAfter.toLocaleString(),
-                    })
-                  : undefined
-          return (
-            <CompactDivider
-              key={part.key}
-              state={part.state}
-              label={label}
-              detail={detail}
-              testId="chat-compact-auto"
-            />
-          )
-        }
-        if (part.kind === 'steer') {
-          // A steer stays inside the agent's message, right under its header:
-          // the avatar is the paragraph break. While this is the last thing in
-          // a running turn the agent has not acted on it yet, so the border
-          // marches; once work follows, it settles into a solid line.
-          const waiting = live && part === last
-          return (
-            <div
-              className="chat-steer-note"
-              key={part.key}
-              data-state={waiting ? 'waiting' : 'accepted'}
-              data-testid="chat-steer-note"
-            >
-              <span>{t('chat.subagent.steerLabel')}</span>
-              <p>{part.text}</p>
-            </div>
-          )
-        }
-        if (part.kind === 'extension_ui') {
-          // The runtime is blocked on this answer; the card is how it gets one.
-          return (
-            <ExtensionUiCard
-              key={part.key}
-              request={part.request}
-              answer={part.answer}
-              onAnswer={onAnswerUi}
-            />
-          )
-        }
-        // The answer is a part like any other: when the runtime reasons or runs
-        // a tool again, that text stays where it was written instead of being
-        // hoisted into one block at the end of the turn.
+      {projectActivity(parts, 'live').map((node) => {
+        if (node.kind !== 'original') return renderBatch(node)
+        if (node.part.kind !== 'thinking') return renderOriginal(node.part)
+        // Reasoning is the densest thing a running turn produces: one folded
+        // row, opened by hand and kept open through the next delta.
+        const part = node.part
+        const running = live && part === last
         return (
-          <div className="chat-prose chat-live-text chat-markdown" key={part.key} data-testid="chat-live-text">
-            <Markdown text={part.text} sources={sources} onCite={onCite ?? (() => undefined)} />
-            {live && part === last ? <span className="chat-caret" aria-hidden="true" /> : null}
-          </div>
+          <ActivityRow
+            key={part.key}
+            testId="chat-live-thinking"
+            icon="sparkle"
+            label={t(running ? 'chat.activity.thinkingLive' : 'chat.activity.thinking')}
+            note={t('chat.activity.charCount', { count: part.text.length })}
+            live={running}
+            open={gate.stepOpen(part.key)}
+            onToggle={() => gate.toggleStep(part.key)}
+          >
+            <div className="chat-activity-thinking">{part.text}</div>
+          </ActivityRow>
         )
       })}
     </div>
@@ -681,6 +852,10 @@ export default function ChatPage() {
     permission,
     thinking,
   })
+  // Which process rows the reader has opened in the live turn. The scope is the
+  // conversation itself: two sessions open in this window never share a row,
+  // and a conversation switch starts from the folded default again.
+  const liveDisclosure = useActivityDisclosure(live.current?.session.id ?? 'live')
 
   useEffect(() => {
     if (handoffSeen.current) return
@@ -2359,6 +2534,7 @@ export default function ChatPage() {
                   showUsage={showUsage}
                   events={live.turnEvents}
                   parts={liveParts}
+                  disclosure={liveDisclosure}
                   pending={live.pending}
                   running={live.running}
                   startedAt={live.turnStartedAt}
@@ -4645,6 +4821,7 @@ function LiveTurnTimeline({
   showUsage,
   events,
   parts,
+  disclosure,
   pending,
   running,
   startedAt,
@@ -4661,6 +4838,8 @@ function LiveTurnTimeline({
   showUsage: boolean
   events: SessionEvent[]
   parts: TurnPart[]
+  /** The live turn's disclosure state, owned by the page so it is scoped. */
+  disclosure?: DisclosureApi
   pending: ApprovalRequest | null
   running: boolean
   startedAt: number | null
@@ -4761,6 +4940,7 @@ function LiveTurnTimeline({
             <TurnPartsList
               parts={parts}
               live
+              disclosure={disclosure}
               sources={sources}
               onCite={onCite}
               onAnswerUi={onAnswerUi}
@@ -4817,17 +4997,41 @@ function LiveTurnTimeline({
   )
 }
 
-/** One tool call of the live turn, collapsed until the user opens it. */
-function LiveToolCard({
-  tool,
-  settled = false,
-}: {
-  tool: { id?: string; name: string; args: string; ok: boolean | null; output: string; images?: PiImage[] }
-  /** The turn is over: a call with no result will never get one. */
-  settled?: boolean
-}) {
+/** The call itself: what a card and a step are both about. */
+type ToolRecord = {
+  id?: string
+  name: string
+  args: string
+  ok: boolean | null
+  output: string
+  images?: PiImage[]
+}
+
+/** The pictures a tool returned: the answer itself, so they never hide. */
+function ToolImages({ tool }: { tool: ToolRecord }) {
   const { t } = useI18n()
-  const [open, setOpen] = useState(false)
+  if (!tool.images || tool.images.length === 0) return null
+  return (
+    <div className="chat-tool-images" data-testid="chat-tool-images">
+      {tool.images.map((image, index) => (
+        <figure key={`${tool.id}-image-${index}`}>
+          <img src={imageSrc(image)} alt={t('chat.tool.imageAlt')} />
+          <figcaption>{t('chat.tool.imageCaption', { tool: tool.name })}</figcaption>
+        </figure>
+      ))}
+    </div>
+  )
+}
+
+/**
+ * What the call printed, with the one control that hands it over.
+ *
+ * `tool.output || tool.args` is the body: a call that printed nothing still
+ * shows what it was asked to do. Folding a row changes neither the text nor
+ * what the copy button puts on the clipboard.
+ */
+function ToolOutput({ tool }: { tool: ToolRecord }) {
+  const { t } = useI18n()
   const [copied, setCopied] = useState(false)
   const timer = useRef<number | null>(null)
   useEffect(
@@ -4836,22 +5040,68 @@ function LiveToolCard({
     },
     [],
   )
+  const body = tool.output || tool.args
+  return (
+    <div className="chat-tool-detail" data-testid="chat-tool-detail">
+      <div className="chat-tool-detail-head">
+        <span>{t('chat.tool.output')}</span>
+        <button
+          type="button"
+          className="chat-copy-btn"
+          data-testid="chat-tool-copy"
+          aria-label={copied ? t('chat.markdown.copied') : t('chat.tool.copy')}
+          title={copied ? t('chat.markdown.copied') : t('chat.tool.copy')}
+          onClick={() => {
+            void copyText(body).then((ok) => {
+              if (!ok) return
+              setCopied(true)
+              if (timer.current !== null) window.clearTimeout(timer.current)
+              timer.current = window.setTimeout(() => setCopied(false), 1600)
+            })
+          }}
+        >
+          <Icon name={copied ? 'check' : 'copy'} size={12} />
+        </button>
+      </div>
+      <pre className="chat-tool-body">{body}</pre>
+    </div>
+  )
+}
+
+/**
+ * The second layer of a step: the call's own content.
+ *
+ * The step owns the row and the folding; this owns only what the call produced,
+ * so the transcript keeps exactly one implementation of the output text, its
+ * escaping and its copy control.
+ */
+function ToolDetail({ tool }: { tool: ToolRecord }) {
+  return (
+    <>
+      <ToolImages tool={tool} />
+      <ToolOutput tool={tool} />
+    </>
+  )
+}
+
+/** One tool call that stands on its own: failed, unresolved or holding pictures. */
+function LiveToolCard({
+  tool,
+  settled = false,
+}: {
+  tool: ToolRecord
+  /** The turn is over: a call with no result will never get one. */
+  settled?: boolean
+}) {
+  const { t } = useI18n()
+  const [open, setOpen] = useState(false)
   // Three states, not two: a call with no result is *waiting* while its turn
   // runs and *unknown* once the turn is over. Both used to read as "running",
   // so a crashed run left a spinner on a call that had already ended.
-  const status = tool.ok === null ? (settled ? 'unknown' : 'pending') : tool.ok ? 'ok' : 'failed'
-  const statusLabel =
-    status === 'pending'
-      ? t('chat.tool.pending')
-      : status === 'failed'
-        ? t('chat.tool.failed')
-        : status === 'unknown'
-          ? t('chat.tool.unknown')
-          : t('chat.tool.done')
-  const statusIcon = status === 'pending' ? 'clock' : status === 'failed' ? 'alert' : status === 'unknown' ? 'help' : 'check'
-  // The fold is for context, not for the record: one click shows the whole
-  // output, and the copy control hands the same text to the clipboard.
-  const body = tool.output || tool.args
+  const status = toolStatus(tool, settled ? 'completed' : 'live')
+  const statusLabel = toolStateLabel(status, t)
+  const statusIcon =
+    status === 'pending' ? 'clock' : status === 'failed' ? 'alert' : status === 'unknown' ? 'help' : 'check'
   return (
     <section
       className={`chat-tool is-live${open ? ' is-open' : ''}`}
@@ -4877,41 +5127,8 @@ function LiveToolCard({
       </button>
       {/* Pictures are the tool's answer, not debug detail: show them in place
           even while the text output is folded away. */}
-      {tool.images && tool.images.length > 0 ? (
-        <div className="chat-tool-images" data-testid="chat-tool-images">
-          {tool.images.map((image, index) => (
-            <figure key={`${tool.id}-image-${index}`}>
-              <img src={imageSrc(image)} alt={t('chat.tool.imageAlt')} />
-              <figcaption>{t('chat.tool.imageCaption', { tool: tool.name })}</figcaption>
-            </figure>
-          ))}
-        </div>
-      ) : null}
-      {open ? (
-        <div className="chat-tool-detail" data-testid="chat-tool-detail">
-          <div className="chat-tool-detail-head">
-            <span>{t('chat.tool.output')}</span>
-            <button
-              type="button"
-              className="chat-copy-btn"
-              data-testid="chat-tool-copy"
-              aria-label={copied ? t('chat.markdown.copied') : t('chat.tool.copy')}
-              title={copied ? t('chat.markdown.copied') : t('chat.tool.copy')}
-              onClick={() => {
-                void copyText(body).then((ok) => {
-                  if (!ok) return
-                  setCopied(true)
-                  if (timer.current !== null) window.clearTimeout(timer.current)
-                  timer.current = window.setTimeout(() => setCopied(false), 1600)
-                })
-              }}
-            >
-              <Icon name={copied ? 'check' : 'copy'} size={12} />
-            </button>
-          </div>
-          <pre className="chat-tool-body">{body}</pre>
-        </div>
-      ) : null}
+      <ToolImages tool={tool} />
+      {open ? <ToolOutput tool={tool} /> : null}
     </section>
   )
 }

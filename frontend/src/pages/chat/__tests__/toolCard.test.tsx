@@ -85,7 +85,7 @@ describe('the live tool card', () => {
     expect(rule('.chat-tool-arg')).toContain('text-overflow: ellipsis')
   })
 
-  it('tells waiting, failed, unknown and done apart in words and tone', () => {
+  it('tells waiting, failed, unknown and done apart in words and tone', async () => {
     wrap(
       <TurnPartsList
         live
@@ -96,15 +96,21 @@ describe('the live tool card', () => {
         ]}
       />,
     )
-    const cards = screen.getAllByTestId('chat-live-tool')
-    expect(cards[0].dataset.status).toBe('ok')
-    expect(within(cards[0]).getByTestId('chat-tool-status')).toHaveTextContent('完成')
-    expect(cards[1].dataset.status).toBe('pending')
-    expect(within(cards[1]).getByTestId('chat-tool-status')).toHaveTextContent('执行中')
-    expect(within(cards[1]).getByTestId('chat-tool-status').className).toContain('is-pending')
-    expect(cards[2].dataset.status).toBe('failed')
-    expect(within(cards[2]).getByTestId('chat-tool-status')).toHaveTextContent('工具失败')
-    expect(within(cards[2]).getByTestId('chat-tool-status').className).toContain('is-failed')
+    // The two ordinary calls share one folded row. The failure does not join
+    // it: its state is readable without opening anything, which is why it
+    // stays a card of its own.
+    const failedCard = screen.getByTestId('chat-live-tool')
+    expect(failedCard.dataset.status).toBe('failed')
+    expect(within(failedCard).getByTestId('chat-tool-status')).toHaveTextContent('工具失败')
+    expect(within(failedCard).getByTestId('chat-tool-status').className).toContain('is-failed')
+
+    // Inside the group each call keeps its own state, `data-status` included:
+    // that attribute is what paints the row.
+    await userEvent.click(within(screen.getByTestId('chat-activity-group')).getByRole('button'))
+    const steps = within(screen.getByTestId('chat-activity-group')).getAllByTestId('chat-live-tool')
+    expect(steps.map((step) => step.dataset.status)).toEqual(['ok', 'pending'])
+    expect(within(steps[0]).getByTestId('chat-tool-status')).toHaveTextContent('完成')
+    expect(within(steps[1]).getByTestId('chat-tool-status')).toHaveTextContent('执行中')
 
     cleanup()
     // The same missing result after the turn ended is not "running": the call

@@ -14,6 +14,7 @@ import {
   projectActivity,
   toolCategory,
   toolStatus,
+  toolTarget,
   type ActivityPhase,
   type DisplayNode,
   type ProcessPart,
@@ -294,6 +295,53 @@ describe('tool states follow the turn, not the row', () => {
     expect(countNode(settled[1], 'completed')).toMatchObject({ tools: 1, pending: 0, unknown: 1 })
     expect(countNode(settled[0], 'completed')).toMatchObject({ tools: 2, ok: 2 })
     expect(countNode(settled[2], 'completed')).toMatchObject({ tools: 1, ok: 1 })
+  })
+})
+
+describe('the target a step row shows', () => {
+  const target = (args: string) => toolTarget(call(1, 'read', true, { args }).tool)
+
+  it('names a file by its last segment, whatever separator it uses', () => {
+    expect(target('{"path":"mt06-package.md"}')).toBe('mt06-package.md')
+    expect(target('{"path":"D:/project/anvil-wt/live-wt-01/frontend/mt06-package.md"}')).toBe(
+      'mt06-package.md',
+    )
+    expect(
+      target(String.raw`{"file_path":"C:\\Users\\Administrator\\.pi\\skills\\code-review\\SKILL.md"}`),
+    ).toBe('SKILL.md')
+    expect(target('{"filePath":"src/pages/chat/ChatPage.tsx"}')).toBe('ChatPage.tsx')
+    // A trailing separator still names the directory, not an empty segment.
+    expect(target('{"target":"D:/project/anvil-wt/chat-wt-a/frontend/"}')).toBe('frontend')
+  })
+
+  it('prefers the path over a field that merely happens to come first', () => {
+    expect(target('{"label":"the package","path":"docs/mt06-package.md"}')).toBe(
+      'mt06-package.md',
+    )
+  })
+
+  it('shows the first line of a command and cuts it to one row', () => {
+    expect(target('{"command":"git status --short\\nnpm run build"}')).toBe('git status --short')
+    // A plain command line is its own target; the row never holds a second line.
+    expect(target('npm run package\n--locked')).toBe('npm run package')
+
+    const long = target(`{"command":"${'a'.repeat(200)}"}`)
+    expect(long).toHaveLength(80)
+    expect(long).not.toContain('\n')
+  })
+
+  it('falls back to the first readable field', () => {
+    expect(target('{"query":"TODO in threadScroll"}')).toBe('TODO in threadScroll')
+    expect(target('{"dryRun":true,"lines":40}')).toBe('40')
+  })
+
+  it('says nothing rather than dumping what it cannot read', () => {
+    expect(target('')).toBe('')
+    expect(target('{}')).toBe('')
+    expect(target('{"path":""}')).toBe('')
+    // Half an object, or an array, is not a target: the caller shows the tool.
+    expect(target('{"path":"D:/private/notes.md"')).toBe('')
+    expect(target('[1,2,3]')).toBe('')
   })
 })
 

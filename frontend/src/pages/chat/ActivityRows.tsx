@@ -7,9 +7,10 @@
 // and folding a row can never run a tool. Numbers arrive as ActivityCounts and
 // every word comes from the i18n catalogue.
 //
-// Import this file with its extension — `'./TurnActivity.tsx'`. This system is
-// case insensitive, so `'./TurnActivity'` resolves to the projection module
-// `turnActivity.ts` and the exports below arrive missing at runtime.
+// The name is `ActivityRows`, not a case variant of `turnActivity`: this system
+// is case insensitive, so a component module that differs from the projection
+// only by case resolves to the projection instead, and the exports below arrive
+// missing at runtime.
 
 import { useId, type ComponentProps, type ReactElement, type ReactNode } from 'react'
 import Icon from '../../shell/Icon'
@@ -188,6 +189,7 @@ export function ActivityStep({
   open,
   onToggle,
   expandable = true,
+  standalone = false,
   trailing,
   children,
   testId,
@@ -200,6 +202,11 @@ export function ActivityStep({
   open: boolean
   onToggle: () => void
   expandable?: boolean
+  /**
+   * The row is the whole group: a lone call is drawn without a list around it,
+   * so it is a plain block rather than an `li` with no `ol` to belong to.
+   */
+  standalone?: boolean
   /** A slot for later counts that have a trustworthy source; nothing fills it yet. */
   trailing?: ReactNode
   /** The second layer: arguments and output, passed in by the caller. */
@@ -207,6 +214,7 @@ export function ActivityStep({
   testId?: string
 }): ReactElement {
   const panelId = `${useId()}-panel`
+  const Row = standalone ? 'div' : 'li'
   const row = (
     <>
       <span className="chat-activity-icon">
@@ -219,7 +227,7 @@ export function ActivityStep({
         </span>
       ) : null}
       {trailing ? <span className="chat-activity-step-trailing">{trailing}</span> : null}
-      <span className="chat-activity-step-status">
+      <span className="chat-activity-step-status" data-testid="chat-tool-status">
         <Icon name={STATUS_ICON[status]} size={12} />
         <span>{statusLabel}</span>
       </span>
@@ -231,7 +239,7 @@ export function ActivityStep({
     </>
   )
   return (
-    <li
+    <Row
       className={`chat-activity-step${open && expandable ? ' is-open' : ''}`}
       data-status={status}
       data-testid={testId}
@@ -254,7 +262,7 @@ export function ActivityStep({
           {children}
         </div>
       ) : null}
-    </li>
+    </Row>
   )
 }
 

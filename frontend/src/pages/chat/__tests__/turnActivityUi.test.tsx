@@ -14,8 +14,9 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it } from 'vitest'
 import { translate, type Language, type MessageKey } from '../../../i18n/catalogue'
 import type { ActivityCounts, ToolStatus } from '../turnActivity'
-// The extension is not decoration: `../TurnActivity` resolves to the projection
-// module `turnActivity.ts` on this case-insensitive filesystem.
+// The component module is `ActivityRows`: a name that differs from the
+// projection module `turnActivity.ts` only by case would resolve to it on this
+// case-insensitive filesystem.
 import {
   ActivityPanel,
   ActivityRow,
@@ -24,7 +25,7 @@ import {
   activityIcon,
   describeActivity,
   stepAction,
-} from '../TurnActivity.tsx'
+} from '../ActivityRows'
 
 afterEach(() => cleanup())
 

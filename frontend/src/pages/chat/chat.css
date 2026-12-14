@@ -6443,3 +6443,47 @@ button.chat-activity-step-row {
     animation: none;
   }
 }
+
+/* ---------------------------------------------------------------------------
+   Live activity, second layer: reasoning and a call's own output.
+
+   Both already have a row drawn around them by ActivityRow / ActivityStep, so
+   these rules add a surface and a scroll, never a second card.
+   --------------------------------------------------------------------------- */
+
+/* Reasoning inside a folded row: its own scroll, the text exactly as written. */
+.chat-activity-thinking {
+  max-height: 240px;
+  overflow-y: auto;
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--fg-2);
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* A call's output inside a group is inside that group's card already: drop the
+   chrome it carries as a standalone card and keep only its own surface. */
+.chat-activity-step-body .chat-tool-detail {
+  border-top: 0;
+  border-radius: var(--r-sm);
+  overflow: hidden;
+}
+
+/* A long build log scrolls here instead of stretching the transcript, and a
+   long path wraps instead of widening the column. */
+.chat-activity-step-body .chat-tool-body {
+  max-height: min(40vh, 360px);
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* The copy control is absolutely positioned. Inside a step it has to hang off
+   the detail's own head: anchored any higher it would float over the output. */
+.chat-activity-step-body .chat-tool-detail-head {
+  position: relative;
+}

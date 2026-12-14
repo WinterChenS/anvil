@@ -854,7 +854,16 @@ describe('coming back to the conversation', () => {
     // there must be no second, "settled" copy of it beside the generating one.
     expect(screen.queryByTestId('chat-message-agent')).toBeNull()
     // Resume, not restart: the reasoning and the tool call this turn already
-    // produced are rebuilt from the ledger, in their original order.
+    // produced are rebuilt from the ledger, in their original order. Reasoning
+    // is one folded row while the run continues; the text is the ledger's own,
+    // shown once the reader opens it.
+    const thinkingRow = bubble.querySelector<HTMLElement>('[data-testid="chat-live-thinking"]')
+    expect(thinkingRow).not.toBeNull()
+    expect(thinkingRow).toHaveTextContent('思考过程')
+    // The character count is the ledger's, so the row still shows how much
+    // reasoning sits behind it without printing a word of it.
+    expect(thinkingRow).toHaveTextContent('4 字')
+    await userEvent.click(within(thinkingRow as HTMLElement).getByRole('button'))
     expect(bubble).toHaveTextContent('先看目录')
     expect(bubble).toHaveTextContent('half')
     expect(bubble.querySelector('[data-testid="chat-live-tool"]')).not.toBeNull()
@@ -2170,6 +2179,11 @@ describe('chat context and approvals', () => {
     )
     await sendOnce('run it')
     const thinking = await screen.findByTestId('chat-live-thinking')
+    // Folded while it streams — the turn's density target — and opened only by
+    // the reader. The words are the ledger's reasoning, not a paraphrase.
+    expect(thinking).toHaveTextContent('正在思考')
+    expect(thinking).not.toHaveTextContent('先读文件再回答')
+    await userEvent.click(within(thinking).getByRole('button'))
     expect(thinking).toHaveTextContent('先读文件再回答')
     await waitFor(() => expect(screen.getByTestId('chat-message-agent')).toBeInTheDocument())
     // The old disclosure was a panel at the end of the thread: it sat above

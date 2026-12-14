@@ -27,6 +27,7 @@ const chatZh = {
   // tokens or changed lines.
   "chat.activity.thinking": "思考过程",
   "chat.activity.thinkingLive": "正在思考",
+  "chat.activity.charCount": "· {count} 字",
   "chat.activity.ran_one": "执行了 {count} 条命令",
   "chat.activity.ran_other": "执行了 {count} 条命令",
   "chat.activity.read_one": "读取文件 {count} 次",
@@ -550,6 +551,7 @@ const chatEn: Record<keyof typeof chatZh, string> = {
   // capitalises the first word of whatever it assembles.
   "chat.activity.thinking": "Thought process",
   "chat.activity.thinkingLive": "Thinking now",
+  "chat.activity.charCount": "· {count} chars",
   "chat.activity.ran_one": "ran {count} command",
   "chat.activity.ran_other": "ran {count} commands",
   "chat.activity.read_one": "read {count} file",
