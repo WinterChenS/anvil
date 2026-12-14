@@ -262,6 +262,92 @@ describe('a call that has to stay visible', () => {
   })
 })
 
+describe('a call that stays outside a group', () => {
+  /** The failure the desktop review caught: a whole argument object on the row. */
+  const COMMAND = 'cd /d/anvil-temp/chatact-proj && node -e "throw new Error(\'boom\')" 2>&1'
+  const BOOM_ARGS = JSON.stringify({ command: COMMAND })
+  const PNG = 'aGVsbG8='
+
+  function outsideTurn(): TurnPart[] {
+    return [
+      call(1, 'bash', 'git status --short', true, 'clean'),
+      call(2, 'bash', 'npm run build', true, 'built'),
+      call(3, 'bash', BOOM_ARGS, false, ''),
+      call(4, 'bash', 'screenshot', true, 'saved', [{ data: PNG, mimeType: 'image/png' }]),
+    ]
+  }
+
+  const argOf = (card: HTMLElement): HTMLElement => card.querySelector('.chat-tool-arg') as HTMLElement
+  const card = (status: string): HTMLElement =>
+    screen.getAllByTestId('chat-live-tool').find((row) => row.dataset.status === status) as HTMLElement
+
+  it('is titled by what it ran, not by its arguments (A05)', async () => {
+    render(<Turn parts={outsideTurn()} status="completed" />)
+
+    // The failure is still a card of its own, but the line is the command's
+    // first line: the JSON around it belongs in the detail, not the transcript.
+    const failed = card('failed')
+    expect(argOf(failed).textContent).toBe(COMMAND)
+    // Nor does the hover title carry what the row refuses to print.
+    expect(argOf(failed)).toHaveAttribute('title', COMMAND)
+    expect(failed.textContent).not.toContain('{"command"')
+
+    // Nothing was shortened in the detail: the whole argument text is there.
+    expect(within(failed).queryByTestId('chat-tool-detail')).toBeNull()
+    await userEvent.click(within(failed).getByRole('button'))
+    expect(failed.querySelector('.chat-tool-body')?.textContent).toBe(BOOM_ARGS)
+
+    // A picture still keeps its own card, titled the same way.
+    const shot = card('ok')
+    expect(argOf(shot).textContent).toBe('screenshot')
+    expect(within(shot).getByTestId('chat-tool-images').querySelector('img')).toHaveAttribute(
+      'src',
+      `data:image/png;base64,${PNG}`,
+    )
+  })
+
+  it('keeps the untouched card when the ledger cannot vouch for the turn', () => {
+    render(<Turn parts={outsideTurn()} />)
+
+    // `unverified` is the old path for old ledgers: it draws the arguments it
+    // has always drawn, byte for byte, and this task must not reach it.
+    expect(screen.getAllByTestId('chat-live-tool').map((row) => argOf(row).textContent)).toEqual([
+      'git status --short',
+      'npm run build',
+      BOOM_ARGS,
+      'screenshot',
+    ])
+    expect(argOf(card('failed'))).toHaveAttribute('title', BOOM_ARGS)
+  })
+})
+
+describe('the copy control of an opened step', () => {
+  it('is drawn with no hover, and copies exactly what it copied before', async () => {
+    const writeText = vi.fn(async () => undefined)
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    const parts = [call(1, 'bash', 'git status', true, 'clean'), call(2, 'bash', 'ls', true, '')]
+    render(<Turn parts={parts} status="completed" />)
+    await userEvent.click(head(screen.getByTestId('chat-activity-summary')))
+    const [first, second] = screen.getAllByTestId('chat-activity-tool')
+    await userEvent.click(head(first))
+
+    // The stylesheet reveals this button through `.chat-activity-step-body
+    // .chat-copy-btn`; if either class stops being drawn the rule stops
+    // matching and the control goes back to waiting for a hover.
+    const copy = within(first).getByTestId('chat-tool-copy')
+    expect(copy).toHaveClass('chat-copy-btn')
+    expect(copy.closest('.chat-activity-step-body')).not.toBeNull()
+
+    await userEvent.click(copy)
+    expect(writeText).toHaveBeenCalledWith('clean')
+
+    // A call that printed nothing still hands over its arguments.
+    await userEvent.click(head(second))
+    await userEvent.click(within(second).getByTestId('chat-tool-copy'))
+    expect(writeText).toHaveBeenLastCalledWith('ls')
+  })
+})
+
 describe('a turn that did not succeed', () => {
   const done = [call(1, 'bash', 'a', true), call(2, 'bash', 'b', true), call(3, 'bash', 'c', true)]
 

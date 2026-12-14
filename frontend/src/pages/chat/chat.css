@@ -6403,24 +6403,6 @@ button.chat-activity-step-row {
   padding: 0 0 var(--space-3);
 }
 
-/* The second layer: one shallow surface, monospaced, with its own scroll. A
-   long build log scrolls here instead of stretching the transcript, and the
-   text stays exactly as the runtime produced it. */
-.chat-activity-detail {
-  max-height: min(40vh, 360px);
-  overflow: auto;
-  margin: 0;
-  padding: var(--space-4) var(--space-5);
-  border-radius: var(--r-sm);
-  background: var(--surface-2);
-  color: var(--fg-2);
-  font-family: var(--font-mono);
-  font-size: var(--text-sm);
-  line-height: 20px;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
 /* The revealed body fades in and is never animated from zero height: a long
    output that grows line by line drags the reader's scroll position with it. */
 @keyframes chat-activity-reveal {
@@ -6486,4 +6468,13 @@ button.chat-activity-step-row {
    the detail's own head: anchored any higher it would float over the output. */
 .chat-activity-step-body .chat-tool-detail-head {
   position: relative;
+}
+
+/* An opened step always draws its copy control. Everywhere else it waits for a
+   hover, but a step already sits behind two clicks and this button is the only
+   control in its head: a reader who never sees it counts the detail as plain
+   text. Scoped to the step body so the standalone card keeps its old behaviour. */
+.chat-activity-step-body .chat-copy-btn {
+  opacity: 1;
+  pointer-events: auto;
 }

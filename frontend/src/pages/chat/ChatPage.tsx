@@ -18,6 +18,7 @@ import {
   useChatSession,
   withStoredAnswer,
   type AgentChoice,
+  type LiveTool,
   type ModelChoice,
   type TurnFailure,
   type TurnPart,
@@ -756,6 +757,13 @@ export function TurnPartsList({
   // suite can tell the two apart.
   const isLive = folded === 'live'
 
+  /**
+   * What a call's row calls it: what it acted on, or the tool's own name when
+   * the arguments offer nothing readable. The step row and the standalone card
+   * share it, so one call does not read two ways in the same turn.
+   */
+  const callTitle = (tool: LiveTool): string => toolTarget(tool) || tool.name
+
   /** One call inside a group, or on its own when it is the whole group. */
   const renderStep = (part: Extract<TurnPart, { kind: 'tool' }>, standalone = false): ReactNode => {
     const category = toolCategory(part.tool.name)
@@ -768,7 +776,7 @@ export function TurnPartsList({
         icon={STEP_ICON[category]}
         action={stepAction(category, t)}
         // A tool with no readable argument still says what it is.
-        target={toolTarget(part.tool) || part.tool.name}
+        target={callTitle(part.tool)}
         status={status}
         statusLabel={toolStateLabel(status, t)}
         open={gate.stepOpen(part.key)}
@@ -869,6 +877,19 @@ export function TurnPartsList({
     <div className="chat-parts" data-testid="chat-turn-parts">
       {projectActivity(parts, folded).map((node) => {
         if (node.kind !== 'original') return renderGroup(node)
+        // A call that had to stay outside a group — failed, unresolved or
+        // holding pictures — keeps its own card, titled by the same short
+        // target its neighbours use instead of its whole argument JSON.
+        if (node.part.kind === 'tool') {
+          return (
+            <LiveToolCard
+              key={node.part.key}
+              tool={node.part.tool}
+              settled={!isLive}
+              target={callTitle(node.part.tool)}
+            />
+          )
+        }
         if (node.part.kind !== 'thinking') return renderOriginal(node.part)
         // Reasoning is the densest thing a running turn produces: one folded
         // row, opened by hand and kept open through the next delta.
@@ -5253,14 +5274,25 @@ function ToolDetail({ tool }: { tool: ToolRecord }) {
   )
 }
 
-/** One tool call that stands on its own: failed, unresolved or holding pictures. */
+/**
+ * One tool call that stands on its own: failed, unresolved or holding pictures.
+ *
+ * `target` is the caller's one-line title for the call. It is handed in rather
+ * than derived here because the same card draws the untouched path of a turn
+ * the ledger cannot vouch for, and that path prints the arguments it has always
+ * printed: only a folded turn narrows the line. The whole arguments stay one
+ * click away in the detail.
+ */
 function LiveToolCard({
   tool,
   settled = false,
+  target,
 }: {
   tool: ToolRecord
   /** The turn is over: a call with no result will never get one. */
   settled?: boolean
+  /** A short title for the row; without it the raw arguments are the title. */
+  target?: string
 }) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
@@ -5271,6 +5303,10 @@ function LiveToolCard({
   const statusLabel = toolStateLabel(status, t)
   const statusIcon =
     status === 'pending' ? 'clock' : status === 'failed' ? 'alert' : status === 'unknown' ? 'help' : 'check'
+  // What the row says about the call: the target when the caller has one, the
+  // arguments otherwise. The hover title is the same text, never the full JSON
+  // the detail holds.
+  const title = target ?? tool.args
   return (
     <section
       className={`chat-tool is-live${open ? ' is-open' : ''}`}
@@ -5283,8 +5319,8 @@ function LiveToolCard({
           <Icon name={tool.name === 'command' ? 'terminal' : 'file'} size={12} />
         </span>
         <span className="chat-tool-name">{tool.name}</span>
-        <span className="chat-tool-arg" title={tool.args}>
-          {tool.args}
+        <span className="chat-tool-arg" title={title}>
+          {title}
         </span>
         <span className={`chat-tool-status is-${status}`} data-testid="chat-tool-status">
           <Icon name={statusIcon} size={10} />

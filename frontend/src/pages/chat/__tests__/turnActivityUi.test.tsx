@@ -290,7 +290,7 @@ function StepHarness({ status, expandable = true }: { status: ToolStatus; expand
         onToggle={() => setOpen(!open)}
         testId="step"
       >
-        <pre className="chat-activity-detail">cargo test --locked</pre>
+        <pre>cargo test --locked</pre>
       </ActivityStep>
     </ActivitySteps>
   )
@@ -403,10 +403,20 @@ function topLevelRules(css: string): CssRule[] {
 }
 
 const RULES = topLevelRules(ACTIVITY_CSS)
+// The whole sheet, for the declarations the detail gets from the tool card it
+// reuses rather than from this block.
+const ALL_RULES = topLevelRules(CHAT_CSS)
 
 /** Every declaration that would apply to one selector, in source order. */
 function rule(selector: string): string {
   return RULES.filter((entry) => entry.selectors.includes(selector))
+    .map((entry) => entry.body)
+    .join('\n')
+}
+
+/** The same lookup over the whole stylesheet. */
+function fullRule(selector: string): string {
+  return ALL_RULES.filter((entry) => entry.selectors.includes(selector))
     .map((entry) => entry.body)
     .join('\n')
 }
@@ -443,11 +453,21 @@ describe('the activity stylesheet', () => {
   })
 
   it('gives the detail its own surface and its own scroll', () => {
-    const detail = rule('.chat-activity-detail')
-    expect(detail).toContain('max-height: min(40vh, 360px)')
-    expect(detail).toContain('overflow: auto')
-    expect(detail).toContain('font-family: var(--font-mono)')
-    expect(detail).toContain('background: var(--surface-2)')
+    // The detail of a step is the tool detail itself, so the block supplies the
+    // scroll and the tool card supplies the surface and the monospace text.
+    const body = rule('.chat-activity-step-body .chat-tool-body')
+    expect(body).toContain('max-height: min(40vh, 360px)')
+    expect(body).toContain('overflow: auto')
+    expect(fullRule('.chat-tool-body')).toContain('font-family: var(--font-mono)')
+    expect(fullRule('.chat-tool-detail')).toContain('background: var(--surface-2)')
+  })
+
+  it('draws the copy control of an opened step without a hover', () => {
+    // Left to the shared hover rule it is never seen: an opened step is already
+    // two clicks deep, and this is the only control in the detail's head.
+    const copy = rule('.chat-activity-step-body .chat-copy-btn')
+    expect(copy).toContain('opacity: 1')
+    expect(copy).toContain('pointer-events: auto')
   })
 
   it('adds an outline on focus and no shape', () => {
