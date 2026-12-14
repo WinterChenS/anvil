@@ -76,29 +76,29 @@
 
 | # | 功能 | 正常 | 空态 | 失败/恢复 | Windows A | Linux B |
 | --- | --- | --- | --- | --- | --- | --- |
-| F01 | 安装、启动、退出、重启 | — | — | — | PASS | BLOCKED |
+| F01 | 安装、启动、退出、重启 | — | — | — | PASS | PASS（构建+启动+重启） |
 | F02 | 首次引导 | — | — | — | PASS | BLOCKED |
-| F03 | 工作台、导航、全局搜索 | — | — | — | PASS | BLOCKED |
-| F04 | Bot 创建/编辑/保存/切换 | — | — | — | PASS | BLOCKED |
+| F03 | 工作台、导航、全局搜索 | — | — | — | PASS | PASS |
+| F04 | Bot 创建/编辑/保存/切换 | — | — | — | PASS | PARTIAL（未逐字段操作） |
 | F05 | 模型配置与运行时 | — | — | — | PASS | BLOCKED |
 | F06 | 新建对话、发送、追问、停止、恢复 | — | — | — | PASS | BLOCKED |
 | F07 | Markdown、代码、附件 | — | — | — | PASS | BLOCKED |
 | F08 | 历史会话与项目 | — | — | — | PASS | BLOCKED |
 | F09 | 工具调用、审批、澄清 | — | — | — | PASS（用例+截图） | BLOCKED |
 | F10 | 浏览器、右栏、引用、产物 | — | — | — | PASS | BLOCKED |
-| F11 | 会议录制、暂停、继续、结束 | — | — | — | PASS | BLOCKED |
-| F12 | 麦克风与系统声音采集 | — | — | — | PASS | BLOCKED |
-| F13 | 实时转写与终稿转写 | — | — | — | PASS | BLOCKED |
-| F14 | 纪要、回听、时间定位 | — | — | — | PASS | BLOCKED |
+| F11 | 会议录制、暂停、继续、结束 | — | — | — | PASS | BLOCKED（无声音设备） |
+| F12 | 麦克风与系统声音采集 | — | — | — | PASS | BLOCKED（无设备 + WASAPI 专属） |
+| F13 | 实时转写与终稿转写 | — | — | — | PASS | BLOCKED（同上） |
+| F14 | 纪要、回听、时间定位 | — | — | — | PASS | PARTIAL（详情/分段/返回可用，播放正确报错） |
 | F15 | 导入、导出、批量删除、静音 | — | — | — | PASS | BLOCKED |
 | F16 | 悬浮窗与后台录制 | — | — | — | PARTIAL | BLOCKED |
-| F17 | 资源库、技能、记忆 | — | — | — | PASS | BLOCKED |
-| F18 | MCP、连接器、定时任务 | — | — | — | PASS | BLOCKED |
-| F19 | 设置、主题、语言、快捷键 | — | — | — | PASS（中文浅色） | BLOCKED |
+| F17 | 资源库、技能、记忆 | — | — | — | PASS | PARTIAL（菜单可达） |
+| F18 | MCP、连接器、定时任务 | — | — | — | PASS | PARTIAL（菜单可达） |
+| F19 | 设置、主题、语言、快捷键 | — | — | — | PASS | PASS（英文 + 深浅切换） |
 | F20 | 异常、取消、重试 | — | — | — | PASS | BLOCKED |
 | F21 | 分辨率与缩放（1366×768 / 880×600 / 1024×720 / 1440×900 / 1920×1080） | — | — | — | PARTIAL（1182×852、864×561、1196×900） | BLOCKED |
-| F22 | 中英文、深浅主题 | — | — | — | PARTIAL（中文浅色实机） | BLOCKED |
-| F23 | 持久化与重启恢复 | — | — | — | PASS | BLOCKED |
+| F22 | 中英文、深浅主题 | — | — | — | PARTIAL（中文浅色实机） | PASS（英文浅色 + 英文深色） |
+| F23 | 持久化与重启恢复 | — | — | — | PASS | PASS（跨重启保留） |
 | F24 | 性能三条路径（切页、长文右栏、流式上翻） | — | — | — | NOT_RUN | BLOCKED |
 
 | D8 | 待机时「录音模式与设备」摘要在真实窗口里看不见：元素存在（无障碍树有文字），实测 bounds 仅 14px 宽（`x=638,y=703,w=14,h=49`）。原因：`right: calc(50% + 84px)` 把右缘推到 138px，超过 108px 的 `.mtg-orb` 容器，绝对定位的收缩宽度算成 0，只剩最小内容宽 | `D:/anvil-temp/live/31-rec.png`、`agent-desktop get --property bounds` | 计划要求「把已选模式与设备摘要放近原齿轮」，实际完全看不到 | LIVE-05 | 待修 |
@@ -149,3 +149,13 @@
 error[E0425]: cannot find function `install` in module `crate::crash`
 ```
 `crash::install` 只有 `#[cfg(windows)]` 版本。**Linux 桌面客户端验收 BLOCKED**（修复需改后端，本轮口径不允许）。全部矩阵 Linux 列因此记 BLOCKED，而不是 NOT_RUN。
+
+## 4.2 Linux 全量测试与桌面走查（2026-12-14）
+
+| 项 | 证据 |
+| --- | --- |
+| 构建 | `cargo build --release -p anvil` 退出码 0，二进制 35,656,816 B |
+| 全量测试 | `npx vitest run` → **Test Files 89 passed / Tests 719 passed / EXIT=0**（`/workspace/vitest-linux4.log`） |
+| 走查截图 | `D:/anvil-temp/linux/01…10-*.webp`（工作台、录制、历史、详情、无设备报错、返回列表、工具菜单、设置、主题切换、重启后深色） |
+| 为 Linux 修的问题 | `crash::install` 补非 Windows 空实现；`/compact` 用例改为等上一轮结束再输入；主题副标题去掉「Windows」 |
+| Linux 阻塞 | 录音/回放/转写链路（无声音设备 + WASAPI 专属） |
