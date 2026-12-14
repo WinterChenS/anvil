@@ -33,9 +33,7 @@ describe('shell keyboard access', () => {
       order.push(activeLabel())
     }
     const at = (needle: string) => order.findIndex((entry) => entry.includes(needle))
-    expect(at('Anvil')).toBe(0)
-    // Search is the first stop after the brand now that the topbar is gone.
-    expect(at('搜索')).toBeGreaterThan(at('Anvil'))
+    expect(at('搜索')).toBe(0)
     expect(at('工作台')).toBeGreaterThan(at('搜索'))
     expect(at('工具与自动化')).toBeGreaterThan(at('Agent'))
     expect(at('主内容')).toBeGreaterThan(at('工具与自动化'))

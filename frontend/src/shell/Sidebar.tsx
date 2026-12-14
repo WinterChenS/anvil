@@ -1,4 +1,4 @@
-import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom'
+import { NavLink, useLocation, useNavigate } from 'react-router-dom'
 import { useSyncExternalStore, type RefObject } from 'react'
 import ChatHistoryPanel from '../pages/chat/ChatHistoryPanel'
 import { useChatSample } from '../pages/chat/sampleData'
@@ -57,11 +57,6 @@ export default function Sidebar({
 
   return (
     <aside className="sidebar" id="sidebar">
-      <Link className="brand" to="/" aria-label="Anvil">
-        <img className="brand-logo" src="/brand-logo.png" alt="Anvil" />
-        <img className="brand-mark-img" src="/brand-mark.png" alt="" aria-hidden="true" />
-      </Link>
-
       {/* Search lives here now that the topbar is gone. It keeps the nav row's
           shape so it reads as part of the sidebar rather than a floating icon.
           Ctrl/Cmd+K still opens it from anywhere; the hint is deliberately not

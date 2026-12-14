@@ -75,7 +75,7 @@ describe('shared shell', () => {
 
   it('gives icon-only controls accessible names and no extra back button', () => {
     renderAt('/')
-    expect(screen.getByRole('link', { name: 'Anvil' })).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Anvil' })).toBeNull()
     expect(screen.getByRole('button', { name: '搜索' })).toBeInTheDocument()
     // The topbar's placeholder help button went with the topbar itself.
     expect(screen.queryByRole('button', { name: '帮助' })).toBeNull()
@@ -120,7 +120,14 @@ describe('shared shell', () => {
     expect(screen.getByText('未检测')).toBeInTheDocument()
     expect(screen.getByText('本地工作区')).toBeInTheDocument()
     expect(screen.getByText('未连接账号')).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'Anvil' })).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Anvil' })).toBeNull()
+  })
+
+  it('starts the sidebar with the search row instead of a brand block', () => {
+    const { container } = renderAt('/')
+    const sidebar = container.querySelector('.sidebar')
+    expect(sidebar?.firstElementChild).toBe(screen.getByRole('button', { name: '搜索' }))
+    expect(container.querySelector('.brand')).toBeNull()
   })
 
   it('keeps the tools menu closed and out of the tab order by default', () => {

@@ -80,52 +80,12 @@ html[data-window-chrome="linux"] .main {
      column the traffic lights sit over, and it is chrome, so the space reads as
      part of the panel. The main column starts at the window's top edge, which
      is what keeps the top of the app from looking padded. */
-  padding: max(var(--space-7), var(--window-top-inset, 0px)) var(--space-5) var(--space-5);
+  padding: max(var(--space-5), var(--window-top-inset, 0px)) var(--space-5) var(--space-5);
   background: var(--surface-2);
   border-right: 1px solid var(--border);
   /* Popovers (the history row menu, the + drawer) escape this box, so the
      sidebar itself must not clip. The history list scrolls in its own child. */
   overflow: visible;
-}
-
-.brand {
-  display: flex;
-  flex: none;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: var(--space-2);
-  /* Was 172px wide with 14px under it: the wordmark took four fifths of a
-     236px sidebar and pushed the first nav item down. At 132px it still reads
-     as the brand without competing with the navigation, which is what the
-     sidebar is for. */
-  padding: var(--space-2) var(--space-4) var(--space-2);
-  border-radius: var(--r-sm);
-}
-
-.brand:hover {
-  background: var(--surface-3);
-}
-
-.brand-logo {
-  display: block;
-  width: 100%;
-  max-width: 132px;
-  height: auto;
-}
-
-.brand-mark-img {
-  display: none;
-  width: var(--space-12);
-  height: var(--space-12);
-  flex: none;
-}
-
-/* The artwork's ink is dark navy, which vanishes on the dark theme's sidebar.
-   Inverting turns that ink light; the hue rotation restores the orange spark
-   (inverted orange is blue; rotating 180 degrees brings it back). */
-[data-theme='dark'] .brand-logo,
-[data-theme='dark'] .brand-mark-img {
-  filter: invert(1) hue-rotate(180deg);
 }
 
 /* An agent's avatar: a rounded tile that either holds the brand mark or one of
@@ -659,18 +619,9 @@ html[data-window-chrome="linux"] .main {
 
   .sidebar {
     align-items: center;
-    padding: var(--space-6) var(--space-4);
+    padding: max(var(--space-6), var(--window-top-inset, 0px)) var(--space-4) var(--space-6);
   }
 
-  .brand {
-    padding: var(--space-2) 0 var(--space-6);
-  }
-
-  .brand-mark-img {
-    display: block;
-  }
-
-  .brand-logo,
   .nav-label,
   .nav-item > span,
   .nav-count,
