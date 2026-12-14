@@ -1893,6 +1893,10 @@ describe('chat context and approvals', () => {
     expect(entry.querySelector('.chat-mention-name')).toHaveTextContent('/compact')
     await userEvent.tab()
     expect(composer).toHaveValue('/compact ')
+    // Picking a command completes the line, and the reader keeps typing in the
+    // composer: state that focus explicitly instead of inheriting whatever the
+    // Tab left behind (it is not the same element on every engine and worker).
+    await userEvent.click(composer)
     await userEvent.type(composer, 'keep the API notes')
     await userEvent.keyboard('{Enter}')
 
