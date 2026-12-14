@@ -42,6 +42,7 @@ export function ActivityRow({
   live = false,
   expandable = true,
   testId,
+  activityKey,
   children,
 }: {
   icon: IconName
@@ -52,6 +53,8 @@ export function ActivityRow({
   live?: boolean
   expandable?: boolean
   testId?: string
+  /** The `part.key` this row stands for, so focus can come back to it. */
+  activityKey?: string
   /**
    * The detail of an open row. Optional because a row is usually a summary the
    * caller expands into a panel of its own; when nothing is passed the row is
@@ -79,6 +82,7 @@ export function ActivityRow({
     <div
       className={`chat-activity-row${open && expandable ? ' is-open' : ''}`}
       data-testid={testId}
+      data-activity-key={activityKey}
       data-open={open ? 'true' : 'false'}
     >
       {expandable ? (
@@ -119,6 +123,7 @@ export function ActivityPanel({
   onToggle,
   children,
   testId,
+  activityKey,
 }: {
   icon: IconName
   label: string
@@ -127,12 +132,15 @@ export function ActivityPanel({
   onToggle: () => void
   children: ReactNode
   testId?: string
+  /** The group's key, so focus can come back to it after a redraw. */
+  activityKey?: string
 }): ReactElement {
   const panelId = `${useId()}-panel`
   return (
     <section
       className={`chat-activity-panel${open ? ' is-open' : ''}`}
       data-testid={testId}
+      data-activity-key={activityKey}
       data-open={open ? 'true' : 'false'}
     >
       <button
@@ -186,6 +194,7 @@ export function ActivityStep({
   target,
   status,
   statusLabel,
+  note,
   open,
   onToggle,
   expandable = true,
@@ -193,12 +202,20 @@ export function ActivityStep({
   trailing,
   children,
   testId,
+  activityKey,
 }: {
   icon: IconName
   action: string
   target?: string
-  status: ToolStatus
-  statusLabel: string
+  /**
+   * How the call ended. Absent for a step that is not a call at all — a burst of
+   * reasoning has no exit state, and inventing “done” for it would put a check
+   * mark next to words that were never a tool result.
+   */
+  status?: ToolStatus
+  statusLabel?: string
+  /** A trailing count that has its own source, e.g. a reasoning burst's size. */
+  note?: string
   open: boolean
   onToggle: () => void
   expandable?: boolean
@@ -212,6 +229,8 @@ export function ActivityStep({
   /** The second layer: arguments and output, passed in by the caller. */
   children?: ReactNode
   testId?: string
+  /** The `part.key` of this call, so focus and tests can find the row again. */
+  activityKey?: string
 }): ReactElement {
   const panelId = `${useId()}-panel`
   const Row = standalone ? 'div' : 'li'
@@ -226,11 +245,14 @@ export function ActivityStep({
           {target}
         </span>
       ) : null}
+      {note ? <span className="chat-activity-note">{note}</span> : null}
       {trailing ? <span className="chat-activity-step-trailing">{trailing}</span> : null}
-      <span className="chat-activity-step-status" data-testid="chat-tool-status">
-        <Icon name={STATUS_ICON[status]} size={12} />
-        <span>{statusLabel}</span>
-      </span>
+      {status && statusLabel ? (
+        <span className="chat-activity-step-status" data-testid="chat-tool-status">
+          <Icon name={STATUS_ICON[status]} size={12} />
+          <span>{statusLabel}</span>
+        </span>
+      ) : null}
       {expandable ? (
         <span className="chat-activity-caret" aria-hidden="true">
           <Icon name="chevron" size={12} />
@@ -243,6 +265,7 @@ export function ActivityStep({
       className={`chat-activity-step${open && expandable ? ' is-open' : ''}`}
       data-status={status}
       data-testid={testId}
+      data-activity-key={activityKey}
     >
       {expandable ? (
         <button
@@ -353,7 +376,12 @@ export function describeActivity(
   const list = t('chat.activity.listSeparator')
   const clause = t('chat.activity.clauseSeparator')
   const unresolved = counts.failed + counts.unknown
-  const finished = unresolved === 0 && counts.pending === 0
+  // "Ran 3 commands" is a claim about the whole row. Only a turn the ledger
+  // calls completed may make it; an aborted or failed turn keeps the neutral
+  // counting words even when every call in this row returned, and a row that
+  // still holds an unresolved call never reads as finished.
+  const settled = phase === 'completed' || phase === 'live'
+  const finished = settled && unresolved === 0 && counts.pending === 0
   const present = CATEGORY_ORDER.map((category) => ({ category, count: counts[category] })).filter(
     (entry) => entry.count > 0,
   )

@@ -13,6 +13,7 @@
 // categories and numbers, and never guesses from rendered strings, arguments,
 // command lines or output.
 
+import type { RunStatus } from '../../chat/client'
 import type { LiveTool, TurnPart } from '../../chat/useChatSession'
 
 /**
@@ -27,6 +28,33 @@ export type ActivityPhase = 'live' | 'completed' | 'aborted' | 'failed' | 'unver
 /** The parts that can be folded into a process row. */
 export type ProcessPart = Extract<TurnPart, { kind: 'thinking' | 'tool' }>
 
+/** A call whose result is known: it may be drawn as a step inside a group. */
+export type ToolPart = Extract<TurnPart, { kind: 'tool' }>
+
+/**
+ * The phase a stored run's status is worth.
+ *
+ * Only an explicit `completed` earns the finished wording: a ledger that has
+ * not caught up, a record older than the status field, or a turn this build has
+ * never heard of all read as `unverified`, which keeps the rows exactly as they
+ * are instead of guessing from the shape of the turn. `running` is the live
+ * phase because the transcript really is still producing this turn.
+ */
+export function runPhase(status: RunStatus | 'unknown' | undefined): ActivityPhase {
+  switch (status) {
+    case 'running':
+      return 'live'
+    case 'completed':
+      return 'completed'
+    case 'aborted':
+      return 'aborted'
+    case 'failed':
+      return 'failed'
+    default:
+      return 'unverified'
+  }
+}
+
 /**
  * One display row.
  *
@@ -36,7 +64,19 @@ export type ProcessPart = Extract<TurnPart, { kind: 'thinking' | 'tool' }>
 export type DisplayNode =
   | { kind: 'original'; part: TurnPart }
   | { kind: 'batch'; key: string; members: readonly ProcessPart[] }
-  | { kind: 'summary'; key: string; members: readonly ProcessPart[] }
+  | {
+      kind: 'summary'
+      key: string
+      members: readonly ProcessPart[]
+      /**
+       * The calls that closed this group and had to stay visible on their own.
+       *
+       * They are not members — the step list below the row is exactly the calls
+       * that fitted — but the line must not read as an all-clear while a failed
+       * call sits next to it, so the sentence reports them.
+       */
+      peeled?: readonly ToolPart[]
+    }
 
 /** What a tool call is, judged only by its verified name. */
 export type ToolCategory = 'command' | 'read' | 'search' | 'edit' | 'other'
@@ -266,6 +306,35 @@ function joinsSummary(part: TurnPart): part is ProcessPart {
 }
 
 /**
+ * Give a settled group the failure that ended it.
+ *
+ * A failure is drawn as its own row, so it is never a member of the summary
+ * next to it. Its numbers still belong to that group: without them the row
+ * says "ran 2 commands" while the card underneath says the third one failed.
+ *
+ * Only the group that was closed by the call is told, and only when it holds a
+ * call of its own, so a lone reasoning row never turns into a command count. A
+ * live turn is left alone: it peels a failure without reporting it there.
+ */
+function attachPeeled(
+  nodes: readonly DisplayNode[],
+  phase: ActivityPhase,
+): readonly DisplayNode[] {
+  if (phase === 'live') return nodes
+  const result: DisplayNode[] = [...nodes]
+  nodes.forEach((node, index) => {
+    if (node.kind !== 'original' || node.part.kind !== 'tool') return
+    const status = toolStatus(node.part.tool, phase)
+    if (status !== 'failed' && status !== 'unknown') return
+    const before = nodes[index - 1]
+    if (!before || before.kind !== 'summary') return
+    if (!before.members.some((member) => member.kind === 'tool' && member.tool.ok === true)) return
+    result[index - 1] = { ...before, peeled: [...(before.peeled ?? []), node.part] }
+  })
+  return result
+}
+
+/**
  * Project one turn's parts for one phase.
  *
  * Callers pass `unverified` whenever they cannot vouch for the turn's state;
@@ -304,5 +373,5 @@ export function projectActivity(
     nodes.push({ kind: 'original', part })
   }
   flush()
-  return nodes
+  return attachPeeled(nodes, phase)
 }

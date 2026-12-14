@@ -61,6 +61,7 @@ import {
   type ContextRef,
   type PermissionMode,
   type PiImage,
+  type RunStatus,
   type SessionEvent,
   type SessionMessage,
   setSessionModel,
@@ -107,11 +108,13 @@ import {
 import {
   countParts,
   projectActivity,
+  runPhase,
   toolCategory,
   toolStatus,
   toolTarget,
   type ActivityPhase,
   type DisplayNode,
+  type ProcessPart,
   type ToolCategory,
   type ToolStatus,
 } from './turnActivity'
@@ -544,13 +547,76 @@ const STEP_ICON: Readonly<Record<ToolCategory, IconName>> = {
 }
 
 /**
+ * Whether the reader's current selection starts inside a turn's process rows.
+ *
+ * A settling turn replaces the rows that were being selected. Anything that
+ * moves focus or the scroll offset there collapses the selection and shifts
+ * the words under the pointer, so the transcript leaves both alone until the
+ * reader clicks again.
+ */
+export function selectionInActivity(scope: Node): boolean {
+  const selection = typeof window.getSelection === 'function' ? window.getSelection() : null
+  if (!selection || selection.isCollapsed || selection.rangeCount === 0) return false
+  const anchor = selection.anchorNode
+  if (!anchor) return false
+  const element = anchor instanceof Element ? anchor : anchor.parentElement
+  // A process row, not the answer: the words of the reply are not going to be
+  // replaced, and a selection there survives focus moving.
+  const row = element?.closest('[data-activity-key]')
+  return Boolean(row && scope.contains(row))
+}
+
+/**
+ * Hand focus back to the row a reader was reading when a live turn was replaced
+ * by its settled form.
+ *
+ * The two forms are different components, so the node that held focus is gone
+ * and the browser drops focus on the body: a keyboard reader then restarts from
+ * the top of the page. `key` is the `part.key` of the row that had focus; if
+ * that row is no longer on screen — the summary it now belongs to is closed —
+ * focus lands on the turn's first row instead, which is where the same calls
+ * are reachable in one click.
+ *
+ * Nothing is taken back if the reader moved focus somewhere themselves, or if
+ * they are holding a selection: those are choices, not losses.
+ */
+export function restoreActivityFocus(
+  scope: HTMLElement,
+  run: string,
+  key: string,
+  /** The row that had focus was a step, not the group around it. */
+  step = false,
+): boolean {
+  if (selectionInActivity(scope)) return false
+  const active = document.activeElement
+  if (active && active !== document.body && active.isConnected) return false
+  const rows = [...scope.querySelectorAll<HTMLElement>('[data-activity-key]')].filter(
+    (row) => row.closest('[data-run]')?.getAttribute('data-run') === run,
+  )
+  // A group's key is its first member's, so both rows can carry the same key.
+  // The reader was on one of them; go back to that one.
+  const same = rows.filter((row) => row.dataset.activityKey === key)
+  const target =
+    (step ? same.find((row) => row.classList.contains('chat-activity-step')) : same[0]) ??
+    same[0] ??
+    rows[0]
+  const head = target?.querySelector<HTMLElement>('button')
+  if (!head) return false
+  // `preventScroll`: handing focus back must not also move the column.
+  head.focus({ preventScroll: true })
+  return true
+}
+
+/**
  * One turn's parts, in order.
  *
  * `unverified` — the default whenever the caller cannot vouch for the turn —
- * draws the original rows: a reasoning disclosure and a card per call. A live
- * turn draws the compact rows instead: adjacent ordinary calls share one row
- * that opens into their list, a single call opens straight into its detail, and
- * reasoning is a row of its own that stays folded while it streams.
+ * draws the original rows: a reasoning disclosure and a card per call. Every
+ * phase the ledger can vouch for draws the compact rows instead: adjacent
+ * ordinary calls share one row that opens into their list, a single call opens
+ * straight into its detail, and reasoning is a row of its own. A live turn
+ * keeps that row at its tail open while it streams; a settled one folds the
+ * whole segment into one summary of what ran.
  *
  * The rows render the same parts; nothing here reorders, copies or drops one,
  * so folding a row cannot change what the turn contains.
@@ -582,6 +648,9 @@ export function TurnPartsList({
   if (parts.length === 0) return null
   const last = parts[parts.length - 1]
   const activity: ActivityPhase = phase ?? (live ? 'live' : 'unverified')
+  // `null` is the untouched path below; the four others all fold.
+  const folded: 'live' | 'completed' | 'aborted' | 'failed' | null =
+    activity === 'unverified' ? null : activity
   const renderOriginal = (part: TurnPart): ReactNode => {
     if (part.kind === 'thinking') {
       // Only the tail of the reasoning is still being written; earlier
@@ -674,7 +743,7 @@ export function TurnPartsList({
     )
   }
 
-  if (activity !== 'live') {
+  if (folded === null) {
     return (
       <div className="chat-parts" data-testid="chat-turn-parts">
         {parts.map(renderOriginal)}
@@ -682,17 +751,20 @@ export function TurnPartsList({
     )
   }
 
+  // A folded phase's rows carry these ids: the live ones keep the names the
+  // streaming transcript has always used, a settled turn gets its own so a
+  // suite can tell the two apart.
+  const isLive = folded === 'live'
+
   /** One call inside a group, or on its own when it is the whole group. */
-  const renderStep = (
-    part: Extract<TurnPart, { kind: 'tool' }>,
-    standalone = false,
-  ): ReactNode => {
+  const renderStep = (part: Extract<TurnPart, { kind: 'tool' }>, standalone = false): ReactNode => {
     const category = toolCategory(part.tool.name)
-    const status = toolStatus(part.tool, 'live')
+    const status = toolStatus(part.tool, folded)
     return (
       <ActivityStep
         key={part.key}
-        testId="chat-live-tool"
+        testId={isLive ? 'chat-live-tool' : 'chat-activity-tool'}
+        activityKey={part.key}
         icon={STEP_ICON[category]}
         action={stepAction(category, t)}
         // A tool with no readable argument still says what it is.
@@ -708,30 +780,69 @@ export function TurnPartsList({
     )
   }
 
-  // Reachable only with a `batch` node: this branch is the live projection.
-  const renderBatch = (node: Extract<DisplayNode, { kind: 'batch' | 'summary' }>): ReactNode => {
-    const counts = countParts(node.members, 'live')
-    const label = describeActivity(counts, 'live', t, language)
+  /**
+   * A burst of reasoning inside a settled group.
+   *
+   * It is a step like any other, so the summary's list reads in the order the
+   * turn happened; it has no result state, only its own size.
+   */
+  const renderThinkingStep = (
+    part: Extract<TurnPart, { kind: 'thinking' }>,
+    standalone = false,
+  ): ReactNode => (
+    <ActivityStep
+      key={part.key}
+      testId="chat-activity-thinking"
+      activityKey={part.key}
+      icon="sparkle"
+      action={t('chat.activity.thinking')}
+      note={t('chat.activity.charCount', { count: part.text.length })}
+      open={gate.stepOpen(part.key)}
+      onToggle={() => gate.toggleStep(part.key)}
+      standalone={standalone}
+    >
+      <div className="chat-activity-thinking">{part.text}</div>
+    </ActivityStep>
+  )
+
+  const renderMember = (member: ProcessPart, standalone = false): ReactNode =>
+    member.kind === 'tool' ? renderStep(member, standalone) : renderThinkingStep(member, standalone)
+
+  /** One folded group: a line while closed, its ordered steps while open. */
+  const renderGroup = (node: Extract<DisplayNode, { kind: 'batch' | 'summary' }>): ReactNode => {
+    // A settled group also speaks for the failed call that ended it, so the
+    // line cannot say "ran 2 commands" over a card that says the third one
+    // failed. That call is still drawn as its own row, not as a step here.
+    const peeled = node.kind === 'summary' ? node.peeled : undefined
+    const counted = peeled?.length ? [...node.members, ...peeled] : node.members
+    const counts = countParts(counted, folded)
+    const label = describeActivity(counts, folded, t, language)
     const icon = activityIcon(counts)
     if (node.members.length === 1) {
-      // One call needs nothing between the reader and its output.
-      const only = node.members[0]
-      return only.kind === 'tool' ? renderStep(only, true) : renderOriginal(only)
+      // One call needs nothing between the reader and its output, and neither
+      // does a lone burst of reasoning: one level, no list of one item.
+      return renderMember(node.members[0], true)
     }
     const memberKeys = node.members.map((member) => member.key)
     // A group that was a single call a moment ago keeps the state the reader
-    // gave that call: its key is the same first part.
-    const fallback = gate.stepOpen(memberKeys[0])
+    // gave that call, and a settled summary inherits the state of the live
+    // batch it replaces: the key changes when reasoning joins the group, the
+    // members do not.
+    const fallback = memberKeys.some((key) => gate.stepOpen(key))
     const open = gate.nodeOpen(node.key, memberKeys, fallback)
     const toggle = () => gate.toggleNode(node.key, memberKeys, fallback)
+    const testId = isLive ? 'chat-activity-group' : 'chat-activity-summary'
     if (!open) {
       return (
         <ActivityRow
           key={node.key}
-          testId="chat-activity-group"
+          testId={testId}
+          activityKey={node.key}
           icon={icon}
           label={label}
-          live={counts.pending > 0}
+          // A settled row has no pulse: the turn is over, and a moving dot
+          // would say work is still arriving.
+          live={isLive && counts.pending > 0}
           open={false}
           onToggle={toggle}
         />
@@ -740,18 +851,15 @@ export function TurnPartsList({
     return (
       <ActivityPanel
         key={node.key}
-        testId="chat-activity-group"
+        testId={testId}
+        activityKey={node.key}
         icon={icon}
         label={label}
         open
         onToggle={toggle}
       >
         <ActivitySteps>
-          {node.members.map((member) =>
-            // A live batch holds calls only; the type also covers a settled
-            // summary, whose reasoning keeps its own row.
-            member.kind === 'tool' ? renderStep(member) : renderOriginal(member),
-          )}
+          {node.members.map((member) => renderMember(member))}
         </ActivitySteps>
       </ActivityPanel>
     )
@@ -759,17 +867,18 @@ export function TurnPartsList({
 
   return (
     <div className="chat-parts" data-testid="chat-turn-parts">
-      {projectActivity(parts, 'live').map((node) => {
-        if (node.kind !== 'original') return renderBatch(node)
+      {projectActivity(parts, folded).map((node) => {
+        if (node.kind !== 'original') return renderGroup(node)
         if (node.part.kind !== 'thinking') return renderOriginal(node.part)
         // Reasoning is the densest thing a running turn produces: one folded
         // row, opened by hand and kept open through the next delta.
         const part = node.part
-        const running = live && part === last
+        const running = isLive && part === last
         return (
           <ActivityRow
             key={part.key}
             testId="chat-live-thinking"
+            activityKey={part.key}
             icon="sparkle"
             label={t(running ? 'chat.activity.thinkingLive' : 'chat.activity.thinking')}
             note={t('chat.activity.charCount', { count: part.text.length })}
@@ -1675,6 +1784,9 @@ export default function ChatPage() {
     if (!ended || sample || !followRef.current) return
     const node = threadRef.current
     if (!node) return
+    // Same reason as focus: a reader holding a selection in the turn loses the
+    // words they had marked, because the box scrolls under them.
+    if (selectionInActivity(node)) return
     const bottom = bottomOffset(node)
     expectedScrollRef.current = bottom
     node.scrollTop = bottom
@@ -1809,6 +1921,18 @@ export default function ChatPage() {
     live.running,
     live.turnEvents,
   )
+  /**
+   * Each stored run's status, so a settled turn can be told from a lost one.
+   *
+   * The ledger on screen is the only source: a message whose run is missing
+   * here, or whose row carries no trusted end state, stays `unverified` in the
+   * row component, which then draws the original cards instead of guessing.
+   */
+  const runStatus = useMemo(() => {
+    const map = new Map<string, RunStatus>()
+    for (const run of live.current?.runs ?? []) map.set(run.id, run.status)
+    return map
+  }, [live.current?.runs])
   // A settled turn's stored message is the full answer; the deltas are usually
   // the same text. Folding them here keeps the timeline blocks in order without
   // printing the answer twice.
@@ -1821,6 +1945,48 @@ export default function ChatPage() {
     }
     return merged
   }, [partsForRun, liveMessages])
+
+  /**
+   * The run whose process rows last held the keyboard's focus.
+   *
+   * A settled turn is drawn by another component than the live one, so the node
+   * that had focus is unmounted and focus falls to the body. Remembering the
+   * row is what lets the settled transcript hand it back instead of sending a
+   * keyboard reader to the top of the page.
+   */
+  const activityFocus = useRef<{ run: string; key: string; step: boolean } | null>(null)
+
+  const rememberActivityFocus = (event: React.FocusEvent<HTMLDivElement>) => {
+    const target = event.target as HTMLElement | null
+    // Only the streaming bubble: a row of a settled turn is not going away.
+    if (!target?.closest?.('[data-testid="chat-message-streaming"]')) return
+    const row = target.closest<HTMLElement>('[data-activity-key]')
+    if (!row) return
+    // The run id from the turn's own events: `current.runs` is the ledger as it
+    // stood before this prompt, and a first turn in a new session is not in it.
+    const events = live.turnEvents
+    const run = events[events.length - 1]?.runId ?? ''
+    if (!run) return
+    activityFocus.current = {
+      run,
+      key: row.dataset.activityKey ?? '',
+      step: row.classList.contains('chat-activity-step'),
+    }
+  }
+
+  useLayoutEffect(() => {
+    const remembered = activityFocus.current
+    if (!remembered || sample || live.running) return
+    const thread = threadRef.current
+    if (!thread) return
+    // The stored turn lands a beat after the ledger stops moving; until it is
+    // on screen there is nowhere to put focus, so the next render tries again.
+    if (!thread.querySelector(`[data-run="${remembered.run}"]`)) return
+    // One attempt per turn: a refusal below is the reader's own choice, not a
+    // layout that has not happened yet.
+    activityFocus.current = null
+    restoreActivityFocus(thread, remembered.run, remembered.key, remembered.step)
+  }, [live.running, partsWithAnswer, sample])
 
   /**
    * The transcript, including the rows that have no message of their own.
@@ -2300,6 +2466,7 @@ export default function ChatPage() {
             data-follow={followRef.current ? 'true' : 'false'}
             ref={threadRef}
             onScroll={onThreadScroll}
+            onFocus={rememberActivityFocus}
             onWheel={onThreadWheel}
             onTouchStart={onThreadTouchStart}
             onTouchMove={onThreadTouchMove}
@@ -2457,6 +2624,8 @@ export default function ChatPage() {
                         {message.runId && partsWithAnswer[message.runId]?.length ? (
                           <TurnPartsList
                             parts={partsWithAnswer[message.runId]}
+                            phase={runPhase(message.runId ? runStatus.get(message.runId) : undefined)}
+                            disclosure={liveDisclosure}
                             sources={live.rail?.sources.length ?? 0}
                             onCite={showSource}
                             onAnswerUi={answerUi}
