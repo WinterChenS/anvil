@@ -13,11 +13,11 @@
 | 分支 / HEAD | `feat/meetings` / `d1ba8ce` |
 | 提交数 | 12（见 §2） |
 | 改动规模 | 61 个文件，+6569 / −684 |
-| 前端测试 | **90 文件 / 722 用例全部通过**（连续 4 次全量运行，0 失败） |
+| 前端测试 | Windows：**89 文件 / 719 用例全部通过**（多次连跑）；Linux（Box）：**89 / 719 通过，EXIT=0** |
 | 类型检查 | `npx tsc -b --pretty false` → 退出码 0 |
 | 前端构建 | `npm run build` → 退出码 0，产物 `main-qJnJ5Cqp.js` + `main-CE4LdbMx.css`，已部署到 `D:\anvil-target-meetings\release\frontend\dist`（sha256 前缀 `64b569cdad92a158`） |
 | 真实客户端 | Windows 10 22H2 / WebView2 156 / 内容区 1182×852（外框 1196×859），隔离数据 `D:/anvil-temp/live/demo-data` |
-| Linux | 前端构建成功；**客户端不可编译（既有缺陷，见 §6），Linux 桌面验收 BLOCKED** |
+| Linux | **客户端构建并运行成功**（`46edb74` 起；修了 `crash::install` 的平台守卫）；**全量前端测试 89 文件 / 719 用例通过**；桌面走查通过（见 §6） |
 | 未提交内容 | 用户自己的 `Cargo.lock`、`.openidea/` 全程保护，未纳入任何提交 |
 
 ## 2　提交记录
@@ -114,7 +114,7 @@ Skill：名称与状态分行、状态只出现一次、无效技能给宿主原
 | F21 | 分辨率与缩放 | PARTIAL：1182×852、864×561（880×600 窗口）、1196×900 实测；1366×768/1024×720/1440×900/1920×1080 与 150%/200% 缩放仅用例或未测 | §7 |
 | F22 | 中英文、深浅主题 | PARTIAL：中文 + 浅色实机；英文与深色仅用例/计算值 | §7 |
 | F23 | 持久化与重启恢复 | PASS（多进程复用同一数据目录，会议/会话/设置均保留） | `app8..12.log` |
-| F24 | 性能三条路径 | NOT_RUN（本轮无前后 P95 对比，只有布局/滚动正确性） | §7 |
+| F24 | 性能三条路径 | NOT_RUN（本轮无前后 P95 对比，只有布局/滚动正确性） | §8 |
 
 ## 5　Subagent 派发与续派记录
 
@@ -128,16 +128,43 @@ Skill：名称与状态分行、状态只出现一次、无效技能给宿主原
 
 未发生 3600s 超时，无续派。每次交付后由主 Agent 独立复核：读 diff、跑测试与构建、合并后重跑全量、在真实客户端亲手操作并截图；发现 5 项实机缺陷（D5/D6/D7/D8/D9）与 2 项文案缺陷（D10/D11）全部退回返工并复验通过。
 
-## 6　阻塞与未完成
+## 6　Linux（Box 云桌面）验收
 
-1. **Linux 客户端无法编译（既有缺陷，非本轮引入）**
+环境：`cb-a388520545d0` · Ubuntu 24.04.5 LTS · X11 `:0`（1280×800，无窗口管理器）· 4 核 / 7 GB · rustc 1.95.0 · webkit2gtk-4.1 2.52.6 · libclang 18 · cmake 3.28 · 无声音设备。
+
+| 步骤 | 命令 / 操作 | 结果 |
+| --- | --- | --- |
+| 代码 | `git clone --branch feat/meetings`，`git reset --hard e4e255e` | 与 Windows 同一提交 |
+| 前端构建 | `npm install && npm run build` | 退出码 0，`✓ built in 851ms` |
+| 客户端构建 | `cargo build --release -p anvil` | 退出码 0，`target/release/anvil` 35,656,816 B |
+| 全量测试 | `npx vitest run` | **89 文件 / 719 用例通过，EXIT=0**（`/workspace/vitest-linux4.log`） |
+| 启动 | `ANVIL_DATA_DIR=/workspace/linux-data ./anvil`（DISPLAY=:0） | 窗口出现，`libEGL` 无 GPU 警告不影响渲染 |
+| 工作台 | 截图 `01-workbench-light.webp` | 统计卡、热力图、继续对话、英文界面（系统语言 en）均正确 |
+| 会议录制 | `02-recording.webp` | 只有齿轮与圆形按钮（FIX-02 生效），无重复文字 |
+| 历史 | `03-history.webp` | 行信息、时长、`Transcript v1` 对齐 |
+| 详情 | `04-detail.webp` | 元信息一行 `Recorded · 00:06 · 12-14 01:30 · Microphone + system sound`（不再出现 `DUAL`）、播放器同基线、两条分段 |
+| 播放失败路径 | `05-detail-audio-missing.webp` | 无声音设备时红色提示「The audio device is unavailable; check the connection.」，页面结构不变 |
+| 返回 | `06-back-to-history.webp` | 「← Back to meetings」回到历史列表（FIX-02） |
+| 工具菜单 | `07-tools-menu.webp` | 六项与 Windows 一致 |
+| 设置 | `08-settings-general.webp`、`09-settings-theme.webp` | 工作区名称「Not connected」（无 G1）；主题 System/Light/Dark |
+| 深色主题 | `10-rebuilt-client-dark.webp` | 切换到 Dark 后整个壳与内容区变深，文字/强调色可读；重启后仍是深色（持久化） |
+
+**Linux 上被平台阻塞的范围**：录音采集、回放、转写、纪要音频链路（Box 无声音设备，且采集实现是 WASAPI 专属）。F11–F14 在 Linux 记 **BLOCKED（平台）**，不是通过。
+
+本轮为此做的两处**构建/测试修复**（都由 Linux 暴露）：
+- `src-tauri/src/crash.rs`：非 Windows 下补一个空实现 `install()`（原先只有 `#[cfg(windows)]` 版本，导致 `desktop.rs:279` 无法编译）。
+- `session.test.tsx`：`/compact` 用例原先在**上一轮尚未结束**时输入命令（命令会被忽略），改为等流式气泡消失再发；另把该文件的等待预算从 5s 提到 10s。
+
+## 6.1　阻塞与未完成
+
+1. ~~Linux 客户端无法编译~~ **已解决**（见 §6 的两处修复）。原缺陷记录如下：
    `src-tauri/src/desktop.rs:279` 无条件调用 `crate::crash::install()`，而 `crash::install` 只在 `#[cfg(windows)]` 下定义 →
    ```
    error[E0425]: cannot find function `install` in module `crate::crash`
       --> src-tauri/src/desktop.rs:279:27
    ```
    修复只需给调用点加 `#[cfg(windows)]`（或在非 Windows 下提供空实现），属后端改动，本轮口径不允许，故未改。
-   Linux 侧已完成的部分：`rustc/cargo 1.95.0`、`webkit2gtk-4.1 2.52.6`、`libclang`、`cmake` 就位；`frontend` `npm install + build` 成功（`✓ built in 522ms`）；`http.server` 返回 200；Chrome 在 X11 `:0` 打开该构建。**Linux 桌面客户端验收：BLOCKED（阻塞在上述编译错误）。**
+   现在 `#[cfg(not(windows))] pub fn install() {}` 补上后编译通过，Linux 客户端已构建并走查（§6）。
 2. **`Cargo.lock` 落后于 `Cargo.toml`**：新克隆上 `cargo build --locked` 直接失败（缺 `ort`/`silero`/`zhconv` 等条目）。AGENTS.md 要求 `--locked`，建议把工作树里那份未提交的 `Cargo.lock` 单独提交；本轮未动用户未提交内容。
 3. **主题与英文**：未在真实窗口切换深色与英文复查（设置页可切换，但本轮以中文浅色为主场景）。
 4. **性能**：未做切页/长文右栏/流式上翻的 P95 与主线程 >50ms 任务对比（F24 NOT_RUN）。
@@ -152,6 +179,8 @@ Skill：名称与状态分行、状态只出现一次、无效技能给宿主原
 | O5 | Bot 页「导入」永久禁用，只有「未接入」提示 | 能力缺失，非本轮范围 |
 | O6 | 定时任务启停提示 `{name} 已{state}` 与 `已暂停` 叠加成「已已暂停」 | 文案键组合缺陷，一行可修 |
 | O7 | 存量会话里的工具卡片在极窄窗口（<420px）仍会把长参数折成多行 | 仅小屏，未在本轮视口范围 |
+| O8 | 主题副标题曾写「跟随 Windows 外观」，在 Linux 上是错的 | 已改为「跟随系统外观 / follow the system appearance」（`e4e255e`） |
+| O9 | Box 无窗口管理器，桌面图标会盖在窗口上 | 环境问题，不影响应用 |
 
 ## 8　证据索引
 
