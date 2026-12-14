@@ -1884,6 +1884,10 @@ describe('chat context and approvals', () => {
       </MemoryRouter>,
     )
     await sendOnce('first turn')
+    // A command typed while the previous turn still runs is not submitted, so
+    // wait for the bubble to settle before issuing it. Sending is not the same
+    // as finishing: this test used to race the turn it had just started.
+    await waitFor(() => expect(screen.queryByTestId('chat-message-streaming')).toBeNull())
     const composer = screen.getByTestId('chat-composer')
     await userEvent.clear(composer)
 
@@ -1893,10 +1897,6 @@ describe('chat context and approvals', () => {
     expect(entry.querySelector('.chat-mention-name')).toHaveTextContent('/compact')
     await userEvent.tab()
     expect(composer).toHaveValue('/compact ')
-    // Picking a command completes the line, and the reader keeps typing in the
-    // composer: state that focus explicitly instead of inheriting whatever the
-    // Tab left behind (it is not the same element on every engine and worker).
-    await userEvent.click(composer)
     await userEvent.type(composer, 'keep the API notes')
     await userEvent.keyboard('{Enter}')
 
@@ -1917,6 +1917,10 @@ describe('chat context and approvals', () => {
       </MemoryRouter>,
     )
     await sendOnce('first turn')
+    // A command typed while the previous turn still runs is not submitted, so
+    // wait for the bubble to settle before issuing it. Sending is not the same
+    // as finishing: this test used to race the turn it had just started.
+    await waitFor(() => expect(screen.queryByTestId('chat-message-streaming')).toBeNull())
     const composer = screen.getByTestId('chat-composer')
     await userEvent.clear(composer)
     await userEvent.type(composer, '/code')
@@ -1946,6 +1950,10 @@ describe('chat context and approvals', () => {
       </MemoryRouter>,
     )
     await sendOnce('first turn')
+    // A command typed while the previous turn still runs is not submitted, so
+    // wait for the bubble to settle before issuing it. Sending is not the same
+    // as finishing: this test used to race the turn it had just started.
+    await waitFor(() => expect(screen.queryByTestId('chat-message-streaming')).toBeNull())
     const composer = screen.getByTestId('chat-composer')
     await userEvent.clear(composer)
     await userEvent.type(composer, '/code')
@@ -1970,6 +1978,10 @@ describe('chat context and approvals', () => {
       </MemoryRouter>,
     )
     await sendOnce('first turn')
+    // A command typed while the previous turn still runs is not submitted, so
+    // wait for the bubble to settle before issuing it. Sending is not the same
+    // as finishing: this test used to race the turn it had just started.
+    await waitFor(() => expect(screen.queryByTestId('chat-message-streaming')).toBeNull())
     const composer = screen.getByTestId('chat-composer')
     await userEvent.clear(composer)
     await userEvent.type(composer, '/')
