@@ -1,7 +1,9 @@
 import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { AppRoutes } from '../../../App'
+import type { RunStatus, SessionDetail, SessionEvent, SessionSummary } from '../../../chat/client'
 
 /**
  * The five states the live page can be in, and the one thing each must say.
@@ -65,7 +67,14 @@ function catalog(models: unknown[]): Catalog {
 }
 
 /** A host whose session list behaves the way the scenario needs. */
-function installHost(options: { models?: unknown[]; sessions?: () => Promise<unknown> } = {}) {
+function installHost(
+  options: {
+    models?: unknown[]
+    sessions?: () => Promise<unknown>
+    detail?: () => SessionDetail | Promise<SessionDetail>
+    events?: SessionEvent[]
+  } = {},
+) {
   const snapshot = catalog(options.models ?? [])
   const internals = {
     invoke: async (command: string) => {
@@ -75,6 +84,8 @@ function installHost(options: { models?: unknown[]; sessions?: () => Promise<unk
       if (command === 'session_list') {
         return options.sessions ? options.sessions() : { sessions: [], total: 0 }
       }
+      if (command === 'session_detail') return options.detail ? options.detail() : null
+      if (command === 'session_events') return options.events ?? []
       if (command === 'session_projects') return []
       if (command === 'workspace_defaults') {
         return { defaultWorkspace: 'D:\\anvil-temp\\live\\workspace', projectsRoot: 'D:\\anvil-temp\\live\\workspace\\Projects' }
@@ -110,6 +121,96 @@ function visibleCopy(): string {
     document.querySelector('.chat-thread')?.textContent ?? '',
     document.querySelector('.chat-composer-wrap')?.textContent ?? '',
   ].join(' ')
+}
+
+/**
+ * A conversation the ledger already holds.
+ *
+ * `withMessages` false is the other side of the same defect: a session the
+ * reader just created has a row in the history and nothing in it yet, so the
+ * "no model" prompt is still the only thing the page can say.
+ */
+const STORED_RUN = 's-1:r1'
+
+function storedSession(withMessages: boolean): { row: SessionSummary; detail: SessionDetail; events: SessionEvent[] } {
+  const row: SessionSummary = {
+    id: 's-1',
+    runtimeId: 'pi',
+    title: '昨天的构建',
+    status: 'idle',
+    nativeId: 'native-1',
+    model: 'auto/gpt-5',
+    projectPath: 'D:\\project',
+    pinned: false,
+    archived: false,
+    messageCount: withMessages ? 2 : 0,
+    parentId: '',
+    branchAt: 0,
+    createdAt: '2026-11-13T00:00:00Z',
+    updatedAt: '2026-11-13T00:00:00Z',
+    preview: '',
+  }
+  const event = (seq: number, kind: SessionEvent['kind'], payload: Record<string, unknown>): SessionEvent => ({
+    sessionId: row.id,
+    runId: STORED_RUN,
+    seq,
+    kind,
+    at: '2026-11-13T00:00:00Z',
+    payload,
+  })
+  const detail: SessionDetail = {
+    session: row,
+    messages: withMessages
+      ? [
+          {
+            id: 's-1:m1',
+            sessionId: row.id,
+            runId: STORED_RUN,
+            role: 'user',
+            text: '跑一下构建',
+            seq: 1,
+            createdAt: '2026-11-13T00:00:00Z',
+          },
+          {
+            id: 's-1:m2',
+            sessionId: row.id,
+            runId: STORED_RUN,
+            role: 'assistant',
+            text: '构建通过。',
+            seq: 5,
+            createdAt: '2026-11-13T00:00:01Z',
+          },
+        ]
+      : [],
+    runs: withMessages
+      ? [
+          {
+            id: STORED_RUN,
+            sessionId: row.id,
+            status: 'completed' as RunStatus,
+            startedAt: '2026-11-13T00:00:00Z',
+            endedAt: '2026-11-13T00:00:01Z',
+            prompt: '跑一下构建',
+          },
+        ]
+      : [],
+  }
+  const events: SessionEvent[] = withMessages
+    ? [
+        event(1, 'turn_started', { prompt: '跑一下构建' }),
+        event(2, 'tool_call', { tool: 'bash', args: 'npm run build' }),
+        event(3, 'tool_result', { tool: 'bash', ok: true, output: 'built' }),
+        event(4, 'tool_call', { tool: 'bash', args: 'npm run test' }),
+        event(5, 'tool_result', { tool: 'bash', ok: true, output: 'passed' }),
+      ]
+    : []
+  return { row, detail, events }
+}
+
+async function openStoredSession(user: ReturnType<typeof userEvent.setup>, title: string) {
+  // The row's accessible name also carries its meta line, so the title is only
+  // the part of it the test knows.
+  await user.click(await screen.findByRole('button', { name: new RegExp(title) }))
 }
 
 beforeEach(() => {
@@ -176,6 +277,88 @@ describe('live page states', () => {
     expect(screen.getByTestId('chat-model-select')).toHaveTextContent('未选择模型')
     expect(document.querySelector('.chat-subline')).toBeNull()
     expect(visibleCopy()).not.toMatch(/G[12]\b|R0-\d/)
+  })
+
+  it('keeps a stored conversation readable when no model is enabled', async () => {
+    // The defect: `live.models.length === 0` replaced the whole thread, so a
+    // finished conversation could not be read after its model was disabled.
+    const stored = storedSession(true)
+    installHost({
+      models: [],
+      sessions: async () => ({ sessions: [stored.row], total: 1 }),
+      detail: () => stored.detail,
+      events: stored.events,
+    })
+    const user = userEvent.setup()
+    renderAt('/chat')
+    await openStoredSession(user, '昨天的构建')
+
+    // Both stored messages, the answer, and the activity row of the turn.
+    expect(await screen.findByTestId('chat-message-user')).toHaveTextContent('跑一下构建')
+    expect(screen.getByTestId('chat-message-agent')).toHaveTextContent('构建通过。')
+    const summary = await screen.findByTestId('chat-activity-summary')
+    expect(summary).toHaveTextContent('执行了 2 条命令')
+    // The model prompt is gone: there is something to read.
+    expect(screen.queryByTestId('chat-connecting')).toBeNull()
+    expect(screen.queryByRole('link', { name: '打开设置 → 模型' })).toBeNull()
+    // Reading is not sending: the composer still says the same thing.
+    expect(screen.getByTestId('chat-composer')).toBeDisabled()
+    expect(screen.getByTestId('chat-send')).toBeDisabled()
+  })
+
+  it('keeps the loading state while the opened thread is still being read', async () => {
+    // The list is ready long before a conversation is: holding the thread read
+    // open is the window in which a placeholder would speak for a transcript
+    // the page has not seen yet.
+    const stored = storedSession(true)
+    let handOver: () => void = () => undefined
+    const threadRead = new Promise<void>((resolve) => {
+      handOver = resolve
+    })
+    installHost({
+      models: [],
+      sessions: async () => ({ sessions: [stored.row], total: 1 }),
+      detail: async () => {
+        await threadRead
+        return stored.detail
+      },
+      events: stored.events,
+    })
+    const user = userEvent.setup()
+    renderAt('/chat')
+    await openStoredSession(user, '昨天的构建')
+
+    // Every other read settles within a few turns; only this one is held, so
+    // the state below is the one the page really shows while opening.
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(screen.queryByTestId('chat-connecting')).toBeNull()
+    expect(screen.getByTestId('chat-loading')).toBeInTheDocument()
+
+    handOver()
+    expect(await screen.findByTestId('chat-message-user')).toHaveTextContent('跑一下构建')
+    expect(screen.queryByTestId('chat-loading')).toBeNull()
+  })
+
+  it('still asks for a model in a session that holds nothing yet', async () => {
+    // The other side of the same rule: an empty thread has nothing to read, so
+    // the settings path is exactly what this page should say.
+    const stored = storedSession(false)
+    installHost({
+      models: [],
+      sessions: async () => ({ sessions: [stored.row], total: 1 }),
+      detail: () => stored.detail,
+      events: stored.events,
+    })
+    const user = userEvent.setup()
+    renderAt('/chat')
+    await openStoredSession(user, '昨天的构建')
+
+    const noModel = await screen.findByTestId('chat-connecting')
+    expect(noModel.querySelector('h2')).toHaveTextContent(/^尚未启用模型$/)
+    expect(screen.getByRole('link', { name: '打开设置 → 模型' })).toHaveAttribute('href', '/settings#models')
+    expect(screen.queryByTestId('chat-message-list')).toBeNull()
+    expect(screen.getByTestId('chat-composer')).toBeDisabled()
+    expect(screen.getByTestId('chat-send')).toBeDisabled()
   })
 
   it('offers the composer once a model is enabled', async () => {

@@ -321,6 +321,33 @@ describe('a call that stays outside a group', () => {
   })
 })
 
+describe('the icon of a card outside a group', () => {
+  it('draws a command call with the terminal, not a file', () => {
+    render(
+      <Turn
+        parts={[
+          call(1, 'read', '{"path":"a.md"}', true, 'a'),
+          call(2, 'bash', 'cargo build', false, 'error: missing crate'),
+        ]}
+        status="completed"
+      />,
+    )
+    const card = screen.getByTestId('chat-live-tool')
+    expect(card).toHaveTextContent('cargo build')
+    // The same shape the step rows use for this call: a card that says
+    // "running cargo build" must not wear the file icon a read has.
+    expect(card.querySelector('.chat-tool-icon')).toHaveAttribute('data-icon', 'terminal')
+  })
+
+  it('keeps the untouched name and still tells the truth about the icon', () => {
+    render(<Turn parts={[call(1, 'bash', 'git status', true, 'clean')]} />)
+    const card = screen.getByTestId('chat-live-tool')
+    // The row itself is the old path's: its own name, byte for byte.
+    expect(card.querySelector('.chat-tool-name')).toHaveTextContent('bash')
+    expect(card.querySelector('.chat-tool-icon')).toHaveAttribute('data-icon', 'terminal')
+  })
+})
+
 describe('the copy control of an opened step', () => {
   it('is drawn with no hover, and copies exactly what it copied before', async () => {
     const writeText = vi.fn(async () => undefined)

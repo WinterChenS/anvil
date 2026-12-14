@@ -1233,17 +1233,32 @@ export default function ChatPage() {
   // read landed and took the view, so the click that said "stay here" was the
   // one that lost. `switchSeq` counts every open request, including the one for
   // the row already on screen, so each click supersedes the read it interrupts.
+  //
+  // The request is also tracked to its answer: until the ledger hands the
+  // conversation over there is nothing to draw, and any placeholder would speak
+  // for a thread the page has not read yet. The counter stops a superseded read
+  // from clearing the flag of the one that replaced it.
+  const [opening, setOpening] = useState(false)
+  const openingSeq = useRef(0)
   const seenOpen = useRef(history.switchSeq)
   useEffect(() => {
     if (sample) return
     const requested = history.activeId
     const asked = history.switchSeq !== seenOpen.current
     seenOpen.current = history.switchSeq
-    if (!requested) return
+    if (!requested) {
+      setOpening(false)
+      return
+    }
     // The page's own session (a turn that just opened one) is not an open
     // request: selecting it again would throw away the live turn it is running.
     if (!asked && requested === currentId) return
-    void live.select(requested)
+    const request = openingSeq.current + 1
+    openingSeq.current = request
+    setOpening(true)
+    void live.select(requested).finally(() => {
+      if (openingSeq.current === request) setOpening(false)
+    })
   }, [sample, history.activeId, history.switchSeq, currentId, live.select])
 
   // A running turn exists only in the ledger until the sidebar asks for the
@@ -2504,7 +2519,11 @@ export default function ChatPage() {
                   />
                 ))}
               </div>
-            ) : live.status === 'loading' ? (
+            ) : live.status === 'loading' || (live.status === 'ready' && opening && transcript.length === 0) ? (
+              // The ledger is being read: the session list at start-up, or the
+              // conversation the reader just opened. Nothing is known about it
+              // yet, so the page says only that it is checking — the "no model"
+              // state would claim the history is gone while it is still loading.
               <div className="chat-empty" data-testid="chat-loading" role="status">
                 <span className="chat-empty-icon">
                   <Icon name="refresh" size={22} />
@@ -2519,10 +2538,13 @@ export default function ChatPage() {
                 <h2>{t('chat.live.errorTitle')}</h2>
                 <p>{t('chat.live.error', { message: live.error ?? '' })}</p>
               </div>
-            ) : live.status === 'ready' && live.models.length === 0 ? (
+            ) : live.status === 'ready' && live.models.length === 0 && transcript.length === 0 ? (
               // A ready page with no model is not "connecting": the scan has
               // finished and nothing is enabled. Saying otherwise leaves the
-              // reader watching a spinner that will never end.
+              // reader watching a spinner that will never end. This state is
+              // only for a page with nothing to read: a stored conversation
+              // stays readable without a model, and disabling one must not hide
+              // the turns already written down.
               <div className="chat-empty" data-testid="chat-connecting" role="status">
                 <span className="chat-empty-icon">
                   <Icon name="brain" size={22} />
@@ -5307,6 +5329,10 @@ function LiveToolCard({
   // arguments otherwise. The hover title is the same text, never the full JSON
   // the detail holds.
   const title = target ?? tool.args
+  // The same shape the step rows use, so a card and the row that would hold it
+  // inside a folded turn agree about what ran: `bash` is shell work, whatever
+  // its name happens to be.
+  const icon = STEP_ICON[toolCategory(tool.name)]
   return (
     <section
       className={`chat-tool is-live${open ? ' is-open' : ''}`}
@@ -5315,8 +5341,8 @@ function LiveToolCard({
       aria-expanded={open}
     >
       <button type="button" className="chat-tool-row" aria-label={t('chat.tool.toggle')} onClick={() => setOpen(!open)}>
-        <span className="chat-tool-icon">
-          <Icon name={tool.name === 'command' ? 'terminal' : 'file'} size={12} />
+        <span className="chat-tool-icon" data-icon={icon}>
+          <Icon name={icon} size={12} />
         </span>
         <span className="chat-tool-name">{tool.name}</span>
         <span className="chat-tool-arg" title={title}>
