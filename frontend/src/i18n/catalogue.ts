@@ -4544,9 +4544,9 @@ const zhCN = {
   'placeholder.fallback': '未找到路由 {path}',
 
   'settings.theme.title': '主题',
-  'settings.theme.subtitle': '浅色、深色或跟随 Windows 外观',
+  'settings.theme.subtitle': '浅色、深色或跟随系统外观',
   'settings.theme.system': '跟随系统',
-  'settings.theme.system.hint': '跟随 Windows 外观',
+  'settings.theme.system.hint': '跟随系统外观',
   'settings.theme.light': '浅色',
   'settings.theme.light.hint': '始终使用浅色',
   'settings.theme.dark': '深色',
@@ -4765,9 +4765,9 @@ const enUS: Record<keyof typeof zhCN, string> = {
   'placeholder.fallback': 'Unknown route {path}',
 
   'settings.theme.title': 'Theme',
-  'settings.theme.subtitle': 'Light, dark, or follow the Windows appearance',
+  'settings.theme.subtitle': 'Light, dark, or follow the system appearance',
   'settings.theme.system': 'System',
-  'settings.theme.system.hint': 'Follow the Windows appearance',
+  'settings.theme.system.hint': 'Follow the system appearance',
   'settings.theme.light': 'Light',
   'settings.theme.light.hint': 'Always use light',
   'settings.theme.dark': 'Dark',
