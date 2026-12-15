@@ -5,6 +5,8 @@
 //! `ANVIL_WEBVIEW_DATA_DIR`, the log directory and the built frontend. A failed
 //! preflight returns before any window (or Tauri event loop) exists.
 
+use std::path::{Path, PathBuf};
+
 use tauri::{Emitter, Manager};
 
 use crate::assets::DiskAssets;
@@ -58,43 +60,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .log
         .info(&format!("session: ledger {}", session.database().display()));
     // Meetings get their own service, opened lazily on the first meeting
-    // command: a damaged meeting directory must not delay the window.
-    // The model ships inside the installer. On Windows the resource dir is the
-    // install directory, next to the executable; a build for a platform that
-    // puts it elsewhere simply finds nothing here and falls back to the
-    // download, which is the behaviour every build had before this.
-    // The VAD runs on ONNX Runtime, which is a DLL rather than a linked
-    // library. It ships beside the executable; without it the live transcript
-    // reports why it cannot start rather than taking the app down with it.
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let dll = dir.join("onnxruntime.dll");
-            if dll.exists() {
-                if let Err(error) = ort::init_from(dll.to_string_lossy().into_owned())
-                    .with_telemetry(false)
-                    .commit()
-                {
-                    crate::log::error(format!(
-                        "meetings: the voice-activity runtime could not be loaded from {}: {error}",
-                        dll.display()
-                    ));
-                }
-            }
-        }
-    }
-
-    let bundled_model = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("models").join("ggml-small-q8_0.bin")))
-        .filter(|path| path.exists());
-    let meetings = MeetingService::with_bundled_model(config.data_dir.clone(), bundled_model);
+    // command: a damaged meeting directory must not delay the window. It is
+    // created in `.setup` once the Tauri app exists, because bundled resources
+    // live under `app.path().resource_dir()` on macOS/Linux rather than beside
+    // the executable.
     let state = HostState::new(config, system_dark, injection);
 
     tauri::Builder::default()
         .manage(state)
         .manage(catalog)
         .manage(session)
-        .manage(meetings)
         // Provider sign-ins outlive the command that starts them; the sessions
         // live here so a cancel (or a closed window) can stop the helper.
         .manage(crate::pi_auth::PiLoginState::default())
@@ -287,6 +262,53 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 panic_log.error(&format!("panic at {where_}: {info}"));
                 eprintln!("anvil: panic at {where_}: {info}");
             }));
+            // Meetings get their own service, opened lazily on the first
+            // meeting command: a damaged meeting directory must not delay the
+            // window. Resolution happens here because the bundled model and
+            // the ONNX runtime live under Tauri's resource dir on macOS/Linux
+            // (`Anvil.app/Contents/Resources`), not beside the executable.
+            let resource_dir = app.path().resource_dir().ok();
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf));
+            if let Some(dll) = resolve_onnxruntime_dll(resource_dir.as_deref(), exe_dir.as_deref()) {
+                if let Err(error) = ort::init_from(dll.to_string_lossy().into_owned())
+                    .with_telemetry(false)
+                    .commit()
+                {
+                    crate::log::error(format!(
+                        "meetings: the voice-activity runtime could not be loaded from {}: {error}",
+                        dll.display()
+                    ));
+                }
+            }
+            let bundled_model = resolve_bundled_model(resource_dir.as_deref(), exe_dir.as_deref());
+            match &bundled_model {
+                Some(path) => log.info(&format!("meetings: bundled model {}", path.display())),
+                None => {
+                    let model_file = crate::meetings::transcription::MODEL_FILE;
+                    let resource_candidate = resource_dir
+                        .as_ref()
+                        .map(|dir| dir.join("models").join(model_file))
+                        .map_or_else(
+                            || "<resource dir unavailable>".to_string(),
+                            |path| path.display().to_string(),
+                        );
+                    let exe_candidate = exe_dir
+                        .as_ref()
+                        .map(|dir| dir.join("models").join(model_file))
+                        .map_or_else(
+                            || "<executable dir unavailable>".to_string(),
+                            |path| path.display().to_string(),
+                        );
+                    log.info(&format!(
+                        "meetings: no bundled model found (checked {resource_candidate} and {exe_candidate})"
+                    ));
+                }
+            }
+            let data_dir = app.state::<HostState>().config.data_dir.clone();
+            let meetings = MeetingService::with_bundled_model(data_dir, bundled_model);
+            app.manage(meetings);
             // Transcription runs on a background thread and reports through an
             // event; the service needs the window handle before any job starts.
             app.state::<MeetingService>()
@@ -439,6 +461,39 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Locate the Whisper weights shipped inside the installer.
+///
+/// Tauri's resource directory is where macOS and Linux put them
+/// (`Anvil.app/Contents/Resources/models`, `/usr/lib/anvil/models`); Windows
+/// and local/dev builds keep them next to the executable. The resource dir
+/// wins when both exist.
+fn resolve_bundled_model(resource_dir: Option<&Path>, exe_dir: Option<&Path>) -> Option<PathBuf> {
+    let file = crate::meetings::transcription::MODEL_FILE;
+    [resource_dir, exe_dir]
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.join("models").join(file))
+        .find(|path| path.exists())
+}
+
+/// Locate `onnxruntime.dll`. On Windows it lives under the resource dir
+/// (install directory) or beside the executable; non-Windows keeps the old
+/// beside-the-executable lookup only.
+fn resolve_onnxruntime_dll(
+    resource_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let resource_candidate = if cfg!(windows) {
+        resource_dir.map(|dir| dir.join("onnxruntime.dll"))
+    } else {
+        None
+    };
+    resource_candidate
+        .into_iter()
+        .chain(exe_dir.map(|dir| dir.join("onnxruntime.dll")))
+        .find(|path| path.exists())
+}
+
 /// Load the Pi runtime this install carries and publish it (ADR 0009).
 ///
 /// Runs before any page can ask for a snapshot, and before the sub-agent files
@@ -589,5 +644,81 @@ fn start_bundled_runtime(app: &tauri::App) {
             .config
             .log
             .info(&format!("subagents: not synced at startup: {error}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_root(label: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "anvil-desktop-{label}-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("create temp root");
+        root
+    }
+
+    fn write_model(dir: &Path) {
+        let models = dir.join("models");
+        fs::create_dir_all(&models).expect("create models dir");
+        fs::write(models.join(crate::meetings::transcription::MODEL_FILE), b"dummy")
+            .expect("write dummy model");
+    }
+
+    #[test]
+    fn resolve_bundled_model_prefers_resource_dir() {
+        let root = temp_root("prefer");
+        let resource = root.join("resources");
+        let exe = root.join("exe");
+        write_model(&resource);
+        write_model(&exe);
+        let resolved = resolve_bundled_model(Some(&resource), Some(&exe));
+        assert_eq!(
+            resolved,
+            Some(
+                resource
+                    .join("models")
+                    .join(crate::meetings::transcription::MODEL_FILE)
+            )
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn resolve_bundled_model_falls_back_to_exe_dir() {
+        let root = temp_root("fallback");
+        let resource = root.join("resources");
+        let exe = root.join("exe");
+        fs::create_dir_all(&resource).expect("create resources dir");
+        write_model(&exe);
+        let resolved = resolve_bundled_model(Some(&resource), Some(&exe));
+        assert_eq!(
+            resolved,
+            Some(
+                exe.join("models")
+                    .join(crate::meetings::transcription::MODEL_FILE)
+            )
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn resolve_bundled_model_returns_none_when_missing() {
+        let root = temp_root("missing");
+        let resource = root.join("resources");
+        let exe = root.join("exe");
+        fs::create_dir_all(&resource).expect("create resources dir");
+        fs::create_dir_all(&exe).expect("create exe dir");
+        assert_eq!(resolve_bundled_model(Some(&resource), Some(&exe)), None);
+        assert_eq!(resolve_bundled_model(None, None), None);
+        fs::remove_dir_all(&root).ok();
     }
 }
