@@ -55,6 +55,18 @@ export function pickWorkspaceFiles(): Promise<string[]> {
 }
 
 /**
+ * Write one picture the reader pasted, and return the path it was given.
+ *
+ * A pasted picture has no path of its own, and an attachment is a path: the
+ * host writes the bytes under its own attachments folder — not into the
+ * workspace, where a screenshot would become a file the project did not ask
+ * for — and answers with the path the composer should reference.
+ */
+export function savePastedImage(name: string, dataUrl: string): Promise<string> {
+  return call<string>('save_pasted_image', { name, dataUrl })
+}
+
+/**
  * One picked image as a data URL, for the composer's hover preview.
  *
  * A chip is a path, and a path cannot be drawn: the page asks for the bytes only

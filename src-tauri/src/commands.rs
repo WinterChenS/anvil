@@ -48,6 +48,28 @@ pub async fn read_image_preview(path: String) -> Result<String, String> {
     .map_err(|error| format!("image preview: the read ended unexpectedly: {error}"))?
 }
 
+/// Store a picture the reader pasted into the composer, and return its path.
+///
+/// The composer names attachments by path because the turn reads the file
+/// itself, and a clipboard picture has no path. The bytes are written once under
+/// the app's data directory — not into the workspace, where a screenshot would
+/// turn into an uncommitted file nobody meant to add.
+#[tauri::command]
+pub async fn save_pasted_image(
+    state: State<'_, HostState>,
+    name: String,
+    data_url: String,
+) -> Result<String, String> {
+    let dir = state.config.data_dir.join("attachments");
+    tauri::async_runtime::spawn_blocking(move || {
+        anvil_session::preview::save_pasted_image(&dir, &name, &data_url)
+            .map(|path| path.to_string_lossy().to_string())
+            .map_err(|error| error.to_wire().to_string())
+    })
+    .await
+    .map_err(|error| format!("pasted image: the write ended unexpectedly: {error}"))?
+}
+
 /// Open a link from an assistant answer in the reader's own browser.
 ///
 /// A Tauri webview treats `target="_blank"` as a navigation it either refuses

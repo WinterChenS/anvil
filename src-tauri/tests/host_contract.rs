@@ -830,6 +830,7 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-log-event",
             "allow-open-external",
             "allow-read-image-preview",
+            "allow-save-pasted-image",
             "allow-catalog-snapshot",
             "allow-catalog-refresh",
             "allow-catalog-sync",

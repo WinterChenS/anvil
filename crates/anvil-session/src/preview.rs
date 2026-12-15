@@ -217,6 +217,135 @@ pub fn image_data_url(path: &Path) -> Result<String> {
     Ok(format!("data:{};base64,{}", image_mime(&ext), base64(&raw)))
 }
 
+/// Write a picture the reader pasted into the composer, and return its path.
+///
+/// A picked file already has a path; a pasted one does not, and the composer
+/// refers to attachments by path because the turn reads the file itself. The
+/// bytes therefore land on disk once, in a folder of their own under the app's
+/// data directory — not in the workspace, because a screenshot is not an
+/// artifact of the project and must not appear in a diff.
+///
+/// The image arrives as a data URL: a webview clipboard hands over pixels, not a
+/// file handle. Only the families the preview pane already draws are accepted,
+/// and only up to [`HOVER_BUDGET`], for the same reason the hover read has that
+/// budget.
+pub fn save_pasted_image(dir: &Path, name: &str, data_url: &str) -> Result<PathBuf> {
+    let (ext, bytes) = decode_image_data_url(data_url)?;
+    std::fs::create_dir_all(dir)
+        .map_err(|error| Error::Rejected(format!("{}: {error}", dir.display())))?;
+    let stem = paste_stem(name);
+    let mut path = dir.join(format!("{stem}.{ext}"));
+    let mut n = 1;
+    // Two pastes in the same millisecond must not overwrite each other: the
+    // first chip would then preview the second picture.
+    while path.exists() {
+        n += 1;
+        path = dir.join(format!("{stem}-{n}.{ext}"));
+    }
+    std::fs::write(&path, &bytes)
+        .map_err(|error| Error::Rejected(format!("{}: {error}", path.display())))?;
+    Ok(path)
+}
+
+/// The file name a pasted picture gets, kept to characters a path can carry.
+fn paste_stem(name: &str) -> String {
+    let stem = Path::new(name.trim())
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let cleaned: String = stem
+        .chars()
+        .map(|ch| {
+            if ch.is_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches(['-', '.']).to_string();
+    if cleaned.is_empty() {
+        "pasted".to_string()
+    } else {
+        cleaned.chars().take(64).collect()
+    }
+}
+
+/// Split one image data URL into the extension to write and the bytes.
+fn decode_image_data_url(data_url: &str) -> Result<(&'static str, Vec<u8>)> {
+    let rest = data_url
+        .trim()
+        .strip_prefix("data:")
+        .ok_or_else(|| Error::Rejected("a pasted picture must arrive as a data URL".into()))?;
+    let (header, payload) = rest
+        .split_once(',')
+        .ok_or_else(|| Error::Rejected("the pasted data URL carries no bytes".into()))?;
+    let mime = header
+        .strip_suffix(";base64")
+        .ok_or_else(|| Error::Rejected("the pasted picture must be base64".into()))?
+        .trim()
+        .to_ascii_lowercase();
+    let ext = match mime.as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        other => {
+            return Err(Error::Rejected(format!(
+                "{other} is not a picture the composer accepts"
+            )));
+        }
+    };
+    // Base64 is 4 bytes of text per 3 bytes of data: refuse the oversized paste
+    // before allocating for it.
+    if payload.len() as u64 > HOVER_BUDGET.div_ceil(3) * 4 + 8 {
+        return Err(Error::Rejected(format!(
+            "the pasted picture is larger than {HOVER_BUDGET} bytes"
+        )));
+    }
+    let bytes = base64_bytes(payload)?;
+    if bytes.is_empty() {
+        return Err(Error::Rejected("the pasted picture is empty".into()));
+    }
+    if bytes.len() as u64 > HOVER_BUDGET {
+        return Err(Error::Rejected(format!(
+            "the pasted picture is larger than {HOVER_BUDGET} bytes"
+        )));
+    }
+    Ok((ext, bytes))
+}
+
+/// The inverse of [`base64`], for the pictures that arrive from the page.
+fn base64_bytes(input: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() / 4 * 3 + 3);
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    for byte in input.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => {
+                return Err(Error::Rejected(
+                    "the pasted picture is not base64".into(),
+                ));
+            }
+        };
+        acc = (acc << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Ok(out)
+}
+
 fn canonical(path: &Path) -> Result<PathBuf> {
     std::fs::canonicalize(path)
         .map_err(|error| Error::Rejected(format!("{}: {error}", path.display())))
@@ -308,6 +437,54 @@ mod tests {
         assert!(preview.data.as_deref().unwrap_or("").starts_with("data:image/png;base64,"));
         assert!(preview.text.is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_pasted_picture_is_written_once_and_keeps_its_bytes() {
+        let dir = std::env::temp_dir().join("anvil-preview-paste");
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = save_pasted_image(&dir, "Screenshot 2026-01-02 at 10.00.00.png", "data:image/png;base64,iVBORw0KGgo=")
+            .expect("first");
+        assert_eq!(
+            first.file_name().and_then(|name| name.to_str()),
+            Some("Screenshot-2026-01-02-at-10.00.00.png")
+        );
+        assert_eq!(
+            std::fs::read(&first).expect("read"),
+            [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a],
+            "the bytes land as they arrived, with no re-encoding"
+        );
+        assert_eq!(kind_of(&first), "image");
+
+        // A second paste of the same picture must not overwrite the first: the
+        // older chip would then preview the newer picture.
+        let second = save_pasted_image(&dir, "Screenshot 2026-01-02 at 10.00.00.png", "data:image/png;base64,iVBORw0KGgo=")
+            .expect("second");
+        assert_ne!(first, second);
+        assert_eq!(kind_of(&second), "image");
+
+        // The name is a suggestion: a path separator must not escape the folder.
+        let named = save_pasted_image(&dir, "../escape", "data:image/gif;base64,R0lGODlh").expect("named");
+        assert_eq!(named.parent(), Some(dir.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_paste_that_is_not_a_picture_is_refused() {
+        let dir = std::env::temp_dir().join("anvil-preview-paste-bad");
+        for data_url in [
+            "data:text/plain;base64,aGVsbG8=",
+            "data:image/png,notbase64",
+            "data:image/png;base64,@@@@",
+            "data:image/png;base64,",
+            "aGVsbG8=",
+        ] {
+            assert!(
+                save_pasted_image(&dir, "x", data_url).is_err(),
+                "{data_url} should be refused"
+            );
+        }
+        assert!(!dir.exists(), "nothing is created for a refused paste");
     }
 
     #[test]

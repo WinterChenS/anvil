@@ -89,6 +89,7 @@ import { useWorkspace } from '../../workspace/WorkspaceProvider'
 import { copyText } from './copyText'
 import { pickWorkspace, pickWorkspaceFiles } from '../../workspace/client'
 import { useImageHoverPreview } from './useImageHover'
+import { pastedImageFiles, savePastedImages } from './paste'
 import ChatRail, { type RailTab } from './ChatRail'
 import { sampleChat, useChatSample, type ChatProse, type ChatTool, type SampleMessage } from './sampleData'
 import { useChatHistory } from '../../chat/ChatHistoryProvider'
@@ -4387,6 +4388,37 @@ function Composer({
     })
   }
 
+  /**
+   * A picture on the clipboard becomes an attachment.
+   *
+   * Pasting a screenshot is the shortest path there is, and the composer had no
+   * answer for it: the clipboard handed over a file the page could neither name
+   * nor give a path, so nothing happened at all. The bytes go to the host, which
+   * writes them once and answers with a path — the same chip a picked file gets,
+   * preview included. Pasting text is untouched.
+   */
+  const pasteImages = async (event: ClipboardEvent) => {
+    if (!enabled || sample) return
+    const files = pastedImageFiles(
+      Array.from(event.clipboardData?.items ?? []).map((item) => ({
+        kind: item.kind,
+        type: item.type,
+        getAsFile: () => item.getAsFile(),
+      })),
+    )
+    if (files.length === 0) return
+    // Only now is the paste ours: with no picture the field keeps the text.
+    event.preventDefault()
+    try {
+      const paths = await savePastedImages(files)
+      attachPicked(paths, 'file')
+      onNotice(t('chat.notice.pastedImage', { count: paths.length }))
+      textareaRef.current?.focus()
+    } catch (cause) {
+      onNotice(cause instanceof Error ? cause.message : String(cause))
+    }
+  }
+
   /** The drawer's file entry: native multi-select picker, then attach them all. */
   const addFilesFromPicker = async () => {
     setAttachmentOpen(false)
@@ -4702,6 +4734,10 @@ function Composer({
                 ? `chat-mention-${mentionIndex}`
                 : undefined
             }
+            onPaste={(event) => {
+              // React's clipboard event carries the same clipboardData.
+              void pasteImages(event.nativeEvent)
+            }}
             onChange={(event) => {
               if (!enabled) return
               const value = event.target.value

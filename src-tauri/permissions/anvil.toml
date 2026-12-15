@@ -29,6 +29,11 @@ description = "Allows reading one image file as a data URL for the file preview,
 commands.allow = ["read_image_preview"]
 
 [[permission]]
+identifier = "allow-save-pasted-image"
+description = "Allows writing one pasted picture into the app's attachments folder and returning its path."
+commands.allow = ["save_pasted_image"]
+
+[[permission]]
 identifier = "allow-catalog-snapshot"
 description = "Allows reading the runtime registry, models, skills and MCP snapshot (runs the startup scan once)."
 commands.allow = ["catalog_snapshot"]

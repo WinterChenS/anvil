@@ -68,6 +68,7 @@ pub const APP_COMMANDS: &[&str] = &[
     "log_event",
     "open_external",
     "read_image_preview",
+    "save_pasted_image",
     "catalog_snapshot",
     "catalog_refresh",
     "catalog_sync",
