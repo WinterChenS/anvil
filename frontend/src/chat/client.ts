@@ -488,6 +488,18 @@ export function previewFile(sessionId: string, path: string): Promise<FilePrevie
   return hostCall<FilePreview>('file_preview', { sessionId, path })
 }
 
+/**
+ * Read one file by its own absolute path.
+ *
+ * An answer names files the session never wrote: a note it read, a report it
+ * left in the reader's home folder. There is no project to confine those to, so
+ * the host takes the path as written — and refuses anything that is not an
+ * existing file.
+ */
+export function pathPreview(path: string): Promise<FilePreview> {
+  return hostCall<FilePreview>('path_preview', { path })
+}
+
 /** Files and directories the composer may offer, confined to the project. */
 export function listContext(
   sessionId: string,

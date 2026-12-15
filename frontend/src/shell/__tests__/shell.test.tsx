@@ -87,6 +87,17 @@ describe('shared shell', () => {
     expect(screen.queryByText('本地智能体客户端 · v0.9')).toBeNull()
   })
 
+  it('marks the main column with the active route so a page can own the window top', () => {
+    // macOS and Linux reserve the title-bar strip on `.main`; the conversation
+    // paints its own header up to the window edge, so the column has to say
+    // which page it is holding.
+    const workbench = renderAt('/')
+    expect(workbench.container.querySelector('.main')).toHaveAttribute('data-route', 'workbench')
+    cleanup()
+    const chat = renderAt('/chat')
+    expect(chat.container.querySelector('.main')).toHaveAttribute('data-route', 'chat')
+  })
+
   it('gives the page the full height: no topbar on any route', () => {
     for (const route of SHELL_ROUTES) {
       cleanup()

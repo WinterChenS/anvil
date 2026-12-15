@@ -67,6 +67,15 @@ html[data-window-chrome="linux"] .main {
   padding-top: var(--window-top-inset, 0px);
 }
 
+/* Except the conversation. Its header paints with the topbar colour and is the
+   one surface that can reach the window edge, so the inset moves from the
+   column into the header; leaving both would draw the column's own background
+   as a band above a header of a different colour. */
+html[data-window-chrome="macos"] .main[data-route="chat"],
+html[data-window-chrome="linux"] .main[data-route="chat"] {
+  padding-top: 0;
+}
+
 /* ---------- sidebar ---------- */
 
 .sidebar {

@@ -631,6 +631,8 @@ export function TurnPartsList({
   sources = 0,
   onCite,
   onAnswerUi,
+  onOpenPath,
+  onPathError,
 }: {
   parts: TurnPart[]
   live?: boolean
@@ -641,6 +643,10 @@ export function TurnPartsList({
   sources?: number
   onCite?: () => void
   onAnswerUi?: (request: UiRequest, answer: UiAnswer) => void
+  /** A file path in the answer was clicked; the page owns the preview pane. */
+  onOpenPath?: (path: string) => void
+  /** One of that path's menu actions was refused; the page shows the notice. */
+  onPathError?: (message: string) => void
 }) {
   const { t, language } = useI18n()
   // Declared before the empty guard so the hook order never depends on the
@@ -739,7 +745,13 @@ export function TurnPartsList({
     // hoisted into one block at the end of the turn.
     return (
       <div className="chat-prose chat-live-text chat-markdown" key={part.key} data-testid="chat-live-text">
-        <Markdown text={part.text} sources={sources} onCite={onCite ?? (() => undefined)} />
+        <Markdown
+          text={part.text}
+          sources={sources}
+          onCite={onCite ?? (() => undefined)}
+          onOpenPath={onOpenPath}
+          onPathError={onPathError}
+        />
         {live && part === last ? <span className="chat-caret" aria-hidden="true" /> : null}
       </div>
     )
@@ -1028,9 +1040,15 @@ export default function ChatPage() {
   // The turn the rail sent the reader back to; highlighted briefly so the jump
   // is visible instead of leaving them to guess which bubble moved.
   const [focusedRun, setFocusedRun] = useState<string | null>(null)
-  // The file the reader asked to look at. It opens in the right pane, not over
-  // the conversation: a dialog hid the answer the file was supposed to explain.
-  const [previewPath, setPreviewPath] = useState<string | null>(null)
+  // The file the reader asked to look at, and where its path came from. One from
+  // a turn's outputs is read against the session's project; a path the answer
+  // named is read as-is, because it may sit anywhere on the disk. It opens in
+  // the right pane, not over the conversation: a dialog hid the answer the file
+  // was supposed to explain.
+  const [preview, setPreview] = useState<{
+    path: string
+    origin: 'session' | 'path'
+  } | null>(null)
   // How wide the right pane is. Reference material wants width; a file list
   // does not, and the reader is the one who knows which is on screen.
   const [railWidth, setRailWidthState] = useState(() => readRailWidth())
@@ -1065,7 +1083,7 @@ export default function ChatPage() {
   }, [])
 
   const closePreview = () => {
-    setPreviewPath(null)
+    setPreview(null)
     setRailTab('artifacts')
   }
   // The address the right pane's browser holds. The page lives in a native
@@ -1074,9 +1092,9 @@ export default function ChatPage() {
   const [browserUrl, setBrowserUrl] = useState('')
   const noticeRef = useRef<((message: string) => void) | null>(null)
 
-  /** Read a written file in the preview pane. */
-  const showPreview = (path: string) => {
-    setPreviewPath(path)
+  /** Read a file in the preview pane. `origin` says how to resolve its path. */
+  const showPreview = (path: string, origin: 'session' | 'path' = 'session') => {
+    setPreview({ path, origin })
     setRailOpen(true)
     setRailTab('file')
   }
@@ -1090,22 +1108,30 @@ export default function ChatPage() {
    * content to read and stays in the preview pane, which renders it without
    * executing anything. A file the browser cannot show falls back to the
    * preview, so a click never ends on a blank page.
+   *
+   * `origin` is `path` for a file the answer named: that path is absolute and may
+   * be outside the project, so the preview pane reads it without a session.
    */
-  const openPreview = (path: string) => {
+  const openPreview = (path: string, origin: 'session' | 'path' = 'session') => {
     if (!previewOpensInBrowser(path)) {
-      showPreview(path)
+      showPreview(path, origin)
       return
     }
-    setPreviewPath(null)
+    setPreview(null)
     setRailOpen(true)
     setRailTab('browser')
     void browserOpenFile(path)
       .then((url) => setBrowserUrl(url))
       .catch((cause: unknown) => {
-        showPreview(path)
+        showPreview(path, origin)
         noticeRef.current?.(cause instanceof Error ? cause.message : String(cause))
       })
-  }  // The thread follows the answer until the reader scrolls away. A separate
+  }
+
+  /** The same, for a path chip in an answer: resolved as it was written. */
+  const openPathLink = (path: string) => openPreview(path, 'path')
+
+  // The thread follows the answer until the reader scrolls away. A separate
   // expected value distinguishes our own `scrollTop` writes from theirs.
   const threadRef = useRef<HTMLDivElement>(null)
   const tailRef = useRef<HTMLDivElement>(null)
@@ -2708,6 +2734,8 @@ export default function ChatPage() {
                             sources={live.rail?.sources.length ?? 0}
                             onCite={showSource}
                             onAnswerUi={answerUi}
+                            onOpenPath={openPathLink}
+                            onPathError={showNotice}
                           />
                         ) : null}
                         {/* The parts already carry the answer when the ledger has
@@ -2720,6 +2748,8 @@ export default function ChatPage() {
                               text={message.text}
                               sources={live.rail?.sources.length ?? 0}
                               onCite={showSource}
+                              onOpenPath={openPathLink}
+                              onPathError={showNotice}
                             />
                           </div>
                         ) : null}
@@ -2794,6 +2824,8 @@ export default function ChatPage() {
                   onAnswerUi={answerUi}
                   onApprove={(decision) => void live.approve(decision)}
                   onRetry={() => void live.retry()}
+                  onOpenPath={openPathLink}
+                  onPathError={showNotice}
                 />
                 {compactingContext && !compactSettled ? (
                   <CompactDivider
@@ -2977,8 +3009,12 @@ export default function ChatPage() {
             onTurn: jumpToTurn,
             onPreview: openPreview,
             preview:
-              previewPath && liveSession
-                ? { sessionId: liveSession.id, path: previewPath, onClose: closePreview }
+              preview && (preview.origin === 'path' || liveSession)
+                ? {
+                    sessionId: preview.origin === 'session' ? liveSession?.id : undefined,
+                    path: preview.path,
+                    onClose: closePreview,
+                  }
                 : undefined,
             browser: browserControl,
             browserUrl,
@@ -4060,6 +4096,13 @@ function Composer({
   const caretTarget = useRef<number | null>(null)
   const imageHover = useImageHoverPreview()
 
+  // Sending clears the chips, and a chip that is gone never reports
+  // `mouseleave`; without this the preview would stay on screen describing an
+  // attachment that is no longer in the composer.
+  useEffect(() => {
+    imageHover.hide()
+  }, [attachments, imageHover.hide])
+
   // The "+" drawer is a popover: pressing anywhere outside it (or on the button
   // that opened it) dismisses it. Both pointerdown and mousedown are watched in
   // the capture phase because WebView2 does not always deliver pointer events
@@ -5122,6 +5165,8 @@ function LiveTurnTimeline({
   onAnswerUi,
   onApprove,
   onRetry,
+  onOpenPath,
+  onPathError,
 }: {
   showTimeline: boolean
   showUsage: boolean
@@ -5141,6 +5186,8 @@ function LiveTurnTimeline({
   onAnswerUi?: (request: UiRequest, answer: UiAnswer) => void
   onApprove: (decision: ApprovalDecision) => void
   onRetry: () => void
+  onOpenPath?: (path: string) => void
+  onPathError?: (message: string) => void
 }) {
   const { t } = useI18n()
   const [elapsed, setElapsed] = useState(0)
@@ -5233,6 +5280,8 @@ function LiveTurnTimeline({
               sources={sources}
               onCite={onCite}
               onAnswerUi={onAnswerUi}
+              onOpenPath={onOpenPath}
+              onPathError={onPathError}
             />
           ) : null}
           {/* Nothing written yet, or the runtime is between steps: keep the

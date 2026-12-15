@@ -4,6 +4,8 @@ import remarkGfm from 'remark-gfm'
 import { useI18n } from '../../i18n/LanguageProvider'
 import { invokeHost, isTauriHost } from '../../host/tauri'
 import { copyText } from './copyText'
+import { FilePathLink } from './FilePathLink'
+import { findFilePaths } from './fileLinks'
 
 /** Stable plugin list: a new array on each render re-parses the whole tree. */
 const REMARK_PLUGINS = [remarkGfm]
@@ -58,6 +60,41 @@ function withCites(children: ReactNode, sources: number, onCite: () => void): Re
   )
 }
 
+/**
+ * Split the strings of a Markdown paragraph into text and file-path chips.
+ *
+ * Only strings are looked at, which is what keeps a fenced block out of this: a
+ * path inside `<pre><code>` is code the reader wants to read, not a file the
+ * turn produced. The same is true of inline code.
+ */
+function withFileLinks(
+  children: ReactNode,
+  onOpenPath: (path: string) => void,
+  onError: (message: string) => void,
+): ReactNode {
+  return Children.map(children, (child) => {
+    if (typeof child !== 'string') return child
+    const hits = findFilePaths(child)
+    if (hits.length === 0) return child
+    const nodes: ReactNode[] = []
+    let cursor = 0
+    for (const hit of hits) {
+      if (hit.start > cursor) nodes.push(child.slice(cursor, hit.start))
+      nodes.push(
+        <FilePathLink
+          key={`${hit.path}-${hit.start}`}
+          path={hit.path}
+          onPreview={onOpenPath}
+          onError={onError}
+        />,
+      )
+      cursor = hit.end
+    }
+    if (cursor < child.length) nodes.push(child.slice(cursor))
+    return nodes
+  })
+}
+
 /** Plain text of a React subtree, used by the code-block copy button. */
 function textOf(node: ReactNode): string {
   if (typeof node === 'string' || typeof node === 'number') return String(node)
@@ -76,10 +113,16 @@ export function Markdown({
   text,
   sources = 0,
   onCite,
+  onOpenPath,
+  onPathError,
 }: {
   text: string
   sources?: number
   onCite?: () => void
+  /** Called when the reader clicks a file path the preview pane can draw. */
+  onOpenPath?: (path: string) => void
+  /** A path's menu action was refused; the page shows the notice. */
+  onPathError?: (message: string) => void
 }) {
   // The transcript re-renders whenever the rail, a tool card or a reasoning
   // block updates. A fresh component map on every render made react-markdown
@@ -88,9 +131,21 @@ export function Markdown({
   // a ref, so the generated DOM survives unrelated parent renders.
   const citeRef = useRef(onCite)
   citeRef.current = onCite
+  const openPathRef = useRef(onOpenPath)
+  openPathRef.current = onOpenPath
+  const pathErrorRef = useRef(onPathError)
+  pathErrorRef.current = onPathError
 
   const components = useMemo<Components>(() => {
-    const cite = (children: ReactNode) => withCites(children, sources, () => citeRef.current?.())
+    const cite = (children: ReactNode) => {
+      const open = openPathRef.current
+      const linked = open
+        ? withFileLinks(children, open, (message) => pathErrorRef.current?.(message))
+        : children
+      // Cites last: the chips this just built are elements, so the text left
+      // between them is still where a `[n]` marker can be.
+      return withCites(linked, sources, () => citeRef.current?.())
+    }
     return {
       p: ({ children }) => <p>{cite(children)}</p>,
       h1: ({ children }) => <h1>{cite(children)}</h1>,

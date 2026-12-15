@@ -94,13 +94,29 @@ pub fn read(root: &Path, requested: &Path) -> Result<FilePreview> {
             path.display()
         )));
     }
-    let meta = std::fs::metadata(&path)
+    read_file(&path)
+}
+
+/// Read one file the caller already chose, with no project to confine it to.
+///
+/// The chat page shows an answer's own words, and a model names files the
+/// session never wrote: a note it read, a report left in the reader's home
+/// folder. Confining those to the project made the chip open nothing. The path
+/// is still not a license: it must resolve, and it must be a file — a folder
+/// says so instead of being read as bytes.
+pub fn read_any(requested: &Path) -> Result<FilePreview> {
+    read_file(&canonical(requested)?)
+}
+
+/// The one read path both entry points share: size, kind, budget, bytes.
+fn read_file(path: &Path) -> Result<FilePreview> {
+    let meta = std::fs::metadata(path)
         .map_err(|error| Error::Rejected(format!("{}: {error}", path.display())))?;
     if meta.is_dir() {
         return Err(Error::Rejected(format!("{} is a folder", path.display())));
     }
     let bytes = meta.len();
-    let kind = kind_of(&path);
+    let kind = kind_of(path);
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -109,7 +125,7 @@ pub fn read(root: &Path, requested: &Path) -> Result<FilePreview> {
     // Pictures, PDFs, workbooks and docx are rendered by the page itself, so
     // they travel as bytes. CSV and TSV are text: the page parses them, and
     // they read fine as text in any case.
-    let ext = extension(&path);
+    let ext = extension(path);
     let wants_bytes = matches!(kind, "image" | "pdf" | "word")
         || (kind == "table" && matches!(ext.as_str(), "xlsx" | "xls" | "xlsm"));
     if wants_bytes {
@@ -125,7 +141,7 @@ pub fn read(root: &Path, requested: &Path) -> Result<FilePreview> {
                 too_large: true,
             });
         }
-        let raw = std::fs::read(&path)
+        let raw = std::fs::read(path)
             .map_err(|error| Error::Rejected(format!("{}: {error}", path.display())))?;
         let mime = if kind == "image" {
             image_mime(&ext)
@@ -152,7 +168,7 @@ pub fn read(root: &Path, requested: &Path) -> Result<FilePreview> {
 
     // Everything else is read as text, within the budget.
     let budget = bytes.min(TEXT_BUDGET) as usize;
-    let raw = read_prefix(&path, budget)?;
+    let raw = read_prefix(path, budget)?;
     let truncated = bytes > TEXT_BUDGET as u64;
     let text = match String::from_utf8(raw) {
         Ok(text) => text,
@@ -413,9 +429,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A path an answer named is read as written: there is no project to be
+    /// inside of, which is the whole reason `read_any` exists.
     #[test]
-    fn reads_text_and_names_the_family() {
-        let root = std::env::temp_dir().join("anvil-preview-text");
+    fn reads_a_file_outside_any_project() {
+        let dir = std::env::temp_dir().join("anvil-preview-any");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join("上半年AIGC短卡片盘点.md");
+        std::fs::write(&file, "# 盘点\n正文").expect("write");
+        let preview = read_any(&file).expect("preview");
+        assert_eq!(preview.kind, "markdown");
+        assert_eq!(preview.name, "上半年AIGC短卡片盘点.md");
+        assert_eq!(preview.text.as_deref(), Some("# 盘点\n正文"));
+        assert!(!preview.truncated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder is not a document: saying so beats reading it as bytes.
+    #[test]
+    fn a_folder_is_not_something_to_read() {
+        let dir = std::env::temp_dir().join("anvil-preview-any-folder");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let error = read_any(&dir).expect_err("must refuse");
+        assert!(matches!(error, Error::Rejected(_)), "{error:?}");
+        // The message names the folder, so this pins *this* check rather than
+        // whatever the open below happens to say on a given platform.
+        assert!(error.to_string().contains("is a folder"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A path that no longer exists is a refusal, not an empty preview.
+    #[test]
+    fn a_missing_file_is_refused() {
+        let missing = std::env::temp_dir().join("anvil-preview-any-missing.md");
+        let _ = std::fs::remove_file(&missing);
+        let error = read_any(&missing).expect_err("must refuse");
+        assert!(matches!(error, Error::Rejected(_)), "{error:?}");
+    }
+
+    #[test]
+    fn reads_text_and_names_the_family() {        let root = std::env::temp_dir().join("anvil-preview-text");
         std::fs::create_dir_all(&root).expect("root");
         let file = root.join("notes.md");
         std::fs::write(&file, "# 标题\n正文").expect("write");

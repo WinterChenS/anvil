@@ -35,6 +35,7 @@ pub mod connectors;
 pub mod crash;
 pub mod desktop;
 pub mod extensions;
+pub mod file_actions;
 pub mod host;
 pub mod inject;
 pub mod library;
@@ -116,6 +117,13 @@ pub const APP_COMMANDS: &[&str] = &[
     "session_set_model",
     "session_set_project",
     "file_preview",
+    // A path an answer named: read it, open it, reveal it, copy it. The path
+    // comes from model output, so each command takes one absolute path and
+    // launches a fixed program with it as a single argument.
+    "path_preview",
+    "path_open",
+    "path_reveal",
+    "path_copy",
     "browser_open",
     "browser_open_path",
     "browser_bounds",

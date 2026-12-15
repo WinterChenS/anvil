@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { previewFile, type FilePreview } from '../../chat/client'
+import { previewFile, pathPreview, type FilePreview } from '../../chat/client'
 import { useI18n } from '../../i18n/LanguageProvider'
 import Icon from '../../shell/Icon'
 import { Markdown } from './Markdown'
@@ -20,7 +20,11 @@ export function FilePreviewPane({
   path,
   onClose,
 }: {
-  sessionId: string
+  /**
+   * The session whose project `path` belongs to. Absent when the answer named an
+   * absolute path: that one is read as written, wherever it sits.
+   */
+  sessionId?: string
   path: string
   onClose: () => void
 }) {
@@ -32,7 +36,8 @@ export function FilePreviewPane({
     let live = true
     setPreview(null)
     setError('')
-    void previewFile(sessionId, path)
+    const read = sessionId ? previewFile(sessionId, path) : pathPreview(path)
+    void read
       .then((file) => {
         if (live) setPreview(file)
       })

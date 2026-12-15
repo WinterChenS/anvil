@@ -47,6 +47,19 @@
   background: var(--topbar-bg);
 }
 
+/* macOS keeps only its traffic lights and Linux draws its own controls, so on
+   those platforms the window has no title bar and the conversation header is
+   the topmost surface. It takes the reserved strip into its own box: the
+   topbar colour then runs from the window edge down, instead of a band of the
+   column's background above a header of a different colour. Height grows by the
+   inset and the inset becomes padding, so the buttons stay in the 52px row
+   below the drag strip and remain clickable. */
+html[data-window-chrome="macos"] .chat-header,
+html[data-window-chrome="linux"] .chat-header {
+  height: calc(52px + var(--window-top-inset, 0px));
+  padding-top: var(--window-top-inset, 0px);
+}
+
 .chat-back {
   color: var(--fg-2);
 }
@@ -592,6 +605,65 @@ button.chat-badge:hover {
   border-color: var(--muted);
   background: var(--surface);
   color: var(--fg);
+}
+
+/* A file path inside an answer. Inline, because it stands in the middle of a
+   sentence: a block would break the line box the path belongs to. */
+.chat-file-link {
+  max-width: 100%;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-xs);
+  background: var(--surface-2);
+  color: var(--fg-2);
+  font-family: var(--font-mono);
+  font-size: 0.94em;
+  /* A Chinese report name can be longer than the column. Let the chip wrap
+     inside itself instead of pushing the paragraph sideways. */
+  overflow-wrap: anywhere;
+  text-align: left;
+  cursor: pointer;
+}
+.chat-file-link:hover {
+  border-color: var(--accent);
+  color: var(--fg);
+}
+.chat-file-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* The chip's menu. Fixed and placed at the pointer: it is anchored to where the
+   reader right-clicked, not to the path, which may have moved with the thread. */
+.chat-file-menu {
+  position: fixed;
+  z-index: 60;
+  display: grid;
+  min-width: 176px;
+  padding: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+}
+.chat-file-menu button {
+  display: block;
+  width: 100%;
+  padding: var(--space-3) var(--space-4);
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--fg-2);
+  font-size: var(--text-xs-plus);
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.chat-file-menu button:hover,
+.chat-file-menu button:focus-visible {
+  background: var(--surface-2);
+  color: var(--fg);
+  outline: none;
 }
 
 /* thinking */

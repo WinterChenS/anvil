@@ -15,11 +15,16 @@ const environment: LanguageEnvironment = {
 
 function renderMarkdown(
   text: string,
-  options: { sources?: number; onCite?: () => void } = {},
+  options: { sources?: number; onCite?: () => void; onOpenPath?: (path: string) => void } = {},
 ): ReturnType<typeof render> {
   return render(
     <LanguageProvider environment={environment}>
-      <Markdown text={text} sources={options.sources ?? 0} onCite={options.onCite} />
+      <Markdown
+        text={text}
+        sources={options.sources ?? 0}
+        onCite={options.onCite}
+        onOpenPath={options.onOpenPath}
+      />
     </LanguageProvider>,
   )
 }
@@ -92,5 +97,28 @@ describe('markdown transcript', () => {
     } finally {
       delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
     }
+  })
+
+  it('turns a path in the answer into a chip that opens the preview', async () => {
+    const onOpenPath = vi.fn()
+    renderMarkdown('报告写在 C:\\a\\b\\report.html 里。', { onOpenPath })
+    const chip = screen.getByTestId('chat-file-link')
+    expect(chip).toHaveTextContent('report.html')
+    expect(chip).toHaveAttribute('title', 'C:\\a\\b\\report.html')
+    await userEvent.click(chip)
+    expect(onOpenPath).toHaveBeenCalledWith('C:\\a\\b\\report.html')
+  })
+
+  it('leaves a path inside a fenced block as code', () => {
+    renderMarkdown('```\nC:\\a\\b\\report.html\n```', { onOpenPath: () => undefined })
+    expect(screen.queryByTestId('chat-file-link')).toBeNull()
+    expect(screen.getByText('C:\\a\\b\\report.html')).toBeInTheDocument()
+  })
+
+  it('leaves a path inside inline code alone', () => {
+    renderMarkdown('运行 `npm run build` 与 `/Volumes/x/notes/a.md`', {
+      onOpenPath: () => undefined,
+    })
+    expect(screen.queryByTestId('chat-file-link')).toBeNull()
   })
 })

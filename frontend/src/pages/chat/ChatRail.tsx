@@ -32,9 +32,13 @@ export interface RailLive {
   running: boolean
   /** Show one written file in place instead of leaving the pane. */
   onPreview?: (path: string) => void
-  /** The file open in the pane, if any: it owns the 预览 tab. */
+  /** The file open in the pane, if any: it owns the preview tab. */
   preview?: {
-    sessionId: string
+    /**
+     * The session whose project the path is read against. Absent for a path the
+     * answer named, which is absolute and may sit outside any project.
+     */
+    sessionId?: string
     path: string
     onClose: () => void
   }

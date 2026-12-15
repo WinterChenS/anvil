@@ -80,7 +80,11 @@ export default function Shell() {
           <div className="shell" data-shell>
             <WindowChrome />
             <Sidebar onOpenSearch={() => setSearchOpen(true)} searchButtonRef={searchButtonRef} />
-            <div className="main">
+            {/* The route id is on the column, not just on the page inside it,
+                because the reserved title-bar strip is a property of the
+                column: the conversation paints its own header up to the window
+                edge and the other pages keep the inset. */}
+            <div className="main" data-route={route.id}>
               {/* No topbar: every page already opens with its own h1, so a strip
                   repeating the title, a breadcrumb and two icons only pushed the
                   content down. Search moved into the sidebar; Ctrl/Cmd+K still
