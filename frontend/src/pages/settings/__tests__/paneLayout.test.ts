@@ -60,4 +60,12 @@ describe('the settings page columns', () => {
     expect(ruleFor(settingsCss, '.st-notice-bar.is-ok')).toContain('--success-soft')
     expect(ruleFor(settingsCss, '.st-notice-bar.is-error')).toContain('--danger-soft')
   })
+
+  it('pads the catalog panels inside the settings card', () => {
+    const catalog = ruleFor(settingsCss, '.st-catalog')
+    expect(catalog).toContain('flex-direction: column')
+    expect(catalog).toContain('gap: var(--space-5)')
+    expect(catalog).toContain('padding: var(--space-7) var(--space-8)')
+    expect(ruleFor(settingsCss, '.st-catalog > .cat-import')).toContain('margin-top: 0')
+  })
 })

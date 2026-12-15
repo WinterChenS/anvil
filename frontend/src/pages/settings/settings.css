@@ -595,6 +595,17 @@
   color: var(--accent);
 }
 
+.st-catalog {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  padding: var(--space-7) var(--space-8);
+}
+
+.st-catalog > .cat-import {
+  margin-top: 0;
+}
+
 .st-runtimes {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
