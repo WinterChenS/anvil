@@ -444,9 +444,13 @@ mod tests {
 
     #[test]
     fn the_skill_template_is_the_meeting_one() {
-        assert!(SKILL_TEMPLATE.starts_with("---\n"), "{SKILL_TEMPLATE}");
-        assert!(SKILL_TEMPLATE.contains("name: anvil-meeting-notes"));
-        assert!(SKILL_TEMPLATE.contains("待确认"));
-        assert!(SKILL_TEMPLATE.contains("[HH:MM:SS]"));
+        // The template is compiled with `include_str!`, so its newlines are
+        // whatever the checkout has. A Windows checkout with autocrlf hands
+        // this test CRLF and used to fail on the front-matter opener alone.
+        let template = SKILL_TEMPLATE.replace("\r\n", "\n");
+        assert!(template.starts_with("---\n"), "{template}");
+        assert!(template.contains("name: anvil-meeting-notes"));
+        assert!(template.contains("待确认"));
+        assert!(template.contains("[HH:MM:SS]"));
     }
 }
