@@ -47,17 +47,28 @@
   background: var(--topbar-bg);
 }
 
-/* macOS keeps only its traffic lights and Linux draws its own controls, so on
-   those platforms the window has no title bar and the conversation header is
-   the topmost surface. It takes the reserved strip into its own box: the
-   topbar colour then runs from the window edge down, instead of a band of the
-   column's background above a header of a different colour. Height grows by the
-   inset and the inset becomes padding, so the buttons stay in the 52px row
-   below the drag strip and remain clickable. */
-html[data-window-chrome="macos"] .chat-header,
+/* On macOS the traffic lights sit over the sidebar, so this column starts at the
+   window's top edge and the header stays one 52px row: adding the title strip
+   to it only made the top of the conversation feel padded. The header is
+   raised above the fixed drag strip for the same reason — that strip covers
+   the sidebar's lights, not this column, and must not swallow these buttons.
+   Linux still draws its own window controls over this column, so it keeps the
+   inset as padding and the taller box. */
+html[data-window-chrome="macos"] .chat-header {
+  z-index: 46;
+}
+
 html[data-window-chrome="linux"] .chat-header {
   height: calc(52px + var(--window-top-inset, 0px));
   padding-top: var(--window-top-inset, 0px);
+}
+
+/* The page is a scroll container, not a control. Outlining it painted a blue
+   line down both edges of the conversation whenever it took focus (a click on
+   the transcript). Keyboard users still see the control that actually has
+   focus — the composer, a menu, a button. */
+main.page.page-chat:focus-visible {
+  outline: none;
 }
 
 .chat-back {
