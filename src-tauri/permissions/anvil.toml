@@ -173,6 +173,31 @@ identifier = "allow-file-preview"
 description = "Allows reading one file of the session's project for the preview pane."
 commands.allow = ["file_preview"]
 
+# A file path an answer named (CHAT-FILE-LINK-01). Unlike `file_preview`, there is
+# no project to confine the path to, so the check is the one each command makes
+# itself: absolute, and existing. The path comes from model output, which is why
+# the program is fixed per platform and the path travels as a single argument
+# rather than inside a shell string.
+[[permission]]
+identifier = "allow-path-preview"
+description = "Allows reading one existing file the answer named by its absolute path, for the preview pane."
+commands.allow = ["path_preview"]
+
+[[permission]]
+identifier = "allow-path-open"
+description = "Allows opening one existing file in the application the system uses for it."
+commands.allow = ["path_open"]
+
+[[permission]]
+identifier = "allow-path-reveal"
+description = "Allows showing one existing file, selected, in the system file manager."
+commands.allow = ["path_reveal"]
+
+[[permission]]
+identifier = "allow-path-copy"
+description = "Allows putting one existing file itself on the clipboard. Refused where the platform has no file clipboard."
+commands.allow = ["path_copy"]
+
 [[permission]]
 identifier = "allow-session-pin"
 description = "Allows pinning or unpinning a session in the history list."
@@ -565,8 +590,13 @@ commands.allow = ["meeting_capabilities"]
 
 [[permission]]
 identifier = "allow-meeting-permission"
-description = "Allows reading whether the microphone may be used, and asking the system once."
-commands.allow = ["meeting_permission", "meeting_request_permission"]
+description = "Allows reading whether the microphone may be used, without asking for it."
+commands.allow = ["meeting_permission"]
+
+[[permission]]
+identifier = "allow-meeting-request-permission"
+description = "Allows showing the system microphone prompt once, when it was never answered."
+commands.allow = ["meeting_request_permission"]
 
 [[permission]]
 identifier = "allow-meeting-open-privacy-settings"

@@ -859,6 +859,10 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-session-set-model",
             "allow-session-set-project",
             "allow-file-preview",
+            "allow-path-preview",
+            "allow-path-open",
+            "allow-path-reveal",
+            "allow-path-copy",
             "allow-browser-open",
             "allow-browser-open-path",
             "allow-browser-bounds",
@@ -935,6 +939,12 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-pi-import-plan",
             "allow-pi-import-run",
             "allow-meeting-capabilities",
+            // The microphone status, the one-time request and the privacy pane:
+            // the recording page asks before anything is recorded, and a denial
+            // needs somewhere to send the reader.
+            "allow-meeting-permission",
+            "allow-meeting-request-permission",
+            "allow-meeting-open-privacy-settings",
             "allow-meeting-devices",
             "allow-meeting-list",
             "allow-meeting-detail",
