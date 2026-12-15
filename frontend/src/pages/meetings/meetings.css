@@ -174,6 +174,23 @@
 
 /* A step that failed after the recording itself was safe — the name, the notes
    request. Amber, not red: nothing was lost. */
+.mtg-note-permission,
+.mtg-permission {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.mtg-permission p {
+  margin: 0;
+}
+
+.mtg-permission-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
 .mtg-note-warn {
   border-color: color-mix(in oklab, var(--warn) 32%, var(--border));
   background: var(--surface-2);

@@ -26,7 +26,8 @@ use super::{Error, Result};
 pub fn ensure_microphone() -> Result<()> {
     match status() {
         Status::Authorized => Ok(()),
-        Status::Denied => Err(denied()),
+        Status::Denied | Status::Restricted => Err(denied()),
+        Status::Unavailable => Err(unavailable()),
         Status::NotDetermined => {
             if request() {
                 Ok(())
@@ -42,6 +43,52 @@ pub fn ensure_microphone() -> Result<()> {
     Ok(())
 }
 
+/// What the system says about the microphone right now.
+///
+/// `authorized` | `not_determined` | `denied` | `restricted` | `unavailable`.
+/// The page asks once when it opens, so the prompt can appear then instead of
+/// when a recording is already expected to be running.
+#[must_use]
+pub fn status_code() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        match status() {
+            Status::Authorized => "authorized",
+            Status::NotDetermined => "not_determined",
+            Status::Denied => "denied",
+            Status::Restricted => "restricted",
+            // Not a refusal: the framework that owns the gate is not reachable,
+            // which is a broken build rather than a person saying no.
+            Status::Unavailable => "unavailable",
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "authorized"
+    }
+}
+
+/// Ask the system for the microphone, if it has not been asked yet.
+///
+/// Blocks until the prompt is answered, and reports the state afterwards.
+/// Called from the recording page as it opens: the dialog belongs to the moment
+/// somebody goes looking for the microphone, not to the moment they press
+/// record and lose the first seconds of a meeting to it.
+#[must_use]
+pub fn request_access() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        if matches!(status(), Status::NotDetermined) {
+            let _ = request();
+        }
+        status_code()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "authorized"
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn denied() -> Error {
     Error::conflict(
@@ -52,12 +99,30 @@ fn denied() -> Error {
     )
 }
 
+/// The build cannot reach `AVFoundation`. Reported on its own instead of as a
+/// denial, so a packaging mistake does not send the reader into the privacy
+/// pane looking for a switch that is already on.
+#[cfg(target_os = "macos")]
+fn unavailable() -> Error {
+    Error::conflict(
+        super::model::codes::PERMISSION_UNAVAILABLE,
+        "the microphone permission gate could not be reached: this build did not load \
+         AVFoundation, so the system cannot be asked"
+            .to_string(),
+    )
+}
+
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
     NotDetermined,
+    /// The person said no.
     Denied,
+    /// A profile or policy says no; the person cannot change it here.
+    Restricted,
     Authorized,
+    /// AVFoundation is not there to ask.
+    Unavailable,
 }
 
 #[cfg(target_os = "macos")]
@@ -69,16 +134,17 @@ fn status() -> Status {
     // needed. `AVCaptureDevice` lives in AVFoundation, which the `link` above
     // this module has already loaded by the time recording starts.
     let Some(class) = AnyClass::get(c"AVCaptureDevice") else {
-        return Status::Denied;
+        return Status::Unavailable;
     };
     let Some(media) = audio_media_type() else {
-        return Status::Denied;
+        return Status::Unavailable;
     };
     let raw: isize = unsafe { msg_send![class, authorizationStatusForMediaType: media] };
     // AVAuthorizationStatus: 0 notDetermined, 1 restricted, 2 denied, 3 authorized.
     match raw {
         3 => Status::Authorized,
         0 => Status::NotDetermined,
+        1 => Status::Restricted,
         _ => Status::Denied,
     }
 }

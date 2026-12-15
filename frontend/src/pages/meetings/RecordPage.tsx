@@ -30,6 +30,9 @@ import {
   languageSetting,
   meetingCapabilities,
   meetingDevices,
+  meetingPermission,
+  openMicrophoneSettings,
+  requestMeetingPermission,
   meetingDetail,
   meetingMarkDeletion,
   meetingLevels,
@@ -40,6 +43,7 @@ import {
   type LanguageSetting,
   type LiveLine,
   type MeetingDetail,
+  type MicrophonePermission,
   type TranscriptView,
 } from '../../meetings/client'
 import { useRecording } from '../../meetings/RecordingProvider'
@@ -111,6 +115,10 @@ export default function RecordPage() {
   const [inputDevice, setInputDevice] = useState('')
   const [outputDevice, setOutputDevice] = useState('')
   const [canDual, setCanDual] = useState(false)
+  const [platform, setPlatform] = useState('')
+  /** What the system says about the microphone. `null` means the host has not
+   *  answered yet, which is not the same as a refusal. */
+  const [microphone, setMicrophone] = useState<MicrophonePermission | null>(null)
   const [language, setLanguage] = useState<LanguageSetting | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
   const [finished, setFinished] = useState<MeetingDetail | null>(null)
@@ -190,11 +198,35 @@ export default function RecordPage() {
   const active = recording.active
   const paused = recording.snapshot.state === 'paused'
 
+  /**
+   * Ask the system about the microphone, and ask for it if it has never been
+   * asked.
+   *
+   * The prompt used to wait until somebody pressed record: on macOS the capture
+   * does not fail without permission, it records silence, so the first take came
+   * back empty and the permission request arrived too late to help. Here it
+   * happens when the screen opens, which is when the reader is looking for the
+   * microphone anyway.
+   */
+  const checkMicrophone = useCallback(async (ask: boolean) => {
+    try {
+      const state = ask ? await requestMeetingPermission() : await meetingPermission()
+      // `null` is a host that does not know the command: leave the page quiet
+      // rather than claiming a denial that nobody reported.
+      setMicrophone(state)
+      return state
+    } catch {
+      setMicrophone(null)
+      return null
+    }
+  }, [])
+
   useEffect(() => {
     if (!host) return
     void meetingCapabilities()
       .then((caps) => {
         setCanDual(caps.canCaptureSystem)
+        setPlatform(caps.platform)
         if (!caps.canCaptureSystem) setMode('mic')
       })
       .catch(() => setCanDual(false))
@@ -209,7 +241,15 @@ export default function RecordPage() {
     void languageSetting()
       .then(setLanguage)
       .catch(() => {})
-  }, [host])
+    // Once, on open: ask only when the answer is "never asked". A recorded
+    // denial is not worth a second dialog, and macOS ignores the call anyway.
+    void meetingPermission()
+      .then((state) => {
+        setMicrophone(state)
+        if (state === 'not_determined') void checkMicrophone(true)
+      })
+      .catch(() => setMicrophone(null))
+  }, [checkMicrophone, host])
 
   // When a recording ends, the console hands the meeting to the card: its
   // transcript appears here as soon as the host has published one.
@@ -450,6 +490,46 @@ export default function RecordPage() {
         <p className="mtg-note mtg-note-error" role="alert">
           {errorText(t, recording.error)}
         </p>
+      )}
+
+      {/* The permission gate, said before anything is recorded. A denial used
+          to surface only after pressing record, as an empty take; here it is a
+          standing line with the two things that can change it. */}
+      {microphone !== null && microphone !== 'authorized' && microphone !== 'not_determined' && (
+        <div className="mtg-note mtg-note-error mtg-permission" role="alert">
+          <p>
+            {t(
+              microphone === 'denied'
+                ? 'meetings.permission.denied'
+                : microphone === 'restricted'
+                  ? 'meetings.permission.restricted'
+                  : 'meetings.permission.unavailable',
+            )}
+          </p>
+          <div className="mtg-permission-actions">
+            {platform === 'macos' && microphone !== 'unavailable' && (
+              <button
+                type="button"
+                className="mtg-btn"
+                onClick={() => {
+                  void openMicrophoneSettings().catch(() => setNotice(t('meetings.error.internal')))
+                }}
+              >
+                <Icon name="settings" size={14} />
+                {t('meetings.permission.open')}
+              </button>
+            )}
+            <button
+              type="button"
+              className="mtg-btn mtg-btn-quiet"
+              onClick={() => {
+                void checkMicrophone(true)
+              }}
+            >
+              {t('meetings.permission.retry')}
+            </button>
+          </div>
+        </div>
       )}
 
       <section className="mtg-stage-card" aria-labelledby="mtg-live-title">

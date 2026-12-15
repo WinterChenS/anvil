@@ -141,6 +141,35 @@ export interface MeetingCapabilities {
   canTranscribe: boolean
 }
 
+/**
+ * What the system says about the microphone.
+ *
+ * `authorized` | `not_determined` (never asked) | `denied` (asked and refused) |
+ * `restricted` (policy refuses) | `unavailable` (this build cannot reach the
+ * gate at all — a packaging problem, not an answer).
+ */
+export type MicrophonePermission =
+  | 'authorized'
+  | 'not_determined'
+  | 'denied'
+  | 'restricted'
+  | 'unavailable'
+
+const PERMISSION_STATES: readonly string[] = [
+  'authorized',
+  'not_determined',
+  'denied',
+  'restricted',
+  'unavailable',
+]
+
+/** A host that does not know the command is not a host that said no. */
+function asPermission(value: unknown): MicrophonePermission | null {
+  return typeof value === 'string' && PERMISSION_STATES.includes(value)
+    ? (value as MicrophonePermission)
+    : null
+}
+
 export interface ModelStatus {
   id: string
   file: string
@@ -230,6 +259,27 @@ export function hasMeetingHost(): boolean {
 
 export function meetingCapabilities(): Promise<MeetingCapabilities> {
   return invokeHost<MeetingCapabilities>('meeting_capabilities')
+}
+
+/** The microphone's current state, without asking for anything. */
+export async function meetingPermission(): Promise<MicrophonePermission | null> {
+  return asPermission(await invokeHost<unknown>('meeting_permission'))
+}
+
+/**
+ * Ask the system once and report the answer.
+ *
+ * `not_determined` is what makes this worth calling: the prompt only appears
+ * the first time, and it appears here — when the recording page opens — rather
+ * than after the reader pressed record.
+ */
+export async function requestMeetingPermission(): Promise<MicrophonePermission | null> {
+  return asPermission(await invokeHost<unknown>('meeting_request_permission'))
+}
+
+/** Open the system pane where the microphone is allowed (macOS only). */
+export function openMicrophoneSettings(): Promise<void> {
+  return invokeHost<void>('meeting_open_privacy_settings')
 }
 
 export function meetingDevices(): Promise<AudioDeviceInfo[]> {

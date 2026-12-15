@@ -25,6 +25,60 @@ pub fn meeting_capabilities(service: State<'_, MeetingService>) -> Capabilities 
     service.capabilities()
 }
 
+/// What the system says about the microphone right now.
+///
+/// The recording page asks as soon as it opens, so the answer — and the prompt
+/// that produces it — arrives before anything is expected to be recording.
+#[tauri::command]
+pub fn meeting_permission() -> String {
+    super::permission::status_code().to_string()
+}
+
+/// Show the system prompt, if the microphone has never been asked for.
+///
+/// The answer takes as long as the person takes, so the wait runs off the IPC
+/// thread; the page receives the resulting state and never a spurious timeout.
+#[tauri::command]
+pub async fn meeting_request_permission() -> Result<String, WireError> {
+    tauri::async_runtime::spawn_blocking(|| super::permission::request_access().to_string())
+        .await
+        .map_err(|error| {
+            WireError::new(
+                model::codes::INTERNAL,
+                format!("microphone request: {error}"),
+            )
+        })
+}
+
+/// Open the pane where the microphone can be allowed.
+///
+/// The app cannot grant itself the permission, and a message that only says
+/// "allow it in the settings" sends the reader hunting: this opens the exact
+/// pane. macOS only — the other platforms have no such switch.
+#[tauri::command]
+pub fn meeting_open_privacy_settings() -> Result<(), WireError> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| {
+                WireError::new(
+                    model::codes::INTERNAL,
+                    format!("open microphone settings: {error}"),
+                )
+            })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(WireError::new(
+            model::codes::UNSUPPORTED_PLATFORM,
+            "this platform has no microphone permission pane".to_string(),
+        ))
+    }
+}
+
 #[tauri::command]
 pub fn meeting_devices(
     service: State<'_, MeetingService>,

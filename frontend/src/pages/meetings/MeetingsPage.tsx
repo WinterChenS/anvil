@@ -35,6 +35,7 @@ const ERROR_KEYS: Record<string, MessageKey> = {
   invalid_audio: 'meetings.error.invalidAudio',
   storage_unavailable: 'meetings.error.storage',
   permission_denied: 'meetings.error.permission',
+  permission_unavailable: 'meetings.error.permissionUnavailable',
   device_unavailable: 'meetings.error.device',
   unsupported_platform: 'meetings.error.platform',
   recording_busy: 'meetings.error.recordingBusy',

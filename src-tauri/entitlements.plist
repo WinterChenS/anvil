@@ -18,5 +18,14 @@
   -->
   <key>com.apple.security.cs.disable-library-validation</key>
   <true/>
+  <!--
+    The hardened runtime refuses audio input to a process that has not asked
+    for it in its entitlements, whatever the person answers later: without this
+    key TCC answers `denied` immediately, the prompt is never shown, and the
+    recording page can only report that the microphone is not allowed. The
+    matching `NSMicrophoneUsageDescription` is in Info.plist; both are needed.
+  -->
+  <key>com.apple.security.device.audio-input</key>
+  <true/>
 </dict>
 </plist>

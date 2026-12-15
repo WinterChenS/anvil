@@ -55,6 +55,8 @@ pub mod codes {
     pub const RECORDING_BUSY: &str = "recording_busy";
     pub const STALE_RECORDING: &str = "stale_recording";
     pub const PERMISSION_DENIED: &str = "permission_denied";
+    /// The build could not reach the platform's permission gate at all.
+    pub const PERMISSION_UNAVAILABLE: &str = "permission_unavailable";
     pub const DEVICE_UNAVAILABLE: &str = "device_unavailable";
     pub const STORAGE_UNAVAILABLE: &str = "storage_unavailable";
     pub const UNSUPPORTED_AUDIO: &str = "unsupported_audio";
