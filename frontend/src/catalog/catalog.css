@@ -700,77 +700,281 @@
   gap: var(--space-4);
 }
 
-/* One model's two numbers, on one line: the id reads as the label. */
-.cat-limits-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr);
-  align-items: end;
-  gap: var(--space-3);
+/* ---- Model limits: one card per model ----------------------------------
+   The dialog used to tile every field of every model into one grid, so a
+   provider with a dozen models read as a form wall: the labels repeated, the
+   inputs disagreed on width, and the two numbers a reader opens the dialog for
+   — the window, and the point where pi compacts — were the hardest to find.
+   Each model is a card now, and its three answers (window/output, thinking,
+   compaction) are separate rows inside it. */
+
+.cat-limits-note {
+  margin: 0;
+  padding: var(--space-4) var(--space-5);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: var(--text-xs);
+  line-height: 1.7;
+}
+
+.cat-limits-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+  padding: var(--space-5) var(--space-6);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+
+.cat-limits-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  min-width: 0;
   padding-bottom: var(--space-3);
   border-bottom: 1px solid var(--border);
 }
 
 .cat-limits-id {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
   min-width: 0;
   overflow: hidden;
-  font-size: var(--text-xs);
-  color: var(--fg-2);
-  padding-bottom: var(--space-2);
-}
-
-.cat-limits-id .mono {
-  overflow: hidden;
+  color: var(--fg);
+  font-size: var(--text-sm);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-/* The rest of one model's limits — thinking, then the compaction budget — on a
-   line of their own under the two numbers. They belong to the same model, so a
-   second dialog would only split one answer in two. */
-.cat-limits-extra {
-  grid-column: 1 / -1;
+.cat-limits-tags {
   display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  gap: var(--space-3);
-}
-
-.cat-limits-levels {
-  display: flex;
-  flex-wrap: wrap;
+  flex: none;
   align-items: center;
   gap: var(--space-2);
-  min-width: 0;
-  font-size: var(--text-xs);
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  white-space: nowrap;
+}
+
+/* The window a model runs under when the catalogue says nothing about it. */
+.cat-limits-tags .mono {
   color: var(--fg-2);
+  font-variant-numeric: tabular-nums;
 }
 
-/* `.cat-form-stack label` is a column and `.cat-form-stack input` is a text
-   field; a checkbox needs neither, so both rules are outranked here. */
-.cat-form-stack .cat-limits-check {
-  flex-direction: row;
+.cat-limits-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.cat-limits-label {
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+/* One bordered box per number, the unit printed inside it: a suffix keeps
+   `tokens` out of every label, so a label stays one short line. */
+.cat-limits-input {
+  display: flex;
   align-items: center;
   gap: var(--space-2);
-  cursor: pointer;
+  height: 30px;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-xs);
+  background: var(--surface);
 }
 
-.cat-form-stack .cat-limits-check input {
-  width: 13px;
-  height: 13px;
-  margin: 0;
+.cat-limits-input:focus-within {
+  border-color: var(--accent);
+}
+
+/* `.cat-form-stack input` styles the field itself; here the box is the wrapper,
+   so the input inside it is only the text. */
+.cat-form-stack .cat-limits-input input {
+  flex: 1;
+  min-width: 0;
+  height: auto;
   padding: 0;
   border: 0;
   background: none;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
 }
 
-.cat-limits-tags {
+.cat-limits-unit {
+  flex: none;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+.cat-limits-hint,
+.cat-limits-threshold {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
+.cat-limits-section {
   display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+/* The thinking row: the switch on one side, the ladder it opens on the other. */
+.cat-limits-section.is-row {
+  flex-direction: row;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3) var(--space-5);
+}
+
+.cat-limits-section-title {
+  color: var(--fg-2);
+  font-size: var(--text-xs);
+}
+
+/* `.cat-form-stack label` is a column and `.cat-form-stack input` is a text
+   field; neither suits a drawn control, so both rules are outranked here. The
+   input keeps the clicks and the accessible name, the span keeps the looks. */
+.cat-form-stack .cat-limits-toggle {
+  position: relative;
+  flex-direction: row;
+  align-items: center;
+  gap: var(--space-3);
+  cursor: pointer;
+}
+
+.cat-form-stack .cat-limits-toggle input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.cat-switch {
+  flex: none;
+  width: 28px;
+  height: 16px;
+  border-radius: var(--r-full);
+  background: var(--surface-3);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+  transition: background var(--motion-fast) var(--ease-standard);
+}
+
+.cat-switch::after {
+  content: '';
+  display: block;
+  width: 12px;
+  height: 12px;
+  margin: 2px;
+  border-radius: 50%;
+  background: var(--surface);
+  box-shadow: var(--shadow-xs);
+  transition: transform var(--motion-fast) var(--ease-standard);
+}
+
+.cat-limits-toggle input:checked ~ .cat-switch {
+  background: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.cat-limits-toggle input:checked ~ .cat-switch::after {
+  transform: translateX(12px);
+  background: var(--on-accent);
+}
+
+.cat-limits-toggle input:focus-visible ~ .cat-switch {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.cat-limits-pills {
+  display: flex;
+  flex-wrap: wrap;
   gap: var(--space-2);
   min-width: 0;
+}
+
+.cat-form-stack .cat-pill {
+  position: relative;
+  flex-direction: row;
+  align-items: center;
+  cursor: pointer;
+}
+
+.cat-form-stack .cat-pill input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.cat-form-stack .cat-pill input:disabled {
+  cursor: not-allowed;
+}
+
+.cat-pill-label {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-1) var(--space-4);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-full);
+  background: var(--surface);
+  color: var(--fg-2);
+  font-size: var(--text-2xs);
+  line-height: 1.7;
+  transition:
+    background var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard);
+}
+
+.cat-pill input:checked + .cat-pill-label {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong));
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.cat-pill input:focus-visible + .cat-pill-label {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* A model that does not think offers no ladder: dimmed, still readable. */
+.cat-pill input:disabled + .cat-pill-label {
+  opacity: 0.45;
+}
+
+/* A narrow dialog puts the two numbers of a group on their own lines. */
+@media (max-width: 560px) {
+  .cat-limits-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cat-limits-section.is-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
 }
 
 /* A provider row carries many models; the cell shows a few and counts the rest. */

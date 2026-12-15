@@ -969,6 +969,11 @@ function ProviderModelsDialog({
 /** A number the reader typed in the limits dialog, still as text. */
 type NumberField = 'contextWindow' | 'maxTokens' | 'reserveTokens' | 'keepRecentTokens'
 
+/** What pi holds back for the answer when a model carries no compaction
+ * correction. The reserve placeholder and the derived trigger point both read
+ * it, so the box and the number under it cannot disagree. */
+const DEFAULT_RESERVE_TOKENS = 16384
+
 /** One row of the limits dialog, and what an edit of it carries. */
 interface RowDraft extends Record<NumberField, string> {
   reasoning: boolean
@@ -1123,6 +1128,20 @@ function ModelLimitsDialog({
     }
   }
 
+  /** Where pi starts compacting: the window the model runs under, less what is
+   * held back for the answer. A blank box falls back to the model's own numbers;
+   * a half-typed one is not a threshold yet, so the line does not appear. */
+  const compactionPoint = (row: LimitRow, draft: RowDraft): number | null => {
+    const window =
+      draft.contextWindow.trim() === '' ? row.suggested.contextWindow : read(draft.contextWindow)
+    const reserve =
+      draft.reserveTokens.trim() === '' ? DEFAULT_RESERVE_TOKENS : read(draft.reserveTokens)
+    if (window === null || reserve === null || Number.isNaN(window) || Number.isNaN(reserve)) {
+      return null
+    }
+    return window - reserve
+  }
+
   const dirty = Object.keys(edited).filter((id) => {
     const row = rows.find((entry) => entry.id === id)
     if (!row) return false
@@ -1172,11 +1191,11 @@ function ModelLimitsDialog({
   const visible = rows.filter(
     (row) => !needle || row.id.toLowerCase().includes(needle) || row.name.toLowerCase().includes(needle),
   )
+  const unit = t('catalog.providers.limitsUnit')
 
   return (
     <Shell
       title={t('catalog.providers.limitsTitle', { name: account.name })}
-      description={t('catalog.providers.limitsDesc')}
       width={720}
       testId="provider-limits-dialog"
       onClose={onClose}
@@ -1203,6 +1222,10 @@ function ModelLimitsDialog({
       }
     >
       <div className="cat-form-stack">
+        {/* The paragraph that explains both files is reference, not a step: it
+            sits in one muted band at the top instead of pushing the first model
+            below the fold. */}
+        <p className="cat-limits-note">{t('catalog.providers.limitsDesc')}</p>
         {rows.length > 6 && (
           <input
             className="cat-model-search"
@@ -1221,53 +1244,76 @@ function ModelLimitsDialog({
         )}
         {visible.map((row) => {
           const draft = draftOf(row)
+          const suggestedWindow = row.suggested.contextWindow
+          const suggestedOutput = row.suggested.maxTokens
+          const point = compactionPoint(row, draft)
           return (
-            <div className="cat-limits-row" key={row.id} data-testid={`provider-limit-${row.id}`}>
-              <span className="cat-limits-id" title={row.id}>
-                <span className="mono">{row.id}</span>
+            <div className="cat-limits-card" key={row.id} data-testid={`provider-limit-${row.id}`}>
+              <div className="cat-limits-head">
+                <span className="cat-limits-id mono" title={row.id}>
+                  {row.id}
+                </span>
                 <span className="cat-limits-tags">
                   {row.overridden && (
-                    <span className="cat-badge is-accent">{t('catalog.providers.limitsOverridden')}</span>
-                  )}
-                  {row.suggested.contextWindow !== null && (
-                    <span className="cat-sub">
-                      {t('catalog.providers.limitsSuggested', {
-                        value: formatTokens(row.suggested.contextWindow),
-                      })}
+                    <span className="cat-badge is-accent">
+                      {t('catalog.providers.limitsOverridden')}
                     </span>
                   )}
+                  {suggestedWindow !== null ? (
+                    <span>
+                      {t('catalog.providers.limitsSuggested', {
+                        value: formatTokens(suggestedWindow),
+                      })}
+                    </span>
+                  ) : (
+                    // Nothing comes from the catalogue, so the window the card
+                    // would run under is the stored correction, when there is one.
+                    row.window !== null && <span className="mono">{formatTokens(row.window)}</span>
+                  )}
                 </span>
-              </span>
-              <label>
-                <span>{t('catalog.providers.limitsWindow')}</span>
-                <input
-                  inputMode="numeric"
-                  value={text(row.id, 'contextWindow', row.window)}
-                  aria-label={t('catalog.providers.limitsWindowFor', { id: row.id })}
-                  placeholder={
-                    row.suggested.contextWindow === null
-                      ? '200000'
-                      : String(row.suggested.contextWindow)
-                  }
-                  onChange={(event) => change(row.id, 'contextWindow', event.target.value)}
-                />
-              </label>
-              <label>
-                <span>{t('catalog.providers.limitsOutput')}</span>
-                <input
-                  inputMode="numeric"
-                  value={text(row.id, 'maxTokens', row.output)}
-                  aria-label={t('catalog.providers.limitsOutputFor', { id: row.id })}
-                  placeholder={
-                    row.suggested.maxTokens === null ? '8192' : String(row.suggested.maxTokens)
-                  }
-                  onChange={(event) => change(row.id, 'maxTokens', event.target.value)}
-                />
-              </label>
-              {/* Thinking and compaction are the same model's limits, so they live
-                  on the same row rather than behind a second dialog. */}
-              <div className="cat-limits-extra">
-                <label className="cat-limits-check">
+              </div>
+
+              <div className="cat-limits-fields">
+                <label className="cat-limits-field">
+                  <span className="cat-limits-label">{t('catalog.providers.limitsWindow')}</span>
+                  <span className="cat-limits-input">
+                    <input
+                      inputMode="numeric"
+                      value={text(row.id, 'contextWindow', row.window)}
+                      aria-label={t('catalog.providers.limitsWindowFor', { id: row.id })}
+                      placeholder={suggestedWindow === null ? '200000' : String(suggestedWindow)}
+                      onChange={(event) => change(row.id, 'contextWindow', event.target.value)}
+                    />
+                    <span className="cat-limits-unit">{unit}</span>
+                  </span>
+                </label>
+                <label className="cat-limits-field">
+                  <span className="cat-limits-label">{t('catalog.providers.limitsOutput')}</span>
+                  <span className="cat-limits-input">
+                    <input
+                      inputMode="numeric"
+                      value={text(row.id, 'maxTokens', row.output)}
+                      aria-label={t('catalog.providers.limitsOutputFor', { id: row.id })}
+                      placeholder={suggestedOutput === null ? '8192' : String(suggestedOutput)}
+                      onChange={(event) => change(row.id, 'maxTokens', event.target.value)}
+                    />
+                    <span className="cat-limits-unit">{unit}</span>
+                  </span>
+                </label>
+              </div>
+              {(suggestedWindow !== null || suggestedOutput !== null) && (
+                <p className="cat-limits-hint">
+                  {t('catalog.providers.limitsBlankHint', {
+                    window: suggestedWindow === null ? '—' : formatTokens(suggestedWindow),
+                    output: suggestedOutput === null ? '—' : formatTokens(suggestedOutput),
+                  })}
+                </p>
+              )}
+
+              {/* Thinking and compaction are the same model's limits, so they stay
+                  on the same card rather than behind a second dialog. */}
+              <div className="cat-limits-section is-row">
+                <label className="cat-limits-toggle">
                   <input
                     type="checkbox"
                     checked={draft.reasoning}
@@ -1276,12 +1322,14 @@ function ModelLimitsDialog({
                       edit(row.id, (current) => ({ ...current, reasoning: event.target.checked }))
                     }
                   />
-                  <span>{t('catalog.providers.limitsThinking')}</span>
+                  <span className="cat-limits-section-title">
+                    {t('catalog.providers.limitsThinking')}
+                  </span>
+                  <span className="cat-switch" aria-hidden="true" />
                 </label>
-                <div className="cat-limits-levels">
-                  <span>{t('catalog.providers.limitsLevels')}</span>
+                <div className="cat-limits-pills">
                   {THINKING_LEVELS.map((level) => (
-                    <label className="cat-limits-check" key={level}>
+                    <label className="cat-pill" key={level}>
                       <input
                         type="checkbox"
                         // A model that does not think has one level, and pretending
@@ -1291,30 +1339,48 @@ function ModelLimitsDialog({
                         aria-label={t('catalog.providers.limitsLevelFor', { id: row.id, level })}
                         onChange={() => toggleLevel(row.id, level)}
                       />
-                      <span>{level}</span>
+                      <span className="cat-pill-label">{level}</span>
                     </label>
                   ))}
                 </div>
-                <label>
-                  <span>{t('catalog.providers.limitsReserve')}</span>
-                  <input
-                    inputMode="numeric"
-                    value={text(row.id, 'reserveTokens', row.reserve)}
-                    aria-label={t('catalog.providers.limitsReserveFor', { id: row.id })}
-                    placeholder="16384"
-                    onChange={(event) => change(row.id, 'reserveTokens', event.target.value)}
-                  />
-                </label>
-                <label>
-                  <span>{t('catalog.providers.limitsKeepRecent')}</span>
-                  <input
-                    inputMode="numeric"
-                    value={text(row.id, 'keepRecentTokens', row.keepRecent)}
-                    aria-label={t('catalog.providers.limitsKeepRecentFor', { id: row.id })}
-                    placeholder="20000"
-                    onChange={(event) => change(row.id, 'keepRecentTokens', event.target.value)}
-                  />
-                </label>
+              </div>
+
+              <div className="cat-limits-section">
+                <div className="cat-limits-fields">
+                  <label className="cat-limits-field">
+                    <span className="cat-limits-label">{t('catalog.providers.limitsReserve')}</span>
+                    <span className="cat-limits-input">
+                      <input
+                        inputMode="numeric"
+                        value={text(row.id, 'reserveTokens', row.reserve)}
+                        aria-label={t('catalog.providers.limitsReserveFor', { id: row.id })}
+                        placeholder={String(DEFAULT_RESERVE_TOKENS)}
+                        onChange={(event) => change(row.id, 'reserveTokens', event.target.value)}
+                      />
+                      <span className="cat-limits-unit">{unit}</span>
+                    </span>
+                  </label>
+                  <label className="cat-limits-field">
+                    <span className="cat-limits-label">
+                      {t('catalog.providers.limitsKeepRecent')}
+                    </span>
+                    <span className="cat-limits-input">
+                      <input
+                        inputMode="numeric"
+                        value={text(row.id, 'keepRecentTokens', row.keepRecent)}
+                        aria-label={t('catalog.providers.limitsKeepRecentFor', { id: row.id })}
+                        placeholder="20000"
+                        onChange={(event) => change(row.id, 'keepRecentTokens', event.target.value)}
+                      />
+                      <span className="cat-limits-unit">{unit}</span>
+                    </span>
+                  </label>
+                </div>
+                {point !== null && (
+                  <p className="cat-limits-threshold mono">
+                    {t('catalog.providers.limitsThreshold', { value: formatTokens(point) })}
+                  </p>
+                )}
               </div>
             </div>
           )
