@@ -296,7 +296,7 @@ pub trait SessionAdapter: Send + Sync {
 
 /// Adapter registry. Duplicate or empty ids are refused at registration time so
 /// a misconfigured build fails at start-up rather than at the first message.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Registry {
     adapters: BTreeMap<String, Arc<dyn SessionAdapter>>,
 }

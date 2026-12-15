@@ -12,7 +12,7 @@
 
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::error::{Error, Result};
 use crate::memory::{Memory, MemoryDraft, MemoryPatch, MemorySettings};
@@ -109,13 +109,15 @@ impl Store {
     }
 
     fn prepare(connection: Connection) -> Result<Self> {
+        // Several connections write this file: the host's short lifecycle ops,
+        // one per running turn, the scheduler's claims, and the reader side of
+        // schedule writes. The timeout is installed before the journal-mode
+        // pragma because that pragma can need a lock, and a turn that is
+        // already writing must delay this open instead of failing it with
+        // SQLITE_BUSY.
+        connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
-        // Two connections write this file now (the turn's writer and the
-        // scheduler's claims). Without a busy timeout a schedule write landing
-        // during a turn would fail instantly with SQLITE_BUSY instead of
-        // waiting its turn.
-        connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
@@ -238,7 +240,9 @@ impl Store {
     // ---- sessions -------------------------------------------------------
 
     pub fn create_session(&mut self, new: &NewSession<'_>) -> Result<()> {
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute(
             "INSERT INTO sessions (id, runtime_id, title, status, native_id, model, project_path,
                                    parent_id, branch_at, allow_tools, tools, pinned, archived,
@@ -311,7 +315,9 @@ impl Store {
     /// retires a project that would otherwise list an empty folder forever.
     pub fn set_project(&mut self, id: &str, project: &str, at: &str) -> Result<()> {
         let next = project.trim();
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous: Option<String> = transaction
             .query_row(
                 "SELECT project_path FROM sessions WHERE id = ?1",
@@ -412,7 +418,9 @@ impl Store {
     }
 
     pub fn delete_session(&mut self, id: &str) -> Result<()> {
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let project_path: Option<String> = transaction
             .query_row(
                 "SELECT project_path FROM sessions WHERE id = ?1",
@@ -1011,7 +1019,9 @@ impl Store {
         at: &str,
         meta: Option<&serde_json::Value>,
     ) -> Result<i64> {
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let seq: i64 = transaction.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?1",
             params![session_id],
@@ -1101,7 +1111,9 @@ impl Store {
 
     /// Drop every message of a session, used after a successful compaction.
     pub fn replace_messages(&mut self, session_id: &str, messages: &[Message]) -> Result<()> {
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute(
             "DELETE FROM messages WHERE session_id = ?1",
             params![session_id],
@@ -1183,7 +1195,9 @@ impl Store {
     /// that were waiting on it. Called on start-up: a process that died mid-run
     /// must not leave a session "running" forever, or its next send is refused.
     pub fn fail_interrupted_runs(&mut self, at: &str) -> Result<usize> {
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = transaction.execute(
             "UPDATE runs SET status = 'failed', ended_at = ?1, error = 'process exited during the run'
              WHERE status = 'running'",
@@ -1276,7 +1290,13 @@ impl Store {
         kind: EventKind,
         payload: &serde_json::Value,
     ) -> Result<RunEvent> {
-        let transaction = self.connection.transaction()?;
+        // Immediate: WAL deferred read-to-write upgrades can fail instantly
+        // with SQLITE_BUSY_SNAPSHOT when another connection committed between
+        // the read and the write, bypassing the busy timeout. Taking the write
+        // lock up front makes concurrent connections queue instead.
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let seq: i64 = transaction.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE session_id = ?1",
             params![session_id],
@@ -1796,5 +1816,88 @@ mod project_tests {
         let mut store = Store::open_in_memory().expect("store");
         let refused = store.set_project("nope", "", "2026-12-08T00:00:04Z");
         assert!(matches!(refused, Err(Error::NotFound(_))));
+    }
+}
+
+#[cfg(test)]
+mod concurrency_tests {
+    use super::*;
+
+    fn seed(store: &mut Store, id: &str) {
+        store
+            .create_session(&NewSession {
+                id,
+                runtime_id: "pi",
+                title: id,
+                model: "auto/fast",
+                project_path: "",
+                parent_id: "",
+                branch_at: 0,
+                allow_tools: false,
+                tools: &[],
+                agent_id: "",
+                thinking: "",
+                system_prompt: "",
+                append_prompt: "",
+                skills: &[],
+                at: "2026-12-08T00:00:00Z",
+            })
+            .expect("create");
+    }
+
+    /// Two connections appending events at the same time must queue on the
+    /// write lock (busy timeout) rather than fail with SQLITE_BUSY, and each
+    /// session's seq must stay contiguous.
+    #[test]
+    fn concurrent_connections_append_events_without_busy_and_keep_seqs_contiguous() {
+        let root = std::env::temp_dir().join(format!(
+            "anvil-store-concurrent-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("scratch dir");
+        let db = root.join("ledger.sqlite");
+        {
+            let mut setup = Store::open(&db).expect("setup store");
+            seed(&mut setup, "s1");
+            seed(&mut setup, "s2");
+        }
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for session in ["s1", "s2"] {
+            let db = db.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut store = Store::open(&db).expect("worker store");
+                barrier.wait();
+                let mut seqs = Vec::new();
+                for _ in 0..20 {
+                    let event = store
+                        .append_event(
+                            session,
+                            "r1",
+                            EventKind::TextDelta,
+                            &serde_json::json!({ "delta": "x" }),
+                        )
+                        .expect("append under concurrency");
+                    seqs.push(event.seq);
+                }
+                seqs
+            }));
+        }
+        for handle in handles {
+            let seqs = handle.join().expect("join worker");
+            assert_eq!(seqs, (1..=20).collect::<Vec<i64>>());
+        }
+
+        let check = Store::open(&db).expect("check store");
+        for session in ["s1", "s2"] {
+            let events = check.events(session).expect("events");
+            let seqs: Vec<i64> = events.iter().map(|event| event.seq).collect();
+            assert_eq!(seqs, (1..=20).collect::<Vec<i64>>());
+        }
+        drop(check);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

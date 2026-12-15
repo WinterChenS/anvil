@@ -2,8 +2,9 @@
 //!
 //! Two SQLite connections, on purpose:
 //!
-//! * the **writer** owns the `SessionService` and is held for the whole of a
-//!   run, because `send` needs `&mut self`;
+//! * the **writer** owns the base `SessionService` for short lifecycle ops;
+//!   each turn runs on a forked service with its own SQLite connection so a
+//!   slow turn in one session never blocks opening or sending in another;
 //! * the **reader** answers list/detail/event queries from a second connection.
 //!
 //! The ledger is WAL, so a reader sees committed rows while a run is still
@@ -15,6 +16,7 @@
 //! is the source of truth anyway, and a poll that arrives late still shows every
 //! token, whereas a dropped event would silently lose text.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -50,13 +52,17 @@ pub struct SessionState {
     /// process ships its own pi, so no turn may reach for the machine's copy.
     pi_error: Mutex<Option<String>>,
     writer: Mutex<Option<SessionService>>,
+    /// Sessions claimed by a turn in this process. Two sends to the same
+    /// session can race past the ledger's `status == Running` check before
+    /// either commits it, so the host also claims the id here for the turn.
+    inflight: Mutex<HashSet<String>>,
     reader: Mutex<Option<Store>>,
     cancels: Mutex<Option<Cancels>>,
     steers: Mutex<Option<Steers>>,
     approvals: Mutex<Option<Approvals>>,
     init_error: Mutex<Option<String>>,
     /// Set once the connections exist. Reads and the cancel flag check this
-    /// instead of the writer lock, which a running turn holds end to end.
+    /// instead of the writer lock.
     ready: AtomicBool,
     /// Serialises the one-time initialisation without touching the writer lock.
     init: Mutex<()>,
@@ -66,6 +72,21 @@ pub struct SessionState {
     /// another refresh. The event says "a run started"; the page still reads
     /// every token from the ledger.
     host: Mutex<Option<AppHandle>>,
+}
+
+/// Releases a session's in-flight claim on every exit path (return, `?`, or
+/// panic) so a failed or aborted turn never wedges the conversation.
+struct TurnInFlight<'a> {
+    state: &'a SessionState,
+    session_id: String,
+}
+
+impl Drop for TurnInFlight<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut inflight) = self.state.inflight.lock() {
+            inflight.remove(&self.session_id);
+        }
+    }
 }
 
 impl SessionState {
@@ -79,6 +100,7 @@ impl SessionState {
             pi: Mutex::new(None),
             pi_error: Mutex::new(None),
             writer: Mutex::new(None),
+            inflight: Mutex::new(HashSet::new()),
             reader: Mutex::new(None),
             cancels: Mutex::new(None),
             steers: Mutex::new(None),
@@ -266,6 +288,49 @@ impl SessionState {
             .as_mut()
             .ok_or_else(|| "session: service is not initialised".to_string())?;
         action(service)
+    }
+
+    /// Claim a session for one turn, rejecting a second concurrent send with
+    /// the same wire error the service uses for a busy session.
+    fn claim_turn(&self, session_id: &str) -> Result<TurnInFlight<'_>, String> {
+        let mut inflight = self
+            .inflight
+            .lock()
+            .map_err(|_| "session: inflight lock poisoned".to_string())?;
+        if !inflight.insert(session_id.to_string()) {
+            return Err(anvil_session::Error::Rejected(format!(
+                "session {session_id:?} already has a run in flight"
+            ))
+            .to_wire()
+            .to_string());
+        }
+        Ok(TurnInFlight {
+            state: self,
+            session_id: session_id.to_string(),
+        })
+    }
+
+    /// A service for one turn, on its own SQLite connection and sharing the
+    /// base service's cancel/steer/approval/run-started handles. The writer
+    /// lock is held only long enough to clone those handles, never for the
+    /// turn itself: otherwise opening or sending in another conversation waits
+    /// behind a turn that may run for minutes.
+    fn turn_service(&self) -> Result<SessionService, String> {
+        self.ensure()?;
+        let store = Store::open(&self.database).map_err(|error| {
+            format!(
+                "session: open turn store {}: {error}",
+                self.database.display()
+            )
+        })?;
+        let guard = self
+            .writer
+            .lock()
+            .map_err(|_| "session: state lock poisoned".to_string())?;
+        let base = guard
+            .as_ref()
+            .ok_or_else(|| "session: service is not initialised".to_string())?;
+        Ok(base.fork_with_store(store))
     }
 
     pub(crate) fn with_reader<T>(
@@ -560,19 +625,21 @@ impl SessionState {
     /// Drop the last turn's report into the conversation as a new turn.
     ///
     /// Called by the worker supervisor, never by the page: a wake is a turn the
-    /// user did not type. It holds the writer lock for the whole turn, exactly
-    /// like `send`, so the caller runs it off the supervisor's own thread.
+    /// user did not type. Like `send`, it runs on its own forked service rather
+    /// than holding the writer lock for the whole turn.
     pub(crate) fn send_wake(
         &self,
         session_id: &str,
         report: anvil_session::worker::WakeReport,
     ) -> Result<(), String> {
-        self.with_writer(|service| {
-            service
-                .send_wake(session_id, report)
-                .map(|_| ())
-                .map_err(|error| error.to_wire().to_string())
-        })
+        let _inflight = self.claim_turn(session_id)?;
+        let roots = self.skill_roots();
+        let mut service = self.turn_service()?;
+        service.set_skill_roots(roots);
+        service
+            .send_wake(session_id, report)
+            .map(|_| ())
+            .map_err(|error| error.to_wire().to_string())
     }
 
     /// Whether a conversation can take a new turn right now.
@@ -671,30 +738,30 @@ pub(crate) fn open_for_agent(
         permission: Option<String>,
         thinking: Option<String>,
     ) -> Result<SendReport, String> {
+        let _inflight = self.claim_turn(session_id)?;
         let roots = self.skill_roots();
-        self.with_writer(|service| {
-            // Picked up on every turn so a skill installed after the window
-            // opened is usable without restarting the app.
-            service.set_skill_roots(roots);
-            let outcome = service
-                .send_with(
-                    session_id,
-                    &SessionInput {
-                        prompt: text.to_string(),
-                        context,
-                        permission,
-                        thinking,
-                        wake: None,
-                    },
-                )
-                .map_err(|error| error.to_wire().to_string())?;
-            Ok(SendReport {
-                run_id: outcome.run.id,
-                status: outcome.run.status.as_str().to_string(),
-                error: outcome.run.error,
-                message: outcome.message,
-                event_count: outcome.event_count,
-            })
+        let mut service = self.turn_service()?;
+        // Picked up on every turn so a skill installed after the window
+        // opened is usable without restarting the app.
+        service.set_skill_roots(roots);
+        let outcome = service
+            .send_with(
+                session_id,
+                &SessionInput {
+                    prompt: text.to_string(),
+                    context,
+                    permission,
+                    thinking,
+                    wake: None,
+                },
+            )
+            .map_err(|error| error.to_wire().to_string())?;
+        Ok(SendReport {
+            run_id: outcome.run.id,
+            status: outcome.run.status.as_str().to_string(),
+            error: outcome.run.error,
+            message: outcome.message,
+            event_count: outcome.event_count,
         })
     }
 
@@ -1628,12 +1695,26 @@ mod tests {
     }
 
     #[test]
+    fn a_second_claim_on_the_same_session_is_rejected_until_the_turn_ends() {
+        let state = state("inflight");
+        let first = state.claim_turn("s1").expect("first claim");
+        let error = state.claim_turn("s1").err().expect("second claim refused");
+        assert!(error.contains("\"code\":\"rejected\""), "{error}");
+        assert!(error.contains("already has a run in flight"), "{error}");
+        // Another session is unaffected while s1 is claimed.
+        let other = state.claim_turn("s2").expect("other session");
+        drop(other);
+        drop(first);
+        assert!(state.claim_turn("s1").is_ok(), "claim is released on drop");
+    }
+
+    #[test]
     fn a_running_turn_does_not_block_reads_or_the_stop_button() {
         let state = state("while-running");
         state.ensure().expect("init");
-        // `send` keeps the writer guard for the whole turn. The page still has to
-        // list sessions, read a detail and press stop during those minutes, so
-        // neither may go through that guard.
+        // A short writer operation can hold the writer guard while the page
+        // still has to list sessions, read a detail and press stop, so neither
+        // may go through that guard.
         let writer = state
             .writer
             .lock()

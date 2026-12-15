@@ -397,6 +397,30 @@ impl SessionService {
         }
     }
 
+    /// A second facade over the same live session state, with its own SQLite
+    /// connection.
+    ///
+    /// `send` needs `&mut self` for the whole turn, so one shared service can
+    /// only run one turn at a time. The host forks a service per turn instead:
+    /// the fork gets a fresh connection, while the cancellation, steer,
+    /// approval and run-started handles stay shared with the base so stop and
+    /// approvals still reach the running turn. Named `fork_with_store` because
+    /// [`Self::fork`] already means branching a conversation.
+    #[must_use]
+    pub fn fork_with_store(&self, store: Store) -> Self {
+        Self {
+            store,
+            registry: self.registry.clone(),
+            context: self.context.clone(),
+            cancels: self.cancels.clone(),
+            steers: self.steers.clone(),
+            approvals: self.approvals.clone(),
+            skill_roots: self.skill_roots.clone(),
+            approval_timeout: self.approval_timeout,
+            run_started: self.run_started.clone(),
+        }
+    }
+
     /// Install the listener that hears about runs this caller did not start.
     pub fn set_run_started(&mut self, listener: std::sync::Arc<dyn Fn(&str) + Send + Sync>) {
         self.run_started = Some(listener);
@@ -2763,5 +2787,130 @@ mod tests {
         assert!(cwd.contains(&session.id), "the per-conversation dir: {cwd}");
 
         let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    /// Blocks on "block" until the shared cancel flag flips; every other prompt
+    /// answers immediately. Used to hold one turn open while another session
+    /// uses a forked service on its own SQLite connection.
+    struct Gated {
+        entered: std::sync::mpsc::Sender<String>,
+    }
+
+    impl SessionAdapter for Gated {
+        fn id(&self) -> &str {
+            "pi"
+        }
+
+        fn capabilities(&self) -> SessionCapabilities {
+            SessionCapabilities::full()
+        }
+
+        fn open(&self, _context: &SessionContext, spec: &SessionSpec) -> Result<OpenedSession> {
+            Ok(OpenedSession {
+                runtime_id: spec.runtime_id.clone(),
+                native_id: "gated-native".into(),
+                model: spec.model.clone(),
+                cwd: spec.cwd.clone(),
+                allow_tools: spec.allow_tools,
+                tools: spec.tools.clone(),
+                ..Default::default()
+            })
+        }
+
+        fn send(
+            &self,
+            _context: &SessionContext,
+            _opened: &OpenedSession,
+            prompt: &str,
+            cancel: &Cancel,
+            sink: &mut dyn FnMut(AdapterEvent),
+        ) -> Result<RunOutcome> {
+            if prompt == "block" {
+                let _ = self.entered.send(prompt.to_string());
+                while !cancel.is_cancelled() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                sink(AdapterEvent::text_delta("partial"));
+                return Ok(RunOutcome::aborted("partial"));
+            }
+            Ok(RunOutcome::completed(&format!("echo:{prompt}"), None))
+        }
+    }
+
+    #[test]
+    fn a_blocked_turn_does_not_block_another_session_and_shares_its_cancel_handle() {
+        let root = std::env::temp_dir().join(format!(
+            "anvil-session-concurrent-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("scratch dir");
+        let db = root.join("sessions.sqlite");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let mut registry = Registry::new();
+        registry
+            .register(std::sync::Arc::new(Gated { entered: entered_tx }))
+            .expect("register");
+        let mut base = SessionService::new(
+            Store::open(&db).expect("store"),
+            registry,
+            SessionContext {
+                state_dir: root.join("state"),
+                run_timeout: Some(std::time::Duration::from_secs(5)),
+            },
+        );
+        let session_a = base.open(&spec()).expect("open a");
+        let session_b = base.open(&spec()).expect("open b");
+
+        // A turn runs on a fork with its own connection and blocks in the
+        // adapter; the base service must stay free for other sessions.
+        let mut turn = base.fork_with_store(Store::open(&db).expect("turn store"));
+        let a_id = session_a.id.clone();
+        let handle = std::thread::spawn(move || turn.send(&a_id, "block"));
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("turn A reached the adapter");
+
+        let outcome_b = base.send(&session_b.id, "hello b").expect("send b");
+        assert_eq!(outcome_b.run.status, RunStatus::Completed);
+        assert_eq!(
+            outcome_b.message.expect("assistant message").text,
+            "echo:hello b"
+        );
+
+        // Abort goes through the shared Cancels handle, not the fork.
+        assert!(base.abort(&session_a.id).expect("abort"));
+        let result_a = handle.join().expect("join A").expect("send a");
+        assert_eq!(result_a.run.status, RunStatus::Aborted);
+        assert_eq!(
+            result_a.message.as_ref().map(|message| message.text.as_str()),
+            Some("partial")
+        );
+
+        // A fresh connection sees both turns fully committed.
+        let check = Store::open(&db).expect("check store");
+        let messages_b = check.messages(&session_b.id).expect("messages b");
+        assert_eq!(messages_b.len(), 2);
+        assert_eq!(messages_b[1].text, "echo:hello b");
+        let messages_a = check.messages(&session_a.id).expect("messages a");
+        assert_eq!(
+            messages_a.last().expect("assistant").text,
+            "partial"
+        );
+        let runs_a = check.runs(&session_a.id).expect("runs a");
+        assert_eq!(runs_a.len(), 1);
+        assert_eq!(runs_a[0].status, RunStatus::Aborted);
+        let events_a = check.events(&session_a.id).expect("events a");
+        let seqs: Vec<i64> = events_a.iter().map(|event| event.seq).collect();
+        let mut sorted = seqs.clone();
+        sorted.sort_unstable();
+        assert_eq!(seqs, sorted, "event seq must stay contiguous");
+        assert_eq!(
+            events_a.last().expect("terminal event").kind,
+            EventKind::Aborted
+        );
+        drop(check);
+        drop(base);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
