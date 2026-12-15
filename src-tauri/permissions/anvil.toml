@@ -564,6 +564,16 @@ description = "Allows reading what the meeting feature can do on this platform."
 commands.allow = ["meeting_capabilities"]
 
 [[permission]]
+identifier = "allow-meeting-permission"
+description = "Allows reading whether the microphone may be used, and asking the system once."
+commands.allow = ["meeting_permission", "meeting_request_permission"]
+
+[[permission]]
+identifier = "allow-meeting-open-privacy-settings"
+description = "Allows opening the system pane where microphone access is granted (macOS only)."
+commands.allow = ["meeting_open_privacy_settings"]
+
+[[permission]]
 identifier = "allow-meeting-devices"
 description = "Allows listing the active audio input and output endpoints."
 commands.allow = ["meeting_devices"]

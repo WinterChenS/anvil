@@ -121,6 +121,8 @@
     "allow-pi-import-plan",
     "allow-pi-import-run",
     "allow-meeting-capabilities",
+    "allow-meeting-permission",
+    "allow-meeting-open-privacy-settings",
     "allow-meeting-devices",
     "allow-meeting-list",
     "allow-meeting-detail",

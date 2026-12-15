@@ -175,6 +175,9 @@ pub const APP_COMMANDS: &[&str] = &[
     // Meetings (MT-02, MT-03). Recording, local transcription and playback all
     // resolve their paths and devices in the host; the page sends ids only.
     "meeting_capabilities",
+    "meeting_permission",
+    "meeting_request_permission",
+    "meeting_open_privacy_settings",
     "meeting_devices",
     "meeting_list",
     "meeting_detail",
