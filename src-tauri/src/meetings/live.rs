@@ -146,6 +146,17 @@ impl Live {
     }
 }
 
+/// The stable code at the front of an engine message (`vad_unavailable: ...`).
+///
+/// The page translates codes into sentences; anything after the colon is detail
+/// for the log, not for the panel.
+fn engine_code(message: &str) -> &str {
+    message
+        .split_once(':')
+        .map_or(message, |(code, _)| code)
+        .trim()
+}
+
 /// A live pass running alongside one recording.
 pub struct Pass {
     live: Arc<Live>,
@@ -242,10 +253,14 @@ fn run(
     let mut segmenter = match silero::Segmenter::new(silero::Purpose::Live) {
         Ok(segmenter) => segmenter,
         Err(error) => {
+            // The page reads `view.error` as a stable code (that is what it
+            // translates), so the code goes there and the detail goes to the
+            // log. Before this, the thread simply died and the panel waited on
+            // a live view nothing would ever update.
             crate::log::error(format!(
                 "meetings: the live transcript cannot start: it needs the voice-activity model ({error})"
             ));
-            live.fail(&error);
+            live.fail(engine_code(&error));
             return;
         }
     };
@@ -293,7 +308,7 @@ fn run(
             Ok(utterances) => utterances,
             Err(error) => {
                 crate::log::error(format!("meetings: the live transcript stopped: {error}"));
-                live.fail(&error);
+                live.fail(engine_code(&error));
                 break;
             }
         };

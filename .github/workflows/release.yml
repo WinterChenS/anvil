@@ -176,31 +176,26 @@ jobs:
             "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q8_0.bin" \
             "49c8fb02b65e6049d5fa6c04f81f53b867b5ec9540406812c643f177317f779f" 264464607
 
-      - name: Stage the Windows ONNX Runtime
-        if: matrix.platform == 'windows-latest'
+      # The VAD loads its Silero model through ONNX Runtime, and on macOS a
+      # missing copy is not a soft failure: `ort` panics the thread that asks
+      # for it, so both transcription passes died before their first decode and
+      # the page waited on a job row nothing would ever update. Windows already
+      # shipped the DLL; macOS gets the dylib (`tauri.macos.conf.json` maps it
+      # into the bundle, `entitlements.plist` lets the hardened runtime load it).
+      # macOS x64 and arm64 are built on the same runner, so the target decides
+      # which dylib is staged, not `uname -m`.
+      - name: Stage the bundled ONNX Runtime
         shell: bash
+        env:
+          ANVIL_ORT_ARCH: ${{ startsWith(matrix.args, '--target x86_64') && 'x86_64' || 'arm64' }}
         run: |
           set -euo pipefail
-          mkdir -p vendor/onnxruntime/lib
-          curl -fsSL --retry 5 --retry-delay 3 -o onnxruntime.zip \
-            "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-win-x64-1.22.0.zip"
-          7z x -y -oonnxruntime-unpack onnxruntime.zip \
-            "onnxruntime-win-x64-1.22.0/lib/onnxruntime.dll" >/dev/null
-          cp onnxruntime-unpack/onnxruntime-win-x64-1.22.0/lib/onnxruntime.dll \
-            vendor/onnxruntime/lib/onnxruntime.dll
-          rm -rf onnxruntime-unpack onnxruntime.zip
-          node -e "
-            const crypto = require('crypto');
-            const fs = require('fs');
-            const file = 'vendor/onnxruntime/lib/onnxruntime.dll';
-            const data = fs.readFileSync(file);
-            if (data.length !== 12418080) { console.error(file + ': size mismatch'); process.exit(1); }
-            const hash = crypto.createHash('sha256').update(data).digest('hex');
-            if (hash !== '579b636403983254346a5c1d80bd28f1519cd1e284cd204f8d4ff41f8d711559') {
-              console.error(file + ': sha256 mismatch ' + hash);
-              process.exit(1);
-            }
-          "
+          if [ "${{ matrix.platform }}" != "windows-latest" ] && \
+             [ "${{ matrix.platform }}" != "macos-latest" ]; then
+            echo "no ONNX Runtime is bundled for ${{ matrix.name }}"
+            exit 0
+          fi
+          scripts/stage-onnxruntime.sh
 
       - name: Build platform installers
         uses: tauri-apps/tauri-action@v1
@@ -267,6 +262,23 @@ jobs:
             exit 1
           fi
           codesign --verify --deep --strict --verbose=2 "$app"
+          # The VAD runtime is a resource, not a framework: prove it travelled
+          # with the bundle and that the signature carries the entitlement that
+          # lets the hardened runtime load it. Either one missing is a build
+          # that installs fine and cannot transcribe.
+          test -f "$app/Contents/Resources/libonnxruntime.dylib" || {
+            echo "::error::$app has no libonnxruntime.dylib; the live transcript cannot start"
+            exit 1
+          }
+          codesign -d --entitlements - "$app" 2>&1 | grep -q 'disable-library-validation' || {
+            echo "::error::$app is not entitled to load its ONNX Runtime"
+            exit 1
+          }
+          /usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' \
+            "$app/Contents/Info.plist" >/dev/null || {
+            echo "::error::$app has no microphone usage description; macOS records silence"
+            exit 1
+          }
 
   release:
     name: Publish release

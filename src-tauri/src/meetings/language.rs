@@ -130,6 +130,8 @@ pub fn system_locale() -> String {
     }
     #[cfg(not(windows))]
     {
+        // A dev run from a shell can say what it wants with the usual variables;
+        // an installed app is not started from a shell at all.
         for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
             if let Ok(value) = std::env::var(key)
                 && !value.trim().is_empty()
@@ -138,7 +140,33 @@ pub fn system_locale() -> String {
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(locale) = macos_locale() {
+            return locale;
+        }
+    }
     String::new()
+}
+
+/// macOS: read the user's locale from `NSLocale`.
+///
+/// Finder hands a `.app` none of the shell's `LANG` variables, so the
+/// environment lookup above answers nothing on the machine the installer is for:
+/// Settings showed an empty "system" language and every meeting was transcribed
+/// as `auto`. This is the same gap `system_theme::system_dark` had.
+///
+/// `currentLocale.localeIdentifier` reports `zh_Hans_CN` — underscores, which
+/// both `language_of_locale` and `script_of_locale` split on.
+#[cfg(target_os = "macos")]
+fn macos_locale() -> Option<String> {
+    use objc2::rc::autoreleasepool;
+    use objc2_foundation::NSLocale;
+
+    autoreleasepool(|_| {
+        let identifier = NSLocale::currentLocale().localeIdentifier().to_string();
+        (!identifier.trim().is_empty()).then_some(identifier)
+    })
 }
 
 /// The language this machine is in, already reduced to an engine answer.

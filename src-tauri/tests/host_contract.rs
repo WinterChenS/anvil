@@ -57,12 +57,19 @@ struct TestDir {
 impl TestDir {
     fn new(tag: &str) -> Self {
         let base = std::env::temp_dir();
-        assert_eq!(
-            volume_of(&base),
-            "D:",
-            "test TEMP {} is not on D:; load scripts/env-rs.ps1",
-            base.display()
-        );
+        // "Everything a Windows run writes goes to D:" is a house rule for this
+        // repository's Windows hosts (AGENTS.md), not a property of the code:
+        // other platforms have no second volume, and asserting it there made the
+        // whole contract suite unrunnable on the macOS build this branch exists
+        // for.
+        if cfg!(windows) {
+            assert_eq!(
+                volume_of(&base),
+                "D:",
+                "test TEMP {} is not on D:; load scripts/env-rs.ps1",
+                base.display()
+            );
+        }
         let unique = UNIQUE.fetch_add(1, Ordering::SeqCst);
         let path = base.join(format!("anvil-rs02-{tag}-{}-{unique}", std::process::id()));
         fs::create_dir_all(&path).expect("create fixture");
@@ -533,6 +540,9 @@ fn preflight_accepts_a_writable_directory_on_any_volume() {
     let _ = fs::remove_dir_all(&target);
 }
 
+/// NTFS junctions have no macOS or Linux equivalent, and the `mklink` call this
+/// drives only exists on Windows.
+#[cfg(windows)]
 #[test]
 fn preflight_resolves_a_junction_to_its_real_target() {
     let mut fixture = EnvFixture::new("preflight-junction");
@@ -562,6 +572,10 @@ fn preflight_resolves_a_junction_to_its_real_target() {
     let _ = fs::remove_dir_all(&target);
 }
 
+/// The D:-only data directory is a rule for this repository's Windows hosts
+/// (AGENTS.md), not behaviour of the code: on macOS the same assertion would be
+/// asking for a volume that does not exist.
+#[cfg(windows)]
 #[test]
 fn preflight_creates_missing_data_webview_and_log_directories_on_d() {
     let fixture = EnvFixture::new("preflight-ok");
@@ -815,6 +829,7 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-set-preferences",
             "allow-log-event",
             "allow-open-external",
+            "allow-read-image-preview",
             "allow-catalog-snapshot",
             "allow-catalog-refresh",
             "allow-catalog-sync",
@@ -849,6 +864,7 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-browser-close",
             "allow-browser-status",
             "allow-browser-action",
+            "allow-browser-scroll",
             "allow-session-pin",
             "allow-session-archive",
             "allow-session-delete",
@@ -888,6 +904,8 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-pi-provider-set-key",
             "allow-pi-provider-logout",
             "allow-pi-provider-models-fetch",
+            "allow-pi-provider-models",
+            "allow-pi-provider-models-import",
             "allow-pi-provider-custom-save",
             "allow-pi-provider-model-limits",
             "allow-pi-provider-custom-remove",
@@ -1006,6 +1024,49 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
         permissions_file.contains("\"allow-catalog-snapshot\"")
             && permissions_file.contains("\"allow-catalog-probe-mcp\""),
         "default permission set must list every host command"
+    );
+}
+
+/// Every command the app registers must be listed in [`anvil::APP_COMMANDS`].
+///
+/// That list is what the capability test walks, so a command that is registered
+/// and callable but missing from it gets no `allow-*` permission at all, and the
+/// webview's call fails at runtime with "Command ... not allowed by ACL".
+/// Nothing else notices: the command compiles, the page's unit tests mock the
+/// host, and the capability test only checks the entries the list already has.
+/// That is exactly how `pi_provider_models` (and its import step) shipped
+/// unreachable instead of failing a test.
+#[test]
+fn every_registered_command_is_listed_in_the_acl_table() {
+    let desktop = fs::read_to_string(manifest_dir().join("src/desktop.rs")).expect("read desktop");
+    let start = desktop
+        .find("generate_handler![")
+        .expect("the invoke_handler list")
+        + "generate_handler![".len();
+    let end = start + desktop[start..].find(']').expect("the end of the handler list");
+    let registered: Vec<&str> = desktop[start..end]
+        .lines()
+        .filter_map(|line| line.trim().strip_suffix(','))
+        .filter(|line| !line.is_empty())
+        .map(|line| line.rsplit("::").next().expect("a command path"))
+        .collect();
+    assert!(
+        registered.len() > 100,
+        "parsed only {} handlers; the list moved or changed shape",
+        registered.len()
+    );
+
+    // The pane's reply is granted by its own capability, deliberately not by the
+    // app's: the pane's webview renders arbitrary external pages.
+    const PANE_ONLY: &[&str] = &["browser_page_reply"];
+
+    let missing: Vec<&&str> = registered
+        .iter()
+        .filter(|command| !PANE_ONLY.contains(command) && !anvil::APP_COMMANDS.contains(command))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "registered but not in APP_COMMANDS (so no ACL permission exists): {missing:?}"
     );
 }
 

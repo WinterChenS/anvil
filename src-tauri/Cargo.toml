@@ -100,3 +100,9 @@ zhconv = "0.4"
 objc2 = "0.6"
 # `NSUserDefaults` for the macOS app theme (`system_theme::system_dark`).
 objc2-foundation = "0.3"
+# The microphone permission prompt is asynchronous: `AVCaptureDevice` answers
+# through a block (`meetings::permission`).
+block2 = "0.6"
+# `_exit` for the quit path: the ONNX Runtime's C++ teardown aborts the process
+# (see `src/main.rs`).
+libc = "0.2"

@@ -2981,6 +2981,9 @@ const meetingsZh = {
   'meetings.error.canceled': '操作已取消。',
   'meetings.error.notFound': '找不到这个会议。',
   'meetings.error.busy': '这个会议正在使用中。',
+  'meetings.error.internal': '转写引擎异常退出，请重试；如果反复失败请查看日志。',
+  'meetings.error.vad': '本地语音检测组件未能加载，本次无法转写。',
+  'meetings.error.vadFailed': '实时转写中断了，可以重试；整段转写不受影响。',
 }
 
 const meetingsEn: Record<keyof typeof meetingsZh, string> = {
@@ -3157,6 +3160,9 @@ const meetingsEn: Record<keyof typeof meetingsZh, string> = {
   'meetings.error.canceled': 'Cancelled.',
   'meetings.error.notFound': 'That meeting does not exist.',
   'meetings.error.busy': 'That meeting is in use.',
+  'meetings.error.internal': 'The transcription engine stopped unexpectedly; try again and check the log if it repeats.',
+  'meetings.error.vad': 'The local voice-activity runtime could not be loaded, so this pass cannot run.',
+  'meetings.error.vadFailed': 'The live transcript stopped; try again — the full transcript is unaffected.',
 }
 
 const libraryZh = {

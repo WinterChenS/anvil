@@ -57,7 +57,13 @@ pub fn capabilities() -> Capabilities {
         // build entry and report the mode as unavailable.
         can_capture_system: cfg!(windows),
         can_capture_microphone: true,
-        can_transcribe: cfg!(windows),
+        // The engine is the same on every target, and what made macOS different
+        // was never the decoder: the build did not carry the voice-activity
+        // runtime, so both passes died before the first decode. Now that the
+        // runtime ships with the app and its absence is a reported error, the
+        // two platforms Anvil is built for both transcribe. Linux is untested
+        // and stays out rather than claiming something nobody ran.
+        can_transcribe: cfg!(any(windows, target_os = "macos")),
     }
 }
 

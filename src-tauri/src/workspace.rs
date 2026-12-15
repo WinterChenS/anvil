@@ -720,12 +720,14 @@ mod tests {
     fn several_selected_files_are_joined_to_their_directory() {
         let parsed =
             parse_multi_selection(&buffer(&[r"C:\proj\src", "main.rs", "lib.rs"])).unwrap();
+        // The dialog hands back a directory and bare names, and joining them is
+        // `Path::join`, so the separator is the host's: this asserts the joining
+        // happened at all, which is what the buffer format is easy to get wrong
+        // about, without pinning a Windows separator into a macOS test.
+        let in_src = |name: &str| format!(r"C:\proj\src{}{name}", std::path::MAIN_SEPARATOR);
         assert_eq!(
             parsed,
-            Some(vec![
-                r"C:\proj\src\main.rs".to_string(),
-                r"C:\proj\src\lib.rs".to_string()
-            ])
+            Some(vec![in_src("main.rs"), in_src("lib.rs")])
         );
     }
 

@@ -113,6 +113,11 @@ impl Recorder {
         input_device: &str,
         output_device: &str,
     ) -> Result<Self> {
+        // Ask the system before anything is created: on macOS an input the app
+        // may not use still opens and still delivers audio — of zeros. Checking
+        // here is the difference between a prompt at the moment the user pressed
+        // record and a ten-minute recording that turns out to be silence.
+        super::permission::ensure_microphone()?;
         layout.ensure_item(meeting_id)?;
         let partial = layout.partial_audio(meeting_id)?;
         let sink = WavSink::create(&partial, 2, RECORD_RATE)?;
@@ -151,6 +156,7 @@ impl Recorder {
         };
         // The microphone is the one track every mode has. If it fails, nothing
         // can be recorded and the page gets the device error.
+        //
         let mic = capture::start(
             "input",
             input_device,

@@ -59,3 +59,8 @@ vendor/models/
 
 # Staged for packaging: ONNX Runtime for the VAD.
 vendor/onnxruntime/
+
+# `.cargo/config.toml` pins the target directory to D:/anvil-target for the
+# Windows machine the house rule names. Off Windows that path is relative, so a
+# macOS or Linux build drops a literal `D:` directory in the working tree.
+/D:/

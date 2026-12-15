@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!--
+    ONNX Runtime ships as a shared library beside the app and is loaded with
+    dlopen at run time (src-tauri/src/desktop.rs resolves it, `ort` calls into
+    it). The macOS hardened runtime refuses to map a library that is not signed
+    by the same team as the process, and this build is ad-hoc signed, so without
+    this entitlement the loader reports
+
+      code signature ... not valid for use in process:
+      mapping process and mapped file (non-platform) have different Team IDs
+
+    and the voice-activity model cannot start — which is exactly what silenced
+    live transcription on macOS. Reproduced and re-verified with a signed
+    test binary before this file was added.
+  -->
+  <key>com.apple.security.cs.disable-library-validation</key>
+  <true/>
+</dict>
+</plist>

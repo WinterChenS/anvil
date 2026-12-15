@@ -31,6 +31,7 @@ pub mod model;
 pub mod notes;
 pub mod mute;
 pub mod overlay;
+pub mod permission;
 pub mod playback;
 pub mod recording;
 pub mod service;

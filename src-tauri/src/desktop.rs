@@ -271,16 +271,32 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let exe_dir = std::env::current_exe()
                 .ok()
                 .and_then(|exe| exe.parent().map(Path::to_path_buf));
-            if let Some(dll) = resolve_onnxruntime_dll(resource_dir.as_deref(), exe_dir.as_deref()) {
-                if let Err(error) = ort::init_from(dll.to_string_lossy().into_owned())
-                    .with_telemetry(false)
-                    .commit()
-                {
-                    crate::log::error(format!(
-                        "meetings: the voice-activity runtime could not be loaded from {}: {error}",
-                        dll.display()
-                    ));
+            match resolve_onnxruntime(resource_dir.as_deref(), exe_dir.as_deref()) {
+                Some(runtime) => {
+                    // `init_from` is the only load that reports an error instead
+                    // of panicking: every other entry point in `ort` aborts the
+                    // caller when the library is missing, and the callers here
+                    // are the live and batch transcription threads.
+                    if let Err(error) = ort::init_from(runtime.to_string_lossy().into_owned())
+                        .with_telemetry(false)
+                        .commit()
+                    {
+                        crate::log::error(format!(
+                            "meetings: the voice-activity runtime could not be loaded from {}: {error}",
+                            runtime.display()
+                        ));
+                    }
                 }
+                None => crate::log::error(format!(
+                    "meetings: no voice-activity runtime ({}) in {} or {}; the live transcript will report itself unavailable",
+                    ONNXRUNTIME_FILE,
+                    resource_dir
+                        .as_ref()
+                        .map_or_else(|| "<resource dir unavailable>".to_string(), |dir| dir.display().to_string()),
+                    exe_dir
+                        .as_ref()
+                        .map_or_else(|| "<exe dir unavailable>".to_string(), |dir| dir.display().to_string()),
+                )),
             }
             let bundled_model = resolve_bundled_model(resource_dir.as_deref(), exe_dir.as_deref());
             match &bundled_model {
@@ -476,21 +492,30 @@ fn resolve_bundled_model(resource_dir: Option<&Path>, exe_dir: Option<&Path>) ->
         .find(|path| path.exists())
 }
 
-/// Locate `onnxruntime.dll`. On Windows it lives under the resource dir
-/// (install directory) or beside the executable; non-Windows keeps the old
-/// beside-the-executable lookup only.
-fn resolve_onnxruntime_dll(
-    resource_dir: Option<&Path>,
-    exe_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    let resource_candidate = if cfg!(windows) {
-        resource_dir.map(|dir| dir.join("onnxruntime.dll"))
-    } else {
-        None
-    };
+/// The file name ONNX Runtime ships under on this platform.
+#[cfg(windows)]
+const ONNXRUNTIME_FILE: &str = "onnxruntime.dll";
+#[cfg(target_os = "macos")]
+const ONNXRUNTIME_FILE: &str = "libonnxruntime.dylib";
+#[cfg(all(unix, not(target_os = "macos")))]
+const ONNXRUNTIME_FILE: &str = "libonnxruntime.so";
+
+/// Locate the ONNX Runtime shared library.
+///
+/// The loader is told this path explicitly, which is what keeps a missing copy
+/// a logged error instead of a panic. Windows keeps it beside the executable and
+/// under the resource dir (install directory); on macOS the installer puts it in
+/// `Anvil.app/Contents/Resources`, and a hand-built or Homebrew copy can sit in
+/// `Contents/Frameworks` or next to the binary.
+fn resolve_onnxruntime(resource_dir: Option<&Path>, exe_dir: Option<&Path>) -> Option<PathBuf> {
+    let resource_candidate = resource_dir.map(|dir| dir.join(ONNXRUNTIME_FILE));
+    let frameworks = exe_dir
+        .and_then(Path::parent)
+        .map(|contents| contents.join("Frameworks").join(ONNXRUNTIME_FILE));
     resource_candidate
         .into_iter()
-        .chain(exe_dir.map(|dir| dir.join("onnxruntime.dll")))
+        .chain(exe_dir.map(|dir| dir.join(ONNXRUNTIME_FILE)))
+        .chain(frameworks)
         .find(|path| path.exists())
 }
 

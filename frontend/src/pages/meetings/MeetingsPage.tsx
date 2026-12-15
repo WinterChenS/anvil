@@ -47,6 +47,9 @@ const ERROR_KEYS: Record<string, MessageKey> = {
   meeting_not_found: 'meetings.error.notFound',
   invalid_id: 'meetings.error.notFound',
   meeting_busy: 'meetings.error.busy',
+  internal: 'meetings.error.internal',
+  vad_unavailable: 'meetings.error.vad',
+  vad_failed: 'meetings.error.vadFailed',
 }
 
 /** The full sentence for a state, used as the badge's `title`. */

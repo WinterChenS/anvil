@@ -127,8 +127,9 @@ fn finish(
     }
 }
 
-/// Run to a terminal state. Never returns an error: every failure is recorded on
-/// the job, because the page reads the row rather than a dead thread.
+/// Run to a terminal state. Never returns an error, and never leaves the row in
+/// `running`: every failure — including a panic — is recorded on the job,
+/// because the page reads the row rather than a dead thread.
 pub fn run(ctx: JobContext) {
     let mut store = match Store::open(&ctx.db) {
         Ok(store) => store,
@@ -155,10 +156,32 @@ pub fn run(ctx: JobContext) {
         0,
     );
 
+    // The engine is native code with an FFI boundary (whisper.cpp, the ONNX
+    // runtime in the VAD). A panic there has no `Result` to write: unwinding
+    // past this thread used to leave the row `running`, and the page polls that
+    // row, so the transcript sat on "loading" until the app was restarted —
+    // which is what a missing runtime library looked like on macOS. Everything
+    // below publishes through `finish`, so a caught panic lands in the same
+    // place a failed decode does.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        execute(&mut store, &ctx);
+    }));
+    if outcome.is_err() {
+        crate::log::error(format!(
+            "meetings: the transcription of {} ended in a panic; recording {} so the page can offer a retry",
+            ctx.meeting_id,
+            JOB_FAILED
+        ));
+        finish(&mut store, &ctx, JOB_FAILED, -1, codes::INTERNAL, 0);
+    }
+}
+
+/// The pass itself: verify the weights, run the engine, publish or report.
+fn execute(store: &mut Store, ctx: &JobContext) {
     // Verify before loading: a truncated or replaced file must fail with a code
     // the page can translate, not with a decoder that reads past the end.
     if let Err(error) = ctx.models.verify() {
-        finish(&mut store, &ctx, JOB_FAILED, -1, error.code(), 0);
+        finish(store, ctx, JOB_FAILED, -1, error.code(), 0);
         return;
     }
 
@@ -199,7 +222,7 @@ pub fn run(ctx: JobContext) {
             } else {
                 JOB_FAILED
             };
-            finish(&mut store, &ctx, status, -1, error.code(), 0);
+            finish(store, ctx, status, -1, error.code(), 0);
             return;
         }
     };
@@ -207,7 +230,7 @@ pub fn run(ctx: JobContext) {
     // A cancel that landed between the last segment and this point still means
     // the user asked for no transcript.
     if ctx.cancel.load(Ordering::Relaxed) {
-        finish(&mut store, &ctx, JOB_CANCELED, -1, codes::CANCELED, 0);
+        finish(store, ctx, JOB_CANCELED, -1, codes::CANCELED, 0);
         return;
     }
 
@@ -222,7 +245,7 @@ pub fn run(ctx: JobContext) {
     );
     match published {
         Ok(header) => {
-            finish(&mut store, &ctx, JOB_SUCCEEDED, 100, "", header.version);
+            finish(store, ctx, JOB_SUCCEEDED, 100, "", header.version);
         }
         Err(error) => {
             crate::log::error(format!(
@@ -231,7 +254,7 @@ pub fn run(ctx: JobContext) {
                 error.code(),
                 error
             ));
-            finish(&mut store, &ctx, JOB_FAILED, -1, error.code(), 0);
+            finish(store, ctx, JOB_FAILED, -1, error.code(), 0);
         }
     }
 }
