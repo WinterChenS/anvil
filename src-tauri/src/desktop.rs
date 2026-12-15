@@ -475,6 +475,32 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 // Workers are children of this process, not of pi: nothing else
                 // would stop them once the window is gone.
                 crate::workers::shutdown();
+                // Quitting used to abort on macOS with
+                // "Anvil quit unexpectedly". The crash report
+                // (~/Library/Logs/DiagnosticReports/anvil-*.ips) is SIGABRT on
+                // the main thread, `exit → __cxa_finalize_ranges →
+                // std::terminate → _objc_terminate`, and stderr says
+                // "libc++abi: terminating due to uncaught exception of type
+                // std::__1::system_error: mutex lock failed: Invalid argument".
+                // The throw comes from a C++ static destructor that runs while
+                // `exit()` finalizes the dynamically loaded ONNX Runtime: the
+                // same app with `libonnxruntime.dylib` removed quits with status
+                // 0 and clean stderr, and the same binary without this block
+                // reproduces the abort (A/B in docs/tasks/2026-12-15-fix-batch.md).
+                // `_exit` ends the process without unwinding the C++ runtime, so
+                // those destructors never get the chance to throw. Safe here:
+                // every resource this host owns was stopped above, the log
+                // writes line by line, SQLite commits in its own WAL, and the
+                // rest (fds, sockets, child processes, the ONNX session pool) is
+                // reclaimed by the OS. Only `Exit` takes this path; a close
+                // during a recording still goes through `ExitRequested` first.
+                //
+                // SAFETY: `_exit` takes an integer, touches no Rust state, and
+                // never returns. Nothing here can be corrupted by it.
+                #[cfg(target_os = "macos")]
+                unsafe {
+                    libc::_exit(0);
+                }
             }
         });
 
