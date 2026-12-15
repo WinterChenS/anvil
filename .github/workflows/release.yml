@@ -112,7 +112,8 @@ jobs:
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev build-essential curl wget file \
             libxdo-dev libssl-dev libayatana-appindicator3-dev \
-            librsvg2-dev patchelf xdg-utils
+            librsvg2-dev patchelf xdg-utils \
+            libasound2-dev libclang-dev clang cmake pkg-config
 
       - name: Install frontend dependencies
         working-directory: frontend
@@ -140,6 +141,66 @@ jobs:
           # Re-read what was just written: the release publishes this tree, and
           # a tree that fails its own manifest check must not reach an installer.
           "$bin" bundle-pi --target=${{ matrix.pi_target }} --check-only
+
+      # Meetings ships its Whisper weights inside the installer, and on
+      # Windows the ONNX Runtime DLL the VAD loads. Both are pinned binaries
+      # kept out of git; stage them here with the hashes the app checks, so a
+      # release is reproducible from the workflow instead of from one machine.
+      - name: Stage the bundled Whisper weights
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p vendor/models
+          fetch_model() {
+            local file="$1" url="$2" sha="$3" bytes="$4"
+            curl -fsSL --retry 5 --retry-delay 3 -o "vendor/models/$file" "$url"
+            node -e "
+              const crypto = require('crypto');
+              const fs = require('fs');
+              const [file, expected, size] = process.argv.slice(1);
+              if (fs.statSync(file).size !== Number(size)) {
+                console.error(file + ': size mismatch');
+                process.exit(1);
+              }
+              const hash = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+              if (hash !== expected) {
+                console.error(file + ': sha256 mismatch ' + hash);
+                process.exit(1);
+              }
+            " "vendor/models/$file" "$sha" "$bytes"
+          }
+          fetch_model ggml-base-q5_1.bin \
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin" \
+            "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898" 59707625
+          fetch_model ggml-small-q8_0.bin \
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q8_0.bin" \
+            "49c8fb02b65e6049d5fa6c04f81f53b867b5ec9540406812c643f177317f779f" 264464607
+
+      - name: Stage the Windows ONNX Runtime
+        if: matrix.platform == 'windows-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p vendor/onnxruntime/lib
+          curl -fsSL --retry 5 --retry-delay 3 -o onnxruntime.zip \
+            "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-win-x64-1.22.0.zip"
+          7z x -y -oonnxruntime-unpack onnxruntime.zip \
+            "onnxruntime-win-x64-1.22.0/lib/onnxruntime.dll" >/dev/null
+          cp onnxruntime-unpack/onnxruntime-win-x64-1.22.0/lib/onnxruntime.dll \
+            vendor/onnxruntime/lib/onnxruntime.dll
+          rm -rf onnxruntime-unpack onnxruntime.zip
+          node -e "
+            const crypto = require('crypto');
+            const fs = require('fs');
+            const file = 'vendor/onnxruntime/lib/onnxruntime.dll';
+            const data = fs.readFileSync(file);
+            if (data.length !== 12418080) { console.error(file + ': size mismatch'); process.exit(1); }
+            const hash = crypto.createHash('sha256').update(data).digest('hex');
+            if (hash !== '579b636403983254346a5c1d80bd28f1519cd1e284cd204f8d4ff41f8d711559') {
+              console.error(file + ': sha256 mismatch ' + hash);
+              process.exit(1);
+            }
+          "
 
       - name: Build platform installers
         uses: tauri-apps/tauri-action@v1
