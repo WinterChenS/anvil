@@ -100,6 +100,13 @@ const HistoryContext = createContext<ChatHistory | null>(null)
 const HISTORY_LIMIT = 50
 
 /**
+ * A send sets the hint just before the host writes the ledger row to
+ * `running`. The read issued right after the hint can therefore still see the
+ * row idle; an idle answer only means the turn ended after this grace window.
+ */
+const RUNNING_HINT_GRACE_MS = 2500
+
+/**
  * The session the page was last showing.
  *
  * The chat page is one route among many: leaving it unmounts the conversation,
@@ -134,7 +141,7 @@ export function ChatHistoryProvider({ children }: { children: ReactNode }) {
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   const [projects, setProjects] = useState<ProjectSummary[]>([])
   const [activeId, setActiveId] = useState<string | null>(() => readActive())
-  const [runningId, setRunningId] = useState<string | null>(null)
+  const [runningId, setRunningIdState] = useState<string | null>(null)
   const [newSeq, setNewSeq] = useState(0)
   const [switchSeq, setSwitchSeq] = useState(0)
   const [ready, setReady] = useState(false)
@@ -144,6 +151,20 @@ export function ChatHistoryProvider({ children }: { children: ReactNode }) {
   const [showArchived, setShowArchived] = useState(false)
   const mounted = useRef(true)
   const activeRef = useRef<string | null>(null)
+  const runningHint = useRef<{ id: string; setAt: number; sawRunning: boolean } | null>(null)
+
+  const setRunningId = useCallback((id: string | null) => {
+    if (!id) {
+      runningHint.current = null
+      setRunningIdState(null)
+      return
+    }
+    const hint = runningHint.current
+    if (!hint || hint.id !== id) {
+      runningHint.current = { id, setAt: Date.now(), sawRunning: false }
+    }
+    setRunningIdState(id)
+  }, [])
 
   useEffect(() => {
     mounted.current = true
@@ -210,6 +231,21 @@ export function ChatHistoryProvider({ children }: { children: ReactNode }) {
       ) {
         setActive(null)
       }
+      // The ledger owns the end of a turn. Clear the hint once the row for it
+      // is seen running and then idle, or once the grace window rules out a
+      // read that landed before `session_send` wrote the running status.
+      const hint = runningHint.current
+      if (hint) {
+        const row = page.sessions.find((session) => session.id === hint.id)
+        if (row?.status === 'running') {
+          hint.sawRunning = true
+        } else if (row || complete) {
+          if (hint.sawRunning || Date.now() - hint.setAt >= RUNNING_HINT_GRACE_MS) {
+            runningHint.current = null
+            setRunningIdState(null)
+          }
+        }
+      }
     } catch (cause) {
       if (mounted.current) setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -222,17 +258,36 @@ export function ChatHistoryProvider({ children }: { children: ReactNode }) {
   }, [refresh])
 
   // A turn in flight belongs to the ledger, not to the page that started it.
-  // Keep refreshing while any session is `running`, from whichever route the
-  // reader is on, so its sidebar spinner stays until the host actually ends
-  // the run — and disappears when it does. This used to live in ChatPage keyed
-  // on that page's `live.running`, so switching away stopped the polling and
-  // left a spinner that never cleared (or lost one that should still be there).
+  // Keep refreshing while any session is `running` or a hint is waiting for the
+  // ledger to catch up, from whichever route the reader is on, so a sidebar
+  // spinner stays until the host ends the run and clears while the reader is
+  // away. This used to live in ChatPage keyed on that page's `live.running`, so
+  // switching away stopped the polling and left a spinner that never cleared.
   const anyRunning = sessions.some((session) => session.status === 'running')
+  const hasHint = runningId !== null
   useEffect(() => {
-    if (sample || !anyRunning || !isTauriHost()) return
+    if (sample || !isTauriHost() || (!anyRunning && !hasHint)) return
     const timer = window.setInterval(() => void refresh(), 2000)
     return () => window.clearInterval(timer)
-  }, [sample, anyRunning, refresh])
+  }, [sample, anyRunning, hasHint, refresh])
+
+  // Ask the ledger straight away when a hint appears; the grace window keeps a
+  // premature idle read from dropping the spinner before `session_send` lands.
+  useEffect(() => {
+    if (sample || !isTauriHost() || !runningId) return
+    void refresh()
+  }, [sample, runningId, refresh])
+
+  // Once the grace window closes, read once more so an idle row clears the hint
+  // even though the regular poll's next tick is still ahead.
+  useEffect(() => {
+    if (sample || !isTauriHost() || !runningId) return
+    const hint = runningHint.current
+    if (!hint || hint.sawRunning) return
+    const remaining = hint.setAt + RUNNING_HINT_GRACE_MS - Date.now()
+    const timer = window.setTimeout(() => void refresh(), Math.max(0, remaining) + 20)
+    return () => window.clearTimeout(timer)
+  }, [sample, runningId, refresh])
 
   const startNew = useCallback(() => {
     setActive(null)

@@ -1286,6 +1286,7 @@ export default function ChatPage() {
   // while it runs so the row and its preview track the work.
   const refreshHistory = history.refresh
   const setRunningId = history.setRunningId
+  const runningId = history.runningId
   // `runningId` is only the instant hint between sending and the first ledger
   // read. The ledger's `status === running` owns the spinner for the rest of
   // the turn: it survives switching away and clears when the host ends the run.
@@ -1296,19 +1297,26 @@ export default function ChatPage() {
   useEffect(() => {
     if (sample) return
     if (live.running && currentId) {
-      hintedRun.current = currentId
-      setRunningId(currentId)
-    } else if (!live.running && hintedRun.current) {
-      // The live turn stopped belonging to this page's view: either it ended,
-      // or the reader left the conversation it belongs to. Either way the hint
-      // goes, and the ledger's own row status takes the spinner from here — so
-      // read the list now instead of waiting for a tick that may never come,
-      // because a list where nothing looks running stops ticking.
-      setRunningId(null)
+      // Only claim the hint when this view starts running this conversation;
+      // the provider may clear it when the ledger ends the turn, and re-hinting
+      // on every runningId change would fight that decision.
+      if (hintedRun.current !== currentId) {
+        hintedRun.current = currentId
+        setRunningId(currentId)
+      }
+      return
+    }
+    if (!live.running && (hintedRun.current || runningId)) {
+      // A hint outlives this mount in the provider, so returning here after a
+      // turn ended while the chat page was away finds a stale hint with no
+      // local ref of its own. The view is idle, so the hint goes and the ledger
+      // row status takes the spinner from here — read now, because a list where
+      // nothing looks running stops ticking.
       hintedRun.current = null
+      if (runningId) setRunningId(null)
       void refreshHistory()
     }
-  }, [sample, live.running, currentId, setRunningId, refreshHistory])
+  }, [sample, live.running, currentId, runningId, setRunningId, refreshHistory])
   useEffect(() => {
     if (sample || !live.running) return
     // One immediate read so the row and its preview track the new turn; the
