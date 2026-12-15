@@ -24,6 +24,9 @@ pub mod secrets;
 pub mod skills;
 pub mod store;
 
+#[cfg(test)]
+pub(crate) mod test_env;
+
 pub use error::{Error, Result};
 pub use model::*;
 pub use runtime::service::CatalogService;

@@ -711,12 +711,64 @@
 }
 
 .cat-limits-id {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   font-size: var(--text-xs);
   color: var(--fg-2);
   padding-bottom: var(--space-2);
+}
+
+.cat-limits-id .mono {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cat-limits-tags {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+/* A provider row carries many models; the cell shows a few and counts the rest. */
+.cat-provider-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  max-width: 100%;
+  margin-top: var(--space-1);
+}
+
+.cat-model-tag {
+  max-width: 15ch;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-xs);
+  background: var(--surface-2);
+  color: var(--fg-2);
+  font-size: 11px;
+  line-height: 1.6;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cat-model-tag.is-more,
+.cat-model-tag.is-accent {
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.cat-model-window {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .cat-form-stack label {
@@ -859,6 +911,13 @@
 .cat-model-picker-actions {
   display: flex;
   gap: var(--space-2);
+}
+
+/* A gateway answers with hundreds of aliases; eleven visible rows is a scroll
+   bar with extra steps. The dialog gets the room, the inline picker keeps the
+   old height so it still sits inside the form. */
+.cat-model-picker.is-dialog .cat-model-picker-list {
+  max-height: min(58vh, 540px);
 }
 
 .cat-model-picker-list {

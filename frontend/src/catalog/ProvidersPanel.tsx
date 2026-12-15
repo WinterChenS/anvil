@@ -49,6 +49,60 @@ interface LoginState {
   message: string | null
 }
 
+/**
+ * What a provider carries, compressed into the table cell.
+ *
+ * A gateway can answer with four hundred aliases, and the row used to print all
+ * of them on one line: the cell grew into a paragraph and pushed the actions out
+ * of sight. Three tags plus a count say the same thing, and the full list is
+ * still one hover away.
+ */
+function ProviderTags({ account }: { account: ProviderAccount }) {
+  const { t } = useI18n()
+  const models = account.models
+  const limits = account.modelLimits ?? []
+  if (models.length === 0 && limits.length === 0) return null
+  const shown = models.slice(0, 3)
+  const rest = models.length - shown.length
+  const title = [
+    models.length > 0 ? t('catalog.providers.customModelsList', { models: models.join(', ') }) : '',
+    limits.length > 0
+      ? t('catalog.providers.limitsTagTitle', {
+          models: limits
+            .map(
+              (limit) =>
+                `${limit.id} · ${limit.contextWindow ? formatTokens(limit.contextWindow) : '—'} / ${
+                  limit.maxTokens ? formatTokens(limit.maxTokens) : '—'
+                }`,
+            )
+            .join(', '),
+        })
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n')
+  return (
+    <span className="cat-provider-tags" title={title} data-testid={`provider-models-${account.id}`}>
+      {shown.map((id) => (
+        <span className="cat-model-tag mono" key={id}>
+          {id}
+        </span>
+      ))}
+      {rest > 0 && (
+        <span className="cat-model-tag is-more">{t('catalog.providers.modelsMore', { count: rest })}</span>
+      )}
+      {limits.length > 0 && (
+        <span
+          className="cat-model-tag is-accent"
+          data-testid={`provider-limits-badge-${account.id}`}
+        >
+          {t('catalog.providers.limitsTag', { count: limits.length })}
+        </span>
+      )}
+    </span>
+  )
+}
+
 export function providerInitial(account: ProviderAccount): string {
   const source = account.name.trim() || account.id
   return source.slice(0, 1).toUpperCase()
@@ -436,13 +490,7 @@ export function CatalogProvidersPanel({
                               })}
                             </span>
                           )}
-                          {custom && account.models.length > 0 && (
-                            <span className="cat-sub mono">
-                              {t('catalog.providers.customModelsList', {
-                                models: account.models.join(', '),
-                              })}
-                            </span>
-                          )}
+                          <ProviderTags account={account} />
                         </span>
                       </span>
                     </td>
@@ -536,11 +584,12 @@ export function CatalogProvidersPanel({
                           {t('catalog.providers.logout')}
                         </button>
                       )}
-                      {custom && (account.modelLimits ?? []).length > 0 && (
+                      {(custom || account.credential) && (
                         <button
                           type="button"
                           className="cat-btn"
                           data-testid={`provider-limits-${account.id}`}
+                          title={t('catalog.providers.limitsHint')}
                           onClick={() => setLimitsTarget(account)}
                         >
                           {t('catalog.providers.limits')}
@@ -865,6 +914,11 @@ function ProviderModelsDialog({
                           <span className="cat-sub mono">{model.id}</span>
                         )}
                       </span>
+                      {model.contextWindow ? (
+                        <small className="cat-model-window" title={t('catalog.providers.syncWindowHint')}>
+                          {formatTokens(model.contextWindow)}
+                        </small>
+                      ) : null}
                       {added && <small>{t('catalog.providers.modelsAlready')}</small>}
                     </label>
                   </li>
@@ -879,6 +933,13 @@ function ProviderModelsDialog({
                 added: list.models.filter((model) => known.has(model.id)).length,
               })}
             </span>
+            {list.models.some((model) => model.contextWindow) && (
+              <span className="cat-sub" data-testid="provider-models-windows">
+                {t('catalog.providers.syncWithLimits', {
+                  count: list.models.filter((model) => model.contextWindow).length,
+                })}
+              </span>
+            )}
           </div>
         </div>
       )}
@@ -887,13 +948,18 @@ function ProviderModelsDialog({
 }
 
 /**
- * Correct the window and output budget one provider's models run under.
+ * Correct the window and output budget a provider's models run under.
  *
- * Both numbers are pi's, from `models.json`: its own auto-compaction triggers at
+ * Both numbers are pi's: its own auto-compaction triggers at
  * `contextWindow - reserve`, and the chat's gauge divides by the same window. A
  * window declared far above the real route is why a turn can be cut with the
- * gauge reading five percent — the provider ends the stream long before pi
- * would ever compact. Blank clears a number and lets pi use its own default.
+ * gauge reading five percent. A correction is written to `modelOverrides`,
+ * which is the one layer pi reads for a provider it ships with too — its model
+ * list lives in pi's code, and a `models` array here would replace it.
+ *
+ * The list comes from the provider rather than from `models.json`, so a model
+ * that was never corrected is still listed, with the numbers the catalogue
+ * reports shown as the value it would run under. Empty clears a correction.
  */
 function ModelLimitsDialog({
   account,
@@ -905,15 +971,85 @@ function ModelLimitsDialog({
   onSaved: (snapshot: ProviderSnapshot) => void
 }) {
   const { t } = useI18n()
-  const [rows, setRows] = useState(() =>
-    (account.modelLimits ?? []).map((model) => ({
-      id: model.id,
-      contextWindow: model.contextWindow === null ? '' : String(model.contextWindow),
-      maxTokens: model.maxTokens === null ? '' : String(model.maxTokens),
-    })),
+  const [catalogue, setCatalogue] = useState<ProviderModelList | null>(null)
+  const [catalogueError, setCatalogueError] = useState('')
+  const [query, setQuery] = useState('')
+  const [edited, setEdited] = useState<Record<string, { contextWindow: string; maxTokens: string }>>(
+    {},
   )
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+
+  useEffect(() => {
+    let alive = true
+    void (async () => {
+      try {
+        const reply = await listProviderModels(account.id)
+        if (alive) setCatalogue(reply)
+      } catch (cause) {
+        if (alive) setCatalogueError(cause instanceof Error ? cause.message : String(cause))
+      }
+    })()
+    return () => {
+      alive = false
+    }
+  }, [account.id])
+
+  /** Every model this provider can be asked about, with what is stored now. */
+  const rows = useMemo(() => {
+    const stored = new Map((account.modelLimits ?? []).map((limit) => [limit.id, limit]))
+    const seen = new Set<string>()
+    const out: {
+      id: string
+      name: string
+      window: number | null
+      output: number | null
+      overridden: boolean
+      /** What pi would use with no correction: the catalogue's own numbers. */
+      suggested: { contextWindow: number | null; maxTokens: number | null }
+    }[] = []
+    const push = (id: string, name?: string, suggestedWindow?: number | null, suggestedMax?: number | null) => {
+      if (!id || seen.has(id)) return
+      seen.add(id)
+      const limit = stored.get(id)
+      out.push({
+        id,
+        name: name && name !== id ? name : id,
+        window: limit?.contextWindow ?? null,
+        output: limit?.maxTokens ?? null,
+        overridden: Boolean(limit?.overridden),
+        suggested: {
+          contextWindow: suggestedWindow ?? null,
+          maxTokens: suggestedMax ?? null,
+        },
+      })
+    }
+    for (const model of catalogue?.models ?? []) {
+      push(model.id, model.name, model.contextWindow, model.maxTokens)
+    }
+    // A stored correction for a model the catalogue no longer lists still has to
+    // be reachable, or it can never be taken back out.
+    for (const limit of account.modelLimits ?? []) push(limit.id)
+    for (const id of account.models) push(id)
+    return out
+  }, [account.modelLimits, account.models, catalogue])
+
+  const text = (id: string, key: 'contextWindow' | 'maxTokens', fallback: number | null) => {
+    const draft = edited[id]
+    if (draft) return draft[key]
+    return fallback === null ? '' : String(fallback)
+  }
+
+  const change = (id: string, key: 'contextWindow' | 'maxTokens', value: string) => {
+    setEdited((current) => {
+      const row = rows.find((entry) => entry.id === id)
+      const base = current[id] ?? {
+        contextWindow: row?.window === null || row?.window === undefined ? '' : String(row.window),
+        maxTokens: row?.output === null || row?.output === undefined ? '' : String(row.output),
+      }
+      return { ...current, [id]: { ...base, [key]: value } }
+    })
+  }
 
   const parse = (text: string): number | null => {
     const trimmed = text.trim()
@@ -925,15 +1061,33 @@ function ModelLimitsDialog({
     return value
   }
 
+  /** Same reading as `parse`, without throwing: a half-typed number is not an
+   * error yet, it is just a row that cannot be saved. */
+  const read = (text: string): number | null | typeof NaN => {
+    try {
+      return parse(text)
+    } catch {
+      return Number.NaN
+    }
+  }
+
+  const dirty = Object.keys(edited).filter((id) => {
+    const row = rows.find((entry) => entry.id === id)
+    if (!row) return false
+    const draft = edited[id]
+    return read(draft.contextWindow) !== row.window || read(draft.maxTokens) !== row.output
+  })
+
   const save = async () => {
     setBusy(true)
     setError('')
     try {
       let next: ProviderSnapshot | null = null
-      for (const row of rows) {
-        next = await setProviderModelLimits(account.id, row.id, {
-          contextWindow: parse(row.contextWindow),
-          maxTokens: parse(row.maxTokens),
+      for (const id of dirty) {
+        const draft = edited[id]
+        next = await setProviderModelLimits(account.id, id, {
+          contextWindow: parse(draft.contextWindow),
+          maxTokens: parse(draft.maxTokens),
         })
       }
       if (next) onSaved(next)
@@ -945,15 +1099,25 @@ function ModelLimitsDialog({
     }
   }
 
+  const needle = query.trim().toLowerCase()
+  const visible = rows.filter(
+    (row) => !needle || row.id.toLowerCase().includes(needle) || row.name.toLowerCase().includes(needle),
+  )
+
   return (
     <Shell
       title={t('catalog.providers.limitsTitle', { name: account.name })}
       description={t('catalog.providers.limitsDesc')}
-      width={620}
+      width={720}
       testId="provider-limits-dialog"
       onClose={onClose}
       foot={
         <>
+          <span className="cat-sub">
+            {dirty.length > 0
+              ? t('catalog.providers.limitsChanged', { count: dirty.length })
+              : t('catalog.providers.limitsCount', { count: rows.length })}
+          </span>
           <button type="button" className="cat-btn" onClick={onClose}>
             {t('catalog.providers.cancel')}
           </button>
@@ -961,7 +1125,7 @@ function ModelLimitsDialog({
             type="button"
             className="cat-btn cat-btn-primary"
             data-testid="provider-limits-save"
-            disabled={busy}
+            disabled={busy || dirty.length === 0}
             onClick={() => void save()}
           >
             {busy ? t('catalog.providers.saving') : t('catalog.providers.save')}
@@ -970,43 +1134,73 @@ function ModelLimitsDialog({
       }
     >
       <div className="cat-form-stack">
-        {rows.map((row, index) => (
+        {rows.length > 6 && (
+          <input
+            className="cat-model-search"
+            type="search"
+            value={query}
+            aria-label={t('catalog.providers.limitsSearch')}
+            placeholder={t('catalog.providers.limitsSearch')}
+            onChange={(event) => setQuery(event.target.value)}
+          />
+        )}
+        {!catalogue && !catalogueError && (
+          <p className="cat-empty">{t('catalog.providers.limitsLoading')}</p>
+        )}
+        {catalogueError && (
+          <p className="cat-sub">{t('catalog.providers.limitsCatalogueMissing', { detail: catalogueError })}</p>
+        )}
+        {visible.map((row) => (
           <div className="cat-limits-row" key={row.id} data-testid={`provider-limit-${row.id}`}>
-            <span className="mono cat-limits-id">{row.id}</span>
+            <span className="cat-limits-id" title={row.id}>
+              <span className="mono">{row.id}</span>
+              <span className="cat-limits-tags">
+                {row.overridden && (
+                  <span className="cat-badge is-accent">{t('catalog.providers.limitsOverridden')}</span>
+                )}
+                {row.suggested.contextWindow !== null && (
+                  <span className="cat-sub">
+                    {t('catalog.providers.limitsSuggested', {
+                      value: formatTokens(row.suggested.contextWindow),
+                    })}
+                  </span>
+                )}
+              </span>
+            </span>
             <label>
               <span>{t('catalog.providers.limitsWindow')}</span>
               <input
                 inputMode="numeric"
-                value={row.contextWindow}
+                value={text(row.id, 'contextWindow', row.window)}
                 aria-label={t('catalog.providers.limitsWindowFor', { id: row.id })}
-                placeholder="200000"
-                onChange={(event) =>
-                  setRows((current) =>
-                    current.map((item, at) =>
-                      at === index ? { ...item, contextWindow: event.target.value } : item,
-                    ),
-                  )
+                placeholder={
+                  row.suggested.contextWindow === null
+                    ? '200000'
+                    : String(row.suggested.contextWindow)
                 }
+                onChange={(event) => change(row.id, 'contextWindow', event.target.value)}
               />
             </label>
             <label>
               <span>{t('catalog.providers.limitsOutput')}</span>
               <input
                 inputMode="numeric"
-                value={row.maxTokens}
+                value={text(row.id, 'maxTokens', row.output)}
                 aria-label={t('catalog.providers.limitsOutputFor', { id: row.id })}
-                placeholder="8192"
-                onChange={(event) =>
-                  setRows((current) =>
-                    current.map((item, at) =>
-                      at === index ? { ...item, maxTokens: event.target.value } : item,
-                    ),
-                  )
+                placeholder={
+                  row.suggested.maxTokens === null ? '8192' : String(row.suggested.maxTokens)
                 }
+                onChange={(event) => change(row.id, 'maxTokens', event.target.value)}
               />
             </label>
           </div>
         ))}
+        {rows.length === 0 && !catalogueError && catalogue && (
+          <p className="cat-empty">{t('catalog.providers.limitsNone')}</p>
+        )}
+        {rows.length > 0 && visible.length === 0 && (
+          <p className="cat-empty">{t('catalog.providers.syncListEmpty')}</p>
+        )}
         {error && (
           <p className="cat-notice is-warn" data-testid="provider-limits-error">
             {error}
@@ -1015,6 +1209,19 @@ function ModelLimitsDialog({
       </div>
     </Shell>
   )
+}
+
+/** `200000` reads as `200k`; a table full of long numbers does not. */
+export function formatTokens(value: number): string {
+  if (value >= 1_000_000) {
+    const millions = value / 1_000_000
+    return `${Number.isInteger(millions) ? millions : millions.toFixed(1)}M`
+  }
+  if (value >= 1_000) {
+    const thousands = value / 1_000
+    return `${Number.isInteger(thousands) ? thousands : thousands.toFixed(1)}k`
+  }
+  return String(value)
 }
 
 function KeyDialog({
@@ -1148,6 +1355,10 @@ function CustomProviderDialog({
   const [models, setModels] = useState<string[]>([])
   const [draft, setDraft] = useState('')
   const [options, setOptions] = useState<Array<{ id: string; checked: boolean }> | null>(null)
+  /** What the last sync reported for each id: the route's own numbers. */
+  const [probed, setProbed] = useState<
+    Record<string, { contextWindow: number | null; maxTokens: number | null }>
+  >({})
   const [apiKey, setApiKey] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -1211,7 +1422,13 @@ function CustomProviderDialog({
         return
       }
       setOptions(unique.map((id) => ({ id, checked: fresh.includes(id) })))
-      setSyncNote(t('catalog.providers.syncDone', { count: unique.length }))
+      setProbed(report.limits ?? {})
+      const known = unique.filter((id) => report.limits?.[id]?.contextWindow).length
+      setSyncNote(
+        known > 0
+          ? t('catalog.providers.syncDoneWithLimits', { count: unique.length, known })
+          : t('catalog.providers.syncDone', { count: unique.length }),
+      )
     } catch (cause) {
       setSyncError(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -1257,7 +1474,17 @@ function CustomProviderDialog({
         baseUrl: baseUrl.trim(),
         api,
         apiKey: apiKey.trim() || undefined,
-        models: list,
+        // An id the sync found goes in with the numbers it published; an id the
+        // reader typed stays a bare id, because nothing is known about it.
+        models: list.map((model) =>
+          probed[model]?.contextWindow
+            ? {
+                id: model,
+                contextWindow: probed[model].contextWindow,
+                maxTokens: probed[model].maxTokens,
+              }
+            : model,
+        ),
       })
       onSaved(next)
     } catch (cause) {
@@ -1442,6 +1669,14 @@ function CustomProviderDialog({
                           }
                         />
                         <span className="mono">{option.id}</span>
+                        {probed[option.id]?.contextWindow ? (
+                          <small
+                            className="cat-model-window"
+                            title={t('catalog.providers.syncWindowHint')}
+                          >
+                            {formatTokens(probed[option.id].contextWindow as number)}
+                          </small>
+                        ) : null}
                         {added && <small>{t('catalog.providers.modelsAlready')}</small>}
                       </label>
                     </li>

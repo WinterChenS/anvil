@@ -40,7 +40,22 @@ pub struct ModelProbeAttempt {
 #[serde(rename_all = "camelCase")]
 pub struct ModelProbeReport {
     pub models: Vec<String>,
+    /// The numbers a gateway volunteered for its models, by id.
+    ///
+    /// Only some do: OpenRouter publishes `context_length`, vLLM
+    /// `max_model_len`, others nothing at all. Where the answer is there it is
+    /// the most authoritative number available — the route's own limit — so it
+    /// travels back with the ids instead of being thrown away.
+    pub limits: std::collections::BTreeMap<String, ProbedLimits>,
     pub attempts: Vec<ModelProbeAttempt>,
+}
+
+/// The window and output budget one model's endpoint claims for it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbedLimits {
+    pub context_window: Option<i64>,
+    pub max_tokens: Option<i64>,
 }
 
 /// Ask a provider which models it serves.
@@ -66,6 +81,7 @@ pub fn list_models(
     let key = credential.map(str::trim).filter(|value| !value.is_empty());
     let mut report = ModelProbeReport {
         models: Vec::new(),
+        limits: std::collections::BTreeMap::new(),
         attempts: Vec::new(),
     };
 
@@ -89,6 +105,7 @@ pub fn list_models(
                 });
                 if !models.is_empty() {
                     report.models = models;
+                    report.limits = model_limits(&response.body);
                     return Ok(report);
                 }
                 // A host that does not answer at all will not answer the next
@@ -219,6 +236,105 @@ fn attempt_detail(status: u16, found: usize) -> Option<String> {
 }
 
 /// Model ids out of the shapes providers actually return.
+/// The numbers a model list advertises for each of its models.
+///
+/// Gateways spell them differently and most say nothing at all, so every name in
+/// common use is tried and an absent number simply does not appear. Nothing is
+/// guessed: a wrong window is worse than none, because pi's auto-compaction and
+/// the page's gauge both trust it.
+fn model_limits(body: &str) -> std::collections::BTreeMap<String, ProbedLimits> {
+    let mut out: std::collections::BTreeMap<String, ProbedLimits> =
+        std::collections::BTreeMap::new();
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
+        return out;
+    };
+
+    fn number(item: &serde_json::Value, keys: &[&str]) -> Option<i64> {
+        for key in keys {
+            match item.get(*key) {
+                Some(serde_json::Value::Number(number)) => {
+                    if let Some(value) = number.as_i64()
+                        && value > 0
+                    {
+                        return Some(value);
+                    }
+                }
+                // Some gateways quote their numbers.
+                Some(serde_json::Value::String(text)) => {
+                    if let Ok(value) = text.trim().parse::<i64>()
+                        && value > 0
+                    {
+                        return Some(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    let mut add = |item: &serde_json::Value| {
+        let Some(id) = item
+            .get("id")
+            .or_else(|| item.get("name"))
+            .or_else(|| item.get("model"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            return;
+        };
+        let id = id.trim().trim_start_matches("models/");
+        if id.is_empty() {
+            return;
+        }
+        let nested = item.get("top_provider").unwrap_or(&serde_json::Value::Null);
+        let context_window = number(
+            item,
+            &[
+                "context_length",
+                "context_window",
+                "max_context_length",
+                "max_model_len",
+                "max_input_tokens",
+                "contextWindow",
+            ],
+        )
+        .or_else(|| number(nested, &["context_length", "context_window"]));
+        let max_tokens = number(
+            item,
+            &["max_completion_tokens", "max_output_tokens", "maxTokens"],
+        )
+        .or_else(|| number(nested, &["max_completion_tokens", "max_output_tokens"]));
+        if context_window.is_none() && max_tokens.is_none() {
+            return;
+        }
+        out.insert(
+            id.to_string(),
+            ProbedLimits {
+                context_window,
+                max_tokens,
+            },
+        );
+    };
+
+    for key in ["data", "models"] {
+        if let Some(items) = value.get(key).and_then(serde_json::Value::as_array) {
+            for item in items {
+                if item.is_object() {
+                    add(item);
+                }
+            }
+        }
+    }
+    if let Some(items) = value.as_array() {
+        for item in items {
+            if item.is_object() {
+                add(item);
+            }
+        }
+    }
+    out
+}
+
 fn model_ids(body: &str) -> Vec<String> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
         return Vec::new();
@@ -599,6 +715,42 @@ mod tests {
         assert_eq!(model_ids(both), vec!["x", "y"]);
         assert!(model_ids("not json").is_empty());
         assert!(model_ids(r#"{"data":[]}"#).is_empty());
+    }
+
+    #[test]
+    fn reads_the_numbers_a_gateway_publishes() {
+        // OpenRouter: window at the item, output budget under top_provider.
+        let openrouter = r#"{"data":[{"id":"openai/gpt-5","context_length":400000,"top_provider":{"context_length":400000,"max_completion_tokens":128000}},{"id":"acme/small","context_length":32768}]}"#;
+        let limits = model_limits(openrouter);
+        assert_eq!(
+            limits.get("openai/gpt-5"),
+            Some(&ProbedLimits {
+                context_window: Some(400_000),
+                max_tokens: Some(128_000),
+            })
+        );
+        assert_eq!(
+            limits.get("acme/small"),
+            Some(&ProbedLimits {
+                context_window: Some(32_768),
+                max_tokens: None,
+            })
+        );
+
+        // vLLM spells the window differently and quotes it as a string.
+        let vllm = r#"{"data":[{"id":"Qwen3-32B","max_model_len":"65536"}]}"#;
+        assert_eq!(
+            model_limits(vllm).get("Qwen3-32B").and_then(|row| row.context_window),
+            Some(65_536)
+        );
+
+        // Gemini's prefixed names are the same ids the list reports.
+        let gemini = r#"{"models":[{"name":"models/gemini-2.5-pro","inputTokenLimit":1048576}]}"#;
+        assert!(model_limits(gemini).is_empty(), "inputTokenLimit is not a window");
+
+        // Nothing published is nothing invented.
+        assert!(model_limits(r#"{"data":[{"id":"gpt-4o"}]}"#).is_empty());
+        assert!(model_limits("not json").is_empty());
     }
 
     #[test]

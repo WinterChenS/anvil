@@ -611,7 +611,7 @@ pub struct ProviderAccount {
     pub model_limits: Vec<ProviderModelLimits>,
 }
 
-/// One model of a custom provider, with the two numbers pi runs it under.
+/// One model of a provider, with the two numbers pi runs it under.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderModelLimits {
@@ -619,6 +619,61 @@ pub struct ProviderModelLimits {
     /// `None` when the entry does not say (pi then uses the provider default).
     pub context_window: Option<i64>,
     pub max_tokens: Option<i64>,
+    /// Whether the reader corrected a number, as opposed to the model declaring
+    /// it. The page shows a corrected row differently, and only a corrected row
+    /// can be handed back to the catalogue value.
+    pub overridden: bool,
+}
+
+/// The two numbers pi will run each model of a `models.json` provider under.
+///
+/// `models` carries what a sync or the custom-provider form declared;
+/// `modelOverrides` is the reader's correction on top and wins per number, which
+/// is the order pi itself composes them in. An override for a model `models`
+/// does not list still counts: for a provider pi ships with, that is the only
+/// place the numbers can live.
+fn model_limits_of(entry: Option<&Value>) -> Vec<ProviderModelLimits> {
+    let Some(entry) = entry else {
+        return Vec::new();
+    };
+    let mut rows: Vec<ProviderModelLimits> = Vec::new();
+    if let Some(models) = entry.get("models").and_then(Value::as_array) {
+        for item in models {
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .or_else(|| item.as_str())
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            let Some(id) = id else { continue };
+            rows.push(ProviderModelLimits {
+                id: id.to_string(),
+                context_window: item.get("contextWindow").and_then(Value::as_i64),
+                max_tokens: item.get("maxTokens").and_then(Value::as_i64),
+                overridden: false,
+            });
+        }
+    }
+    if let Some(overrides) = entry.get("modelOverrides").and_then(Value::as_object) {
+        for (id, value) in overrides {
+            let window = value.get("contextWindow").and_then(Value::as_i64);
+            let max = value.get("maxTokens").and_then(Value::as_i64);
+            match rows.iter_mut().find(|row| row.id == *id) {
+                Some(row) => {
+                    row.context_window = window.or(row.context_window);
+                    row.max_tokens = max.or(row.max_tokens);
+                    row.overridden = true;
+                }
+                None => rows.push(ProviderModelLimits {
+                    id: id.clone(),
+                    context_window: window,
+                    max_tokens: max,
+                    overridden: true,
+                }),
+            }
+        }
+    }
+    rows
 }
 
 /// The catalogue plus what is stored for it right now.
@@ -804,7 +859,7 @@ pub fn snapshot(home: &Path) -> ProviderSnapshot {
                     .map(str::to_string),
                 key_hint: hint,
                 models: Vec::new(),
-                model_limits: Vec::new(),
+                model_limits: model_limits_of(entry),
             }
         })
         .collect();
@@ -829,17 +884,6 @@ pub fn snapshot(home: &Path) -> ProviderSnapshot {
             .iter()
             .filter_map(|item| item.get("id").and_then(Value::as_str))
             .map(str::to_string)
-            .collect();
-        let model_limits: Vec<ProviderModelLimits> = declared
-            .iter()
-            .filter_map(|item| {
-                let id = item.get("id").and_then(Value::as_str)?;
-                Some(ProviderModelLimits {
-                    id: id.to_string(),
-                    context_window: item.get("contextWindow").and_then(Value::as_i64),
-                    max_tokens: item.get("maxTokens").and_then(Value::as_i64),
-                })
-            })
             .collect();
         accounts.push(ProviderAccount {
             id: id.clone(),
@@ -867,7 +911,7 @@ pub fn snapshot(home: &Path) -> ProviderSnapshot {
             base_url_override: None,
             key_hint: key.map(key_hint),
             models,
-            model_limits,
+            model_limits: model_limits_of(Some(entry)),
         });
     }
 
@@ -957,6 +1001,84 @@ pub fn logout(home: &Path, provider_id: &str) -> Result<bool> {
     Ok(removed)
 }
 
+/// A model as the custom-provider form states it.
+///
+/// Usually just the id the reader typed. When a sync found the row, the numbers
+/// it runs under come along, so the model is not entered blind: pi falls back to
+/// 128k / 16k otherwise, and that window is wrong for most routes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeclaredModel {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(rename = "contextWindow", skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<i64>,
+    #[serde(rename = "maxTokens", skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<i64>,
+}
+
+impl DeclaredModel {
+    /// An id on its own: what the field says before anything was probed.
+    pub fn id_only(id: impl Into<String>) -> Self {
+        DeclaredModel {
+            id: id.into(),
+            name: None,
+            context_window: None,
+            max_tokens: None,
+        }
+    }
+}
+
+impl From<&str> for DeclaredModel {
+    fn from(id: &str) -> Self {
+        DeclaredModel::id_only(id)
+    }
+}
+
+impl From<String> for DeclaredModel {
+    fn from(id: String) -> Self {
+        DeclaredModel::id_only(id)
+    }
+}
+
+impl<'de> Deserialize<'de> for DeclaredModel {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        /// The page sends a bare string for a typed id and an object for a row a
+        /// sync found; a third form would be one shape too many.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Id(String),
+            Row {
+                id: String,
+                #[serde(default)]
+                name: Option<String>,
+                #[serde(default, rename = "contextWindow")]
+                context_window: Option<i64>,
+                #[serde(default, rename = "maxTokens")]
+                max_tokens: Option<i64>,
+            },
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Id(id) => DeclaredModel::id_only(id),
+            Wire::Row {
+                id,
+                name,
+                context_window,
+                max_tokens,
+            } => DeclaredModel {
+                id,
+                name,
+                context_window,
+                max_tokens,
+            },
+        })
+    }
+}
+
 /// One custom provider as the form submits it.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -968,8 +1090,10 @@ pub struct CustomProviderDraft {
     pub api: String,
     #[serde(default)]
     pub api_key: Option<String>,
+    /// Ids, or ids with the numbers a sync reported. Both forms are accepted
+    /// because the form's list is the same list either way.
     #[serde(default)]
-    pub models: Vec<String>,
+    pub models: Vec<DeclaredModel>,
 }
 
 /// Create or replace a custom provider in `models.json`.
@@ -998,18 +1122,48 @@ pub fn save_custom_provider(home: &Path, draft: &CustomProviderDraft) -> Result<
     if api.is_empty() {
         return Err(Error::Rejected("API protocol must not be empty".into()));
     }
-    let mut models = Vec::new();
+    let mut models: Vec<DeclaredModel> = Vec::new();
     for model in &draft.models {
-        let model = model.trim();
-        if model.is_empty() || models.iter().any(|seen: &String| seen == model) {
+        let id = model.id.trim();
+        if id.is_empty() || models.iter().any(|seen| seen.id == id) {
             continue;
         }
-        if model.contains(char::is_whitespace) {
+        if id.contains(char::is_whitespace) {
             return Err(Error::Rejected(format!(
-                "model id {model:?} must not contain whitespace"
+                "model id {id:?} must not contain whitespace"
             )));
         }
-        models.push(model.to_string());
+        for (name, value) in [
+            ("context window", model.context_window),
+            ("max tokens", model.max_tokens),
+        ] {
+            if let Some(value) = value
+                && value <= 0
+            {
+                return Err(Error::Rejected(format!(
+                    "{name} for {id:?} must be a positive number of tokens"
+                )));
+            }
+        }
+        if let (Some(window), Some(max)) = (model.context_window, model.max_tokens)
+            && max > window
+        {
+            return Err(Error::Rejected(format!(
+                "max tokens for {id:?} cannot be larger than the context window"
+            )));
+        }
+        let name = model
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && *name != id)
+            .map(str::to_string);
+        models.push(DeclaredModel {
+            id: id.to_string(),
+            name,
+            context_window: model.context_window,
+            max_tokens: model.max_tokens,
+        });
     }
     if models.is_empty() {
         return Err(Error::Rejected(
@@ -1062,7 +1216,7 @@ pub fn save_custom_provider(home: &Path, draft: &CustomProviderDraft) -> Result<
         Value::Array(
             models
                 .into_iter()
-                .map(|model| json!({ "id": model }))
+                .map(|model| serde_json::to_value(&model).unwrap_or(Value::Null))
                 .collect(),
         ),
     );
@@ -1077,6 +1231,12 @@ pub fn save_custom_provider(home: &Path, draft: &CustomProviderDraft) -> Result<
 /// the upstream route really serves 64k makes both silently wrong — the gauge
 /// reads five percent, compaction never fires, and the provider cuts the stream
 /// mid-answer. `None` removes a number, so a wrong value can be taken out again.
+///
+/// The write goes to `modelOverrides`, not to the `models` entry. Overrides are
+/// the topmost layer pi composes, and they are the only layer that exists for a
+/// provider pi ships with — the interesting case, because that list lives in
+/// pi's code and a `models` array here would replace it wholesale. Writing one
+/// model's numbers must not change which models a provider offers.
 pub fn set_model_limits(
     home: &Path,
     provider_id: &str,
@@ -1105,51 +1265,110 @@ pub fn set_model_limits(
     }
     let provider_id = provider_id.trim();
     let model_id = model_id.trim();
+    if provider_id.is_empty() {
+        return Err(Error::Rejected("provider id must not be empty".into()));
+    }
     if model_id.is_empty() {
         return Err(Error::Rejected("model id must not be empty".into()));
     }
 
     let mut root = read_object(&models_file(home), 8 << 20)?;
-    let entry = root
-        .get_mut("providers")
-        .and_then(|providers| providers.get_mut(provider_id))
-        .ok_or_else(|| {
-            Error::Rejected(format!(
-                "provider {provider_id:?} is not declared in models.json"
-            ))
-        })?;
-    let models = entry
-        .get_mut("models")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| {
-            Error::Rejected(format!("provider {provider_id:?} declares no models"))
-        })?;
-    let index = models
-        .iter()
-        .position(|item| item.get("id").and_then(Value::as_str) == Some(model_id))
-        .ok_or_else(|| {
-            Error::Rejected(format!(
-                "model {model_id:?} is not declared by provider {provider_id:?}"
-            ))
-        })?;
-    let item = &mut models[index];
-    if !item.is_object() {
-        // A bare string entry: keep the id, add the numbers around it.
-        *item = json!({ "id": model_id });
+    let providers = root
+        .entry("providers".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !providers.is_object() {
+        return Err(Error::Rejected(
+            "models.json has a non-object \"providers\" entry; fix it first".into(),
+        ));
     }
-    let object = item.as_object_mut().expect("made an object above");
-    for (key, value) in [
-        ("contextWindow", context_window),
-        ("maxTokens", max_tokens),
-    ] {
-        match value {
-            Some(value) => {
-                object.insert(key.to_string(), json!(value));
-            }
-            None => {
-                object.remove(key);
+    let providers = providers.as_object_mut().expect("checked above");
+    let builtin = spec(provider_id).is_some();
+    if !builtin && !providers.contains_key(provider_id) {
+        return Err(Error::Rejected(format!(
+            "provider {provider_id:?} is not declared in models.json"
+        )));
+    }
+
+    // A model a provider declares is the only one its entry can be about. A
+    // built-in provider's list is not here to check against, and pi ignores an
+    // override for an id it does not have, so any id is allowed there.
+    let declared: Option<Vec<String>> = providers
+        .get(provider_id)
+        .and_then(|entry| entry.get("models"))
+        .and_then(Value::as_array)
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|item| {
+                    item.get("id")
+                        .and_then(Value::as_str)
+                        .or_else(|| item.as_str())
+                        .map(str::to_string)
+                })
+                .collect()
+        });
+    if let Some(declared) = declared.as_ref()
+        && !declared.is_empty()
+        && !declared.iter().any(|id| id == model_id)
+    {
+        return Err(Error::Rejected(format!(
+            "model {model_id:?} is not declared by provider {provider_id:?}"
+        )));
+    }
+
+    let entry = providers
+        .entry(provider_id.to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !entry.is_object() {
+        return Err(Error::Rejected(format!(
+            "models.json provider {provider_id:?} is not an object; fix it first"
+        )));
+    }
+    let entry = entry.as_object_mut().expect("checked above");
+    let overrides = entry
+        .entry("modelOverrides".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !overrides.is_object() {
+        return Err(Error::Rejected(format!(
+            "models.json provider {provider_id:?} has a non-object \"modelOverrides\"; fix it first"
+        )));
+    }
+    let overrides = overrides.as_object_mut().expect("checked above");
+    if context_window.is_none() && max_tokens.is_none() {
+        overrides.remove(model_id);
+    } else {
+        let current = overrides
+            .entry(model_id.to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !current.is_object() {
+            *current = Value::Object(Map::new());
+        }
+        let current = current.as_object_mut().expect("made an object above");
+        for (key, value) in [
+            ("contextWindow", context_window),
+            ("maxTokens", max_tokens),
+        ] {
+            match value {
+                Some(value) => {
+                    current.insert(key.to_string(), json!(value));
+                }
+                None => {
+                    current.remove(key);
+                }
             }
         }
+        if current.is_empty() {
+            overrides.remove(model_id);
+        }
+    }
+    // An entry nothing is left of would be an empty object in `models.json`, and
+    // pi refuses a provider that specifies none of its keys — so clearing the
+    // last number has to clear the scaffolding with it.
+    if overrides.is_empty() {
+        entry.remove("modelOverrides");
+    }
+    if entry.is_empty() {
+        providers.remove(provider_id);
     }
     write_object(&models_file(home), &root)
 }
@@ -1189,16 +1408,32 @@ pub fn custom_target(home: &Path, provider_id: &str) -> Option<CustomTarget> {
     })
 }
 
+/// One model a sync wants a custom provider's `models.json` entry to carry.
+///
+/// The numbers are the point: a `models.json` model without a window runs under
+/// pi's fallback (128k / 16k), and a gateway that really serves 32k then cuts
+/// every long turn while the page's gauge still reads a quarter full.
+#[derive(Debug, Clone, Default)]
+pub struct CustomModel {
+    pub id: String,
+    pub name: Option<String>,
+    pub context_window: Option<i64>,
+    pub max_tokens: Option<i64>,
+}
+
 /// Append model ids to a custom provider's `models.json` entry.
 ///
 /// A provider is listed by its models, so "sync" on a custom endpoint is a write
 /// to the file pi reads — unlike a built-in provider, whose list pi already
 /// knows and where the catalog is the only place a sync can land. Existing ids
-/// keep their position and their extra fields; only new ones are appended.
+/// keep their position and their extra fields; only new ones are appended. A
+/// field an existing entry does not have is filled in from the sync, and a field
+/// it does have is left alone: a number the reader typed is a correction, not a
+/// stale guess.
 pub fn add_custom_provider_models(
     home: &Path,
     provider_id: &str,
-    model_ids: &[String],
+    rows: &[CustomModel],
 ) -> Result<usize> {
     if spec(provider_id).is_some() {
         return Err(Error::Rejected(format!(
@@ -1223,21 +1458,55 @@ pub fn add_custom_provider_models(
         .and_then(Value::as_array_mut)
         .ok_or_else(|| Error::Rejected(format!("{provider_id:?} has a non-array models entry")))?;
     let mut added = 0usize;
-    for raw in model_ids {
-        let id = raw.trim();
+    let mut touched = false;
+    for row in rows {
+        let id = row.id.trim();
         if id.is_empty() {
             continue;
         }
-        let exists = models
+        let position = models
             .iter()
-            .any(|item| item.get("id").and_then(Value::as_str) == Some(id));
-        if exists {
+            .position(|item| item.get("id").and_then(Value::as_str) == Some(id));
+        let Some(index) = position else {
+            let mut item = Map::new();
+            item.insert("id".to_string(), Value::String(id.to_string()));
+            if let Some(name) = row.name.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+                if name != id {
+                    item.insert("name".to_string(), Value::String(name.to_string()));
+                }
+            }
+            for (key, value) in [
+                ("contextWindow", row.context_window),
+                ("maxTokens", row.max_tokens),
+            ] {
+                if let Some(value) = value.filter(|value| *value > 0) {
+                    item.insert(key.to_string(), json!(value));
+                }
+            }
+            models.push(Value::Object(item));
+            added += 1;
             continue;
+        };
+        let item = &mut models[index];
+        if !item.is_object() {
+            // A bare string entry carries the id only; the numbers have nowhere
+            // to go beside it.
+            *item = json!({ "id": id });
         }
-        models.push(json!({ "id": id }));
-        added += 1;
+        let item = item.as_object_mut().expect("made an object above");
+        for (key, value) in [
+            ("contextWindow", row.context_window),
+            ("maxTokens", row.max_tokens),
+        ] {
+            let Some(value) = value.filter(|value| *value > 0) else { continue };
+            if item.contains_key(key) {
+                continue;
+            }
+            item.insert(key.to_string(), json!(value));
+            touched = true;
+        }
     }
-    if added > 0 {
+    if added > 0 || touched {
         write_object(&path, &root)?;
     }
     Ok(added)
@@ -1326,7 +1595,33 @@ mod tests {
         });
     }
 
-    fn scratch(name: &str) -> PathBuf {
+    /// A scratch home, held together with the agent-dir lock.
+    ///
+    /// The lock is held for the whole test, not just for this call: moving
+    /// `PI_CODING_AGENT_DIR` is only safe while no other test in the binary is
+    /// reading or writing it, and the MCP suite moves the very same variable.
+    /// `Deref`/`AsRef` keep every existing `&home` working unchanged.
+    struct Home {
+        path: PathBuf,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl std::ops::Deref for Home {
+        type Target = PathBuf;
+
+        fn deref(&self) -> &PathBuf {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for Home {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    fn scratch(name: &str) -> Home {
+        let lock = crate::test_env::agent_dir();
         isolate_agent_dir();
         let dir = std::env::temp_dir().join(format!(
             "anvil-providers-{name}-{}-{:?}",
@@ -1342,7 +1637,10 @@ mod tests {
             "providers tests must stay inside their scratch home, got {:?}",
             config_dir(&dir)
         );
-        dir
+        Home {
+            path: dir,
+            _lock: lock,
+        }
     }
 
     #[test]
@@ -1396,7 +1694,24 @@ mod tests {
         let added = add_custom_provider_models(
             &home,
             "gw",
-            &["beta".into(), "alpha".into(), "  ".into()],
+            &[
+                CustomModel {
+                    id: "beta".into(),
+                    // The sync now carries what the gateway says about each id.
+                    name: Some("Beta".into()),
+                    context_window: Some(65_536),
+                    max_tokens: Some(8_192),
+                },
+                CustomModel {
+                    id: "alpha".into(),
+                    context_window: Some(32_768),
+                    ..CustomModel::default()
+                },
+                CustomModel {
+                    id: "  ".into(),
+                    ..CustomModel::default()
+                },
+            ],
         )
         .expect("append models");
         assert_eq!(added, 1, "only the new id is a change");
@@ -1414,8 +1729,15 @@ mod tests {
 
         // A built-in provider is listed by pi itself; appending here would be a
         // second, contradicting answer to the same question.
-        let refused = add_custom_provider_models(&home, "anthropic", &["x".into()])
-            .expect_err("built-in provider");
+        let refused = add_custom_provider_models(
+            &home,
+            "anthropic",
+            &[CustomModel {
+                id: "x".into(),
+                ..CustomModel::default()
+            }],
+        )
+        .expect_err("built-in provider");
         assert_eq!(refused.code(), "rejected");
         let _ = fs::remove_dir_all(&home);
     }
@@ -1445,10 +1767,15 @@ mod tests {
 
         let raw: Value =
             serde_json::from_str(&fs::read_to_string(models_file(&home)).expect("read")).expect("json");
-        let entry = &raw["providers"]["magpie"]["models"][0];
-        assert_eq!(entry["id"], "auto/deepseek-v4.1-flash");
-        assert_eq!(entry["contextWindow"], 65_536);
-        assert_eq!(entry["maxTokens"], 32_768);
+        let written = &raw["providers"]["magpie"]["modelOverrides"]["auto/deepseek-v4.1-flash"];
+        assert_eq!(written["contextWindow"], 65_536);
+        assert_eq!(written["maxTokens"], 32_768);
+        // The model declaration itself is not rewritten: it says which models
+        // exist, not what they cost.
+        assert_eq!(raw["providers"]["magpie"]["models"][0]["id"], "auto/deepseek-v4.1-flash");
+        assert!(raw["providers"]["magpie"]["models"][0]
+            .get("contextWindow")
+            .is_none());
 
         let row = snapshot(&home)
             .accounts
@@ -1461,6 +1788,7 @@ mod tests {
                 id: "auto/deepseek-v4.1-flash".into(),
                 context_window: Some(65_536),
                 max_tokens: Some(32_768),
+                overridden: true,
             }]
         );
 
@@ -1470,9 +1798,9 @@ mod tests {
             .expect("clear window");
         let raw: Value =
             serde_json::from_str(&fs::read_to_string(models_file(&home)).expect("read")).expect("json");
-        let entry = &raw["providers"]["magpie"]["models"][0];
-        assert!(entry.get("contextWindow").is_none());
-        assert_eq!(entry["maxTokens"], 16_384);
+        let written = &raw["providers"]["magpie"]["modelOverrides"]["auto/deepseek-v4.1-flash"];
+        assert!(written.get("contextWindow").is_none());
+        assert_eq!(written["maxTokens"], 16_384);
 
         // Refusals: a negative number, an output budget above the window, an
         // unknown model.
@@ -1488,6 +1816,61 @@ mod tests {
         );
         assert!(set_model_limits(&home, "magpie", "nope", Some(8_000), None).is_err());
         assert!(set_model_limits(&home, "absent", "auto/deepseek-v4.1-flash", Some(8_000), None).is_err());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// A provider pi ships with has no `models.json` entry of its own, so the
+    /// only place a corrected window can live is `modelOverrides` — and the
+    /// entry that has to be created for it must be complete enough that pi does
+    /// not refuse the provider, then disappear again when the last number goes.
+    #[test]
+    fn a_builtin_providers_limits_are_an_override_entry() {
+        let home = scratch("builtin-limits");
+        assert!(snapshot(&home)
+            .accounts
+            .iter()
+            .find(|account| account.id == "anthropic")
+            .expect("builtin row")
+            .model_limits
+            .is_empty());
+
+        set_model_limits(&home, "anthropic", "claude-sonnet-4-5", Some(200_000), Some(64_000))
+            .expect("write limits for a built-in provider");
+
+        let raw: Value =
+            serde_json::from_str(&fs::read_to_string(models_file(&home)).expect("read")).expect("json");
+        let entry = &raw["providers"]["anthropic"];
+        assert!(
+            entry.get("models").is_none(),
+            "a models array here would replace pi's own list"
+        );
+        assert_eq!(entry["modelOverrides"]["claude-sonnet-4-5"]["contextWindow"], 200_000);
+
+        let row = snapshot(&home)
+            .accounts
+            .into_iter()
+            .find(|account| account.id == "anthropic")
+            .expect("builtin row");
+        assert_eq!(
+            row.model_limits,
+            vec![ProviderModelLimits {
+                id: "claude-sonnet-4-5".into(),
+                context_window: Some(200_000),
+                max_tokens: Some(64_000),
+                overridden: true,
+            }]
+        );
+
+        // Clearing both numbers leaves nothing behind: an empty provider object
+        // is a provider pi rejects outright.
+        set_model_limits(&home, "anthropic", "claude-sonnet-4-5", None, None)
+            .expect("clear limits");
+        let raw: Value =
+            serde_json::from_str(&fs::read_to_string(models_file(&home)).expect("read")).expect("json");
+        assert!(
+            raw["providers"].get("anthropic").is_none(),
+            "the scaffolding goes with the last number: {raw}"
+        );
         let _ = fs::remove_dir_all(&home);
     }
 
@@ -1624,7 +2007,7 @@ mod tests {
                 base_url: "http://127.0.0.1:8080/v1".to_string(),
                 api: "openai-completions".to_string(),
                 api_key: Some("sk-local-9999".to_string()),
-                models: vec!["qwen3-coder".to_string(), "qwen3-coder".to_string()],
+                models: vec![DeclaredModel::id_only("qwen3-coder"), DeclaredModel::id_only("qwen3-coder")],
             },
         )
         .expect("save custom");
@@ -1658,6 +2041,92 @@ mod tests {
     }
 
     #[test]
+    fn a_synced_model_keeps_the_numbers_it_arrived_with() {
+        let home = scratch("custom-numbers");
+        save_custom_provider(
+            &home,
+            &CustomProviderDraft {
+                id: "my-gateway".to_string(),
+                name: None,
+                base_url: "https://gateway.example/v1".to_string(),
+                api: "openai-completions".to_string(),
+                api_key: None,
+                models: vec![
+                    DeclaredModel {
+                        id: "big".to_string(),
+                        name: Some("Big".to_string()),
+                        context_window: Some(1_000_000),
+                        max_tokens: Some(64_000),
+                    },
+                    DeclaredModel::id_only("small"),
+                ],
+            },
+        )
+        .expect("save custom");
+
+        let raw: Value =
+            serde_json::from_str(&fs::read_to_string(models_file(&home)).expect("read")).expect("json");
+        let models = raw["providers"]["my-gateway"]["models"]
+            .as_array()
+            .expect("models");
+        assert_eq!(models[0]["id"], "big");
+        assert_eq!(models[0]["name"], "Big");
+        assert_eq!(models[0]["contextWindow"], 1_000_000);
+        assert_eq!(models[0]["maxTokens"], 64_000);
+        assert_eq!(
+            models[1],
+            json!({ "id": "small" }),
+            "a typed id stays a bare entry, with no numbers invented for it"
+        );
+
+        let snapshot = snapshot(&home);
+        let row = snapshot
+            .accounts
+            .iter()
+            .find(|account| account.id == "my-gateway")
+            .expect("row");
+        let limits = row
+            .model_limits
+            .iter()
+            .find(|limit| limit.id == "big")
+            .expect("limits");
+        assert_eq!(limits.context_window, Some(1_000_000));
+        assert_eq!(limits.max_tokens, Some(64_000));
+        assert!(
+            !limits.overridden,
+            "the model declared these; nothing was corrected"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_declared_window_that_cannot_hold_its_output_is_refused() {
+        let home = scratch("custom-numbers-bad");
+        let error = save_custom_provider(
+            &home,
+            &CustomProviderDraft {
+                id: "my-gateway".to_string(),
+                name: None,
+                base_url: "https://gateway.example/v1".to_string(),
+                api: "openai-completions".to_string(),
+                api_key: None,
+                models: vec![DeclaredModel {
+                    id: "m".to_string(),
+                    name: None,
+                    context_window: Some(8_000),
+                    max_tokens: Some(64_000),
+                }],
+            },
+        )
+        .expect_err("refused");
+        assert!(
+            error.to_string().contains("cannot be larger"),
+            "got {error}"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn a_builtin_provider_only_gets_its_base_url_overridden() {
         let home = scratch("builtin-override");
         fs::write(
@@ -1679,7 +2148,7 @@ mod tests {
                 base_url: "https://proxy2.example.com/v1".to_string(),
                 api: "openai-completions".to_string(),
                 api_key: None,
-                models: vec!["typo-model".to_string()],
+                models: vec![DeclaredModel::id_only("typo-model")],
             },
         )
         .expect("override");
@@ -1720,7 +2189,7 @@ mod tests {
                     base_url: "https://example.com/v1".to_string(),
                     api: "openai-completions".to_string(),
                     api_key: None,
-                    models: vec!["m".to_string()],
+                    models: vec![DeclaredModel::id_only("m")],
                 },
             )
             .expect("save");
@@ -1747,7 +2216,7 @@ mod tests {
                 base_url: "ftp://example.com".to_string(),
                 api: "openai-completions".to_string(),
                 api_key: None,
-                models: vec!["m".to_string()],
+                models: vec![DeclaredModel::id_only("m")],
             },
         );
         assert!(bad_url.is_err());

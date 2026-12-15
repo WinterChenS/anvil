@@ -1111,15 +1111,15 @@ fn resolve(base: &str, endpoint: &str) -> String {
 mod tests {
     use super::*;
     use std::ffi::OsString;
-    use std::sync::{Mutex, MutexGuard, OnceLock};
+    use std::sync::MutexGuard;
 
-    /// Serialises the pi-path tests because one of them overrides the
+    /// Serialises the pi-path tests, because one of them overrides the
     /// process-wide `PI_CODING_AGENT_DIR` that `providers::config_dir` reads.
+    ///
+    /// The providers suite moves the same variable, so the lock lives in
+    /// [`crate::test_env`] and both suites take it.
     fn agent_dir_lock() -> MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        crate::test_env::agent_dir()
     }
 
     /// Sets or clears `PI_CODING_AGENT_DIR` for the lifetime of a test and

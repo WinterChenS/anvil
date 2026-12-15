@@ -289,11 +289,13 @@ export interface ProviderAccount {
   modelLimits?: ProviderModelLimits[]
 }
 
-/** One model of a custom provider, with the numbers pi runs it under. */
+/** One model of a provider, with the numbers pi runs it under. */
 export interface ProviderModelLimits {
   id: string
   contextWindow: number | null
   maxTokens: number | null
+  /** True when the reader corrected a number rather than the model declaring it. */
+  overridden?: boolean
 }
 
 export interface ProviderSnapshot {
@@ -309,13 +311,27 @@ export interface ProviderKeyValue {
   value: string
 }
 
+/**
+ * A model in the custom-provider form.
+ *
+ * A bare id is enough — that is what was typed. A sync that found the row also
+ * knows what it runs under, and those numbers are worth keeping: pi otherwise
+ * assumes 128k context and 16k output, which is wrong for most routes.
+ */
+export interface DeclaredModel {
+  id: string
+  name?: string
+  contextWindow?: number | null
+  maxTokens?: number | null
+}
+
 export interface CustomProviderDraft {
   id: string
   name?: string
   baseUrl: string
   api: string
   apiKey?: string
-  models: string[]
+  models: (string | DeclaredModel)[]
 }
 
 /** One selectable answer in a provider's sign-in menu. */
@@ -477,6 +493,8 @@ export interface ModelProbeAttempt {
 /** What a model-list sync found, plus everything it tried. */
 export interface ModelProbeReport {
   models: string[]
+  /** The numbers a gateway volunteered for its models, by id. */
+  limits?: Record<string, { contextWindow: number | null; maxTokens: number | null }>
   attempts: ModelProbeAttempt[]
 }
 
@@ -506,6 +524,9 @@ export interface ProviderModelOption {
   name: string
   protocol: string | null
   endpoint: string | null
+  /** What the model runs under, when the source knows. */
+  contextWindow?: number | null
+  maxTokens?: number | null
 }
 
 /**

@@ -65,14 +65,53 @@ function providersFixture(): ProviderSnapshot {
         baseUrl: 'http://127.0.0.1:8080/v1',
         credential: 'api_key',
         keyHint: '••••9999',
-        models: ['qwen3-coder'],
-        modelLimits: [{ id: 'qwen3-coder', contextWindow: 1_000_000, maxTokens: 384_000 }],
+        models: ['qwen3-coder', 'second-model'],
+        modelLimits: [
+          {
+            id: 'qwen3-coder',
+            contextWindow: 1_000_000,
+            maxTokens: 384_000,
+            overridden: true,
+          },
+        ],
       }),
     ],
     authPath: '/home/u/.pi/agent/auth.json',
     modelsPath: '/home/u/.pi/agent/models.json',
     customApis: ['openai-completions', 'anthropic-messages'],
     warnings: [],
+  }
+}
+
+/**
+ * What a provider answers when asked for its models.
+ *
+ * The numbers are the point: a model list without them is why a synced model
+ * used to arrive needing a guess, and why the limits dialog had nothing to show
+ * for a provider the reader had not corrected yet.
+ */
+function modelListFixture(providerId = 'my-gateway') {
+  return {
+    providerId,
+    source: 'endpoint',
+    models: [
+      {
+        id: 'qwen3-coder',
+        name: 'qwen3-coder',
+        protocol: null,
+        endpoint: null,
+        contextWindow: 1_000_000,
+        maxTokens: 384_000,
+      },
+      {
+        id: 'second-model',
+        name: 'Second Model',
+        protocol: null,
+        endpoint: null,
+        contextWindow: 32_768,
+        maxTokens: 8_192,
+      },
+    ],
   }
 }
 
@@ -95,6 +134,7 @@ function installHost(
       if (command === 'pi_provider_custom_save') return providersFixture()
       if (command === 'pi_provider_custom_remove') return providersFixture()
       if (command === 'pi_provider_model_limits') return providersFixture()
+      if (command === 'pi_provider_models') return modelListFixture(args?.providerId as string)
       if (command === 'pi_provider_login') return 'session-1'
       return null
     },
@@ -154,7 +194,14 @@ describe('provider accounts panel', () => {
     // A custom provider is recognisable and removable, not "not installed".
     const custom = screen.getByTestId('provider-row-my-gateway')
     expect(within(custom).getByText('自定义')).toBeTruthy()
-    expect(within(custom).getByText('模型 qwen3-coder')).toBeTruthy()
+    // A provider can carry hundreds of models: the row shows a few as tags and
+    // counts the rest, instead of printing the whole list into the cell.
+    expect(within(custom).getByTestId('provider-models-my-gateway')).toBeTruthy()
+    expect(within(custom).getByText('qwen3-coder')).toBeTruthy()
+    expect(within(custom).getByText('second-model')).toBeTruthy()
+    expect(within(custom).getByTestId('provider-limits-badge-my-gateway')).toHaveTextContent(
+      '上限 ×1',
+    )
     expect(within(custom).getByTestId('provider-remove-my-gateway')).toBeTruthy()
   })
 
@@ -667,6 +714,47 @@ describe('model limits', () => {
       modelId: 'qwen3-coder',
       contextWindow: 65536,
       maxTokens: 384000,
+    })
+  })
+
+  it('lets a provider pi ships with be corrected, starting from its own numbers', async () => {
+    const host = installHost()
+    render(
+      <LanguageProvider>
+        <CatalogProvidersPanel />
+      </LanguageProvider>,
+    )
+
+    // The button used to appear only for custom providers, which is the one
+    // case where models.json holds the numbers anyway. A built-in provider's
+    // list lives in pi's code, so the correction is an override — and that is
+    // exactly the case where the sync cannot help.
+    const row = await screen.findByTestId('provider-row-deepseek')
+    await userEvent.click(within(row).getByTestId('provider-limits-deepseek'))
+
+    const dialog = await screen.findByTestId('provider-limits-dialog')
+    const window = within(dialog).getByLabelText('qwen3-coder 的上下文窗口')
+    expect(window).toHaveValue('')
+    // The catalogue's number is shown as what it would run under, so the reader
+    // can see the value they are about to replace.
+    expect(window).toHaveAttribute('placeholder', '1000000')
+    expect(within(dialog).getByTestId('provider-limit-qwen3-coder')).toHaveTextContent(
+      '自带 1M',
+    )
+
+    await userEvent.type(window, '65536')
+    await userEvent.click(within(dialog).getByTestId('provider-limits-save'))
+
+    await waitFor(() =>
+      expect(host.calls.some((call) => call.command === 'pi_provider_model_limits')).toBe(true),
+    )
+    const calls = host.calls.filter((call) => call.command === 'pi_provider_model_limits')
+    expect(calls).toHaveLength(1)
+    expect(calls[0].args).toMatchObject({
+      providerId: 'deepseek',
+      modelId: 'qwen3-coder',
+      contextWindow: 65536,
+      maxTokens: null,
     })
   })
 

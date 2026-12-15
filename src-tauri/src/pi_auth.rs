@@ -459,6 +459,14 @@ pub struct ProviderModelOption {
     pub protocol: Option<String>,
     #[serde(default)]
     pub endpoint: Option<String>,
+    /// What the model runs under, when the source knows.
+    ///
+    /// A synced model without these two numbers is a model the reader still has
+    /// to guess at, and pi's fallback (128k / 16k) is wrong for most routes.
+    #[serde(default)]
+    pub context_window: Option<i64>,
+    #[serde(default)]
+    pub max_tokens: Option<i64>,
 }
 
 /// What "sync models" found, and where it came from.
@@ -490,6 +498,10 @@ struct CatalogueEntry {
     api: String,
     #[serde(default)]
     base_url: String,
+    #[serde(default)]
+    context_window: Option<i64>,
+    #[serde(default)]
+    max_tokens: Option<i64>,
 }
 
 /// List the models a provider offers.
@@ -544,17 +556,51 @@ pub async fn pi_provider_models(
     .await
     .map_err(|error| format!("model list: the probe ended unexpectedly: {error}"))?
     .map_err(|error| error.to_wire())?;
+
+    // A gateway rarely says what its windows are. pi ships curated numbers for
+    // the public ids, so an id it knows borrows them instead of arriving bare.
+    let mut borrowed: Option<std::collections::HashMap<String, ProviderModelOption>> = None;
+    if report
+        .models
+        .iter()
+        .any(|id| !report.limits.contains_key(id))
+        && let Ok(bundle) = bundled_pi(&host)
+        && bundle.pi_ai.is_file()
+        && let Ok(helper) = write_helper(&state, MODEL_HELPER_NAME, MODEL_HELPER)
+    {
+        let node = bundle.node.clone();
+        let module = bundle.pi_ai.clone();
+        borrowed = tauri::async_runtime::spawn_blocking(move || {
+            read_catalogue_index(&node, &helper, &module)
+        })
+        .await
+        .ok()
+        .flatten();
+    }
+
     Ok(ProviderModelList {
         provider_id,
         source: "endpoint".to_string(),
         models: report
             .models
             .into_iter()
-            .map(|id| ProviderModelOption {
-                name: id.clone(),
-                id,
-                protocol: Some(api.clone()),
-                endpoint: Some(endpoint.clone()),
+            .map(|id| {
+                let advertised = report.limits.get(&id).copied().unwrap_or_default();
+                let known = borrowed.as_ref().and_then(|index| index.get(&id));
+                ProviderModelOption {
+                    context_window: advertised
+                        .context_window
+                        .or_else(|| known.and_then(|row| row.context_window)),
+                    max_tokens: advertised
+                        .max_tokens
+                        .or_else(|| known.and_then(|row| row.max_tokens)),
+                    name: known
+                        .map(|row| row.name.clone())
+                        .unwrap_or_else(|| id.clone()),
+                    id,
+                    protocol: Some(api.clone()),
+                    endpoint: Some(endpoint.clone()),
+                }
             })
             .collect(),
     })
@@ -594,16 +640,21 @@ pub async fn pi_provider_models_import(
         });
     }
 
-    let ids: Vec<String> = models
+    let rows: Vec<providers::CustomModel> = models
         .iter()
-        .map(|model| model.id.trim().to_string())
-        .filter(|id| !id.is_empty())
+        .map(|model| providers::CustomModel {
+            id: model.id.trim().to_string(),
+            name: Some(model.name.clone()),
+            context_window: model.context_window,
+            max_tokens: model.max_tokens,
+        })
+        .filter(|row| !row.id.is_empty())
         .collect();
     if providers::custom_target(state.home(), &provider_id).is_none() {
         return Err(format!("models.json has no provider called {provider_id:?}"));
     }
     let home = state.home().to_path_buf();
-    providers::add_custom_provider_models(&home, &provider_id, &ids)
+    providers::add_custom_provider_models(&home, &provider_id, &rows)
         .map_err(|error| error.to_wire())?;
     state.with_service(|service| {
         // Local read: the models are on disk now, and a sync that probes would
@@ -620,14 +671,36 @@ fn read_catalogue(
     module: &Path,
     provider_id: &str,
 ) -> Result<Vec<ProviderModelOption>, String> {
+    run_catalogue(node, helper, module, &["--provider", provider_id])
+}
+
+/// Every model pi ships with, across all providers, for looking up ids a custom
+/// gateway answered with.
+///
+/// A gateway that reports nothing about its windows still serves models pi knows
+/// by name (`gpt-5`, `claude-sonnet-4-5`), and borrowing the curated numbers is
+/// better than leaving them out — but a lookup that fails is not a failed sync.
+fn read_catalogue_index(
+    node: &Path,
+    helper: &Path,
+    module: &Path,
+) -> Option<std::collections::HashMap<String, ProviderModelOption>> {
+    let rows = run_catalogue(node, helper, module, &["--all"]).ok()?;
+    Some(rows.into_iter().map(|row| (row.id.clone(), row)).collect())
+}
+
+fn run_catalogue(
+    node: &Path,
+    helper: &Path,
+    module: &Path,
+    args: &[&str],
+) -> Result<Vec<ProviderModelOption>, String> {
     let mut command = Command::new(node);
-    command
-        .arg(helper)
-        .arg("--module")
-        .arg(module)
-        .arg("--provider")
-        .arg(provider_id)
-        .env_remove("NODE_OPTIONS");
+    command.arg(helper).arg("--module").arg(module);
+    for arg in args {
+        command.arg(arg);
+    }
+    command.env_remove("NODE_OPTIONS");
     let output = anvil_catalog::runtime::process::run_prepared(
         command,
         "pi model catalogue",
@@ -638,7 +711,7 @@ fn read_catalogue(
     if !output.success() {
         let detail = output.stderr.trim();
         return Err(if detail.is_empty() {
-            format!("pi could not list {provider_id}'s models")
+            "pi could not list its models".to_string()
         } else {
             detail.to_string()
         });
@@ -656,6 +729,8 @@ fn read_catalogue(
             },
             protocol: Some(entry.api).filter(|value| !value.is_empty()),
             endpoint: Some(entry.base_url).filter(|value| !value.is_empty()),
+            context_window: entry.context_window,
+            max_tokens: entry.max_tokens,
             id: entry.id,
         })
         .collect())
