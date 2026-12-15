@@ -24,6 +24,11 @@ description = "Allows opening an http(s) link from an assistant answer in the sy
 commands.allow = ["open_external"]
 
 [[permission]]
+identifier = "allow-read-image-preview"
+description = "Allows reading one image file as a data URL for the file preview, after the host has resolved the path under the workspace."
+commands.allow = ["read_image_preview"]
+
+[[permission]]
 identifier = "allow-catalog-snapshot"
 description = "Allows reading the runtime registry, models, skills and MCP snapshot (runs the startup scan once)."
 commands.allow = ["catalog_snapshot"]
@@ -334,6 +339,16 @@ description = "Allows asking a provider for its model list before a custom provi
 commands.allow = ["pi_provider_models_fetch"]
 
 [[permission]]
+identifier = "allow-pi-provider-models"
+description = "Allows listing the models one connected provider offers, from pi's catalogue or from the provider's own endpoint."
+commands.allow = ["pi_provider_models"]
+
+[[permission]]
+identifier = "allow-pi-provider-models-import"
+description = "Allows adding the models the reader picked from that list to the catalog."
+commands.allow = ["pi_provider_models_import"]
+
+[[permission]]
 identifier = "allow-pi-provider-custom-save"
 description = "Allows adding a custom provider (or overriding a built-in provider's endpoint) in pi's models.json."
 commands.allow = ["pi_provider_custom_save"]
@@ -400,6 +415,11 @@ commands.allow = ["browser_page_reply"]
 identifier = "allow-browser-action"
 description = "Allows the pane's toolbar to navigate back, forward or reload."
 commands.allow = ["browser_action"]
+
+[[permission]]
+identifier = "allow-browser-scroll"
+description = "Allows the app's own page to forward a wheel gesture to the pane, when the pane's page never took focus."
+commands.allow = ["browser_scroll"]
 
 [[permission]]
 identifier = "allow-schedule-overview"
