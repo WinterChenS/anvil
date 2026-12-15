@@ -191,6 +191,9 @@ mod tests {
         assert_eq!(ids, vec!["codex".to_string(), "pi".to_string()]);
     }
 
+    /// PATHEXT and the `.exe` suffix are Windows behaviour; elsewhere the
+    /// lookup is a plain PATH walk, covered by the miss below.
+    #[cfg(windows)]
     #[test]
     fn finds_an_executable_that_exists() {
         // `cmd` resolves through PATHEXT to a real executable, never a shim.

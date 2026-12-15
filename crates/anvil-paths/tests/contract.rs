@@ -9,6 +9,13 @@
 //! to C:. Reject cases that would need a C: fixture use the injectable
 //! [`Resolver`] instead, except for the cross-volume junction case where the
 //! absence of a C: marker is itself the assertion.
+//!
+//! The rule itself is Windows-only (ADR 0005 narrowed acceptance to win-x64 on
+//! Windows 10, and there is no D: volume elsewhere), so the suite is compiled
+//! only there. A macOS or Linux port needs its own acceptance rule and its own
+//! contract tests; running these assertions elsewhere would test nothing.
+
+#![cfg(windows)]
 
 use std::fs;
 use std::io;

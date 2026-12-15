@@ -242,8 +242,26 @@ struct TempHome {
     path: PathBuf,
 }
 
+/// Keep this suite off the live agent directory.
+///
+/// A Pi-hosted session exports `PI_CODING_AGENT_DIR` — Anvil itself exports it —
+/// and `providers::config_dir` honours it before the `home` argument. Without
+/// this, every test that wrote an MCP declaration wrote it into the running
+/// install: `~/.anvil/mcp.json` collected a `demo` server carrying the test
+/// token. Removing the variable once, before the first `TempHome`, makes `home`
+/// the only place this suite writes.
+fn isolate_agent_dir() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY (edition 2024): this runs before the first store or config call
+        // in this binary, and no test here needs the variable.
+        unsafe { std::env::remove_var("PI_CODING_AGENT_DIR") };
+    });
+}
+
 impl TempHome {
     fn new(label: &str) -> Self {
+        isolate_agent_dir();
         let path = std::env::temp_dir().join(format!(
             "anvil-catalog-{label}-{}-{}",
             std::process::id(),
@@ -975,6 +993,9 @@ fn probe_failure_is_recorded_not_thrown() {
     );
 }
 
+/// `C:\Skills` is the layout the Windows adapter reports; on other platforms
+/// the fake path is not absolute and the assertion would mean nothing.
+#[cfg(windows)]
 #[test]
 fn skill_records_preserve_source_root_for_duplicates() {
     let home = TempHome::new("skill-dup");
@@ -1706,7 +1727,14 @@ fn added_mcp_server_is_written_and_imported() {
     )
     .expect("write second");
 
-    let text = std::fs::read_to_string(home.path().join(".pi/agent/mcp.json")).expect("read");
+    // The path the runtime actually reads, not the one this test guesses: a
+    // bundled install points pi somewhere else entirely.
+    let path = anvil_catalog::providers::config_dir(&home.path()).join("mcp.json");
+    assert!(
+        path.starts_with(home.path()),
+        "the test must write inside its own home, got {path:?}"
+    );
+    let text = std::fs::read_to_string(&path).expect("read");
     let rows = mcp::from_pi_json("pi", &text, "test").expect("import");
     assert_eq!(
         rows.len(),

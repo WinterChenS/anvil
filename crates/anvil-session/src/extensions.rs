@@ -1161,6 +1161,9 @@ mod tests {
         assert!(status.detail.is_none());
     }
 
+    /// Stripping `\\?\` is what Windows verbatim paths need; on macOS and Linux
+    /// the prefix never appears and `\\?\C:\pi` is just a relative name.
+    #[cfg(windows)]
     #[test]
     fn a_verbatim_path_is_shown_without_the_windows_prefix() {
         // The source is canonicalised before it is reported; the notice must not

@@ -482,6 +482,9 @@ mod tests {
         assert!(!windows_gone(b"not json"));
     }
 
+    /// `icacls` and `whoami /user` are what turn a name into a SID; the test
+    /// means nothing on a host without them.
+    #[cfg(windows)]
     #[test]
     fn acl_arguments_use_sids_not_account_names() {
         let args = agent_desktop_acl_args(Path::new(r"D:\tmp\home")).expect("acl args");
