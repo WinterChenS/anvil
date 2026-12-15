@@ -373,7 +373,11 @@ pub async fn pi_provider_custom_save(
     Ok(providers::snapshot(&home))
 }
 
-/// What the limits editor submits: two numbers for one model.
+/// What the limits editor submits for one model.
+///
+/// The window, the output budget and the reasoning ladder land in `models.json`;
+/// the compaction budget lands in `settings.json`. One dialog, both files, so the
+/// editor shows one answer about what the model will really run with.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelLimitsDraft {
@@ -383,15 +387,30 @@ pub struct ModelLimitsDraft {
     pub context_window: Option<i64>,
     #[serde(default)]
     pub max_tokens: Option<i64>,
+    /// `false` as well as "nothing said": the store only writes it when the
+    /// model already declares something about reasoning.
+    #[serde(default)]
+    pub reasoning: bool,
+    /// Ladder the model should offer, in pi's order.
+    #[serde(default)]
+    pub thinking_levels: Vec<String>,
+    #[serde(default)]
+    pub reserve_tokens: Option<i64>,
+    #[serde(default)]
+    pub keep_recent_tokens: Option<i64>,
 }
 
-/// Write the window and output budget one model runs under.
+/// Write what one model runs under: window, output budget, thinking ladder and
+/// compaction budget.
 ///
-/// pi reads both from `models.json` at start-up: its own auto-compaction uses
-/// `contextWindow - reserve`, and the page's gauge divides by the same number.
-/// A window declared far above the real route is why a context can read five
-/// percent full while the provider is about to cut the stream, so correcting it
-/// here is the fix, not a cosmetic field.
+/// pi reads all of it at start-up, from two files: the window, the budget and
+/// the reasoning keys come from `models.json` overrides, while
+/// `reserveTokens`/`keepRecentTokens` are `settings.json`'s
+/// `compaction.modelOverrides["<provider>/<model>"]`. Its own auto-compaction
+/// uses `contextWindow - reserve` and the page's gauge divides by the same
+/// window, so a window declared far above the real route makes a context read
+/// five percent full while the provider is about to cut the stream. Correcting
+/// it here is the fix, not a cosmetic field.
 #[tauri::command]
 pub async fn pi_provider_model_limits(
     state: State<'_, CatalogState>,
@@ -402,8 +421,14 @@ pub async fn pi_provider_model_limits(
         &home,
         &draft.provider_id,
         &draft.model_id,
-        draft.context_window,
-        draft.max_tokens,
+        &providers::ModelLimits {
+            context_window: draft.context_window,
+            max_tokens: draft.max_tokens,
+            reasoning: draft.reasoning,
+            thinking_levels: draft.thinking_levels,
+            reserve_tokens: draft.reserve_tokens,
+            keep_recent_tokens: draft.keep_recent_tokens,
+        },
     )
     .map_err(|error| error.to_wire())?;
     // The numbers are read by the runtime, not by this page: re-probe and
@@ -467,6 +492,13 @@ pub struct ProviderModelOption {
     pub context_window: Option<i64>,
     #[serde(default)]
     pub max_tokens: Option<i64>,
+    /// Reasoning levels the model's own catalogue entry supports, in pi's order.
+    ///
+    /// Empty when the source does not say — a custom gateway is asked over HTTP
+    /// and lists ids only, so it never gets this. Borrowing pi's answer for the
+    /// same id would offer `xhigh` on a route that rejects it.
+    #[serde(default)]
+    pub thinking_levels: Vec<String>,
 }
 
 /// What "sync models" found, and where it came from.
@@ -502,6 +534,8 @@ struct CatalogueEntry {
     context_window: Option<i64>,
     #[serde(default)]
     max_tokens: Option<i64>,
+    #[serde(default)]
+    thinking_levels: Vec<String>,
 }
 
 /// List the models a provider offers.
@@ -594,6 +628,10 @@ pub async fn pi_provider_models(
                     max_tokens: advertised
                         .max_tokens
                         .or_else(|| known.and_then(|row| row.max_tokens)),
+                    // Deliberately not borrowed the way the numbers above are:
+                    // pi's curated entry describes pi's own route, and a gateway
+                    // answering under the same id need not accept that ladder.
+                    thinking_levels: Vec::new(),
                     name: known
                         .map(|row| row.name.clone())
                         .unwrap_or_else(|| id.clone()),
@@ -631,6 +669,12 @@ pub async fn pi_provider_models_import(
                     },
                     protocol: model.protocol.as_deref(),
                     endpoint: model.endpoint.as_deref(),
+                    thinking_levels: &model.thinking_levels,
+                    // The catalogue's own numbers, so the row the picker offers
+                    // is the row pi will run: without them the chat gauge falls
+                    // back to 128k for every synced model.
+                    context_window: model.context_window,
+                    max_tokens: model.max_tokens,
                 })
                 .collect();
             service
@@ -731,6 +775,7 @@ fn run_catalogue(
             endpoint: Some(entry.base_url).filter(|value| !value.is_empty()),
             context_window: entry.context_window,
             max_tokens: entry.max_tokens,
+            thinking_levels: entry.thinking_levels,
             id: entry.id,
         })
         .collect())
@@ -1080,6 +1125,64 @@ mod tests {
                 "the helper must not write files itself ({writer})"
             );
         }
+    }
+
+    /// The helper is run for real, against a stand-in provider bundle.
+    ///
+    /// `thinkingLevels` is what the composer's effort menu is built from, and
+    /// the rule behind it (a model's own `reasoning` / `thinkingLevelMap`) is
+    /// duplicated from pi's core: a check that only read the source text would
+    /// stay green while emitting a ladder pi never offers.
+    #[test]
+    fn the_helper_reports_the_levels_each_model_accepts() {
+        let node = anvil_catalog::runtime::process::preferred_node()
+            .expect("these tests need Node; the product itself ships one");
+        let dir = std::env::temp_dir().join(format!("anvil-pi-models-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let module = dir.join("providers.mjs");
+        std::fs::write(
+            &module,
+            r#"export function builtinProviders() {
+  return [{
+    id: 'demo',
+    getModels() {
+      return [
+        { id: 'plain', name: 'Plain' },
+        { id: 'thinker', name: 'Thinker', reasoning: true },
+        { id: 'narrowed', name: 'Narrowed', reasoning: true, thinkingLevelMap: { high: null, max: 'max_tokens_64k' } },
+        { id: 'everything', name: 'Everything', reasoning: true, thinkingLevelMap: { xhigh: 'x', max: 'y' } },
+      ]
+    },
+  }]
+}
+"#,
+        )
+        .expect("write module");
+        let helper = dir.join("pi-models.mjs");
+        std::fs::write(&helper, MODEL_HELPER).expect("write helper");
+
+        let models = run_catalogue(node, &helper, &module, &["--provider", "demo"])
+            .expect("the helper answers");
+        let levels = |id: &str| {
+            models
+                .iter()
+                .find(|model| model.id == id)
+                .unwrap_or_else(|| panic!("{id} is missing from the reply"))
+                .thinking_levels
+                .clone()
+        };
+        assert_eq!(levels("plain"), ["off"]);
+        assert_eq!(
+            levels("thinker"),
+            ["off", "minimal", "low", "medium", "high"],
+            "xhigh and max are opt-in"
+        );
+        assert_eq!(levels("narrowed"), ["off", "minimal", "low", "medium", "max"]);
+        assert_eq!(
+            levels("everything"),
+            ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

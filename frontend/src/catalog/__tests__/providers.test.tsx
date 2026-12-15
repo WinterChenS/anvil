@@ -72,6 +72,10 @@ function providersFixture(): ProviderSnapshot {
             contextWindow: 1_000_000,
             maxTokens: 384_000,
             overridden: true,
+            reasoning: true,
+            thinkingLevels: ['off', 'low', 'high'],
+            reserveTokens: 16_384,
+            keepRecentTokens: 20_000,
           },
         ],
       }),
@@ -709,11 +713,15 @@ describe('model limits', () => {
       expect(host.calls.some((call) => call.command === 'pi_provider_model_limits')).toBe(true),
     )
     const call = host.calls.find((entry) => entry.command === 'pi_provider_model_limits')
+    // The command takes one struct argument. Flat keys deserialise to nothing,
+    // so this assertion is the one that keeps "save" from failing on the host.
     expect(call?.args).toMatchObject({
-      providerId: 'my-gateway',
-      modelId: 'qwen3-coder',
-      contextWindow: 65536,
-      maxTokens: 384000,
+      draft: {
+        providerId: 'my-gateway',
+        modelId: 'qwen3-coder',
+        contextWindow: 65536,
+        maxTokens: 384000,
+      },
     })
   })
 
@@ -751,10 +759,86 @@ describe('model limits', () => {
     const calls = host.calls.filter((call) => call.command === 'pi_provider_model_limits')
     expect(calls).toHaveLength(1)
     expect(calls[0].args).toMatchObject({
-      providerId: 'deepseek',
-      modelId: 'qwen3-coder',
-      contextWindow: 65536,
-      maxTokens: null,
+      draft: {
+        providerId: 'deepseek',
+        modelId: 'qwen3-coder',
+        contextWindow: 65536,
+        maxTokens: null,
+      },
+    })
+  })
+
+  it('saves the thinking ladder and the compaction budget in the same draft', async () => {
+    const host = installHost()
+    render(
+      <LanguageProvider>
+        <CatalogProvidersPanel />
+      </LanguageProvider>,
+    )
+
+    const row = await screen.findByTestId('provider-row-my-gateway')
+    await userEvent.click(within(row).getByTestId('provider-limits-my-gateway'))
+    const dialog = await screen.findByTestId('provider-limits-dialog')
+
+    // The boxes start from what pi composed, so an untouched ladder is not
+    // silently narrowed by opening the dialog.
+    expect(within(dialog).getByLabelText('qwen3-coder 的 off 档位')).toBeChecked()
+    expect(within(dialog).getByLabelText('qwen3-coder 的 low 档位')).toBeChecked()
+    expect(within(dialog).getByLabelText('qwen3-coder 的 high 档位')).toBeChecked()
+
+    await userEvent.click(within(dialog).getByLabelText('qwen3-coder 的 medium 档位'))
+    await userEvent.click(within(dialog).getByLabelText('qwen3-coder 的 high 档位'))
+    const reserve = within(dialog).getByLabelText('qwen3-coder 的压缩预留 tokens')
+    await userEvent.clear(reserve)
+    await userEvent.type(reserve, '32768')
+
+    await userEvent.click(within(dialog).getByTestId('provider-limits-save'))
+    await waitFor(() =>
+      expect(host.calls.some((call) => call.command === 'pi_provider_model_limits')).toBe(true),
+    )
+    const call = host.calls.find((entry) => entry.command === 'pi_provider_model_limits')
+    // One draft carries both files' worth of limits; pi's order, not the tick
+    // order, is what goes out.
+    expect(call?.args).toMatchObject({
+      draft: {
+        providerId: 'my-gateway',
+        modelId: 'qwen3-coder',
+        reasoning: true,
+        thinkingLevels: ['off', 'low', 'medium'],
+        reserveTokens: 32768,
+        keepRecentTokens: 20000,
+      },
+    })
+  })
+
+  it('offers no level boxes for a model that never declared thinking', async () => {
+    const host = installHost()
+    render(
+      <LanguageProvider>
+        <CatalogProvidersPanel />
+      </LanguageProvider>,
+    )
+
+    const row = await screen.findByTestId('provider-row-my-gateway')
+    await userEvent.click(within(row).getByTestId('provider-limits-my-gateway'))
+    const dialog = await screen.findByTestId('provider-limits-dialog')
+
+    // `second-model` declared nothing about reasoning, so the ladder is not
+    // editable: a tick there would offer a level the route may reject.
+    expect(within(dialog).getByLabelText('second-model 的 low 档位')).toBeDisabled()
+
+    await userEvent.click(within(dialog).getByLabelText('qwen3-coder 的 low 档位'))
+    await userEvent.click(within(dialog).getByLabelText('qwen3-coder 是否支持思考'))
+    await userEvent.click(within(dialog).getByTestId('provider-limits-save'))
+
+    await waitFor(() =>
+      expect(host.calls.some((call) => call.command === 'pi_provider_model_limits')).toBe(true),
+    )
+    const call = host.calls.find((entry) => entry.command === 'pi_provider_model_limits')
+    // Thinking switched off is one level, which is what pi itself reports for
+    // `reasoning: false`.
+    expect(call?.args).toMatchObject({
+      draft: { reasoning: false, thinkingLevels: ['off'] },
     })
   })
 

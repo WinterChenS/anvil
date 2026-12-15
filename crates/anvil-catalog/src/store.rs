@@ -205,6 +205,15 @@ impl Store {
         // `CREATE TABLE IF NOT EXISTS` never adds a column to a database that
         // already exists, and the catalog has lived on user machines since G1.
         self.add_column_if_missing("models", "enabled", "INTEGER NOT NULL DEFAULT 1")?;
+        // Reasoning effort is per model, and a model the source says nothing
+        // has no restriction: the empty default is what the composer reads as
+        // "offer every level", so an existing catalog keeps working untouched.
+        self.add_column_if_missing("models", "thinking_levels", "TEXT NOT NULL DEFAULT '[]'")?;
+        // The numbers pi's context management reads. NULL is "the source did not
+        // say" and is the right default for a catalog written before this
+        // column existed: 0 would read as a zero-token window.
+        self.add_column_if_missing("models", "context_window", "INTEGER")?;
+        self.add_column_if_missing("models", "max_tokens", "INTEGER")?;
         // A probe's tool list is what makes a connector page say "12 actions"
         // instead of guessing; databases from before that column just have none.
         self.add_column_if_missing("mcp", "tools", "TEXT NOT NULL DEFAULT '[]'")?;
@@ -494,14 +503,20 @@ impl Store {
             let mut insert = transaction.prepare(
                 "INSERT INTO models (
                     runtime_id, model_id, display_name, origin, protocol, endpoint,
-                    credential_ref, verified, verified_at, is_default, enabled, updated_at
-                 ) VALUES (?1, ?2, ?3, 'discovered', ?4, ?5, NULL, 0, NULL, 0, 1, ?6)
+                    credential_ref, verified, verified_at, is_default, enabled, updated_at,
+                    thinking_levels, context_window, max_tokens
+                 ) VALUES (?1, ?2, ?3, 'discovered', ?4, ?5, NULL, 0, NULL, 0, 1, ?6, ?7, ?8, ?9)
                  ON CONFLICT(runtime_id, model_id) DO UPDATE SET
                     display_name = excluded.display_name,
                     -- The endpoint is what a model check posts to; dropping it
                     -- left every discovered row unverifiable.
                     endpoint = excluded.endpoint,
-                    updated_at = excluded.updated_at",
+                    updated_at = excluded.updated_at,
+                    thinking_levels = excluded.thinking_levels,
+                    -- A rescan is the newest word on the numbers too: a window
+                    -- the provider stopped declaring has to stop being shown.
+                    context_window = excluded.context_window,
+                    max_tokens = excluded.max_tokens",
             )?;
             for model in models {
                 insert.execute(params![
@@ -510,7 +525,10 @@ impl Store {
                     model.display_name,
                     model.protocol,
                     model.endpoint,
-                    fetched_at
+                    fetched_at,
+                    encode_names(&model.thinking_levels),
+                    model.context_window,
+                    model.max_tokens
                 ])?;
             }
         }
@@ -768,11 +786,13 @@ impl Store {
     pub fn models(&self) -> Result<Vec<ModelRecord>> {
         let mut statement = self.connection.prepare(
             "SELECT runtime_id, model_id, display_name, origin, protocol, endpoint,
-                    verified, verified_at, is_default, updated_at, credential_ref, enabled
+                    verified, verified_at, is_default, updated_at, credential_ref, enabled,
+                    thinking_levels, context_window, max_tokens
              FROM models ORDER BY runtime_id, is_default DESC, model_id",
         )?;
         let rows = statement.query_map([], |row| {
             let credential: Option<String> = row.get(10)?;
+            let thinking_levels: String = row.get(12)?;
             Ok(ModelRecord {
                 runtime_id: row.get(0)?,
                 model_id: row.get(1)?,
@@ -786,6 +806,9 @@ impl Store {
                 updated_at: row.get(9)?,
                 has_credential: credential.is_some(),
                 enabled: row.get::<_, i64>(11)? == 1,
+                thinking_levels: serde_json::from_str(&thinking_levels).unwrap_or_default(),
+                context_window: row.get(13)?,
+                max_tokens: row.get(14)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -1375,8 +1398,9 @@ impl Store {
         self.connection.execute(
             "INSERT INTO models (
                 runtime_id, model_id, display_name, origin, protocol, endpoint,
-                credential_ref, verified, verified_at, is_default, enabled, updated_at
-             ) VALUES (?1, ?2, ?3, 'custom', ?4, ?5, ?6, 0, NULL, 0, 1, ?7)
+                credential_ref, verified, verified_at, is_default, enabled, updated_at,
+                thinking_levels, context_window, max_tokens
+             ) VALUES (?1, ?2, ?3, 'custom', ?4, ?5, ?6, 0, NULL, 0, 1, ?7, ?8, ?9, ?10)
              ON CONFLICT(runtime_id, model_id) DO UPDATE SET
                 display_name = excluded.display_name,
                 origin = 'custom',
@@ -1386,6 +1410,8 @@ impl Store {
                 verified = 0,
                 verified_at = NULL,
                 enabled = 1,
+                context_window = excluded.context_window,
+                max_tokens = excluded.max_tokens,
                 updated_at = excluded.updated_at",
             params![
                 model.runtime_id,
@@ -1394,7 +1420,10 @@ impl Store {
                 model.protocol,
                 model.endpoint,
                 model.credential_ref,
-                model.updated_at
+                model.updated_at,
+                encode_names(model.thinking_levels),
+                model.context_window,
+                model.max_tokens
             ],
         )?;
         Ok(())
@@ -1426,8 +1455,9 @@ impl Store {
             let mut insert = transaction.prepare(
                 "INSERT INTO models (
                     runtime_id, model_id, display_name, origin, protocol, endpoint,
-                    credential_ref, verified, verified_at, is_default, enabled, updated_at
-                 ) VALUES (?1, ?2, ?3, 'provider', ?4, ?5, NULL, 0, NULL, 0, 1, ?6)
+                    credential_ref, verified, verified_at, is_default, enabled, updated_at,
+                    thinking_levels, context_window, max_tokens
+                 ) VALUES (?1, ?2, ?3, 'provider', ?4, ?5, NULL, 0, NULL, 0, 1, ?6, ?7, ?8, ?9)
                  ON CONFLICT(runtime_id, model_id) DO UPDATE SET
                     display_name = excluded.display_name,
                     protocol = CASE WHEN models.origin = 'custom'
@@ -1435,6 +1465,14 @@ impl Store {
                     endpoint = CASE WHEN models.origin = 'custom'
                         THEN models.endpoint ELSE excluded.endpoint END,
                     enabled = 1,
+                    -- Same rule as the two above: a hand-added row is the user's
+                    -- own declaration, so a catalogue must not overwrite it.
+                    thinking_levels = CASE WHEN models.origin = 'custom'
+                        THEN models.thinking_levels ELSE excluded.thinking_levels END,
+                    context_window = CASE WHEN models.origin = 'custom'
+                        THEN models.context_window ELSE excluded.context_window END,
+                    max_tokens = CASE WHEN models.origin = 'custom'
+                        THEN models.max_tokens ELSE excluded.max_tokens END,
                     updated_at = excluded.updated_at",
             )?;
             for row in rows {
@@ -1444,7 +1482,10 @@ impl Store {
                     row.display_name,
                     row.protocol,
                     row.endpoint,
-                    at
+                    at,
+                    encode_names(row.thinking_levels),
+                    row.context_window,
+                    row.max_tokens
                 ])?;
             }
         }
@@ -1821,6 +1862,11 @@ pub struct CustomModel<'a> {
     pub endpoint: Option<&'a str>,
     pub credential_ref: Option<&'a str>,
     pub updated_at: &'a str,
+    /// Only discovery or a provider catalogue can know these; a model typed in
+    /// by hand has no declaration, so the caller passes `&[]` / `None`.
+    pub thinking_levels: &'a [String],
+    pub context_window: Option<i64>,
+    pub max_tokens: Option<i64>,
 }
 
 /// One model taken from a provider's own catalogue.
@@ -1829,6 +1875,12 @@ pub struct ProviderModel<'a> {
     pub display_name: &'a str,
     pub protocol: Option<&'a str>,
     pub endpoint: Option<&'a str>,
+    /// What the provider's own catalogue says this model can reason with.
+    pub thinking_levels: &'a [String],
+    /// What the provider's own catalogue says it runs under. `None` when the
+    /// source did not say, which is not the same as a number.
+    pub context_window: Option<i64>,
+    pub max_tokens: Option<i64>,
 }
 
 /// Convenience for tests: the capability payload a fresh row carries.
@@ -1981,5 +2033,227 @@ mod tests {
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].id, "pi:unavailable");
         assert_eq!(rows[0].status, "adapter_failed");
+    }
+
+    fn discovered_model(id: &str, levels: &[&str]) -> ModelRecord {
+        ModelRecord {
+            runtime_id: "pi".to_string(),
+            model_id: id.to_string(),
+            display_name: id.to_string(),
+            origin: "discovered".to_string(),
+            protocol: Some("openai".to_string()),
+            endpoint: None,
+            verified: false,
+            verified_at: None,
+            is_default: false,
+            enabled: false,
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+            has_credential: false,
+            context_window: None,
+            max_tokens: None,
+            thinking_levels: levels.iter().map(|level| (*level).to_string()).collect(),
+        }
+    }
+
+    fn levels_of(store: &Store, model_id: &str) -> Vec<String> {
+        model_row(store, model_id).thinking_levels
+    }
+
+    fn model_row(store: &Store, model_id: &str) -> ModelRecord {
+        store
+            .models()
+            .expect("models")
+            .into_iter()
+            .find(|row| row.model_id == model_id)
+            .expect("the row exists")
+    }
+
+    /// The window and output budget travel with the row through every writer.
+    ///
+    /// Neither number is decoration: pi's auto-compaction triggers at
+    /// `contextWindow - reserve` and the chat gauge divides by the same window,
+    /// so a writer that drops them leaves both on pi's 128k fallback while the
+    /// page shows whatever the source said.
+    #[test]
+    fn every_model_writer_keeps_the_context_window() {
+        let mut store = Store::open_in_memory().expect("store");
+        let at = "2026-01-01T00:00:00Z";
+        store
+            .replace_models(
+                "pi",
+                &[ModelRecord {
+                    context_window: Some(1_000_000),
+                    max_tokens: Some(64_000),
+                    ..discovered_model("wide", &[])
+                }],
+                at,
+            )
+            .expect("discovery");
+        let row = model_row(&store, "wide");
+        assert_eq!(row.context_window, Some(1_000_000));
+        assert_eq!(row.max_tokens, Some(64_000));
+
+        // A model nobody wrote a number for stays unknown, not zero: pi's own
+        // fallback is what runs, and the page has to be able to say so.
+        store
+            .replace_models("pi", &[discovered_model("bare", &[])], at)
+            .expect("rescan");
+        let row = model_row(&store, "bare");
+        assert_eq!(row.context_window, None);
+        assert_eq!(row.max_tokens, None);
+
+        store
+            .import_models(
+                "pi",
+                &[ProviderModel {
+                    model_id: "claude-sonnet-4-5",
+                    display_name: "Claude Sonnet 4.5",
+                    protocol: Some("anthropic-messages"),
+                    endpoint: Some("https://api.anthropic.com"),
+                    thinking_levels: &[],
+                    context_window: Some(200_000),
+                    max_tokens: Some(64_000),
+                }],
+                at,
+            )
+            .expect("catalogue");
+        let row = model_row(&store, "claude-sonnet-4-5");
+        assert_eq!(row.context_window, Some(200_000));
+        assert_eq!(row.max_tokens, Some(64_000));
+
+        store
+            .upsert_custom_model(CustomModel {
+                runtime_id: "pi",
+                model_id: "hand-added",
+                display_name: "Hand added",
+                protocol: Some("openai"),
+                endpoint: None,
+                credential_ref: None,
+                updated_at: at,
+                thinking_levels: &[],
+                context_window: Some(32_768),
+                max_tokens: Some(8_192),
+            })
+            .expect("custom");
+        let row = model_row(&store, "hand-added");
+        assert_eq!(row.context_window, Some(32_768));
+        assert_eq!(row.max_tokens, Some(8_192));
+    }
+
+    /// Every writer keeps the ladder, and a later scan may narrow it.
+    ///
+    /// The composer builds its menu from this column: a writer that drops it
+    /// silently turns a synced model back into "offer every level", which is the
+    /// state this feature exists to end.
+    #[test]
+    fn every_model_writer_keeps_the_thinking_levels() {
+        let mut store = Store::open_in_memory().expect("store");
+        let at = "2026-01-01T00:00:00Z";
+        store
+            .replace_models(
+                "pi",
+                &[
+                    discovered_model("thinker", &["off", "low", "high"]),
+                    discovered_model("plain", &["off"]),
+                ],
+                at,
+            )
+            .expect("discovery");
+        assert_eq!(levels_of(&store, "thinker"), ["off", "low", "high"]);
+        assert_eq!(levels_of(&store, "plain"), ["off"]);
+
+        store
+            .replace_models("pi", &[discovered_model("thinker", &["off"])], at)
+            .expect("rescan");
+        assert_eq!(
+            levels_of(&store, "thinker"),
+            ["off"],
+            "a rescan that reports a narrower ladder has to be written"
+        );
+
+        store
+            .import_models(
+                "pi",
+                &[ProviderModel {
+                    model_id: "claude-opus-4-5",
+                    display_name: "Claude Opus 4.5",
+                    protocol: Some("anthropic-messages"),
+                    endpoint: Some("https://api.anthropic.com"),
+                    thinking_levels: &["off".to_string(), "high".to_string()],
+                    context_window: None,
+                    max_tokens: None,
+                }],
+                at,
+            )
+            .expect("catalogue");
+        assert_eq!(levels_of(&store, "claude-opus-4-5"), ["off", "high"]);
+
+        store
+            .upsert_custom_model(CustomModel {
+                runtime_id: "pi",
+                model_id: "hand-added",
+                display_name: "Hand added",
+                protocol: Some("openai"),
+                endpoint: None,
+                credential_ref: None,
+                updated_at: at,
+                thinking_levels: &["off".to_string()],
+                context_window: None,
+                max_tokens: None,
+            })
+            .expect("custom");
+        assert_eq!(levels_of(&store, "hand-added"), ["off"]);
+    }
+
+    /// A catalog written by a build without the new model columns opens with
+    /// unknown values instead of a failed read.
+    ///
+    /// Empty is what the composer reads as "nothing declared, offer every
+    /// level", and `NULL` is what the page reads as "the model decides": an
+    /// upgraded install keeps working exactly as before.
+    #[test]
+    fn a_catalog_written_before_the_new_model_columns_still_opens() {
+        let root = std::env::temp_dir().join(format!(
+            "anvil-store-levels-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("scratch");
+        let path = root.join("catalog.sqlite");
+        {
+            // The `models` table exactly as the previous build left it.
+            let connection = rusqlite::Connection::open(&path).expect("old catalog");
+            connection
+                .execute_batch(
+                    "CREATE TABLE models (
+                        runtime_id TEXT NOT NULL,
+                        model_id TEXT NOT NULL,
+                        display_name TEXT NOT NULL,
+                        origin TEXT NOT NULL,
+                        protocol TEXT,
+                        endpoint TEXT,
+                        credential_ref TEXT,
+                        verified INTEGER NOT NULL DEFAULT 0,
+                        verified_at TEXT,
+                        is_default INTEGER NOT NULL DEFAULT 0,
+                        enabled INTEGER NOT NULL DEFAULT 1,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (runtime_id, model_id)
+                    );
+                    INSERT INTO models (runtime_id, model_id, display_name, origin, updated_at)
+                    VALUES ('pi', 'gpt-5', 'GPT 5', 'discovered', '2026-01-01T00:00:00Z');",
+                )
+                .expect("old schema");
+        }
+        let store = Store::open(&path).expect("open the old catalog");
+        assert_eq!(levels_of(&store, "gpt-5"), Vec::<String>::new());
+        let row = model_row(&store, "gpt-5");
+        assert_eq!(
+            (row.context_window, row.max_tokens),
+            (None, None),
+            "an old row must not claim a window nobody wrote"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

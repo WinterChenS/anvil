@@ -95,6 +95,9 @@ function snapshotFixture(): CatalogSnapshot {
         enabled: true,
         updatedAt: '2026-01-01T00:00:00Z',
         hasCredential: false,
+        thinkingLevels: [],
+        contextWindow: 400_000,
+        maxTokens: 32_000,
       },
       {
         runtimeId: 'pi',
@@ -109,6 +112,9 @@ function snapshotFixture(): CatalogSnapshot {
         enabled: true,
         updatedAt: '2026-01-01T00:00:00Z',
         hasCredential: true,
+        thinkingLevels: [],
+        contextWindow: null,
+        maxTokens: null,
       },
     ],
     skills: [

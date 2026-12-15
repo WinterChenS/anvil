@@ -611,6 +611,21 @@
   cursor: not-allowed;
 }
 
+/* A value the runtime owns rather than the form: it reads as a disabled field,
+   so nobody mistakes it for something this page forgot to wire up. */
+.agents-static {
+  display: flex;
+  align-items: center;
+  min-height: 38px;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--fg-2);
+  font-size: var(--text-base);
+  line-height: 1.4;
+}
+
 .agents-field small {
   color: var(--muted);
   font-size: var(--text-2xs);
@@ -693,6 +708,14 @@
   color: var(--muted);
   font-size: var(--text-xs);
   line-height: 1.55;
+}
+
+/* The global switches this page can only report: a chip, not a control. */
+.agents-setting-row .agents-static {
+  flex: none;
+  min-height: 0;
+  padding: var(--space-1) var(--space-3);
+  white-space: nowrap;
 }
 
 .agents-switch {

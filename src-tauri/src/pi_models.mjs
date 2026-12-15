@@ -11,7 +11,12 @@
 // still has to guess at — and a guessed window is what makes auto-compaction
 // fire too late or never.
 //
-//   stdout  {"models":[{"id","name","api","baseUrl","contextWindow","maxTokens","reasoning"}]}
+// `thinkingLevels` is the same idea for reasoning effort: the levels this model
+// accepts, in pi's own order, so the composer can stop offering a level the
+// provider answers with an error. It is `[]`-safe — an entry that says nothing
+// about reasoning is reported as `["off"]`, never guessed at.
+//
+//   stdout  {"models":[{"id","name","api","baseUrl","contextWindow","maxTokens","reasoning","thinkingLevels"}]}
 //   stderr  a single human-readable reason when it fails
 //
 //   --provider <id>   the models one provider offers
@@ -40,6 +45,32 @@ if (!modulePath || (!providerId && !everyProvider)) {
   )
 }
 
+// pi's level ladder, widest last. Order matters: the composer clamps upward
+// from the level the reader picked, so this array is the walk order.
+const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+
+/**
+ * The levels pi's own `getSupportedThinkingLevels` would offer this model.
+ *
+ * Copied rather than imported: the helper loads pi's providers bundle, not its
+ * core, and the composer must not disagree with the runtime about what a
+ * model accepts. Two rules beyond "reasoning is on":
+ *
+ * - `thinkingLevelMap[level] === null` is pi's way of saying "not supported",
+ *   which is how a model narrows the ladder;
+ * - `xhigh` and `max` cost real money and most routes reject them, so pi makes
+ *   them opt-in — they exist only when the map names them.
+ */
+function thinkingLevels(model) {
+  if (model.reasoning !== true) return ['off']
+  return THINKING_LEVELS.filter((level) => {
+    const mapped = model.thinkingLevelMap?.[level]
+    if (mapped === null) return false
+    if (level === 'xhigh' || level === 'max') return mapped !== undefined
+    return true
+  })
+}
+
 function row(model) {
   return {
     id: model.id,
@@ -49,6 +80,7 @@ function row(model) {
     contextWindow: Number.isFinite(model.contextWindow) ? model.contextWindow : null,
     maxTokens: Number.isFinite(model.maxTokens) ? model.maxTokens : null,
     reasoning: model.reasoning === true,
+    thinkingLevels: thinkingLevels(model),
   }
 }
 

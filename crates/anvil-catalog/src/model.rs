@@ -258,6 +258,21 @@ pub struct ModelRecord {
     pub updated_at: String,
     /// Never the credential itself, only whether one is stored.
     pub has_credential: bool,
+    /// Context window in tokens, as the runtime will run this model.
+    ///
+    /// `None` is "nobody said", which is not the same as a number: pi then
+    /// falls back to 128k, and a row that guessed 400k here would make the chat
+    /// gauge read a quarter full while the provider is about to cut the stream.
+    pub context_window: Option<i64>,
+    /// Output budget in tokens, with the same "unknown" rule as above.
+    pub max_tokens: Option<i64>,
+    /// Reasoning-effort levels this model accepts, in pi's own order.
+    ///
+    /// Empty is "the source said nothing", which the composer reads as "offer
+    /// the whole ladder" — not "this model can only do `off`". Only a model that
+    /// declares `reasoning: false` really is limited to `off`.
+    #[serde(default)]
+    pub thinking_levels: Vec<String>,
 }
 
 /// One skill found in a runtime's skill roots.
@@ -291,6 +306,108 @@ pub struct ToolRecord {
 
 /// Thinking levels the runtime accepts, lowest first.
 pub const THINKING_LEVELS: [&str; 4] = ["off", "low", "medium", "high"];
+
+/// Pi's own reasoning ladder, narrowest first. Same order `--thinking` accepts.
+pub(crate) const PI_THINKING_LEVELS: [&str; 7] =
+    ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The thinking levels one `models.json` declaration supports.
+///
+/// The rule is pi's own `getSupportedThinkingLevels`, applied to what the entry
+/// itself says: `thinkingLevelMap[level] = null` removes a level, and
+/// `xhigh`/`max` only exist when the map names them (most routes reject them,
+/// so they are opt-in). Nothing is inferred from the model id or borrowed from
+/// pi's catalogue: a level this gateway would answer with an error is worse
+/// than no answer.
+///
+/// A missing `reasoning` key is *unknown*, not `false`. pi will run such a model
+/// without thinking, but the composer's honest default until the model declares
+/// its ladder is the full one — collapsing every hand-written provider entry to
+/// a single `Off` (which is what the previous rule did) told the reader their
+/// reasoning model had no reasoning at all. An explicit `reasoning: false` is a
+/// declaration and does narrow the ladder to `off`.
+///
+/// Shared by model discovery and the limits editor on purpose: what the editor
+/// offers to tick and what the catalog then reports have to be one rule.
+pub(crate) fn declared_thinking_levels(entry: &serde_json::Value) -> Vec<String> {
+    match entry.get("reasoning").and_then(serde_json::Value::as_bool) {
+        None => return Vec::new(),
+        Some(false) => return vec!["off".to_string()],
+        Some(true) => {}
+    }
+    PI_THINKING_LEVELS
+        .iter()
+        .filter(|level| {
+            let mapped = entry
+                .get("thinkingLevelMap")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|map| map.get(**level));
+            if mapped.is_some_and(serde_json::Value::is_null) {
+                return false;
+            }
+            !matches!(**level, "xhigh" | "max") || mapped.is_some()
+        })
+        .map(|level| (*level).to_string())
+        .collect()
+}
+
+/// One number a model runs under, with `modelOverrides` on top.
+///
+/// `modelOverrides` is the layer pi composes last — its `applyModelOverride`
+/// takes the override value whenever it has the key — so a corrected window
+/// wins over the one the entry declares. Reading only the entry is how the chat
+/// gauge came to divide by a number the runtime never used.
+pub(crate) fn effective_number(
+    entry: Option<&serde_json::Value>,
+    override_entry: Option<&serde_json::Value>,
+    key: &str,
+) -> Option<i64> {
+    let read = |value: &serde_json::Value| value.get(key).and_then(serde_json::Value::as_i64);
+    override_entry
+        .and_then(read)
+        .or_else(|| entry.and_then(read))
+}
+
+/// The declaration pi composes for one model: the entry with the override on top.
+///
+/// `reasoning` and `thinkingLevelMap` are valid override keys too, and pi merges
+/// the map key by key (a `null` there really removes a level). A reader that
+/// took either side on its own would disagree with the runtime after every save
+/// — the limits editor would offer levels pi no longer has, or keep hiding the
+/// one the user turned back on.
+pub(crate) fn merged_declaration(
+    entry: Option<&serde_json::Value>,
+    override_entry: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let mut merged = entry
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let Some(override_entry) = override_entry.and_then(serde_json::Value::as_object) else {
+        return serde_json::Value::Object(merged);
+    };
+    if let Some(reasoning) = override_entry.get("reasoning") {
+        merged.insert("reasoning".to_string(), reasoning.clone());
+    }
+    if let Some(override_map) = override_entry
+        .get("thinkingLevelMap")
+        .and_then(serde_json::Value::as_object)
+    {
+        let mut levels = merged
+            .get("thinkingLevelMap")
+            .and_then(serde_json::Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for (level, value) in override_map {
+            levels.insert(level.clone(), value.clone());
+        }
+        merged.insert(
+            "thinkingLevelMap".to_string(),
+            serde_json::Value::Object(levels),
+        );
+    }
+    serde_json::Value::Object(merged)
+}
 
 /// Permission modes the agent page offers, narrowest first.
 pub const PERMISSION_MODES: [&str; 4] = ["readonly", "medium", "high", "full"];

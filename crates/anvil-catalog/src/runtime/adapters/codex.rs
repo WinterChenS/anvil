@@ -99,6 +99,11 @@ impl CodexAdapter {
                 is_default: false,
                 updated_at: now.clone(),
                 has_credential: false,
+                // Codex's config says nothing about reasoning effort, and its
+                // models are named without numbers.
+                context_window: None,
+                max_tokens: None,
+                thinking_levels: Vec::new(),
             });
         }
         Ok(models)

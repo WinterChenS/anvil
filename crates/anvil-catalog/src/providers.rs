@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::error::{Error, Result};
+use crate::model::{PI_THINKING_LEVELS, declared_thinking_levels, effective_number, merged_declaration};
 
 /// One extra value a provider needs beside the key.
 ///
@@ -611,7 +612,7 @@ pub struct ProviderAccount {
     pub model_limits: Vec<ProviderModelLimits>,
 }
 
-/// One model of a provider, with the two numbers pi runs it under.
+/// One model of a provider, with the numbers pi runs it under.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderModelLimits {
@@ -623,6 +624,20 @@ pub struct ProviderModelLimits {
     /// it. The page shows a corrected row differently, and only a corrected row
     /// can be handed back to the catalogue value.
     pub overridden: bool,
+    /// Whether the declaration pi composes says this model can think at all.
+    ///
+    /// `false` covers both "declared off" and "nothing said". That is why a
+    /// save does not turn an unchecked box into `reasoning: false` for a model
+    /// that never mentioned it: saving a window must not switch thinking off on
+    /// a model pi itself ships as a reasoning model.
+    pub reasoning: bool,
+    /// The ladder that same declaration offers, narrowest first.
+    pub thinking_levels: Vec<String>,
+    /// Compaction budget for this model, from `settings.json`
+    /// (`compaction.modelOverrides["<provider>/<model>"]`). `None` means pi's
+    /// global default runs — the editor shows the field as untouched.
+    pub reserve_tokens: Option<i64>,
+    pub keep_recent_tokens: Option<i64>,
 }
 
 /// The two numbers pi will run each model of a `models.json` provider under.
@@ -632,10 +647,22 @@ pub struct ProviderModelLimits {
 /// is the order pi itself composes them in. An override for a model `models`
 /// does not list still counts: for a provider pi ships with, that is the only
 /// place the numbers can live.
-fn model_limits_of(entry: Option<&Value>) -> Vec<ProviderModelLimits> {
+///
+/// `compaction` is the `compaction.modelOverrides` object of `settings.json`,
+/// keyed `"<provider>/<model>"`. It is read here as well because the editor
+/// shows all of a model's limits in one place, and a value the page cannot see
+/// is a value the reader will overwrite by accident.
+fn model_limits_of(
+    provider_id: &str,
+    entry: Option<&Value>,
+    compaction: &Map<String, Value>,
+) -> Vec<ProviderModelLimits> {
     let Some(entry) = entry else {
         return Vec::new();
     };
+    let corrections = entry
+        .get("modelOverrides")
+        .and_then(Value::as_object);
     let mut rows: Vec<ProviderModelLimits> = Vec::new();
     if let Some(models) = entry.get("models").and_then(Value::as_array) {
         for item in models {
@@ -646,34 +673,54 @@ fn model_limits_of(entry: Option<&Value>) -> Vec<ProviderModelLimits> {
                 .map(str::trim)
                 .filter(|id| !id.is_empty());
             let Some(id) = id else { continue };
-            rows.push(ProviderModelLimits {
-                id: id.to_string(),
-                context_window: item.get("contextWindow").and_then(Value::as_i64),
-                max_tokens: item.get("maxTokens").and_then(Value::as_i64),
-                overridden: false,
-            });
+            let correction = corrections.and_then(|map| map.get(id));
+            rows.push(limits_row(
+                provider_id,
+                id,
+                Some(item),
+                correction,
+                compaction,
+            ));
         }
     }
-    if let Some(overrides) = entry.get("modelOverrides").and_then(Value::as_object) {
-        for (id, value) in overrides {
-            let window = value.get("contextWindow").and_then(Value::as_i64);
-            let max = value.get("maxTokens").and_then(Value::as_i64);
-            match rows.iter_mut().find(|row| row.id == *id) {
-                Some(row) => {
-                    row.context_window = window.or(row.context_window);
-                    row.max_tokens = max.or(row.max_tokens);
-                    row.overridden = true;
-                }
-                None => rows.push(ProviderModelLimits {
-                    id: id.clone(),
-                    context_window: window,
-                    max_tokens: max,
-                    overridden: true,
-                }),
+    if let Some(corrections) = corrections {
+        for (id, value) in corrections {
+            if rows.iter().any(|row| row.id == *id) {
+                continue;
             }
+            rows.push(limits_row(provider_id, id, None, Some(value), compaction));
         }
     }
     rows
+}
+
+/// One row of the limits editor, composed the way pi composes it.
+fn limits_row(
+    provider_id: &str,
+    id: &str,
+    declared: Option<&Value>,
+    correction: Option<&Value>,
+    compaction: &Map<String, Value>,
+) -> ProviderModelLimits {
+    let composed = merged_declaration(declared, correction);
+    let budget = compaction.get(&format!("{provider_id}/{id}"));
+    ProviderModelLimits {
+        id: id.to_string(),
+        context_window: effective_number(declared, correction, "contextWindow"),
+        max_tokens: effective_number(declared, correction, "maxTokens"),
+        overridden: correction.is_some(),
+        reasoning: composed
+            .get("reasoning")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        thinking_levels: declared_thinking_levels(&composed),
+        reserve_tokens: budget
+            .and_then(|value| value.get("reserveTokens"))
+            .and_then(Value::as_i64),
+        keep_recent_tokens: budget
+            .and_then(|value| value.get("keepRecentTokens"))
+            .and_then(Value::as_i64),
+    }
 }
 
 /// The catalogue plus what is stored for it right now.
@@ -689,6 +736,12 @@ pub struct ProviderSnapshot {
     /// parse would otherwise look like "nothing is configured", and the next
     /// write would overwrite it.
     pub warnings: Vec<String>,
+    /// pi's `compaction.enabled`, resolved the way pi resolves it.
+    ///
+    /// Global by design: every session of this install reads the same switch,
+    /// so a bot page can show it but cannot own it. A missing key means on,
+    /// because that is pi's own default and reporting "off" would be a lie.
+    pub compaction_enabled: bool,
 }
 
 /// Pi's agent directory.
@@ -714,6 +767,10 @@ pub fn auth_file(home: &Path) -> PathBuf {
 
 pub fn models_file(home: &Path) -> PathBuf {
     config_dir(home).join("models.json")
+}
+
+pub fn settings_file(home: &Path) -> PathBuf {
+    config_dir(home).join("settings.json")
 }
 
 /// Read a JSON object file, or an empty one when it is missing.
@@ -827,6 +884,30 @@ pub fn snapshot(home: &Path) -> ProviderSnapshot {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    // pi's own switches live in `settings.json`, beside the model list. The
+    // per-model compaction budgets are read from there too: one editor, one
+    // answer about what a model will really run with.
+    let settings = match read_object(&settings_file(home), 1 << 20) {
+        Ok(map) => map,
+        Err(error) => {
+            warnings.push(error.to_string());
+            Map::new()
+        }
+    };
+    let compaction = settings
+        .get("compaction")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let compaction_overrides = compaction
+        .get("modelOverrides")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let compaction_enabled = compaction
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
 
     let mut accounts: Vec<ProviderAccount> = PROVIDERS
         .iter()
@@ -859,7 +940,7 @@ pub fn snapshot(home: &Path) -> ProviderSnapshot {
                     .map(str::to_string),
                 key_hint: hint,
                 models: Vec::new(),
-                model_limits: model_limits_of(entry),
+                model_limits: model_limits_of(spec.id, entry, &compaction_overrides),
             }
         })
         .collect();
@@ -911,7 +992,7 @@ pub fn snapshot(home: &Path) -> ProviderSnapshot {
             base_url_override: None,
             key_hint: key.map(key_hint),
             models,
-            model_limits: model_limits_of(Some(entry)),
+            model_limits: model_limits_of(id, Some(entry), &compaction_overrides),
         });
     }
 
@@ -921,6 +1002,7 @@ pub fn snapshot(home: &Path) -> ProviderSnapshot {
         models_path: models_file(home).display().to_string(),
         custom_apis: CUSTOM_APIS.iter().map(|api| api.to_string()).collect(),
         warnings,
+        compaction_enabled,
     }
 }
 
@@ -1223,27 +1305,54 @@ pub fn save_custom_provider(home: &Path, draft: &CustomProviderDraft) -> Result<
     write_object(&models_file(home), &root)
 }
 
-/// Set the window and output budget one model runs under, in `models.json`.
+/// One model's limits, as the limits editor submits them.
 ///
-/// These two numbers are what pi's own context management reads: it compacts
+/// Every field is a correction in the layer pi reads, so `None`/empty means
+/// "remove what was written before" rather than "store a blank".
+#[derive(Debug, Clone, Default)]
+pub struct ModelLimits {
+    pub context_window: Option<i64>,
+    pub max_tokens: Option<i64>,
+    /// Ticked "supports thinking".
+    pub reasoning: bool,
+    /// Ladder the model should offer, in pi's order (`off` … `max`).
+    pub thinking_levels: Vec<String>,
+    /// Tokens reserved for the prompt and the answer before compaction fires.
+    pub reserve_tokens: Option<i64>,
+    /// Recent tokens compaction keeps verbatim.
+    pub keep_recent_tokens: Option<i64>,
+}
+
+/// Set what one model runs under: its window, its output budget, its reasoning
+/// ladder and its compaction budget.
+///
+/// The first two are what pi's own context management reads: it compacts
 /// automatically at `contextWindow - reserve`, and the page's gauge divides by
 /// the same window. A provider entry that declares a million-token window while
 /// the upstream route really serves 64k makes both silently wrong — the gauge
 /// reads five percent, compaction never fires, and the provider cuts the stream
 /// mid-answer. `None` removes a number, so a wrong value can be taken out again.
 ///
-/// The write goes to `modelOverrides`, not to the `models` entry. Overrides are
-/// the topmost layer pi composes, and they are the only layer that exists for a
-/// provider pi ships with — the interesting case, because that list lives in
-/// pi's code and a `models` array here would replace it wholesale. Writing one
-/// model's numbers must not change which models a provider offers.
+/// The numbers and the ladder go to `modelOverrides`, not to the `models` entry.
+/// Overrides are the topmost layer pi composes, and they are the only layer that
+/// exists for a provider pi ships with — the interesting case, because that list
+/// lives in pi's code and a `models` array here would replace it wholesale.
+/// Writing one model's limits must not change which models a provider offers.
+/// `reasoning` and `thinkingLevelMap` are override keys too (`ModelOverrideSchema`),
+/// and `applyModelOverride` merges them over the model, so one layer covers both
+/// kinds of provider.
+///
+/// The compaction budget is a different file: pi keeps it in `settings.json`
+/// under `compaction.modelOverrides["<provider>/<model>"]`. Both files are read
+/// back by [`snapshot`], so the editor shows exactly what the runtime will use.
 pub fn set_model_limits(
     home: &Path,
     provider_id: &str,
     model_id: &str,
-    context_window: Option<i64>,
-    max_tokens: Option<i64>,
+    limits: &ModelLimits,
 ) -> Result<()> {
+    let context_window = limits.context_window;
+    let max_tokens = limits.max_tokens;
     for (name, value) in [
         ("context window", context_window),
         ("max tokens", max_tokens),
@@ -1253,6 +1362,18 @@ pub fn set_model_limits(
         {
             return Err(Error::Rejected(format!(
                 "{name} must be a positive number of tokens"
+            )));
+        }
+    }
+    for (name, value) in [
+        ("compaction reserve", limits.reserve_tokens),
+        ("compaction keep-recent", limits.keep_recent_tokens),
+    ] {
+        if let Some(value) = value
+            && value < 0
+        {
+            return Err(Error::Rejected(format!(
+                "{name} must not be negative"
             )));
         }
     }
@@ -1270,6 +1391,21 @@ pub fn set_model_limits(
     }
     if model_id.is_empty() {
         return Err(Error::Rejected("model id must not be empty".into()));
+    }
+    // Only rungs pi has exist. A value from a newer pi build is dropped rather
+    // than rejected: a stale tick must not make the whole save fail.
+    let mut selected: Vec<&str> = Vec::new();
+    for level in &limits.thinking_levels {
+        let level = level.trim();
+        if !PI_THINKING_LEVELS.contains(&level) || selected.contains(&level) {
+            continue;
+        }
+        selected.push(level);
+    }
+    if limits.reasoning && selected.is_empty() {
+        return Err(Error::Rejected(
+            "a thinking model needs at least one thinking level".into(),
+        ));
     }
 
     let mut root = read_object(&models_file(home), 8 << 20)?;
@@ -1315,6 +1451,49 @@ pub fn set_model_limits(
             "model {model_id:?} is not declared by provider {provider_id:?}"
         )));
     }
+    // The entry's own declaration, and the correction already on top of it.
+    let declared_entry = providers
+        .get(provider_id)
+        .and_then(|entry| entry.get("models"))
+        .and_then(Value::as_array)
+        .and_then(|models| {
+            models
+                .iter()
+                .find(|item| {
+                    item.get("id")
+                        .and_then(Value::as_str)
+                        .or_else(|| item.as_str())
+                        == Some(model_id)
+                })
+                .cloned()
+        });
+    let current = providers
+        .get(provider_id)
+        .and_then(|entry| entry.get("modelOverrides"))
+        .and_then(Value::as_object)
+        .and_then(|overrides| overrides.get(model_id))
+        .cloned();
+    // An unchecked box is not a declaration. Only a model that already says
+    // something about reasoning may be told `false`: writing it for a model pi
+    // itself ships as a thinking model would switch its thinking off as a side
+    // effect of saving a window.
+    let writes_thinking = limits.reasoning
+        || merged_declaration(declared_entry.as_ref(), current.as_ref())
+            .get("reasoning")
+            .is_some();
+    // Every rung is written, ticked or not. pi merges this map over the model's
+    // own one, so a rung that is simply left out keeps whatever the provider
+    // declared — `null` is the only way to remove it. `xhigh`/`max` also only
+    // exist in pi's ladder when the map names them.
+    let mut thinking_map = Map::new();
+    for level in PI_THINKING_LEVELS {
+        let value = if selected.contains(&level) {
+            Value::String(level.to_string())
+        } else {
+            Value::Null
+        };
+        thinking_map.insert(level.to_string(), value);
+    }
 
     let entry = providers
         .entry(provider_id.to_string())
@@ -1334,32 +1513,32 @@ pub fn set_model_limits(
         )));
     }
     let overrides = overrides.as_object_mut().expect("checked above");
-    if context_window.is_none() && max_tokens.is_none() {
-        overrides.remove(model_id);
-    } else {
-        let current = overrides
-            .entry(model_id.to_string())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if !current.is_object() {
-            *current = Value::Object(Map::new());
-        }
-        let current = current.as_object_mut().expect("made an object above");
-        for (key, value) in [
-            ("contextWindow", context_window),
-            ("maxTokens", max_tokens),
-        ] {
-            match value {
-                Some(value) => {
-                    current.insert(key.to_string(), json!(value));
-                }
-                None => {
-                    current.remove(key);
-                }
+    let correction = overrides
+        .entry(model_id.to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !correction.is_object() {
+        *correction = Value::Object(Map::new());
+    }
+    let correction = correction.as_object_mut().expect("made an object above");
+    for (key, value) in [
+        ("contextWindow", context_window),
+        ("maxTokens", max_tokens),
+    ] {
+        match value {
+            Some(value) => {
+                correction.insert(key.to_string(), json!(value));
+            }
+            None => {
+                correction.remove(key);
             }
         }
-        if current.is_empty() {
-            overrides.remove(model_id);
-        }
+    }
+    if writes_thinking {
+        correction.insert("reasoning".to_string(), json!(limits.reasoning));
+        correction.insert("thinkingLevelMap".to_string(), Value::Object(thinking_map));
+    }
+    if correction.is_empty() {
+        overrides.remove(model_id);
     }
     // An entry nothing is left of would be an empty object in `models.json`, and
     // pi refuses a provider that specifies none of its keys — so clearing the
@@ -1370,7 +1549,96 @@ pub fn set_model_limits(
     if entry.is_empty() {
         providers.remove(provider_id);
     }
-    write_object(&models_file(home), &root)
+    write_object(&models_file(home), &root)?;
+
+    write_compaction_budget(
+        &settings_file(home),
+        &format!("{provider_id}/{model_id}"),
+        limits.reserve_tokens,
+        limits.keep_recent_tokens,
+    )
+}
+
+/// Write (or clear) one model's compaction budget in pi's `settings.json`.
+///
+/// Keyed by the exact `"provider/model"` string pi validates against, and
+/// read-modify-write like every other writer here: the file also holds the skill
+/// list, the device id and the global switches, and a save from this page must
+/// not disturb any of them. Clearing both numbers removes the model's key, and
+/// the empty objects it leaves behind, so nothing pi has to parse later is left
+/// saying nothing.
+fn write_compaction_budget(
+    path: &Path,
+    key: &str,
+    reserve_tokens: Option<i64>,
+    keep_recent_tokens: Option<i64>,
+) -> Result<()> {
+    let clearing = reserve_tokens.is_none() && keep_recent_tokens.is_none();
+    let mut settings = read_object(path, 1 << 20)?;
+    if clearing
+        && !settings
+            .get("compaction")
+            .and_then(Value::as_object)
+            .is_some_and(|compaction| compaction.contains_key("modelOverrides"))
+    {
+        // Nothing stored and nothing to clear: creating the file (or the key)
+        // just to hold an empty object would be a lie about what is configured.
+        return Ok(());
+    }
+    let compaction = settings
+        .entry("compaction".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !compaction.is_object() {
+        return Err(Error::Rejected(
+            "settings.json has a non-object \"compaction\" entry; fix it first".into(),
+        ));
+    }
+    let compaction = compaction.as_object_mut().expect("checked above");
+    let overrides = compaction
+        .entry("modelOverrides".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !overrides.is_object() {
+        return Err(Error::Rejected(
+            "settings.json has a non-object \"compaction.modelOverrides\"; fix it first".into(),
+        ));
+    }
+    let overrides = overrides.as_object_mut().expect("checked above");
+    if clearing {
+        overrides.remove(key);
+    } else {
+        let budget = overrides
+            .entry(key.to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !budget.is_object() {
+            *budget = Value::Object(Map::new());
+        }
+        let budget = budget.as_object_mut().expect("made an object above");
+        for (name, value) in [
+            ("reserveTokens", reserve_tokens),
+            ("keepRecentTokens", keep_recent_tokens),
+        ] {
+            match value {
+                Some(value) => {
+                    budget.insert(name.to_string(), json!(value));
+                }
+                None => {
+                    budget.remove(name);
+                }
+            }
+        }
+        if budget.is_empty() {
+            overrides.remove(key);
+        }
+    }
+    let overrides_empty = overrides.is_empty();
+    if overrides_empty {
+        compaction.remove("modelOverrides");
+    }
+    let compaction_empty = compaction.is_empty();
+    if compaction_empty {
+        settings.remove("compaction");
+    }
+    write_object(path, &settings)
 }
 
 /// Where a custom provider points and what it authenticates with.
@@ -1620,6 +1888,19 @@ mod tests {
         }
     }
 
+    /// One model's limits as the page sees them, composed from both files.
+    fn limits_row_of(home: &Home, provider_id: &str, model_id: &str) -> ProviderModelLimits {
+        snapshot(home)
+            .accounts
+            .into_iter()
+            .find(|account| account.id == provider_id)
+            .unwrap_or_else(|| panic!("{provider_id} row"))
+            .model_limits
+            .into_iter()
+            .find(|limit| limit.id == model_id)
+            .unwrap_or_else(|| panic!("{model_id} limits"))
+    }
+
     fn scratch(name: &str) -> Home {
         let lock = crate::test_env::agent_dir();
         isolate_agent_dir();
@@ -1762,8 +2043,17 @@ mod tests {
         )
         .expect("save custom provider");
 
-        set_model_limits(&home, "magpie", "auto/deepseek-v4.1-flash", Some(65_536), Some(32_768))
-            .expect("write limits");
+        set_model_limits(
+            &home,
+            "magpie",
+            "auto/deepseek-v4.1-flash",
+            &ModelLimits {
+                context_window: Some(65_536),
+                max_tokens: Some(32_768),
+                ..ModelLimits::default()
+            },
+        )
+        .expect("write limits");
 
         let raw: Value =
             serde_json::from_str(&fs::read_to_string(models_file(&home)).expect("read")).expect("json");
@@ -1789,13 +2079,27 @@ mod tests {
                 context_window: Some(65_536),
                 max_tokens: Some(32_768),
                 overridden: true,
+                // The entry never mentioned reasoning, so nothing is declared
+                // and the editor starts with the box off.
+                reasoning: false,
+                thinking_levels: Vec::new(),
+                reserve_tokens: None,
+                keep_recent_tokens: None,
             }]
         );
 
         // A number can be taken back out: leaving a wrong window in place is how
         // this started.
-        set_model_limits(&home, "magpie", "auto/deepseek-v4.1-flash", None, Some(16_384))
-            .expect("clear window");
+        set_model_limits(
+            &home,
+            "magpie",
+            "auto/deepseek-v4.1-flash",
+            &ModelLimits {
+                max_tokens: Some(16_384),
+                ..ModelLimits::default()
+            },
+        )
+        .expect("clear window");
         let raw: Value =
             serde_json::from_str(&fs::read_to_string(models_file(&home)).expect("read")).expect("json");
         let written = &raw["providers"]["magpie"]["modelOverrides"]["auto/deepseek-v4.1-flash"];
@@ -1805,17 +2109,50 @@ mod tests {
         // Refusals: a negative number, an output budget above the window, an
         // unknown model.
         assert_eq!(
-            set_model_limits(&home, "magpie", "auto/deepseek-v4.1-flash", Some(0), None)
-                .expect_err("zero window")
-                .code(),
+            set_model_limits(
+                &home,
+                "magpie",
+                "auto/deepseek-v4.1-flash",
+                &ModelLimits {
+                    context_window: Some(0),
+                    ..ModelLimits::default()
+                }
+            )
+            .expect_err("zero window")
+            .code(),
             "rejected"
         );
-        assert!(
-            set_model_limits(&home, "magpie", "auto/deepseek-v4.1-flash", Some(8_000), Some(9_000))
-                .is_err()
-        );
-        assert!(set_model_limits(&home, "magpie", "nope", Some(8_000), None).is_err());
-        assert!(set_model_limits(&home, "absent", "auto/deepseek-v4.1-flash", Some(8_000), None).is_err());
+        assert!(set_model_limits(
+            &home,
+            "magpie",
+            "auto/deepseek-v4.1-flash",
+            &ModelLimits {
+                context_window: Some(8_000),
+                max_tokens: Some(9_000),
+                ..ModelLimits::default()
+            }
+        )
+        .is_err());
+        assert!(set_model_limits(
+            &home,
+            "magpie",
+            "nope",
+            &ModelLimits {
+                context_window: Some(8_000),
+                ..ModelLimits::default()
+            }
+        )
+        .is_err());
+        assert!(set_model_limits(
+            &home,
+            "absent",
+            "auto/deepseek-v4.1-flash",
+            &ModelLimits {
+                context_window: Some(8_000),
+                ..ModelLimits::default()
+            }
+        )
+        .is_err());
         let _ = fs::remove_dir_all(&home);
     }
 
@@ -1834,8 +2171,17 @@ mod tests {
             .model_limits
             .is_empty());
 
-        set_model_limits(&home, "anthropic", "claude-sonnet-4-5", Some(200_000), Some(64_000))
-            .expect("write limits for a built-in provider");
+        set_model_limits(
+            &home,
+            "anthropic",
+            "claude-sonnet-4-5",
+            &ModelLimits {
+                context_window: Some(200_000),
+                max_tokens: Some(64_000),
+                ..ModelLimits::default()
+            },
+        )
+        .expect("write limits for a built-in provider");
 
         let raw: Value =
             serde_json::from_str(&fs::read_to_string(models_file(&home)).expect("read")).expect("json");
@@ -1858,19 +2204,358 @@ mod tests {
                 context_window: Some(200_000),
                 max_tokens: Some(64_000),
                 overridden: true,
+                reasoning: false,
+                thinking_levels: Vec::new(),
+                reserve_tokens: None,
+                keep_recent_tokens: None,
             }]
         );
 
         // Clearing both numbers leaves nothing behind: an empty provider object
         // is a provider pi rejects outright.
-        set_model_limits(&home, "anthropic", "claude-sonnet-4-5", None, None)
-            .expect("clear limits");
+        set_model_limits(
+            &home,
+            "anthropic",
+            "claude-sonnet-4-5",
+            &ModelLimits::default(),
+        )
+        .expect("clear limits");
         let raw: Value =
             serde_json::from_str(&fs::read_to_string(models_file(&home)).expect("read")).expect("json");
         assert!(
             raw["providers"].get("anthropic").is_none(),
             "the scaffolding goes with the last number: {raw}"
         );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Pi keeps a model's limits in two files, so the editor has to write both.
+    ///
+    /// Window, output budget and reasoning ladder are `models.json` overrides
+    /// (`applyModelOverride` merges `reasoning` and `thinkingLevelMap` too); the
+    /// compaction budget is `settings.json`'s
+    /// `compaction.modelOverrides["<provider>/<model>"]`. Both are read back by
+    /// [`snapshot`], so a save that wrote one and not the other would leave the
+    /// dialog disagreeing with the runtime — which is the bug this closes.
+    #[test]
+    fn the_limits_editor_writes_models_and_settings_together() {
+        let home = scratch("limits-both-files");
+        // The entry declares a million-token window; the route serves 64k. Every
+        // other key in both files is there to prove the save does not clear it.
+        fs::write(
+            models_file(&home),
+            json!({
+                "providers": {
+                    "magpie": {
+                        "baseUrl": "http://127.0.0.1:3425/v1",
+                        "api": "openai-completions",
+                        "models": [{
+                            "id": "auto/flash",
+                            "reasoning": true,
+                            "thinkingLevelMap": { "high": null, "max": "max_tokens_64k" },
+                            "contextWindow": 1_000_000,
+                            "maxTokens": 64_000
+                        }]
+                    },
+                    "other": {
+                        "baseUrl": "https://other.example.com/v1",
+                        "api": "openai-completions",
+                        "models": ["gpt"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("seed models");
+        fs::write(
+            settings_file(&home),
+            json!({
+                "defaultModel": "auto/flash",
+                "skills": ["/data/skill"],
+                "compaction": {
+                    "enabled": false,
+                    "modelOverrides": { "other/gpt": { "reserveTokens": 4096 } }
+                }
+            })
+            .to_string(),
+        )
+        .expect("seed settings");
+
+        // Before the save the editor already shows what pi composed: the entry's
+        // window, and the ladder the entry's own map narrows to.
+        let row = limits_row_of(&home, "magpie", "auto/flash");
+        assert_eq!(row.context_window, Some(1_000_000));
+        assert_eq!(row.max_tokens, Some(64_000));
+        assert!(row.reasoning);
+        assert_eq!(row.thinking_levels, ["off", "minimal", "low", "medium", "max"]);
+
+        set_model_limits(
+            &home,
+            "magpie",
+            "auto/flash",
+            &ModelLimits {
+                context_window: Some(65_536),
+                max_tokens: Some(16_384),
+                reasoning: true,
+                // `high` and `max` unticked: they must stop being offered.
+                thinking_levels: vec!["off".into(), "low".into()],
+                reserve_tokens: Some(8_192),
+                keep_recent_tokens: Some(20_000),
+            },
+        )
+        .expect("write limits");
+
+        let models: Value =
+            serde_json::from_str(&fs::read_to_string(models_file(&home)).expect("read")).expect("json");
+        let correction = &models["providers"]["magpie"]["modelOverrides"]["auto/flash"];
+        assert_eq!(correction["contextWindow"], 65_536);
+        assert_eq!(correction["maxTokens"], 16_384);
+        assert_eq!(correction["reasoning"], true);
+        // Every rung is written. pi merges this map over the model's own one, so
+        // an omitted rung would keep the provider's value instead of clearing it.
+        assert_eq!(
+            correction["thinkingLevelMap"],
+            json!({
+                "off": "off",
+                "minimal": null,
+                "low": "low",
+                "medium": null,
+                "high": null,
+                "xhigh": null,
+                "max": null
+            })
+        );
+        // The entry keeps its own declaration: overrides are the correction.
+        assert_eq!(
+            models["providers"]["magpie"]["models"][0]["contextWindow"],
+            1_000_000
+        );
+        assert_eq!(models["providers"]["other"]["models"][0], "gpt");
+
+        let settings: Value =
+            serde_json::from_str(&fs::read_to_string(settings_file(&home)).expect("read"))
+                .expect("json");
+        assert_eq!(
+            settings["compaction"]["modelOverrides"]["magpie/auto/flash"],
+            json!({ "reserveTokens": 8_192, "keepRecentTokens": 20_000 })
+        );
+        // Everything else in the file is untouched.
+        assert_eq!(settings["defaultModel"], "auto/flash");
+        assert_eq!(settings["skills"][0], "/data/skill");
+        assert_eq!(
+            settings["compaction"]["enabled"], false,
+            "the global switch is not what this dialog writes"
+        );
+        assert_eq!(
+            settings["compaction"]["modelOverrides"]["other/gpt"]["reserveTokens"],
+            4_096
+        );
+
+        // And the page reads back exactly what was written, from both files.
+        let row = limits_row_of(&home, "magpie", "auto/flash");
+        assert_eq!(row.context_window, Some(65_536));
+        assert_eq!(row.max_tokens, Some(16_384));
+        assert!(row.overridden, "a corrected row is not a declared one");
+        assert!(row.reasoning);
+        assert_eq!(row.thinking_levels, ["off", "low"]);
+        assert_eq!(row.reserve_tokens, Some(8_192));
+        assert_eq!(row.keep_recent_tokens, Some(20_000));
+
+        // Clearing the budget leaves the other model's numbers and the global
+        // switch alone.
+        set_model_limits(
+            &home,
+            "magpie",
+            "auto/flash",
+            &ModelLimits {
+                context_window: Some(65_536),
+                reasoning: true,
+                thinking_levels: vec!["off".into()],
+                ..ModelLimits::default()
+            },
+        )
+        .expect("clear budget");
+        let settings: Value =
+            serde_json::from_str(&fs::read_to_string(settings_file(&home)).expect("read"))
+                .expect("json");
+        assert!(
+            settings["compaction"]["modelOverrides"]
+                .get("magpie/auto/flash")
+                .is_none(),
+            "a cleared budget must not leave an empty entry: {settings}"
+        );
+        assert_eq!(
+            settings["compaction"]["modelOverrides"]["other/gpt"]["reserveTokens"],
+            4_096
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Saving a window must not switch thinking off.
+    ///
+    /// The editor's "supports thinking" box starts unchecked for a model that
+    /// says nothing about reasoning, and pi ships built-in reasoning models that
+    /// say nothing here (`models.json` is not where their definition lives). A
+    /// save that took the unchecked box as a declaration would disable thinking
+    /// on them as a side effect of correcting a window.
+    #[test]
+    fn saving_a_window_does_not_declare_a_model_non_reasoning() {
+        let home = scratch("limits-reasoning-untouched");
+        set_model_limits(
+            &home,
+            "anthropic",
+            "claude-sonnet-4-5",
+            &ModelLimits {
+                context_window: Some(200_000),
+                ..ModelLimits::default()
+            },
+        )
+        .expect("write window");
+
+        let models: Value =
+            serde_json::from_str(&fs::read_to_string(models_file(&home)).expect("read")).expect("json");
+        let correction = &models["providers"]["anthropic"]["modelOverrides"]["claude-sonnet-4-5"];
+        assert_eq!(correction["contextWindow"], 200_000);
+        assert!(
+            correction.get("reasoning").is_none(),
+            "nothing declared reasoning, so nothing may declare it off: {correction}"
+        );
+        assert!(correction.get("thinkingLevelMap").is_none());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// A model that does declare reasoning can be narrowed, and the removal is
+    /// written as `null` rather than by leaving the rung out.
+    #[test]
+    fn a_declared_ladder_can_be_narrowed_and_cleared() {
+        let home = scratch("limits-ladder");
+        save_custom_provider(
+            &home,
+            &CustomProviderDraft {
+                id: "magpie".into(),
+                name: None,
+                base_url: "http://127.0.0.1:3425/v1".into(),
+                api: "openai-completions".into(),
+                api_key: None,
+                models: vec!["auto/thinker".into()],
+            },
+        )
+        .expect("save custom provider");
+        let mut models: Value =
+            serde_json::from_str(&fs::read_to_string(models_file(&home)).expect("read")).expect("json");
+        models["providers"]["magpie"]["models"][0] = json!({
+            "id": "auto/thinker",
+            "reasoning": true,
+            "contextWindow": 128_000
+        });
+        fs::write(models_file(&home), models.to_string()).expect("seed entry");
+
+        set_model_limits(
+            &home,
+            "magpie",
+            "auto/thinker",
+            &ModelLimits {
+                context_window: Some(128_000),
+                reasoning: false,
+                ..ModelLimits::default()
+            },
+        )
+        .expect("declare off");
+
+        let models: Value =
+            serde_json::from_str(&fs::read_to_string(models_file(&home)).expect("read")).expect("json");
+        let correction = &models["providers"]["magpie"]["modelOverrides"]["auto/thinker"];
+        assert_eq!(correction["reasoning"], false);
+        assert!(
+            correction["thinkingLevelMap"]
+                .as_object()
+                .expect("map")
+                .values()
+                .all(Value::is_null),
+            "declaring a model non-reasoning clears every rung: {correction}"
+        );
+        // The page then offers exactly the one level pi will accept.
+        assert_eq!(
+            limits_row_of(&home, "magpie", "auto/thinker").thinking_levels,
+            ["off"]
+        );
+
+        // A thinking model with no rung selected is not a state pi can run.
+        assert_eq!(
+            set_model_limits(
+                &home,
+                "magpie",
+                "auto/thinker",
+                &ModelLimits {
+                    context_window: Some(128_000),
+                    reasoning: true,
+                    thinking_levels: Vec::new(),
+                    ..ModelLimits::default()
+                }
+            )
+            .expect_err("no rung selected")
+            .code(),
+            "rejected"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Clearing the last budget takes the scaffolding with it: pi validates
+    /// `settings.json`, and an empty `compaction` object is a key nothing reads.
+    #[test]
+    fn clearing_the_last_budget_leaves_no_empty_scaffolding() {
+        let home = scratch("limits-clear-binding");
+        fs::write(
+            settings_file(&home),
+            json!({ "defaultProvider": "magpie", "compaction": { "enabled": true } }).to_string(),
+        )
+        .expect("seed settings");
+        save_custom_provider(
+            &home,
+            &CustomProviderDraft {
+                id: "magpie".into(),
+                name: None,
+                base_url: "http://127.0.0.1:3425/v1".into(),
+                api: "openai-completions".into(),
+                api_key: None,
+                models: vec!["auto/flash".into()],
+            },
+        )
+        .expect("save custom provider");
+
+        set_model_limits(
+            &home,
+            "magpie",
+            "auto/flash",
+            &ModelLimits {
+                reserve_tokens: Some(4_096),
+                ..ModelLimits::default()
+            },
+        )
+        .expect("write budget");
+        let written: Value =
+            serde_json::from_str(&fs::read_to_string(settings_file(&home)).expect("read"))
+                .expect("json");
+        assert_eq!(
+            written["compaction"]["modelOverrides"]["magpie/auto/flash"]["reserveTokens"],
+            4_096
+        );
+        set_model_limits(
+            &home,
+            "magpie",
+            "auto/flash",
+            &ModelLimits::default(),
+        )
+        .expect("clear budget");
+
+        let settings: Value =
+            serde_json::from_str(&fs::read_to_string(settings_file(&home)).expect("read"))
+                .expect("json");
+        assert!(
+            settings["compaction"].get("modelOverrides").is_none(),
+            "an empty modelOverrides object is left behind: {settings}"
+        );
+        assert_eq!(settings["defaultProvider"], "magpie");
         let _ = fs::remove_dir_all(&home);
     }
 

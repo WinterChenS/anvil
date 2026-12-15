@@ -33,3 +33,40 @@ export const THINKING_LABELS: Record<ThinkingLevel, string> = {
 export function isThinkingLevel(value: string): value is ThinkingLevel {
   return (THINKING_LEVELS as readonly string[]).includes(value)
 }
+
+/**
+ * The levels one model may be offered, in pi's own order.
+ *
+ * What a model accepts is its own declaration, synced into the catalog. An
+ * empty list is "nothing was declared" — every catalog written before models
+ * carried this says that — so it keeps the whole ladder instead of offering a
+ * single useless `off`. Unknown strings are dropped rather than shown: the
+ * value goes to `--thinking`, and pi would reject it.
+ */
+export function supportedThinkingLevels(levels?: readonly string[]): readonly ThinkingLevel[] {
+  const declared = (levels ?? []).filter(isThinkingLevel)
+  if (declared.length === 0) return THINKING_LEVELS
+  return THINKING_LEVELS.filter((level) => declared.includes(level))
+}
+
+/**
+ * The nearest level a model accepts, following pi's `clampThinkingLevel`.
+ *
+ * Walks up the ladder first and only then down: someone who chose `max` on a
+ * model that stops at `high` asked for the most effort, so `high` is the
+ * honest answer, not `off`.
+ */
+export function clampThinkingLevel(
+  requested: ThinkingLevel,
+  levels: readonly ThinkingLevel[],
+): ThinkingLevel {
+  if (levels.includes(requested)) return requested
+  const start = THINKING_LEVELS.indexOf(requested)
+  for (let index = start; index < THINKING_LEVELS.length; index += 1) {
+    if (levels.includes(THINKING_LEVELS[index])) return THINKING_LEVELS[index]
+  }
+  for (let index = start - 1; index >= 0; index -= 1) {
+    if (levels.includes(THINKING_LEVELS[index])) return THINKING_LEVELS[index]
+  }
+  return levels[0] ?? 'off'
+}

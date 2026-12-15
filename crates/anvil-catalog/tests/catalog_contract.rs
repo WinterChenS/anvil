@@ -204,6 +204,9 @@ fn model(runtime_id: &str, id: &str) -> ModelRecord {
         enabled: false,
         updated_at: clock::now_rfc3339(),
         has_credential: false,
+        context_window: None,
+        max_tokens: None,
+        thinking_levels: Vec::new(),
     }
 }
 
@@ -1111,6 +1114,9 @@ fn a_synced_provider_model_survives_the_next_rescan() {
                 display_name: "Claude Opus 4.5",
                 protocol: Some("anthropic-messages"),
                 endpoint: Some("https://api.anthropic.com"),
+                thinking_levels: &[],
+                context_window: Some(200_000),
+                max_tokens: Some(64_000),
             }],
             &at,
         )
@@ -1152,6 +1158,9 @@ fn importing_the_same_models_twice_is_idempotent() {
             endpoint: Some("http://127.0.0.1:9000/v1"),
             credential_ref: None,
             updated_at: &at,
+            thinking_levels: &[],
+            context_window: None,
+            max_tokens: None,
         })
         .expect("custom");
 
@@ -1160,6 +1169,9 @@ fn importing_the_same_models_twice_is_idempotent() {
         display_name: "Hand added (catalogue)",
         protocol: Some("openai-responses"),
         endpoint: Some("https://api.example.com/v1"),
+        thinking_levels: &[],
+        context_window: Some(400_000),
+        max_tokens: Some(32_000),
     }];
     store.import_models("pi", &rows, &at).expect("first");
     store.import_models("pi", &rows, &at).expect("second");
@@ -1174,6 +1186,10 @@ fn importing_the_same_models_twice_is_idempotent() {
         "the catalogue rewrote an endpoint the reader had set"
     );
     assert_eq!(row.display_name, "Hand added (catalogue)");
+    // A hand-added row keeps its own numbers too: it has none, and the catalogue
+    // must not turn "nobody said" into a window the reader never chose.
+    assert_eq!(row.context_window, None);
+    assert_eq!(row.max_tokens, None);
 }
 
 fn draft(name: Option<&str>, runtime_id: &str, model_id: &str) -> AgentDraft {

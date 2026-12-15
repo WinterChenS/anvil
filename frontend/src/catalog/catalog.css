@@ -727,6 +727,45 @@
   white-space: nowrap;
 }
 
+/* The rest of one model's limits — thinking, then the compaction budget — on a
+   line of their own under the two numbers. They belong to the same model, so a
+   second dialog would only split one answer in two. */
+.cat-limits-extra {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-3);
+}
+
+.cat-limits-levels {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  font-size: var(--text-xs);
+  color: var(--fg-2);
+}
+
+/* `.cat-form-stack label` is a column and `.cat-form-stack input` is a text
+   field; a checkbox needs neither, so both rules are outranked here. */
+.cat-form-stack .cat-limits-check {
+  flex-direction: row;
+  align-items: center;
+  gap: var(--space-2);
+  cursor: pointer;
+}
+
+.cat-form-stack .cat-limits-check input {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
 .cat-limits-tags {
   display: flex;
   align-items: center;

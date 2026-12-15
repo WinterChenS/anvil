@@ -85,6 +85,8 @@ export interface ModelChoice {
   displayName: string
   verified: boolean
   isDefault: boolean
+  /** Reasoning levels this model accepts; empty means "nothing declared". */
+  thinkingLevels: string[]
 }
 
 /** A saved runtime+model binding. Picking one is picking a model plus two
@@ -262,6 +264,9 @@ function toChoices(models: CatalogModel[], keep: string[]): ModelChoice[] {
       displayName: model.displayName || model.modelId,
       verified: model.verified,
       isDefault: model.isDefault,
+      // `?? []` keeps a catalog from before the sync readable: the composer
+      // then offers the whole ladder, exactly as it did before this field.
+      thinkingLevels: model.thinkingLevels ?? [],
     }))
 }
 

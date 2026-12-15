@@ -670,6 +670,12 @@ impl CatalogService {
             endpoint,
             credential_ref: credential_ref.as_deref(),
             updated_at: &now,
+            // A model the reader typed in has no declaration to read levels
+            // from, and inventing them would offer a level nothing answers.
+            thinking_levels: &[],
+            // The same rule for the numbers: the form is ids and an endpoint.
+            context_window: None,
+            max_tokens: None,
         })
     }
 
@@ -703,6 +709,9 @@ impl CatalogService {
                 display_name: row.display_name.trim(),
                 protocol: row.protocol.map(str::trim).filter(|value| !value.is_empty()),
                 endpoint: row.endpoint.map(str::trim).filter(|value| !value.is_empty()),
+                thinking_levels: row.thinking_levels,
+                context_window: row.context_window,
+                max_tokens: row.max_tokens,
             });
         }
         let now = clock::now_rfc3339();
@@ -1155,6 +1164,9 @@ mod seed_tests {
             enabled: false,
             updated_at: "2026-11-15T00:00:00Z".to_string(),
             has_credential: false,
+            context_window: None,
+            max_tokens: None,
+            thinking_levels: Vec::new(),
         }
     }
 

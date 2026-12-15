@@ -17,6 +17,7 @@ import {
   blankAgentDraft,
   deleteCatalogAgent,
   loadAgentRuns,
+  loadProviders,
   loadSubagentOverview,
   normalizeAgent,
   saveCatalogAgent,
@@ -29,10 +30,11 @@ import {
   type SubagentOverview,
   type SubagentRowState,
 } from '../../catalog/client'
+import { formatTokens } from '../../catalog/tokens'
 import { useCatalog } from '../../catalog/useCatalog'
 import Icon from '../../shell/Icon'
 import AgentAvatar from '../../shell/AgentAvatar'
-import { THINKING_LABELS, THINKING_LEVELS } from '../../shell/thinking'
+import { THINKING_LABELS, supportedThinkingLevels } from '../../shell/thinking'
 import { ROUTES_BY_ID } from '../../shell/routes'
 import './agents.css'
 
@@ -68,7 +70,6 @@ function sameDraft(left: CatalogAgentDraft, right: CatalogAgentDraft): boolean {
   return ARRAY_FIELDS.every((key) => asSet(left[key] ?? []) === asSet(right[key] ?? []))
 }
 
-const CONTEXT_WINDOWS = ['200K', '400K', '1M']
 const PERMISSIONS: Array<{ id: Permission; label: MessageKey; desc: MessageKey }> = [
   { id: 'readonly', label: 'agents.perm.readonly', desc: 'agents.perm.readonlyDesc' },
   { id: 'medium', label: 'agents.perm.medium', desc: 'agents.perm.mediumDesc' },
@@ -183,6 +184,30 @@ export default function AgentsLive() {
   const [runs, setRuns] = useState<AgentRun[]>([])
   const [overview, setOverview] = useState<SubagentOverview | null>(null)
   const [runsState, setRunsState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
+  /**
+   * pi's auto-compaction switch, read from its own `settings.json`.
+   *
+   * It is one switch for the whole install — every bot reads it — so this page
+   * shows it and does not pretend a bot owns it. `null` is "this build could not
+   * ask" (a browser, say), which the line says instead of inventing a state.
+   */
+  const [compactionEnabled, setCompactionEnabled] = useState<boolean | null>(null)
+
+  useEffect(() => {
+    let alive = true
+    void (async () => {
+      try {
+        const providers = await loadProviders()
+        if (alive) setCompactionEnabled(providers.compactionEnabled ?? true)
+      } catch {
+        if (alive) setCompactionEnabled(null)
+      }
+    })()
+    return () => {
+      alive = false
+    }
+  }, [])
+
   const mainAgents = agents.filter((agent) => agent.groupKind !== 'sub')
   const subAgents = agents.filter((agent) => agent.groupKind === 'sub')
   const needle = query.trim().toLowerCase()
@@ -653,6 +678,7 @@ export default function AgentsLive() {
                       draft={draft}
                       patch={patch}
                       models={draftModels}
+                      compactionEnabled={compactionEnabled}
                       focus={focusField}
                       onFocused={() => setFocusField(null)}
                       t={t}
@@ -737,6 +763,7 @@ function BasicPanel({
   draft,
   patch,
   models,
+  compactionEnabled,
   focus,
   onFocused,
   t,
@@ -744,11 +771,18 @@ function BasicPanel({
   draft: CatalogAgentDraft
   patch: (change: Partial<CatalogAgentDraft>) => void
   models: CatalogModel[]
+  /** pi's global auto-compaction switch; `null` when this host cannot say. */
+  compactionEnabled: boolean | null
   /** The field a refused save pointed at, if any. */
   focus: { field: 'name' | 'slug' | 'description' | 'model'; at: number } | null
   onFocused: () => void
   t: Translate
 }) {
+  // The bound model decides which levels the agent may be saved with: one it
+  // never declared would fail on the agent's first turn. Before a model is
+  // picked there is nothing to filter by, so the whole ladder is offered.
+  const bound = models.find((model) => model.modelId === draft.modelId)
+  const thinkingLevels = supportedThinkingLevels(bound?.thinkingLevels)
   const nameField = useRef<HTMLInputElement | null>(null)
   const slugField = useRef<HTMLInputElement | null>(null)
   const descriptionField = useRef<HTMLTextAreaElement | null>(null)
@@ -850,24 +884,23 @@ function BasicPanel({
             value={draft.thinking}
             onChange={(event) => patch({ thinking: event.target.value as Thinking })}
           >
-            {THINKING_LEVELS.map((level) => (
+            {thinkingLevels.map((level) => (
               <option key={level} value={level}>{THINKING_LABELS[level]}</option>
             ))}
           </select>
           <small>{t('agents.form.thinkingHint')}</small>
         </label>
-        <label className="agents-field">
+        <div className="agents-field">
           <span>{t('agents.form.context')}</span>
-          <select
-            aria-label={t('agents.form.context')}
-            data-testid="agent-field-context"
-            value={draft.contextWindow}
-            onChange={(event) => patch({ contextWindow: event.target.value })}
-          >
-            {CONTEXT_WINDOWS.map((size) => <option key={size} value={size}>{size}</option>)}
-          </select>
-          <small>{t('agents.live.contextHint')}</small>
-        </label>
+          {/* Read-only on purpose: pi takes the window from the model it runs,
+              so a preset here was a number the runtime never saw. */}
+          <div className="agents-static" data-testid="agent-field-context">
+            {bound?.contextWindow
+              ? formatTokens(bound.contextWindow)
+              : t('agents.form.contextFromModel')}
+          </div>
+          <small>{t('agents.form.contextFromModelDesc')}</small>
+        </div>
       </div>
       <div className="agents-setting-row">
         <div>
@@ -886,12 +919,17 @@ function BasicPanel({
           <b>{t('agents.form.autoCompact')}</b>
           <span>{t('agents.form.autoCompactDesc')}</span>
         </div>
-        <Switch
-          checked={draft.autoCompact}
-          label={t('agents.form.autoCompact')}
-          testId="agent-switch-compact"
-          onChange={() => patch({ autoCompact: !draft.autoCompact })}
-        />
+        {/* Not a switch: this is pi's own `compaction.enabled`, one value for
+            the whole install. A per-bot toggle here was saved and never read. */}
+        <span className="agents-static" data-testid="agent-compact-state">
+          {compactionEnabled === null
+            ? t('agents.form.autoCompactUnknown')
+            : t('agents.form.autoCompactGlobal', {
+                state: compactionEnabled
+                  ? t('agents.form.autoCompactOn')
+                  : t('agents.form.autoCompactOff'),
+              })}
+        </span>
       </div>
       <div className="agents-notice is-muted" data-testid="agent-compact-hint">
         <Icon name="alert" size={13} />

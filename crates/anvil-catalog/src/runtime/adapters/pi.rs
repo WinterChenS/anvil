@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use crate::error::Result;
 use crate::model::{
     Capabilities, CapabilityState, InstallSource, InventoryKind, McpRecord, ModelRecord,
-    RuntimeCandidate, RuntimeRegistration, RuntimeStatus,
+    RuntimeCandidate, RuntimeRegistration, RuntimeStatus, declared_thinking_levels,
+    effective_number, merged_declaration,
 };
 use crate::runtime::bundled::BundledPi;
 use crate::runtime::adapter::{
@@ -217,6 +218,11 @@ impl PiAdapter {
             let Some(items) = provider.get("models").and_then(|value| value.as_array()) else {
                 continue;
             };
+            // The corrections the limits editor writes. pi composes them on top
+            // of the entry, so they are what the model really runs under.
+            let corrections = provider
+                .get("modelOverrides")
+                .and_then(|value| value.as_object());
             for item in items {
                 let Some(model_id) = item.get("id").and_then(|value| value.as_str()) else {
                     continue;
@@ -224,6 +230,7 @@ impl PiAdapter {
                 if models.iter().any(|model| model.model_id == model_id) {
                     continue;
                 }
+                let correction = corrections.and_then(|map| map.get(model_id));
                 let display_name = item
                     .get("name")
                     .and_then(|value| value.as_str())
@@ -252,6 +259,15 @@ impl PiAdapter {
                     is_default: false,
                     updated_at: now.clone(),
                     has_credential: provider_has_key,
+                    // Unknown stays `None` on purpose: 128k is pi's fallback and
+                    // a guessed 400k here would make the gauge and the compaction
+                    // threshold disagree with the run.
+                    context_window: effective_number(Some(item), correction, "contextWindow"),
+                    max_tokens: effective_number(Some(item), correction, "maxTokens"),
+                    thinking_levels: declared_thinking_levels(&merged_declaration(
+                        Some(item),
+                        correction,
+                    )),
                 });
             }
             let _ = provider_name;
@@ -300,6 +316,13 @@ impl PiAdapter {
                         is_default: true,
                         updated_at: now.clone(),
                         has_credential,
+                        // Nothing declares this one: `settings.json` only names
+                        // it, so it arrives with no restriction on its levels —
+                        // and with no numbers, because a window nobody wrote
+                        // down is not a window this build may invent.
+                        context_window: None,
+                        max_tokens: None,
+                        thinking_levels: Vec::new(),
                     });
                 }
             }
@@ -531,10 +554,54 @@ pub fn skills_root(home: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::PiAdapter;
+    use super::{PiAdapter, declared_thinking_levels};
     use crate::runtime::adapter::RuntimeAdapter;
     use std::fs;
     use std::path::PathBuf;
+
+    /// The rule is pi's own `getSupportedThinkingLevels`, so the cases are the
+    /// ones its ladder has: a model that says nothing keeps the picker's default
+    /// ladder, an explicit `reasoning: false` is `off` only, a `null` mapping
+    /// removes one rung, and `xhigh`/`max` are opt-in.
+    #[test]
+    fn a_models_own_declaration_decides_its_thinking_levels() {
+        let plain = serde_json::json!({ "id": "plain" });
+        assert!(
+            declared_thinking_levels(&plain).is_empty(),
+            "an entry that declares nothing is unknown, not `off`"
+        );
+
+        let switched_off = serde_json::json!({ "id": "text-only", "reasoning": false });
+        assert_eq!(declared_thinking_levels(&switched_off), ["off"]);
+
+        let thinker = serde_json::json!({ "id": "thinker", "reasoning": true });
+        assert_eq!(
+            declared_thinking_levels(&thinker),
+            ["off", "minimal", "low", "medium", "high"],
+            "xhigh and max must not appear without a mapping that names them"
+        );
+
+        let narrowed = serde_json::json!({
+            "id": "narrowed",
+            "reasoning": true,
+            "thinkingLevelMap": { "high": null, "max": "max_tokens_64k" },
+        });
+        assert_eq!(
+            declared_thinking_levels(&narrowed),
+            ["off", "minimal", "low", "medium", "max"],
+            "a null mapping removes a level; a mapped max stays"
+        );
+
+        let everything = serde_json::json!({
+            "id": "everything",
+            "reasoning": true,
+            "thinkingLevelMap": { "xhigh": "x", "max": "y" },
+        });
+        assert_eq!(
+            declared_thinking_levels(&everything),
+            ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
+    }
 
     /// A skill installed by the agent itself lands in pi's own directory, not
     /// in the one Anvil writes to. Both have to be scanned, or "installed" and
@@ -623,6 +690,137 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
     }
 
+    /// A `models.json` entry that declares its ladder reaches the catalog with
+    /// it, and one that says nothing about reasoning stays unknown (an empty
+    /// list) so the composer keeps its default ladder instead of claiming the
+    /// model can only do `off`.
+    #[test]
+    fn discovered_models_carry_the_levels_their_entry_declares() {
+        let home = scratch("thinking-levels");
+        let models = serde_json::json!({
+            "providers": {
+                "magpie": {
+                    "api": "openai-completions",
+                    "baseUrl": "http://127.0.0.1:3425/v1",
+                    "models": [
+                        { "id": "auto/thinker", "reasoning": true, "thinkingLevelMap": { "high": null } },
+                        { "id": "auto/plain" }
+                    ]
+                }
+            }
+        });
+        fs::write(
+            home.join(".pi/agent/models.json"),
+            serde_json::to_vec(&models).expect("json"),
+        )
+        .expect("write");
+
+        let rows = PiAdapter::read_models(&agent(&home)).expect("read models");
+        let levels = |id: &str| {
+            rows.iter()
+                .find(|row| row.model_id == id)
+                .expect("the row exists")
+                .thinking_levels
+                .clone()
+        };
+        assert_eq!(levels("auto/thinker"), ["off", "minimal", "low", "medium"]);
+        assert!(
+            levels("auto/plain").is_empty(),
+            "an entry with no reasoning key declares nothing, not `off`"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// The window discovery reports is the one pi will really run.
+    ///
+    /// pi composes `modelOverrides` on top of the entry, so a corrected 500 next
+    /// to a declared 1000 runs at 500 — and a catalog that reported the entry's
+    /// 1000 would make the chat gauge and pi's compaction threshold disagree
+    /// with the turn being cut. A model nobody wrote numbers for stays unknown
+    /// rather than borrowing somebody else's.
+    #[test]
+    fn a_corrected_window_wins_over_the_one_the_entry_declares() {
+        let home = scratch("effective-window");
+        let models = serde_json::json!({
+            "providers": {
+                "magpie": {
+                    "api": "openai-completions",
+                    "baseUrl": "http://127.0.0.1:3425/v1",
+                    "models": [
+                        { "id": "auto/wide", "contextWindow": 1000, "maxTokens": 400 },
+                        { "id": "auto/bare" }
+                    ],
+                    "modelOverrides": {
+                        "auto/wide": { "contextWindow": 500 },
+                        "auto/bare": { "maxTokens": 128 }
+                    }
+                }
+            }
+        });
+        fs::write(
+            home.join(".pi/agent/models.json"),
+            serde_json::to_vec(&models).expect("json"),
+        )
+        .expect("write");
+
+        let rows = PiAdapter::read_models(&agent(&home)).expect("read models");
+        let row = |id: &str| {
+            rows.iter()
+                .find(|row| row.model_id == id)
+                .expect("the row exists")
+                .clone()
+        };
+        assert_eq!(
+            row("auto/wide").context_window,
+            Some(500),
+            "the override is what pi composes last"
+        );
+        assert_eq!(
+            row("auto/wide").max_tokens,
+            Some(400),
+            "a number the override does not correct keeps the entry's value"
+        );
+        assert_eq!(row("auto/bare").context_window, None);
+        assert_eq!(row("auto/bare").max_tokens, Some(128));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// The ladder discovery reports is the one pi composes, override included.
+    #[test]
+    fn a_corrected_ladder_replaces_the_one_the_entry_declares() {
+        let home = scratch("effective-ladder");
+        let models = serde_json::json!({
+            "providers": {
+                "magpie": {
+                    "api": "openai-completions",
+                    "baseUrl": "http://127.0.0.1:3425/v1",
+                    "models": [
+                        { "id": "auto/narrowed", "reasoning": true },
+                    ],
+                    "modelOverrides": {
+                        "auto/narrowed": {
+                            "reasoning": true,
+                            "thinkingLevelMap": { "medium": null, "high": null }
+                        }
+                    }
+                }
+            }
+        });
+        fs::write(
+            home.join(".pi/agent/models.json"),
+            serde_json::to_vec(&models).expect("json"),
+        )
+        .expect("write");
+
+        let rows = PiAdapter::read_models(&agent(&home)).expect("read models");
+        assert_eq!(
+            rows[0].thinking_levels,
+            ["off", "minimal", "low"],
+            "the editor's narrowed ladder is the one pi runs"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
     /// A configured pi must not land the reader on "未启用模型" with a full
     /// model list underneath: the runtime's own default is what gets adopted.
     #[test]
@@ -704,6 +902,10 @@ mod tests {
         assert_eq!(rows[0].model_id, "deepseek-v4-pro");
         assert!(rows[0].is_default);
         assert!(rows[0].enabled, "a default nobody can pick is not a default");
+        assert!(
+            rows[0].thinking_levels.is_empty(),
+            "settings.json names a model; it says nothing about its levels"
+        );
         let _ = fs::remove_dir_all(&home);
     }
 

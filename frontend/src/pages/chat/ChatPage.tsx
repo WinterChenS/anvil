@@ -45,7 +45,7 @@ import {
   SubAgentList,
   mergeSubAgents,
 } from './SubAgents'
-import { THINKING_LABELS } from '../../shell/thinking'
+import { THINKING_LABELS, clampThinkingLevel, supportedThinkingLevels } from '../../shell/thinking'
 import {
   describeSessionError,
   browserAction,
@@ -983,6 +983,15 @@ export default function ChatPage() {
     permission,
     thinking,
   })
+  // A model rejects the levels it did not declare, and `--thinking xhigh` on a
+  // model that caps at `high` is a failed turn, not an experiment. The choice is
+  // clamped in the state, not just in the menu, so the level the picker shows
+  // and the level the next turn carries are the same value.
+  useEffect(() => {
+    setThinking((current) =>
+      clampThinkingLevel(current, supportedThinkingLevels(live.model?.thinkingLevels)),
+    )
+  }, [live.model?.thinkingLevels])
   // Which process rows the reader has opened in the live turn. The scope is the
   // conversation itself: two sessions open in this window never share a row,
   // and a conversation switch starts from the folded default again.
@@ -4645,8 +4654,14 @@ function Composer({
     if (choice) live?.onModel(choice)
   }
 
+  // The bound model decides which rungs exist: `xhigh` and `max` are opt-in in
+  // pi, and offering one a model never declared is a menu entry that always
+  // fails. With no model chosen yet the full ladder is shown.
+  const thinkingLevels = sample
+    ? THINKING_LEVELS
+    : supportedThinkingLevels(live?.model?.thinkingLevels)
   const thinkingGroups: MenuGroup[] = [
-    { options: THINKING_LEVELS.map((level) => ({ value: level, label: THINKING_LABELS[level] })) },
+    { options: thinkingLevels.map((level) => ({ value: level, label: THINKING_LABELS[level] })) },
   ]
   const thinkingValue = sample ? sampleChat.thinkingLevel : thinking
   const permissionGroups: MenuGroup[] = [

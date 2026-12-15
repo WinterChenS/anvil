@@ -115,6 +115,7 @@ const mocks = vi.hoisted(() => ({
   deleteCatalogAgent: vi.fn(),
   loadAgentRuns: vi.fn(),
   refreshCatalog: vi.fn(),
+  loadProviders: vi.fn(),
 }))
 
 vi.mock('../../../catalog/client', async (importOriginal) => {
@@ -159,6 +160,7 @@ beforeEach(() => {
   mocks.deleteCatalogAgent.mockResolvedValue(snapshot)
   mocks.loadAgentRuns.mockResolvedValue([])
   mocks.refreshCatalog.mockResolvedValue(snapshot)
+  mocks.loadProviders.mockResolvedValue({ compactionEnabled: false })
 })
 
 afterEach(cleanup)
@@ -285,6 +287,72 @@ describe('agents live page — prototype parity and real persona', () => {
     await userEvent.click(screen.getByTestId('agent-save'))
     await waitFor(() => expect(mocks.saveCatalogAgent).toHaveBeenCalledTimes(1))
     expect(mocks.saveCatalogAgent.mock.calls[0][0]).toMatchObject({ thinking: 'xhigh' })
+  })
+
+  it('reads the context window off the bound model instead of offering a preset', async () => {
+    // The window pi runs is the model's, corrected in 设置 → 模型 → 模型限制. A
+    // 200K/400K/1M list here was saved with the bot and read by nobody.
+    mocks.loadCatalog.mockResolvedValue({
+      ...snapshot,
+      models: snapshot.models.map((model) =>
+        model.modelId === 'auto/fast' ? { ...model, contextWindow: 1_000_000 } : model,
+      ),
+    } as CatalogSnapshot)
+    renderPage()
+    await screen.findByTestId('agents-live-list')
+
+    expect(screen.getByTestId('agent-field-context')).toHaveTextContent('1M')
+    expect(screen.queryByRole('combobox', { name: '上下文窗口' })).toBeNull()
+
+    // A model nobody wrote a window for says exactly that, instead of borrowing
+    // a number the runtime will not use.
+    await userEvent.selectOptions(screen.getByLabelText('模型'), 'auto/deep')
+    expect(screen.getByTestId('agent-field-context')).toHaveTextContent('由模型决定')
+  })
+
+  it('reports pi’s global auto-compaction switch and offers no per-bot toggle', async () => {
+    renderPage()
+    await screen.findByTestId('agents-live-list')
+
+    // One switch for the whole install: the page can only report it, and
+    // `settings.json` is where it changes.
+    expect(await screen.findByTestId('agent-compact-state')).toHaveTextContent('全局：已关闭')
+    expect(screen.queryByTestId('agent-switch-compact')).toBeNull()
+  })
+
+  it('offers the thinking levels the bound model declared, and no others', async () => {
+    // Model sync reports what each model accepts. `auto/fast` declares a narrow
+    // ladder; `auto/deep` says nothing, which is not the same as "off only".
+    mocks.loadCatalog.mockResolvedValue({
+      ...snapshot,
+      models: snapshot.models.map((model) =>
+        model.modelId === 'auto/fast' ? { ...model, thinkingLevels: ['off', 'low', 'high'] } : model,
+      ),
+    } as CatalogSnapshot)
+    renderPage()
+    await screen.findByTestId('agents-live-list')
+
+    const thinking = () => screen.getByTestId('agent-field-thinking') as HTMLSelectElement
+    expect([...thinking().options].map((option) => option.textContent)).toEqual([
+      'Off',
+      'Low',
+      'High',
+    ])
+
+    // Binding a model with nothing synced restores the whole ladder: the editor
+    // must not decide on its own that this model can only think at one level.
+    await userEvent.selectOptions(screen.getByLabelText('模型'), 'auto/deep')
+    await waitFor(() =>
+      expect([...thinking().options].map((option) => option.textContent)).toEqual([
+        'Off',
+        'Minimal',
+        'Low',
+        'Medium',
+        'High',
+        'Extra high',
+        'Max',
+      ]),
+    )
   })
 
   it('persists the permission, sub-agent and non-enforceable fields too', async () => {

@@ -11,6 +11,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useI18n } from '../i18n/LanguageProvider'
 import Icon from '../shell/Icon'
+import { THINKING_LEVELS, isThinkingLevel } from '../shell/thinking'
+import { formatTokens } from './tokens'
 import type { MessageKey } from '../i18n'
 import { invokeHost, listenHost } from '../host/tauri'
 import {
@@ -948,19 +950,45 @@ function ProviderModelsDialog({
 }
 
 /**
- * Correct the window and output budget a provider's models run under.
+ * Correct what a provider's models run under: window, output budget, thinking
+ * ladder and compaction budget.
  *
- * Both numbers are pi's: its own auto-compaction triggers at
- * `contextWindow - reserve`, and the chat's gauge divides by the same window. A
- * window declared far above the real route is why a turn can be cut with the
- * gauge reading five percent. A correction is written to `modelOverrides`,
- * which is the one layer pi reads for a provider it ships with too — its model
- * list lives in pi's code, and a `models` array here would replace it.
+ * All of it is pi's. Its own auto-compaction triggers at `contextWindow -
+ * reserve`, the chat's gauge divides by the same window, and the ladder is what
+ * the composer offers. A window declared far above the real route is why a turn
+ * can be cut with the gauge reading five percent. The window, the budget and the
+ * ladder are written to `modelOverrides`, which is the one layer pi reads for a
+ * provider it ships with too — its model list lives in pi's code, and a `models`
+ * array here would replace it. The compaction budget is a second file: pi keeps
+ * it in `settings.json` under `compaction.modelOverrides`.
  *
  * The list comes from the provider rather than from `models.json`, so a model
  * that was never corrected is still listed, with the numbers the catalogue
  * reports shown as the value it would run under. Empty clears a correction.
  */
+/** A number the reader typed in the limits dialog, still as text. */
+type NumberField = 'contextWindow' | 'maxTokens' | 'reserveTokens' | 'keepRecentTokens'
+
+/** One row of the limits dialog, and what an edit of it carries. */
+interface RowDraft extends Record<NumberField, string> {
+  reasoning: boolean
+  levels: string[]
+}
+
+interface LimitRow {
+  id: string
+  name: string
+  window: number | null
+  output: number | null
+  overridden: boolean
+  reasoning: boolean
+  levels: string[]
+  reserve: number | null
+  keepRecent: number | null
+  /** What pi would use with no correction: the catalogue's own numbers. */
+  suggested: { contextWindow: number | null; maxTokens: number | null }
+}
+
 function ModelLimitsDialog({
   account,
   onClose,
@@ -974,9 +1002,7 @@ function ModelLimitsDialog({
   const [catalogue, setCatalogue] = useState<ProviderModelList | null>(null)
   const [catalogueError, setCatalogueError] = useState('')
   const [query, setQuery] = useState('')
-  const [edited, setEdited] = useState<Record<string, { contextWindow: string; maxTokens: string }>>(
-    {},
-  )
+  const [edited, setEdited] = useState<Record<string, RowDraft>>({})
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -999,25 +1025,31 @@ function ModelLimitsDialog({
   const rows = useMemo(() => {
     const stored = new Map((account.modelLimits ?? []).map((limit) => [limit.id, limit]))
     const seen = new Set<string>()
-    const out: {
-      id: string
-      name: string
-      window: number | null
-      output: number | null
-      overridden: boolean
-      /** What pi would use with no correction: the catalogue's own numbers. */
-      suggested: { contextWindow: number | null; maxTokens: number | null }
-    }[] = []
-    const push = (id: string, name?: string, suggestedWindow?: number | null, suggestedMax?: number | null) => {
+    const out: LimitRow[] = []
+    const push = (
+      id: string,
+      name?: string,
+      suggestedWindow?: number | null,
+      suggestedMax?: number | null,
+      suggestedLevels?: readonly string[],
+    ) => {
       if (!id || seen.has(id)) return
       seen.add(id)
       const limit = stored.get(id)
+      // The catalogue knows a built-in model's ladder even though `models.json`
+      // says nothing about it; with nothing stored, that is what the boxes start
+      // from, so ticking "supports thinking" offers the rungs pi really has.
+      const levels = limit?.thinkingLevels ?? [...(suggestedLevels ?? [])]
       out.push({
         id,
         name: name && name !== id ? name : id,
         window: limit?.contextWindow ?? null,
         output: limit?.maxTokens ?? null,
         overridden: Boolean(limit?.overridden),
+        reasoning: limit?.reasoning ?? levels.filter(isThinkingLevel).length > 1,
+        levels,
+        reserve: limit?.reserveTokens ?? null,
+        keepRecent: limit?.keepRecentTokens ?? null,
         suggested: {
           contextWindow: suggestedWindow ?? null,
           maxTokens: suggestedMax ?? null,
@@ -1025,7 +1057,7 @@ function ModelLimitsDialog({
       })
     }
     for (const model of catalogue?.models ?? []) {
-      push(model.id, model.name, model.contextWindow, model.maxTokens)
+      push(model.id, model.name, model.contextWindow, model.maxTokens, model.thinkingLevels)
     }
     // A stored correction for a model the catalogue no longer lists still has to
     // be reachable, or it can never be taken back out.
@@ -1034,22 +1066,42 @@ function ModelLimitsDialog({
     return out
   }, [account.modelLimits, account.models, catalogue])
 
-  const text = (id: string, key: 'contextWindow' | 'maxTokens', fallback: number | null) => {
+  const text = (id: string, key: NumberField, fallback: number | null) => {
     const draft = edited[id]
     if (draft) return draft[key]
     return fallback === null ? '' : String(fallback)
   }
 
-  const change = (id: string, key: 'contextWindow' | 'maxTokens', value: string) => {
+  /** A draft row, seeded from what is stored so one edit does not clear the rest. */
+  const seed = (row: LimitRow): RowDraft => ({
+    contextWindow: row.window === null ? '' : String(row.window),
+    maxTokens: row.output === null ? '' : String(row.output),
+    reasoning: row.reasoning,
+    levels: [...row.levels],
+    reserveTokens: row.reserve === null ? '' : String(row.reserve),
+    keepRecentTokens: row.keepRecent === null ? '' : String(row.keepRecent),
+  })
+
+  const draftOf = (row: LimitRow): RowDraft => edited[row.id] ?? seed(row)
+
+  const edit = (id: string, change: (draft: RowDraft) => RowDraft) => {
     setEdited((current) => {
       const row = rows.find((entry) => entry.id === id)
-      const base = current[id] ?? {
-        contextWindow: row?.window === null || row?.window === undefined ? '' : String(row.window),
-        maxTokens: row?.output === null || row?.output === undefined ? '' : String(row.output),
-      }
-      return { ...current, [id]: { ...base, [key]: value } }
+      if (!row) return current
+      return { ...current, [id]: change(current[id] ?? seed(row)) }
     })
   }
+
+  const change = (id: string, key: NumberField, value: string) =>
+    edit(id, (draft) => ({ ...draft, [key]: value }))
+
+  const toggleLevel = (id: string, level: string) =>
+    edit(id, (draft) => ({
+      ...draft,
+      levels: draft.levels.includes(level)
+        ? draft.levels.filter((value) => value !== level)
+        : [...draft.levels, level],
+    }))
 
   const parse = (text: string): number | null => {
     const trimmed = text.trim()
@@ -1075,7 +1127,15 @@ function ModelLimitsDialog({
     const row = rows.find((entry) => entry.id === id)
     if (!row) return false
     const draft = edited[id]
-    return read(draft.contextWindow) !== row.window || read(draft.maxTokens) !== row.output
+    return (
+      read(draft.contextWindow) !== row.window ||
+      read(draft.maxTokens) !== row.output ||
+      read(draft.reserveTokens) !== row.reserve ||
+      read(draft.keepRecentTokens) !== row.keepRecent ||
+      draft.reasoning !== row.reasoning ||
+      draft.levels.length !== row.levels.length ||
+      draft.levels.some((level) => !row.levels.includes(level))
+    )
   })
 
   const save = async () => {
@@ -1085,9 +1145,18 @@ function ModelLimitsDialog({
       let next: ProviderSnapshot | null = null
       for (const id of dirty) {
         const draft = edited[id]
+        // A model with thinking switched off offers exactly one level, which is
+        // what pi itself does for `reasoning: false`.
+        const levels = draft.reasoning
+          ? THINKING_LEVELS.filter((level) => draft.levels.includes(level))
+          : ['off']
         next = await setProviderModelLimits(account.id, id, {
           contextWindow: parse(draft.contextWindow),
           maxTokens: parse(draft.maxTokens),
+          reasoning: draft.reasoning,
+          thinkingLevels: levels,
+          reserveTokens: parse(draft.reserveTokens),
+          keepRecentTokens: parse(draft.keepRecentTokens),
         })
       }
       if (next) onSaved(next)
@@ -1150,51 +1219,106 @@ function ModelLimitsDialog({
         {catalogueError && (
           <p className="cat-sub">{t('catalog.providers.limitsCatalogueMissing', { detail: catalogueError })}</p>
         )}
-        {visible.map((row) => (
-          <div className="cat-limits-row" key={row.id} data-testid={`provider-limit-${row.id}`}>
-            <span className="cat-limits-id" title={row.id}>
-              <span className="mono">{row.id}</span>
-              <span className="cat-limits-tags">
-                {row.overridden && (
-                  <span className="cat-badge is-accent">{t('catalog.providers.limitsOverridden')}</span>
-                )}
-                {row.suggested.contextWindow !== null && (
-                  <span className="cat-sub">
-                    {t('catalog.providers.limitsSuggested', {
-                      value: formatTokens(row.suggested.contextWindow),
-                    })}
-                  </span>
-                )}
+        {visible.map((row) => {
+          const draft = draftOf(row)
+          return (
+            <div className="cat-limits-row" key={row.id} data-testid={`provider-limit-${row.id}`}>
+              <span className="cat-limits-id" title={row.id}>
+                <span className="mono">{row.id}</span>
+                <span className="cat-limits-tags">
+                  {row.overridden && (
+                    <span className="cat-badge is-accent">{t('catalog.providers.limitsOverridden')}</span>
+                  )}
+                  {row.suggested.contextWindow !== null && (
+                    <span className="cat-sub">
+                      {t('catalog.providers.limitsSuggested', {
+                        value: formatTokens(row.suggested.contextWindow),
+                      })}
+                    </span>
+                  )}
+                </span>
               </span>
-            </span>
-            <label>
-              <span>{t('catalog.providers.limitsWindow')}</span>
-              <input
-                inputMode="numeric"
-                value={text(row.id, 'contextWindow', row.window)}
-                aria-label={t('catalog.providers.limitsWindowFor', { id: row.id })}
-                placeholder={
-                  row.suggested.contextWindow === null
-                    ? '200000'
-                    : String(row.suggested.contextWindow)
-                }
-                onChange={(event) => change(row.id, 'contextWindow', event.target.value)}
-              />
-            </label>
-            <label>
-              <span>{t('catalog.providers.limitsOutput')}</span>
-              <input
-                inputMode="numeric"
-                value={text(row.id, 'maxTokens', row.output)}
-                aria-label={t('catalog.providers.limitsOutputFor', { id: row.id })}
-                placeholder={
-                  row.suggested.maxTokens === null ? '8192' : String(row.suggested.maxTokens)
-                }
-                onChange={(event) => change(row.id, 'maxTokens', event.target.value)}
-              />
-            </label>
-          </div>
-        ))}
+              <label>
+                <span>{t('catalog.providers.limitsWindow')}</span>
+                <input
+                  inputMode="numeric"
+                  value={text(row.id, 'contextWindow', row.window)}
+                  aria-label={t('catalog.providers.limitsWindowFor', { id: row.id })}
+                  placeholder={
+                    row.suggested.contextWindow === null
+                      ? '200000'
+                      : String(row.suggested.contextWindow)
+                  }
+                  onChange={(event) => change(row.id, 'contextWindow', event.target.value)}
+                />
+              </label>
+              <label>
+                <span>{t('catalog.providers.limitsOutput')}</span>
+                <input
+                  inputMode="numeric"
+                  value={text(row.id, 'maxTokens', row.output)}
+                  aria-label={t('catalog.providers.limitsOutputFor', { id: row.id })}
+                  placeholder={
+                    row.suggested.maxTokens === null ? '8192' : String(row.suggested.maxTokens)
+                  }
+                  onChange={(event) => change(row.id, 'maxTokens', event.target.value)}
+                />
+              </label>
+              {/* Thinking and compaction are the same model's limits, so they live
+                  on the same row rather than behind a second dialog. */}
+              <div className="cat-limits-extra">
+                <label className="cat-limits-check">
+                  <input
+                    type="checkbox"
+                    checked={draft.reasoning}
+                    aria-label={t('catalog.providers.limitsThinkingFor', { id: row.id })}
+                    onChange={(event) =>
+                      edit(row.id, (current) => ({ ...current, reasoning: event.target.checked }))
+                    }
+                  />
+                  <span>{t('catalog.providers.limitsThinking')}</span>
+                </label>
+                <div className="cat-limits-levels">
+                  <span>{t('catalog.providers.limitsLevels')}</span>
+                  {THINKING_LEVELS.map((level) => (
+                    <label className="cat-limits-check" key={level}>
+                      <input
+                        type="checkbox"
+                        // A model that does not think has one level, and pretending
+                        // otherwise would offer a rung pi answers with an error.
+                        disabled={!draft.reasoning}
+                        checked={draft.reasoning && draft.levels.includes(level)}
+                        aria-label={t('catalog.providers.limitsLevelFor', { id: row.id, level })}
+                        onChange={() => toggleLevel(row.id, level)}
+                      />
+                      <span>{level}</span>
+                    </label>
+                  ))}
+                </div>
+                <label>
+                  <span>{t('catalog.providers.limitsReserve')}</span>
+                  <input
+                    inputMode="numeric"
+                    value={text(row.id, 'reserveTokens', row.reserve)}
+                    aria-label={t('catalog.providers.limitsReserveFor', { id: row.id })}
+                    placeholder="16384"
+                    onChange={(event) => change(row.id, 'reserveTokens', event.target.value)}
+                  />
+                </label>
+                <label>
+                  <span>{t('catalog.providers.limitsKeepRecent')}</span>
+                  <input
+                    inputMode="numeric"
+                    value={text(row.id, 'keepRecentTokens', row.keepRecent)}
+                    aria-label={t('catalog.providers.limitsKeepRecentFor', { id: row.id })}
+                    placeholder="20000"
+                    onChange={(event) => change(row.id, 'keepRecentTokens', event.target.value)}
+                  />
+                </label>
+              </div>
+            </div>
+          )
+        })}
         {rows.length === 0 && !catalogueError && catalogue && (
           <p className="cat-empty">{t('catalog.providers.limitsNone')}</p>
         )}
@@ -1209,19 +1333,6 @@ function ModelLimitsDialog({
       </div>
     </Shell>
   )
-}
-
-/** `200000` reads as `200k`; a table full of long numbers does not. */
-export function formatTokens(value: number): string {
-  if (value >= 1_000_000) {
-    const millions = value / 1_000_000
-    return `${Number.isInteger(millions) ? millions : millions.toFixed(1)}M`
-  }
-  if (value >= 1_000) {
-    const thousands = value / 1_000
-    return `${Number.isInteger(thousands) ? thousands : thousands.toFixed(1)}k`
-  }
-  return String(value)
 }
 
 function KeyDialog({

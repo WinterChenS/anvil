@@ -54,6 +54,23 @@ export interface CatalogModel {
   enabled: boolean
   updatedAt: string
   hasCredential: boolean
+  /**
+   * Context window the runtime will run this model under, in tokens.
+   *
+   * `null` is "nobody said" — pi then falls back to 128k, so a page that paints
+   * a number here would disagree with the turn that gets cut.
+   */
+  contextWindow: number | null
+  /** Output budget in tokens, with the same "unknown" rule as the window. */
+  maxTokens: number | null
+  /**
+   * Reasoning levels this model accepts, in pi's order.
+   *
+   * Empty is "the source declared nothing", which the composer reads as "offer
+   * every level". A catalog written before models carried this has no field at
+   * all, so readers must treat `undefined` the same way.
+   */
+  thinkingLevels: string[]
 }
 
 /** A saved agent: its binding plus every setting the page edits. */
@@ -296,6 +313,18 @@ export interface ProviderModelLimits {
   maxTokens: number | null
   /** True when the reader corrected a number rather than the model declaring it. */
   overridden?: boolean
+  /**
+   * Whether the declaration pi composes says this model can think at all.
+   *
+   * `false` also covers "nothing said", which is why saving must not turn an
+   * unchecked box into `reasoning: false` for a model that never mentioned it.
+   */
+  reasoning?: boolean
+  /** The ladder that declaration offers, narrowest first. */
+  thinkingLevels?: string[]
+  /** Compaction budget from pi's `settings.json`; `null` is "use the default". */
+  reserveTokens?: number | null
+  keepRecentTokens?: number | null
 }
 
 export interface ProviderSnapshot {
@@ -304,6 +333,13 @@ export interface ProviderSnapshot {
   modelsPath: string
   customApis: string[]
   warnings: string[]
+  /**
+   * pi's global `compaction.enabled`.
+   *
+   * One switch for the whole install: every bot reads it, so a bot page can
+   * show it but must not offer to change it as if it were per bot.
+   */
+  compactionEnabled?: boolean
 }
 
 export interface ProviderKeyValue {
@@ -457,17 +493,38 @@ export function setProviderKey(
   return hostCall<ProviderSnapshot>('pi_provider_set_key', { providerId, key, env })
 }
 
-/** Correct the window and output budget one model runs under. */
+/** What the limits editor sends for one model: both files, one save. */
+export interface ProviderModelLimitsDraft {
+  contextWindow: number | null
+  maxTokens: number | null
+  /** `false` clears any declaration the model made about reasoning. */
+  reasoning: boolean
+  /** Ladder the model should offer, in pi's order. */
+  thinkingLevels: string[]
+  reserveTokens: number | null
+  keepRecentTokens: number | null
+}
+
+/** Correct the window, ladder and compaction budget one model runs under. */
 export function setProviderModelLimits(
   providerId: string,
   modelId: string,
-  limits: { contextWindow: number | null; maxTokens: number | null },
+  limits: ProviderModelLimitsDraft,
 ): Promise<ProviderSnapshot> {
+  // One `draft` argument, because the command takes a struct: sending the
+  // numbers at the top level fails deserialisation before the host ever looks at
+  // them, which is what "saving the context window" used to report.
   return hostCall<ProviderSnapshot>('pi_provider_model_limits', {
-    providerId,
-    modelId,
-    contextWindow: limits.contextWindow,
-    maxTokens: limits.maxTokens,
+    draft: {
+      providerId,
+      modelId,
+      contextWindow: limits.contextWindow,
+      maxTokens: limits.maxTokens,
+      reasoning: limits.reasoning,
+      thinkingLevels: limits.thinkingLevels,
+      reserveTokens: limits.reserveTokens,
+      keepRecentTokens: limits.keepRecentTokens,
+    },
   })
 }
 
@@ -527,6 +584,14 @@ export interface ProviderModelOption {
   /** What the model runs under, when the source knows. */
   contextWindow?: number | null
   maxTokens?: number | null
+  /**
+   * Reasoning levels the model's own catalogue entry supports, in pi's order.
+   *
+   * Empty when the source does not say: a custom gateway is asked over HTTP and
+   * lists ids only, and borrowing pi's answer for the same id would offer a
+   * level that route rejects.
+   */
+  thinkingLevels?: string[]
 }
 
 /**
