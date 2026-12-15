@@ -5421,15 +5421,18 @@ body.is-resizing-rail * {
    The generic `.chat-prose` values (13.5px / 1.55 in --fg-2) were chosen for
    the compact prose inside cards and reasoning rows. The answer is the thing
    the reader is here for, so the live transcript — and only it, which is why
-   every rule below repeats `.chat-live-text` — gets a reading scale of its
-   own. Subagent text and state messages keep the compact values.
+   every rule below repeats `.chat-live-text` — gets its own weight and colour
+   at that same body scale.
 
-   15px on a fixed 24px line: the absolute leading is what makes paragraphs
-   12px apart land on the same rhythm as the lines inside them. */
+   13.5px on a fixed 21px line: the answer sits at the size of the user bubble
+   and of the ordinary prose around it, next to a 13px sidebar and 11.5-13px
+   history rows. It used to be 15px/24px, which read as a document pasted into
+   the middle of the app. The fixed leading is what makes paragraphs 12px apart
+   land on the same rhythm as the lines inside them. */
 .chat-prose.chat-live-text.chat-markdown {
   color: var(--fg);
-  font-size: var(--text-xl);
-  line-height: 24px;
+  font-size: var(--text-md-plus);
+  line-height: 21px;
 }
 
 /* Direct children only: a paragraph inside a list item or a quote keeps its
@@ -5442,7 +5445,7 @@ body.is-resizing-rail * {
   margin-bottom: var(--space-2);
 }
 
-/* Headings step 18/16/15 so the third level does not shout: it is the same
+/* Headings step 17/15/13.5 so the third level does not shout: it is the same
    size as the body and separates itself by weight and colour alone. */
 .chat-prose.chat-live-text.chat-markdown h1,
 .chat-prose.chat-live-text.chat-markdown h2 {
@@ -5450,11 +5453,11 @@ body.is-resizing-rail * {
 }
 
 .chat-prose.chat-live-text.chat-markdown h1 {
-  font-size: 18px;
+  font-size: 17px;
 }
 
 .chat-prose.chat-live-text.chat-markdown h2 {
-  font-size: 16px;
+  font-size: 15px;
 }
 
 .chat-prose.chat-live-text.chat-markdown h3,
@@ -5462,7 +5465,7 @@ body.is-resizing-rail * {
 .chat-prose.chat-live-text.chat-markdown h5,
 .chat-prose.chat-live-text.chat-markdown h6 {
   margin: var(--space-8) 0 var(--space-3);
-  font-size: 15px;
+  font-size: var(--text-md-plus);
 }
 
 /* A block that opens or closes the answer does not need to push against the

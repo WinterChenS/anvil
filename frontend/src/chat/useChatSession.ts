@@ -993,7 +993,6 @@ export function useChatSession({
   const [epoch, setEpoch] = useState(0)
   const [turnFailure, setTurnFailure] = useState<TurnFailure | null>(null)
   const [turnStartedAt, setTurnStartedAt] = useState<number | null>(null)
-  const pollStop = useRef(false)
   const mounted = useRef(true)
   /**
    * Which conversation the view currently belongs to. `send` and `attach`
@@ -1005,6 +1004,27 @@ export function useChatSession({
    * effect on the very next poll without waiting for a render.
    */
   const viewEpoch = useRef(0)
+  /**
+   * Handed out to every `send` in the order they started.
+   *
+   * The epoch above tells flows apart across conversation switches; it cannot
+   * tell two sends apart, because a second send started from the same blank
+   * page shares the epoch. Two sends are not hypothetical: the composer stays
+   * usable while the first one is still in `session_open`, and the reader is
+   * free to type and press send again. The number is what lets the later send
+   * keep the screen when the earlier one's `session_open` comes back after it.
+   */
+  const sendOrdinal = useRef(0)
+  /**
+   * The send whose conversation is the one on screen.
+   *
+   * A send that is no longer this number still goes to the host and still
+   * writes its result into the caches; it just stops painting the view. That
+   * is the difference between "the turn ran" and "the turn is here": an
+   * older send resolving late used to `setCurrent` its own session over the
+   * one the reader had started meanwhile.
+   */
+  const screenSend = useRef(0)
   /**
    * The conversation on screen, as an id.
    *
@@ -1034,10 +1054,17 @@ export function useChatSession({
       percent: window > 0 ? (live * 100) / window : null,
     }
   }, [running, storedContext, turnEvents])
-  /** Last ledger seq already rendered; resets when the session changes. */
+  /**
+   * Last ledger seq already rendered for the conversation on screen.
+   *
+   * A cursor belongs to one session's ledger, so it is only read or written by
+   * a flow that still owns the view. A flow the reader left draining this ref
+   * with another session's seq makes the next turn of the visible conversation
+   * start past events it has not read.
+   */
   const eventCursor = useRef(0)
   /**
-   * The conversation whose live run this page is already reading.
+   * The conversations whose live run this page is already reading, counted.
    *
    * A page has exactly one reader per live turn. `send` claims the session
    * before it asks the host to start the run, and `attach` claims it while it
@@ -1046,19 +1073,13 @@ export function useChatSession({
    * host announces the run while the `session_send` command is still running,
    * i.e. before React has committed the state, so a state check let the page
    * attach a second reader to the turn it had just sent.
-   */
-  const following = useRef<string | null>(null)
-  /**
-   * Run ids that already existed when this turn started.
    *
-   * The poll is a loop, not a subscription: the ledger can hold events the
-   * previous turn wrote after its last read (the turn ends, the loop stops).
-   * Those rows used to be merged into the *next* turn's streaming bubble, so
-   * the second answer opened with the first answer's words until the final
-   * reload replaced them. Events from any run that existed before this turn
-   * are history, not this turn's output.
+   * Counted rather than one id: two sends may be in flight for different
+   * conversations at once, and a single slot would let the one that finished
+   * first release the claim of the one still reading. Releasing is therefore
+   * "give up my own claim", never "clear the claim".
    */
-  const staleRuns = useRef<Set<string>>(new Set())
+  const following = useRef(new Map<string, number>())
   const lastPrompt = useRef('')
   const sendRef = useRef<
     (text: string, context?: ContextRef[]) => Promise<string | null>
@@ -1068,8 +1089,19 @@ export function useChatSession({
     mounted.current = true
     return () => {
       mounted.current = false
-      pollStop.current = true
     }
+  }, [])
+
+  /** One reader starts following a live turn. */
+  const claimRun = useCallback((sessionId: string) => {
+    following.current.set(sessionId, (following.current.get(sessionId) ?? 0) + 1)
+  }, [])
+
+  /** That reader stops; another flow's claim on the same turn stays. */
+  const releaseRun = useCallback((sessionId: string) => {
+    const count = following.current.get(sessionId) ?? 0
+    if (count <= 1) following.current.delete(sessionId)
+    else following.current.set(sessionId, count - 1)
   }, [])
 
   /**
@@ -1396,11 +1428,16 @@ export function useChatSession({
       const cached = timelines.current.get(sessionId) ?? []
       const lastCachedSeq = cached.length ? Math.max(...cached.map((row) => row.seq)) : 0
       const unseen = replay.filter((event) => event.seq > lastCachedSeq)
-
-      eventCursor.current = Math.max(eventCursor.current, since)
       // Only this run's events belong to the live view; every other run in the
-      // session is history and must not leak into it.
-      staleRuns.current = new Set(runs.map((row) => row.id).filter((id) => id !== run.id))
+      // session is history and must not leak into it. Local to this flow: two
+      // readers in flight used to overwrite one shared set, and the one that
+      // started later took the earlier one's history list with it.
+      const stale = new Set(runs.map((row) => row.id).filter((id) => id !== run.id))
+
+      // The reader may have left during the ledger read above. Nothing below
+      // may write into the view they moved to, the cursor included.
+      if (!ownsView()) return
+      eventCursor.current = Math.max(eventCursor.current, since)
       // Resume, do not restart. The turn kept going while the page was away:
       // its reasoning and tool calls are already in the ledger, and starting
       // from an empty bubble made a half-finished turn look like one that had
@@ -1408,22 +1445,18 @@ export function useChatSession({
       appendTimeline(sessionId, unseen)
       setTurnFailure(null)
       setTurnStartedAt(startedAtFrom(run) ?? Date.now())
-      if (!ownsView()) return
       setRunningSession(sessionId)
       // Claim the turn before the first read: a second announcement for this
       // run must not attach another reader to it.
-      following.current = sessionId
-      pollStop.current = false
+      claimRun(sessionId)
 
-      while (!pollStop.current && ownsView()) {
+      while (ownsView()) {
         try {
           const events = await loadSessionEvents(sessionId, since)
           if (events.length > 0) {
             since = latestSeq(events, since)
-            eventCursor.current = Math.max(eventCursor.current, since)
-            const fresh = events.filter(
-              (event) => !event.runId || !staleRuns.current.has(event.runId),
-            )
+            if (ownsView()) eventCursor.current = Math.max(eventCursor.current, since)
+            const fresh = events.filter((event) => !event.runId || !stale.has(event.runId))
             if (fresh.length > 0 && ownsView()) {
               appendTimeline(sessionId, fresh)
             }
@@ -1440,8 +1473,8 @@ export function useChatSession({
       }
       // This flow no longer follows the turn: whatever reads it next (a `send`
       // after a resume, a later announcement for the same session) is free to
-      // claim it.
-      if (following.current === sessionId) following.current = null
+      // claim it. Only this flow's claim is dropped.
+      releaseRun(sessionId)
       // The reader may have left while we were polling. Nothing below may
       // write into the view they moved to.
       if (!ownsView()) return
@@ -1483,7 +1516,7 @@ export function useChatSession({
         void refreshContext(sessionId)
       }
     },
-    [reloadSessions, refreshRail, refreshContext, writeDetail, appendTimeline],
+    [reloadSessions, refreshRail, refreshContext, writeDetail, appendTimeline, claimRun, releaseRun],
   )
 
   const select = useCallback(
@@ -1499,7 +1532,6 @@ export function useChatSession({
       setEpoch(mine)
       setRunningSession(null)
       const ownsView = () => mounted.current && viewEpoch.current === mine
-      pollStop.current = true
       // Paint this conversation immediately from its cache — synchronous, no
       // IPC, no blank frame. A first visit has no cache and shows the previous
       // conversation for one frame until the ledger read below lands, which
@@ -1524,9 +1556,6 @@ export function useChatSession({
         // holds every event we painted, including text streamed after the
         // last stored row. Replaying would duplicate it.
         eventCursor.current = 0
-        // Opening a stored conversation starts no turn: every run in it is
-        // history, so a new message must not replay this transcript.
-        staleRuns.current = new Set(detail.runs.map((run) => run.id))
         // A run still marked `running` is a turn the host is executing right
         // now — the page was simply not here to watch it. `attach` resumes it
         // from the cache's last seq instead of replaying the whole stream.
@@ -1565,7 +1594,9 @@ export function useChatSession({
       // ref because the announcement for a just-sent turn lands while the
       // command is still in flight, before React has committed
       // `runningSession`; the state check below is only the late-arrival guard.
-      if (following.current === id) return
+      // Membership, not equality: another conversation's reader holds its own
+      // claim at the same time.
+      if (following.current.has(id)) return
       if (runningSession === id) return
       void (async () => {
         try {
@@ -1597,7 +1628,6 @@ export function useChatSession({
   const startNew = useCallback(() => {
     viewEpoch.current += 1
     setEpoch(viewEpoch.current)
-    pollStop.current = true
     visibleSession.current = null
     setRunningSession(null)
     setTurnStartedAt(null)
@@ -1609,7 +1639,6 @@ export function useChatSession({
     setTurnFailure(null)
     setTurnStartedAt(null)
     eventCursor.current = 0
-    staleRuns.current = new Set()
   }, [])
 
   const send = useCallback(
@@ -1618,13 +1647,31 @@ export function useChatSession({
       if (!prompt) return null
       if (!isTauriHost()) return describeSessionError(new SessionUnavailable())
 
+      // The screen is taken here, before anything is awaited, and by the newest
+      // send: while `openSession` is in flight the composer is still usable, so
+      // a second send can start and put its own conversation on screen first.
+      // This one then keeps running on the host and keeps filling the caches,
+      // but it is no longer the conversation the reader is looking at.
+      const ticket = (sendOrdinal.current += 1)
+      screenSend.current = ticket
+      // Hold the epoch for the whole turn. Opening another conversation bumps
+      // it, and every view write below is then skipped: this turn keeps running
+      // on the host but stops painting into a conversation that is no longer
+      // on screen (no borrowed spinner, gradient, streamed text or jump-back).
+      // Taken *before* `openSession` on purpose: that command is where a send
+      // used to wait, and reading the epoch after it meant the flow woke up
+      // owning whichever screen was by then in front of the reader.
+      const mine = viewEpoch.current
+      const ownsView = () =>
+        mounted.current && viewEpoch.current === mine && screenSend.current === ticket
+
       let active = current
       try {
         if (!active) {
           const choice = model
           if (!choice) {
             const missing = 'no model is available; add one in settings first'
-            setError(missing)
+            if (ownsView()) setError(missing)
             return missing
           }
           const session = await openSession({
@@ -1635,26 +1682,30 @@ export function useChatSession({
           })
           active = { session, messages: [], runs: [] }
           if (!mounted.current) return null
-          setCurrent(active)
+          // The session exists on the host whether or not this flow still owns
+          // the screen; the final ledger read below caches it either way. Only
+          // the view writes wait for the epoch and for the send ticket.
+          if (ownsView()) {
+            // A session that has just been created has no ledger rows, so its
+            // cursor starts at its own beginning instead of carrying the seq
+            // of whichever conversation was on screen before it.
+            eventCursor.current = 0
+            visibleSession.current = session.id
+            setCurrent(active)
+          }
         }
       } catch (cause) {
         const message = describeSessionError(cause)
-        if (mounted.current) setError(message)
+        if (ownsView()) setError(message)
         return message
       }
 
       const sessionId = active.session.id
-      // Hold the epoch for the whole turn. Opening another conversation bumps
-      // it, and every view write below is then skipped: this turn keeps running
-      // on the host but stops painting into a conversation that is no longer
-      // on screen (no borrowed spinner, gradient, streamed text or jump-back).
-      const mine = viewEpoch.current
-      const ownsView = () => mounted.current && viewEpoch.current === mine
       // A turn only ever shows its own output. `active.runs` is the ledger as
       // it stood before this prompt, so any event carrying one of those ids is
-      // leftover history from a poll that stopped early.
-      staleRuns.current = new Set(active.runs.map((run) => run.id))
-      lastPrompt.current = prompt
+      // leftover history from a poll that stopped early. Local to this flow:
+      // two turns in flight must not overwrite each other's history list.
+      const stale = new Set(active.runs.map((run) => run.id))
       const optimistic = {
         id: `pending-${sessionId}`,
         sessionId,
@@ -1669,37 +1720,43 @@ export function useChatSession({
         // resolved copy (bytes, truncation, outside-project) when it lands.
         ...(context.length > 0 ? { meta: { context } } : {}),
       }
-      visibleSession.current = sessionId
-      setCurrent((existing) => {
-        if (!existing || existing.session.id !== sessionId) return existing
-        return { ...existing, messages: [...existing.messages, optimistic] }
-      })
-      setRunningSession(sessionId)
-      writeTimeline(sessionId, [])
-      setError(null)
-      setTurnFailure(null)
-      setTurnStartedAt(Date.now())
-      pollStop.current = false
-      // Claim the turn before the host is asked to start it. The host announces
-      // every run from inside the command, so this ref — not the state above —
-      // is what tells the announcement this page is already reading the run.
-      following.current = sessionId
+      if (ownsView()) {
+        visibleSession.current = sessionId
+        setCurrent((existing) => {
+          if (!existing || existing.session.id !== sessionId) return existing
+          return { ...existing, messages: [...existing.messages, optimistic] }
+        })
+        setRunningSession(sessionId)
+        writeTimeline(sessionId, [])
+        setError(null)
+        setTurnFailure(null)
+        setTurnStartedAt(Date.now())
+        // `retry` re-sends the visible conversation's last prompt; a turn
+        // that belongs somewhere else must not become it.
+        lastPrompt.current = prompt
+        // Claim the turn before the host is asked to start it. The host
+        // announces every run from inside the command, so this ref — not the
+        // state above — is what tells the announcement this page is already
+        // reading the run.
+        claimRun(sessionId)
+      }
 
       // The ledger keeps every previous turn's events. Starting every turn at
       // seq 0 replayed the earlier turns into this one's stream, so a second
       // turn showed the first turn's words again. The cursor survives across
-      // turns of the same session and is reset when the session changes.
+      // turns of the same session and is reset when the session changes; it is
+      // only ever moved by a flow that still owns the view, because it belongs
+      // to the conversation that view is showing.
+      let stop = false
       const poll = async () => {
         let since = eventCursor.current
-        while (!pollStop.current && ownsView()) {
+        while (!stop && ownsView()) {
           try {
             const events = await loadSessionEvents(sessionId, since)
             if (events.length > 0) {
               since = latestSeq(events, since)
               if (ownsView()) eventCursor.current = Math.max(eventCursor.current, since)
-              const fresh = events.filter(
-                (event) => !event.runId || !staleRuns.current.has(event.runId),
-              )
+              const fresh = events.filter((event) => !event.runId || !stale.has(event.runId))
               if (fresh.length > 0 && ownsView()) {
                 // The turn's parts and approval cards come from the same
                 // stream; keeping the batch lets the page render them without
@@ -1716,12 +1773,17 @@ export function useChatSession({
       }
       // Advance the cursor past anything written after the last tick. The loop
       // exits as soon as the run resolves, which can leave the tail of the turn
-      // unread; without this the next prompt would start with a backlog.
+      // unread; without this the next prompt would start with a backlog. Only
+      // for the conversation this flow still holds: a drain from a flow the
+      // reader left would move the cursor of whichever conversation is now on
+      // screen.
       const drain = async () => {
+        if (!ownsView()) return
         for (let round = 0; round < 8; round += 1) {
           try {
             const events = await loadSessionEvents(sessionId, eventCursor.current)
             if (events.length === 0) return
+            if (!ownsView()) return
             eventCursor.current = latestSeq(events, eventCursor.current)
           } catch {
             return
@@ -1783,18 +1845,18 @@ export function useChatSession({
         failure = describeSessionError(cause)
         outcome = { kind: 'error', message: failure }
       } finally {
-        pollStop.current = true
+        stop = true
         warmStop = true
         await polling
         await drain()
         // Let the warm read finish before the authoritative one, so a slow tail
         // cannot overwrite the finished view with the mid-turn copy.
         await warmRail
-        // The turn is over, so the session is up for adoption again. Compare
-        // before clearing: a newer send started while this one was finishing
-        // owns the claim, and dropping it would let an announcement attach a
-        // second reader to that turn.
-        if (following.current === sessionId) following.current = null
+        // The turn is over, so the session is up for adoption again. Release
+        // only this flow's claim: a newer send, or a reader on another
+        // conversation, owns its own, and clearing the slot would let an
+        // announcement attach a second reader to that turn.
+        releaseRun(sessionId)
       }
 
       // The reader may have opened another conversation while the turn ran.
@@ -1846,6 +1908,8 @@ export function useChatSession({
       writeDetail,
       writeTimeline,
       appendTimeline,
+      claimRun,
+      releaseRun,
     ],
   )
 

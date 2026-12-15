@@ -279,10 +279,10 @@ const answerPath: ElementPath[] = [
 ]
 
 describe('live answer typography', () => {
-  it('sets a 15px answer on a 24px line in --fg, still wrapping as markdown', () => {
+  it('sets a 13.5px answer on a 21px line in --fg, still wrapping as markdown', () => {
     const answer = styleOf(answerPath)
-    expect(px(answer.get('font-size'))).toBe(15)
-    expect(px(answer.get('line-height'))).toBe(24)
+    expect(px(answer.get('font-size'))).toBe(13.5)
+    expect(px(answer.get('line-height'))).toBe(21)
     expect(answer.get('color')).toBe('var(--fg)')
     // `pre-wrap` here painted the source newlines as blank lines on top of the
     // markdown structure; it must stay `normal` for the answer only.
@@ -303,11 +303,11 @@ describe('live answer typography', () => {
     expect(Number(item.get('line-height'))).toBe(1.5)
   })
 
-  it('scales headings to 18/16/15px with 16-20px above and 6-8px below', () => {
+  it('scales headings to 17/15/13.5px with 16-20px above and 6-8px below', () => {
     const expected = [
-      { tag: 'h1', size: 18 },
-      { tag: 'h2', size: 16 },
-      { tag: 'h3', size: 15 },
+      { tag: 'h1', size: 17 },
+      { tag: 'h2', size: 15 },
+      { tag: 'h3', size: 13.5 },
     ]
     for (const { tag, size } of expected) {
       const heading = styleOf([...answerPath, { tag, classes: [] }])

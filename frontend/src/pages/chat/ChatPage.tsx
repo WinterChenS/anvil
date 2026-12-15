@@ -1227,6 +1227,22 @@ export default function ChatPage() {
 
   // Opening a conversation is a request, not a comparison of ids.
   //
+  // `activeId` has two writers. The reader writes it through a counted request
+  // (`switchSeq`): a history row, "new conversation", a fork. This page writes
+  // it too, in the publish effect above, so that a session a send just created
+  // is the one the sidebar highlights. Only the first kind — or a first load,
+  // where nothing is on screen yet and a stored id is all there is — means
+  // "load this conversation".
+  //
+  // Reading every id change as a request made those two writers fight. With the
+  // page on B and a stale `activeId = A` in the same commit, publishing
+  // scheduled `activeId = B` while this effect selected A; selecting A moved the
+  // page to A, the publish effect then wrote A, this effect then selected the
+  // stale B — and the page alternated between the two conversations, with the
+  // loading placeholder in between, for as long as it was left open. A mismatch
+  // between the page's own current id and `activeId` is never a request: it is
+  // this page's id in flight to the sidebar.
+  //
   // The old test — "is the requested id already the one on screen?" — dropped
   // real clicks. Click Beta while Alpha's ledger read is in flight, then click
   // Alpha again to stay where you are: the id matched, nothing ran, and Beta's
@@ -1237,7 +1253,8 @@ export default function ChatPage() {
   // The request is also tracked to its answer: until the ledger hands the
   // conversation over there is nothing to draw, and any placeholder would speak
   // for a thread the page has not read yet. The counter stops a superseded read
-  // from clearing the flag of the one that replaced it.
+  // from clearing the flag of the one that replaced it. `opening` is therefore
+  // only ever raised for a `live.select` that really ran.
   const [opening, setOpening] = useState(false)
   const openingSeq = useRef(0)
   const seenOpen = useRef(history.switchSeq)
@@ -1250,9 +1267,10 @@ export default function ChatPage() {
       setOpening(false)
       return
     }
-    // The page's own session (a turn that just opened one) is not an open
-    // request: selecting it again would throw away the live turn it is running.
-    if (!asked && requested === currentId) return
+    // Only a counted request, or the first load (nothing open yet), may load a
+    // conversation. Everything else is this page's own published id arriving
+    // late, and selecting it would undo the conversation that is already here.
+    if (!asked && currentId !== null) return
     const request = openingSeq.current + 1
     openingSeq.current = request
     setOpening(true)
