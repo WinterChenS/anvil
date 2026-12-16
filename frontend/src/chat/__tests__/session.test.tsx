@@ -613,10 +613,12 @@ describe('chat live session', () => {
     const action = () => screen.getByTestId('chat-send')
     await waitFor(() => expect(composer).not.toBeDisabled())
 
-    // Empty field: the label stays 发送, but there is nothing to send yet.
+    // Empty field: the send button is icon-only, named 发送 for accessibility,
+    // but there is nothing to send yet.
     expect(action()).toHaveAttribute('data-mode', 'send')
     expect(action()).toBeDisabled()
-    expect(action()).toHaveTextContent('发送')
+    expect(action()).toHaveAccessibleName('发送')
+    expect(action()).not.toHaveTextContent('发送')
 
     await userEvent.type(composer, 'first turn')
     expect(action()).toHaveAttribute('data-mode', 'send')
@@ -626,7 +628,8 @@ describe('chat live session', () => {
     await userEvent.click(action())
     await waitFor(() => expect(action()).toHaveAttribute('data-mode', 'stop'))
     expect(action()).toBeEnabled()
-    expect(action()).toHaveTextContent('停止')
+    expect(action()).toHaveAccessibleName('停止')
+    expect(action()).not.toHaveTextContent('停止')
 
     // A draft typed mid-run wins: it queues instead of stopping, and the
     // tooltip says so. After that send clears the field, stop comes back.

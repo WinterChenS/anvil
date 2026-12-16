@@ -5312,8 +5312,7 @@ function Composer({
               disabled={stopMode ? !live?.running : !enabled || !hasDraft}
               onClick={stopMode ? () => live?.onStop() : undefined}
             >
-              <Icon name={stopMode ? 'pause' : 'send'} size={13} />
-              <span>{t(stopMode ? 'chat.composer.stop' : 'chat.composer.send')}</span>
+              <Icon name={stopMode ? 'pause' : 'send'} size={14} />
             </button>
           </div>
         </div>
