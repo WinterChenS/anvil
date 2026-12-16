@@ -1,11 +1,10 @@
-import { cleanup, render, screen } from '@testing-library/react'
-import userEvent from '@testing-library/user-event'
+import { cleanup, render, screen, within } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { afterEach, describe, expect, it } from 'vitest'
 import { LanguageProvider } from '../../../i18n/LanguageProvider'
 import type { LanguageEnvironment } from '../../../i18n/language'
 import type { SessionEvent } from '../../../chat/client'
-import { ThinkingDisclosure } from '../ChatPage'
+import { ThinkingTicker } from '../ChatPage'
 import { buildTurnParts } from '../../../chat/useChatSession'
 
 afterEach(() => cleanup())
@@ -83,31 +82,26 @@ describe('reasoning disclosure', () => {
     expect(JSON.stringify(parts)).not.toContain('别的轮次')
   })
 
-  it('is open while reasoning streams and collapses once the answer lands', async () => {
-    const { rerender } = render(wrap(<ThinkingDisclosure text="先读文件" running />))
-    const disclosure = screen.getByTestId('chat-live-thinking')
-    expect(disclosure).toHaveAttribute('data-open', 'true')
-    expect(disclosure).toHaveAttribute('open')
+  it('shows the streaming reasoning in a line-scrolling ticker', () => {
+    render(wrap(<ThinkingTicker text="先读文件" />))
+    const ticker = screen.getByTestId('chat-live-thinking')
+    expect(ticker).toHaveClass('is-live')
+    expect(ticker).toHaveAttribute('data-state', 'live')
     expect(screen.getByText('正在思考 · 4 字')).toBeInTheDocument()
-    expect(disclosure.querySelector('.chat-live-dot')).not.toBeNull()
-
-    rerender(wrap(<ThinkingDisclosure text="先读文件" running={false} />))
-    expect(screen.getByTestId('chat-live-thinking')).toHaveAttribute('data-open', 'false')
-    expect(screen.getByText('思考过程 · 4 字')).toBeInTheDocument()
+    expect(ticker.querySelector('.chat-live-dot')).not.toBeNull()
+    // The words are the tape, not a disclosure hidden behind a click.
+    expect(within(ticker).getByTestId('chat-live-thinking-lines')).toHaveTextContent('先读文件')
   })
 
-  it('lets an explicit click win over the streaming default', async () => {
-    const user = userEvent.setup()
-    render(wrap(<ThinkingDisclosure text="推理中" running />))
-    expect(screen.getByTestId('chat-live-thinking')).toHaveAttribute('data-open', 'true')
-    await user.click(screen.getByText('正在思考 · 3 字'))
-    expect(screen.getByTestId('chat-live-thinking')).toHaveAttribute('data-open', 'false')
-    await user.click(screen.getByText('正在思考 · 3 字'))
-    expect(screen.getByTestId('chat-live-thinking')).toHaveAttribute('data-open', 'true')
+  it('grows the ticker as more reasoning arrives', () => {
+    const { rerender } = render(wrap(<ThinkingTicker text="先读文件" />))
+    rerender(wrap(<ThinkingTicker text="先读文件，然后回答" />))
+    expect(screen.getByText('正在思考 · 9 字')).toBeInTheDocument()
+    expect(screen.getByTestId('chat-live-thinking-lines')).toHaveTextContent('先读文件，然后回答')
   })
 
   it('renders nothing when the run produced no reasoning', () => {
-    render(wrap(<ThinkingDisclosure text="" />))
+    render(wrap(<ThinkingTicker text="" />))
     expect(screen.queryByTestId('chat-live-thinking')).toBeNull()
   })
 })

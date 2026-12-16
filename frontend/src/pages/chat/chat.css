@@ -5327,9 +5327,11 @@ body.is-resizing-rail * {
   outline: none;
 }
 
-/* Reasoning transcript: collapsed by default, scrolls inside when expanded. */
+/* Live reasoning ticker: a short window that follows the tail of the model's
+   thinking line by line, and is removed as soon as the burst ends. */
 .chat-live-thinking {
   margin: 0 0 var(--space-3);
+  overflow: hidden;
   border: 1px solid var(--border);
   border-radius: var(--r-sm);
   background: var(--surface);
@@ -5337,27 +5339,35 @@ body.is-resizing-rail * {
   font-size: var(--text-2xs);
 }
 
-.chat-live-thinking > summary {
+.chat-live-thinking-head {
   display: flex;
   align-items: center;
   gap: var(--space-2);
   padding: var(--space-2) var(--space-3);
-  cursor: pointer;
-  list-style: none;
+  color: var(--fg-2);
 }
 
-.chat-live-thinking > summary::-webkit-details-marker {
-  display: none;
+.chat-live-thinking-head > span {
+  flex: 1;
+}
+
+.chat-live-thinking-head .chat-live-dot {
+  margin-left: auto;
 }
 
 .chat-live-thinking-body {
-  max-height: 240px;
+  max-height: 96px;
   overflow-y: auto;
   padding: 0 var(--space-3) var(--space-3);
+  scrollbar-width: none;
   white-space: pre-wrap;
   word-break: break-word;
   color: var(--fg-2);
-  line-height: 1.6;
+  line-height: 1.55;
+}
+
+.chat-live-thinking-body::-webkit-scrollbar {
+  display: none;
 }
 
 /* ---- Markdown transcript ------------------------------------------------
@@ -5615,16 +5625,8 @@ body.is-resizing-rail * {
   background: var(--surface-2);
 }
 
-.chat-live-thinking.is-live > summary {
+.chat-live-thinking.is-live .chat-live-thinking-head {
   color: var(--fg);
-}
-
-.chat-live-thinking > summary > span {
-  flex: 1;
-}
-
-.chat-live-thinking > summary .chat-live-dot {
-  margin-left: auto;
 }
 
 /* ---- Inline skill blocks in the composer -------------------------------

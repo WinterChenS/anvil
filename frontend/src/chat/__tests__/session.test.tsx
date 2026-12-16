@@ -853,26 +853,19 @@ describe('coming back to the conversation', () => {
     // the run is still marked running. The streaming bubble owns that run —
     // there must be no second, "settled" copy of it beside the generating one.
     expect(screen.queryByTestId('chat-message-agent')).toBeNull()
-    // Resume, not restart: the reasoning and the tool call this turn already
-    // produced are rebuilt from the ledger, in their original order. Reasoning
-    // is one folded row while the run continues; the text is the ledger's own,
-    // shown once the reader opens it.
-    const thinkingRow = bubble.querySelector<HTMLElement>('[data-testid="chat-live-thinking"]')
-    expect(thinkingRow).not.toBeNull()
-    expect(thinkingRow).toHaveTextContent('思考过程')
-    // The character count is the ledger's, so the row still shows how much
-    // reasoning sits behind it without printing a word of it.
-    expect(thinkingRow).toHaveTextContent('4 字')
-    await userEvent.click(within(thinkingRow as HTMLElement).getByRole('button'))
-    expect(bubble).toHaveTextContent('先看目录')
+    // Resume, not restart: the tool call this turn already produced is rebuilt
+    // from the ledger, and the text the runtime wrote is still on screen. The
+    // reasoning burst is over by now, so its live ticker is gone rather than
+    // leaving a stale copy of the transcript.
     expect(bubble).toHaveTextContent('half')
+    expect(bubble.querySelector('[data-testid="chat-live-thinking"]')).toBeNull()
     expect(bubble.querySelector('[data-testid="chat-live-tool"]')).not.toBeNull()
     const blocks = Array.from(
-      bubble.querySelectorAll<HTMLElement>('[data-testid="chat-live-thinking"], [data-testid="chat-live-tool"]'),
+      bubble.querySelectorAll<HTMLElement>('[data-testid="chat-live-thinking"], [data-testid="chat-live-tool"], [data-testid="chat-live-text"]'),
     )
     expect(blocks.map((block) => block.dataset.testid)).toEqual([
-      'chat-live-thinking',
       'chat-live-tool',
+      'chat-live-text',
     ])
 
     await waitFor(() => expect(screen.getByTestId('chat-message-agent')).toHaveTextContent('half done'), {
@@ -985,18 +978,13 @@ describe('coming back to the conversation', () => {
       </MemoryRouter>,
     )
 
-    // The turn failed, so its reasoning and its one successful call fold into
-    // the counting row rather than the finished one. Both are still there, in
-    // ledger order, one click from the row.
-    const summary = await screen.findByTestId('chat-activity-summary')
-    expect(summary).toHaveTextContent('命令 1 次')
-    expect(summary).not.toHaveTextContent('执行了')
-    await userEvent.click(summary.querySelector('.chat-activity-row-head') as HTMLElement)
-    const thinking = screen.getByTestId('chat-activity-thinking')
-    expect(thinking).toHaveTextContent('思考过程')
-    await userEvent.click(thinking.querySelector('.chat-activity-step-row') as HTMLElement)
-    expect(thinking).toHaveTextContent('先看目录')
-    expect(screen.getAllByTestId('chat-activity-tool')).toHaveLength(1)
+    // The turn failed after one successful call. Its reasoning was a live-only
+    // ticker, so only the call remains; the reasoning must not come back as a
+    // settled card the reader can open.
+    const tool = await screen.findByTestId('chat-activity-tool')
+    expect(tool).toHaveTextContent('运行')
+    expect(screen.queryByTestId('chat-activity-thinking')).toBeNull()
+    expect(screen.queryByTestId('chat-live-thinking')).toBeNull()
     // The row exists to carry those steps; it holds no answer, so there is no
     // prose block and nothing to copy.
     const row = screen.getByTestId('chat-message-agent')
@@ -2227,31 +2215,18 @@ describe('chat context and approvals', () => {
     )
     await sendOnce('run it')
     const thinking = await screen.findByTestId('chat-live-thinking')
-    // Folded while it streams — the turn's density target — and opened only by
-    // the reader. The words are the ledger's reasoning, not a paraphrase.
+    // While it streams the reasoning is a visible tape, not a collapsed row.
     expect(thinking).toHaveTextContent('正在思考')
-    expect(thinking).not.toHaveTextContent('先读文件再回答')
-    await userEvent.click(within(thinking).getByRole('button'))
-    expect(thinking).toHaveTextContent('先读文件再回答')
-    await waitFor(() => expect(screen.getByTestId('chat-message-agent')).toBeInTheDocument())
-    // The old disclosure was a panel at the end of the thread: it sat above
-    // the answer while streaming and fell below it once the answer landed.
-    // The turn is over now, so the reasoning folds into the one summary row
-    // above the answer — and stays open, because the reader opened it while it
-    // streamed. Settling never closes what is already being read.
-    const agent = screen.getByTestId('chat-message-agent')
-    const summary = within(agent).getByTestId('chat-activity-summary')
-    expect(summary).toHaveAttribute('data-open', 'true')
-    const prose = agent.querySelector('.chat-live-text')
-    expect(prose).not.toBeNull()
-    expect(
-      summary.compareDocumentPosition(prose as Node) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy()
-    // Still the ledger's own reasoning, and never a second copy of the old
-    // disclosure at the end of the thread.
-    expect(within(summary).getByTestId('chat-activity-thinking')).toHaveTextContent(
+    expect(within(thinking).getByTestId('chat-live-thinking-lines')).toHaveTextContent(
       '先读文件再回答',
     )
+    await waitFor(() => expect(screen.getByTestId('chat-message-agent')).toBeInTheDocument())
+    // Once the burst is over the tape leaves the transcript: no settled copy,
+    // no disclosure behind a click.
+    const agent = screen.getByTestId('chat-message-agent')
+    expect(agent.querySelector('.chat-live-text')).not.toBeNull()
+    expect(within(agent).queryByTestId('chat-live-thinking')).toBeNull()
+    expect(within(agent).queryByTestId('chat-activity-thinking')).toBeNull()
     expect(screen.queryByTestId('chat-live-thinking')).toBeNull()
     expect(screen.queryByTestId('chat-thinking')).toBeNull()
   })
@@ -2265,37 +2240,23 @@ describe('chat context and approvals', () => {
     )
     await sendOnce('run it')
 
-    // Every kind of output is a block in ledger order. The answer used to be
-    // hoisted into one prose block at the end, so a turn that spoke, thought,
-    // ran a command and then spoke again read as "everything else, then the
-    // whole answer". The settled turn folds the reasoning and the call into
-    // one row, and that row keeps the place they had.
+    // Every kind of output is a block in ledger order. The reasoning burst is
+    // live-only, so the settled transcript keeps the two prose blocks and the
+    // call between them, in the order they happened.
     const agent = await screen.findByTestId('chat-message-agent')
     const blocks = Array.from(
       agent.querySelectorAll<HTMLElement>(
-        '[data-testid="chat-live-thinking"], [data-testid="chat-live-tool"], [data-testid="chat-activity-summary"], [data-testid="chat-live-text"]',
+        '[data-testid="chat-live-thinking"], [data-testid="chat-live-tool"], [data-testid="chat-activity-tool"], [data-testid="chat-activity-summary"], [data-testid="chat-live-text"]',
       ),
     )
     expect(blocks.map((block) => block.dataset.testid)).toEqual([
       'chat-live-text',
-      'chat-activity-summary',
+      'chat-activity-tool',
       'chat-live-text',
     ])
     expect(blocks[0]).toHaveTextContent('先说明一下')
     expect(blocks[2]).toHaveTextContent('start.bat')
-    // Inside the row, the reasoning still comes before the command it led to.
-    await userEvent.click(blocks[1].querySelector('.chat-activity-row-head') as HTMLElement)
-    const steps = [...
-      screen.getByTestId('chat-activity-summary').querySelectorAll<HTMLElement>('.chat-activity-step'),
-    ]
-    expect(steps.map((step) => step.querySelector('.chat-activity-step-action')?.textContent)).toEqual([
-      '思考过程',
-      '运行',
-    ])
-    // The reasoning is one row until it is asked for, then it is the ledger's.
-    expect(steps[0]).toHaveTextContent('思考过程')
-    await userEvent.click(steps[0].querySelector('.chat-activity-step-row') as HTMLElement)
-    expect(steps[0]).toHaveTextContent('看看目录')
+    expect(agent).not.toHaveTextContent('看看目录')
     // The stored message is the same words: it must not be printed twice.
     expect(agent).not.toHaveTextContent('done')
 

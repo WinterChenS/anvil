@@ -170,25 +170,28 @@ describe('a live turn folds adjacent calls', () => {
     expect(screen.getAllByTestId('chat-live-tool')).toHaveLength(4)
   })
 
-  it('folds reasoning and keeps it open once the reader opened it', async () => {
+  it('shows reasoning as a live ticker and drops it once work moves on', () => {
     const thinking = (text: string): TurnPart => ({ kind: 'thinking', key: `${RUN}:think`, text })
     const view = render(wrap(<TurnPartsList live parts={[thinking('先看目录')]} />))
 
-    // While it streams the reasoning is one folded row: the density target for
-    // the live turn. Nothing of the body is in the document yet.
-    const row = screen.getByTestId('chat-live-thinking')
-    expect(row).toHaveTextContent('正在思考')
-    expect(row).toHaveTextContent('4 字')
-    expect(within(row).queryByText('先看目录')).toBeNull()
+    // While it streams the reasoning is a visible line-scrolling ticker.
+    const ticker = screen.getByTestId('chat-live-thinking')
+    expect(ticker).toHaveTextContent('正在思考')
+    expect(ticker).toHaveTextContent('4 字')
+    expect(within(ticker).getByTestId('chat-live-thinking-lines')).toHaveTextContent('先看目录')
 
-    await userEvent.click(head(row))
-    expect(within(row).getByText('先看目录')).toBeInTheDocument()
-
-    // The next delta grows the text; it must not close a row the reader opened.
+    // The next delta grows the tape.
     view.rerender(wrap(<TurnPartsList live parts={[thinking('先看目录，然后读文件')]} />))
     const still = screen.getByTestId('chat-live-thinking')
-    expect(still).toHaveAttribute('data-open', 'true')
-    expect(within(still).getByText('先看目录，然后读文件')).toBeInTheDocument()
+    expect(within(still).getByTestId('chat-live-thinking-lines')).toHaveTextContent(
+      '先看目录，然后读文件',
+    )
+
+    // A tool call ends the thinking burst, and the ticker leaves the document.
+    view.rerender(
+      wrap(<TurnPartsList live parts={[thinking('先看目录'), call(2, 'read', '{"path":"a.md"}', true, 'a')]} />),
+    )
+    expect(screen.queryByTestId('chat-live-thinking')).toBeNull()
   })
 
   it('never calls the host, however often a row is opened', async () => {

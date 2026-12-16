@@ -456,45 +456,37 @@ function CopyButton({ text, role }: { text: string; role: 'user' | 'agent' }) {
 }
 
 /**
- * Open while reasoning is still streaming (and kept at its tail), collapsed
- * once the answer has landed. An explicit click always wins over the default.
+ * The rolling tail of the model's reasoning while a turn is still thinking.
+ *
+ * A line-scrolling window, not a disclosure: the writer gets to watch the
+ * reasoning arrive and follow its tail without clicking anything. Once the
+ * thinking burst ends the ticker disappears; the transcript never keeps a
+ * static copy of it.
  */
-export function ThinkingDisclosure({ text, running = false }: { text: string; running?: boolean }) {
+export function ThinkingTicker({ text }: { text: string }) {
   const { t } = useI18n()
-  const [override, setOverride] = useState<boolean | null>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
-  const open = override ?? running
   useEffect(() => {
-    if (running && open && bodyRef.current) bodyRef.current.scrollTop = bodyRef.current.scrollHeight
-  }, [text, running, open])
-  if (!text) return null
+    const body = bodyRef.current
+    if (body) body.scrollTop = body.scrollHeight
+  }, [text])
+  if (!text.trim()) return null
   return (
-    <details
-      className={`chat-live-thinking${running ? ' is-live' : ''}`}
+    <section
+      className="chat-live-thinking is-live"
       data-testid="chat-live-thinking"
-      data-open={open ? 'true' : 'false'}
-      open={open}
+      data-state="live"
+      aria-live="polite"
     >
-      <summary
-        onClick={(event) => {
-          // Drive `open` from React only: a native toggle would fight the
-          // streaming state on the next render.
-          event.preventDefault()
-          setOverride(!(override ?? running))
-        }}
-      >
+      <div className="chat-live-thinking-head">
         <Icon name="sparkle" size={11} />
-        <span>
-          {running
-            ? t('chat.live.thinkingLive', { count: text.length })
-            : t('chat.live.thinking', { count: text.length })}
-        </span>
-        {running ? <i className="chat-live-dot" aria-hidden="true" /> : null}
-      </summary>
-      <div className="chat-live-thinking-body" ref={bodyRef}>
+        <span>{t('chat.live.thinkingLive', { count: text.length })}</span>
+        <i className="chat-live-dot" aria-hidden="true" />
+      </div>
+      <div className="chat-live-thinking-body" ref={bodyRef} data-testid="chat-live-thinking-lines">
         {text}
       </div>
-    </details>
+    </section>
   )
 }
 
@@ -654,17 +646,24 @@ export function TurnPartsList({
   const ownDisclosure = useActivityDisclosure('turn')
   const gate = disclosure ?? ownDisclosure
   if (parts.length === 0) return null
-  const last = parts[parts.length - 1]
+  // Reasoning is shown only while it is the live tail: one line-scrolling
+  // ticker while the model thinks, nothing once it moves on to a tool or the
+  // answer. Earlier bursts stay out of the transcript too; a settled turn keeps
+  // only its work and its answer.
+  const activeThinking =
+    live && parts[parts.length - 1].kind === 'thinking'
+      ? (parts[parts.length - 1] as Extract<TurnPart, { kind: 'thinking' }>)
+      : null
+  const visible = parts.filter((part) => part.kind !== 'thinking')
+  if (visible.length === 0 && !activeThinking) return null
+  const last = visible[visible.length - 1]
+  const ticker = activeThinking ? <ThinkingTicker key={`think-${activeThinking.key}`} text={activeThinking.text} /> : null
   const activity: ActivityPhase = phase ?? (live ? 'live' : 'unverified')
   // `null` is the untouched path below; the four others all fold.
   const folded: 'live' | 'completed' | 'aborted' | 'failed' | null =
     activity === 'unverified' ? null : activity
   const renderOriginal = (part: TurnPart): ReactNode => {
-    if (part.kind === 'thinking') {
-      // Only the tail of the reasoning is still being written; earlier
-      // bursts collapse as soon as a tool call or the answer follows them.
-      return <ThinkingDisclosure key={part.key} text={part.text} running={live && part === last} />
-    }
+    if (part.kind === 'thinking') return null
     if (part.kind === 'tool') {
       // `live` means the turn is still running: a call without a result is
       // waiting there, and unknown everywhere else.
@@ -760,7 +759,8 @@ export function TurnPartsList({
   if (folded === null) {
     return (
       <div className="chat-parts" data-testid="chat-turn-parts">
-        {parts.map(renderOriginal)}
+        {visible.map(renderOriginal)}
+        {ticker}
       </div>
     )
   }
@@ -888,7 +888,7 @@ export function TurnPartsList({
 
   return (
     <div className="chat-parts" data-testid="chat-turn-parts">
-      {projectActivity(parts, folded).map((node) => {
+      {projectActivity(visible, folded).map((node) => {
         if (node.kind !== 'original') return renderGroup(node)
         // A call that had to stay outside a group — failed, unresolved or
         // holding pictures — keeps its own card, titled by the same short
@@ -903,27 +903,9 @@ export function TurnPartsList({
             />
           )
         }
-        if (node.part.kind !== 'thinking') return renderOriginal(node.part)
-        // Reasoning is the densest thing a running turn produces: one folded
-        // row, opened by hand and kept open through the next delta.
-        const part = node.part
-        const running = isLive && part === last
-        return (
-          <ActivityRow
-            key={part.key}
-            testId="chat-live-thinking"
-            activityKey={part.key}
-            icon="sparkle"
-            label={t(running ? 'chat.activity.thinkingLive' : 'chat.activity.thinking')}
-            note={t('chat.activity.charCount', { count: part.text.length })}
-            live={running}
-            open={gate.stepOpen(part.key)}
-            onToggle={() => gate.toggleStep(part.key)}
-          >
-            <div className="chat-activity-thinking">{part.text}</div>
-          </ActivityRow>
-        )
+        return renderOriginal(node.part)
       })}
+      {ticker}
     </div>
   )
 }
@@ -5119,8 +5101,9 @@ function Composer({
 }
 
 /** The context chips a user turn carried, straight from the message meta. */
-function ContextChips({ meta }: { meta?: Record<string, unknown> }) {
+export function ContextChips({ meta }: { meta?: Record<string, unknown> }) {
   const { t } = useI18n()
+  const imageHover = useImageHoverPreview()
   const refs = Array.isArray(meta?.context)
     ? (meta?.context as { kind: string; path?: string; label?: string; truncated?: boolean; outsideRoot?: boolean }[])
     : []
@@ -5132,6 +5115,15 @@ function ContextChips({ meta }: { meta?: Record<string, unknown> }) {
           key={`${ref.path ?? index}`}
           className={`chat-context-chip${ref.outsideRoot ? ' is-outside' : ''}`}
           title={ref.path ?? ''}
+          onMouseEnter={(event) => {
+            if (!ref.path) return
+            const name = ref.path.split(/[\\/]/).pop() ?? ref.path
+            imageHover.show(
+              { id: ref.path, name, kind: ref.kind, path: ref.path },
+              event.currentTarget,
+            )
+          }}
+          onMouseLeave={imageHover.hide}
         >
           <Icon name={ref.kind === 'skill' ? 'puzzle' : ref.kind === 'dir' ? 'folder' : 'file'} size={11} />
           <b>{ref.label ?? ref.path?.split(/[\\/]/).pop() ?? ref.kind}</b>
@@ -5139,6 +5131,16 @@ function ContextChips({ meta }: { meta?: Record<string, unknown> }) {
           {ref.outsideRoot ? <small>{t('chat.context.outside')}</small> : null}
         </span>
       ))}
+      {imageHover.hover ? (
+        <span
+          className="chat-image-hover"
+          style={{ left: `${imageHover.hover.left}px`, top: `${imageHover.hover.top}px` }}
+          data-testid="attachment-image-preview"
+          aria-hidden="true"
+        >
+          <img src={imageHover.hover.src} alt="" />
+        </span>
+      ) : null}
     </div>
   )
 }

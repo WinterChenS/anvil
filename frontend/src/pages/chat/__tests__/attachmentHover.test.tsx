@@ -10,6 +10,9 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it } from 'vitest'
 import { AppRoutes } from '../../../App'
+import { LanguageProvider } from '../../../i18n/LanguageProvider'
+import type { LanguageEnvironment } from '../../../i18n/language'
+import { ContextChips } from '../ChatPage'
 import type { TauriInternals } from '../../../host/tauri'
 
 afterEach(() => cleanup())
@@ -126,5 +129,28 @@ describe('the composer preview of an attached picture', () => {
     // on a node that is unmounting in the same commit.
     fireEvent.click(chip!.querySelector('button')!)
     expect(screen.queryByTestId('attachment-image-preview')).toBeNull()
+  })
+
+  it('previews a picture carried by a sent message on hover', async () => {
+    installHost()
+    const environment: LanguageEnvironment = {
+      initialLanguage: () => 'zh-CN',
+      storage: { load: async () => undefined, save: async () => undefined },
+      apply: () => undefined,
+    }
+    render(
+      <LanguageProvider environment={environment}>
+        <ContextChips
+          meta={{ context: [{ kind: 'file', path: 'C:/ws/shot.png', label: 'shot.png' }] }}
+        />
+      </LanguageProvider>,
+    )
+    const chip = screen.getByText('shot.png').closest<HTMLElement>('.chat-context-chip')
+    expect(chip).not.toBeNull()
+    fireEvent.mouseEnter(chip as HTMLElement)
+    const preview = await screen.findByTestId('attachment-image-preview')
+    expect(preview.querySelector('img')).toHaveAttribute('src', 'data:image/png;base64,AAA')
+    fireEvent.mouseLeave(chip as HTMLElement)
+    await waitFor(() => expect(screen.queryByTestId('attachment-image-preview')).toBeNull())
   })
 })

@@ -152,27 +152,19 @@ describe('a settled turn folds into one summary (A01)', () => {
 
     await userEvent.click(head(screen.getByTestId('chat-activity-summary')))
 
-    // Reasoning, two reads, reasoning, three commands: the ledger's order.
+    // Two reads and three commands: reasoning is a live-only ticker, so a
+    // settled turn keeps the work and the answer, never a copy of the thinking.
     expect(steps().map((step) => step.dataset.activityKey)).toEqual([
-      `${RUN}:1`,
       `${RUN}:2`,
       `${RUN}:3`,
-      `${RUN}:4`,
       `${RUN}:5`,
       `${RUN}:6`,
       `${RUN}:7`,
     ])
     const calls = screen.getAllByTestId('chat-activity-tool')
     expect(calls.map((step) => step.dataset.status)).toEqual(['ok', 'ok', 'ok', 'ok', 'ok'])
-    const reasoning = screen.getAllByTestId('chat-activity-thinking')
-    expect(reasoning).toHaveLength(2)
-    expect(reasoning[0]).toHaveTextContent('思考过程')
-    expect(reasoning[0]).toHaveTextContent('8 字')
-    // The reasoning is closed until it is asked for, then it is the ledger's.
-    expect(within(reasoning[0]).queryByText('检查本地构建配置')).toBeNull()
-    await userEvent.click(head(reasoning[0]))
-    expect(within(reasoning[0]).getByText('检查本地构建配置')).toBeInTheDocument()
-    expect(within(reasoning[1]).queryByText('准备构建')).toBeNull()
+    expect(screen.queryByTestId('chat-activity-thinking')).toBeNull()
+    expect(screen.queryByTestId('chat-live-thinking')).toBeNull()
   })
 
   it('says only what the calls can prove', async () => {
@@ -491,12 +483,11 @@ describe('a turn the ledger cannot vouch for', () => {
     ]
     render(<Turn parts={parts} />)
 
-    // No summary, no group: a reasoning disclosure and one card per call.
+    // No summary, no group, and no settled reasoning: the cards are all that
+    // is left of a turn the ledger cannot vouch for.
     expect(screen.queryByTestId('chat-activity-summary')).toBeNull()
     expect(screen.queryByTestId('chat-activity-group')).toBeNull()
-    const reasoning = screen.getByTestId('chat-live-thinking')
-    expect(reasoning).toHaveAttribute('data-open', 'false')
-    expect(reasoning).toHaveTextContent('先看目录')
+    expect(screen.queryByTestId('chat-live-thinking')).toBeNull()
     const cards = screen.getAllByTestId('chat-live-tool')
     expect(cards.map((card) => card.dataset.status)).toEqual(['ok', 'failed'])
     expect(cards[0]).toHaveTextContent('a.md')
