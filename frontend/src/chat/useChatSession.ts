@@ -2088,13 +2088,14 @@ export function useChatSession({
       try {
         const report = await compactSession(sessionId, keepLast, instructions)
         const detail = await loadSession(sessionId)
-        // The fold rewrote this conversation's history. Going through the cache
-        // is what keeps it rewritten: a plain `setCurrent` left the old detail
-        // in `details`, so switching away and back painted the pre-compaction
+        // The compaction appended a marker to this conversation's ledger; the
+        // original messages are untouched. Going through the cache is what
+        // keeps the marker visible: a plain `setCurrent` left the old detail in
+        // `details`, so switching away and back painted the pre-compaction
         // transcript and the command looked like it had never run.
         writeDetail(sessionId, detail)
-        // The streamed rows of the last turn are no longer part of the ledger;
-        // keeping them would draw folded messages again below the divider.
+        // The streamed rows of the last turn are now represented by the stored
+        // messages; keeping them would draw the turn again below the divider.
         writeTimeline(sessionId, [])
         await reloadSessions()
         return report

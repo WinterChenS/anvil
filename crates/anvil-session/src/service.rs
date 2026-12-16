@@ -1341,13 +1341,13 @@ impl SessionService {
         self.store.session(&id)
     }
 
-    /// Fold everything but the last `keep_last` messages into one summary row.
+    /// Compact the runtime's own context without rewriting the transcript.
     ///
-    /// The runtime's own context is compacted first when it exposes a rewrite
-    /// (pi's RPC `compact` command). Only then is the ledger folded, using the
-    /// summary the runtime actually persisted. A runtime with no such call
-    /// keeps the old ledger-only behaviour and the event says the native
-    /// context was untouched, rather than pretending it changed.
+    /// The transcript is the reader's record, not a cache: a compaction may
+    /// shrink what the next turn sees, but every earlier user message and every
+    /// answer stays exactly where it was. Only a marker row is appended where
+    /// the command ran. A runtime with no context rewrite is refused here
+    /// instead of pretending that folding the ledger changed its context.
     pub fn compact(
         &mut self,
         session_id: &str,
@@ -1389,7 +1389,12 @@ impl SessionService {
         // a working command look broken, so it becomes a no-op with its own row:
         // the reader sees that the command ran, and the transcript still holds
         // every message.
-        if let Some(reason) = native.as_ref().and_then(|outcome| outcome.skipped.clone()) {
+        let Some(outcome) = native else {
+            return Err(Error::Rejected(
+                "this runtime cannot compact its own context".into(),
+            ));
+        };
+        if let Some(reason) = outcome.skipped.clone() {
             let now = now_rfc3339();
             let meta = serde_json::json!({
                 "compaction": "skipped",
@@ -1424,79 +1429,41 @@ impl SessionService {
         let split = messages.len() - keep_last;
         let (head, tail) = messages.split_at(split);
         let now = now_rfc3339();
-        let (summary_text, native_context) = match &native {
-            Some(outcome) => (outcome.summary.clone(), "compacted"),
-            None => (compaction_summary(head), "untouched"),
-        };
         let mut meta = serde_json::json!({
-            "compacted": true,
-            "collapsed": head.len(),
-            "kept": tail.len(),
-            "nativeContext": native_context,
-        });
-        if let Some(outcome) = &native {
-            if let Some(tokens) = outcome.tokens_before {
-                meta["tokensBefore"] = serde_json::json!(tokens);
-            }
-            if let Some(tokens) = outcome.estimated_tokens_after {
-                meta["estimatedTokensAfter"] = serde_json::json!(tokens);
-            }
-            if let Some(id) = &outcome.first_kept_entry_id {
-                meta["firstKeptEntryId"] = serde_json::json!(id);
-            }
-            if let Some(usage) = &outcome.usage {
-                meta["usage"] = usage.clone();
-            }
-        }
-        let mut kept: Vec<Message> = Vec::with_capacity(tail.len() + 1);
-        kept.push(Message {
-            id: format!("{session_id}:m1"),
-            session_id: session_id.to_string(),
-            run_id: None,
-            role: Role::System,
-            text: summary_text,
-            seq: 1,
-            created_at: now.clone(),
-            meta: Some(meta.clone()),
-        });
-        for (index, message) in tail.iter().enumerate() {
-            kept.push(Message {
-                id: format!("{session_id}:m{}", index + 2),
-                session_id: session_id.to_string(),
-                run_id: message.run_id.clone(),
-                role: message.role,
-                text: message.text.clone(),
-                seq: (index + 2) as i64,
-                created_at: message.created_at.clone(),
-                meta: message.meta.clone(),
-            });
-        }
-        self.store.replace_messages(session_id, &kept)?;
-        // The summary row stands for the folded history, so it sits at the top.
-        // The reader ran the command at the bottom, though, and a row that only
-        // appears far above the viewport reads as "nothing happened". Leave a
-        // divider where the command was run: the page swaps its wording from
-        // "compacting" to "compacted" in place, and it survives a reload.
-        let marker = serde_json::json!({
             "compaction": "done",
             "collapsed": head.len(),
             "kept": tail.len(),
-            "nativeContext": native_context,
+            "nativeContext": "compacted",
         });
-        self.store.append_message(
+        if let Some(tokens) = outcome.tokens_before {
+            meta["tokensBefore"] = serde_json::json!(tokens);
+        }
+        if let Some(tokens) = outcome.estimated_tokens_after {
+            meta["estimatedTokensAfter"] = serde_json::json!(tokens);
+        }
+        if let Some(id) = &outcome.first_kept_entry_id {
+            meta["firstKeptEntryId"] = serde_json::json!(id);
+        }
+        if let Some(usage) = &outcome.usage {
+            meta["usage"] = usage.clone();
+        }
+        // Keep the transcript exactly as it is. The marker is appended at the
+        // tail, where the reader ran the command; the summary the runtime
+        // persisted is context, not a replacement for what was said.
+        let summary_seq = self.store.append_message(
             session_id,
             None,
             Role::System,
             "context compacted",
             &now,
-            Some(&marker),
+            Some(&meta),
         )?;
         self.store
             .append_event(session_id, "", crate::model::EventKind::Compacted, &meta)?;
         Ok(CompactReport {
             collapsed: head.len(),
             kept: tail.len(),
-            summary_seq: 1,
+            summary_seq,
             skipped: false,
         })
     }
@@ -1609,27 +1576,6 @@ fn branch_seed(messages: &[Message]) -> String {
     )
 }
 
-/// One deterministic paragraph standing in for the messages it replaced.
-fn compaction_summary(head: &[Message]) -> String {
-    let first_user = head
-        .iter()
-        .find(|message| message.role == Role::User)
-        .map(|message| clip(&message.text, 120))
-        .unwrap_or_default();
-    let last_assistant = head
-        .iter()
-        .rev()
-        .find(|message| message.role == Role::Assistant)
-        .map(|message| clip(&message.text, 160))
-        .unwrap_or_default();
-    format!(
-        "Context compacted: {} earlier message(s) folded into this summary. \
-         First request: {first_user}. Last reply: {last_assistant}. \
-         The runtime still holds the full conversation; only this ledger was shortened.",
-        head.len()
-    )
-}
-
 fn clip(text: &str, limit: usize) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= limit {
@@ -1662,7 +1608,7 @@ pub fn title_from_prompt(prompt: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapter::{AdapterEvent, RunOutcome, SessionAdapter};
+    use crate::adapter::{AdapterEvent, CompactOutcome, RunOutcome, SessionAdapter};
     use crate::model::{EventKind, SessionCapabilities};
 
     struct Echo {
@@ -1704,6 +1650,19 @@ mod tests {
                 serde_json::json!({ "totalTokens": 3 }),
             ));
             Ok(RunOutcome::completed(&format!("echo:{prompt}"), None))
+        }
+
+        fn compact(
+            &self,
+            _context: &SessionContext,
+            _opened: &OpenedSession,
+            _instructions: Option<&str>,
+            _sink: &mut dyn FnMut(AdapterEvent),
+        ) -> Result<Option<CompactOutcome>> {
+            Ok(Some(CompactOutcome {
+                summary: "the runtime's own summary".into(),
+                ..CompactOutcome::default()
+            }))
         }
     }
 
@@ -2597,7 +2556,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_folds_old_messages_and_keeps_the_tail_verbatim() {
+    fn compact_keeps_every_original_message_and_only_marks_the_context_change() {
         let mut service = service();
         let session = service.open(&spec()).expect("open");
         service.send(&session.id, "first question").expect("send");
@@ -2608,13 +2567,15 @@ mod tests {
         assert_eq!(report.collapsed, 4);
         assert_eq!(report.kept, 2);
         let detail = service.detail(&session.id).expect("detail");
-        // The summary, the verbatim tail, and the divider that marks where the
-        // command was run — the divider is what the page keeps on screen.
-        assert_eq!(detail.messages.len(), 4);
-        assert_eq!(detail.messages[0].role, Role::System);
-        assert!(detail.messages[0].text.contains("4 earlier message(s)"));
-        assert_eq!(detail.messages[1].text, "third question");
-        assert_eq!(detail.messages[2].text, "echo:third question");
+        // The transcript is the reader's record: all six original rows survive,
+        // in order, and only a marker is appended at the tail.
+        assert_eq!(detail.messages.len(), 7);
+        assert_eq!(detail.messages[0].text, "first question");
+        assert_eq!(detail.messages[1].text, "echo:first question");
+        assert_eq!(detail.messages[2].text, "second question");
+        assert_eq!(detail.messages[3].text, "echo:second question");
+        assert_eq!(detail.messages[4].text, "third question");
+        assert_eq!(detail.messages[5].text, "echo:third question");
         let marker = detail.messages.last().expect("marker");
         assert_eq!(marker.role, Role::System);
         assert_eq!(
@@ -2629,23 +2590,13 @@ mod tests {
             Some(4)
         );
         let seqs: Vec<i64> = detail.messages.iter().map(|message| message.seq).collect();
-        assert_eq!(seqs, vec![1, 2, 3, 4]);
+        assert_eq!(seqs, vec![1, 2, 3, 4, 5, 6, 7]);
         let events = service.events(&session.id).expect("events");
         let compacted = events
             .iter()
             .find(|event| event.kind == EventKind::Compacted)
             .expect("compacted event");
-        assert_eq!(compacted.payload["nativeContext"], "untouched");
-
-        // Compacting again with nothing beyond the tail is refused rather than
-        // silently producing an empty summary.
-        assert_eq!(
-            service
-                .compact(&session.id, 5, None)
-                .expect_err("nothing left")
-                .code(),
-            "rejected"
-        );
+        assert_eq!(compacted.payload["nativeContext"], "compacted");
     }
 
     #[test]

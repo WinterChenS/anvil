@@ -153,6 +153,8 @@ function installHost(options: HostOptions = {}): Call[] {
         }
         case 'meeting_stop':
           return meeting
+        case 'meeting_set_summary_requested':
+          return true
         case 'meeting_recording_snapshot':
           return options.recording ?? idle
         default:
@@ -277,9 +279,34 @@ describe('recording the meeting being read', () => {
     expect(screen.getByText('录音中有 2 处中断，已用静音补齐')).toBeInTheDocument()
 
     await userEvent.click(screen.getByRole('button', { name: '结束' }))
+    // Stopping asks the same question as the record page, so the notes promise
+    // is not silently lost when the reader is on the meeting detail instead.
+    await userEvent.click(await screen.findByRole('button', { name: '结束并保存' }))
     await waitFor(() => {
       const stop = calls.find((call) => call.command === 'meeting_stop')
       expect((stop?.args as { recordingId?: string })?.recordingId).toBe('rec-live')
+    })
+  })
+
+  it('asks the notes question when stopping from the detail page', async () => {
+    const calls = installHost({
+      recording: snapshot({
+        recordingId: 'rec-live',
+        meetingId: MEETING_ID,
+        mode: 'dual',
+        state: 'recording',
+        activeMs: 65_000,
+        revision: 9,
+      }),
+    })
+    renderAt(`/meetings/${MEETING_ID}`)
+
+    await screen.findByText('v1 seg 1')
+    await userEvent.click(await screen.findByRole('button', { name: '结束' }))
+    await userEvent.click(await screen.findByRole('button', { name: '结束并生成纪要' }))
+    await waitFor(() => {
+      const request = calls.find((call) => call.command === 'meeting_set_summary_requested')
+      expect(request?.args).toEqual({ meetingId: MEETING_ID, requested: true })
     })
   })
 

@@ -35,9 +35,10 @@ pub struct ContextUsage {
 /// What a runtime's own context compaction produced.
 ///
 /// `None` from [`SessionAdapter::compact`] means the runtime has no context
-/// rewrite, and the service may only fold its own ledger. `Some` means the
-/// runtime really replaced its native context, so the ledger must say so and
-/// use the runtime's summary instead of inventing one.
+/// rewrite; the service refuses the command rather than folding the transcript
+/// and pretending the context changed. `Some` means the runtime really replaced
+/// its native context; the transcript stays untouched and only a marker row is
+/// added.
 #[derive(Debug, Clone, Default)]
 pub struct CompactOutcome {
     pub summary: String,

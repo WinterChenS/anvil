@@ -990,6 +990,7 @@ export default function ChatPage() {
   // conversation itself: two sessions open in this window never share a row,
   // and a conversation switch starts from the folded default again.
   const liveDisclosure = useActivityDisclosure(live.current?.session.id ?? 'live')
+  const history = useChatHistory()
 
   useEffect(() => {
     if (handoffSeen.current) return
@@ -1002,17 +1003,21 @@ export default function ChatPage() {
     if (pending) {
       // The notes belongs in a conversation of its own: the page may still be
       // showing the one from yesterday, and drafting the meeting into it would
-      // bury the request under that history. `startNew` is what the sidebar's
-      // "new conversation" does; the draft below opens the session.
+      // bury the request under that history. Both stores have to start over:
+      // clearing only the chat view leaves the sidebar's remembered id in
+      // localStorage, and the provider adopts it again on entering `/chat`, so
+      // the next send recreates the old conversation. `history.startNew` clears
+      // that id and bumps the request counters; the draft below opens the new
+      // session when it is sent.
+      history.startNew()
       live.startNew()
       setHandoff(pending)
     }
     navigate('/chat', { replace: true })
-  }, [location.search, navigate, live.startNew])
+  }, [location.search, navigate, history.startNew, live.startNew])
   // The catalog is already loaded for the composer's model picker; its skill
   // rows are the same ones the host resolves when a turn is sent.
   const catalog = useCatalog(!sample)
-  const history = useChatHistory()
   const narrow = useNarrow()
   // The rail starts closed on purpose: it is reference material for the turn,
   // not part of the conversation, and an always-open panel took a third of the
@@ -2365,7 +2370,7 @@ export default function ChatPage() {
     void history.compact(id, COMPACT_KEEP_LAST).then(() => {
       // A row in the history list can be the conversation that is open. The
       // page's transcript is its own copy, and it is the copy the reader is
-      // watching: re-read it, or the fold on the host stays invisible here.
+      // watching: re-read it, or the marker on the host stays invisible here.
       if (liveSession?.id === id) void live.refresh()
       showToast(t('chat.live.compacted'))
     })
@@ -2396,9 +2401,9 @@ export default function ChatPage() {
         // was just compacted. That is not a failure, and claiming "compacted"
         // would be a lie: the stored divider says which of the two happened.
         showToast(report.skipped ? t('chat.compact.skipped') : t('chat.live.compacted'))
-        // The fold rewrote this conversation's ledger, so the row's message
-        // count in the sidebar is now wrong. Re-read both: the gauge and the
-        // list above it.
+        // The compaction appended a marker to this conversation's ledger, so
+        // the row's preview is now stale. Re-read both: the gauge and the list
+        // above it.
         void refreshHistory()
         return live.refreshContext(liveSession.id)
       })

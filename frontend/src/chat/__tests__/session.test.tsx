@@ -13,6 +13,7 @@ import {
   type SessionEvent,
   type SessionSummary,
 } from '../client'
+import { parkHandoff } from '../../meetings/handoff'
 
 const SKILL_PATH = 'C:/Users/Administrator/.pi/skills/code-review'
 
@@ -639,19 +640,19 @@ describe('chat live session', () => {
     await waitFor(() => expect(host.aborted()).toBe(true))
   })
 
-  it('runs /compact through the runtime and shows running and completed dividers', async () => {
+  it('runs /compact through the runtime and keeps the original messages', async () => {
     const compactedDetail = detail('ok')
     compactedDetail.messages = [
+      ...compactedDetail.messages,
       {
-        id: 'pi-1:m0',
+        id: 'pi-1:m3',
         sessionId: 'pi-1',
         role: 'system',
-        text: '较早的对话已经总结。',
-        seq: 1,
-        createdAt: '2026-11-13T00:00:00Z',
-        meta: { compacted: true, nativeContext: 'compacted' },
+        text: 'context compacted',
+        seq: 3,
+        createdAt: '2026-11-13T00:00:02Z',
+        meta: { compaction: 'done', collapsed: 4, kept: 2, nativeContext: 'compacted' },
       },
-      ...compactedDetail.messages,
     ]
     const host = installHost({ compactDelay: 300, detailAfterCompact: compactedDetail })
     render(
@@ -675,13 +676,15 @@ describe('chat live session', () => {
     })
 
     await waitFor(() => expect(screen.queryByTestId('chat-compacting')).toBeNull())
-    await waitFor(() => expect(screen.getByTestId('chat-message-compacted')).toBeInTheDocument())
-    // The stored fold is the summary card, and it says what it is: the running
-    // divider's words are gone with the command, and "compaction complete"
-    // belongs to the divider at the tail, not to this row at the top.
-    const summary = screen.getByTestId('chat-message-compacted')
-    expect(summary).toHaveTextContent('压缩摘要')
-    expect(summary).toHaveTextContent('较早的对话已经总结。')
+    // The original turn is still there, and only a marker was appended where
+    // the command ran. The compacted context belongs to the runtime, not to the
+    // reader's transcript.
+    expect(screen.getByText('Reply with exactly: ok')).toBeInTheDocument()
+    expect(screen.getByTestId('chat-message-agent')).toHaveTextContent('ok')
+    await waitFor(() =>
+      expect(screen.getByTestId('chat-message-compact-done')).toBeInTheDocument(),
+    )
+    expect(screen.queryByTestId('chat-message-compacted')).toBeNull()
   })
 
   it('reports a no-op compaction as "nothing to compact" instead of a failure', async () => {
@@ -859,6 +862,33 @@ describe('coming back to the conversation', () => {
     fireEvent.click(jump)
     expect(thread.scrollTop).toBe(1600)
     await waitFor(() => expect(screen.queryByTestId('chat-scroll-bottom')).toBeNull())
+  })
+
+  it('opens a fresh conversation for a meeting handoff instead of reusing the last one', async () => {
+    installHost()
+    window.localStorage.setItem('anvil.chat.session', 'pi-a')
+    parkHandoff({
+      meetingId: 'mtg-1',
+      title: '产品周会',
+      version: 1,
+      path: 'C:/meetings/mtg-1/transcripts/v1.md',
+      prompt: '根据附件中的会议转写，按会议 Skill 整理纪要。',
+    })
+    render(
+      <MemoryRouter initialEntries={['/chat?meetingHandoff=1']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+
+    const composer = await screen.findByTestId('chat-composer')
+    await waitFor(() => expect(composer).not.toBeDisabled())
+    // The handoff fills the new draft, but the remembered session is gone:
+    // otherwise the provider re-adopts it and the old transcript comes back.
+    await waitFor(() =>
+      expect((composer as HTMLTextAreaElement).value).toContain('根据附件中的会议转写'),
+    )
+    expect(screen.queryByTestId('chat-message-user')).toBeNull()
+    expect(window.localStorage.getItem('anvil.chat.session')).toBeNull()
   })
 
   it('follows a run that is still going instead of showing a stopped turn', async () => {

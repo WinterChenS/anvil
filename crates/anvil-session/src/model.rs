@@ -478,11 +478,11 @@ fn default_run_kind() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompactReport {
-    /// Messages folded into the summary.
+    /// Earlier messages whose context was compacted.
     pub collapsed: usize,
     /// Messages kept verbatim after the summary.
     pub kept: usize,
-    /// `seq` of the summary message, so the UI can scroll to it.
+    /// `seq` of the marker row appended where the command ran.
     pub summary_seq: i64,
     /// The runtime had nothing to compact (small session, or just compacted).
     /// The ledger is untouched and `summary_seq` points at a status row.

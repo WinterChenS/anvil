@@ -32,6 +32,7 @@ import {
   meetingTranscript,
   playback,
   renameMeeting,
+  setSummaryRequested,
   transcribeMeeting,
   onTranscription,
   type Artifact,
@@ -41,6 +42,7 @@ import {
 } from '../../meetings/client'
 import { useElapsedMs, useRecording } from '../../meetings/RecordingProvider'
 import { parkHandoff } from '../../meetings/handoff'
+import StopMeetingDialog from './StopMeetingDialog'
 import { errorText, formatWhen } from './MeetingsPage'
 import './meetings.css'
 
@@ -87,6 +89,7 @@ export default function MeetingDetailPage() {
   const [busy, setBusy] = useState(false)
   const [renaming, setRenaming] = useState(false)
   const [handoffBusy, setHandoffBusy] = useState(false)
+  const [askStop, setAskStop] = useState(false)
   const [exportBusy, setExportBusy] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [artifacts, setArtifacts] = useState<Artifact[]>([])
@@ -321,8 +324,15 @@ export default function MeetingDetailPage() {
   }
 
   /** The recorder sealed the file; read the meeting back so it shows as ready. */
-  const stopLive = async () => {
-    await recording.stop()
+  const stopLive = async (summary: boolean) => {
+    const meeting = await recording.stop()
+    if (meeting && summary) {
+      try {
+        await setSummaryRequested(meeting.id, true)
+      } catch {
+        setFailure(t('meetings.summaryFailed'))
+      }
+    }
     await reload()
   }
 
@@ -530,7 +540,7 @@ export default function MeetingDetailPage() {
             <button
               type="button"
               className="mtg-dock-btn mtg-dock-stop"
-              onClick={() => void stopLive()}
+              onClick={() => setAskStop(true)}
               disabled={recording.busy || liveSaving}
               aria-label={t('meetings.stop')}
             >
@@ -574,6 +584,16 @@ export default function MeetingDetailPage() {
           </button>
         </div>
       </header>
+
+      <StopMeetingDialog
+        open={askStop}
+        busy={recording.busy}
+        onCancel={() => setAskStop(false)}
+        onStop={(summary) => {
+          setAskStop(false)
+          void stopLive(summary)
+        }}
+      />
 
       {notice && (
         <p className="mtg-hint" role="status">

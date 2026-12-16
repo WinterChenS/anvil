@@ -133,7 +133,7 @@ describe('history row actions', () => {
     await waitFor(() => {
       expect(host.calls.some((call) => call.command === 'session_compact')).toBe(true)
     })
-    expect(await screen.findByTestId('chat-history-notice')).toHaveTextContent('已压缩：合并 3 条，保留 4 条')
+    expect(await screen.findByTestId('chat-history-notice')).toHaveTextContent('已压缩上下文：3 条较早内容，保留最近 4 条')
 
     // delete: the first press arms, the second one deletes
     menu = await openMenu(user, 's-2')
