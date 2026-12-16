@@ -35,6 +35,28 @@ pub const EXIT_EVENT: &str = "anvil://meeting-exit-requested";
 /// Where the transcription language is stored in `meeting_settings`.
 const LANGUAGE_KEY: &str = "transcription.language";
 
+/// The language a job is given, from the stored choice and an optional override.
+///
+/// Both passes go through this: the final transcript and the rolling preview are
+/// the same meeting, and the preview used to be started from the default choice
+/// instead of the stored one — a Chinese setting produced an English preview.
+fn effective_language(
+    stored: Option<&str>,
+    requested: Option<&str>,
+    system: &str,
+) -> &'static str {
+    match requested.map(str::trim).filter(|value| !value.is_empty()) {
+        None | Some(language::SETTING_SYSTEM) => {
+            let setting = stored.unwrap_or(language::DEFAULT);
+            language::resolve(setting, system)
+        }
+        Some(value) => match language::normalize(value) {
+            language::SETTING_SYSTEM => language::resolve(language::SETTING_SYSTEM, system),
+            other => other,
+        },
+    }
+}
+
 /// The meters, on their own. Read at animation rate while a recording runs.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -972,23 +994,16 @@ impl MeetingService {
         // The setting is read here, once per job: the language a job runs in is
         // frozen into its row, so changing the setting later cannot rewrite a
         // transcript that is already being produced.
-        let language = match requested.map(str::trim).filter(|value| !value.is_empty()) {
-            None | Some(language::SETTING_SYSTEM) => {
-                let stored = {
-                    let mut inner = self.lock()?;
-                    let store = self.open(&mut inner)?;
-                    store.setting(LANGUAGE_KEY)?
-                };
-                let setting = stored.unwrap_or_else(|| language::DEFAULT.to_string());
-                language::resolve(&setting, &language::system_locale())
-            }
-            Some(value) => match language::normalize(value) {
-                language::SETTING_SYSTEM => {
-                    language::resolve(language::SETTING_SYSTEM, &language::system_locale())
-                }
-                other => other,
-            },
+        let stored = {
+            let mut inner = self.lock()?;
+            let store = self.open(&mut inner)?;
+            store.setting(LANGUAGE_KEY)?
         };
+        let language = effective_language(
+            stored.as_deref(),
+            requested,
+            &language::system_locale(),
+        );
 
         let mut inner = self.lock()?;
         let store = self.open(&mut inner)?;
@@ -1155,12 +1170,15 @@ impl MeetingService {
                 // once it is sealed. Started here so it can never outlive the
                 // recorder it reads.
                 let model = self.model_store();
-                let preview = {
+                let (preview, stored_language) = {
                     let store = self.open(&mut inner)?;
-                    store
-                        .setting(LIVE_KEY)?
-                        .map(|value| value != "false")
-                        .unwrap_or(true)
+                    (
+                        store
+                            .setting(LIVE_KEY)?
+                            .map(|value| value != "false")
+                            .unwrap_or(true),
+                        store.setting(LANGUAGE_KEY)?,
+                    )
                 };
                 // The weights may be the bundled copy rather than a download, so
                 // the pass is given the path that resolves, not the download
@@ -1178,15 +1196,20 @@ impl MeetingService {
                         return Ok(snapshot);
                     }
                     if let Some(weights) = live_store.resolved() {
-                        let language = language::resolve(
-                            &language::DEFAULT.to_string(),
+                        // The preview is the same meeting as the final pass, so
+                        // it follows the same stored choice. It used to resolve
+                        // `system` here, which showed English lines during a
+                        // recording whose transcript was configured as Chinese.
+                        let live_language = effective_language(
+                            stored_language.as_deref(),
+                            None,
                             &language::system_locale(),
                         );
                         inner.live = Some(super::live::Pass::start(
                             self.layout(),
                             &id,
                             weights,
-                            language,
+                            live_language,
                         ));
                     }
                 }
@@ -1754,6 +1777,21 @@ mod tests {
         let left = std::fs::read_dir(&items).map(|dir| dir.count()).unwrap_or(0);
         assert_eq!(left, 0, "a refused import must not leave a folder behind");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_stored_choice_beats_the_system_for_both_passes() {
+        // The bug this guards: the live preview resolved `system` and ignored
+        // the stored choice, so a Chinese setting produced English preview lines.
+        assert_eq!(effective_language(Some("zh"), None, "en-US"), "zh");
+        assert_eq!(effective_language(Some("en"), None, "zh-CN"), "en");
+        assert_eq!(effective_language(Some("zh"), Some("system"), "en-US"), "zh");
+        assert_eq!(effective_language(None, None, "zh-CN"), "zh");
+        assert_eq!(effective_language(Some("system"), None, "en-US"), "en");
+        // An explicit request still wins over the stored choice, and an unknown
+        // one falls back to the system rule rather than reaching the engine.
+        assert_eq!(effective_language(Some("zh"), Some("en-GB"), "zh-CN"), "en");
+        assert_eq!(effective_language(Some("zh"), Some("klingon"), "en-US"), "en");
     }
 
     #[test]

@@ -38,11 +38,21 @@ pub struct LanguageSetting {
 /// should not leave the setting unusable.
 #[must_use]
 pub fn normalize(value: &str) -> &'static str {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "zh" | "zh-cn" | "zh-hans" | "chinese" | "中文" => "zh",
-        "en" | "en-us" | "english" | "英文" => "en",
+    let text = value.trim().to_ascii_lowercase();
+    match text.as_str() {
+        "" | "system" => SETTING_SYSTEM,
         "auto" => "auto",
-        _ => SETTING_SYSTEM,
+        "chinese" | "中文" => "zh",
+        "english" | "英文" => "en",
+        _ => {
+            // Only the primary subtag matters, so a locale sent by a page
+            // (`zh-CN`, `en-GB`, `zh-Hant-TW`) lands on the same answer as a bare code.
+            match text.split(['-', '_', '.', '@']).next().unwrap_or_default() {
+                "zh" => "zh",
+                "en" => "en",
+                _ => SETTING_SYSTEM,
+            }
+        }
     }
 }
 
@@ -128,7 +138,13 @@ pub fn system_locale() -> String {
             return locale;
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(locale) = macos_locale() {
+            return locale;
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         // A dev run from a shell can say what it wants with the usual variables;
         // an installed app is not started from a shell at all.
@@ -138,12 +154,6 @@ pub fn system_locale() -> String {
             {
                 return value;
             }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(locale) = macos_locale() {
-            return locale;
         }
     }
     String::new()
@@ -228,6 +238,8 @@ mod tests {
     fn stored_values_are_normalised_and_unknown_ones_fall_back_to_the_system() {
         assert_eq!(normalize(" ZH "), "zh");
         assert_eq!(normalize("en-US"), "en");
+        assert_eq!(normalize("en-GB"), "en");
+        assert_eq!(normalize("zh-TW"), "zh");
         assert_eq!(normalize("auto"), "auto");
         assert_eq!(normalize("system"), SETTING_SYSTEM);
         assert_eq!(normalize("klingon"), SETTING_SYSTEM);

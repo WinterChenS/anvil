@@ -1104,7 +1104,7 @@ fn decode_chunk(
     match language {
         "zh" => {
             params.set_language(Some("zh"));
-            params.set_initial_prompt(SIMPLIFIED_PROMPT);
+            params.set_initial_prompt(script_prompt());
         }
         "en" => params.set_language(Some("en")),
         _ => params.set_language(None),
