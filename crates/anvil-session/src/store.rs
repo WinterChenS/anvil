@@ -351,6 +351,26 @@ impl Store {
         Ok(())
     }
 
+    /// Remove a workspace binding: detach every conversation filed under it
+    /// and retire the project row. Nothing on disk is touched — the folder and
+    /// every file in it stay exactly where they were.
+    pub fn unbind_project(&mut self, path: &str, at: &str) -> Result<usize> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Err(Error::Rejected("a project path must not be empty".into()));
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = transaction.execute(
+            "UPDATE sessions SET project_path = '', updated_at = ?2 WHERE project_path = ?1",
+            params![path, at],
+        )?;
+        transaction.execute("DELETE FROM projects WHERE path = ?1", params![path])?;
+        transaction.commit()?;
+        Ok(changed)
+    }
+
     pub fn set_status(&mut self, id: &str, status: SessionStatus, at: &str) -> Result<()> {
         let changed = self.connection.execute(
             "UPDATE sessions SET status = ?2, updated_at = ?3 WHERE id = ?1",
@@ -1791,6 +1811,30 @@ mod project_tests {
         // The last conversation leaving retires the project row, exactly like
         // deleting it would have.
         assert!(store.projects().expect("projects").is_empty());
+        assert!(store.session("s2").is_ok());
+    }
+
+    #[test]
+    fn unbinding_a_project_detaches_all_its_conversations() {
+        let mut store = Store::open_in_memory().expect("store");
+        session(&mut store, "s1", "D:/work/alpha");
+        session(&mut store, "s2", "D:/work/alpha");
+        session(&mut store, "s3", "D:/work/beta");
+
+        assert_eq!(
+            store
+                .unbind_project("D:/work/alpha", "2026-12-08T00:00:05Z")
+                .expect("unbind"),
+            2
+        );
+        assert_eq!(store.session("s1").expect("s1").project_path, "");
+        assert_eq!(store.session("s2").expect("s2").project_path, "");
+        assert_eq!(store.session("s3").expect("s3").project_path, "D:/work/beta");
+        let projects = store.projects().expect("projects");
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].path, "D:/work/beta");
+        assert_eq!(projects[0].session_count, 1);
+        assert!(store.session("s1").is_ok());
         assert!(store.session("s2").is_ok());
     }
 

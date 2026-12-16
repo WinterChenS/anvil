@@ -242,6 +242,7 @@ function installHost(
   let abortCalled = false
   let rescanned = false
   let compacted = false
+  const unboundProjects = new Set<string>()
   const internals = {
     invoke: async (command: string, args?: Record<string, unknown>) => {
       calls.push(command)
@@ -266,11 +267,16 @@ function installHost(
           total: 2,
         }
       }
+      if (command === 'session_unbind_project') {
+        const path = String(args?.path ?? '')
+        unboundProjects.add(path)
+        return 1
+      }
       if (command === 'session_projects') {
         return [
           { path: 'D:////work////alpha', name: 'alpha', sessionCount: 1, lastUpdated: '2026-11-13T00:00:00Z' },
           { path: 'D:////work////beta', name: 'beta', sessionCount: 1, lastUpdated: '2026-11-13T00:00:00Z' },
-        ]
+        ].filter((project) => !unboundProjects.has(project.path))
       }
       if (command === 'session_fork') {
         return { ...summary(), id: 'pi-a-branch', title: 'Alpha chat · branch', parentId: 'pi-a', branchAt: 2 }
@@ -1678,6 +1684,41 @@ describe('chat context and approvals', () => {
     const backdrop = document.querySelector('.chat-backdrop') as HTMLElement
     await userEvent.click(backdrop)
     await waitFor(() => expect(screen.queryByTestId('workspace-current')).toBeNull())
+  })
+
+  it('removes a workspace binding after explaining that local files stay', async () => {
+    const host = installHost()
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+    const trigger = await screen.findByTestId('chat-project-trigger')
+    await waitFor(() => expect(trigger).not.toBeDisabled())
+    await userEvent.click(trigger)
+
+    const alphaRow = (await screen.findAllByTestId('workspace-option-row')).find((row) =>
+      (row.dataset.path ?? '').includes('alpha'),
+    )
+    expect(alphaRow).toBeDefined()
+    await userEvent.click(within(alphaRow!).getByTestId('workspace-delete'))
+
+    const confirm = await screen.findByRole('alertdialog')
+    expect(confirm).toHaveTextContent('不会删除本地文件')
+    await userEvent.click(within(confirm).getByTestId('workspace-delete-confirm'))
+
+    await waitFor(() => expect(host.calls).toContain('session_unbind_project'))
+    expect(String((host.args('session_unbind_project') as { path?: string }).path)).toContain(
+      'alpha',
+    )
+    await waitFor(() => {
+      expect(
+        screen
+          .queryAllByTestId('workspace-option')
+          .some((row) => (row.dataset.path ?? '').includes('alpha')),
+      ).toBe(false)
+    })
+    expect(screen.queryByRole('alertdialog')).toBeNull()
   })
 
   it('can promote the current directory to the default workspace', async () => {

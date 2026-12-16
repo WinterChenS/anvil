@@ -874,6 +874,7 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-session-archive",
             "allow-session-delete",
             "allow-session-projects",
+            "allow-session-unbind-project",
             "allow-session-fork",
             "allow-session-compact",
             "allow-session-approve",

@@ -562,6 +562,7 @@ function LiveProjectPanel({
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [removing, setRemoving] = useState<{ path: string; name: string } | null>(null)
   const addPopoverRef = useRef<HTMLDivElement>(null)
   const addButtonRef = useRef<HTMLButtonElement>(null)
 
@@ -604,6 +605,23 @@ function LiveProjectPanel({
   const currentName = workspace.isDefault
     ? t('workspace.defaultName')
     : workspace.name || t('chat.composer.project.none')
+
+  const confirmRemove = async () => {
+    const target = removing
+    if (!target) return
+    setBusy(true)
+    setError(null)
+    try {
+      await history.unbindProject(target.path)
+      if (workspace.path === target.path) await workspace.reset()
+      setRemoving(null)
+      onNotice(t('workspace.unbound', { name: target.name }))
+    } catch (cause) {
+      setError(describe(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
 
   // The default first, then whatever the ledger knows, without repeating the
   // default when it already has conversations.
@@ -670,33 +688,56 @@ function LiveProjectPanel({
         <div className="chat-field-label">{t('chat.project.recent')}</div>
         <div className="chat-project-options" role="radiogroup" aria-label={t('chat.project.recent')}>
           {rows.map((row) => (
-            <button
+            <div
               key={row.path}
-              type="button"
-              role="radio"
-              aria-checked={row.path === workspace.path}
-              data-testid="workspace-option"
+              className="chat-project-option-row"
+              data-testid="workspace-option-row"
               data-path={row.path}
-              className={`chat-project-option${row.path === workspace.path ? ' is-selected' : ''}`}
-              disabled={busy}
-              onClick={() => void run(async () => {
-                const switched = await workspace.choose(row.path)
-                onNotice(t('workspace.switched', { name: workspaceName(switched) }))
-                onClose()
-              })}
             >
-              <span className="chat-project-logo">{row.isDefault ? <Icon name="layers" size={12} /> : row.name.slice(0, 1)}</span>
-              <span>
-                <b>{row.name}</b>
-                <small className="mono">
-                  {row.path}
-                  {row.sessions > 0 ? ` · ${t('chat.project.sessions', { count: row.sessions })}` : ''}
-                </small>
-              </span>
-              <span className="chat-project-check" aria-hidden="true">
-                <Icon name="check" size={12} />
-              </span>
-            </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={row.path === workspace.path}
+                data-testid="workspace-option"
+                data-path={row.path}
+                className={`chat-project-option${row.path === workspace.path ? ' is-selected' : ''}`}
+                disabled={busy}
+                onClick={() => void run(async () => {
+                  const switched = await workspace.choose(row.path)
+                  onNotice(t('workspace.switched', { name: workspaceName(switched) }))
+                  onClose()
+                })}
+              >
+                <span className="chat-project-logo">{row.isDefault ? <Icon name="layers" size={12} /> : row.name.slice(0, 1)}</span>
+                <span>
+                  <b>{row.name}</b>
+                  <small className="mono">
+                    {row.path}
+                    {row.sessions > 0 ? ` · ${t('chat.project.sessions', { count: row.sessions })}` : ''}
+                  </small>
+                </span>
+                <span className="chat-project-check" aria-hidden="true">
+                  <Icon name="check" size={12} />
+                </span>
+              </button>
+              {!row.isDefault ? (
+                <button
+                  type="button"
+                  className="chat-project-delete"
+                  data-testid="workspace-delete"
+                  aria-label={t('workspace.removeAria', { name: row.name })}
+                  title={t('workspace.removeAria', { name: row.name })}
+                  disabled={busy}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    setAdding(false)
+                    setRemoving({ path: row.path, name: row.name })
+                  }}
+                >
+                  <Icon name="trash" size={14} />
+                </button>
+              ) : null}
+            </div>
           ))}
         </div>
 
@@ -832,6 +873,55 @@ function LiveProjectPanel({
           {t('chat.project.continue')}
         </button>
       </div>
+      {removing ? (
+        <div
+          className="chat-confirm-backdrop"
+          role="presentation"
+          onPointerDown={(event) => {
+            event.stopPropagation()
+            if (event.target === event.currentTarget && !busy) setRemoving(null)
+          }}
+        >
+          <div
+            className="chat-dialog chat-confirm-dialog"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="workspace-unbind-title"
+            aria-describedby="workspace-unbind-body"
+            onPointerDown={(event) => event.stopPropagation()}
+          >
+            <div className="chat-dialog-head">
+              <div>
+                <h2 id="workspace-unbind-title">{t('workspace.removeTitle')}</h2>
+              </div>
+            </div>
+            <div className="chat-dialog-body">
+              <p id="workspace-unbind-body">
+                {t('workspace.removeBody', { name: removing.name })}
+              </p>
+            </div>
+            <div className="chat-dialog-foot">
+              <button
+                type="button"
+                className="chat-btn"
+                disabled={busy}
+                onClick={() => setRemoving(null)}
+              >
+                {t('chat.project.cancel')}
+              </button>
+              <button
+                type="button"
+                className="chat-btn chat-btn-primary"
+                data-testid="workspace-delete-confirm"
+                disabled={busy}
+                onClick={() => void confirmRemove()}
+              >
+                {t('workspace.removeConfirm')}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </>
   )
 }

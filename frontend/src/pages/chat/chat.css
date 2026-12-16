@@ -4648,6 +4648,74 @@ body.is-resizing-rail * {
   margin-top: var(--space-3);
 }
 
+.chat-project-option-row {
+  display: flex;
+  align-items: stretch;
+  gap: var(--space-2);
+  position: relative;
+}
+
+.chat-project-option-row .chat-project-option {
+  flex: 1;
+  min-width: 0;
+}
+
+.chat-project-delete {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard),
+    background var(--motion-fast) var(--ease-standard);
+}
+
+.chat-project-option-row:hover .chat-project-delete,
+.chat-project-option-row:focus-within .chat-project-delete {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.chat-project-delete:hover:not(:disabled) {
+  color: var(--danger);
+  border-color: color-mix(in oklab, var(--danger) 45%, var(--border));
+  background: var(--danger-soft);
+}
+
+.chat-project-delete:disabled {
+  cursor: not-allowed;
+}
+
+@media (hover: none) {
+  .chat-project-delete {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+.chat-confirm-backdrop {
+  position: fixed;
+  z-index: 160;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: var(--space-10);
+  background: var(--scrim);
+}
+
+.chat-confirm-dialog {
+  width: min(400px, calc(100vw - 32px));
+}
+
 .chat-project-option {
   display: flex;
   align-items: center;

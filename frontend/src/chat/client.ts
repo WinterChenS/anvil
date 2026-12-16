@@ -361,6 +361,16 @@ export function listProjects(): Promise<ProjectSummary[]> {
   return hostCall<ProjectSummary[]>('session_projects')
 }
 
+/**
+ * Remove a workspace binding from the project index.
+ *
+ * Conversations filed under it are detached and the workspace disappears from
+ * the picker, but no local folder or file is deleted.
+ */
+export function unbindProject(path: string): Promise<number> {
+  return hostCall<number>('session_unbind_project', { path })
+}
+
 /** Branch a session at one message; the branch is a new session. */
 export function forkSession(sessionId: string, uptoSeq?: number): Promise<SessionSummary> {
   return hostCall<SessionSummary>('session_fork', { sessionId, uptoSeq })

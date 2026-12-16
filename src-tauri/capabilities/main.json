@@ -60,6 +60,7 @@
     "allow-session-archive",
     "allow-session-delete",
     "allow-session-projects",
+    "allow-session-unbind-project",
     "allow-session-fork",
     "allow-session-compact",
     "allow-session-approve",

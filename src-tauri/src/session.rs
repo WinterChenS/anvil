@@ -853,6 +853,21 @@ pub async fn session_projects(
     })
 }
 
+/// Remove a workspace binding: conversations under `path` are detached from
+/// the project index, and the project is no longer listed. No local file or
+/// folder is touched.
+#[tauri::command]
+pub async fn session_unbind_project(
+    state: State<'_, SessionState>,
+    path: String,
+) -> Result<usize, String> {
+    state.with_writer(|service| {
+        service
+            .unbind_project(&path)
+            .map_err(|error| error.to_wire().to_string())
+    })
+}
+
 /// One session with its messages and runs.
 #[tauri::command]
 pub async fn session_detail(

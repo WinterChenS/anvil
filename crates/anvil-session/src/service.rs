@@ -1289,6 +1289,16 @@ impl SessionService {
         self.store.projects()
     }
 
+    /// Remove a workspace binding from the project index. Conversations under
+    /// it are detached, not deleted; the local folder is untouched.
+    pub fn unbind_project(&mut self, path: &str) -> Result<usize> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Err(Error::Rejected("a project path must not be empty".into()));
+        }
+        self.store.unbind_project(path, &now_rfc3339())
+    }
+
     /// Branch a session at `upto_seq` (default: the last message).
     ///
     /// The new session is a real session on the same runtime: it gets its own
