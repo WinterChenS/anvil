@@ -597,7 +597,7 @@ describe('provider accounts panel', () => {
     )
   })
 
-  it('offers the provider catalogue and imports only what was picked', async () => {
+  it('offers the provider catalogue and syncs picked ids, including installed ones', async () => {
     const imported: { providerId: string; models: unknown }[] = []
     const applied: unknown[] = []
     installHost({
@@ -633,16 +633,23 @@ describe('provider accounts panel', () => {
 
     await user.click(await screen.findByTestId('provider-sync-deepseek'))
     const dialog = await screen.findByTestId('provider-models-dialog')
-    // One of the two is already in the catalog: it is marked, not offered twice.
-    expect(within(dialog).getByText('DeepSeek V4.1 Flash').closest('label')).toHaveTextContent(
-      '已添加',
-    )
-    expect(within(dialog).getByTestId('provider-models-add')).toHaveTextContent('添加选中的 1 个')
+    // One of the two is already in the catalog. It stays selectable: a second
+    // sync has to refresh its window and thinking ladder, not skip it.
+    const existing = within(dialog).getByText('DeepSeek V4.1 Flash').closest('label')
+    expect(existing).toHaveTextContent('已添加')
+    expect(within(existing as HTMLElement).getByRole('checkbox')).not.toBeDisabled()
+    expect(within(dialog).getByTestId('provider-models-add')).toHaveTextContent('同步选中的 2 个')
 
     await user.click(within(dialog).getByTestId('provider-models-add'))
     await waitFor(() => expect(imported).toHaveLength(1))
     expect(imported[0].providerId).toBe('deepseek')
     expect(imported[0].models).toEqual([
+      {
+        id: 'deepseek-flash',
+        name: 'DeepSeek V4.1 Flash',
+        protocol: 'openai-completions',
+        endpoint: 'https://api.deepseek.com',
+      },
       {
         id: 'deepseek-v4-pro',
         name: 'DeepSeek V4 Pro',
@@ -653,7 +660,55 @@ describe('provider accounts panel', () => {
     // The import answer is the new catalog: the page applies it instead of
     // re-reading a runtime that just changed.
     expect(applied).toHaveLength(1)
-    expect(await screen.findByText('已为 DeepSeek 添加 1 个模型')).toBeTruthy()
+    expect(await screen.findByText('已同步 DeepSeek 的 2 个模型')).toBeTruthy()
+  })
+
+  it('re-syncs a custom provider even when every id is already installed', async () => {
+    const imported: { providerId: string; models: unknown }[] = []
+    installHost({
+      pi_provider_models: () => ({
+        providerId: 'my-gateway',
+        source: 'endpoint',
+        models: [
+          {
+            id: 'qwen3-coder',
+            name: 'qwen3-coder',
+            protocol: 'openai-completions',
+            endpoint: 'https://gateway.example/v1',
+            contextWindow: 500_000,
+            maxTokens: 128_000,
+            thinkingLevels: ['off', 'low', 'high'],
+          },
+        ],
+      }),
+      pi_provider_models_import: (args) => {
+        imported.push(args as { providerId: string; models: unknown })
+        return {}
+      },
+    })
+    const user = userEvent.setup()
+    render(
+      <LanguageProvider>
+        <CatalogProvidersPanel installed={['qwen3-coder']} />
+      </LanguageProvider>,
+    )
+
+    await user.click(await screen.findByTestId('provider-sync-my-gateway'))
+    const dialog = await screen.findByTestId('provider-models-dialog')
+    expect(within(dialog).getByTestId('provider-models-add')).toHaveTextContent('同步选中的 1 个')
+    await user.click(within(dialog).getByTestId('provider-models-add'))
+    await waitFor(() => expect(imported).toHaveLength(1))
+    expect(imported[0].models).toEqual([
+      {
+        id: 'qwen3-coder',
+        name: 'qwen3-coder',
+        protocol: 'openai-completions',
+        endpoint: 'https://gateway.example/v1',
+        contextWindow: 500_000,
+        maxTokens: 128_000,
+        thinkingLevels: ['off', 'low', 'high'],
+      },
+    ])
   })
 
   it('will not sync a provider that has no credential yet', async () => {

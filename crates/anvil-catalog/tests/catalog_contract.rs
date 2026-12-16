@@ -1143,6 +1143,61 @@ fn a_synced_provider_model_survives_the_next_rescan() {
     );
 }
 
+/// A second sync is a refresh, not a re-import: the row keeps its enabled
+/// switch while taking the window, budget and ladder the provider now reports.
+/// The old build stored a row with none of those, which is the bug this guards.
+#[test]
+fn a_resync_refreshes_a_provider_rows_limits_without_re_enabling_it() {
+    let mut store = Store::open_in_memory().expect("store");
+    let at = clock::now_rfc3339();
+    store
+        .import_models(
+            "pi",
+            &[ProviderModel {
+                model_id: "thinker",
+                display_name: "Thinker",
+                protocol: Some("openai-completions"),
+                endpoint: Some("https://gw.example.com/v1"),
+                thinking_levels: &[],
+                context_window: None,
+                max_tokens: None,
+            }],
+            &at,
+        )
+        .expect("first sync");
+    store
+        .set_model_enabled("pi", "thinker", false)
+        .expect("disable");
+
+    let levels = ["low".to_string(), "high".to_string()];
+    store
+        .import_models(
+            "pi",
+            &[ProviderModel {
+                model_id: "thinker",
+                display_name: "Thinker",
+                protocol: Some("openai-completions"),
+                endpoint: Some("https://gw.example.com/v1"),
+                thinking_levels: &levels,
+                context_window: Some(500_000),
+                max_tokens: Some(128_000),
+            }],
+            &at,
+        )
+        .expect("second sync");
+
+    let row = store
+        .models()
+        .expect("models")
+        .into_iter()
+        .find(|row| row.model_id == "thinker")
+        .expect("thinker");
+    assert_eq!(row.context_window, Some(500_000));
+    assert_eq!(row.max_tokens, Some(128_000));
+    assert_eq!(row.thinking_levels, levels);
+    assert!(!row.enabled, "a resync turned a disabled model back on");
+}
+
 /// The same model imported twice must not duplicate, and a row the reader added
 /// by hand keeps its own origin and endpoint — the catalogue only renames it.
 #[test]

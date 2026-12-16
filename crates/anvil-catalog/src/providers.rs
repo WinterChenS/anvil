@@ -1687,17 +1687,63 @@ pub struct CustomModel {
     pub name: Option<String>,
     pub context_window: Option<i64>,
     pub max_tokens: Option<i64>,
+    /// Reasoning rungs the source published, in pi's order. Empty means the
+    /// source said nothing, which must leave a stored ladder alone.
+    pub thinking_levels: Vec<String>,
 }
 
-/// Append model ids to a custom provider's `models.json` entry.
+/// Write the reasoning declaration a sync reported onto one `models.json` entry.
+///
+/// A sync that only carried numbers left the composer offering pi's default
+/// ladder for a gateway that had published a narrower one. The map explicitly
+/// nulls every rung the source did not advertise, because pi treats a missing
+/// key as supported; `off` is left out on purpose, since "no reasoning" is
+/// always available. Returns whether anything was written.
+fn apply_thinking_levels(item: &mut Map<String, Value>, levels: &[String]) -> bool {
+    let supported: Vec<&str> = PI_THINKING_LEVELS
+        .iter()
+        .filter(|level| {
+            **level != "off"
+                && levels
+                    .iter()
+                    .any(|name| name.trim().eq_ignore_ascii_case(level))
+        })
+        .copied()
+        .collect();
+    let declared_off = levels.iter().any(|name| name.trim().eq_ignore_ascii_case("off"));
+    if supported.is_empty() && !declared_off {
+        return false;
+    }
+    // An explicit `off` with no other rung is a reasoning-off declaration.
+    if supported.is_empty() {
+        item.insert("reasoning".to_string(), Value::Bool(false));
+        item.remove("thinkingLevelMap");
+        return true;
+    }
+    item.insert("reasoning".to_string(), Value::Bool(true));
+    let mut map = Map::new();
+    for level in PI_THINKING_LEVELS.iter().filter(|level| **level != "off") {
+        let value = if supported.contains(level) {
+            Value::String((*level).to_string())
+        } else {
+            Value::Null
+        };
+        map.insert((*level).to_string(), value);
+    }
+    item.insert("thinkingLevelMap".to_string(), Value::Object(map));
+    true
+}
+
+/// Append model ids to a custom provider's `models.json` entry, and refresh the
+/// limits of the ids that are already there.
 ///
 /// A provider is listed by its models, so "sync" on a custom endpoint is a write
 /// to the file pi reads — unlike a built-in provider, whose list pi already
 /// knows and where the catalog is the only place a sync can land. Existing ids
-/// keep their position and their extra fields; only new ones are appended. A
-/// field an existing entry does not have is filled in from the sync, and a field
-/// it does have is left alone: a number the reader typed is a correction, not a
-/// stale guess.
+/// keep their position, name and extra fields. The numbers and reasoning ladder
+/// the source now reports replace what the entry declares, because that is what
+/// a second sync is for; a number the reader corrected by hand lives in
+/// `modelOverrides`, which pi composes on top and this function never touches.
 pub fn add_custom_provider_models(
     home: &Path,
     provider_id: &str,
@@ -1751,6 +1797,7 @@ pub fn add_custom_provider_models(
                     item.insert(key.to_string(), json!(value));
                 }
             }
+            apply_thinking_levels(&mut item, &row.thinking_levels);
             models.push(Value::Object(item));
             added += 1;
             continue;
@@ -1760,6 +1807,7 @@ pub fn add_custom_provider_models(
             // A bare string entry carries the id only; the numbers have nowhere
             // to go beside it.
             *item = json!({ "id": id });
+            touched = true;
         }
         let item = item.as_object_mut().expect("made an object above");
         for (key, value) in [
@@ -1767,10 +1815,13 @@ pub fn add_custom_provider_models(
             ("maxTokens", row.max_tokens),
         ] {
             let Some(value) = value.filter(|value| *value > 0) else { continue };
-            if item.contains_key(key) {
+            if item.get(key).and_then(Value::as_i64) == Some(value) {
                 continue;
             }
             item.insert(key.to_string(), json!(value));
+            touched = true;
+        }
+        if apply_thinking_levels(item, &row.thinking_levels) {
             touched = true;
         }
     }
@@ -1982,6 +2033,7 @@ mod tests {
                     name: Some("Beta".into()),
                     context_window: Some(65_536),
                     max_tokens: Some(8_192),
+                    ..CustomModel::default()
                 },
                 CustomModel {
                     id: "alpha".into(),
@@ -2020,6 +2072,83 @@ mod tests {
         )
         .expect_err("built-in provider");
         assert_eq!(refused.code(), "rejected");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// A model configured by an older build is a bare id in `models.json`. The
+    /// next sync has to refresh that entry, not report "already added" and walk
+    /// away: `contextWindow`, `maxTokens` and the reasoning ladder are exactly
+    /// what the old install never had.
+    #[test]
+    fn a_second_sync_refreshes_the_limits_of_an_existing_model() {
+        let home = scratch("custom-refresh");
+        save_custom_provider(
+            &home,
+            &CustomProviderDraft {
+                id: "gw".into(),
+                name: None,
+                base_url: "https://gw.example.com/v1".into(),
+                api: "openai-completions".into(),
+                api_key: None,
+                models: vec!["alpha".into()],
+            },
+        )
+        .expect("save custom provider");
+
+        add_custom_provider_models(
+            &home,
+            "gw",
+            &[CustomModel {
+                id: "alpha".into(),
+                context_window: Some(500_000),
+                max_tokens: Some(128_000),
+                thinking_levels: vec![
+                    "low".into(),
+                    "medium".into(),
+                    "high".into(),
+                    "xhigh".into(),
+                    "max".into(),
+                ],
+                ..CustomModel::default()
+            }],
+        )
+        .expect("refresh models");
+
+        let raw: Value = serde_json::from_str(
+            &fs::read_to_string(models_file(&home)).expect("read"),
+        )
+        .expect("json");
+        let entry = &raw["providers"]["gw"]["models"][0];
+        assert_eq!(entry["contextWindow"], 500_000);
+        assert_eq!(entry["maxTokens"], 128_000);
+        assert_eq!(entry["reasoning"], true);
+        // Every rung the gateway did not name is removed explicitly: pi treats a
+        // missing map key as supported, which would offer `minimal` again.
+        assert_eq!(entry["thinkingLevelMap"]["minimal"], Value::Null);
+        assert_eq!(entry["thinkingLevelMap"]["low"], "low");
+        assert_eq!(entry["thinkingLevelMap"]["xhigh"], "xhigh");
+        // What the catalog will then report: exactly the rungs the gateway
+        // named, plus `off`, in pi's order.
+        assert_eq!(
+            declared_thinking_levels(&merged_declaration(Some(entry), None)),
+            ["off", "low", "medium", "high", "xhigh", "max"]
+        );
+
+        let row = snapshot(&home)
+            .accounts
+            .into_iter()
+            .find(|account| account.id == "gw")
+            .expect("custom row");
+        let alpha = row
+            .model_limits
+            .iter()
+            .find(|limit| limit.id == "alpha")
+            .expect("alpha limits");
+        assert_eq!(alpha.context_window, Some(500_000));
+        assert_eq!(
+            alpha.thinking_levels,
+            ["off", "low", "medium", "high", "xhigh", "max"]
+        );
         let _ = fs::remove_dir_all(&home);
     }
 

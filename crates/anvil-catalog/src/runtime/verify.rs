@@ -50,12 +50,19 @@ pub struct ModelProbeReport {
     pub attempts: Vec<ModelProbeAttempt>,
 }
 
-/// The window and output budget one model's endpoint claims for it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+/// The window, output budget and reasoning ladder one model's endpoint claims.
+///
+/// `reasoning` is `None` when the gateway says nothing about it, which is not
+/// the same as "no reasoning": an empty `thinking_levels` with `None` keeps a
+/// stored ladder untouched, while an explicit `false` really means `off`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProbedLimits {
     pub context_window: Option<i64>,
     pub max_tokens: Option<i64>,
+    pub reasoning: Option<bool>,
+    /// Levels the gateway accepts, reduced to the rungs pi itself offers.
+    pub thinking_levels: Vec<String>,
 }
 
 /// Ask a provider which models it serves.
@@ -304,7 +311,19 @@ fn model_limits(body: &str) -> std::collections::BTreeMap<String, ProbedLimits> 
             &["max_completion_tokens", "max_output_tokens", "maxTokens"],
         )
         .or_else(|| number(nested, &["max_completion_tokens", "max_output_tokens"]));
-        if context_window.is_none() && max_tokens.is_none() {
+        let reasoning = item
+            .get("reasoning")
+            .and_then(serde_json::Value::as_bool)
+            .or_else(|| {
+                item.get("supports_reasoning")
+                    .and_then(serde_json::Value::as_bool)
+            });
+        let thinking_levels = reasoning_levels(item);
+        if context_window.is_none()
+            && max_tokens.is_none()
+            && reasoning.is_none()
+            && thinking_levels.is_empty()
+        {
             return;
         }
         out.insert(
@@ -312,6 +331,8 @@ fn model_limits(body: &str) -> std::collections::BTreeMap<String, ProbedLimits> 
             ProbedLimits {
                 context_window,
                 max_tokens,
+                reasoning,
+                thinking_levels,
             },
         );
     };
@@ -335,8 +356,50 @@ fn model_limits(body: &str) -> std::collections::BTreeMap<String, ProbedLimits> 
     out
 }
 
-fn model_ids(body: &str) -> Vec<String> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
+/// The reasoning rungs a gateway publishes, reduced to pi's own ladder.
+///
+/// Gateways spell this as `reasoning_levels: ["low", …]` or as
+/// `supported_reasoning_levels: [{ "effort": "low" }, …]`. Both are read, and
+/// anything pi cannot send (a gateway's `ultra` or `persistent`) is dropped
+/// instead of being written into `models.json` where pi would reject it.
+fn reasoning_levels(item: &serde_json::Value) -> Vec<String> {
+    let raw = [
+        item.get("reasoning_levels"),
+        item.get("supported_reasoning_levels"),
+        item.get("thinking_levels"),
+        item.get("thinkingLevels"),
+    ]
+    .into_iter()
+    .find_map(|item| item.and_then(serde_json::Value::as_array));
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    let mut seen: Vec<String> = Vec::new();
+    for entry in raw {
+        let name = entry
+            .as_str()
+            .or_else(|| {
+                entry
+                    .get("effort")
+                    .or_else(|| entry.get("level"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .map(str::trim)
+            .map(str::to_ascii_lowercase);
+        let Some(name) = name else { continue };
+        if name.is_empty() || seen.contains(&name) {
+            continue;
+        }
+        seen.push(name);
+    }
+    crate::model::PI_THINKING_LEVELS
+        .iter()
+        .filter(|level| seen.iter().any(|name| name == *level))
+        .map(|level| (*level).to_string())
+        .collect()
+}
+
+fn model_ids(body: &str) -> Vec<String> {    let Ok(value) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
         return Vec::new();
     };
     let mut out: Vec<String> = Vec::new();
@@ -727,6 +790,7 @@ mod tests {
             Some(&ProbedLimits {
                 context_window: Some(400_000),
                 max_tokens: Some(128_000),
+                ..ProbedLimits::default()
             })
         );
         assert_eq!(
@@ -734,6 +798,7 @@ mod tests {
             Some(&ProbedLimits {
                 context_window: Some(32_768),
                 max_tokens: None,
+                ..ProbedLimits::default()
             })
         );
 
@@ -751,6 +816,25 @@ mod tests {
         // Nothing published is nothing invented.
         assert!(model_limits(r#"{"data":[{"id":"gpt-4o"}]}"#).is_empty());
         assert!(model_limits("not json").is_empty());
+    }
+
+    /// A gateway that describes its reasoning is the case that made a resync
+    /// necessary: the old catalog kept no ladder, and the sync had nowhere to
+    /// put the new one.
+    #[test]
+    fn reads_the_reasoning_ladder_a_gateway_publishes() {
+        let body = r#"{"data":[{"id":"thinker","context_length":500000,"max_output_tokens":128000,"reasoning":true,"reasoning_levels":["low","medium","high","xhigh","max","ultra"]},{"id":"plain","context_length":32000,"reasoning":false},{"id":"objects","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]}]}"#;
+        let limits = model_limits(body);
+        let thinker = limits.get("thinker").expect("thinker");
+        assert_eq!(thinker.reasoning, Some(true));
+        // `ultra` is not a rung pi can send, so it must not reach models.json.
+        assert_eq!(
+            thinker.thinking_levels,
+            ["low", "medium", "high", "xhigh", "max"]
+        );
+        // An explicit false is a declaration; silence is not.
+        assert_eq!(limits.get("plain").expect("plain").reasoning, Some(false));
+        assert_eq!(limits.get("objects").expect("objects").thinking_levels, ["low", "high"]);
     }
 
     #[test]

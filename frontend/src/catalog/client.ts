@@ -587,9 +587,9 @@ export interface ProviderModelOption {
   /**
    * Reasoning levels the model's own catalogue entry supports, in pi's order.
    *
-   * Empty when the source does not say: a custom gateway is asked over HTTP and
-   * lists ids only, and borrowing pi's answer for the same id would offer a
-   * level that route rejects.
+   * Empty when the source does not say. A gateway that publishes its own ladder
+   * is used as-is after being reduced to pi's rungs; pi's answer for the same id
+   * is never borrowed, because that route need not accept the same levels.
    */
   thinkingLevels?: string[]
 }

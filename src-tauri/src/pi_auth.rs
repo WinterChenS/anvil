@@ -567,6 +567,31 @@ pub async fn pi_provider_models(
         })
         .await
         .map_err(|error| format!("model catalogue: the helper ended unexpectedly: {error}"))??;
+        // pi's catalogue is the default; a correction the reader saved in the
+        // limits editor (`modelOverrides`) is what pi actually runs. Applying it
+        // here is what makes a resync a refresh instead of a reset.
+        let snapshot = providers::snapshot(state.home());
+        let limits = snapshot
+            .accounts
+            .iter()
+            .find(|account| account.id == provider_id)
+            .map(|account| account.model_limits.as_slice())
+            .unwrap_or_default();
+        let models: Vec<ProviderModelOption> = models
+            .into_iter()
+            .map(|mut model| {
+                if let Some(limit) = limits.iter().find(|limit| limit.id == model.id)
+                    && (limit.overridden || !limit.thinking_levels.is_empty())
+                {
+                    model.context_window = limit.context_window.or(model.context_window);
+                    model.max_tokens = limit.max_tokens.or(model.max_tokens);
+                    if !limit.thinking_levels.is_empty() {
+                        model.thinking_levels = limit.thinking_levels.clone();
+                    }
+                }
+                model
+            })
+            .collect();
         return Ok(ProviderModelList {
             provider_id,
             source: "catalogue".to_string(),
@@ -619,8 +644,18 @@ pub async fn pi_provider_models(
             .models
             .into_iter()
             .map(|id| {
-                let advertised = report.limits.get(&id).copied().unwrap_or_default();
+                let advertised = report.limits.get(&id).cloned().unwrap_or_default();
                 let known = borrowed.as_ref().and_then(|index| index.get(&id));
+                // A gateway that publishes its ladder is authoritative for its
+                // own route, so a resync can finally carry the levels that were
+                // missing from the old catalog row. `false` is explicit and
+                // narrows to `off`; silence stays empty (unknown) so a resync
+                // does not erase a ladder the reader had configured.
+                let thinking_levels = if advertised.reasoning == Some(false) {
+                    vec!["off".to_string()]
+                } else {
+                    advertised.thinking_levels.clone()
+                };
                 ProviderModelOption {
                     context_window: advertised
                         .context_window
@@ -628,10 +663,10 @@ pub async fn pi_provider_models(
                     max_tokens: advertised
                         .max_tokens
                         .or_else(|| known.and_then(|row| row.max_tokens)),
-                    // Deliberately not borrowed the way the numbers above are:
-                    // pi's curated entry describes pi's own route, and a gateway
-                    // answering under the same id need not accept that ladder.
-                    thinking_levels: Vec::new(),
+                    // pi's curated ladder describes pi's own route, and a
+                    // gateway answering under the same id need not accept it;
+                    // only what the gateway itself advertises is used here.
+                    thinking_levels,
                     name: known
                         .map(|row| row.name.clone())
                         .unwrap_or_else(|| id.clone()),
@@ -691,6 +726,7 @@ pub async fn pi_provider_models_import(
             name: Some(model.name.clone()),
             context_window: model.context_window,
             max_tokens: model.max_tokens,
+            thinking_levels: model.thinking_levels.clone(),
         })
         .filter(|row| !row.id.is_empty())
         .collect();

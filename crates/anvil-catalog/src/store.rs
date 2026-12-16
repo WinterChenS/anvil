@@ -1438,9 +1438,9 @@ impl Store {
     /// only prunes what it reported itself.
     ///
     /// A row the reader added by hand keeps its origin, protocol and endpoint;
-    /// only the display name follows the catalogue. Everything else is switched
-    /// on, because picking a model in the sync dialog is the reader asking for
-    /// it in the picker.
+    /// only the display name follows the catalogue. Re-syncing an id that is
+    /// already in the catalog refreshes its window, budget and thinking ladder
+    /// without switching a model the reader disabled back on.
     pub fn import_models(
         &mut self,
         runtime_id: &str,
@@ -1464,7 +1464,9 @@ impl Store {
                         THEN models.protocol ELSE excluded.protocol END,
                     endpoint = CASE WHEN models.origin = 'custom'
                         THEN models.endpoint ELSE excluded.endpoint END,
-                    enabled = 1,
+                    -- A new id arrives switched on (the reader picked it). An
+                    -- existing one keeps its switch: a resync must not undo a
+                    -- model the reader deliberately disabled.
                     -- Same rule as the two above: a hand-added row is the user's
                     -- own declaration, so a catalogue must not overwrite it.
                     thinking_levels = CASE WHEN models.origin = 'custom'

@@ -779,16 +779,16 @@ function ProviderModelsDialog({
   // on its contents keeps the fetch to once per provider.
   const installedKey = installed.join('\u0000')
   useEffect(() => {
-    const known = new Set(installedKey ? installedKey.split('\u0000') : [])
     let alive = true
     void (async () => {
       try {
         const reply = await listProviderModels(account.id)
         if (!alive) return
         setList(reply)
-        // Everything not already in the catalog starts selected: the reader
-        // opened this dialog to add models, not to start from an empty list.
-        setPicked(reply.models.filter((model) => !known.has(model.id)).map((model) => model.id))
+        // Every row starts selected, including ids already in the catalogue:
+        // pressing sync again must refresh their window and thinking ladder,
+        // not be a no-op because they were added by an older build.
+        setPicked(reply.models.map((model) => model.id))
       } catch (cause) {
         if (alive) setError(cause instanceof Error ? cause.message : String(cause))
       }
@@ -806,8 +806,7 @@ function ProviderModelsDialog({
       model.id.toLowerCase().includes(needle) ||
       model.name.toLowerCase().includes(needle),
   )
-  const fresh = rows.filter((model) => !known.has(model.id))
-  const chosen = fresh.filter((model) => picked.includes(model.id))
+  const chosen = rows.filter((model) => picked.includes(model.id))
 
   const toggle = (id: string) => {
     setPicked((current) =>
@@ -880,8 +879,8 @@ function ProviderModelsDialog({
               <button
                 type="button"
                 className="cat-btn"
-                disabled={fresh.length === 0}
-                onClick={() => setPicked(fresh.map((model) => model.id))}
+                disabled={rows.length === 0}
+                onClick={() => setPicked(rows.map((model) => model.id))}
               >
                 {t('catalog.providers.syncAll')}
               </button>
@@ -906,8 +905,7 @@ function ProviderModelsDialog({
                     <label className={added ? 'is-added' : undefined} title={model.id}>
                       <input
                         type="checkbox"
-                        checked={added || picked.includes(model.id)}
-                        disabled={added}
+                        checked={picked.includes(model.id)}
                         onChange={() => toggle(model.id)}
                       />
                       <span className="cat-model-option">
