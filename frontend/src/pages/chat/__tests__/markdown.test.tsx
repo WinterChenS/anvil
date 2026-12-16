@@ -115,10 +115,25 @@ describe('markdown transcript', () => {
     expect(screen.getByText('C:\\a\\b\\report.html')).toBeInTheDocument()
   })
 
-  it('leaves a path inside inline code alone', () => {
-    renderMarkdown('运行 `npm run build` 与 `/Volumes/x/notes/a.md`', {
-      onOpenPath: () => undefined,
+  it('turns a path in inline code into a chip, while ordinary code stays code', async () => {
+    const onOpenPath = vi.fn()
+    renderMarkdown('运行 `npm run build`，结果在 `C:\\Users\\a\\notes\\report.html` 里。', {
+      onOpenPath,
     })
-    expect(screen.queryByTestId('chat-file-link')).toBeNull()
+    expect(screen.getByText('npm run build').tagName).toBe('CODE')
+    const chip = screen.getByTestId('chat-file-link')
+    expect(chip).toHaveTextContent('report.html')
+    expect(chip).toHaveAttribute('title', 'C:\\Users\\a\\notes\\report.html')
+    await userEvent.click(chip)
+    expect(onOpenPath).toHaveBeenCalledWith('C:\\Users\\a\\notes\\report.html')
+  })
+
+  it('keeps a backticked path with spaces intact and previews it', async () => {
+    const onOpenPath = vi.fn()
+    renderMarkdown('文件：`C:\\Program Files\\Anvil\\note.md`', { onOpenPath })
+    const chip = screen.getByTestId('chat-file-link')
+    expect(chip).toHaveAttribute('title', 'C:\\Program Files\\Anvil\\note.md')
+    await userEvent.click(chip)
+    expect(onOpenPath).toHaveBeenCalledWith('C:\\Program Files\\Anvil\\note.md')
   })
 })

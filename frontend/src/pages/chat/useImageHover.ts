@@ -37,7 +37,14 @@ export interface ImageHover {
   src: string
   left: number
   top: number
+  /** Which side of the anchor the popover grew on; keeps it inside the window. */
+  placement: 'above' | 'below'
 }
+
+/** The widest popover the CSS can draw, including its padding and border. */
+const PREVIEW_MAX_WIDTH = 280
+/** Room a popover needs above the anchor before it is placed below instead. */
+const PREVIEW_MAX_HEIGHT = 230
 
 /** Is this pointer position outside the chip, allowing for `EDGE_SLACK`? */
 function leftTheChip(chip: HTMLElement, event: PointerEvent): boolean {
@@ -71,11 +78,17 @@ export function useImageHoverPreview() {
     if (!target.path || target.kind !== 'file' || !IMAGE_FILE.test(target.name)) return
     chipRef.current = chip
     const rect = chip.getBoundingClientRect()
+    // A sent-message chip can sit near the top of the viewport, and a composer
+    // chip near the right edge. Placing the popover blindly above/left of the
+    // anchor hid it outside the window; flip/clamp so it is always visible.
+    const placement: ImageHover['placement'] = rect.top > PREVIEW_MAX_HEIGHT ? 'above' : 'below'
+    const maxLeft = Math.max(8, window.innerWidth - PREVIEW_MAX_WIDTH)
     const place = (src: string): ImageHover => ({
       id: target.id,
       src,
-      left: rect.left,
-      top: rect.top,
+      left: Math.max(8, Math.min(rect.left, maxLeft)),
+      top: placement === 'above' ? rect.top : rect.bottom,
+      placement,
     })
     const cached = cache.current.get(target.path)
     if (cached) {

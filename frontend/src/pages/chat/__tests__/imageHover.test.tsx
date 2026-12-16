@@ -70,6 +70,18 @@ describe('composer image hover', () => {
     expect(readImagePreview).toHaveBeenCalledTimes(1)
   })
 
+  it('flips below a chip near the top and clamps a chip near the right edge', async () => {
+    readImagePreview.mockResolvedValue('data:image/png;base64,AAA')
+    const { result } = renderHook(() => useImageHoverPreview())
+    const nearTop = document.createElement('span')
+    nearTop.getBoundingClientRect = () =>
+      ({ left: 900, top: 100, width: 80, height: 24, right: 980, bottom: 124, x: 900, y: 100, toJSON: () => ({}) }) as DOMRect
+    document.body.append(nearTop)
+    act(() => result.current.show(picture, nearTop))
+    await waitFor(() => expect(result.current.hover?.src).toBe('data:image/png;base64,AAA'))
+    expect(result.current.hover).toMatchObject({ placement: 'below', top: 124, left: 744 })
+  })
+
   it('ignores a hover that ended before the read did', async () => {
     let resolve: (src: string) => void = () => undefined
     readImagePreview.mockImplementation(

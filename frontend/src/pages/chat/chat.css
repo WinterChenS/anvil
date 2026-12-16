@@ -2764,13 +2764,20 @@ button.chat-badge:hover {
   position: fixed;
   z-index: 60;
   padding: var(--space-2);
-  transform: translateY(-100%) translateY(-8px);
   border: 1px solid var(--border-strong);
   border-radius: var(--r-sm);
   background: var(--surface);
   box-shadow: var(--shadow-md);
   /* A preview must never eat the pointer it followed. */
   pointer-events: none;
+}
+
+.chat-image-hover[data-placement='above'] {
+  transform: translateY(-100%) translateY(-8px);
+}
+
+.chat-image-hover[data-placement='below'] {
+  transform: translateY(8px);
 }
 
 .chat-image-hover img {

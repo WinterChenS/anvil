@@ -1,5 +1,12 @@
-import { describe, expect, it } from 'vitest'
-import { pastedImageFiles, pastedName } from '../paste'
+import { describe, expect, it, vi } from 'vitest'
+import { pastedImageFiles, pastedName, savePastedImages } from '../paste'
+
+const host = vi.hoisted(() => ({
+  savePastedImage: vi.fn(async (name: string, _dataUrl: string) => `/attachments/${name}`),
+}))
+vi.mock('../../../workspace/client', () => ({
+  savePastedImage: (name: string, dataUrl: string) => host.savePastedImage(name, dataUrl),
+}))
 
 /** One clipboard item, shaped as the webview reports it. */
 function item(type: string, kind = 'file', file: File | null = null) {
@@ -17,6 +24,23 @@ describe('pasted pictures', () => {
       item('application/pdf', 'file', new File([], 'report.pdf')),
     ])
     expect(files).toEqual([shot])
+  })
+
+  it('collapses one clipboard picture reported twice by the webview', () => {
+    const shot = new File([new Uint8Array([1, 2])], 'image.png', { type: 'image/png' })
+    const clone = new File([new Uint8Array([1, 2])], 'image.png', { type: 'image/png' })
+    // Same metadata or same File object: one paste is one attachment.
+    expect(pastedImageFiles([item('image/png', 'file', shot), item('image/png', 'file', shot)])).toEqual([shot])
+    expect(pastedImageFiles([item('image/png', 'file', shot), item('image/png', 'file', clone)])).toEqual([shot])
+  })
+
+  it('writes identical bytes once even when their names differ', async () => {
+    host.savePastedImage.mockClear()
+    const first = new File([new Uint8Array([1, 2, 3])], 'one.png', { type: 'image/png' })
+    const second = new File([new Uint8Array([1, 2, 3])], 'two.png', { type: 'image/png' })
+    const paths = await savePastedImages([first, second])
+    expect(paths).toHaveLength(1)
+    expect(host.savePastedImage).toHaveBeenCalledTimes(1)
   })
 
   it('names a clipboard picture after its type, not after every other paste', () => {

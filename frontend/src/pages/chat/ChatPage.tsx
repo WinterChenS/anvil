@@ -89,7 +89,7 @@ import { useWorkspace } from '../../workspace/WorkspaceProvider'
 import { copyText } from './copyText'
 import { pickWorkspace, pickWorkspaceFiles } from '../../workspace/client'
 import { useImageHoverPreview } from './useImageHover'
-import { pastedImageFiles, savePastedImages } from './paste'
+import { pasteSignature, pastedImageFiles, savePastedImages } from './paste'
 import ChatRail, { type RailTab } from './ChatRail'
 import { sampleChat, useChatSample, type ChatProse, type ChatTool, type SampleMessage } from './sampleData'
 import { useChatHistory } from '../../chat/ChatHistoryProvider'
@@ -4102,6 +4102,8 @@ function Composer({
   /** Where the caret must land after React rewrites the draft. */
   const caretTarget = useRef<number | null>(null)
   const imageHover = useImageHoverPreview()
+  /** Last paste event's files, so a duplicated paste event cannot add twice. */
+  const pasteGuardRef = useRef<{ key: string; at: number } | null>(null)
 
   // Sending clears the chips, and a chip that is gone never reports
   // `mouseleave`; without this the preview would stay on screen describing an
@@ -4468,12 +4470,21 @@ function Composer({
     if (files.length === 0) return
     // Only now is the paste ours: with no picture the field keeps the text.
     event.preventDefault()
+    const now = Date.now()
+    const signature = pasteSignature(files)
+    const last = pasteGuardRef.current
+    // Some macOS webviews dispatch the same clipboard paste twice. Ignore the
+    // echo of a paste we just handled; a deliberate second paste after the
+    // window still goes through.
+    if (last && last.key === signature && now - last.at < 400) return
+    pasteGuardRef.current = { key: signature, at: now }
     try {
       const paths = await savePastedImages(files)
       attachPicked(paths, 'file')
       onNotice(t('chat.notice.pastedImage', { count: paths.length }))
       textareaRef.current?.focus()
     } catch (cause) {
+      pasteGuardRef.current = null
       onNotice(cause instanceof Error ? cause.message : String(cause))
     }
   }
@@ -4867,6 +4878,7 @@ function Composer({
           <span
             className="chat-image-hover"
             style={{ left: `${imageHover.hover.left}px`, top: `${imageHover.hover.top}px` }}
+            data-placement={imageHover.hover.placement}
             data-testid="attachment-image-preview"
             aria-hidden="true"
           >
@@ -5160,6 +5172,7 @@ export function ContextChips({ meta }: { meta?: Record<string, unknown> }) {
         <span
           className="chat-image-hover"
           style={{ left: `${imageHover.hover.left}px`, top: `${imageHover.hover.top}px` }}
+          data-placement={imageHover.hover.placement}
           data-testid="attachment-image-preview"
           aria-hidden="true"
         >

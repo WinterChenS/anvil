@@ -1,4 +1,13 @@
-import { Children, isValidElement, useMemo, useRef, useState, type ReactNode } from 'react'
+import {
+  Children,
+  createContext,
+  isValidElement,
+  useContext,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { useI18n } from '../../i18n/LanguageProvider'
@@ -9,6 +18,28 @@ import { findFilePaths } from './fileLinks'
 
 /** Stable plugin list: a new array on each render re-parses the whole tree. */
 const REMARK_PLUGINS = [remarkGfm]
+
+/** Code inside a fenced block is code, never a file chip. */
+const InCodeBlock = createContext(false)
+
+/**
+ * A single inline-code path, or null when the span is ordinary code.
+ *
+ * A model often writes the file it produced in backticks: `` `C:\...\note.html` ``.
+ * That arrives from Markdown as a `<code>` element, not a text node, so the
+ * answer's path scanner never saw it. An inline span that is *only* an absolute
+ * file path is exactly the same thing as a bare path in prose; surrounding it in
+ * backticks should not make it dead text. Anything with other words or a command
+ * in it stays code. Fenced blocks are handled by the context above.
+ */
+function inlineCodePath(children: ReactNode): string | null {
+  const raw = textOf(children).trim()
+  if (!raw || /[\r\n]/.test(raw)) return null
+  const probe = `\`${raw}\``
+  const hits = findFilePaths(probe)
+  if (hits.length !== 1 || hits[0].start !== 0 || hits[0].end !== probe.length) return null
+  return hits[0].path
+}
 
 /**
  * `[n]` markers in an agent message become buttons that open the sources pane.
@@ -184,6 +215,11 @@ export function Markdown({
           </a>
         )
       },
+      code: ({ className, children }) => (
+        <InlineCode className={className} openPath={openPathRef} pathError={pathErrorRef}>
+          {children}
+        </InlineCode>
+      ),
       img: ({ src, alt }) => (
         <img src={typeof src === 'string' ? src : undefined} alt={alt ?? ''} loading="lazy" />
       ),
@@ -200,6 +236,30 @@ export function Markdown({
     <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={components}>
       {text}
     </ReactMarkdown>
+  )
+}
+
+/** One inline code span: a path becomes the same chip as a bare path. */
+function InlineCode({
+  className,
+  openPath,
+  pathError,
+  children,
+}: {
+  className?: string
+  openPath: { current: ((path: string) => void) | undefined }
+  pathError: { current: ((message: string) => void) | undefined }
+  children: ReactNode
+}) {
+  const inBlock = useContext(InCodeBlock)
+  const path = !inBlock && !className ? inlineCodePath(children) : null
+  if (!path) return <code className={className}>{children}</code>
+  return (
+    <FilePathLink
+      path={path}
+      onPreview={(target) => openPath.current?.(target)}
+      onError={(message) => pathError.current?.(message)}
+    />
   )
 }
 
@@ -228,7 +288,9 @@ function CodeBlock({ children }: { children: ReactNode }) {
           {copied ? t('chat.markdown.copied') : t('chat.markdown.copy')}
         </button>
       </div>
-      <pre>{children}</pre>
+      <pre>
+        <InCodeBlock.Provider value={true}>{children}</InCodeBlock.Provider>
+      </pre>
     </div>
   )
 }

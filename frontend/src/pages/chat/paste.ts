@@ -29,12 +29,32 @@ export interface ClipboardItemLike {
  */
 export function pastedImageFiles(items: ClipboardItemLike[]): File[] {
   const files: File[] = []
+  const seenFiles = new Set<File>()
+  const seenSignatures = new Set<string>()
   for (const item of items) {
     if (item.kind !== 'file' || !PASTED_IMAGE_TYPES.includes(item.type.toLowerCase())) continue
     const file = item.getAsFile()
-    if (file) files.push(file)
+    if (!file) continue
+    // WKWebView can report one clipboard picture as more than one file item
+    // (the same image under two pasteboard representations). The reader pasted
+    // once, so the composer must not turn it into two chips.
+    const signature = fileSignature(file)
+    if (seenFiles.has(file) || seenSignatures.has(signature)) continue
+    seenFiles.add(file)
+    seenSignatures.add(signature)
+    files.push(file)
   }
   return files
+}
+
+/** Identity of one clipboard file, used to collapse duplicate representations. */
+export function fileSignature(file: File): string {
+  return `${file.name}|${file.type}|${file.size}|${file.lastModified}`
+}
+
+/** A signature for one paste event's whole file list, for duplicate events. */
+export function pasteSignature(files: File[]): string {
+  return files.map(fileSignature).join('\n')
 }
 
 /**
@@ -75,8 +95,13 @@ export function readAsDataUrl(file: File): Promise<string> {
  */
 export async function savePastedImages(files: File[]): Promise<string[]> {
   const paths: string[] = []
+  const seenData = new Set<string>()
   for (const file of files) {
     const dataUrl = await readAsDataUrl(file)
+    // Two pasteboard items can carry the same bytes under different metadata;
+    // writing both would give the turn the same picture twice.
+    if (seenData.has(dataUrl)) continue
+    seenData.add(dataUrl)
     paths.push(await savePastedImage(pastedName(file), dataUrl))
   }
   return paths
