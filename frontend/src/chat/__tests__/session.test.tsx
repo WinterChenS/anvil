@@ -1050,6 +1050,22 @@ describe('the shell sidebar', () => {
     await waitFor(() => expect(screen.getByTestId('chat-project-trigger')).toBeInTheDocument())
   })
 
+  it('lets the chat header drag the window on macOS', async () => {
+    installHost()
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+    const page = await screen.findByTestId('chat-page')
+    // `deep` is Tauri's subtree drag region: the header background drags the
+    // window, while its links/buttons block it automatically.
+    expect(page.querySelector('.chat-header')).toHaveAttribute(
+      'data-tauri-drag-region',
+      'deep',
+    )
+  })
+
   it('opens a conversation from another page', async () => {
     const user = userEvent.setup()
     const host = installHost()

@@ -2430,7 +2430,7 @@ export default function ChatPage() {
       <span className="sr-only" id="route-marker" data-testid="page-marker">
         {ROUTES_BY_ID.get('chat')?.marker}
       </span>
-      <header className="chat-header">
+      <header className="chat-header" data-tauri-drag-region="deep">
         <Link className="chat-iconbtn chat-back" to="/" aria-label={t('chat.back')} title={t('chat.back')}>
           <Icon name="arrowLeft" size={16} />
         </Link>
