@@ -5,11 +5,11 @@
 # the packaging step stages them instead: the installer then ships them, and a
 # machine with no network still gets a working recorder on first launch.
 #
-#   scripts/stage-model.sh [path/to/ggml-small-q8_0.bin] [path/to/ggml-base-q5_1.bin]
+#   scripts/stage-model.sh [path/to/ggml-large-v3-turbo-q5_0.bin] [path/to/ggml-base-q5_1.bin]
 #
 # Lookup order per file is the argument, then ANVIL_WHISPER_MODEL, then the usual
 # download directories. Nothing is fetched from the network: a build script that
-# silently downloads 250 MiB is a build script that fails in an office.
+# silently downloads 550 MiB is a build script that fails in an office.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -51,5 +51,5 @@ stage() {
   echo "stage-model: $file $(stat -c '%s' "$target") bytes"
 }
 
-stage "ggml-small-q8_0.bin" "${1:-}"
+stage "ggml-large-v3-turbo-q5_0.bin" "${1:-}"
 stage "ggml-base-q5_1.bin" "${2:-}"

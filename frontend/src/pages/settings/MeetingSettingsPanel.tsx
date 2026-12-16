@@ -3,7 +3,7 @@
 // The recorder has three things worth setting, and they are the three that cost
 // something: what language it listens for, whether it keeps a core busy while
 // the meeting runs, and whether the floating control stays on screen. The model
-// is here for the same reason — it is 264 MB that has to be fetched once, and
+// is here for the same reason — it is 547 MB that has to be fetched once, and
 // until now nothing in the UI said so; the first time a user learned about it
 // was a failed transcription.
 //

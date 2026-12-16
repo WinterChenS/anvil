@@ -2,11 +2,12 @@
 //!
 //! The choices here are measured, not assumed (`docs/evidence/mt00-whisper-probe.md`):
 //!
-//! * **`small-q8_0`** on CPU. On the N100 reference machine f16 ran at 0.59×
-//!   real time, q8_0 at 0.92× with byte-identical text and 210 MiB less memory.
-//!   `q5_1` was *slower* than q8_0 (dequantisation path), so it is not offered.
-//! * **greedy**, not beam search: same text on the samples, 20 % faster and
-//!   120 MiB lighter.
+//! * **`large-v3-turbo-q5_0`** for the final pass. The model is larger than the
+//!   previous `small` build, but it resolved the homophones `small` could not
+//!   (a real chunk: `避兰` → `必然`) and is still practical for a whole-file
+//!   decode. The live pass keeps the fast `base-q5_1` weights.
+//! * **beam search** for the final pass; the live pass stays cheap because it
+//!   runs while the meeting is being recorded.
 //! * **Explicit language + simplified-Chinese prompt.** Left to itself the model
 //!   answers in Traditional characters (`第一項議題`) and auto-detection costs an
 //!   extra encode, which on this CPU is tens of seconds per meeting.
@@ -17,10 +18,9 @@
 //!   spans and running each one took 504 s because every call pays a fresh
 //!   encode.
 //!
-//! Model weights are not bundled: the installer is 252 MiB and the first release
-//! keeps the app download small. The user triggers the download, the URL and
-//! SHA-256 are compiled in, and a verified model keeps everything working
-//! offline.
+//! The final weights are bundled in the installer; the URL and SHA-256 are still
+//! compiled in for the downloadable/updatable copy. A verified model keeps
+//! everything working offline.
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -40,29 +40,27 @@ use super::{Error, Result};
 ///
 /// Adding a second model is a product decision, not a code change: the plan
 /// commits to a single verified multilingual model per release.
-pub const MODEL_ID: &str = "whisper-small-q8_0";
+pub const MODEL_ID: &str = "whisper-large-v3-turbo-q5_0";
 
 /// Pinned weight file. SHA-256 was measured on the downloaded artefact, not
 /// copied from a web page.
-pub const MODEL_SHA256: &str = "49c8fb02b65e6049d5fa6c04f81f53b867b5ec9540406812c643f177317f779f";
+pub const MODEL_SHA256: &str = "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2";
 /// Exact size in bytes; the download refuses to publish anything else.
-pub const MODEL_BYTES: u64 = 264_464_607;
+pub const MODEL_BYTES: u64 = 574_041_195;
 /// Fixed source. `resolve/main` is pinned by hash, so a changed upstream file
 /// fails verification instead of silently changing behaviour.
 pub const MODEL_URL: &str =
-    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q8_0.bin";
+    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin";
 /// File name inside the model directory.
-pub const MODEL_FILE: &str = "ggml-small-q8_0.bin";
+pub const MODEL_FILE: &str = "ggml-large-v3-turbo-q5_0.bin";
 /// Licence of the weights and of whisper.cpp.
 pub const MODEL_LICENSE: &str = "MIT (whisper.cpp); weights: OpenAI Whisper, MIT";
 
 /// The model the live pass runs on.
 ///
-/// A second model is a product decision and this is that decision: `small` is
-/// accurate and on a laptop it runs slower than realtime (measured here: 0.5×),
-/// which makes a live transcript a transcript of the past. `base-q5_1` is five
-/// times faster and its errors are the kind a person reads past — and the final
-/// whole-file pass still uses `small`, so nothing is lost where it matters.
+/// The final pass now uses the larger turbo model; this fast model is only for
+/// the rolling preview. Its errors are the kind a person reads past, and the
+/// final whole-file pass replaces them anyway.
 pub const LIVE_MODEL_ID: &str = "whisper-base-q5_1";
 pub const LIVE_MODEL_FILE: &str = "ggml-base-q5_1.bin";
 pub const LIVE_MODEL_BYTES: u64 = 59_707_625;
@@ -142,7 +140,7 @@ impl ModelStore {
             file: MODEL_FILE,
             bytes: MODEL_BYTES,
             sha: MODEL_SHA256,
-            label: "Whisper small",
+            label: "Whisper large turbo",
         }
     }
 
@@ -933,11 +931,12 @@ pub fn transcribe_with_model(
         ));
     }
 
-    // Speech first, then one decode per utterance — the reference
-    // implementation's shape, and the reason is in its own comment: handing
-    // whisper a long file lets `whisper.cpp` skip whole chunks on its timestamp
-    // heuristic, which silently deletes valid speech. A short chunk cannot be
-    // skipped that way, and its times are known without asking the decoder.
+    // Speech is the filter, not the decode unit. A short VAD span decoded in
+    // isolation loses the acoustic context that resolves homophones: the same
+    // 6.3 s utterance returned `避兰` alone and `必然` when the decoder could
+    // see its surrounding context. Whisper already walks the file in 30 s
+    // windows, so let it do that and use the VAD timestamps to remove lines
+    // invented over silence.
     let spans = match super::silero::spans(&samples) {
         Some(spans) => spans,
         None => {
@@ -965,59 +964,25 @@ pub fn transcribe_with_model(
         },
     )?;
 
-    // Continuous speech arrives as one span; a two-minute monologue would become
-    // one line with one timestamp. Cap the length so a transcript keeps its
-    // shape — the reference implementation bounds uninterrupted speech for the
-    // same reason.
-    const MAX_PIECE_MS: usize = 12_000;
-    let max_piece = MAX_PIECE_MS * (SAMPLE_RATE as usize) / 1000;
-    let spans: Vec<vad::Span> = spans
-        .iter()
-        .flat_map(|span| {
-            let length = span.end_sample.saturating_sub(span.start_sample);
-            let count = length.div_ceil(max_piece).max(1);
-            // Even pieces, not one long piece and a crumb: a 26.7 s utterance is
-            // three 8.9 s ones, so the last decode has as much context as the
-            // first and does not turn two words into a guess.
-            let step = length / count;
-            (0..count)
-                .map(|index| vad::Span {
-                    start_sample: span.start_sample + index * step,
-                    end_sample: if index + 1 == count {
-                        span.end_sample
-                    } else {
-                        span.start_sample + (index + 1) * step
-                    },
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-
-    let mut segments: Vec<Segment> = Vec::new();
     let mut on_progress = on_progress;
-    let total = spans.len();
-    for (index, span) in spans.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(Error::conflict(codes::CANCELED, "transcription cancelled"));
+    on_progress(0);
+    let mut segments = decode_file(&context, &samples, language, threads, &cancel)?;
+    // Whisper may return a whole-file span when the speech is short (the
+    // 15 s sample came back as 0..14960 even though speech is 1.2..7.4 s).
+    // Keep a line when it overlaps real speech, and trim its displayed range
+    // back to the speech it covers rather than showing a minute of silence.
+    segments.retain_mut(|segment| {
+        let (covered, first, last) = speech_overlap(segment.start_ms, segment.end_ms, &spans);
+        if covered < 200 {
+            return false;
         }
-        let from = span.start_sample.min(samples.len());
-        let to = span.end_sample.min(samples.len());
-        if to.saturating_sub(from) < (SAMPLE_RATE as usize) / 4 {
-            continue;
-        }
-        let text = decode_chunk(&context, &samples[from..to], language, threads)?;
-        let text = conform_script(text.trim());
-        if text.trim().is_empty() {
-            continue;
-        }
-        segments.push(Segment {
-            segment_id: format!("seg-{:05}", segments.len() + 1),
-            start_ms: (from as i64) * 1000 / i64::from(SAMPLE_RATE),
-            end_ms: (to as i64) * 1000 / i64::from(SAMPLE_RATE),
-            text,
-        });
-        on_progress(((index + 1) * 100 / total) as i32);
-    }
+        let start = segment.start_ms.max(first);
+        let end = segment.end_ms.min(last).max(start);
+        segment.start_ms = start;
+        segment.end_ms = end;
+        true
+    });
+    on_progress(100);
 
     let mut segments = collapse_loops(segments);
     segments.retain(|segment| {
@@ -1054,25 +1019,55 @@ pub fn transcribe_with_model(
     Ok((segments, audio_ms))
 }
 
-/// Decode one utterance and return its text.
+/// How much of a decoded segment lies on speech, and its speech bounds.
 ///
-/// Every parameter here answers a failure seen in a real transcript, and the set
-/// is the reference implementation's:
+/// Whisper can invent a line over a quiet stretch, and can also wrap a short
+/// sentence in a much longer segment of silence. A line needs at least 200 ms
+/// of real speech to count; its bounds are then trimmed to the VAD spans it
+/// overlaps so the page does not show a minute of silence as the timestamp.
+fn speech_overlap(start_ms: i64, end_ms: i64, spans: &[vad::Span]) -> (i64, i64, i64) {
+    if end_ms <= start_ms {
+        return (0, start_ms, end_ms);
+    }
+    let mut covered = 0_i64;
+    let mut first = i64::MAX;
+    let mut last = i64::MIN;
+    for span in spans {
+        let span_start = (span.start_sample as i64) * 1000 / i64::from(SAMPLE_RATE);
+        let span_end = (span.end_sample as i64) * 1000 / i64::from(SAMPLE_RATE);
+        let lo = start_ms.max(span_start);
+        let hi = end_ms.min(span_end);
+        if hi > lo {
+            covered += hi - lo;
+            first = first.min(span_start);
+            last = last.max(span_end);
+        }
+    }
+    if covered == 0 {
+        (0, start_ms, end_ms)
+    } else {
+        (covered, first.max(start_ms), last.min(end_ms))
+    }
+}
+
+/// Decode the whole recording and return the decoder's own sentence spans.
 ///
-/// * `no_timestamps` — without it `whisper.cpp` drops a whole chunk when it sees
-///   a single timestamp at the end, which loses complete sentences;
-/// * a temperature ladder — the first pass is greedy, the retries let a repeated
-///   or low-confidence decode escape;
-/// * `no_speech_thold` 0.55, `entropy_thold` 2.4, `logprob_thold` -1.0 — the
-///   thresholds that keep quiet speech and refuse silence;
-/// * beam search — the quality path; the live pass stays greedy because it runs
-///   against the clock.
-fn decode_chunk(
+/// The decisive setting is `no_timestamps(false)`: with timestamps Whisper
+/// marks where each sentence actually sits, so the VAD can filter hallucinated
+/// trailing lines without cutting the recording into context-free pieces.
+/// `no_context(true)` keeps the decoder from carrying text across the whole
+/// meeting; the audio of each 30 s window is context enough.
+///
+/// Every other parameter is the previous final-pass quality path: beam search,
+/// a temperature ladder, and thresholds that keep quiet speech while refusing
+/// silence.
+fn decode_file(
     context: &WhisperContext,
     samples: &[f32],
     language: &str,
     threads: i32,
-) -> Result<String> {
+    cancel: &Arc<AtomicBool>,
+) -> Result<Vec<Segment>> {
     let mut state = context.create_state().map_err(|error| {
         Error::conflict(
             codes::MODEL_INVALID,
@@ -1096,8 +1091,6 @@ fn decode_chunk(
     params.set_print_timestamps(false);
     params.set_suppress_blank(true);
     params.set_suppress_non_speech_tokens(true);
-    params.set_no_timestamps(true);
-    params.set_token_timestamps(true);
     params.set_max_initial_ts(1.0);
     params.set_entropy_thold(2.4);
     params.set_logprob_thold(-1.0);
@@ -1106,7 +1099,6 @@ fn decode_chunk(
     params.set_single_segment(false);
     params.set_temperature(0.0);
     params.set_temperature_inc(0.2);
-    // Each chunk is its own utterance: nothing to carry over.
     params.set_no_context(true);
     match language {
         "zh" => {
@@ -1116,24 +1108,49 @@ fn decode_chunk(
         "en" => params.set_language(Some("en")),
         _ => params.set_language(None),
     }
+    // Cancellation has to reach whisper's window loop, not only the gaps
+    // between VAD spans: one decode now covers the whole file.
+    let flag = AbortFlag(Arc::clone(cancel));
+    unsafe {
+        params.set_abort_callback(Some(abort_trampoline));
+        params.set_abort_callback_user_data(&flag as *const AbortFlag as *mut std::ffi::c_void);
+    }
 
-    state.full(params, samples).map_err(|error| {
-        Error::conflict(
+    if let Err(error) = state.full(params, samples) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::conflict(codes::CANCELED, "transcription cancelled"));
+        }
+        return Err(Error::conflict(
             codes::INVALID_AUDIO,
             format!("Whisper failed on this audio: {error}"),
-        )
-    })?;
+        ));
+    }
 
     let count = state.full_n_segments().map_err(|error| {
         Error::conflict(codes::INVALID_AUDIO, format!("segment count: {error}"))
     })?;
-    let mut text = String::new();
+    let audio_ms = (samples.len() as i64) * 1000 / i64::from(SAMPLE_RATE);
+    let mut segments = Vec::with_capacity(count as usize);
     for index in 0..count {
-        if let Ok(part) = state.full_get_segment_text(index) {
-            text.push_str(part.trim());
+        let text = state
+            .full_get_segment_text(index)
+            .map_err(|error| {
+                Error::conflict(codes::INVALID_AUDIO, format!("segment {index}: {error}"))
+            })?;
+        let text = conform_script(text.trim());
+        if text.trim().is_empty() {
+            continue;
         }
+        let start = state.full_get_segment_t0(index).unwrap_or(0) * 10;
+        let end = state.full_get_segment_t1(index).unwrap_or(0) * 10;
+        segments.push(Segment {
+            segment_id: format!("seg-{:05}", segments.len() + 1),
+            start_ms: start.clamp(0, audio_ms),
+            end_ms: end.clamp(0, audio_ms).max(start.clamp(0, audio_ms)),
+            text,
+        });
     }
-    Ok(text)
+    Ok(segments)
 }
 
 /// Log how loud each channel of a stereo recording was.
@@ -1181,23 +1198,6 @@ fn clamp_span(start_ms: i64, end_ms: i64, audio_ms: i64) -> (i64, i64) {
     (start.min(end), end)
 }
 
-fn covered_by_speech(start: i64, end: i64, spans: &[vad::Span], _audio_ms: i64) -> bool {
-    if end <= start {
-        return false;
-    }
-    let mut covered = 0i64;
-    for span in spans {
-        let span_start = span.start_sample as i64 * 1000 / i64::from(SAMPLE_RATE);
-        let span_end = span.end_sample as i64 * 1000 / i64::from(SAMPLE_RATE);
-        let lo = start.max(span_start);
-        let hi = end.min(span_end);
-        if hi > lo {
-            covered += hi - lo;
-        }
-    }
-    covered * 2 >= end - start
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1211,6 +1211,12 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).expect("temp root");
         root
+    }
+
+    /// A file of `bytes` length without allocating the model's 547 MiB.
+    fn write_sized(path: &Path, bytes: u64) {
+        let file = File::create(path).expect("create");
+        file.set_len(bytes).expect("set length");
     }
 
     fn write_wav(path: &Path, channels: u16, rate: u32, samples: &[i16]) {
@@ -1336,6 +1342,23 @@ mod tests {
     }
 
     #[test]
+    fn a_line_over_silence_is_not_speech() {
+        let spans = [
+            vad::Span { start_sample: 16_000, end_sample: 32_000 },
+            vad::Span { start_sample: 48_000, end_sample: 64_000 },
+        ];
+        // A whole-file segment wrapping a short sentence keeps the speech
+        // overlap and trims its bounds back to the speech.
+        let (covered, first, last) = speech_overlap(0, 15_000, &spans);
+        assert!(covered >= 200);
+        assert_eq!((first, last), (1_000, 4_000));
+        // A hallucination entirely after the speech does not.
+        assert_eq!(speech_overlap(9_000, 12_000, &spans).0, 0);
+        // Less than a syllable of overlap is not a line worth keeping.
+        assert!(speech_overlap(3_950, 7_000, &spans).0 < 200);
+    }
+
+    #[test]
     fn clamp_span_fits_a_segment_to_the_audio_timeline() {
         // Nothing exists before zero.
         assert_eq!(clamp_span(-500, -100, 10_000), (0, 0));
@@ -1379,7 +1402,7 @@ mod tests {
 
         // A file of the pinned size counts as installed; the hash is checked
         // separately by `verify` before a job starts.
-        std::fs::write(store.path(), vec![0u8; MODEL_BYTES as usize]).expect("published");
+        write_sized(&store.path(), MODEL_BYTES);
         assert!(store.status().installed);
     }
 
@@ -1388,7 +1411,7 @@ mod tests {
         let root = temp_root("bundled");
         let shipped = root.join("install").join(MODEL_FILE);
         std::fs::create_dir_all(shipped.parent().expect("parent")).expect("install dir");
-        std::fs::write(&shipped, vec![0u8; MODEL_BYTES as usize]).expect("shipped weights");
+        write_sized(&shipped, MODEL_BYTES);
 
         let store = ModelStore::with_bundled(&root, Some(shipped.clone()));
         let status = store.status();
@@ -1402,7 +1425,7 @@ mod tests {
         // without the user reinstalling.
         std::fs::create_dir_all(store.dir()).expect("dir");
         let downloaded = store.path();
-        std::fs::write(&downloaded, vec![0u8; MODEL_BYTES as usize]).expect("downloaded");
+        write_sized(&downloaded, MODEL_BYTES);
         assert_eq!(store.resolved().as_deref(), Some(downloaded.as_path()));
         assert!(!store.status().bundled);
         std::fs::remove_dir_all(&root).ok();

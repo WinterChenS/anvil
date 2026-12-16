@@ -99,12 +99,12 @@ function installHost(
           return { lines: options.liveLines ?? [], coveredMs: 0 }
         case 'meeting_model_status':
           return {
-            id: 'whisper-small-q8_0',
-            file: 'ggml-small-q8_0.bin',
-            label: 'Whisper small',
+            id: 'whisper-large-v3-turbo-q5_0',
+            file: 'ggml-large-v3-turbo-q5_0.bin',
+            label: 'Whisper large turbo',
             license: 'MIT',
-            bytes: 264_464_607,
-            bytesOnDisk: 264_464_607,
+            bytes: 574_041_195,
+            bytesOnDisk: 574_041_195,
             installed: true,
             downloading: false,
             error: null,

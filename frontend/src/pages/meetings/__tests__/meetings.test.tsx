@@ -105,7 +105,7 @@ describe('meeting formatting', () => {
     expect(formatBytes(252 * 1024)).toBe('252 KB')
     expect(formatBytes(9 * 1024)).toBe('9.0 KB')
     // Above ten, whole numbers: a download size does not need decimals.
-    expect(formatBytes(264_464_607)).toBe('252 MB')
+    expect(formatBytes(574_041_195)).toBe('547 MB')
   })
 
   it('writes a timestamp without a locale library', () => {

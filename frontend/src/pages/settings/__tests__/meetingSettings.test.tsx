@@ -1,6 +1,6 @@
 // 设置 → 会议. The pane exists to make three costs visible: the language the
 // recorder listens for, the core the rolling preview holds while a meeting runs,
-// and the 264 MB model that has to be fetched once. Each test below drives one of
+// and the 547 MB model that has to be fetched once. Each test below drives one of
 // them against a host and checks what was asked for and what the user sees.
 
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
@@ -28,12 +28,12 @@ function installHost(
 ): Call[] {
   const calls: Call[] = []
   const model = () => ({
-    id: 'whisper-small-q8_0',
-    file: 'ggml-small-q8_0.bin',
-    label: 'Whisper small',
+    id: 'whisper-large-v3-turbo-q5_0',
+    file: 'ggml-large-v3-turbo-q5_0.bin',
+    label: 'Whisper large turbo',
     license: 'MIT',
-    bytes: 264_464_607,
-    bytesOnDisk: options.bytesOnDisk ?? (options.installed ? 264_464_607 : 0),
+    bytes: 574_041_195,
+    bytesOnDisk: options.bytesOnDisk ?? (options.installed ? 574_041_195 : 0),
     installed: options.installed ?? true,
     downloading: options.downloading ?? false,
     bundled: options.bundled ?? false,
@@ -122,8 +122,8 @@ describe('the meeting settings pane', () => {
     const calls = installHost({ installed: false })
     renderAt('/settings#meeting')
 
-    await screen.findByText('Whisper small')
-    expect(screen.getByText(/252 MB · MIT/)).toBeInTheDocument()
+    await screen.findByText('Whisper large turbo')
+    expect(screen.getByText(/547 MB · MIT/)).toBeInTheDocument()
 
     const install = await screen.findByRole('button', { name: /下载模型/ })
     await userEvent.click(install)
@@ -134,10 +134,10 @@ describe('the meeting settings pane', () => {
   })
 
   it('shows how far a download has got instead of a spinner', async () => {
-    installHost({ installed: false, downloading: true, bytesOnDisk: 132_232_303 })
+    installHost({ installed: false, downloading: true, bytesOnDisk: 287_020_598 })
     renderAt('/settings#meeting')
 
-    await screen.findByText(/正在下载 126 MB \/ 252 MB/)
+    await screen.findByText(/正在下载 274 MB \/ 547 MB/)
     expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '50')
     expect(screen.getByRole('button', { name: /取消下载/ })).toBeInTheDocument()
   })
@@ -168,10 +168,10 @@ describe('the meeting settings pane', () => {
     expect(within(card).getAllByText('已就绪')).toHaveLength(1)
     // The title is the field's value and nothing else; the line under it is
     // where the source, the licence and the cost are explained.
-    expect(card.querySelector('.msg-row-title')?.textContent).toBe('Whisper small')
+    expect(card.querySelector('.msg-row-title')?.textContent).toBe('Whisper large turbo')
     const sub = card.querySelector('.msg-row-sub')?.textContent ?? ''
     expect(sub).toContain('随安装包提供')
-    expect(sub).toContain('252 MB')
+    expect(sub).toContain('547 MB')
     expect(sub).toContain('MIT')
   })
 })
