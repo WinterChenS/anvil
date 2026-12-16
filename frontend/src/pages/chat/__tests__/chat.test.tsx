@@ -385,3 +385,17 @@ describe('chat responsive contract', () => {
     expect(css).toContain('overflow-x: hidden')
   })
 })
+
+describe('desktop scroll containment', () => {
+  it('locks the app window and keeps chat scrolling inside the transcript', () => {
+    const base = readFileSync(resolve(process.cwd(), 'src/design/base.css'), 'utf8')
+    expect(base).toMatch(/html,\s*body,\s*#root\s*\{[^}]*overflow:\s*hidden/s)
+    expect(base).toMatch(/html,\s*body,\s*#root\s*\{[^}]*overscroll-behavior:\s*none/s)
+    const shell = readFileSync(resolve(process.cwd(), 'src/shell/shell.css'), 'utf8')
+    expect(shell).toMatch(/\.page\.page-chat\s*\{[^}]*overflow:\s*hidden/s)
+    const chat = readFileSync(resolve(process.cwd(), 'src/pages/chat/chat.css'), 'utf8')
+    const thread = /\.chat-thread\s*\{[^}]*\}/.exec(chat)?.[0] ?? ''
+    expect(thread).toMatch(/overflow-y:\s*auto/)
+    expect(thread).toMatch(/overscroll-behavior:\s*contain/)
+  })
+})

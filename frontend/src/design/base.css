@@ -36,6 +36,11 @@ body,
 #root {
   height: 100%;
   margin: 0;
+  /* This is a desktop client, not a web document: the window itself never
+     scrolls. Only an explicit inner scroller (the transcript, a list, a page)
+     moves, and a wheel that reaches its edge must not rubber-band the shell. */
+  overflow: hidden;
+  overscroll-behavior: none;
 }
 
 body {

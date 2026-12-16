@@ -8,6 +8,7 @@
   /* Chrome colour behind the columns; the sidebar and the page cover it. */
   background: var(--surface-2);
   overflow: hidden;
+  overscroll-behavior: none;
 }
 
 /* ---------- window chrome (macOS overlay, Linux borderless) ---------- */
@@ -493,7 +494,16 @@ html[data-window-chrome="linux"] .main[data-route="chat"] {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   outline: none;
+}
+
+/* The conversation owns its own transcript scroller; the route column must
+   never scroll as a whole. A later equal-specificity `.page` rule used to
+   re-enable `overflow-y: auto` on chat, which armed page-level scrolling. */
+.page.page-chat {
+  overflow: hidden;
+  overscroll-behavior: none;
 }
 
 .page:focus-visible {

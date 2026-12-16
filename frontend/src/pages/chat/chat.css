@@ -346,6 +346,9 @@ button.chat-badge:hover {
   min-height: 0;
   overflow-x: hidden;
   overflow-y: auto;
+  /* A wheel at the top or bottom of the transcript stays inside the
+     transcript; it must never chain out to the app shell. */
+  overscroll-behavior: contain;
   /* The bottom pad is the last line's breathing room: at the old 16px the
      final card sat flush against the composer and looked clipped even when the
      scroller was already at its end. */
@@ -3526,6 +3529,7 @@ body.is-resizing-rail * {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .chat-rail-empty {

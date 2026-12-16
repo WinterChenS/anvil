@@ -301,27 +301,21 @@ describe('the right pane keeps the reading position', () => {
   })
 })
 
-describe('switching conversations remembers the place', () => {
-  it('returns to the same message and offset when the reader comes back', async () => {
+describe('switching conversations lands on the newest message', () => {
+  it('ignores the old reading position when a history row is opened again', async () => {
     await openConversation('s-a')
     const thread = threadOf()!
     layout.scrollTop = 900
     thread.scrollTop = 900
-    // A real scroll event is what arms the save (debounced, then measured).
     fireEvent.scroll(thread)
     await new Promise((resolve) => window.setTimeout(resolve, 200))
 
     fireEvent.click(screen.getByText('会话乙'))
     await waitFor(() => expect(document.querySelector('[data-anchor^="s-b:"]')).not.toBeNull())
+    await waitFor(() => expect(layout.scrollTop).toBe(1600))
 
-    expect(captureAnchor(thread)?.id ?? '').not.toMatch(/^s-a:/)
     fireEvent.click(screen.getByText('会话甲'))
     await waitFor(() => expect(document.querySelector('[data-anchor^="s-a:m1"]')).not.toBeNull())
-
-    await waitFor(() => {
-      const anchor = captureAnchor(thread)
-      expect(anchor?.id).toBe('s-a:m3')
-      expect(anchor?.offset).toBeCloseTo(100, 0)
-    })
+    await waitFor(() => expect(layout.scrollTop).toBe(1600))
   })
 })

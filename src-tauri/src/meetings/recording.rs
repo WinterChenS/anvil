@@ -265,6 +265,19 @@ impl Recorder {
         Ok(())
     }
 
+    /// Stop and drop the audio capture streams without sealing the file yet.
+    ///
+    /// The service calls this before waiting on the rolling preview pass. That
+    /// pass may still be finishing its last whisper window; holding the
+    /// microphone until it returns leaves the OS recording indicator on after
+    /// the user has already ended the meeting. Calling it again is a no-op.
+    pub fn release_captures(&mut self) {
+        for capture in &mut self.captures {
+            capture.stop();
+        }
+        self.captures.clear();
+    }
+
     /// Stop both streams, seal the file and publish it.
     ///
     /// Order matters: the streams stop first (no new samples), then the writer
@@ -276,10 +289,7 @@ impl Recorder {
             live.state = STATE_FINALIZING.to_string();
             live.revision += 1;
         }
-        for capture in &mut self.captures {
-            capture.stop();
-        }
-        self.captures.clear();
+        self.release_captures();
         let _ = self.control.send(Control::Stop);
         if let Some(writer) = self.writer.take() {
             match writer.join() {
@@ -307,9 +317,7 @@ impl Drop for Recorder {
     fn drop(&mut self) {
         // A recorder dropped without `stop` (a panic, an early return) must not
         // leave a stream open or a writer thread running.
-        for capture in &mut self.captures {
-            capture.stop();
-        }
+        self.release_captures();
         let _ = self.control.send(Control::Stop);
         if let Some(writer) = self.writer.take() {
             let _ = writer.join();

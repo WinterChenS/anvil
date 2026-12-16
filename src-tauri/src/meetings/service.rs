@@ -1453,7 +1453,7 @@ impl MeetingService {
 
     fn stop_inner(&self, recording_id: &str, queue: bool) -> Result<Meeting> {
         let mut inner = self.lock()?;
-        let recorder = match inner.recorder.take() {
+        let mut recorder = match inner.recorder.take() {
             Some(recorder) => recorder,
             None => {
                 return Err(Error::conflict(
@@ -1471,6 +1471,10 @@ impl MeetingService {
             ));
         }
         let meeting_id = recorder.meeting_id().to_string();
+        // Release the microphone/system streams first: the user has ended the
+        // meeting, so the OS capture indicator must go out now, not after the
+        // rolling pass finishes its current whisper window.
+        recorder.release_captures();
         // Stop the rolling pass and wait for the engine: whisper-rs refuses two
         // concurrent jobs, and the final transcription is queued in a moment.
         if let Some(pass) = inner.live.take() {

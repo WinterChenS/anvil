@@ -1175,37 +1175,7 @@ export default function ChatPage() {
     railAnchorRef.current = captureAnchor(threadRef.current)
     setRailOpenState(next)
   }, [])
-  /**
-   * Where each conversation was left. An id plus an offset survives a window
-   * resize, a reopened pane and a trip to another conversation; a scrollTop
-   * does not.
-   */
-  const scrollMemory = useRef(new Map<string, { anchor: ScrollAnchor; follow: boolean }>())
-  const scrollSaveTimer = useRef<number | null>(null)
-  const saveScrollPosition = useCallback(() => {
-    if (sample) return
-    const node = threadRef.current
-    const sessionId = live.current?.session.id
-    if (!node || !sessionId) return
-    const anchor = captureAnchor(node)
-    if (!anchor) return
-    scrollMemory.current.set(sessionId, { anchor, follow: isNearBottom(node) })
-  }, [sample, live.current?.session.id])
-  const scheduleScrollSave = useCallback(() => {
-    if (scrollSaveTimer.current !== null) window.clearTimeout(scrollSaveTimer.current)
-    // Measuring on every scroll event would read a rect per row at pointer
-    // rate; one save after the reader stops is enough to remember the place.
-    scrollSaveTimer.current = window.setTimeout(() => {
-      scrollSaveTimer.current = null
-      saveScrollPosition()
-    }, 120)
-  }, [saveScrollPosition])
-  useEffect(
-    () => () => {
-      if (scrollSaveTimer.current !== null) window.clearTimeout(scrollSaveTimer.current)
-    },
-    [],
-  )
+
   // The bubble that was just sent, for the one-shot rise animation. State, not
   // a class toggled behind React's back: the next render would drop that class
   // halfway through the animation.
@@ -1733,16 +1703,15 @@ export default function ChatPage() {
   // the effect below commits it once the transcript in hand belongs to that id.
   const placedIdRef = useRef<string | null>(null)
   useLayoutEffect(() => {
+    // A fresh selection — including selecting the already-open conversation
+    // from the history list — lands on the newest message again.
     placedIdRef.current = null
-  }, [currentId])
+  }, [currentId, live.epoch])
 
   useLayoutEffect(() => {
     const node = threadRef.current
     if (!node || sample || !currentId) return
     if (placedIdRef.current === currentId) return
-    // Wait until the detail on screen is this session's; measuring the previous
-    // thread's height would place the scroll in the wrong column.
-    if (live.current?.session.id !== currentId) return
     placedIdRef.current = currentId
     liftToken.current += 1
     skipFollowRef.current = true
@@ -1750,29 +1719,28 @@ export default function ChatPage() {
     // send counts as new (otherwise the first send would look like "first
     // render" and skip the pin-to-top entirely).
     lastUserIdRef.current = lastUserKey
-    // A conversation the reader had scrolled up in comes back where they left
-    // it. Someone who was at the bottom is still following, so the default
-    // "land on the newest message" is the right place for them.
-    const saved = scrollMemory.current.get(currentId)
-    const savedAnchor = saved && !saved.follow ? saved.anchor : null
-    const restored = savedAnchor ? restoreAnchor(node, savedAnchor) : false
-    followRef.current = restored ? false : true
+    // Opening a history conversation always lands on its newest message. A
+    // remembered reading position used to win here, which left recent history
+    // users above the answer they opened the row to read.
+    followRef.current = true
     const bottom = bottomOffset(node)
-    expectedScrollRef.current = restored ? node.scrollTop : bottom
-    if (!restored) node.scrollTop = bottom
+    expectedScrollRef.current = bottom
+    node.scrollTop = bottom
+    setScrollAway(false)
     // Images, code blocks and fonts can still grow the column after this frame;
-    // one more pass lands on the real tail (or the same reading line) instead
-    // of a short first guess.
-    requestAnimationFrame(() => {
-      if (placedIdRef.current !== currentId) return
+    // a couple of follow-up passes land on the real tail instead of a short
+    // first guess. They stop if the reader takes the wheel or switches away.
+    const settle = () => {
+      if (placedIdRef.current !== currentId || !followRef.current) return
       const again = threadRef.current
       if (!again) return
-      if (savedAnchor) {
-        if (restoreAnchor(again, savedAnchor)) expectedScrollRef.current = again.scrollTop
-      } else {
-        again.scrollTop = bottomOffset(again)
-      }
-    })
+      const next = bottomOffset(again)
+      expectedScrollRef.current = next
+      again.scrollTop = next
+      setScrollAway(false)
+    }
+    requestAnimationFrame(settle)
+    window.setTimeout(settle, 180)
   })
 
   // The rail changes the transcript's width in one frame; put the row the
@@ -1790,9 +1758,8 @@ export default function ChatPage() {
       const again = threadRef.current
       if (!again) return
       if (restoreAnchor(again, anchor)) expectedScrollRef.current = again.scrollTop
-      saveScrollPosition()
     })
-  }, [railOpen, sample, saveScrollPosition])
+  }, [railOpen, sample])
 
   // A new turn re-arms the follow, even if the last one ended while the reader
   // was reading an earlier message.
@@ -1948,10 +1915,6 @@ export default function ChatPage() {
 
   const onThreadScroll = () => {
     const node = threadRef.current
-    // Remembering the place is independent of who owns the follow: the reader
-    // can scroll while a turn runs or after it ended, and both are positions
-    // to come back to.
-    scheduleScrollSave()
     if (node) setScrollAway(!isNearBottom(node))
     if (!node || !live.running) return
     if (Date.now() < ignoreScrollUntilRef.current) return
@@ -2251,7 +2214,9 @@ export default function ChatPage() {
       ...previous,
       { id: `q-${Date.now()}-${previous.length}`, text: prompt, refs: context },
     ])
-    showNotice(t(compactingContext ? 'chat.queue.queuedCompact' : 'chat.queue.queued'))
+    // A compaction queue is silent: the message stays above the field, and
+    // the transcript's compaction card already says what is happening.
+    if (!compactingContext) showNotice(t('chat.queue.queued'))
   }
 
   const steerQueued = (id: string) => {

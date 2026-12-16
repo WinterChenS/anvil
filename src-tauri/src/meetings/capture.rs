@@ -165,6 +165,10 @@ pub fn start(
                     while !thread_stop.load(Ordering::SeqCst) {
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }
+                    // Stop the audio unit explicitly before dropping it. The
+                    // drop below also disposes it, but pausing first tells the
+                    // OS immediately that this app is no longer recording.
+                    let _ = stream.pause();
                     drop(stream);
                 }
                 Err(error) => {
