@@ -799,19 +799,34 @@ description = "Allows changing the transcription language; `system` follows the 
 commands.allow = ["meeting_set_language"]
 
 [[permission]]
+identifier = "allow-meeting-models"
+description = "Allows reading the local Whisper model catalogue, including download and selection state."
+commands.allow = ["meeting_models"]
+
+[[permission]]
 identifier = "allow-meeting-model-status"
-description = "Allows reading whether the pinned Whisper model is installed and how far a download got."
+description = "Allows reading the selected final Whisper model's state."
 commands.allow = ["meeting_model_status"]
 
 [[permission]]
 identifier = "allow-meeting-model-install"
-description = "Allows starting the pinned model download; the URL and SHA-256 are not page-controlled."
+description = "Allows downloading one catalogue model; URLs, mirrors and SHA-256 come from the host, never the page."
 commands.allow = ["meeting_model_install"]
 
 [[permission]]
 identifier = "allow-meeting-model-cancel"
 description = "Allows stopping a model download, keeping its partial file for a later resume."
 commands.allow = ["meeting_model_cancel"]
+
+[[permission]]
+identifier = "allow-meeting-model-select"
+description = "Allows choosing an installed model for final transcription or the live preview."
+commands.allow = ["meeting_model_select"]
+
+[[permission]]
+identifier = "allow-meeting-model-delete"
+description = "Allows deleting a downloaded model file and its partial download."
+commands.allow = ["meeting_model_delete"]
 
 [[permission]]
 identifier = "allow-meeting-transcribe"

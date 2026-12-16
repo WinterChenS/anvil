@@ -170,3 +170,42 @@
 .msg-note.is-error {
   color: var(--danger);
 }
+
+/* Model manager: one card with two selectors and a row per catalogue entry. */
+.msg-model-list {
+  margin-top: var(--space-4);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.msg-model-item {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3) var(--space-5);
+  padding: var(--space-4) 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.msg-model-item:first-child {
+  border-top: 0;
+}
+
+.msg-model-item .msg-row-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.msg-model-item .msg-row-control {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.msg-model-item .msg-note {
+  margin-top: var(--space-2);
+}
+
+.msg-model-item .msg-progress {
+  max-width: 340px;
+}

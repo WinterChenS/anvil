@@ -180,9 +180,17 @@ export interface ModelStatus {
   installed: boolean
   downloading: boolean
   error: string | null
-  /** The weights came inside the installer, so there is nothing to download. */
+  /** Legacy builds may have shipped weights inside the installer. */
   bundled?: boolean
 }
+
+export interface ModelCatalog {
+  models: ModelStatus[]
+  finalModel: string
+  liveModel: string
+}
+
+export type ModelRole = 'final' | 'live'
 
 /** `idle` | `playing` | `paused` | `finished`. */
 export type PlaybackStatus = 'idle' | 'playing' | 'paused' | 'finished'
@@ -309,6 +317,10 @@ export function recordingSnapshot(): Promise<RecordingSnapshot> {
 
 export function modelStatus(): Promise<ModelStatus> {
   return invokeHost<ModelStatus>('meeting_model_status')
+}
+
+export function models(): Promise<ModelCatalog> {
+  return invokeHost<ModelCatalog>('meeting_models')
 }
 
 export function languageSetting(): Promise<LanguageSetting> {
@@ -571,12 +583,20 @@ export function deleteMeeting(meetingId: string): Promise<void> {
   return invokeHost<void>('meeting_delete', { meetingId })
 }
 
-export function installModel(): Promise<ModelStatus> {
-  return invokeHost<ModelStatus>('meeting_model_install')
+export function installModel(modelId: string): Promise<ModelCatalog> {
+  return invokeHost<ModelCatalog>('meeting_model_install', { modelId })
 }
 
-export function cancelModelDownload(): Promise<ModelStatus> {
-  return invokeHost<ModelStatus>('meeting_model_cancel')
+export function cancelModelDownload(): Promise<ModelCatalog> {
+  return invokeHost<ModelCatalog>('meeting_model_cancel')
+}
+
+export function selectModel(role: ModelRole, modelId: string): Promise<ModelCatalog> {
+  return invokeHost<ModelCatalog>('meeting_model_select', { role, modelId })
+}
+
+export function deleteModel(modelId: string): Promise<ModelCatalog> {
+  return invokeHost<ModelCatalog>('meeting_model_delete', { modelId })
 }
 
 export function setLanguageSetting(language: string): Promise<LanguageSetting> {

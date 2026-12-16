@@ -22,22 +22,49 @@ function installHost(
     bytesOnDisk?: number
     liveEnabled?: boolean
     pinned?: boolean
-    /** The model ships inside the installer instead of being fetched once. */
     bundled?: boolean
   } = {},
 ): Call[] {
   const calls: Call[] = []
-  const model = () => ({
-    id: 'whisper-large-v3-turbo-q5_0',
-    file: 'ggml-large-v3-turbo-q5_0.bin',
-    label: 'Whisper large turbo',
-    license: 'MIT',
-    bytes: 574_041_195,
-    bytesOnDisk: options.bytesOnDisk ?? (options.installed ? 574_041_195 : 0),
-    installed: options.installed ?? true,
-    downloading: options.downloading ?? false,
-    bundled: options.bundled ?? false,
-    error: null,
+  const largeId = 'whisper-large-v3-turbo-q5_0'
+  const baseId = 'whisper-base-q5_1'
+  let finalModel = largeId
+  let liveModel = baseId
+  const models = () => {
+    const installed = options.installed ?? true
+    return [
+      {
+        id: largeId,
+        file: 'ggml-large-v3-turbo-q5_0.bin',
+        label: 'Whisper large turbo',
+        license: 'MIT',
+        bytes: 574_041_195,
+        bytesOnDisk:
+          options.bytesOnDisk ??
+          (options.downloading ? 0 : installed ? 574_041_195 : 0),
+        installed: installed && !options.downloading,
+        downloading: options.downloading ?? false,
+        bundled: options.bundled ?? false,
+        error: null,
+      },
+      {
+        id: baseId,
+        file: 'ggml-base-q5_1.bin',
+        label: 'Whisper base',
+        license: 'MIT',
+        bytes: 59_707_625,
+        bytesOnDisk: installed ? 59_707_625 : 0,
+        installed,
+        downloading: false,
+        bundled: false,
+        error: null,
+      },
+    ]
+  }
+  const catalog = () => ({
+    models: models(),
+    finalModel,
+    liveModel,
   })
   const internals = {
     invoke: async (command: string, args?: Record<string, unknown>) => {
@@ -51,10 +78,20 @@ function installHost(
           return options.liveEnabled ?? true
         case 'meeting_set_live_preview':
           return args?.enabled
-        case 'meeting_model_status':
-          return model()
+        case 'meeting_models':
+          return catalog()
         case 'meeting_model_install':
-          return { ...model(), installed: true }
+          return catalog()
+        case 'meeting_model_select':
+          if (args?.role === 'final') finalModel = String(args.modelId)
+          if (args?.role === 'live') liveModel = String(args.modelId)
+          return catalog()
+        case 'meeting_model_delete':
+          if (args?.modelId === finalModel) finalModel = baseId
+          if (args?.modelId === liveModel) liveModel = largeId
+          return catalog()
+        case 'meeting_model_cancel':
+          return catalog()
         case 'meeting_overlay':
           return { pinned: options.pinned ?? false, recordingId: '', state: 'idle' }
         case 'meeting_overlay_set_pinned':
@@ -118,19 +155,21 @@ describe('the meeting settings pane', () => {
     await waitFor(() => expect(toggle).toHaveAttribute('aria-checked', 'false'))
   })
 
-  it('reports the model, its size, and offers the download when it is missing', async () => {
+  it('lists models, reports size, and installs the chosen model by id', async () => {
     const calls = installHost({ installed: false })
     renderAt('/settings#meeting')
 
-    await screen.findByText('Whisper large turbo')
-    expect(screen.getByText(/547 MB · MIT/)).toBeInTheDocument()
+    const row = await screen.findByTestId('meeting-model-whisper-large-v3-turbo-q5_0')
+    expect(row).toHaveTextContent('Whisper large turbo')
+    expect(row).toHaveTextContent('547 MB · MIT')
 
-    const install = await screen.findByRole('button', { name: /下载模型/ })
+    const install = within(row).getByRole('button', { name: /下载模型/ })
     await userEvent.click(install)
     await waitFor(() => {
-      expect(calls.some((call) => call.command === 'meeting_model_install')).toBe(true)
+      expect(
+        calls.find((call) => call.command === 'meeting_model_install')?.args,
+      ).toEqual({ modelId: 'whisper-large-v3-turbo-q5_0' })
     })
-    await screen.findByText('已就绪')
   })
 
   it('shows how far a download has got instead of a spinner', async () => {
@@ -140,6 +179,28 @@ describe('the meeting settings pane', () => {
     await screen.findByText(/正在下载 274 MB \/ 547 MB/)
     expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '50')
     expect(screen.getByRole('button', { name: /取消下载/ })).toBeInTheDocument()
+  })
+
+  it('selects and deletes downloaded models from settings', async () => {
+    const calls = installHost({ installed: true })
+    renderAt('/settings#meeting')
+
+    const final = await screen.findByRole('combobox', { name: '正式转写模型' })
+    await userEvent.selectOptions(final, 'whisper-base-q5_1')
+    await waitFor(() => {
+      expect(calls.find((call) => call.command === 'meeting_model_select')?.args).toEqual({
+        role: 'final',
+        modelId: 'whisper-base-q5_1',
+      })
+    })
+
+    const row = screen.getByTestId('meeting-model-whisper-base-q5_1')
+    await userEvent.click(within(row).getByRole('button', { name: '删除' }))
+    await waitFor(() => {
+      expect(calls.find((call) => call.command === 'meeting_model_delete')?.args).toEqual({
+        modelId: 'whisper-base-q5_1',
+      })
+    })
   })
 
   it('keeps the overlay on screen when asked, and explains the edges', async () => {
@@ -157,21 +218,14 @@ describe('the meeting settings pane', () => {
     await waitFor(() => expect(toggle).toHaveAttribute('aria-checked', 'true'))
   })
 
-  it('says the model is ready once, and keeps where it came from under the name', async () => {
+  it('keeps a legacy bundled model labelled as such', async () => {
     installHost({ installed: true, bundled: true })
     renderAt('/settings#meeting')
 
-    const card = await screen.findByTestId('settings-meeting-model')
-    // One readiness statement in the row. It used to carry two — a pill beside
-    // the name and another beside the state — which read as two different facts.
-    expect(card.querySelectorAll('.msg-pill')).toHaveLength(1)
-    expect(within(card).getAllByText('已就绪')).toHaveLength(1)
-    // The title is the field's value and nothing else; the line under it is
-    // where the source, the licence and the cost are explained.
-    expect(card.querySelector('.msg-row-title')?.textContent).toBe('Whisper large turbo')
-    const sub = card.querySelector('.msg-row-sub')?.textContent ?? ''
-    expect(sub).toContain('随安装包提供')
-    expect(sub).toContain('547 MB')
-    expect(sub).toContain('MIT')
+    const row = await screen.findByTestId('meeting-model-whisper-large-v3-turbo-q5_0')
+    expect(within(row).getByText('Whisper large turbo')).toBeInTheDocument()
+    expect(row).toHaveTextContent('随安装包提供')
+    expect(row).toHaveTextContent('547 MB')
+    expect(row).toHaveTextContent('MIT')
   })
 })

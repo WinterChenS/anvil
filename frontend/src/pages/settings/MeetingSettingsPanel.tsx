@@ -14,17 +14,20 @@ import Icon from '../../shell/Icon'
 import { useI18n } from '../../i18n/LanguageProvider'
 import {
   cancelModelDownload,
+  deleteModel,
   errorCode,
   hasMeetingHost,
   installModel,
   languageSetting,
   livePreview,
   meetingOverlay,
-  modelStatus,
+  models,
+  selectModel,
   setLanguageSetting,
   setLivePreview,
   setMeetingOverlayPinned,
   type LanguageSetting,
+  type ModelCatalog,
   type ModelStatus,
   type OverlayView,
 } from '../../meetings/client'
@@ -46,7 +49,7 @@ export default function MeetingSettingsPanel() {
   const host = hasMeetingHost()
   const [language, setLanguage] = useState<LanguageSetting | null>(null)
   const [preview, setPreview] = useState<boolean | null>(null)
-  const [model, setModel] = useState<ModelStatus | null>(null)
+  const [catalog, setCatalog] = useState<ModelCatalog | null>(null)
   const [overlay, setOverlay] = useState<OverlayView | null>(null)
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
@@ -66,16 +69,16 @@ export default function MeetingSettingsPanel() {
   const load = useCallback(async () => {
     if (!host) return
     try {
-      const [nextLanguage, nextPreview, nextModel, nextOverlay] = await Promise.all([
+      const [nextLanguage, nextPreview, nextCatalog, nextOverlay] = await Promise.all([
         languageSetting(),
         livePreview(),
-        modelStatus(),
+        models(),
         meetingOverlay(),
       ])
       if (!alive.current) return
       setLanguage(nextLanguage)
       setPreview(nextPreview)
-      setModel(nextModel)
+      setCatalog(nextCatalog)
       setOverlay(nextOverlay)
       setError('')
     } catch (failure) {
@@ -89,18 +92,19 @@ export default function MeetingSettingsPanel() {
 
   // A download reports how much landed on disk, so the bar is polled rather
   // than guessed. It stops on its own when the host says it is done.
+  const downloading = Boolean(catalog?.models.some((item) => item.downloading))
   useEffect(() => {
-    if (!model?.downloading) return
+    if (!downloading) return
     const timer = window.setInterval(() => {
-      void modelStatus().then(
+      void models().then(
         (next) => {
-          if (alive.current) setModel(next)
+          if (alive.current) setCatalog(next)
         },
         () => {},
       )
     }, 1500)
     return () => window.clearInterval(timer)
-  }, [model?.downloading])
+  }, [downloading])
 
   const flash = (message: string, kind: 'saved' | 'ok' = 'saved') => {
     setNotice({ text: message, kind })
@@ -131,10 +135,9 @@ export default function MeetingSettingsPanel() {
     )
   }
 
-  const progress =
-    model && model.bytes > 0
-      ? Math.max(0, Math.min(1, model.bytesOnDisk / model.bytes))
-      : 0
+  const progressOf = (model: ModelStatus) =>
+    model.bytes > 0 ? Math.max(0, Math.min(1, model.bytesOnDisk / model.bytes)) : 0
+  const installed = catalog?.models.filter((model) => model.installed) ?? []
 
   return (
     <div className="st-stack" data-testid="settings-meeting">
@@ -225,102 +228,191 @@ export default function MeetingSettingsPanel() {
           <span>{t('settings.meeting.model.sub')}</span>
         </header>
 
-        <div className="msg-row">
-          <div className="msg-row-main">
-            <div className="msg-row-title">{model?.label ?? t('settings.meeting.loading')}</div>
-            <div className="msg-row-sub">
-              {model
-                ? model.bundled
-                  ? t('settings.meeting.model.bundled', {
-                      size: megabytes(model.bytes),
-                      license: model.license,
+        {(['final', 'live'] as const).map((role) => {
+          const current = role === 'final' ? catalog?.finalModel : catalog?.liveModel
+          const label = t(role === 'final' ? 'settings.meeting.model.final' : 'settings.meeting.model.live')
+          return (
+            <div className="msg-row" key={role}>
+              <div className="msg-row-main">
+                <div className="msg-row-title">{label}</div>
+                <div className="msg-row-sub">
+                  {role === 'final'
+                    ? t('settings.meeting.model.final.sub')
+                    : t('settings.meeting.model.live.sub')}
+                </div>
+              </div>
+              <div className="msg-row-control">
+                <select
+                  className="msg-select"
+                  aria-label={label}
+                  value={installed.some((model) => model.id === current) ? current ?? '' : ''}
+                  disabled={!catalog || busy === `select-${role}` || installed.length === 0}
+                  onChange={(event) => {
+                    const modelId = event.target.value
+                    void run(`select-${role}`, async () => {
+                      setCatalog(await selectModel(role, modelId))
+                      flash(t('settings.meeting.saved'))
                     })
-                  : model.downloading
-                  ? t('settings.meeting.model.downloading', {
-                      done: megabytes(model.bytesOnDisk),
-                      total: megabytes(model.bytes),
-                    })
-                  : t('settings.meeting.model.sub2', {
-                      size: megabytes(model.bytes),
-                      license: model.license,
-                    })
-                : t('settings.meeting.loading')}
+                  }}
+                >
+                  {installed.length === 0 ? (
+                    <option value="">{t('settings.meeting.model.pick')}</option>
+                  ) : (
+                    installed.map((model) => (
+                      <option key={model.id} value={model.id}>
+                        {model.label}
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
             </div>
-          </div>
-          {/* One statement of readiness, in the control column: it used to be
-              said twice (a pill beside the name and another beside the state),
-              which read as two different facts. */}
-          <div className="msg-row-control">
-            {model?.downloading ? (
-              <button
-                type="button"
-                className="msg-btn"
-                disabled={busy === 'model'}
-                onClick={() =>
-                  void run('model', async () => {
-                    setModel(await cancelModelDownload())
-                  })
-                }
-              >
-                {t('settings.meeting.model.cancel')}
-              </button>
-            ) : model?.installed ? (
-              <>
-                <span className="msg-pill" data-state="ready">
-                  {t('settings.meeting.model.ready')}
-                </span>
-                {/* Shipped with the app: nothing to fetch, nothing to verify. */}
-                {model.bundled ? null : (
-                  <button
-                    type="button"
-                    className="msg-btn"
-                    data-tone="quiet"
-                    disabled={busy === 'model'}
-                    onClick={() =>
-                      void run('model', async () => {
-                        setModel(await installModel())
-                        flash(t('settings.meeting.model.done'), 'ok')
-                      })
-                    }
-                  >
-                    {t('settings.meeting.model.verify')}
-                  </button>
-                )}
-              </>
-            ) : (
-              <button
-                type="button"
-                className="msg-btn"
-                data-tone="primary"
-                disabled={!model || busy === 'model'}
-                onClick={() =>
-                  void run('model', async () => {
-                    setModel(await installModel())
-                    flash(t('settings.meeting.model.done'), 'ok')
-                  })
-                }
-              >
-                <Icon name="download" size={13} />
-                {t('settings.meeting.model.install')}
-              </button>
-            )}
-          </div>
+          )
+        })}
+
+        <div className="msg-model-list" data-testid="settings-meeting-model-list">
+          {(catalog?.models ?? []).map((model) => {
+            const selectedFinal = catalog?.finalModel === model.id
+            const selectedLive = catalog?.liveModel === model.id
+            const id = `model-${model.id}`
+            return (
+              <div className="msg-model-item" key={model.id} data-testid={`meeting-model-${model.id}`}>
+                <div className="msg-row-main">
+                  <div className="msg-row-title">
+                    {model.label}
+                    {selectedFinal ? (
+                      <span className="msg-pill" data-state="ready">
+                        {t('settings.meeting.model.inUseFinal')}
+                      </span>
+                    ) : null}
+                    {selectedLive ? (
+                      <span className="msg-pill" data-state="ready">
+                        {t('settings.meeting.model.inUseLive')}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="msg-row-sub">
+                    {model.downloading
+                      ? t('settings.meeting.model.downloading', {
+                          done: megabytes(model.bytesOnDisk),
+                          total: megabytes(model.bytes),
+                        })
+                      : model.bundled
+                        ? t('settings.meeting.model.bundled', {
+                            size: megabytes(model.bytes),
+                            license: model.license,
+                          })
+                        : t('settings.meeting.model.sub2', {
+                            size: megabytes(model.bytes),
+                            license: model.license,
+                          })}
+                  </div>
+                  {model.downloading ? (
+                    <div
+                      className="msg-progress"
+                      role="progressbar"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={Math.round(progressOf(model) * 100)}
+                      aria-label={model.label}
+                    >
+                      <i style={{ width: `${progressOf(model) * 100}%` }} />
+                    </div>
+                  ) : null}
+                  {model.error ? <p className="msg-note is-error">{model.error}</p> : null}
+                </div>
+                <div className="msg-row-control">
+                  {model.downloading ? (
+                    <button
+                      type="button"
+                      className="msg-btn"
+                      disabled={busy === id}
+                      onClick={() =>
+                        void run(id, async () => {
+                          setCatalog(await cancelModelDownload())
+                        })
+                      }
+                    >
+                      {t('settings.meeting.model.cancel')}
+                    </button>
+                  ) : model.installed ? (
+                    <>
+                      {!selectedFinal ? (
+                        <button
+                          type="button"
+                          className="msg-btn"
+                          data-tone="quiet"
+                          disabled={busy === id}
+                          onClick={() =>
+                            void run(id, async () => {
+                              setCatalog(await selectModel('final', model.id))
+                              flash(t('settings.meeting.saved'))
+                            })
+                          }
+                        >
+                          {t('settings.meeting.model.useFinal')}
+                        </button>
+                      ) : null}
+                      {!selectedLive ? (
+                        <button
+                          type="button"
+                          className="msg-btn"
+                          data-tone="quiet"
+                          disabled={busy === id}
+                          onClick={() =>
+                            void run(id, async () => {
+                              setCatalog(await selectModel('live', model.id))
+                              flash(t('settings.meeting.saved'))
+                            })
+                          }
+                        >
+                          {t('settings.meeting.model.useLive')}
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="msg-btn"
+                        data-tone="quiet"
+                        disabled={busy === id}
+                        onClick={() =>
+                          void run(id, async () => {
+                            setCatalog(await deleteModel(model.id))
+                            flash(t('settings.meeting.model.deleted'), 'ok')
+                          })
+                        }
+                      >
+                        {t('settings.meeting.model.delete')}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="msg-btn"
+                      data-tone="primary"
+                      disabled={!model || busy === id || downloading}
+                      onClick={() =>
+                        void run(id, async () => {
+                          setCatalog(await installModel(model.id))
+                          flash(t('settings.meeting.model.done'), 'ok')
+                        })
+                      }
+                    >
+                      <Icon name="download" size={13} />
+                      {model.bytesOnDisk > 0
+                        ? t('settings.meeting.model.resume')
+                        : t('settings.meeting.model.install')}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )
+          })}
         </div>
-
-        {model?.downloading ? (
-          <div
-            className="msg-progress"
-            role="progressbar"
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={Math.round(progress * 100)}
-            aria-label={t('settings.meeting.model.sub')}
-          >
-            <i style={{ width: `${progress * 100}%` }} />
-          </div>
+        {!catalog ? <p className="msg-note">{t('settings.meeting.loading')}</p> : null}
+        {catalog && installed.length === 0 ? (
+          <p className="msg-note">{t('settings.meeting.model.none')}</p>
         ) : null}
-
-        {model?.error ? <p className="msg-note is-error">{model.error}</p> : null}
+        <p className="msg-note">{t('settings.meeting.model.note')}</p>
       </section>
 
       <section className="msg-card" data-testid="settings-meeting-overlay">

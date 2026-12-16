@@ -142,40 +142,7 @@ jobs:
           # a tree that fails its own manifest check must not reach an installer.
           "$bin" bundle-pi --target=${{ matrix.pi_target }} --check-only
 
-      # Meetings ships its Whisper weights inside the installer, and on
-      # Windows the ONNX Runtime DLL the VAD loads. Both are pinned binaries
-      # kept out of git; stage them here with the hashes the app checks, so a
-      # release is reproducible from the workflow instead of from one machine.
-      - name: Stage the bundled Whisper weights
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p vendor/models
-          fetch_model() {
-            local file="$1" url="$2" sha="$3" bytes="$4"
-            curl -fsSL --retry 5 --retry-delay 3 -o "vendor/models/$file" "$url"
-            node -e "
-              const crypto = require('crypto');
-              const fs = require('fs');
-              const [file, expected, size] = process.argv.slice(1);
-              if (fs.statSync(file).size !== Number(size)) {
-                console.error(file + ': size mismatch');
-                process.exit(1);
-              }
-              const hash = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-              if (hash !== expected) {
-                console.error(file + ': sha256 mismatch ' + hash);
-                process.exit(1);
-              }
-            " "vendor/models/$file" "$sha" "$bytes"
-          }
-          fetch_model ggml-base-q5_1.bin \
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin" \
-            "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898" 59707625
-          fetch_model ggml-large-v3-turbo-q5_0.bin \
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin" \
-            "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2" 574041195
-
+      # The VAD loads its Silero model through ONNX Runtime, and on macOS a
       # The VAD loads its Silero model through ONNX Runtime, and on macOS a
       # missing copy is not a soft failure: `ort` panics the thread that asks
       # for it, so both transcription passes died before their first decode and

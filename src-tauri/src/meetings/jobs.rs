@@ -237,7 +237,7 @@ fn execute(store: &mut Store, ctx: &JobContext) {
     use model::TranscriptHeader;
     let published: Result<TranscriptHeader> = store.publish_transcript(
         &ctx.meeting_id,
-        transcription::MODEL_ID,
+        ctx.models.id(),
         &ctx.language,
         audio_ms,
         &segments,

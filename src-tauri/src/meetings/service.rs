@@ -5,6 +5,7 @@
 //! or database must not stop Anvil from starting, so nothing here runs during
 //! the normal launch path — the cost is paid when the user opens the page.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,7 +23,7 @@ use super::model::{
 use super::recording::{Recorder, Snapshot};
 use super::playback::{Action, Playback, PlaybackState};
 use super::store::{NewJob, Store};
-use super::transcription::{self, ModelStatus, ModelStore};
+use super::transcription::{self, ModelCatalog, ModelStatus, ModelStore};
 use super::{Error, Result};
 
 /// No recording in flight.
@@ -34,6 +35,22 @@ pub const EXIT_EVENT: &str = "anvil://meeting-exit-requested";
 
 /// Where the transcription language is stored in `meeting_settings`.
 const LANGUAGE_KEY: &str = "transcription.language";
+/// The models selected for the two transcription passes.
+const MODEL_KEY: &str = "transcription.model";
+const LIVE_MODEL_KEY: &str = "transcription.live_model";
+
+/// Pick a selected model if it is installed, then the preferred default, then
+/// any installed model in catalogue order. This is what makes a downloaded
+/// model immediately effective after its predecessor was deleted.
+fn choose_model(stored: Option<&str>, preferred: &str, installed: &[&'static str]) -> String {
+    if let Some(id) = stored.filter(|id| installed.contains(id)) {
+        return id.to_string();
+    }
+    if installed.contains(&preferred) {
+        return preferred.to_string();
+    }
+    installed.first().copied().unwrap_or(preferred).to_string()
+}
 
 /// The language a job is given, from the stored choice and an optional override.
 ///
@@ -207,8 +224,11 @@ struct ActiveJob {
 /// A model download in flight.
 struct DownloadState {
     running: bool,
+    model_id: Option<String>,
     cancel: Option<Arc<AtomicBool>>,
-    error: Option<String>,
+    /// The last failure for each model, so one bad mirror does not color another
+    /// model's row after the user switches.
+    errors: HashMap<String, String>,
 }
 
 /// The one import the host is running, if any.
@@ -261,8 +281,9 @@ impl MeetingService {
             }),
             download: Arc::new(Mutex::new(DownloadState {
                 running: false,
+                model_id: None,
                 cancel: None,
-                error: None,
+                errors: HashMap::new(),
             })),
             active_job: Mutex::new(None),
             import: Mutex::new(ImportState::default()),
@@ -270,27 +291,69 @@ impl MeetingService {
         }
     }
 
-    /// The store the rest of the service sees: the downloaded copy first, the
-    /// bundled one behind it.
-    fn model_store(&self) -> ModelStore {
-        ModelStore::with_bundled(&self.data_root, self.bundled_model.clone())
-    }
-
-    /// The live pass's weights, resolved the same way as the final pass's.
-    ///
-    /// Falls back to the accurate model when the fast one is not on disk: an
-    /// install from before the split must keep working, just further behind.
-    fn live_model_store(&self) -> ModelStore {
+    /// One model store, downloaded copy first and a legacy bundled copy behind.
+    fn store_for(&self, id: &str) -> Option<ModelStore> {
+        let spec = transcription::model_spec(id)?;
         let bundled = self
             .bundled_model
             .as_ref()
-            .map(|path| path.with_file_name(super::transcription::LIVE_MODEL_FILE));
-        let store = ModelStore::live(&self.data_root, bundled);
-        if store.resolved().is_some() {
-            store
-        } else {
-            self.model_store()
-        }
+            .map(|path| path.with_file_name(spec.file));
+        Some(ModelStore::for_spec(&self.data_root, spec, bundled))
+    }
+
+    fn any_installed(&self, id: &str) -> bool {
+        self.store_for(id)
+            .and_then(|store| store.resolved())
+            .is_some()
+    }
+
+    /// The final/live model that is actually usable right now.
+    ///
+    /// A selected model wins only if its file is present. If it was deleted or
+    /// never downloaded, the first installed model in catalogue order takes
+    /// over, so downloading a model is enough to make it effective even when it
+    /// is not the default.
+    fn effective_ids(&self) -> (String, String) {
+        let (stored_final, stored_live) = self.stored_model_ids();
+        let installed: Vec<&'static str> = transcription::MODELS
+            .iter()
+            .filter(|spec| self.any_installed(spec.id))
+            .map(|spec| spec.id)
+            .collect();
+        let final_id = choose_model(
+            stored_final.as_deref(),
+            transcription::MODEL_ID,
+            &installed,
+        );
+        let live_id = choose_model(
+            stored_live.as_deref(),
+            transcription::LIVE_MODEL_ID,
+            &installed,
+        );
+        (final_id, live_id)
+    }
+
+    fn stored_model_ids(&self) -> (Option<String>, Option<String>) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return (None, None);
+        };
+        let Ok(store) = self.open(&mut inner) else {
+            return (None, None);
+        };
+        (
+            store.setting(MODEL_KEY).ok().flatten(),
+            store.setting(LIVE_MODEL_KEY).ok().flatten(),
+        )
+    }
+
+    fn effective_final_store(&self) -> Option<ModelStore> {
+        let (id, _) = self.effective_ids();
+        self.store_for(&id)
+    }
+
+    fn effective_live_store(&self) -> Option<ModelStore> {
+        let (_, id) = self.effective_ids();
+        self.store_for(&id)
     }
 
     /// Give the service a window handle so background work can report progress.
@@ -919,25 +982,67 @@ impl MeetingService {
         self.language()
     }
 
-    /// Model state for the page. `bytesOnDisk` doubles as download progress and
-    /// `error` carries the stable code of the last failure.
+    /// What the settings page needs: every known model, its download state and
+    /// the two effective selections.
+    pub fn model_catalog(&self) -> Result<ModelCatalog> {
+        let (stored_final, stored_live) = self.stored_model_ids();
+        let installed: Vec<&'static str> = transcription::MODELS
+            .iter()
+            .filter(|spec| self.any_installed(spec.id))
+            .map(|spec| spec.id)
+            .collect();
+        let final_model = choose_model(stored_final.as_deref(), transcription::MODEL_ID, &installed);
+        let live_model = choose_model(stored_live.as_deref(), transcription::LIVE_MODEL_ID, &installed);
+        let download = self
+            .download
+            .lock()
+            .map_err(|_| Error::Storage("model download state is poisoned".to_string()))?;
+        let mut models = Vec::with_capacity(transcription::MODELS.len());
+        for spec in transcription::MODELS {
+            let Some(store) = self.store_for(spec.id) else {
+                continue;
+            };
+            let mut status = store.status();
+            status.downloading = download.running && download.model_id.as_deref() == Some(spec.id);
+            status.error = download.errors.get(spec.id).cloned();
+            models.push(status);
+        }
+        Ok(ModelCatalog {
+            models,
+            final_model,
+            live_model,
+        })
+    }
+
+    /// Legacy single-model status, kept for older callers and tests.
     pub fn model_status(&self) -> ModelStatus {
-        let mut status = self.model_store().status();
+        let (final_id, _) = self.effective_ids();
+        let mut status = self
+            .store_for(&final_id)
+            .map(|store| store.status())
+            .unwrap_or_else(|| ModelStore::new(&self.data_root).status());
         if let Ok(download) = self.download.lock() {
-            status.downloading = download.running;
-            status.error.clone_from(&download.error);
+            status.downloading =
+                download.running && download.model_id.as_deref() == Some(final_id.as_str());
+            status.error = download.errors.get(&final_id).cloned();
         }
         status
     }
 
-    /// Start the pinned download on its own thread.
+    /// Start one model download on its own thread.
     ///
-    /// The command returns immediately: 252 MiB over a home connection is not a
-    /// request the page should block on. Progress is `model_status`.
-    pub fn install_model(&self) -> Result<ModelStatus> {
-        let models = self.model_store();
+    /// The command returns immediately; `model_catalog` is the progress read.
+    /// Only one download runs at a time, but any model can be chosen.
+    pub fn install_model(&self, model_id: Option<&str>) -> Result<ModelCatalog> {
+        let id = model_id
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.effective_ids().0);
+        let models = self.store_for(&id).ok_or_else(|| {
+            Error::conflict(codes::MODEL_MISSING, format!("unknown model {id}"))
+        })?;
         if models.status().installed {
-            return Ok(self.model_status());
+            return self.model_catalog();
         }
         let mut download = self
             .download
@@ -951,38 +1056,118 @@ impl MeetingService {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         download.running = true;
-        download.error = None;
+        download.model_id = Some(id.clone());
+        download.errors.remove(&id);
         download.cancel = Some(Arc::clone(&cancel));
         drop(download);
 
         let state = Arc::clone(&self.download);
+        let thread_id = id.clone();
         std::thread::spawn(move || {
             let outcome = models.install(&cancel, |_, _| {});
             if let Err(error) = &outcome {
                 crate::log::error(format!(
-                    "meetings: the transcription model could not be installed: {} ({})",
+                    "meetings: model {thread_id} could not be installed: {} ({})",
                     error.code(),
                     error
                 ));
             }
             if let Ok(mut download) = state.lock() {
                 download.running = false;
+                download.model_id = None;
                 download.cancel = None;
-                download.error = outcome.err().map(|error| error.code().to_string());
+                if let Err(error) = outcome {
+                    download.errors.insert(thread_id, error.code().to_string());
+                }
             }
         });
-        Ok(self.model_status())
+        self.model_catalog()
     }
 
-    /// Ask the download loop to stop. It keeps its `.partial` file, so the next
-    /// attempt resumes instead of starting over.
-    pub fn cancel_model_download(&self) -> Result<ModelStatus> {
-        if let Ok(download) = self.download.lock() {
-            if let Some(cancel) = &download.cancel {
-                cancel.store(true, Ordering::Relaxed);
+    /// Stop the running download. Its `.partial` file is kept for resume.
+    pub fn cancel_model_download(&self) -> Result<ModelCatalog> {
+        if let Ok(download) = self.download.lock()
+            && let Some(cancel) = &download.cancel
+        {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.model_catalog()
+    }
+
+    /// Select an installed model for one pass.
+    ///
+    /// Selection is deliberately limited to installed files: a stored id that
+    /// has no bytes on disk would make the next job fail with "model missing"
+    /// and look like the download never happened.
+    pub fn select_model(&self, role: &str, model_id: &str) -> Result<ModelCatalog> {
+        let key = match role {
+            "final" => MODEL_KEY,
+            "live" => LIVE_MODEL_KEY,
+            _ => {
+                return Err(Error::conflict(
+                    codes::INVALID_ID,
+                    "model role must be final or live",
+                ));
+            }
+        };
+        let Some(store) = self.store_for(model_id) else {
+            return Err(Error::conflict(
+                codes::MODEL_MISSING,
+                format!("unknown model {model_id}"),
+            ));
+        };
+        if store.resolved().is_none() {
+            return Err(Error::conflict(
+                codes::MODEL_MISSING,
+                "download the model before selecting it",
+            ));
+        }
+        {
+            let mut inner = self.lock()?;
+            let store = self.open(&mut inner)?;
+            store.set_setting(key, model_id)?;
+        }
+        self.model_catalog()
+    }
+
+    /// Delete a downloaded model. The selection falls back on the next read.
+    pub fn delete_model(&self, model_id: &str) -> Result<ModelCatalog> {
+        let Some(store) = self.store_for(model_id) else {
+            return Err(Error::conflict(
+                codes::MODEL_MISSING,
+                format!("unknown model {model_id}"),
+            ));
+        };
+        {
+            let mut inner = self.lock()?;
+            if inner.recorder.is_some() {
+                return Err(Error::conflict(
+                    codes::RECORDING_BUSY,
+                    "stop the recording before deleting a model",
+                ));
+            }
+            let _store = self.open(&mut inner)?;
+        }
+        if self.active_job.lock().map(|slot| slot.is_some()).unwrap_or(false) {
+            return Err(Error::conflict(
+                codes::JOB_BUSY,
+                "cancel the transcription before deleting a model",
+            ));
+        }
+        {
+            let download = self
+                .download
+                .lock()
+                .map_err(|_| Error::Storage("model download state is poisoned".to_string()))?;
+            if download.running && download.model_id.as_deref() == Some(model_id) {
+                return Err(Error::conflict(
+                    codes::JOB_BUSY,
+                    "cancel the download before deleting this model",
+                ));
             }
         }
-        Ok(self.model_status())
+        store.delete()?;
+        self.model_catalog()
     }
 
     /// Queue a transcription and start it on the worker thread.
@@ -1004,6 +1189,15 @@ impl MeetingService {
             requested,
             &language::system_locale(),
         );
+        let models = self.effective_final_store().ok_or_else(|| {
+            Error::conflict(codes::MODEL_MISSING, "install a transcription model first")
+        })?;
+        if !models.status().installed {
+            return Err(Error::conflict(
+                codes::MODEL_MISSING,
+                "install a transcription model before transcribing",
+            ));
+        }
 
         let mut inner = self.lock()?;
         let store = self.open(&mut inner)?;
@@ -1033,21 +1227,13 @@ impl MeetingService {
             ));
         }
 
-        let models = self.model_store();
-        if !models.status().installed {
-            return Err(Error::conflict(
-                codes::MODEL_MISSING,
-                "install the Whisper model before transcribing",
-            ));
-        }
-
         let job_id = model::new_job_id();
         let at = anvil_session::clock::now_rfc3339();
         let job = store.enqueue_job(&NewJob {
             job_id: &job_id,
             meeting_id,
-            model_id: transcription::MODEL_ID,
-            model_revision: "q8_0",
+            model_id: models.id(),
+            model_revision: "local",
             language,
             at: &at,
         })?;
@@ -1116,6 +1302,9 @@ impl MeetingService {
         // A meeting playing through the speakers would be captured by the
         // system track and transcribed as if someone had said it.
         self.stop_playback();
+        // Resolve the preview model before taking the service lock: model
+        // selection reads the meeting database.
+        let live_store = self.effective_live_store();
         let mut inner = self.lock()?;
         if inner.recorder.is_some() {
             return Err(Error::conflict(
@@ -1169,7 +1358,6 @@ impl MeetingService {
                 // The floating window shows the meeting as it happens, not only
                 // once it is sealed. Started here so it can never outlive the
                 // recorder it reads.
-                let model = self.model_store();
                 let (preview, stored_language) = {
                     let store = self.open(&mut inner)?;
                     (
@@ -1187,7 +1375,9 @@ impl MeetingService {
                     // Hashing here is the difference between "the fast model is
                     // corrupt" and a native crash inside the decoder: whisper
                     // does not check, it reads.
-                    let live_store = self.live_model_store();
+                    let Some(live_store) = live_store.as_ref() else {
+                        return Ok(snapshot);
+                    };
                     if let Err(problem) = live_store.verify() {
                         crate::log::error(format!(
                             "meetings: the live transcription model failed its check ({}): {problem}",
@@ -1416,7 +1606,11 @@ impl MeetingService {
     /// `model_missing`, `job_busy` — so it is deliberately not surfaced as an
     /// error on the meeting.
     fn queue_when_ready(&self, meeting_id: &str) {
-        if !self.model_store().status().installed {
+        if !self
+            .effective_final_store()
+            .map(|store| store.status().installed)
+            .unwrap_or(false)
+        {
             return;
         }
         let _ = self.transcribe(meeting_id, None);
@@ -1863,5 +2057,30 @@ mod tests {
             Err(Error::Conflict { ref code, .. }) if code == codes::JOB_BUSY
         ));
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn model_choice_prefers_selection_then_default_then_any_installed() {
+        let installed = ["whisper-medium-q5_0", "whisper-base-q5_1"];
+        assert_eq!(
+            choose_model(Some("whisper-base-q5_1"), transcription::MODEL_ID, &installed),
+            "whisper-base-q5_1"
+        );
+        assert_eq!(
+            choose_model(Some("missing"), transcription::MODEL_ID, &installed),
+            "whisper-medium-q5_0"
+        );
+        assert_eq!(
+            choose_model(
+                None,
+                transcription::MODEL_ID,
+                &["whisper-large-v3-turbo-q5_0", "whisper-medium-q5_0"]
+            ),
+            "whisper-large-v3-turbo-q5_0"
+        );
+        assert_eq!(
+            choose_model(None, transcription::MODEL_ID, &[]),
+            transcription::MODEL_ID
+        );
     }
 }

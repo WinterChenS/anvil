@@ -386,7 +386,6 @@ describe('boundaries are never folded into a neighbour', () => {
 
 describe('calls that must stay visible on their own', () => {
   const visible: readonly (readonly [string, Extract<TurnPart, { kind: 'tool' }>])[] = [
-    ['a failed call', call(20, 'bash', false, { output: 'exit 1' })],
     ['a call with image output', call(20, 'bash', true, { images: [{ data: 'AAAA', mimeType: 'image/png' }] })],
   ]
 
@@ -404,13 +403,18 @@ describe('calls that must stay visible on their own', () => {
     expect(countNode(projectActivity(parts, 'completed')[1], 'completed')).toMatchObject({ tools: 1 })
   })
 
-  it('does not count a peeled-out call inside its neighbours', () => {
+  it('counts a failed call inside the settled summary it belongs to', () => {
     const parts = [call(1, 'read'), call(2, 'bash', false)]
     const nodes = projectActivity(parts, 'completed')
 
-    expect(kinds(nodes)).toEqual(['summary', 'original'])
-    expect(countNode(nodes[0], 'completed')).toMatchObject({ tools: 1, read: 1, command: 0, failed: 0 })
-    expect(countNode(nodes[1], 'completed')).toMatchObject({ tools: 1, command: 1, ok: 0, failed: 1 })
+    expect(kinds(nodes)).toEqual(['summary'])
+    expect(countNode(nodes[0], 'completed')).toMatchObject({
+      tools: 2,
+      ok: 1,
+      failed: 1,
+      read: 1,
+      command: 1,
+    })
   })
 })
 

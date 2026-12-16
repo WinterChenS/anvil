@@ -36,36 +36,106 @@ use super::model::{Segment, codes};
 use super::vad;
 use super::{Error, Result};
 
-/// The one model this release supports.
+/// One model the settings page can download and use.
 ///
-/// Adding a second model is a product decision, not a code change: the plan
-/// commits to a single verified multilingual model per release.
+/// Different meetings and machines want different trade-offs: the large turbo
+/// build is the accurate default, medium is a middle ground, and the base/small
+/// builds are useful for a fast live preview or a low-memory laptop. Every
+/// entry has its own pinned size and SHA-256 so a mirror cannot silently change
+/// what is installed.
+#[derive(Debug, Clone, Copy)]
+pub struct ModelSpec {
+    pub id: &'static str,
+    pub file: &'static str,
+    pub label: &'static str,
+    pub bytes: u64,
+    pub sha256: &'static str,
+}
+
+/// The models this release knows how to fetch and run.
+pub const MODELS: &[ModelSpec] = &[
+    ModelSpec {
+        id: "whisper-large-v3-turbo-q5_0",
+        file: "ggml-large-v3-turbo-q5_0.bin",
+        label: "Whisper Large v3 Turbo · Q5 (recommended)",
+        bytes: 574_041_195,
+        sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+    },
+    ModelSpec {
+        id: "whisper-large-v3-turbo-q8_0",
+        file: "ggml-large-v3-turbo-q8_0.bin",
+        label: "Whisper Large v3 Turbo · Q8",
+        bytes: 874_188_075,
+        sha256: "317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1",
+    },
+    ModelSpec {
+        id: "whisper-medium-q5_0",
+        file: "ggml-medium-q5_0.bin",
+        label: "Whisper Medium · Q5",
+        bytes: 539_212_467,
+        sha256: "19fea4b380c3a618ec4723c3eef2eb785ffba0d0538cf43f8f235e7b3b34220f",
+    },
+    ModelSpec {
+        id: "whisper-medium-q8_0",
+        file: "ggml-medium-q8_0.bin",
+        label: "Whisper Medium · Q8",
+        bytes: 823_369_779,
+        sha256: "42a1ffcbe4167d224232443396968db4d02d4e8e87e213d3ee2e03095dea6502",
+    },
+    ModelSpec {
+        id: "whisper-small-q5_1",
+        file: "ggml-small-q5_1.bin",
+        label: "Whisper Small · Q5",
+        bytes: 190_085_487,
+        sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+    },
+    ModelSpec {
+        id: "whisper-base-q8_0",
+        file: "ggml-base-q8_0.bin",
+        label: "Whisper Base · Q8",
+        bytes: 81_768_585,
+        sha256: "c577b9a86e7e048a0b7eada054f4dd79a56bbfa911fbdacf900ac5b567cbb7d9",
+    },
+    ModelSpec {
+        id: "whisper-base-q5_1",
+        file: "ggml-base-q5_1.bin",
+        label: "Whisper Base · Q5 (fast live)",
+        bytes: 59_707_625,
+        sha256: "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
+    },
+];
+
+/// The default final-transcription model.
 pub const MODEL_ID: &str = "whisper-large-v3-turbo-q5_0";
-
-/// Pinned weight file. SHA-256 was measured on the downloaded artefact, not
-/// copied from a web page.
-pub const MODEL_SHA256: &str = "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2";
-/// Exact size in bytes; the download refuses to publish anything else.
-pub const MODEL_BYTES: u64 = 574_041_195;
-/// Fixed source. `resolve/main` is pinned by hash, so a changed upstream file
-/// fails verification instead of silently changing behaviour.
-pub const MODEL_URL: &str =
-    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin";
-/// File name inside the model directory.
 pub const MODEL_FILE: &str = "ggml-large-v3-turbo-q5_0.bin";
-/// Licence of the weights and of whisper.cpp.
-pub const MODEL_LICENSE: &str = "MIT (whisper.cpp); weights: OpenAI Whisper, MIT";
+pub const MODEL_BYTES: u64 = 574_041_195;
+pub const MODEL_SHA256: &str =
+    "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2";
 
-/// The model the live pass runs on.
-///
-/// The final pass now uses the larger turbo model; this fast model is only for
-/// the rolling preview. Its errors are the kind a person reads past, and the
-/// final whole-file pass replaces them anyway.
+/// The default model for the rolling live preview.
 pub const LIVE_MODEL_ID: &str = "whisper-base-q5_1";
 pub const LIVE_MODEL_FILE: &str = "ggml-base-q5_1.bin";
 pub const LIVE_MODEL_BYTES: u64 = 59_707_625;
 pub const LIVE_MODEL_SHA256: &str =
     "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898";
+
+pub const MODEL_LICENSE: &str = "MIT (whisper.cpp); weights: OpenAI Whisper, MIT";
+
+#[must_use]
+pub fn model_spec(id: &str) -> Option<&'static ModelSpec> {
+    MODELS.iter().find(|spec| spec.id == id)
+}
+
+/// Download locations in fallback order: Hugging Face first, then the
+/// community mirrors. The hash is checked after every download, so a mirror
+/// cannot serve different bytes as a "success".
+fn mirror_urls(file: &str) -> Vec<String> {
+    vec![
+        format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{file}"),
+        format!("https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main/{file}"),
+        format!("https://hf-mirror.net/ggerganov/whisper.cpp/resolve/main/{file}"),
+    ]
+}
 
 /// 16 kHz mono, the only input Whisper accepts.
 const SAMPLE_RATE: i32 = 16_000;
@@ -98,70 +168,87 @@ impl ModelStatus {
     }
 }
 
+/// Everything the model manager needs in one read.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCatalog {
+    pub models: Vec<ModelStatus>,
+    /// The model the next final transcription will use.
+    pub final_model: String,
+    /// The model the next live preview will use.
+    pub live_model: String,
+}
+
 /// The weights, wherever they are.
 ///
-/// Two places, in order: the copy the user downloaded (so an update can pin a
-/// different model without reinstalling), and the copy the installer shipped.
-/// Shipping it matters because the alternative is a 252 MiB download behind a
-/// payment and a network the user may not have — the model is the product, not
-/// an add-on.
+/// The downloadable copy lives under the app's own data directory. A legacy
+/// bundled copy is still accepted when present, but new installers ship no
+/// model at all: the user chooses and downloads only what they need.
 #[derive(Debug, Clone)]
 pub struct ModelStore {
     dir: PathBuf,
     bundled: Option<PathBuf>,
-    /// Which weights this store is about. Two exist now — one for the final
-    /// pass, one fast enough for the live pass — and everything below differs
-    /// only by these three values.
-    file: &'static str,
-    bytes: u64,
-    sha: &'static str,
-    label: &'static str,
+    spec: &'static ModelSpec,
 }
 
 impl ModelStore {
-    /// The live pass's weights: same directories, same rules, different file.
     #[must_use]
-    pub fn live(data_root: &Path, bundled: Option<PathBuf>) -> Self {
+    pub fn for_spec(
+        data_root: &Path,
+        spec: &'static ModelSpec,
+        bundled: Option<PathBuf>,
+    ) -> Self {
         Self {
             dir: data_root.join("models").join("whisper"),
             bundled,
-            file: LIVE_MODEL_FILE,
-            bytes: LIVE_MODEL_BYTES,
-            sha: LIVE_MODEL_SHA256,
-            label: "Whisper base (live)",
+            spec,
         }
     }
 
     #[must_use]
     pub fn new(data_root: &Path) -> Self {
-        Self {
-            dir: data_root.join("models").join("whisper"),
-            bundled: None,
-            file: MODEL_FILE,
-            bytes: MODEL_BYTES,
-            sha: MODEL_SHA256,
-            label: "Whisper large turbo",
-        }
+        let spec = model_spec(MODEL_ID).expect("the default final model is in MODELS");
+        Self::for_spec(data_root, spec, None)
     }
 
     #[must_use]
     pub fn with_bundled(data_root: &Path, bundled: Option<PathBuf>) -> Self {
-        Self {
-            bundled,
-            ..Self::new(data_root)
-        }
+        let spec = model_spec(MODEL_ID).expect("the default final model is in MODELS");
+        Self::for_spec(data_root, spec, bundled)
+    }
+
+    /// The default fast model for the rolling preview.
+    #[must_use]
+    pub fn live(data_root: &Path, bundled: Option<PathBuf>) -> Self {
+        let spec = model_spec(LIVE_MODEL_ID).expect("the default live model is in MODELS");
+        Self::for_spec(data_root, spec, bundled)
+    }
+
+    #[must_use]
+    pub fn by_id(data_root: &Path, id: &str, bundled: Option<PathBuf>) -> Option<Self> {
+        model_spec(id).map(|spec| Self::for_spec(data_root, spec, bundled))
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &'static str {
+        self.spec.id
+    }
+
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.spec.bytes
     }
 
     /// Where the weights actually are: the downloaded copy if it is complete,
-    /// otherwise the one that came with the app.
+    /// otherwise a legacy bundled copy if this install still has one.
     #[must_use]
     pub fn resolved(&self) -> Option<PathBuf> {
         let published = self.path();
-        if fs::metadata(&published).map(|m| m.len()).unwrap_or(0) == self.bytes {
+        if fs::metadata(&published).map(|m| m.len()).unwrap_or(0) == self.spec.bytes {
             return Some(published);
         }
         let bundled = self.bundled.as_ref()?;
-        if fs::metadata(bundled).map(|m| m.len()).unwrap_or(0) == self.bytes {
+        if fs::metadata(bundled).map(|m| m.len()).unwrap_or(0) == self.spec.bytes {
             return Some(bundled.clone());
         }
         None
@@ -175,28 +262,26 @@ impl ModelStore {
     /// The verified weights.
     #[must_use]
     pub fn path(&self) -> PathBuf {
-        self.dir.join(self.file)
+        self.dir.join(self.spec.file)
     }
 
     /// In-flight bytes. A crash leaves this behind; it is resumed, never
     /// published as-is.
     #[must_use]
     pub fn partial(&self) -> PathBuf {
-        self.dir.join(format!("{}.partial", self.file))
+        self.dir.join(format!("{}.partial", self.spec.file))
     }
 
     fn ensure_dir(&self) -> Result<()> {
         if !self.dir.exists() {
-            // The model lives beside the app's own data, wherever the user's
-            // profile is; see `MeetingLayout::ensure` for why this is not a
-            // drive check.
             anvil_paths::validate_writable_path(&self.dir, true)?;
         }
         Ok(())
     }
 
-    /// Status without hashing: a 252 MiB hash on every page load would show up
-    /// as a stall, and the file only changes through `install`.
+    /// Status without hashing: hashing a several-hundred-MiB file on every
+    /// settings refresh would stall the page, and the file only changes through
+    /// install/delete/verify.
     #[must_use]
     pub fn status(&self) -> ModelStatus {
         let published = self.path();
@@ -209,25 +294,21 @@ impl ModelStore {
             .and_then(|path| fs::metadata(path).ok())
             .map(|meta| meta.len())
             .unwrap_or(0);
-        let bundled = published_len != self.bytes && bundled_len == self.bytes;
+        let bundled = published_len != self.spec.bytes && bundled_len == self.spec.bytes;
         ModelStatus {
-            id: if self.file == MODEL_FILE {
-                MODEL_ID.to_string()
-            } else {
-                LIVE_MODEL_ID.to_string()
-            },
-            file: self.file.to_string(),
-            label: self.label.to_string(),
+            id: self.spec.id.to_string(),
+            file: self.spec.file.to_string(),
+            label: self.spec.label.to_string(),
             license: MODEL_LICENSE.to_string(),
-            bytes: self.bytes,
-            bytes_on_disk: if published_len == self.bytes {
+            bytes: self.spec.bytes,
+            bytes_on_disk: if published_len == self.spec.bytes {
                 published_len
             } else if bundled {
-                self.bytes
+                self.spec.bytes
             } else {
                 published_len.max(partial_len)
             },
-            installed: published_len == self.bytes || bundled,
+            installed: published_len == self.spec.bytes || bundled,
             downloading: false,
             error: None,
             bundled,
@@ -238,10 +319,6 @@ impl ModelStore {
     /// before a job starts, so a truncated or replaced file fails with a code
     /// instead of a decoder panic.
     pub fn verify(&self) -> Result<()> {
-        // A file that is there but the wrong size is a corrupt download, not a
-        // missing one: verify what is on disk and let it fail with the code that
-        // says so. Only when nothing was ever published do we fall back to the
-        // copy that came with the app.
         let published = self.path();
         let path = if fs::metadata(&published).map(|m| m.len()).unwrap_or(0) > 0 {
             published
@@ -253,18 +330,14 @@ impl ModelStore {
         let meta = fs::metadata(&path).map_err(|_| {
             Error::conflict(codes::MODEL_MISSING, "the Whisper model is not installed")
         })?;
-        if meta.len() != self.bytes {
+        if meta.len() != self.spec.bytes {
             return Err(Error::conflict(
                 codes::MODEL_INVALID,
-                format!(
-                    "model is {} bytes, expected {}",
-                    meta.len(),
-                    self.bytes
-                ),
+                format!("model is {} bytes, expected {}", meta.len(), self.spec.bytes),
             ));
         }
         let actual = sha256_file(&path)?;
-        if !actual.eq_ignore_ascii_case(self.sha) {
+        if !actual.eq_ignore_ascii_case(self.spec.sha256) {
             return Err(Error::conflict(
                 codes::MODEL_INVALID,
                 format!("model hash {actual} does not match the pinned build"),
@@ -275,38 +348,39 @@ impl ModelStore {
 
     /// Download or resume, verify, then publish atomically.
     ///
-    /// `cancel` is checked between chunks; a cancelled download leaves the
-    /// `.partial` file in place so the next attempt resumes where it stopped.
+    /// `cancel` is checked between chunks; a cancelled or interrupted download
+    /// leaves the `.partial` file in place so the next attempt resumes where it
+    /// stopped, from whichever mirror answers the next Range request.
     pub fn install(
         &self,
         cancel: &AtomicBool,
         mut on_progress: impl FnMut(u64, u64),
     ) -> Result<()> {
         self.ensure_dir()?;
+        let bytes = self.spec.bytes;
         let partial = self.partial();
         let mut offset = fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
-        if offset > MODEL_BYTES {
-            // A partial longer than the target cannot be a prefix of it.
+        if offset > bytes {
             fs::remove_file(&partial)?;
             offset = 0;
         }
 
-        if offset < MODEL_BYTES {
-            download_into(&partial, offset, cancel, &mut on_progress)?;
+        if offset < bytes {
+            let urls = mirror_urls(self.spec.file);
+            download_into(&partial, offset, bytes, &urls, cancel, &mut on_progress)?;
         }
-        on_progress(MODEL_BYTES, MODEL_BYTES);
+        on_progress(bytes, bytes);
 
         let got = fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
-        if got != MODEL_BYTES {
+        if got != bytes {
             return Err(Error::conflict(
                 codes::MODEL_DOWNLOAD,
-                format!("download stopped at {got} of {MODEL_BYTES} bytes"),
+                format!("download stopped at {got} of {bytes} bytes"),
             ));
         }
 
-        // Verify the temporary file before it can become the real one.
         let actual = sha256_file(&partial)?;
-        if !actual.eq_ignore_ascii_case(self.sha) {
+        if !actual.eq_ignore_ascii_case(self.spec.sha256) {
             let _ = fs::remove_file(&partial);
             return Err(Error::conflict(
                 codes::MODEL_INVALID,
@@ -319,6 +393,19 @@ impl ModelStore {
             fs::remove_file(&published)?;
         }
         fs::rename(&partial, &published)?;
+        Ok(())
+    }
+
+    /// Remove the downloaded copy and any partial left behind. A runtime copy
+    /// that came inside a legacy installer is not touched.
+    pub fn delete(&self) -> Result<()> {
+        for path in [self.path(), self.partial()] {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(Error::Io(error)),
+            }
+        }
         Ok(())
     }
 }
@@ -337,20 +424,61 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Copy the remote file into `partial`, continuing from `offset` when the server
-/// honours a range request and restarting when it does not.
+/// Try every mirror in order, resuming from whatever bytes are already on disk.
+///
+/// A failed mirror is not a failed download: the next one gets a Range request
+/// from the current partial file. If a mirror ignores Range and sends the whole
+/// file, the partial is truncated and that mirror's copy starts over. The
+/// verified SHA-256 is the final arbiter, so a mirror cannot serve different
+/// bytes and pass.
 fn download_into(
     partial: &Path,
-    mut offset: u64,
+    initial_offset: u64,
+    bytes: u64,
+    urls: &[String],
     cancel: &AtomicBool,
     on_progress: &mut impl FnMut(u64, u64),
 ) -> Result<()> {
-    // A connect timeout only: a 252 MiB transfer over a slow link must not be
-    // killed by a read deadline, and the loop below checks `cancel` per chunk.
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(30))
         .build();
-    let mut request = agent.get(MODEL_URL);
+    let mut last_error: Option<Error> = None;
+    for url in urls {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::conflict(codes::CANCELED, "model download cancelled"));
+        }
+        let mut offset = fs::metadata(partial).map(|m| m.len()).unwrap_or(initial_offset);
+        if offset > bytes {
+            let _ = fs::remove_file(partial);
+            offset = 0;
+        }
+        match download_one(&agent, url, partial, offset, bytes, cancel, on_progress) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.code() == codes::CANCELED => return Err(error),
+            Err(error) => {
+                crate::log::warn(format!(
+                    "meetings: model mirror {url} failed ({}); trying the next one",
+                    error
+                ));
+                last_error = Some(error);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        Error::conflict(codes::MODEL_DOWNLOAD, "no model mirror answered")
+    }))
+}
+
+fn download_one(
+    agent: &ureq::Agent,
+    url: &str,
+    partial: &Path,
+    mut offset: u64,
+    bytes: u64,
+    cancel: &AtomicBool,
+    on_progress: &mut impl FnMut(u64, u64),
+) -> Result<()> {
+    let mut request = agent.get(url);
     if offset > 0 {
         request = request.set("Range", &format!("bytes={offset}-"));
     }
@@ -377,7 +505,7 @@ fn download_into(
     };
 
     let mut written = offset;
-    on_progress(written, MODEL_BYTES);
+    on_progress(written, bytes);
     let mut reader = response.into_reader();
     let mut buffer = vec![0u8; 256 * 1024];
     loop {
@@ -393,13 +521,13 @@ fn download_into(
         }
         file.write_all(&buffer[..read])?;
         written += read as u64;
-        if written > MODEL_BYTES {
+        if written > bytes {
             return Err(Error::conflict(
                 codes::MODEL_INVALID,
                 "the remote file is larger than the pinned model",
             ));
         }
-        on_progress(written, MODEL_BYTES);
+        on_progress(written, bytes);
     }
     file.flush()?;
     Ok(())
@@ -1384,6 +1512,82 @@ mod tests {
             end_sample: 16_000,
         }];
         assert!(!is_silence(&spans, 0.0001), "speech was found");
+    }
+
+    #[test]
+    fn a_download_falls_back_to_the_next_mirror_and_resumes_the_partial() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn serve(status: &'static str, body: &'static [u8], seen_range: std::sync::Arc<std::sync::Mutex<bool>>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().expect("accept");
+                let mut request = [0u8; 4096];
+                let read = socket.read(&mut request).unwrap_or(0);
+                let text = String::from_utf8_lossy(&request[..read]).to_ascii_lowercase();
+                if text.contains("range: bytes=5-") {
+                    *seen_range.lock().expect("range") = true;
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes());
+                let _ = socket.write_all(body);
+            });
+            format!("http://127.0.0.1:{port}/model.bin")
+        }
+
+        let root = temp_root("mirror-resume");
+        let partial = root.join("model.partial");
+        std::fs::write(&partial, b"hello").expect("partial");
+        let range_seen = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let fail = serve("503 Service Unavailable", b"", std::sync::Arc::clone(&range_seen));
+        let good = serve("206 Partial Content", b"world", std::sync::Arc::clone(&range_seen));
+        let urls = vec![fail, good];
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        download_into(&partial, 5, 10, &urls, &cancel, &mut |done, total| {
+            seen.push((done, total))
+        })
+        .expect("download");
+        assert_eq!(std::fs::read(&partial).expect("read"), b"helloworld");
+        assert!(*range_seen.lock().expect("range"), "the second mirror got a Range request");
+        assert!(seen.iter().any(|(done, total)| *done == 10 && *total == 10));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_catalogue_has_several_models_and_multiple_mirrors() {
+        assert!(MODELS.len() >= 6);
+        let mut ids = std::collections::HashSet::new();
+        for spec in MODELS {
+            assert!(ids.insert(spec.id), "duplicate model id {}", spec.id);
+            let urls = mirror_urls(spec.file);
+            assert!(urls.len() >= 3, "{} has too few mirrors", spec.id);
+            for url in &urls {
+                assert!(url.ends_with(spec.file));
+                assert!(url.starts_with("https://"));
+            }
+        }
+    }
+
+    #[test]
+    fn deleting_a_model_removes_the_published_file_and_partial() {
+        let root = temp_root("delete");
+        let store = ModelStore::new(&root);
+        std::fs::create_dir_all(store.dir()).expect("dir");
+        std::fs::write(store.path(), b"published").expect("published");
+        std::fs::write(store.partial(), b"partial").expect("partial");
+
+        store.delete().expect("delete");
+        assert!(!store.path().exists());
+        assert!(!store.partial().exists());
+        // Deleting again is a no-op, not a refusal.
+        store.delete().expect("delete twice");
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

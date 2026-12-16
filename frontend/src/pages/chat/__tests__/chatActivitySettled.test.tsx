@@ -140,20 +140,21 @@ describe('a status becomes a phase', () => {
 })
 
 describe('a settled turn folds into one summary (A01)', () => {
-  it('draws one line and the answer, then the five calls in order', async () => {
+  it('keeps reasoning as collapsed rows and folds the calls into summaries', async () => {
     render(<Turn parts={fullTurn()} status="completed" />)
 
-    // Collapsed: one line, and not a single step is in the document.
-    expect(screen.getAllByTestId('chat-activity-summary')).toHaveLength(1)
+    // Reasoning is always a collapsed row of its own; the tool calls around it
+    // fold into summary rows, with no step rendered before a row is opened.
+    expect(screen.getAllByTestId('chat-activity-thinking')).toHaveLength(2)
+    expect(screen.getAllByTestId('chat-activity-summary')).toHaveLength(2)
     expect(screen.queryAllByTestId('chat-activity-tool')).toHaveLength(0)
     expect(screen.getByTestId('chat-live-text')).toHaveTextContent('安装包已生成。')
-    // The answer is the only prose: the reasoning is not text.
     expect(screen.getAllByTestId('chat-live-text')).toHaveLength(1)
 
-    await userEvent.click(head(screen.getByTestId('chat-activity-summary')))
+    for (const summary of screen.getAllByTestId('chat-activity-summary')) {
+      await userEvent.click(head(summary))
+    }
 
-    // Two reads and three commands: reasoning is a live-only ticker, so a
-    // settled turn keeps the work and the answer, never a copy of the thinking.
     expect(steps().map((step) => step.dataset.activityKey)).toEqual([
       `${RUN}:2`,
       `${RUN}:3`,
@@ -163,16 +164,16 @@ describe('a settled turn folds into one summary (A01)', () => {
     ])
     const calls = screen.getAllByTestId('chat-activity-tool')
     expect(calls.map((step) => step.dataset.status)).toEqual(['ok', 'ok', 'ok', 'ok', 'ok'])
-    expect(screen.queryByTestId('chat-activity-thinking')).toBeNull()
     expect(screen.queryByTestId('chat-live-thinking')).toBeNull()
   })
 
   it('says only what the calls can prove', async () => {
     render(<Turn parts={fullTurn()} status="completed" />)
-    const summary = screen.getByTestId('chat-activity-summary')
-    expect(summary).toHaveTextContent('读取文件 2 次，执行了 3 条命令')
+    const summaries = screen.getAllByTestId('chat-activity-summary')
+    expect(summaries[0]).toHaveTextContent('读取文件 2 次')
+    expect(summaries[1]).toHaveTextContent('执行了 3 条命令')
 
-    await userEvent.click(head(summary))
+    await userEvent.click(head(summaries[0]))
     // Nothing here was measured: no duration, no tokens, no diff, no file count.
     const text = screen.getByTestId('scroller').textContent ?? ''
     expect(text).not.toMatch(/秒/)
@@ -211,7 +212,7 @@ describe('a settled turn folds into one summary (A01)', () => {
 })
 
 describe('a call that has to stay visible', () => {
-  it('is its own card, and the summary says what still worked', async () => {
+  it('keeps a failed call inside the summary and states how many failed', async () => {
     const parts = [
       call(1, 'read', '{"path":"a.md"}', true, 'a'),
       call(2, 'read', '{"path":"b.md"}', true, 'b'),
@@ -220,21 +221,18 @@ describe('a call that has to stay visible', () => {
     render(<Turn parts={parts} status="completed" />)
 
     const summary = screen.getByTestId('chat-activity-summary')
-    // Not "ran 3 commands": one of them failed, and the row says so.
-    expect(summary).toHaveTextContent('另有 2 次成功调用')
-    expect(summary).not.toHaveTextContent('执行了')
-
-    // The failure is readable without opening anything, and it is not a step.
-    const failed = screen.getByTestId('chat-live-tool')
-    expect(failed.dataset.status).toBe('failed')
-    expect(within(failed).getByTestId('chat-tool-status')).toHaveTextContent('工具失败')
-    expect(within(summary).queryByTestId('chat-live-tool')).toBeNull()
+    // The failed command is counted in the total and named as failed; it is not
+    // a separate card outside the row.
+    expect(summary).toHaveTextContent('读取文件 2 次，执行了 1 条命令 · 其中 1 条失败')
+    expect(screen.queryByTestId('chat-live-tool')).toBeNull()
 
     await userEvent.click(head(summary))
-    // Two steps in the group, and the failure is still outside it.
-    expect(screen.getAllByTestId('chat-activity-tool')).toHaveLength(2)
-    expect(within(screen.getByTestId('chat-activity-summary')).queryByTestId('chat-live-tool')).toBeNull()
-    expect(screen.getByTestId('chat-live-tool').dataset.status).toBe('failed')
+    expect(screen.getAllByTestId('chat-activity-tool')).toHaveLength(3)
+    const failed = screen
+      .getAllByTestId('chat-activity-tool')
+      .find((row) => row.dataset.activityKey === `${RUN}:3`) as HTMLElement
+    expect(failed.dataset.status).toBe('failed')
+    expect(within(failed).getByTestId('chat-tool-status')).toHaveTextContent('工具失败')
   })
 
   it('keeps the pictures of an image result visible while the text is folded', () => {
@@ -264,7 +262,7 @@ describe('a call that stays outside a group', () => {
     return [
       call(1, 'bash', 'git status --short', true, 'clean'),
       call(2, 'bash', 'npm run build', true, 'built'),
-      call(3, 'bash', BOOM_ARGS, false, ''),
+      call(3, 'bash', BOOM_ARGS, null, ''),
       call(4, 'bash', 'screenshot', true, 'saved', [{ data: PNG, mimeType: 'image/png' }]),
     ]
   }
@@ -276,9 +274,9 @@ describe('a call that stays outside a group', () => {
   it('is titled by what it ran, not by its arguments (A05)', async () => {
     render(<Turn parts={outsideTurn()} status="completed" />)
 
-    // The failure is still a card of its own, but the line is the command's
+    // An unresolved call stays a card of its own, and the line is the command's
     // first line: the JSON around it belongs in the detail, not the transcript.
-    const failed = card('failed')
+    const failed = card('unknown')
     expect(argOf(failed).textContent).toBe(COMMAND)
     // Nor does the hover title carry what the row refuses to print.
     expect(argOf(failed)).toHaveAttribute('title', COMMAND)
@@ -309,7 +307,7 @@ describe('a call that stays outside a group', () => {
       BOOM_ARGS,
       'screenshot',
     ])
-    expect(argOf(card('failed'))).toHaveAttribute('title', BOOM_ARGS)
+    expect(argOf(card('unknown'))).toHaveAttribute('title', BOOM_ARGS)
   })
 })
 
@@ -319,7 +317,7 @@ describe('the icon of a card outside a group', () => {
       <Turn
         parts={[
           call(1, 'read', '{"path":"a.md"}', true, 'a'),
-          call(2, 'bash', 'cargo build', false, 'error: missing crate'),
+          call(2, 'bash', 'cargo build', null, ''),
         ]}
         status="completed"
       />,
@@ -454,9 +452,11 @@ describe('the reader keeps what they opened', () => {
 
   it('starts folded on a turn nobody has opened yet', () => {
     render(<Turn parts={fullTurn()} status="completed" />)
-    const summary = screen.getByTestId('chat-activity-summary')
-    expect(summary).toHaveAttribute('data-open', 'false')
-    expect(head(summary)).toHaveAttribute('aria-expanded', 'false')
+    const summaries = screen.getAllByTestId('chat-activity-summary')
+    for (const summary of summaries) {
+      expect(summary).toHaveAttribute('data-open', 'false')
+      expect(head(summary)).toHaveAttribute('aria-expanded', 'false')
+    }
     expect(document.querySelectorAll('.chat-activity-step')).toHaveLength(0)
   })
 
@@ -466,9 +466,10 @@ describe('the reader keeps what they opened', () => {
       invoke,
     }
     render(<Turn parts={fullTurn()} status="completed" />)
+    const summary = screen.getAllByTestId('chat-activity-summary')[0]
     for (let round = 0; round < 10; round += 1) {
-      await userEvent.click(head(screen.getByTestId('chat-activity-summary')))
-      await userEvent.click(head(screen.getByTestId('chat-activity-summary')))
+      await userEvent.click(head(summary))
+      await userEvent.click(head(summary))
     }
     expect(invoke).not.toHaveBeenCalled()
   })
@@ -567,8 +568,9 @@ describe('focus after the rows are replaced', () => {
   /** A settled turn with the summary open, so both kinds of row exist. */
   async function renderOpenTurn() {
     render(<Turn parts={fullTurn()} status="completed" />)
-    await userEvent.click(head(screen.getByTestId('chat-activity-summary')))
-    return screen.getByTestId('chat-activity-summary')
+    const summaries = screen.getAllByTestId('chat-activity-summary')
+    for (const summary of summaries) await userEvent.click(head(summary))
+    return summaries[0]
   }
 
   it('lands on the same step when it is still on screen', async () => {
@@ -585,15 +587,15 @@ describe('focus after the rows are replaced', () => {
   it('falls back to the first row of the turn when the one it held is folded away', () => {
     render(<Turn parts={fullTurn()} status="completed" />)
     const scroller = screen.getByTestId('scroller')
-    const summary = screen.getByTestId('chat-activity-summary')
-    expect(restoreActivityFocus(scroller, RUN, `${RUN}:2`)).toBe(true)
-    expect(document.activeElement).toBe(head(summary))
+    const first = scroller.querySelector<HTMLElement>('[data-activity-key]')!
+    expect(restoreActivityFocus(scroller, RUN, `${RUN}:99`)).toBe(true)
+    expect(document.activeElement).toBe(head(first))
   })
 
   it('keeps the selection the reader is holding instead of taking focus', async () => {
     await renderOpenTurn()
     const scroller = screen.getByTestId('scroller')
-    const summary = screen.getByTestId('chat-activity-summary')
+    const summary = screen.getAllByTestId('chat-activity-summary')[0]
     const range = document.createRange()
     range.selectNodeContents(summary)
     const selection = window.getSelection()

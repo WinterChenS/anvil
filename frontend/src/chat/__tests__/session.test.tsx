@@ -919,9 +919,10 @@ describe('coming back to the conversation', () => {
     expect(bubble.querySelector('[data-testid="chat-live-thinking"]')).toBeNull()
     expect(bubble.querySelector('[data-testid="chat-live-tool"]')).not.toBeNull()
     const blocks = Array.from(
-      bubble.querySelectorAll<HTMLElement>('[data-testid="chat-live-thinking"], [data-testid="chat-live-tool"], [data-testid="chat-live-text"]'),
+      bubble.querySelectorAll<HTMLElement>('[data-testid="chat-live-thinking"], [data-testid="chat-activity-thinking"], [data-testid="chat-live-tool"], [data-testid="chat-live-text"]'),
     )
     expect(blocks.map((block) => block.dataset.testid)).toEqual([
+      'chat-activity-thinking',
       'chat-live-tool',
       'chat-live-text',
     ])
@@ -1036,12 +1037,11 @@ describe('coming back to the conversation', () => {
       </MemoryRouter>,
     )
 
-    // The turn failed after one successful call. Its reasoning was a live-only
-    // ticker, so only the call remains; the reasoning must not come back as a
-    // settled card the reader can open.
+    // The turn failed after one successful call. Its reasoning stays as a
+    // collapsed row in the transcript, no longer as a live-only ticker.
     const tool = await screen.findByTestId('chat-activity-tool')
     expect(tool).toHaveTextContent('运行')
-    expect(screen.queryByTestId('chat-activity-thinking')).toBeNull()
+    expect(screen.getByTestId('chat-activity-thinking')).toBeInTheDocument()
     expect(screen.queryByTestId('chat-live-thinking')).toBeNull()
     // The row exists to carry those steps; it holds no answer, so there is no
     // prose block and nothing to copy.
@@ -2298,12 +2298,12 @@ describe('chat context and approvals', () => {
       '先读文件再回答',
     )
     await waitFor(() => expect(screen.getByTestId('chat-message-agent')).toBeInTheDocument())
-    // Once the burst is over the tape leaves the transcript: no settled copy,
-    // no disclosure behind a click.
+    // Once the burst is over the rolling ticker leaves, but the reasoning
+    // stays as a collapsed row the reader can open.
     const agent = screen.getByTestId('chat-message-agent')
     expect(agent.querySelector('.chat-live-text')).not.toBeNull()
     expect(within(agent).queryByTestId('chat-live-thinking')).toBeNull()
-    expect(within(agent).queryByTestId('chat-activity-thinking')).toBeNull()
+    expect(within(agent).getByTestId('chat-activity-thinking')).toBeInTheDocument()
     expect(screen.queryByTestId('chat-live-thinking')).toBeNull()
     expect(screen.queryByTestId('chat-thinking')).toBeNull()
   })

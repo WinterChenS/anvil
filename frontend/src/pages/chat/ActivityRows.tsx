@@ -382,6 +382,10 @@ export function describeActivity(
   // still holds an unresolved call never reads as finished.
   const settled = phase === 'completed' || phase === 'live'
   const finished = settled && unresolved === 0 && counts.pending === 0
+  // A settled row that contains a failure still counts every call it made —
+  // failed ones included — and says how many failed. The failed card remains
+  // outside the row, but the sentence must not claim only the successes.
+  const countedDone = settled && counts.pending === 0 && counts.unknown === 0
   const present = CATEGORY_ORDER.map((category) => ({ category, count: counts[category] })).filter(
     (entry) => entry.count > 0,
   )
@@ -415,15 +419,17 @@ export function describeActivity(
       .reduce((total, entry) => total + entry.count, 0)
   }
 
-  const stem = finished ? DONE_STEM : COUNT_STEM
+  const stem = countedDone || finished ? DONE_STEM : COUNT_STEM
   const segments = shown.map((entry) => counted(stem[entry.category], entry.count, language, t))
   if (remainder > 0) segments.push(counted('chat.activity.remainder', remainder, language, t))
   let line = segments.join(list)
-  // A failure is not the whole row: say what did work, and only that.
-  if (unresolved > 0 && counts.ok > 0) {
+  // Say how many of the counted calls failed; the row still totals all calls.
+  if (counts.failed > 0 && line) {
+    line += clause + t('chat.activity.failedSuffix', { count: counts.failed })
+  } else if (unresolved > 0 && counts.ok > 0) {
     line += clause + t('chat.activity.alsoSucceeded', { count: counts.ok })
   }
-  if (unresolved > 0 && counts.pending > 0) {
+  if (counts.pending > 0) {
     line += clause + t('chat.activity.runningSuffix', { count: counts.pending })
   }
   return sentence(line)

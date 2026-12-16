@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -646,24 +647,49 @@ export function TurnPartsList({
   const ownDisclosure = useActivityDisclosure('turn')
   const gate = disclosure ?? ownDisclosure
   if (parts.length === 0) return null
-  // Reasoning is shown only while it is the live tail: one line-scrolling
-  // ticker while the model thinks, nothing once it moves on to a tool or the
-  // answer. Earlier bursts stay out of the transcript too; a settled turn keeps
-  // only its work and its answer.
+  // Reasoning stays in the transcript as a collapsed row, both while it
+  // streams and after the turn settles. While the last burst is live, a
+  // line-scrolling ticker sits above that collapsed row; it disappears when the
+  // burst ends, leaving the row to open on demand. Earlier bursts are rows too.
   const activeThinking =
     live && parts[parts.length - 1].kind === 'thinking'
       ? (parts[parts.length - 1] as Extract<TurnPart, { kind: 'thinking' }>)
       : null
-  const visible = parts.filter((part) => part.kind !== 'thinking')
-  if (visible.length === 0 && !activeThinking) return null
+  const visible = parts
+  const bodyParts = activeThinking
+    ? visible.filter((part) => part !== activeThinking)
+    : visible
+  if (visible.length === 0) return null
   const last = visible[visible.length - 1]
-  const ticker = activeThinking ? <ThinkingTicker key={`think-${activeThinking.key}`} text={activeThinking.text} /> : null
   const activity: ActivityPhase = phase ?? (live ? 'live' : 'unverified')
   // `null` is the untouched path below; the four others all fold.
   const folded: 'live' | 'completed' | 'aborted' | 'failed' | null =
     activity === 'unverified' ? null : activity
+  /**
+   * A burst of reasoning inside a settled group.
+   *
+   * It is a step like any other, so the summary's list reads in the order the
+   * turn happened; it has no result state, only its own size.
+   */
+  const renderThinkingStep = (part: Extract<TurnPart, { kind: 'thinking' }>): ReactNode => (
+    <ActivityRow
+      key={part.key}
+      testId="chat-activity-thinking"
+      activityKey={part.key}
+      icon="sparkle"
+      label={t('chat.activity.thinking')}
+      note={t('chat.activity.charCount', { count: part.text.length })}
+      open={gate.stepOpen(part.key)}
+      onToggle={() => gate.toggleStep(part.key)}
+    >
+      <div className="chat-activity-thinking">{part.text}</div>
+    </ActivityRow>
+  )
+
   const renderOriginal = (part: TurnPart): ReactNode => {
-    if (part.kind === 'thinking') return null
+    if (part.kind === 'thinking') {
+      return renderThinkingStep(part)
+    }
     if (part.kind === 'tool') {
       // `live` means the turn is still running: a call without a result is
       // waiting there, and unknown everywhere else.
@@ -756,11 +782,18 @@ export function TurnPartsList({
     )
   }
 
+  const activeThinkingRow = activeThinking ? (
+    <Fragment key={`think-wrap-${activeThinking.key}`}>
+      <ThinkingTicker text={activeThinking.text} />
+      {renderThinkingStep(activeThinking)}
+    </Fragment>
+  ) : null
+
   if (folded === null) {
     return (
       <div className="chat-parts" data-testid="chat-turn-parts">
-        {visible.map(renderOriginal)}
-        {ticker}
+        {bodyParts.map(renderOriginal)}
+        {activeThinkingRow}
       </div>
     )
   }
@@ -801,33 +834,8 @@ export function TurnPartsList({
     )
   }
 
-  /**
-   * A burst of reasoning inside a settled group.
-   *
-   * It is a step like any other, so the summary's list reads in the order the
-   * turn happened; it has no result state, only its own size.
-   */
-  const renderThinkingStep = (
-    part: Extract<TurnPart, { kind: 'thinking' }>,
-    standalone = false,
-  ): ReactNode => (
-    <ActivityStep
-      key={part.key}
-      testId="chat-activity-thinking"
-      activityKey={part.key}
-      icon="sparkle"
-      action={t('chat.activity.thinking')}
-      note={t('chat.activity.charCount', { count: part.text.length })}
-      open={gate.stepOpen(part.key)}
-      onToggle={() => gate.toggleStep(part.key)}
-      standalone={standalone}
-    >
-      <div className="chat-activity-thinking">{part.text}</div>
-    </ActivityStep>
-  )
-
   const renderMember = (member: ProcessPart, standalone = false): ReactNode =>
-    member.kind === 'tool' ? renderStep(member, standalone) : renderThinkingStep(member, standalone)
+    member.kind === 'tool' ? renderStep(member, standalone) : renderThinkingStep(member)
 
   /** One folded group: a line while closed, its ordered steps while open. */
   const renderGroup = (node: Extract<DisplayNode, { kind: 'batch' | 'summary' }>): ReactNode => {
@@ -886,26 +894,46 @@ export function TurnPartsList({
     )
   }
 
+  const renderNode = (node: DisplayNode): ReactNode => {
+    if (node.kind !== 'original') return renderGroup(node)
+    // A call that had to stay outside a group — failed, unresolved or holding
+    // pictures — keeps its own card, titled by the same short target.
+    if (node.part.kind === 'tool') {
+      return (
+        <LiveToolCard
+          key={node.part.key}
+          tool={node.part.tool}
+          settled={!isLive}
+          target={callTitle(node.part.tool)}
+        />
+      )
+    }
+    return renderOriginal(node.part)
+  }
+
+  // Thinking is a visible collapsed row of its own, so project each stretch of
+  // tool calls separately and keep the reasoning between them in order.
+  const foldedNodes: ReactNode[] = []
+  let toolRun: TurnPart[] = []
+  const flushTools = () => {
+    if (toolRun.length === 0) return
+    for (const node of projectActivity(toolRun, folded)) foldedNodes.push(renderNode(node))
+    toolRun = []
+  }
+  for (const part of bodyParts) {
+    if (part.kind === 'thinking') {
+      flushTools()
+      foldedNodes.push(renderOriginal(part))
+    } else {
+      toolRun.push(part)
+    }
+  }
+  flushTools()
+
   return (
     <div className="chat-parts" data-testid="chat-turn-parts">
-      {projectActivity(visible, folded).map((node) => {
-        if (node.kind !== 'original') return renderGroup(node)
-        // A call that had to stay outside a group — failed, unresolved or
-        // holding pictures — keeps its own card, titled by the same short
-        // target its neighbours use instead of its whole argument JSON.
-        if (node.part.kind === 'tool') {
-          return (
-            <LiveToolCard
-              key={node.part.key}
-              tool={node.part.tool}
-              settled={!isLive}
-              target={callTitle(node.part.tool)}
-            />
-          )
-        }
-        return renderOriginal(node.part)
-      })}
-      {ticker}
+      {foldedNodes}
+      {activeThinkingRow}
     </div>
   )
 }

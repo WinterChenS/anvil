@@ -18,7 +18,7 @@ use super::service::{
     MeetingDetail, MeetingPage, MeetingService, OverlayView, StartRequest, TranscriptView,
     WireError,
 };
-use super::transcription::ModelStatus;
+use super::transcription::{ModelCatalog, ModelStatus};
 
 #[tauri::command]
 pub fn meeting_capabilities(service: State<'_, MeetingService>) -> Capabilities {
@@ -637,6 +637,11 @@ pub fn meeting_set_language(
 }
 
 #[tauri::command]
+pub fn meeting_models(service: State<'_, MeetingService>) -> Result<ModelCatalog, WireError> {
+    service.model_catalog().map_err(WireError::from)
+}
+
+#[tauri::command]
 pub fn meeting_model_status(service: State<'_, MeetingService>) -> ModelStatus {
     service.model_status()
 }
@@ -644,13 +649,35 @@ pub fn meeting_model_status(service: State<'_, MeetingService>) -> ModelStatus {
 #[tauri::command]
 pub fn meeting_model_install(
     service: State<'_, MeetingService>,
-) -> Result<ModelStatus, WireError> {
-    service.install_model().map_err(WireError::from)
+    model_id: Option<String>,
+) -> Result<ModelCatalog, WireError> {
+    service
+        .install_model(model_id.as_deref())
+        .map_err(WireError::from)
 }
 
 #[tauri::command]
-pub fn meeting_model_cancel(service: State<'_, MeetingService>) -> Result<ModelStatus, WireError> {
+pub fn meeting_model_cancel(service: State<'_, MeetingService>) -> Result<ModelCatalog, WireError> {
     service.cancel_model_download().map_err(WireError::from)
+}
+
+#[tauri::command]
+pub fn meeting_model_select(
+    service: State<'_, MeetingService>,
+    role: String,
+    model_id: String,
+) -> Result<ModelCatalog, WireError> {
+    service
+        .select_model(&role, &model_id)
+        .map_err(WireError::from)
+}
+
+#[tauri::command]
+pub fn meeting_model_delete(
+    service: State<'_, MeetingService>,
+    model_id: String,
+) -> Result<ModelCatalog, WireError> {
+    service.delete_model(&model_id).map_err(WireError::from)
 }
 
 #[tauri::command]

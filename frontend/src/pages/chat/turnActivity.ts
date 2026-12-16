@@ -302,7 +302,10 @@ function joinsLiveBatch(part: TurnPart): part is Extract<TurnPart, { kind: 'tool
  */
 function joinsSummary(part: TurnPart): part is ProcessPart {
   if (part.kind === 'thinking') return true
-  return part.kind === 'tool' && part.tool.ok === true && !hasImages(part.tool)
+  // A failed call belongs to the same history row as the calls around it: the
+  // summary counts it in the total and names how many failed. Only a call with
+  // no result yet (unknown) or an image result stays outside.
+  return part.kind === 'tool' && part.tool.ok !== null && !hasImages(part.tool)
 }
 
 /**

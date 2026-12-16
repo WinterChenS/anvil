@@ -118,16 +118,16 @@ describe('the sentence a folded row says', () => {
   it('never reads as all-clear when one call failed', () => {
     const mixed = counts({ tools: 3, ok: 2, failed: 1, command: 3 })
     const zh = say(mixed, 'completed', 'zh-CN')
-    expect(zh).toBe('命令 3 次 · 另有 2 次成功调用')
-    expect(zh).not.toContain('执行了')
-    expect(zh).not.toContain('已完成')
+    expect(zh).toBe('执行了 3 条命令 · 其中 1 条失败')
+    expect(zh).toContain('3 条命令')
     const en = say(mixed, 'completed', 'en-US')
-    expect(en).toBe('3 command calls · 2 more succeeded')
-    expect(en).not.toContain('Ran')
+    expect(en).toBe('Ran 3 commands · 1 failed')
   })
 
-  it('drops the success tail when nothing succeeded', () => {
-    expect(say(counts({ tools: 1, failed: 1, command: 1 }), 'completed', 'zh-CN')).toBe('命令 1 次')
+  it('names the failed count even when nothing succeeded', () => {
+    expect(say(counts({ tools: 1, failed: 1, command: 1 }), 'completed', 'zh-CN')).toBe(
+      '执行了 1 条命令 · 其中 1 条失败',
+    )
     // A call that ended without a result is not a success either.
     expect(say(counts({ tools: 1, unknown: 1, read: 1 }), 'completed', 'zh-CN')).toBe('读取 1 次')
   })
