@@ -80,6 +80,7 @@ import {
   restoreAnchor,
   tailHeightFor,
   topOffsetFor,
+  userPinKey,
   type ScrollAnchor,
 } from './threadScroll'
 import { ExtensionUiCard } from './ExtensionUiCard'
@@ -1251,6 +1252,7 @@ export default function ChatPage() {
   // expected value distinguishes our own `scrollTop` writes from theirs.
   const threadRef = useRef<HTMLDivElement>(null)
   const tailRef = useRef<HTMLDivElement>(null)
+  const placementObserverRef = useRef<ResizeObserver | null>(null)
   const followRef = useRef(true)
   const expectedScrollRef = useRef<number | null>(null)
   const skipFollowRef = useRef(false)
@@ -1751,10 +1753,11 @@ export default function ChatPage() {
   )
 
   const lastUser = [...visibleMessages].reverse().find((message) => message.role === 'user')
-  // The optimistic copy of every turn uses the same `pending-<session>` id, so
-  // the id alone cannot tell turn two from turn three. Include the words and
-  // the transcript length: a new send always produces a new key.
-  const lastUserKey = lastUser ? `${lastUser.id}:${lastUser.text}:${visibleMessages.length}` : ''
+  // Keyed by the user turn count and its words, not the row id or total
+  // message count: the optimistic id is replaced and a finished turn appends an
+  // assistant row, and neither of those is a new send. Keying on those made
+  // completion re-run the send-lift animation and jump the page upward.
+  const lastUserKey = userPinKey(visibleMessages)
 
   // Keep an empty tail at the end of the column whose height is exactly the
   // room the newest question needs to reach the top of the viewport. With that
@@ -1800,6 +1803,8 @@ export default function ChatPage() {
     // A fresh selection — including selecting the already-open conversation
     // from the history list — lands on the newest message again.
     placedIdRef.current = null
+    placementObserverRef.current?.disconnect()
+    placementObserverRef.current = null
   }, [currentId, live.epoch])
 
   useLayoutEffect(() => {
@@ -1808,6 +1813,7 @@ export default function ChatPage() {
     if (placedIdRef.current === currentId) return
     placedIdRef.current = currentId
     liftToken.current += 1
+    liftUntilRef.current = 0
     skipFollowRef.current = true
     // Seed the signature from the messages already in the thread, so the next
     // send counts as new (otherwise the first send would look like "first
@@ -1821,20 +1827,32 @@ export default function ChatPage() {
     expectedScrollRef.current = bottom
     node.scrollTop = bottom
     setScrollAway(false)
-    // Images, code blocks and fonts can still grow the column after this frame;
-    // a couple of follow-up passes land on the real tail instead of a short
-    // first guess. They stop if the reader takes the wheel or switches away.
+    // Images, code blocks and fonts can still grow the column after this
+    // frame, and a fresh history detail can arrive after a cached preview. Pin
+    // to the real tail on every layout change until the reader scrolls away or
+    // opens another conversation.
     const settle = () => {
       if (placedIdRef.current !== currentId || !followRef.current) return
+      if (Date.now() < liftUntilRef.current) return
       const again = threadRef.current
       if (!again) return
       const next = bottomOffset(again)
+      if (Math.abs(again.scrollTop - next) <= 1) return
       expectedScrollRef.current = next
       again.scrollTop = next
-      setScrollAway(false)
     }
-    requestAnimationFrame(settle)
-    window.setTimeout(settle, 180)
+    const frame = requestAnimationFrame(settle)
+    const timer = window.setTimeout(settle, 180)
+    placementObserverRef.current?.disconnect()
+    if (typeof ResizeObserver === 'function') {
+      const observer = new ResizeObserver(settle)
+      observer.observe(node.querySelector<HTMLElement>('.chat-thread-inner') ?? node)
+      placementObserverRef.current = observer
+    }
+    // The frame/timer ids are local: a later render cannot cancel them, but
+    // their guards make them no-ops after a switch or a reader scroll.
+    void frame
+    void timer
   })
 
   // The rail changes the transcript's width in one frame; put the row the
@@ -1930,6 +1948,8 @@ export default function ChatPage() {
   useEffect(
     () => () => {
       if (freshTimer.current) window.clearTimeout(freshTimer.current)
+      placementObserverRef.current?.disconnect()
+      placementObserverRef.current = null
     },
     [],
   )
@@ -1964,6 +1984,11 @@ export default function ChatPage() {
     if (!ended || sample || !followRef.current) return
     const node = threadRef.current
     if (!node) return
+    // A fast turn can finish while the send-lift animation is still running;
+    // that animation aims at the old question at the top, so stop it before
+    // pinning the settled tail or it would drag the page upward.
+    liftToken.current += 1
+    liftUntilRef.current = 0
     // Same reason as focus: a reader holding a selection in the turn loses the
     // words they had marked, because the box scrolls under them.
     if (selectionInActivity(node)) return
@@ -2009,14 +2034,18 @@ export default function ChatPage() {
 
   const onThreadScroll = () => {
     const node = threadRef.current
-    if (node) setScrollAway(!isNearBottom(node))
-    if (!node || !live.running) return
-    if (Date.now() < ignoreScrollUntilRef.current) return
+    if (!node) return
+    const nearBottom = isNearBottom(node)
+    setScrollAway(!nearBottom)
     if (isOurScroll(node, expectedScrollRef.current)) {
       expectedScrollRef.current = null
       return
     }
-    followRef.current = isNearBottom(node)
+    // A wheel or touch already set reader intent; a delayed scroll event during
+    // the send lift must not overwrite it. Outside that window any real scroll
+    // (including keyboard scrolling) decides whether the tail is followed.
+    if (live.running && Date.now() < ignoreScrollUntilRef.current) return
+    followRef.current = nearBottom
   }
 
   // A wheel up is intent even before the scroll event arrives; on a trackpad

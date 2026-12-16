@@ -9,6 +9,27 @@
 /** A reader within this many pixels of the bottom is still following. */
 export const FOLLOW_THRESHOLD = 40
 
+/**
+ * Identity of the newest user message for the "send lifts the question to the
+ * top" animation.
+ *
+ * The optimistic row and its stored replacement have different ids and the
+ * completed transcript has one more message (the answer), so keying on either
+ * of those made a finished turn look like a fresh send and lifted the page
+ * back to the old question. What makes a send new is one more user turn, and
+ * what it says; completion leaves both unchanged.
+ */
+export function userPinKey(messages: readonly { role: string; text: string }[]): string {
+  let count = 0
+  let last = ''
+  for (const message of messages) {
+    if (message.role !== 'user') continue
+    count += 1
+    last = message.text
+  }
+  return count === 0 ? '' : `${count}:${last}`
+}
+
 export function bottomOffset(node: HTMLElement): number {
   return Math.max(0, node.scrollHeight - node.clientHeight)
 }

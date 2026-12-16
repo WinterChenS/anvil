@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   bottomOffset,
+  userPinKey,
   captureAnchor,
   distanceFromBottom,
   FOLLOW_THRESHOLD,
@@ -134,5 +135,31 @@ describe('reading position anchors', () => {
     expect(node.scrollTop).toBe(0)
     expect(restoreAnchor(node, { id: 'gone', offset: 0 })).toBe(false)
     expect(restoreAnchor(node, null)).toBe(false)
+  })
+})
+
+describe('the send-lift key', () => {
+  it('treats an optimistic prompt and its settled copy as the same user turn', () => {
+    const pending = userPinKey([
+      { role: 'user', text: 'old question' },
+      { role: 'assistant', text: 'old answer' },
+      { role: 'user', text: 'new question' },
+    ])
+    const settled = userPinKey([
+      { role: 'user', text: 'old question' },
+      { role: 'assistant', text: 'old answer' },
+      { role: 'user', text: 'new question' },
+      { role: 'assistant', text: 'new answer' },
+    ])
+    expect(settled).toBe(pending)
+    expect(
+      userPinKey([
+        { role: 'user', text: 'old question' },
+        { role: 'assistant', text: 'old answer' },
+        { role: 'user', text: 'new question' },
+        { role: 'assistant', text: 'new answer' },
+        { role: 'user', text: 'new question' },
+      ]),
+    ).not.toBe(settled)
   })
 })

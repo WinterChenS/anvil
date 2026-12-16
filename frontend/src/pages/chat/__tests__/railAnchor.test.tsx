@@ -348,3 +348,48 @@ describe('each conversation keeps its own composer draft', () => {
     expect(screen.getByTestId('chat-attachments')).toHaveTextContent('spec.txt')
   })
 })
+
+describe('opening a history session stays at the bottom', () => {
+  it('pins late media growth to the tail until the reader scrolls away', async () => {
+    const callbacks: ResizeObserverCallback[] = []
+    const original = globalThis.ResizeObserver
+    class FakeResizeObserver {
+      constructor(callback: ResizeObserverCallback) {
+        callbacks.push(callback)
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    Object.defineProperty(globalThis, 'ResizeObserver', {
+      configurable: true,
+      writable: true,
+      value: FakeResizeObserver,
+    })
+    try {
+      await openConversation('s-a')
+      const thread = threadOf()!
+      for (const callback of callbacks) callback([], {} as ResizeObserver)
+      expect(layout.scrollTop).toBe(1600)
+
+      // A late image/code layout grows the column after the first placement.
+      layout.scrollHeight = 2800
+      for (const callback of callbacks) callback([], {} as ResizeObserver)
+      expect(layout.scrollTop).toBe(2200)
+
+      // Once the reader scrolls up, late growth must not pull them back.
+      layout.scrollTop = 900
+      thread.scrollTop = 900
+      fireEvent.scroll(thread)
+      layout.scrollHeight = 3200
+      for (const callback of callbacks) callback([], {} as ResizeObserver)
+      expect(layout.scrollTop).toBe(900)
+    } finally {
+      Object.defineProperty(globalThis, 'ResizeObserver', {
+        configurable: true,
+        writable: true,
+        value: original,
+      })
+    }
+  })
+})
