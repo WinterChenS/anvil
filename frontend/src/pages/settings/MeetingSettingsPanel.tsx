@@ -393,7 +393,6 @@ export default function MeetingSettingsPanel() {
                       onClick={() =>
                         void run(id, async () => {
                           setCatalog(await installModel(model.id))
-                          flash(t('settings.meeting.model.done'), 'ok')
                         })
                       }
                     >

@@ -206,6 +206,8 @@ interface LiveComposer {
   onSync: () => void
   syncing: boolean
   running: boolean
+  /** A manual context compaction is in flight; messages queue behind it. */
+  compacting: boolean
 }
 
 /** A message the reader wrote while a turn was still running. */
@@ -1239,6 +1241,8 @@ export default function ChatPage() {
   // Messages written while a turn is streaming. They are not sent until the
   // reader says "now" (steer) or the turn ends.
   const [queue, setQueue] = useState<QueuedTurn[]>([])
+  /** Context compaction is in flight; the composer queues behind it as well. */
+  const [compactingContext, setCompactingContext] = useState(false)
   /** A queued message handed back to the composer for editing. */
   const [draftRequest, setDraftRequest] = useState<{ id: number; text: string; refs: ContextRef[] } | null>(null)
   const dialogTrigger = useRef<HTMLElement | null>(null)
@@ -2247,7 +2251,7 @@ export default function ChatPage() {
       ...previous,
       { id: `q-${Date.now()}-${previous.length}`, text: prompt, refs: context },
     ])
-    showNotice(t('chat.queue.queued'))
+    showNotice(t(compactingContext ? 'chat.queue.queuedCompact' : 'chat.queue.queued'))
   }
 
   const steerQueued = (id: string) => {
@@ -2289,29 +2293,33 @@ export default function ChatPage() {
     })
   }
 
-  // A queue is a promise about the *next* turn: when this one ends, the head
-  // goes out. Refs rather than dependencies so the effect fires on the running
-  // flag alone instead of on every keystroke that re-creates a callback.
+  // A queue is a promise about the next idle moment: when the running turn or
+  // the context compaction ends, the head goes out. Both are busy states for
+  // the composer, and the queue must not jump ahead of a compaction that is
+  // still rewriting the context. Refs rather than dependencies so the effect
+  // fires on the busy flag alone instead of on every keystroke that re-creates
+  // a callback.
   const queueRef = useRef<QueuedTurn[]>([])
   queueRef.current = queue
   const sendRef = useRef(live.send)
   sendRef.current = live.send
-  const sawRun = useRef(false)
-  const runEpoch = useRef<number | null>(null)
+  const busy = live.running || compactingContext
+  const sawBusy = useRef(false)
+  const busyEpoch = useRef<number | null>(null)
   useEffect(() => {
-    if (live.running) {
-      sawRun.current = true
-      runEpoch.current = live.epoch
+    if (busy) {
+      sawBusy.current = true
+      busyEpoch.current = live.epoch
       return
     }
-    if (!sawRun.current) return
-    sawRun.current = false
-    const ended = runEpoch.current
-    runEpoch.current = null
-    // The reader changed conversation while the turn was still going. That is
-    // the same `running` transition as a finished turn and the opposite event:
-    // the queue belongs to the conversation they left, and sending its head
-    // here would post their text into the thread they moved to.
+    if (!sawBusy.current) return
+    sawBusy.current = false
+    const ended = busyEpoch.current
+    busyEpoch.current = null
+    // The reader changed conversation while the turn or compaction was still
+    // going. That is the same busy→idle transition and the opposite event: the
+    // queue belongs to the conversation they left, and sending its head here
+    // would post their text into the thread they moved to.
     if (ended !== live.epoch) {
       setQueue([])
       return
@@ -2320,7 +2328,7 @@ export default function ChatPage() {
     if (!next) return
     setQueue((previous) => previous.slice(1))
     void sendRef.current(next.text, next.refs)
-  }, [live.running, live.epoch])
+  }, [busy, live.epoch])
 
   // A different conversation has its own queue, its own agents and its own
   // drafts; carrying them across would send text into the wrong thread.
@@ -2395,19 +2403,25 @@ export default function ChatPage() {
   }
 
   const compactHistorySession = (id: string) => {
-    void history.compact(id, COMPACT_KEEP_LAST).then(() => {
-      // A row in the history list can be the conversation that is open. The
-      // page's transcript is its own copy, and it is the copy the reader is
-      // watching: re-read it, or the marker on the host stays invisible here.
-      if (liveSession?.id === id) void live.refresh()
-      showToast(t('chat.live.compacted'))
-    })
+    const liveHere = liveSession?.id === id
+    if (liveHere) setCompactingContext(true)
+    void history
+      .compact(id, COMPACT_KEEP_LAST)
+      .then(() => {
+        // A row in the history list can be the conversation that is open. The
+        // page's transcript is its own copy, and it is the copy the reader is
+        // watching: re-read it, or the marker on the host stays invisible here.
+        if (liveSession?.id === id) void live.refresh()
+        showToast(t('chat.live.compacted'))
+      })
+      .finally(() => {
+        if (liveHere) setCompactingContext(false)
+      })
   }
 
   // The context ring compacts the *open* session, not a history row. It is
   // offered only when pi is idle and there is a ledger to compress; while a
   // turn runs the ring stays a read-only gauge.
-  const [compactingContext, setCompactingContext] = useState(false)
   const compactLiveContext = (instructions?: string) => {
     if (!liveSession || compactingContext) return
     if (live.running) {
@@ -2938,6 +2952,7 @@ export default function ChatPage() {
                     onSync: () => void live.syncModels(),
                     syncing: live.syncing,
                     running: live.running,
+                    compacting: compactingContext,
                   }
                 : null
             }
@@ -4120,6 +4135,7 @@ function Composer({
   // same click.
   const hasDraft = Boolean(text.trim())
   const liveRunning = live !== null && live.running
+  const liveBusy = liveRunning || Boolean(live?.compacting)
   const stopMode = liveRunning && !hasDraft
   const [mentionHits, setMentionHits] = useState<MentionHit[]>([])
   const [mentionMode, setMentionMode] = useState<MentionMode>('all')
@@ -4319,10 +4335,13 @@ function Composer({
       return
     }
     if (!live || !text.trim()) return
-    // A turn that is still streaming does not refuse the message: it goes to
-    // the queue above the field, where the reader can send it into the live
-    // run, edit it, or withdraw it before it is ever sent.
-    if (live.running) {
+    // A turn that is still streaming, or a context compaction that is still
+    // running, does not refuse the message: it goes to the queue above the
+    // field, where the reader can send it into the live run, edit it, or
+    // withdraw it before it is ever sent. The queue drains as soon as the
+    // compaction finishes, so the message is not lost or thrown at a context
+    // that is being rewritten.
+    if (live.running || live.compacting) {
       live.onQueue(text, refs(text))
     } else {
       live.onSend(text, refs(text))
@@ -5144,7 +5163,7 @@ function Composer({
               title={
                 stopMode
                   ? t('chat.composer.stop')
-                  : liveRunning
+                  : liveBusy
                     ? t(
                         sendShortcut === 'enter'
                           ? 'chat.composer.queueTip.enter'

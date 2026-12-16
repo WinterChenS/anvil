@@ -170,6 +170,10 @@ describe('the meeting settings pane', () => {
         calls.find((call) => call.command === 'meeting_model_install')?.args,
       ).toEqual({ modelId: 'whisper-large-v3-turbo-q5_0' })
     })
+    // Asking to download is not the same as having the weights: the old page
+    // flashed "model ready" the moment the command returned.
+    expect(screen.queryByTestId('settings-meeting-notice')).toBeNull()
+    expect(screen.queryByText('模型已就绪')).toBeNull()
   })
 
   it('shows how far a download has got instead of a spinner', async () => {

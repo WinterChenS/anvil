@@ -687,6 +687,41 @@ describe('chat live session', () => {
     expect(screen.queryByTestId('chat-message-compacted')).toBeNull()
   })
 
+  it('queues a message sent while compaction is running and sends it afterwards', async () => {
+    const compactedDetail = detail('ok')
+    const host = installHost({ compactDelay: 400, detailAfterCompact: compactedDetail })
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+    const composer = screen.getByTestId('chat-composer')
+    await waitFor(() => expect(composer).not.toBeDisabled())
+    await userEvent.type(composer, 'first turn')
+    await userEvent.click(screen.getByTestId('chat-send'))
+    await waitFor(() => expect(screen.getByTestId('chat-message-agent')).toHaveTextContent('ok'))
+
+    await userEvent.type(composer, '/compact{enter}')
+    await screen.findByTestId('chat-compacting')
+    expect(host.calls.filter((command) => command === 'session_send')).toHaveLength(1)
+
+    await userEvent.type(composer, 'queued during compaction')
+    await userEvent.click(screen.getByTestId('chat-send'))
+    await waitFor(() => expect(screen.getAllByTestId('chat-queue-item')).toHaveLength(1))
+    expect(screen.getByTestId('chat-queue-item')).toHaveTextContent('queued during compaction')
+    // Compaction still owns the session; sending now would race its rewrite.
+    expect(host.calls.filter((command) => command === 'session_send')).toHaveLength(1)
+
+    await waitFor(() => expect(screen.queryByTestId('chat-compacting')).toBeNull(), {
+      timeout: 3000,
+    })
+    await waitFor(() => {
+      expect(host.args('session_send')).toMatchObject({ text: 'queued during compaction' })
+    }, { timeout: 3000 })
+    expect(host.calls.filter((command) => command === 'session_send')).toHaveLength(2)
+    await waitFor(() => expect(screen.queryByTestId('chat-queue-item')).toBeNull())
+  })
+
   it('reports a no-op compaction as "nothing to compact" instead of a failure', async () => {
     // pi refuses a manual compaction while the context is below its retention
     // budget. The command still ran, so the page must say so and keep every
