@@ -4,6 +4,33 @@
   box-sizing: border-box;
 }
 
+/* The window is an app surface, not a document.
+   Selecting labels, menu items, history rows or drag-selecting across the shell
+   belongs to a web page; in a client it reads as a rendering bug. Text the
+   reader may copy is opted back in by its own content rules (the conversation,
+   a file preview, a meeting transcript) — those are the places where selection
+   is the point. */
+html,
+body {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Fields and editable regions are documents by nature: the caret, Select All
+   and copy have to keep working inside them. */
+input,
+textarea,
+select,
+[contenteditable='true'],
+pre,
+code,
+.mono,
+.selectable,
+[data-selectable] {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
 html,
 body,
 #root {

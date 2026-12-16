@@ -1094,8 +1094,31 @@ describe('chat history grouping', () => {
     const labels = within(panel).getAllByTestId('chat-history-live-project')
     expect(labels).toHaveLength(2)
     expect(labels[0]).toHaveTextContent('alpha')
-    expect(labels[0]).toHaveTextContent('1 个会话')
+    // The count was noise next to the folder name; the header now keeps only
+    // the name and reveals its one action on hover.
+    expect(labels[0]).not.toHaveTextContent('个会话')
+    expect(within(labels[0]).getByTestId('chat-history-project-new')).toHaveAttribute(
+      'aria-label',
+      '在 alpha 中新建会话',
+    )
     expect(labels[1]).toHaveTextContent('beta')
+  })
+
+  it('starts a new conversation in the project whose + was clicked', async () => {
+    installHost()
+    const panel = await openHistory()
+
+    const alpha = within(panel)
+      .getAllByTestId('chat-history-live-project')
+      .find((label) => label.getAttribute('data-project-path') === 'D:////work////alpha')
+    expect(alpha).toBeTruthy()
+    await userEvent.click(within(alpha as HTMLElement).getByTestId('chat-history-project-new'))
+
+    // A new chat is a state of the chat page; its project chip carries the
+    // folder that was clicked, so the next send is filed there.
+    await waitFor(() =>
+      expect(screen.getByTestId('chat-project-trigger')).toHaveTextContent('alpha'),
+    )
   })
 
   it('lists stored sessions in the shell sidebar and opens one from there', async () => {

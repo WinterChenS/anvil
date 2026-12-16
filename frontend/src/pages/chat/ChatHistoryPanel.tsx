@@ -312,9 +312,7 @@ export default function ChatHistoryPanel({
                     </span>
                     <span className="chat-history-project-copy">
                       <b>{project.name}</b>
-                      <small>
-                        {t('chat.history.sessions', { count: project.sessions.length })} · {project.path}
-                      </small>
+                      <small>{project.path}</small>
                     </span>
                     <span className="chat-history-caret" aria-hidden="true">
                       <Icon name="chevDown" size={10} />
@@ -391,8 +389,24 @@ export default function ChatHistoryPanel({
                     data-project-path={group.path}
                   >
                     <Icon name="folder" size={10} />
-                    <span>{group.name}</span>
-                    <small>{t('chat.history.sessions', { count: group.sessions.length })}</small>
+                    <span className="chat-history-live-project-name">{group.name}</span>
+                    {group.path ? (
+                      <button
+                        type="button"
+                        className="chat-history-project-new"
+                        data-testid="chat-history-project-new"
+                        aria-label={t('chat.history.newInProject', { name: group.name })}
+                        title={t('chat.history.newInProject', { name: group.name })}
+                        onClick={() => {
+                          // A new conversation belongs to the project the reader
+                          // clicked, not to whichever folder was open before.
+                          workspace.adopt(group.path)
+                          live?.onNew()
+                        }}
+                      >
+                        <Icon name="plus" size={11} />
+                      </button>
+                    ) : null}
                   </div>
                 ) : null}
                 {group.sessions.map((session) => (

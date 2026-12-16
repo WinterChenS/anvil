@@ -32,6 +32,21 @@
   color: var(--fg);
 }
 
+/* Text a reader may copy inside the conversation: answers, user bubbles,
+   thinking, tool output and the file preview are content, while the header,
+   menus and history rows stay chrome. */
+.chat-thread-inner,
+.chat-markdown,
+.chat-bubble,
+.chat-tool-body,
+.chat-thinking-body,
+.chat-live-thinking-body,
+.chat-subagent-text,
+.file-preview-body {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
 /* ---------- header ---------- */
 
 .chat-header {
@@ -3996,10 +4011,42 @@ body.is-resizing-rail * {
   color: var(--fg-2);
 }
 
-.chat-history-live-project small {
+.chat-history-live-project-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A project header is a quiet label until the pointer arrives: the folder name
+   is what the reader scans, and the action should not compete with it. The
+   button stays in the DOM (and reaches opacity 1 on keyboard focus) so it can
+   be reached without a mouse. */
+.chat-history-project-new {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  flex: none;
   margin-left: auto;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
   color: var(--muted);
-  font-size: var(--text-2xs);
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity var(--motion-fast) var(--ease-standard), background var(--motion-fast) var(--ease-standard);
+}
+
+.chat-history-live-project:hover .chat-history-project-new,
+.chat-history-project-new:focus-visible {
+  opacity: 1;
+}
+
+.chat-history-project-new:hover {
+  background: var(--surface-3);
+  color: var(--fg);
 }
 
 .chat-history-list {

@@ -266,6 +266,31 @@ describe('history column', () => {
   })
 })
 
+describe('app surface', () => {
+  it('keeps chrome unselectable and opts only content back in', () => {
+    // This is a client window, not a web page: dragging across menu labels or
+    // history rows must not paint a selection.
+    const surface = ruleFor(baseCss, 'html,\nbody')
+    expect(surface).toMatch(/-webkit-user-select:\s*none/)
+    expect(surface).toMatch(/user-select:\s*none/)
+    // Fields and code stay copyable everywhere.
+    for (const selector of ['input,\ntextarea', 'pre,\ncode']) {
+      expect(ruleFor(baseCss, selector), selector).toMatch(/user-select:\s*text/)
+    }
+    // The conversation is content; its text can still be selected and copied.
+    expect(ruleFor(chatCss, '.chat-thread-inner')).toMatch(/user-select:\s*text/)
+    expect(ruleFor(chatCss, '.chat-markdown')).toMatch(/user-select:\s*text/)
+  })
+
+  it('reveals the project + only when its header is hovered or focused', () => {
+    expect(ruleFor(chatCss, '.chat-history-project-new')).toMatch(/opacity:\s*0/)
+    expect(
+      ruleFor(chatCss, '.chat-history-live-project:hover .chat-history-project-new'),
+    ).toMatch(/opacity:\s*1/)
+    expect(ruleFor(chatCss, '.chat-history-project-new:focus-visible')).toMatch(/opacity:\s*1/)
+  })
+})
+
 describe('parked footer', () => {
   it('keeps the runtime and account cards in the DOM and hides them by clip', () => {
     renderAt('/')
