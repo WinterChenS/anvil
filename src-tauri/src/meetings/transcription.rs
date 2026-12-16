@@ -564,7 +564,14 @@ fn decode_block(bytes: &[u8], channels: u16, out: &mut Vec<f32>) {
         out.extend(bytes.chunks_exact(4).map(|frame| {
             let left = f32::from(i16::from_le_bytes([frame[0], frame[1]])) / 32768.0;
             let right = f32::from(i16::from_le_bytes([frame[2], frame[3]])) / 32768.0;
-            (left + right).clamp(-1.0, 1.0)
+            // A mic-only recording writes the same sample to both channels.
+            // Summing it adds 6 dB and clips loud syllables; when both sides
+            // are the same source, keep one copy. Different tracks are summed.
+            if left == right {
+                left
+            } else {
+                (left + right).clamp(-1.0, 1.0)
+            }
         }));
     }
 }
@@ -1253,10 +1260,17 @@ mod tests {
         );
         assert!((samples[1] + 0.5).abs() < 0.001);
 
-        // Both sides talking at once is summed, and the sum is clamped instead
-        // of wrapping into the opposite loudness.
-        write_wav(&path, 2, 16_000, &[32_767, 32_767]);
-        assert_eq!(read_audio(&path).expect("decode"), vec![1.0]);
+        // A mic-only recording writes the same sample to both channels. It is
+        // one source, not two: summing would double its level and clip it.
+        write_wav(&path, 2, 16_000, &[16_384, 16_384]);
+        let samples = read_audio(&path).expect("decode");
+        assert!((samples[0] - 0.5).abs() < 0.001, "the duplicated mic must not be summed");
+
+        // Two different tracks are summed, and the sum is clamped instead of
+        // wrapping into the opposite loudness.
+        write_wav(&path, 2, 16_000, &[32_767, 32_766]);
+        let samples = read_audio(&path).expect("decode");
+        assert!(samples[0] > 0.99, "different tracks are summed and clamped");
         std::fs::remove_dir_all(&root).ok();
     }
 

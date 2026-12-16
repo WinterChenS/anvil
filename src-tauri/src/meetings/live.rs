@@ -433,7 +433,12 @@ fn slice(path: &Path, start_ms: u64, ms: u64) -> Result<Vec<f32>, &'static str> 
         .map(|frame| {
             let left = f32::from(i16::from_le_bytes([frame[0], frame[1]])) / 32_768.0;
             let right = f32::from(i16::from_le_bytes([frame[2], frame[3]])) / 32_768.0;
-            (left + right).clamp(-1.0, 1.0)
+            // Mic-only writes the same source twice; summing would double it.
+            if left == right {
+                left
+            } else {
+                (left + right).clamp(-1.0, 1.0)
+            }
         })
         .collect())
 }
