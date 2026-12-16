@@ -40,22 +40,57 @@ export function skillRanges(text: string, pathOf: (name: string) => string | und
 export function InlineDraft({
   text,
   pathOf,
+  attachmentAliases = [],
 }: {
   text: string
   pathOf: (name: string) => string | undefined
+  /** Display tokens (`[图片1]`, `[文件1]`) painted like the skill chips. */
+  attachmentAliases?: string[]
 }) {
   if (!text) return <span>{'\u200b'}</span>
-  const ranges = skillRanges(text, pathOf)
+  type Block =
+    | { kind: 'skill'; start: number; end: number; label: string }
+    | { kind: 'attachment'; start: number; end: number; label: string }
+  const blocks: Block[] = skillRanges(text, pathOf).map((range) => ({
+    kind: 'skill' as const,
+    start: range.start,
+    end: range.end,
+    label: range.name,
+  }))
+  for (const alias of attachmentAliases) {
+    if (!alias) continue
+    let at = text.indexOf(alias)
+    while (at >= 0) {
+      blocks.push({ kind: 'attachment', start: at, end: at + alias.length, label: alias })
+      at = text.indexOf(alias, at + alias.length)
+    }
+  }
+  blocks.sort((left, right) => left.start - right.start)
   const nodes: ReactNode[] = []
   let cursor = 0
-  for (const range of ranges) {
-    if (range.start > cursor) nodes.push(text.slice(cursor, range.start))
+  for (const block of blocks) {
+    if (block.start < cursor) continue
+    if (block.start > cursor) nodes.push(text.slice(cursor, block.start))
     nodes.push(
-      <span key={`${range.name}-${range.start}`} className="chat-inline-skill" data-skill={range.name}>
-        {text.slice(range.start, range.end)}
-      </span>,
+      block.kind === 'skill' ? (
+        <span
+          key={`skill-${block.label}-${block.start}`}
+          className="chat-inline-skill"
+          data-skill={block.label}
+        >
+          {text.slice(block.start, block.end)}
+        </span>
+      ) : (
+        <span
+          key={`attachment-${block.label}-${block.start}`}
+          className="chat-inline-attachment"
+          data-attachment={block.label}
+        >
+          {text.slice(block.start, block.end)}
+        </span>
+      ),
     )
-    cursor = range.end
+    cursor = block.end
   }
   if (cursor < text.length) nodes.push(text.slice(cursor))
   // A trailing zero-width space keeps the last line's height when the draft

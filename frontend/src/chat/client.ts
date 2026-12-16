@@ -530,8 +530,12 @@ export function sessionContext(sessionId: string): Promise<ContextUsage | null> 
   return hostCall<ContextUsage | null>('session_context', { sessionId })
 }
 
-export function steerTurn(sessionId: string, text: string): Promise<boolean> {
-  return hostCall<boolean>('session_steer', { sessionId, text })
+export function steerTurn(
+  sessionId: string,
+  text: string,
+  context: ContextRef[] = [],
+): Promise<boolean> {
+  return hostCall<boolean>('session_steer', { sessionId, text, context })
 }
 
 /** A question the runtime asked on its own, waiting for an answer. */

@@ -130,6 +130,11 @@ import {
   skillRanges,
   withoutRange,
 } from './composerText'
+import {
+  insertAttachmentTokens,
+  nextAttachmentAlias,
+  removeAttachmentToken,
+} from './attachmentTokens'
 import './chat.css'
 
 type Attachment = {
@@ -139,6 +144,47 @@ type Attachment = {
   /** Absolute path the host resolves; absent for sample rows. */
   path?: string
   size?: string
+  /** Display token in the draft (`[图片1]`, `[文件1]`); the agent gets the real path. */
+  alias?: string
+}
+
+type Draft = { text: string; attachments: Attachment[] }
+type DraftMap = Record<string, Draft>
+
+const DRAFT_STORE_KEY = 'anvil.chat.drafts'
+
+/** Drafts belong to their conversation, not to the composer widget. */
+function loadDraftMap(): DraftMap {
+  try {
+    const raw = window.localStorage.getItem(DRAFT_STORE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out: DraftMap = {}
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!value || typeof value !== 'object') continue
+      const entry = value as { text?: unknown; attachments?: unknown }
+      const attachments = Array.isArray(entry.attachments)
+        ? entry.attachments.filter(
+            (item): item is Attachment =>
+              Boolean(item) &&
+              typeof item === 'object' &&
+              typeof (item as Attachment).id === 'string' &&
+              typeof (item as Attachment).name === 'string' &&
+              ((item as Attachment).kind === 'file' ||
+                (item as Attachment).kind === 'dir' ||
+                (item as Attachment).kind === 'skill'),
+          )
+        : []
+      out[key] = {
+        text: typeof entry.text === 'string' ? entry.text : '',
+        attachments,
+      }
+    }
+    return out
+  } catch {
+    return {}
+  }
 }
 
 
@@ -1007,6 +1053,59 @@ export default function ChatPage() {
     permission,
     thinking,
   })
+  // One value decides which conversation is on screen: the shared history's
+  // `activeId`. The sidebar sets it, the page follows; a turn that creates a
+  // session publishes its id back so the list can highlight it.
+  const currentId = live.current?.session.id ?? null
+  // Drafts follow the conversation: text and attachments typed here stay with
+  // the session they were typed in, instead of sliding into whichever history
+  // row is opened next. The blank page gets its own bucket until the first send
+  // creates a real session id.
+  const draftKey = sample ? '__sample__' : currentId ?? '__new__'
+  const [drafts, setDrafts] = useState<DraftMap>(() => (sample ? {} : loadDraftMap()))
+  const activeDraft = drafts[draftKey]
+  const draftText = activeDraft?.text ?? (sample ? sampleChat.composerDraft : '')
+  const attachments = activeDraft?.attachments ?? (sample ? sampleChat.attachments : [])
+  const setDraftText = useCallback(
+    (value: SetStateAction<string>) => {
+      setDrafts((previous) => {
+        const current = previous[draftKey] ?? {
+          text: sample ? sampleChat.composerDraft : '',
+          attachments: sample ? sampleChat.attachments : [],
+        }
+        const next =
+          typeof value === 'function'
+            ? (value as (current: string) => string)(current.text)
+            : value
+        return { ...previous, [draftKey]: { ...current, text: next } }
+      })
+    },
+    [draftKey, sample],
+  )
+  const setAttachments = useCallback(
+    (value: SetStateAction<Attachment[]>) => {
+      setDrafts((previous) => {
+        const current = previous[draftKey] ?? {
+          text: sample ? sampleChat.composerDraft : '',
+          attachments: sample ? sampleChat.attachments : [],
+        }
+        const next =
+          typeof value === 'function'
+            ? (value as (current: Attachment[]) => Attachment[])(current.attachments)
+            : value
+        return { ...previous, [draftKey]: { ...current, attachments: next } }
+      })
+    },
+    [draftKey, sample],
+  )
+  useEffect(() => {
+    if (sample) return
+    try {
+      window.localStorage.setItem(DRAFT_STORE_KEY, JSON.stringify(drafts))
+    } catch {
+      // Best effort: a full or disabled storage must not break typing.
+    }
+  }, [drafts, sample])
   // A model rejects the levels it did not declare, and `--thinking xhigh` on a
   // model that caps at `high` is a failed turn, not an experiment. The choice is
   // clamped in the state, not just in the menu, so the level the picker shows
@@ -1199,7 +1298,6 @@ export default function ChatPage() {
   const [toast, setToast] = useState('')
   /** The reader is above the live tail, so the jump-back button is visible. */
   const [scrollAway, setScrollAway] = useState(false)
-  const [attachments, setAttachments] = useState<Attachment[]>(sample ? sampleChat.attachments : [])
   const [mentionOpen, setMentionOpen] = useState(false)
   const [attachmentOpen, setAttachmentOpen] = useState(false)
   // Sub-agents: the composer-row control counts them, the floating panel shows
@@ -1225,10 +1323,6 @@ export default function ChatPage() {
     if (narrow) setRailOpen(false)
   }, [narrow])
 
-  // One value decides which conversation is on screen: the shared history's
-  // `activeId`. The sidebar sets it, the page follows; a turn that creates a
-  // session publishes its id back so the list can highlight it.
-  const currentId = live.current?.session.id ?? null
   // Publishing is one-way and one-shot per id. Without the memo, pressing "new
   // conversation" put the old id straight back: the sidebar cleared `activeId`,
   // but this effect still saw `currentId` (the page had not unmounted it yet)
@@ -2222,7 +2316,7 @@ export default function ChatPage() {
   const steerQueued = (id: string) => {
     const item = queue.find((entry) => entry.id === id)
     if (!item) return
-    void live.steer(item.text).then((accepted) => {
+    void live.steer(item.text, item.refs).then((accepted) => {
       if (!accepted) {
         showNotice(t('chat.queue.steerFailed'))
         return
@@ -2924,6 +3018,8 @@ export default function ChatPage() {
             language={language}
             pickedAgent={pickedAgent}
             setPickedAgent={setPickedAgent}
+            text={draftText}
+            setText={setDraftText}
             attachments={attachments}
             setAttachments={setAttachments}
             mentionOpen={mentionOpen}
@@ -3995,6 +4091,8 @@ function Composer({
   language,
   pickedAgent,
   setPickedAgent,
+  text,
+  setText,
   attachments,
   setAttachments,
   mentionOpen,
@@ -4031,6 +4129,8 @@ function Composer({
   language: string
   pickedAgent: string
   setPickedAgent: (id: string) => void
+  text: string
+  setText: Dispatch<SetStateAction<string>>
   attachments: Attachment[]
   setAttachments: Dispatch<SetStateAction<Attachment[]>>
   mentionOpen: boolean
@@ -4093,7 +4193,6 @@ function Composer({
   // Enter or Ctrl/Cmd+Enter sends — the reader picks in settings. Read here, in
   // the composer, so the setting takes effect in an already-open conversation.
   const [sendShortcut] = useSendShortcut()
-  const [text, setText] = useState(sample ? sampleChat.composerDraft : '')
   // One action button serves both jobs. A draft always wins: typing while a
   // turn streams queues the message, and the stop action appears only once the
   // field is empty. That keeps "send" and "stop" from ever competing for the
@@ -4181,9 +4280,10 @@ function Composer({
         .filter((ref) => ref.kind !== 'skill' && ref.path)
         .map((ref) => ({
           id: `picked:${ref.path}`,
-          name: ref.label ?? ref.path.split(/[\\/]/).pop() ?? ref.path,
+          name: ref.path.split(/[\\/]/).pop() || ref.path,
           kind: ref.kind,
           path: ref.path,
+          alias: ref.label?.startsWith('[') && ref.label.endsWith(']') ? ref.label : undefined,
         })),
     )
     caretTarget.current = draftRequest.text.length
@@ -4257,7 +4357,11 @@ function Composer({
     for (const attachment of attachments) {
       if (!attachment.path || attachment.kind === 'skill' || seen.has(attachment.path)) continue
       seen.add(attachment.path)
-      out.push({ kind: attachment.kind, path: attachment.path })
+      out.push({
+        kind: attachment.kind,
+        path: attachment.path,
+        ...(attachment.alias ? { label: attachment.alias } : {}),
+      })
     }
     return out
   }
@@ -4448,22 +4552,46 @@ function Composer({
     textareaRef.current?.focus()
   }
 
-  /** Adds picked paths as context chips; the host reads them on send. */
+  /**
+   * Adds picked paths as context chips and inserts their display tokens into
+   * the draft (`[图片1]`, `[文件1]`). The token is what the reader can mention
+   * in prose; the host resolves its attachment to the real path for the agent.
+   */
   const attachPicked = (paths: string[], kind: 'file' | 'dir') => {
     if (paths.length === 0) return
-    setAttachments((current) => {
-      const next = [...current]
-      for (const path of paths) {
-        const name = path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path
-        const index = next.findIndex((item) => item.path === path)
-        const chip = { id: `picked:${path}`, name, kind, path }
-        // Re-picking a path that is already attached must not create a second
-        // chip, and must not drop the size a mention already knew about.
-        if (index >= 0) next[index] = { ...next[index], ...chip, size: next[index].size }
-        else next.push(chip)
+    const next = [...attachments]
+    const tokens: string[] = []
+    for (const path of paths) {
+      const name = path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path
+      const index = next.findIndex((item) => item.path === path)
+      if (index >= 0) {
+        // Re-picking a path must not create a second chip or token, and must
+        // not drop the size a mention already knew about.
+        const existing = next[index]
+        if (!existing.alias) {
+          const alias = nextAttachmentAlias({ name, kind, path }, next)
+          next[index] = { ...existing, alias }
+          tokens.push(alias)
+        } else {
+          next[index] = { ...existing, name, kind, path }
+        }
+        continue
       }
-      return next
-    })
+      const base = { id: `picked:${path}`, name, kind, path }
+      const alias = nextAttachmentAlias(base, next)
+      next.push({ ...base, alias })
+      tokens.push(alias)
+    }
+    setAttachments(next)
+    if (tokens.length > 0) {
+      const field = textareaRef.current
+      const focused = field && document.activeElement === field
+      const start = focused ? field.selectionStart ?? text.length : text.length
+      const end = focused ? field.selectionEnd ?? start : start
+      const inserted = insertAttachmentTokens(text, start, end, tokens)
+      setText(inserted.value)
+      caretTarget.current = inserted.caret
+    }
   }
 
   /**
@@ -4563,17 +4691,23 @@ function Composer({
       closeMentions()
       return
     }
-    setAttachments([
-      ...attachments.filter((item) => item.path !== hit.path),
-      {
-        id: hit.id,
-        name: hit.name,
-        kind: hit.kind,
-        path: hit.path,
-        size: hit.bytes ? `${Math.max(1, Math.round(hit.bytes / 1024))} KB` : undefined,
-      },
-    ])
-    setText((current) => current.replace(/@[^\s]*$/, ''))
+    const base: Attachment = {
+      id: hit.id,
+      name: hit.name,
+      kind: hit.kind,
+      path: hit.path,
+      size: hit.bytes ? `${Math.max(1, Math.round(hit.bytes / 1024))} KB` : undefined,
+    }
+    const existing = attachments.find((item) => item.path === hit.path)
+    const alias = existing?.alias ?? nextAttachmentAlias(base, attachments)
+    const chip = { ...base, alias }
+    setAttachments([...attachments.filter((item) => item.path !== hit.path), chip])
+    const match = /@[^\s]*$/.exec(text)
+    const start = match ? match.index : text.length
+    const end = match ? start + match[0].length : text.length
+    const inserted = insertAttachmentTokens(text, start, end, [alias])
+    setText(inserted.value)
+    caretTarget.current = inserted.caret
     closeMentions()
     textareaRef.current?.focus()
   }
@@ -4649,6 +4783,9 @@ function Composer({
 
 
   const shown = enabled ? text : ''
+  const attachmentAliases = attachments
+    .map((attachment) => attachment.alias)
+    .filter((alias): alias is string => Boolean(alias))
   // Two lines to start, then the box follows the draft up to the cap the
   // stylesheet sets. Heights are pixels so the transition can animate them.
   useAutoGrow(textareaRef, sizerRef, shown, onGrow)
@@ -4805,12 +4942,12 @@ function Composer({
               above keeps every native editing behaviour (caret, selection, IME)
               and the block adds no padding, so both layers wrap identically. */}
           <div className="chat-composer-mirror" aria-hidden="true" ref={mirrorRef}>
-            <InlineDraft text={shown} pathOf={pathOf} />
+            <InlineDraft text={shown} pathOf={pathOf} attachmentAliases={attachmentAliases} />
           </div>
           {/* The same draft, laid out at the field's width, only to be measured:
               the field's own `scrollHeight` could never report a shrink. */}
           <div className="chat-composer-sizer" aria-hidden="true" ref={sizerRef}>
-            <InlineDraft text={shown} pathOf={pathOf} />
+            <InlineDraft text={shown} pathOf={pathOf} attachmentAliases={attachmentAliases} />
           </div>
           <textarea
             ref={textareaRef}
@@ -4875,13 +5012,16 @@ function Composer({
                   name={attachment.kind === 'skill' ? 'puzzle' : attachment.kind === 'dir' ? 'folder' : 'file'}
                   size={12}
                 />
-                <b>{attachment.name}</b>
-                <small>{attachment.kind === 'skill' ? 'Skill' : attachment.size}</small>
+                <b>{attachment.alias ?? attachment.name}</b>
+                <small>{attachment.kind === 'skill' ? 'Skill' : attachment.alias ? attachment.name : attachment.size}</small>
                 <button
                   type="button"
                   aria-label={t('chat.composer.remove', { name: attachment.name })}
                   onClick={() => {
                     setAttachments(attachments.filter((item) => item.id !== attachment.id))
+                    if (attachment.alias) {
+                      setText((current) => removeAttachmentToken(current, attachment.alias!))
+                    }
                     onNotice(t('chat.notice.attachment'))
                   }}
                 >
@@ -5181,6 +5321,9 @@ export function ContextChips({ meta }: { meta?: Record<string, unknown> }) {
         >
           <Icon name={ref.kind === 'skill' ? 'puzzle' : ref.kind === 'dir' ? 'folder' : 'file'} size={11} />
           <b>{ref.label ?? ref.path?.split(/[\\/]/).pop() ?? ref.kind}</b>
+          {ref.label && ref.label !== ref.path?.split(/[\\/]/).pop() ? (
+            <small>{ref.path?.split(/[\\/]/).pop()}</small>
+          ) : null}
           {ref.truncated ? <small>{t('chat.context.truncated')}</small> : null}
           {ref.outsideRoot ? <small>{t('chat.context.outside')}</small> : null}
         </span>

@@ -314,6 +314,7 @@ function installHost(
             : []),
         ]
       }
+      if (command === 'session_steer') return true
       if (command === 'session_send') {
         if (options.hangSend) {
           // Never answers: whatever the page shows now came from its own state,
@@ -638,6 +639,44 @@ describe('chat live session', () => {
 
     await userEvent.click(action())
     await waitFor(() => expect(host.aborted()).toBe(true))
+  })
+
+  it('carries the queued attachments through when steering the running turn', async () => {
+    const host = installHost({ hangSend: true })
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+    const composer = screen.getByTestId('chat-composer')
+    await waitFor(() => expect(composer).not.toBeDisabled())
+    await userEvent.type(composer, 'first turn')
+    await userEvent.click(screen.getByTestId('chat-send'))
+    await waitFor(() => expect(screen.getByTestId('chat-composer-form')).toHaveAttribute('data-working', 'true'))
+
+    await userEvent.click(screen.getByTestId('chat-composer-plus'))
+    await userEvent.click(screen.getByTestId('chat-add-file'))
+    await waitFor(() => expect(screen.getByTestId('chat-attachments')).toHaveTextContent('[文件1]'))
+    await userEvent.type(composer, 'also read this')
+    await userEvent.click(screen.getByTestId('chat-send'))
+    await waitFor(() => expect(screen.getAllByTestId('chat-queue-item')).toHaveLength(1))
+
+    await userEvent.click(screen.getByTestId('chat-queue-steer'))
+    await waitFor(() => {
+      expect(host.calls).toContain('session_steer')
+    })
+    const args = host.args('session_steer') as {
+      text?: string
+      context?: { kind: string; path: string; label?: string }[]
+    }
+    expect(args.text).toContain('[文件1]')
+    expect(args.text).toContain('also read this')
+    expect(args.context?.map((ref) => [ref.kind, ref.path, ref.label])).toContainEqual([
+      'file',
+      'D:/picked/folder/spec.txt',
+      '[文件1]',
+    ])
+    await waitFor(() => expect(screen.queryByTestId('chat-queue-item')).toBeNull())
   })
 
   it('runs /compact through the runtime and keeps the original messages', async () => {
@@ -1684,16 +1723,19 @@ describe('chat context and approvals', () => {
     expect(entries).toHaveLength(2)
     await userEvent.click(entries[0])
 
-    // The chip carries the absolute path; the draft loses the `@query`.
+    // The chip shows the display token and the real name; the draft replaces
+    // the `@query` with a referencable placeholder.
     await waitFor(() => expect(screen.getByTestId('chat-attachments')).toHaveTextContent('src/main.rs'))
-    // The `@query` token is gone; the reference now lives in the chip.
-    expect(composer).toHaveValue('look at ')
+    expect(screen.getByTestId('chat-attachments')).toHaveTextContent('[文件1]')
+    expect(composer).toHaveValue('look at [文件1] ')
 
     await userEvent.type(composer, 'this file')
     await userEvent.click(screen.getByTestId('chat-send'))
     await waitFor(() => expect(host.args('session_send')).toMatchObject({
-      text: 'look at this file',
-      context: [{ kind: 'file', path: 'D:/work/alpha/src/main.rs' }],
+      text: 'look at [文件1] this file',
+      context: [
+        { kind: 'file', path: 'D:/work/alpha/src/main.rs', label: '[文件1]' },
+      ],
     }))
   })
 

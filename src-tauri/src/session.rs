@@ -551,7 +551,12 @@ impl SessionState {
     /// Deliberately outside the writer lock for the same reason as `abort`: the
     /// run holds that lock for its whole duration, so a steer queued behind it
     /// would arrive after the answer it was meant to change.
-    fn steer(&self, session_id: &str, text: &str) -> Result<bool, String> {
+    fn steer(
+        &self,
+        session_id: &str,
+        text: &str,
+        context: &[ContextRef],
+    ) -> Result<bool, String> {
         self.ensure()?;
         let guard = self
             .steers
@@ -560,7 +565,7 @@ impl SessionState {
         guard
             .as_ref()
             .ok_or_else(|| "session: steers are not initialised".to_string())?
-            .steer(session_id, text)
+            .steer(session_id, text, context)
             .map_err(|error| error.to_wire().to_string())
     }
 
@@ -1341,8 +1346,9 @@ pub async fn session_steer(
     state: State<'_, SessionState>,
     session_id: String,
     text: String,
+    context: Option<Vec<ContextRef>>,
 ) -> Result<bool, String> {
-    state.steer(&session_id, &text)
+    state.steer(&session_id, &text, &context.unwrap_or_default())
 }
 
 /// How full this session's context window is, according to pi itself.

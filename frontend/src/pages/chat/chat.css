@@ -5725,6 +5725,14 @@ body.is-resizing-rail * {
   box-shadow: 0 0 0 1px color-mix(in oklab, var(--accent) 32%, transparent);
 }
 
+/* An attachment placeholder is a block inside the prose, not a path the
+   reader has to type out: [图片1] and [文件1] paint as compact tokens. */
+.chat-inline-attachment {
+  border-radius: var(--r-xs);
+  background: color-mix(in oklab, var(--fg) 10%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--fg) 22%, transparent);
+}
+
 .chat-composer textarea {
   position: relative;
   z-index: 1;

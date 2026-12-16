@@ -161,9 +161,10 @@ impl RunOutcome {
 
 /// One turn as the user composed it.
 ///
-/// Images are paths, not bytes: every runtime that accepts them wants a file
-/// path (pi reads `@path` itself and turns the file into an image content
-/// block), and a path keeps the adapter free of image decoding.
+/// Images are file paths, not bytes: the service has already checked that each
+/// is a real picture, and every adapter turns a path into the shape its own
+/// protocol expects (pi base64 content blocks, Codex a localImage item). The
+/// service stays out of image decoding.
 #[derive(Debug, Clone, Copy)]
 pub struct Turn<'a> {
     pub prompt: &'a str,
@@ -292,6 +293,24 @@ pub trait SessionAdapter: Send + Sync {
     /// of pretending it was delivered.
     fn steer(&self, _opened: &OpenedSession, _text: &str) -> Result<bool> {
         Ok(false)
+    }
+
+    /// Hand a message with context attachments to the live run.
+    ///
+    /// `prompt` is the folded text the runtime reads (placeholders expanded,
+    /// text-file blocks attached); `display` is what the reader typed, kept for
+    /// the ledger; `images` are the actual picture files to send as image
+    /// content blocks. Runtimes with no attachment channel fall back to the
+    /// plain steer and drop nothing silently at the service layer, which
+    /// refuses images first.
+    fn steer_turn(
+        &self,
+        opened: &OpenedSession,
+        prompt: &str,
+        _display: &str,
+        _images: &[std::path::PathBuf],
+    ) -> Result<bool> {
+        self.steer(opened, prompt)
     }
 }
 

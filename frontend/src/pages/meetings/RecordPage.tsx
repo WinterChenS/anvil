@@ -808,9 +808,6 @@ export default function RecordPage() {
                   title={t('meetings.stopHint')}
                 >
                   <span className="mtg-stop-square" aria-hidden="true" />
-                  <span className="mtg-orb-verb" aria-hidden="true">
-                    {t('meetings.stopEllipsis')}
-                  </span>
                 </button>
               )}
               {active ? (
@@ -823,9 +820,6 @@ export default function RecordPage() {
                   aria-label={paused ? t('meetings.resume') : t('meetings.pause')}
                 >
                   <Icon name={paused ? 'play' : 'pause'} size={18} />
-                  <span className="mtg-orb-verb" aria-hidden="true">
-                    {paused ? t('meetings.resume') : t('meetings.pause')}
-                  </span>
                 </button>
               ) : (
                 <button

@@ -6,11 +6,14 @@
 //!   and writes responses plus session events on stdout. This is the only pi
 //!   interface that can take a message *while* a turn is streaming, which is
 //!   what the composer's "send now" needs;
-//! * a prompt is a command (`{"type":"prompt","message":…}`), not an argument.
-//!   `@path` expansion still happens inside the message, so attachments keep
-//!   working and no image bytes are decoded here;
-//! * `{"type":"steer","message":…}` queues text into the running turn; pi
-//!   answers `queue_update` and then folds the text into its next step;
+//! * a prompt is a command (`{"type":"prompt","message":…,"images":[…]}`), not
+//!   an argument. Images travel as base64 content blocks in `images`, so the
+//!   model receives the picture itself instead of a path string; the custom
+//!   model declaration has to include `image` in `input` for that block to be
+//!   sent upstream;
+//! * `{"type":"steer","message":…,"images":[…]}` queues text (and its pictures)
+//!   into the running turn; pi answers `queue_update` and then folds the
+//!   message into its next step;
 //! * the run is over at `agent_settled`, not at `agent_end`: retries, overflow
 //!   recovery and steering can each start another low-level run after
 //!   `agent_end`. Waiting for process exit while keeping stdin open would hang;
@@ -327,23 +330,84 @@ impl PiAdapter {
     }
 }
 
-/// The `prompt` command, with the turn's attachments.
-///
-/// pi expands `@path` inside the message exactly as it did on the command line
-/// (`@file` *arguments* are rejected in RPC mode, which is why they travel
-/// here). A path with spaces is quoted; without the quotes pi splits it and
-/// reads a file that does not exist.
-fn prompt_command(id: &str, prompt: &str, images: &[PathBuf]) -> Value {
-    let mut message = prompt.to_string();
-    for image in images {
-        let path = image.display().to_string();
-        if path.contains(' ') {
-            message.push_str(&format!(" @\"{path}\""));
-        } else {
-            message.push_str(&format!(" @{path}"));
-        }
+/// The MIME type of one attached picture, from its extension or magic bytes.
+fn image_mime(path: &std::path::Path, bytes: &[u8]) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => return "image/jpeg",
+        "png" => return "image/png",
+        "gif" => return "image/gif",
+        "webp" => return "image/webp",
+        "bmp" => return "image/bmp",
+        _ => {}
     }
-    serde_json::json!({ "id": id, "type": "prompt", "message": message })
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"BM") {
+        "image/bmp"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// Encode image files as pi's `images` content blocks.
+///
+/// Pi's RPC prompt and steer commands take pictures in a dedicated `images`
+/// array (`{type:"image", data:<base64>, mimeType}`), not as `@path` tokens in
+/// the message: `@file` arguments are rejected in RPC mode and a bare path is
+/// just text to the model. Sending the actual data is what lets a multimodal
+/// model see the image instead of asking a tool to OCR it locally.
+fn image_blocks(images: &[PathBuf]) -> Result<Vec<Value>> {
+    let mut blocks = Vec::with_capacity(images.len());
+    for image in images {
+        let raw = std::fs::read(image).map_err(|error| {
+            Error::NotFound(format!("{}: {error}", image.display()))
+        })?;
+        if raw.is_empty() {
+            return Err(Error::Rejected(format!(
+                "{} is an empty image",
+                image.display()
+            )));
+        }
+        blocks.push(serde_json::json!({
+            "type": "image",
+            "data": crate::preview::base64(&raw),
+            "mimeType": image_mime(image, &raw),
+        }));
+    }
+    Ok(blocks)
+}
+
+/// A pi RPC command carrying a message and its image content blocks.
+fn message_command(
+    id: &str,
+    kind: &str,
+    message: &str,
+    images: &[Value],
+) -> Value {
+    let mut command = serde_json::json!({
+        "id": id,
+        "type": kind,
+        "message": message,
+    });
+    if !images.is_empty() {
+        command["images"] = Value::Array(images.to_vec());
+    }
+    command
+}
+
+fn prompt_command(id: &str, prompt: &str, images: &[Value]) -> Value {
+    message_command(id, "prompt", prompt, images)
 }
 
 impl SessionAdapter for PiAdapter {
@@ -366,7 +430,7 @@ impl SessionAdapter for PiAdapter {
         }
     }
 
-    /// Pi reads `@path` itself; images become image content blocks.
+    /// Pi accepts base64 image content blocks in its prompt/steer commands.
     fn supports_images(&self) -> bool {
         true
     }
@@ -496,7 +560,14 @@ impl SessionAdapter for PiAdapter {
 
         // The prompt is a command now. It goes out before the first read so a
         // fast completion cannot land before the loop is listening.
-        let prompt = prompt_command("turn-1", turn.prompt, turn.images);
+        let images = match image_blocks(turn.images) {
+            Ok(images) => images,
+            Err(error) => {
+                super::kill_tree(&mut child);
+                return Err(error);
+            }
+        };
+        let prompt = prompt_command("turn-1", turn.prompt, &images);
         if let Err(error) = write_command(&mut stdin, &prompt) {
             super::kill_tree(&mut child);
             return Err(Error::Failed(format!("pi refused the prompt: {error}")));
@@ -1049,10 +1120,21 @@ impl SessionAdapter for PiAdapter {
     }
 
     fn steer(&self, opened: &OpenedSession, text: &str) -> Result<bool> {
-        let text = text.trim();
-        if text.is_empty() {
+        self.steer_turn(opened, text, text, &[])
+    }
+
+    fn steer_turn(
+        &self,
+        opened: &OpenedSession,
+        prompt: &str,
+        display: &str,
+        images: &[PathBuf],
+    ) -> Result<bool> {
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
             return Ok(false);
         }
+        let blocks = image_blocks(images)?;
         let mut live = match self.live.lock() {
             Ok(live) => live,
             // A poisoned map still holds the pipes that are open. Refusing to
@@ -1062,16 +1144,18 @@ impl SessionAdapter for PiAdapter {
         let Some(run) = live.get_mut(&opened.native_id) else {
             return Ok(false);
         };
-        let command = serde_json::json!({
-            "id": format!("steer-{}", crate::clock::unix_millis()),
-            "type": "steer",
-            "message": text,
-        });
+        let command = message_command(
+            &format!("steer-{}", crate::clock::unix_millis()),
+            "steer",
+            prompt,
+            &blocks,
+        );
         write_command(&mut run.stdin, &command)
             .map_err(|error| Error::Failed(format!("steer pi: {error}")))?;
         // The runtime's own stream will show this text on its next step; the
-        // feed carries it now so the ledger can place it in time.
-        let _ = run.feed.send(Feed::Steer(text.to_string()));
+        // feed carries it now so the ledger can place it in time. The ledger
+        // keeps the reader's display text (`[图片1]`), not the folded prompt.
+        let _ = run.feed.send(Feed::Steer(display.to_string()));
         Ok(true)
     }
 }
@@ -2681,33 +2765,44 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "--no-tools"));
     }
 
-    /// A picture only reaches the model through pi's own `@path` channel: pi
-    /// turns it into an image content block, which pasting UTF-8 text never can.
-    /// RPC mode rejects `@file` *arguments*, so the path travels inside the
-    /// prompt command, and a path with a space is quoted or pi splits it.
+    /// Pictures travel as real content blocks in the RPC `images` array. A
+    /// bare `@path` in the message is only text to the model, which is what
+    /// made an image-capable model fall back to local OCR.
     #[test]
-    fn images_travel_inside_the_prompt_command() {
-        let images = vec![
-            PathBuf::from(r"D:\Downloads\陈思成.png"),
-            PathBuf::from(r"D:\Downloads\second shot.jpg"),
+    fn images_travel_as_content_blocks_in_the_prompt_command() {
+        let blocks = vec![
+            serde_json::json!({ "type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png" }),
+            serde_json::json!({ "type": "image", "data": "AAAA", "mimeType": "image/jpeg" }),
         ];
-        let command = prompt_command("turn-1", "look at these", &images);
+        let command = prompt_command("turn-1", "look at these", &blocks);
         assert_eq!(command["type"], "prompt");
-        let message = command["message"].as_str().unwrap_or("");
-        assert!(
-            message.starts_with("look at these @D:\\Downloads\\陈思成.png "),
-            "{message}"
-        );
-        assert!(
-            message.ends_with("@\"D:\\Downloads\\second shot.jpg\""),
-            "a path with a space must be quoted or pi splits it: {message}"
-        );
+        assert_eq!(command["message"], "look at these");
+        assert_eq!(command["images"], serde_json::Value::Array(blocks));
     }
 
     #[test]
     fn a_text_only_turn_carries_no_attachment() {
         let command = prompt_command("turn-1", "hello", &[]);
         assert_eq!(command["message"], "hello");
+        assert!(command.get("images").is_none());
+    }
+
+    #[test]
+    fn an_image_file_is_base64_encoded_with_its_mime_type() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-pi-image-{}-{}",
+            std::process::id(),
+            crate::clock::unix_millis()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let png = dir.join("shot.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\nabc").expect("write");
+        let blocks = image_blocks(&[png]).expect("blocks");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "image");
+        assert_eq!(blocks[0]["mimeType"], "image/png");
+        assert_eq!(blocks[0]["data"], crate::preview::base64(b"\x89PNG\r\n\x1a\nabc"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The compact response and the compaction event carry the same shape; the

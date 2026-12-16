@@ -388,7 +388,7 @@ fn read_prefix(path: &Path, bytes: usize) -> Result<Vec<u8>> {
 }
 
 /// Base64 without pulling a dependency in for one function.
-fn base64(raw: &[u8]) -> String {
+pub(crate) fn base64(raw: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(raw.len().div_ceil(3) * 4);
     for chunk in raw.chunks(3) {

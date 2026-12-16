@@ -377,7 +377,7 @@ describe('ending a recording', () => {
     const stop = screen.getByRole('button', { name: '结束录制' })
     // The accessible name begins with what the reader sees on the button, and
     // the title says what pressing it actually does.
-    expect(stop).toHaveTextContent('结束…')
+    expect(stop).not.toHaveTextContent('结束…')
     expect(stop.getAttribute('aria-label')?.startsWith('结束')).toBe(true)
     expect(stop).toHaveAttribute('title', '结束后选择保存或生成纪要')
 
@@ -396,13 +396,13 @@ describe('ending a recording', () => {
     // The word is inside the button it names, so there is one target per action
     // and the button keeps its centre when the word changes.
     const pause = await screen.findByRole('button', { name: '暂停' })
-    expect(pause).toHaveTextContent('暂停')
+    expect(pause).not.toHaveTextContent('暂停')
     const stop = screen.getByRole('button', { name: '结束录制' })
-    expect(stop).toHaveTextContent('结束…')
+    expect(stop).not.toHaveTextContent('结束…')
 
     host.set({ ...recording, state: 'paused', revision: 10 })
     const resume = await screen.findByRole('button', { name: '继续' }, { timeout: 3000 })
-    expect(resume).toHaveTextContent('继续')
+    expect(resume).not.toHaveTextContent('继续')
 
     cleanup()
     installHost()

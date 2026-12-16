@@ -302,8 +302,16 @@ impl Cancels {
 /// keeps a clone of this registry, exactly like [`Cancels`], and writes into the
 /// adapter's own pipe from another thread.
 /// What one live turn needs in order to accept a steer: the adapter that owns
-/// the pipe, and the session it opened.
-type SteerTarget = (Arc<dyn SessionAdapter>, OpenedSession);
+/// the pipe, the session it opened, and the workspace boundary the turn's
+/// context references resolve against.
+#[derive(Clone)]
+struct SteerTarget {
+    adapter: Arc<dyn SessionAdapter>,
+    opened: OpenedSession,
+    project_root: String,
+    skill_roots: Vec<PathBuf>,
+    trusts_workspace: bool,
+}
 
 #[derive(Clone, Default)]
 pub struct Steers {
@@ -321,15 +329,33 @@ impl Steers {
         session_id: &str,
         adapter: Arc<dyn SessionAdapter>,
         opened: &OpenedSession,
+        project_root: &str,
+        skill_roots: &[PathBuf],
+        trusts_workspace: bool,
     ) {
         if let Ok(mut inner) = self.inner.lock() {
-            inner.insert(session_id.to_string(), (adapter, opened.clone()));
+            inner.insert(
+                session_id.to_string(),
+                SteerTarget {
+                    adapter,
+                    opened: opened.clone(),
+                    project_root: project_root.to_string(),
+                    skill_roots: skill_roots.to_vec(),
+                    trusts_workspace,
+                },
+            );
         }
     }
 
-    /// Hand `text` to the run that is streaming. `Ok(false)` means nothing was
-    /// running, or the runtime has no channel for it.
-    pub fn steer(&self, session_id: &str, text: &str) -> Result<bool> {
+    /// Hand `text` and its context attachments to the run that is streaming.
+    /// `Ok(false)` means nothing was running, or the runtime has no channel for
+    /// it.
+    pub fn steer(
+        &self,
+        session_id: &str,
+        text: &str,
+        context: &[crate::model::ContextRef],
+    ) -> Result<bool> {
         // Cloned out before the call: writing to a pipe is IO, and holding the
         // registry lock across it would make a second steer wait on the first.
         let target = match self.inner.lock() {
@@ -337,10 +363,47 @@ impl Steers {
             Err(_) => None,
         };
 
-        let Some((adapter, opened)) = target else {
+        let Some(target) = target else {
             return Ok(false);
         };
-        adapter.steer(&opened, text)
+        let prompt = text.trim();
+        if prompt.is_empty() {
+            return Ok(false);
+        }
+        let mut prepared = Vec::new();
+        if !context.is_empty() {
+            let steps = context::plan(&target.project_root, &target.skill_roots, context)?;
+            for step in steps {
+                match step {
+                    Step::Ready(entry) => prepared.push(*entry),
+                    Step::Awaiting { reference, path } => {
+                        if target.trusts_workspace {
+                            prepared.push(context::allow(&reference, &path)?);
+                        } else {
+                            // A steer is injected into a live turn and has no
+                            // place to answer an approval card. Refuse rather
+                            // than read a path outside the project without the
+                            // consent an ordinary send would have asked for.
+                            return Err(Error::Rejected(format!(
+                                "reading {} outside the project needs approval; wait for this turn to finish and send it as a new message",
+                                path.display()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        let images = context::attachments(&prepared);
+        if !images.is_empty() && !target.adapter.supports_images() {
+            return Err(Error::Rejected(format!(
+                "the {} runtime cannot attach images; wait for this turn to finish and remove the picture from the composer",
+                target.opened.runtime_id
+            )));
+        }
+        let folded = context::fold(prompt, &prepared);
+        target
+            .adapter
+            .steer_turn(&target.opened, &folded, prompt, &images)
     }
 
     pub fn forget(&self, session_id: &str) {
@@ -910,7 +973,14 @@ impl SessionService {
 
         // Registered before the first byte is read, so the page can steer the
         // run from the moment it starts.
-        self.steers.register(session_id, adapter.clone(), &opened);
+        self.steers.register(
+            session_id,
+            adapter.clone(),
+            &opened,
+            &summary.project_path,
+            &self.skill_roots,
+            plan.trusts_workspace,
+        );
 
         let mut event_count = 0usize;
         let mut deltas = String::new();
@@ -1609,7 +1679,7 @@ pub fn title_from_prompt(prompt: &str) -> String {
 mod tests {
     use super::*;
     use crate::adapter::{AdapterEvent, CompactOutcome, RunOutcome, SessionAdapter};
-    use crate::model::{EventKind, SessionCapabilities};
+    use crate::model::{ContextKind, ContextRef, EventKind, SessionCapabilities};
 
     struct Echo {
         id: String,
@@ -2663,6 +2733,124 @@ mod tests {
     }
 
     /// Records the directory each turn was given.
+    struct SteerProbe {
+        seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String, Vec<std::path::PathBuf>)>>>,
+    }
+
+    impl SessionAdapter for SteerProbe {
+        fn id(&self) -> &str {
+            "pi"
+        }
+
+        fn capabilities(&self) -> SessionCapabilities {
+            SessionCapabilities::full()
+        }
+
+        fn supports_images(&self) -> bool {
+            true
+        }
+
+        fn open(&self, _context: &SessionContext, spec: &SessionSpec) -> Result<OpenedSession> {
+            Ok(OpenedSession {
+                runtime_id: spec.runtime_id.clone(),
+                native_id: "native-steer".into(),
+                model: spec.model.clone(),
+                cwd: spec.cwd.clone(),
+                allow_tools: spec.allow_tools,
+                tools: spec.tools.clone(),
+                ..Default::default()
+            })
+        }
+
+        fn send(
+            &self,
+            _context: &SessionContext,
+            _opened: &OpenedSession,
+            _prompt: &str,
+            _cancel: &Cancel,
+            _sink: &mut dyn FnMut(AdapterEvent),
+        ) -> Result<RunOutcome> {
+            Ok(RunOutcome::completed("ok", None))
+        }
+
+        fn steer_turn(
+            &self,
+            _opened: &OpenedSession,
+            prompt: &str,
+            display: &str,
+            images: &[std::path::PathBuf],
+        ) -> Result<bool> {
+            self.seen
+                .lock()
+                .expect("steer probe")
+                .push((prompt.to_string(), display.to_string(), images.to_vec()));
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn a_steer_carries_its_files_and_images_into_the_running_turn() {
+        let root = std::env::temp_dir().join(format!(
+            "anvil-steer-context-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("scratch");
+        std::fs::write(root.join("README.md"), "# demo
+").expect("readme");
+        std::fs::write(
+            root.join("shot.png"),
+            [
+                0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D',
+                b'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0,
+            ],
+        )
+        .expect("png");
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let steers = Steers::new();
+        steers.register(
+            "pi-1",
+            std::sync::Arc::new(SteerProbe { seen: seen.clone() }),
+            &OpenedSession {
+                runtime_id: "pi".into(),
+                native_id: "native-steer".into(),
+                ..Default::default()
+            },
+            &root.to_string_lossy(),
+            &[],
+            true,
+        );
+
+        let context = vec![
+            ContextRef {
+                kind: ContextKind::File,
+                path: "README.md".into(),
+                label: Some("[文件1]".into()),
+            },
+            ContextRef {
+                kind: ContextKind::File,
+                path: "shot.png".into(),
+                label: Some("[图片1]".into()),
+            },
+        ];
+        assert!(
+            steers
+                .steer("pi-1", "请总结[文件1]并看图[图片1]", &context)
+                .expect("steer")
+        );
+        let seen = seen.lock().expect("seen");
+        let (prompt, display, images) = seen.first().expect("one steer");
+        assert_eq!(display, "请总结[文件1]并看图[图片1]");
+        assert!(!prompt.contains("[文件1]"), "{prompt}");
+        assert!(!prompt.contains("[图片1]"), "{prompt}");
+        assert!(prompt.contains("README.md"), "{prompt}");
+        assert_eq!(images.len(), 1);
+        assert!(images[0].ends_with("shot.png"));
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     struct CwdProbe {
         seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }

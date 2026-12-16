@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { AppRoutes } from '../../../App'
@@ -122,6 +123,7 @@ function installHost() {
         return { defaultWorkspace: 'D:\\anvil-temp\\live\\workspace', projectsRoot: 'D:\\anvil-temp\\live\\workspace\\Projects' }
       }
       if (command === 'workspace_ensure') return 'D:\\anvil-temp\\live\\workspace'
+      if (command === 'workspace_pick_files') return ['D:/picked/spec.txt']
       if (command === 'pi_subagent_status') {
         return { installed: false, canInstall: false, extensionDir: '', detail: '' }
       }
@@ -317,5 +319,32 @@ describe('switching conversations lands on the newest message', () => {
     fireEvent.click(screen.getByText('会话甲'))
     await waitFor(() => expect(document.querySelector('[data-anchor^="s-a:m1"]')).not.toBeNull())
     await waitFor(() => expect(layout.scrollTop).toBe(1600))
+  })
+})
+
+describe('each conversation keeps its own composer draft', () => {
+  it('restores the text and attachment placeholders when switching back', async () => {
+    const user = userEvent.setup()
+    await openConversation('s-a')
+    const composer = screen.getByTestId('chat-composer') as HTMLTextAreaElement
+    await user.type(composer, '甲对话的草稿')
+    await user.click(screen.getByTestId('chat-composer-plus'))
+    await user.click(screen.getByTestId('chat-add-file'))
+    await waitFor(() => expect(screen.getByTestId('chat-attachments')).toHaveTextContent('spec.txt'))
+    expect(composer.value).toContain('甲对话的草稿')
+    expect(composer.value).toContain('[文件1]')
+    expect(screen.getByTestId('chat-attachments')).toHaveTextContent('[文件1]')
+
+    fireEvent.click(screen.getByText('会话乙'))
+    await waitFor(() => expect(document.querySelector('[data-anchor^="s-b:"]')).not.toBeNull())
+    await waitFor(() => expect(composer.value).toBe(''))
+    expect(screen.queryByTestId('chat-attachments')).toBeNull()
+
+    await user.type(composer, '乙对话的草稿')
+    fireEvent.click(screen.getByText('会话甲'))
+    await waitFor(() => expect(document.querySelector('[data-anchor^="s-a:m1"]')).not.toBeNull())
+    await waitFor(() => expect(composer.value).toContain('甲对话的草稿'))
+    expect(composer.value).toContain('[文件1]')
+    expect(screen.getByTestId('chat-attachments')).toHaveTextContent('spec.txt')
   })
 })

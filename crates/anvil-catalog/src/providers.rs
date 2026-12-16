@@ -1083,6 +1083,44 @@ pub fn logout(home: &Path, provider_id: &str) -> Result<bool> {
     Ok(removed)
 }
 
+/// What a custom model accepts unless its declaration says otherwise.
+///
+/// Pi's `models.json` schema defaults a missing `input` to `["text"]`, which
+/// silently turns every custom gateway model into a text-only one even when
+/// the upstream model is multimodal. Agent platforms do not guess "no vision"
+/// from silence: a model can see an image until it is explicitly declared
+/// text-only. Custom entries therefore write both modalities by default.
+pub fn default_model_input() -> Vec<String> {
+    vec!["text".to_string(), "image".to_string()]
+}
+
+fn normalize_model_input(input: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for value in input {
+        let normalized = value.trim().to_ascii_lowercase();
+        if (normalized == "text" || normalized == "image") && !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    if out.is_empty() {
+        default_model_input()
+    } else {
+        out
+    }
+}
+
+/// The `input` array a custom model entry in `models.json` carries.
+fn ensure_model_input(item: &mut Map<String, Value>) -> bool {
+    if item.contains_key("input") {
+        return false;
+    }
+    item.insert(
+        "input".to_string(),
+        serde_json::to_value(default_model_input()).unwrap_or(Value::Null),
+    );
+    true
+}
+
 /// A model as the custom-provider form states it.
 ///
 /// Usually just the id the reader typed. When a sync found the row, the numbers
@@ -1097,6 +1135,9 @@ pub struct DeclaredModel {
     pub context_window: Option<i64>,
     #[serde(rename = "maxTokens", skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<i64>,
+    /// `["text", "image"]` by default: never silently text-only.
+    #[serde(default = "default_model_input")]
+    pub input: Vec<String>,
 }
 
 impl DeclaredModel {
@@ -1107,6 +1148,7 @@ impl DeclaredModel {
             name: None,
             context_window: None,
             max_tokens: None,
+            input: default_model_input(),
         }
     }
 }
@@ -1142,6 +1184,8 @@ impl<'de> Deserialize<'de> for DeclaredModel {
                 context_window: Option<i64>,
                 #[serde(default, rename = "maxTokens")]
                 max_tokens: Option<i64>,
+                #[serde(default)]
+                input: Vec<String>,
             },
         }
         Ok(match Wire::deserialize(deserializer)? {
@@ -1151,11 +1195,13 @@ impl<'de> Deserialize<'de> for DeclaredModel {
                 name,
                 context_window,
                 max_tokens,
+                input,
             } => DeclaredModel {
                 id,
                 name,
                 context_window,
                 max_tokens,
+                input: normalize_model_input(input),
             },
         })
     }
@@ -1245,6 +1291,7 @@ pub fn save_custom_provider(home: &Path, draft: &CustomProviderDraft) -> Result<
             name,
             context_window: model.context_window,
             max_tokens: model.max_tokens,
+            input: normalize_model_input(model.input.clone()),
         });
     }
     if models.is_empty() {
@@ -1789,6 +1836,10 @@ pub fn add_custom_provider_models(
                     item.insert("name".to_string(), Value::String(name.to_string()));
                 }
             }
+            item.insert(
+                "input".to_string(),
+                serde_json::to_value(default_model_input()).unwrap_or(Value::Null),
+            );
             for (key, value) in [
                 ("contextWindow", row.context_window),
                 ("maxTokens", row.max_tokens),
@@ -1810,6 +1861,9 @@ pub fn add_custom_provider_models(
             touched = true;
         }
         let item = item.as_object_mut().expect("made an object above");
+        if ensure_model_input(item) {
+            touched = true;
+        }
         for (key, value) in [
             ("contextWindow", row.context_window),
             ("maxTokens", row.max_tokens),
@@ -1829,6 +1883,44 @@ pub fn add_custom_provider_models(
         write_object(&path, &root)?;
     }
     Ok(added)
+}
+
+/// Backfill `input: ["text", "image"]` on custom model entries that omit it.
+///
+/// Older builds wrote custom `models.json` entries with only an id and the
+/// token numbers. Pi reads a missing `input` as `["text"]`, so those models
+/// were treated as unable to see images even when the upstream model was
+/// multimodal. Entries that explicitly declare `input` are left untouched:
+/// this is a default for silence, not an override of a deliberate choice.
+pub fn ensure_custom_models_image_input(home: &Path) -> Result<usize> {
+    let path = models_file(home);
+    if !path.exists() {
+        return Ok(0);
+    }
+    let mut root = read_object(&path, 8 << 20)?;
+    let Some(providers) = root.get_mut("providers").and_then(Value::as_object_mut) else {
+        return Ok(0);
+    };
+    let mut updated = 0usize;
+    for (provider_id, provider) in providers.iter_mut() {
+        if spec(provider_id).is_some() {
+            continue;
+        }
+        let Some(models) = provider.get_mut("models").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for item in models {
+            if let Some(object) = item.as_object_mut()
+                && ensure_model_input(object)
+            {
+                updated += 1;
+            }
+        }
+    }
+    if updated > 0 {
+        write_object(&path, &root)?;
+    }
+    Ok(updated)
 }
 
 /// Remove a custom provider from `models.json`.
@@ -2811,6 +2903,40 @@ mod tests {
     }
 
     #[test]
+    fn existing_custom_models_get_image_input_without_overriding_explicit_text_only() {
+        let home = scratch("model-input-backfill");
+        fs::write(
+            models_file(&home),
+            json!({
+                "providers": {
+                    "magpie": {
+                        "api": "openai-completions",
+                        "models": [
+                            { "id": "auto/multimodal" },
+                            { "id": "auto/text-only", "input": ["text"] },
+                            "bare-id"
+                        ]
+                    },
+                    "anthropic": { "baseUrl": "https://proxy.example.com/v1" }
+                }
+            })
+            .to_string(),
+        )
+        .expect("seed models");
+
+        assert_eq!(ensure_custom_models_image_input(&home).expect("migrate"), 1);
+        let raw: Value =
+            serde_json::from_str(&fs::read_to_string(models_file(&home)).expect("read")).expect("json");
+        let models = raw["providers"]["magpie"]["models"].as_array().expect("models");
+        assert_eq!(models[0]["input"], json!(["text", "image"]));
+        assert_eq!(models[1]["input"], json!(["text"]));
+        assert_eq!(models[2], json!("bare-id"));
+        // A second pass is a no-op and leave the explicit declaration alone.
+        assert_eq!(ensure_custom_models_image_input(&home).expect("idempotent"), 0);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn a_custom_provider_is_written_in_pis_shape_and_listed_as_an_account() {
         let home = scratch("custom");
         save_custom_provider(
@@ -2840,6 +2966,11 @@ mod tests {
                 .len(),
             1,
             "duplicate model ids collapse"
+        );
+        assert_eq!(
+            raw["providers"]["my-gateway"]["models"][0]["input"],
+            json!(["text", "image"]),
+            "a custom model is image-capable unless it says otherwise"
         );
 
         let snapshot = snapshot(&home);
@@ -2871,6 +3002,7 @@ mod tests {
                         name: Some("Big".to_string()),
                         context_window: Some(1_000_000),
                         max_tokens: Some(64_000),
+                        input: default_model_input(),
                     },
                     DeclaredModel::id_only("small"),
                 ],
@@ -2889,8 +3021,8 @@ mod tests {
         assert_eq!(models[0]["maxTokens"], 64_000);
         assert_eq!(
             models[1],
-            json!({ "id": "small" }),
-            "a typed id stays a bare entry, with no numbers invented for it"
+            json!({ "id": "small", "input": ["text", "image"] }),
+            "a typed id keeps only its default modalities, with no numbers invented"
         );
 
         let snapshot = snapshot(&home);
@@ -2929,6 +3061,7 @@ mod tests {
                     name: None,
                     context_window: Some(8_000),
                     max_tokens: Some(64_000),
+                    input: default_model_input(),
                 }],
             },
         )

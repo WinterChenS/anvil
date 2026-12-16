@@ -200,7 +200,7 @@ export interface ChatSessionView {
    *
    * Returns `false` when nothing was live to steer; the caller keeps the text.
    */
-  steer: (text: string) => Promise<boolean>
+  steer: (text: string, context?: ContextRef[]) => Promise<boolean>
   /** Answer the pending approval card. */
   approve: (decision: ApprovalDecision) => Promise<boolean>
   /** Answer a question the runtime asked on its own; the run continues after. */
@@ -1985,12 +1985,12 @@ export function useChatSession({
   )
 
   const steer = useCallback(
-    async (text: string) => {
+    async (text: string, context: ContextRef[] = []) => {
       const sessionId = current?.session.id
       const prompt = text.trim()
       if (!sessionId || !prompt) return false
       try {
-        return await steerTurn(sessionId, prompt)
+        return await steerTurn(sessionId, prompt, context)
       } catch (cause) {
         if (mounted.current) setError(describeSessionError(cause))
         return false

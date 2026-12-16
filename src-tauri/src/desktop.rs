@@ -615,6 +615,25 @@ fn start_bundled_runtime(app: &tauri::App) {
         }
     }
 
+    // Older builds wrote custom gateway models without an `input` field.
+    // Pi reads that silence as `["text"]`, so those models could not receive
+    // images even when the upstream model was multimodal — the model was then
+    // reduced to asking a tool to OCR the picture locally. Backfill the
+    // image-capable default; an explicit `["text"]` declaration stays as set.
+    {
+        let catalog = app.state::<CatalogState>();
+        match anvil_catalog::providers::ensure_custom_models_image_input(catalog.home()) {
+            Ok(0) => {}
+            Ok(count) => host.config.log.info(&format!(
+                "providers: enabled image input for {count} custom model(s)"
+            )),
+            Err(error) => host
+                .config
+                .log
+                .info(&format!("providers: could not backfill model input: {error}")),
+        }
+    }
+
     // `shellPath` is retired. A path written at startup is a promise the
     // machine can break (an interpreter moves, the Windows Store `bash.exe`
     // alias starts WSL and fails); the shell is now resolved when a command

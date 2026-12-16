@@ -9,9 +9,9 @@
 //!   symlinks all collapse to one absolute path, so a link that points out of the
 //!   project is caught by the same check as a literal `..\..`.
 //! * **The runtime reads what only it can read.** Text is inlined here; images
-//!   (PNG, JPEG, GIF, WebP, BMP) are handed to the runtime as `@path`
-//!   attachments, because an image becomes an image content block the model can
-//!   actually see. Everything else is handed over as a path and left to the
+//!   (PNG, JPEG, GIF, WebP, BMP) are handed to the runtime as file attachments,
+//!   because an image becomes an image content block the model can actually
+//!   see; the adapter encodes the bytes for its own protocol. Everything else is handed over as a path and left to the
 //!   agent's own tools: a coding agent opens a PDF or a DOCX with a script,
 //!   which beats any guess this module could make about the bytes.
 //! * **Budgets are visible.** A cut file says it was cut, a directory says how
@@ -147,8 +147,16 @@ pub fn allow(reference: &ContextRef, path: &Path) -> Result<Prepared> {
 /// The user's words stay last and untouched: every runtime reads the tail of a
 /// prompt more reliably than the middle. Images contribute no block — the
 /// runtime prepends its own reference for each attachment — so a turn made of
-/// images only leaves the prompt exactly as the user typed it.
+/// images only leaves the prompt unchanged except for placeholder expansion.
+///
+/// The composer shows attachments as referencable placeholders like `[图片1]`
+/// and `[文件1]`. The reader may mention those tokens anywhere in their words;
+/// the runtime gets the real path in their place so the model can connect what
+/// was asked with the actual file. The stored user message keeps the display
+/// tokens (the ledger shows what the reader typed), while the runtime prompt
+/// carries the real names.
 pub fn fold(prompt: &str, prepared: &[Prepared]) -> String {
+    let prompt = expand_placeholders(prompt, prepared);
     let mut budget = MAX_TOTAL_CHARS;
     let mut blocks: Vec<&str> = Vec::new();
     for entry in prepared {
@@ -164,12 +172,34 @@ pub fn fold(prompt: &str, prepared: &[Prepared]) -> String {
         blocks.push(&entry.block);
     }
     if blocks.is_empty() {
-        return prompt.to_string();
+        return prompt;
     }
     format!(
         "The user attached the following context. Use it when answering the last message.\n\n{}\n\n{prompt}",
         blocks.join("\n\n")
     )
+}
+
+/// Replace attachment display tokens (`[图片1]`, `[文件1]`, …) in the user's
+/// words with the actual resolved path the runtime should see.
+fn expand_placeholders(prompt: &str, prepared: &[Prepared]) -> String {
+    let mut rendered = prompt.to_string();
+    for entry in prepared {
+        if entry.resolved.kind == ContextKind::Skill {
+            continue;
+        }
+        let Some(label) = entry.resolved.label.as_deref() else {
+            continue;
+        };
+        let alias = label.trim();
+        if alias.len() < 3 || !alias.starts_with('[') || !alias.ends_with(']') {
+            continue;
+        }
+        if rendered.contains(alias) {
+            rendered = rendered.replace(alias, &entry.resolved.path);
+        }
+    }
+    rendered
 }
 
 /// Entries for the composer's `@` list, relative to `project_root`.
@@ -778,6 +808,36 @@ mod tests {
             "trust is about the path, not the medium"
         );
         let _ = std::fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn attachment_placeholders_reach_the_runtime_as_real_paths() {
+        let root = scratch("placeholder");
+        let steps = plan(
+            &root.to_string_lossy(),
+            &[],
+            &[ContextRef {
+                kind: ContextKind::File,
+                path: "README.md".to_string(),
+                label: Some("[文件1]".to_string()),
+            }],
+        )
+        .expect("plan");
+        let prepared: Vec<Prepared> = steps
+            .into_iter()
+            .filter_map(|step| match step {
+                Step::Ready(prepared) => Some(*prepared),
+                Step::Awaiting { .. } => None,
+            })
+            .collect();
+        let folded = fold("请总结[文件1]，再参考[文件1]。", &prepared);
+        assert!(!folded.contains("[文件1]"), "{folded}");
+        let real = std::fs::canonicalize(root.join("README.md"))
+            .expect("canonical")
+            .display()
+            .to_string();
+        assert!(folded.contains(&real), "{folded}");
+        assert!(folded.contains("请总结"), "{folded}");
     }
 
     #[test]
