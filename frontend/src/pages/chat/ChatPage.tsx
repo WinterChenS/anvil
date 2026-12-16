@@ -1192,6 +1192,8 @@ export default function ChatPage() {
   // above is deliberately invisible, so an export looked like it did nothing
   // even though the file was on disk. This toast shows for a few seconds.
   const [toast, setToast] = useState('')
+  /** The reader is above the live tail, so the jump-back button is visible. */
+  const [scrollAway, setScrollAway] = useState(false)
   const [attachments, setAttachments] = useState<Attachment[]>(sample ? sampleChat.attachments : [])
   const [mentionOpen, setMentionOpen] = useState(false)
   const [attachmentOpen, setAttachmentOpen] = useState(false)
@@ -1913,6 +1915,7 @@ export default function ChatPage() {
     // can scroll while a turn runs or after it ended, and both are positions
     // to come back to.
     scheduleScrollSave()
+    if (node) setScrollAway(!isNearBottom(node))
     if (!node || !live.running) return
     if (Date.now() < ignoreScrollUntilRef.current) return
     if (isOurScroll(node, expectedScrollRef.current)) {
@@ -1956,6 +1959,16 @@ export default function ChatPage() {
     }
     requestAnimationFrame(step)
   }, [sample])
+
+  /** Return to the live tail and resume following it. */
+  const jumpToBottom = useCallback(() => {
+    const node = threadRef.current
+    if (!node) return
+    followRef.current = true
+    expectedScrollRef.current = bottomOffset(node)
+    node.scrollTop = bottomOffset(node)
+    setScrollAway(false)
+  }, [])
   // The runtime the next turn will run on. pi delegates only through its
   // `subagent` extension, so this is also the condition for the install notice.
   const activeRuntime = liveSession?.runtimeId ?? live.model?.runtimeId ?? ''
@@ -2832,6 +2845,18 @@ export default function ChatPage() {
             )}
           </div>
           <ConversationMinimap turns={minimapTurns} containerRef={threadRef} />
+          {!sample && !blankPage && scrollAway ? (
+            <button
+              type="button"
+              className="chat-scroll-bottom"
+              data-testid="chat-scroll-bottom"
+              aria-label={t('chat.live.scrollToBottom')}
+              title={t('chat.live.scrollToBottom')}
+              onClick={jumpToBottom}
+            >
+              <Icon name="chevDown" size={16} />
+            </button>
+          ) : null}
           </div>
 
           {!sample && activeRuntime === 'pi' && subagent && !subagent.installed ? (

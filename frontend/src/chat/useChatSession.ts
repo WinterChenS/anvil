@@ -1753,6 +1753,15 @@ export function useChatSession({
       // only ever moved by a flow that still owns the view, because it belongs
       // to the conversation that view is showing.
       let stop = false
+      // The ledger's terminal event is the second source of truth for "this
+      // turn is over". The `session_send` promise can lose its response (or be
+      // held by a runtime that has already written `turn_completed`), and the
+      // page used to keep its live bubble and disable the composer until the
+      // reader switched conversations. Race the command against the event.
+      let releaseTerminal: (() => void) | null = null
+      const terminal = new Promise<void>((resolve) => {
+        releaseTerminal = resolve
+      })
       const poll = async () => {
         let since = eventCursor.current
         while (!stop && ownsView()) {
@@ -1767,6 +1776,14 @@ export function useChatSession({
                 // stream; keeping the batch lets the page render them without
                 // a second read and without re-deriving text.
                 appendTimeline(sessionId, fresh)
+                if (
+                  fresh.some(
+                    (event) =>
+                      event.kind === 'turn_completed' || event.kind === 'aborted',
+                  )
+                ) {
+                  releaseTerminal?.()
+                }
               }
             }
           } catch {
@@ -1839,7 +1856,12 @@ export function useChatSession({
         // run that reads files, runs commands and reasons in between is work,
         // not a hang, and the page used to throw its reply away. Stopping is the
         // user's call (`abort`), and a runtime that dies returns a failure.
-        const report = await sendPromise
+        // The terminal ledger event clears the view even if the command's
+        // response is late; the command is still allowed to finish normally.
+        const report = await Promise.race([
+          sendPromise,
+          terminal.then(() => null),
+        ])
         if (report?.status === 'failed') {
           failure = report.error ?? 'the turn failed'
           outcome = { kind: 'failed', message: failure }

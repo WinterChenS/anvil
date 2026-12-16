@@ -224,6 +224,8 @@ function installHost(
     install?: Record<string, unknown>
     /** Leave `session_send` unanswered, so only the page's own state is visible. */
     hangSend?: boolean
+    /** With `hangSend`, still put the turn's terminal event in the ledger. */
+    terminalInLedger?: boolean
     /** Hold compaction long enough for the running card to be asserted. */
     compactDelay?: number
     /** What `session_detail` returns after a compaction. */
@@ -306,6 +308,9 @@ function installHost(
           event(1, 'turn_started', { prompt: 'Reply with exactly: ok' }),
           event(2, 'text_delta', { delta: 'o' }),
           event(3, 'text_delta', { delta: 'k' }),
+          ...(options.terminalInLedger
+            ? [event(4, 'turn_completed', { status: 'completed' })]
+            : []),
         ]
       }
       if (command === 'session_send') {
@@ -831,6 +836,29 @@ describe('coming back to the conversation', () => {
     // The workspace chip belongs to the blank page only: a real conversation
     // hides it above the field.
     expect(screen.queryByTestId('chat-project-trigger')).toBeNull()
+  })
+
+  it('offers a button back to the live tail once the reader scrolls away', async () => {
+    installHost()
+    window.localStorage.setItem('anvil.chat.session', 'pi-a')
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+    const thread = await screen.findByTestId('chat-thread')
+    await waitFor(() => expect(thread.querySelector('[data-testid="chat-message-user"]')).not.toBeNull())
+
+    Object.defineProperty(thread, 'clientHeight', { configurable: true, value: 400 })
+    Object.defineProperty(thread, 'scrollHeight', { configurable: true, value: 2000 })
+    thread.scrollTop = 0
+    fireEvent.scroll(thread)
+
+    const jump = await screen.findByTestId('chat-scroll-bottom')
+    expect(jump).toHaveAttribute('aria-label', '回到最新')
+    fireEvent.click(jump)
+    expect(thread.scrollTop).toBe(1600)
+    await waitFor(() => expect(screen.queryByTestId('chat-scroll-bottom')).toBeNull())
   })
 
   it('follows a run that is still going instead of showing a stopped turn', async () => {
@@ -2111,6 +2139,25 @@ describe('chat context and approvals', () => {
     expect(chips).toHaveTextContent('spec.txt')
     expect(chips).toHaveTextContent('plan.md')
     expect(host.calls).toContain('session_send')
+  })
+
+  it('clears a running turn when its terminal event lands before session_send answers', async () => {
+    installHost({ hangSend: true, terminalInLedger: true })
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+    const composer = await screen.findByTestId('chat-composer')
+    await waitFor(() => expect(composer).not.toBeDisabled())
+    await userEvent.type(composer, 'hello')
+    await userEvent.keyboard('{Enter}')
+
+    // The host command is still pending, but the ledger already says the turn
+    // completed. The page must follow the ledger: no permanent live bubble and
+    // the composer usable for the next message.
+    await waitFor(() => expect(screen.queryByTestId('chat-message-streaming')).toBeNull())
+    expect(screen.getByTestId('chat-composer')).not.toBeDisabled()
   })
 
   it('clears the composer attachments once the turn carries them', async () => {

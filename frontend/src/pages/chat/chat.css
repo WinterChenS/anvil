@@ -298,6 +298,37 @@ button.chat-badge:hover {
   grid-template-columns: minmax(0, 1fr) var(--rail-w, 400px);
 }
 
+/* Jump back to the live tail: floats over the transcript, just above the
+   composer, and only when the reader has scrolled away from the bottom. */
+.chat-scroll-bottom {
+  position: absolute;
+  bottom: var(--space-4);
+  left: 50%;
+  z-index: 12;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  transform: translateX(-50%);
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--fg-2);
+  box-shadow: var(--shadow-md);
+  cursor: pointer;
+}
+
+.chat-scroll-bottom:hover {
+  background: var(--surface-2);
+  color: var(--fg);
+}
+
+.chat-scroll-bottom:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .chat-thread-col {
   display: flex;
   flex-direction: column;
