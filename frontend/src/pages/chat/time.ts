@@ -28,3 +28,18 @@ export function chatStamp(iso: string | undefined): string {
     minute: '2-digit',
   })
 }
+
+/**
+ * A waited interval for the live turn: seconds, then minutes and seconds, then
+ * hours and minutes.
+ *
+ * A long turn used to read "已等待 3721 秒"; once the number crosses a minute it
+ * is easier to read as `1m 2s`, and past an hour the seconds are noise.
+ */
+export function formatElapsed(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds))
+  if (total < 60) return `${total}s`
+  const minutes = Math.floor(total / 60)
+  if (minutes < 60) return `${minutes}m ${total % 60}s`
+  return `${Math.floor(minutes / 60)}h ${minutes % 60}m`
+}

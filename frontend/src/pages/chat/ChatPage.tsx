@@ -95,7 +95,7 @@ import { sampleChat, useChatSample, type ChatProse, type ChatTool, type SampleMe
 import { useChatHistory } from '../../chat/ChatHistoryProvider'
 import { handoffDraft, takePendingHandoff, type MeetingHandoff } from '../../meetings/handoff'
 import { Markdown } from './Markdown'
-import { chatClock, chatStamp } from './time'
+import { chatClock, chatStamp, formatElapsed } from './time'
 import { ConversationMinimap, type MinimapTurn } from './ConversationMinimap'
 import {
   ActivityPanel,
@@ -5298,7 +5298,11 @@ function LiveTurnTimeline({
             </div>
           ) : null}
           <div className="chat-msg-meta">
-            <span>{t('chat.live.elapsed', { seconds: elapsed })}</span>
+            <span>
+              {elapsed < 60
+                ? t('chat.live.elapsed', { seconds: elapsed })
+                : t('chat.live.elapsedClock', { clock: formatElapsed(elapsed) })}
+            </span>
             {showUsage && usage ? (
               <span>
                 {' · '}
