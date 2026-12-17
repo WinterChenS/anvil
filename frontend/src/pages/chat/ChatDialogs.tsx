@@ -690,7 +690,7 @@ function LiveProjectPanel({
           {rows.map((row) => (
             <div
               key={row.path}
-              className="chat-project-option-row"
+              className={`chat-project-option-row${row.path === workspace.path ? ' is-selected' : ''}`}
               data-testid="workspace-option-row"
               data-path={row.path}
             >
@@ -700,7 +700,7 @@ function LiveProjectPanel({
                 aria-checked={row.path === workspace.path}
                 data-testid="workspace-option"
                 data-path={row.path}
-                className={`chat-project-option${row.path === workspace.path ? ' is-selected' : ''}`}
+                className="chat-project-option-main"
                 disabled={busy}
                 onClick={() => void run(async () => {
                   const switched = await workspace.choose(row.path)

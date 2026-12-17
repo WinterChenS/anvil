@@ -1,29 +1,25 @@
 // One file path from an answer, as something the reader can act on.
 //
-// Left click opens the preview when the pane can draw that family; the menu
-// behind a right click is the reader's shortcut into the system — open the file
-// in its own application, show it in the file manager, put the file or its path
-// on the clipboard. An extension the pane cannot draw still gets the menu: the
-// system's own application can show things this page never will.
+// A left click and a right click both open the same menu: open the file in its
+// own application, show it in the file manager, put the file or its path on the
+// clipboard. A path is only a new entry point into the system — the page never
+// launches a file just because the reader clicked its name.
 
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { invokeHost } from '../../host/tauri'
 import { useI18n } from '../../i18n/LanguageProvider'
 import { copyText } from './copyText'
-import { fileNameOf, isPreviewablePath } from './fileLinks'
+import { fileNameOf } from './fileLinks'
 
 /** How long the menu shows the copy confirmation before dismissing itself. */
 const COPIED_MS = 1400
 
 export function FilePathLink({
   path,
-  onPreview,
   onError,
 }: {
   path: string
-  /** Called for a click on a family the preview pane can draw. */
-  onPreview?: (path: string) => void
   /**
    * The host refused one of the menu's actions. The page owns the notice
    * surface, so a failure is reported there rather than swallowed here.
@@ -81,6 +77,11 @@ export function FilePathLink({
     void invokeHost(command, { path }).catch(() => onError?.(t('chat.file.failed')))
   }
 
+  const openMenu = (event: { clientX: number; clientY: number }) => {
+    setCopied(false)
+    setAt({ x: event.clientX, y: event.clientY })
+  }
+
   const copyPath = () => {
     void copyText(path).then((ok) => {
       if (!ok) {
@@ -103,13 +104,10 @@ export function FilePathLink({
         // The label is only the file name; the full path is the tooltip and the
         // datum every action uses.
         title={path}
-        onClick={() => {
-          if (isPreviewablePath(path)) onPreview?.(path)
-        }}
+        onClick={(event) => openMenu(event)}
         onContextMenu={(event) => {
           event.preventDefault()
-          setCopied(false)
-          setAt({ x: event.clientX, y: event.clientY })
+          openMenu(event)
         }}
       >
         {fileNameOf(path)}

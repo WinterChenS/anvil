@@ -672,12 +672,13 @@ button.chat-badge:hover {
 .chat-file-link {
   max-width: 100%;
   padding: 0 var(--space-2);
-  border: 1px solid var(--border);
+  border: 1px solid color-mix(in oklab, var(--accent) 38%, var(--border));
   border-radius: var(--r-xs);
-  background: var(--surface-2);
-  color: var(--fg-2);
+  background: color-mix(in oklab, var(--accent) 9%, var(--surface));
+  color: color-mix(in oklab, var(--accent) 76%, var(--fg));
   font-family: var(--font-mono);
   font-size: 0.94em;
+  font-weight: 500;
   /* A Chinese report name can be longer than the column. Let the chip wrap
      inside itself instead of pushing the paragraph sideways. */
   overflow-wrap: anywhere;
@@ -686,6 +687,7 @@ button.chat-badge:hover {
 }
 .chat-file-link:hover {
   border-color: var(--accent);
+  background: color-mix(in oklab, var(--accent) 16%, var(--surface));
   color: var(--fg);
 }
 .chat-file-link:focus-visible {
@@ -4651,23 +4653,74 @@ body.is-resizing-rail * {
 .chat-project-option-row {
   display: flex;
   align-items: stretch;
-  gap: var(--space-2);
-  position: relative;
+  width: 100%;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  transition:
+    border-color var(--motion-fast) var(--ease-standard),
+    background var(--motion-fast) var(--ease-standard);
 }
 
-.chat-project-option-row .chat-project-option {
+.chat-project-option-row:hover {
+  background: var(--surface-2);
+}
+
+.chat-project-option-row.is-selected {
+  border-color: var(--fg-2);
+  box-shadow: inset 0 0 0 1px var(--fg-2);
+}
+
+.chat-project-option-main {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
   flex: 1;
   min-width: 0;
+  padding: var(--space-3) var(--space-4);
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+}
+
+.chat-project-option-main:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.chat-project-option-main > span:nth-of-type(2) {
+  min-width: 0;
+  flex: 1;
+}
+
+.chat-project-option-main b,
+.chat-project-option-main small {
+  display: block;
+}
+
+.chat-project-option-main b {
+  color: var(--fg);
+  font-size: var(--text-base);
+  font-weight: 550;
+}
+
+.chat-project-option-main small {
+  margin-top: 1px;
+  color: var(--muted);
+  font-size: var(--text-2xs);
 }
 
 .chat-project-delete {
   display: grid;
   place-items: center;
   flex: none;
-  width: 34px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-sm);
-  background: var(--surface);
+  width: 36px;
+  border: 0;
+  border-left: 1px solid transparent;
+  background: transparent;
   color: var(--muted);
   cursor: pointer;
   opacity: 0;
@@ -4683,11 +4736,11 @@ body.is-resizing-rail * {
 .chat-project-option-row:focus-within .chat-project-delete {
   opacity: 1;
   pointer-events: auto;
+  border-left-color: var(--border);
 }
 
 .chat-project-delete:hover:not(:disabled) {
   color: var(--danger);
-  border-color: color-mix(in oklab, var(--danger) 45%, var(--border));
   background: var(--danger-soft);
 }
 
@@ -4766,7 +4819,8 @@ body.is-resizing-rail * {
   color: var(--success);
 }
 
-.chat-project-option.is-selected .chat-project-check {
+.chat-project-option.is-selected .chat-project-check,
+.chat-project-option-row.is-selected .chat-project-check {
   display: grid;
 }
 

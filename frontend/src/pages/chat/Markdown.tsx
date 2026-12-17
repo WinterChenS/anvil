@@ -67,7 +67,6 @@ export function renderCites(text: string, sources: number, onCite: () => void): 
           data-number={number}
           aria-label={`[${number}]`}
           onClick={() => {
-            console.log('CITE_CLICK')
             onCite()
           }}
         >
@@ -100,7 +99,6 @@ function withCites(children: ReactNode, sources: number, onCite: () => void): Re
  */
 function withFileLinks(
   children: ReactNode,
-  onOpenPath: (path: string) => void,
   onError: (message: string) => void,
 ): ReactNode {
   return Children.map(children, (child) => {
@@ -115,7 +113,6 @@ function withFileLinks(
         <FilePathLink
           key={`${hit.path}-${hit.start}`}
           path={hit.path}
-          onPreview={onOpenPath}
           onError={onError}
         />,
       )
@@ -171,7 +168,7 @@ export function Markdown({
     const cite = (children: ReactNode) => {
       const open = openPathRef.current
       const linked = open
-        ? withFileLinks(children, open, (message) => pathErrorRef.current?.(message))
+        ? withFileLinks(children, (message) => pathErrorRef.current?.(message))
         : children
       // Cites last: the chips this just built are elements, so the text left
       // between them is still where a `[n]` marker can be.
@@ -252,12 +249,11 @@ function InlineCode({
   children: ReactNode
 }) {
   const inBlock = useContext(InCodeBlock)
-  const path = !inBlock && !className ? inlineCodePath(children) : null
+  const path = !inBlock && !className && openPath.current ? inlineCodePath(children) : null
   if (!path) return <code className={className}>{children}</code>
   return (
     <FilePathLink
       path={path}
-      onPreview={(target) => openPath.current?.(target)}
       onError={(message) => pathError.current?.(message)}
     />
   )

@@ -99,14 +99,15 @@ describe('markdown transcript', () => {
     }
   })
 
-  it('turns a path in the answer into a chip that opens the preview', async () => {
+  it('turns a path in the answer into a chip that opens its file menu', async () => {
     const onOpenPath = vi.fn()
     renderMarkdown('报告写在 C:\\a\\b\\report.html 里。', { onOpenPath })
     const chip = screen.getByTestId('chat-file-link')
     expect(chip).toHaveTextContent('report.html')
     expect(chip).toHaveAttribute('title', 'C:\\a\\b\\report.html')
     await userEvent.click(chip)
-    expect(onOpenPath).toHaveBeenCalledWith('C:\\a\\b\\report.html')
+    expect(screen.getByTestId('chat-file-menu')).toBeInTheDocument()
+    expect(onOpenPath).not.toHaveBeenCalled()
   })
 
   it('leaves a path inside a fenced block as code', () => {
@@ -125,7 +126,8 @@ describe('markdown transcript', () => {
     expect(chip).toHaveTextContent('report.html')
     expect(chip).toHaveAttribute('title', 'C:\\Users\\a\\notes\\report.html')
     await userEvent.click(chip)
-    expect(onOpenPath).toHaveBeenCalledWith('C:\\Users\\a\\notes\\report.html')
+    expect(screen.getByTestId('chat-file-menu')).toBeInTheDocument()
+    expect(onOpenPath).not.toHaveBeenCalled()
   })
 
   it('keeps a backticked path with spaces intact and previews it', async () => {
@@ -134,6 +136,7 @@ describe('markdown transcript', () => {
     const chip = screen.getByTestId('chat-file-link')
     expect(chip).toHaveAttribute('title', 'C:\\Program Files\\Anvil\\note.md')
     await userEvent.click(chip)
-    expect(onOpenPath).toHaveBeenCalledWith('C:\\Program Files\\Anvil\\note.md')
+    expect(screen.getByTestId('chat-file-menu')).toBeInTheDocument()
+    expect(onOpenPath).not.toHaveBeenCalled()
   })
 })

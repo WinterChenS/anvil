@@ -1,9 +1,9 @@
 // The chip one file path from an answer becomes.
 //
-// Left click is the preview; the menu behind a right click is the only route to
-// the system's own application, the file manager and the clipboard. Both reach
-// the host, so both are worth pinning: a menu item that quietly calls nothing
-// looks exactly like one that works.
+// Left and right click both open the same small menu. The menu is the only
+// route to the system's own application, the file manager and the clipboard;
+// both gestures reach the host, so both are worth pinning: a menu item that
+// quietly calls nothing looks exactly like one that works.
 
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -27,10 +27,10 @@ const environment: LanguageEnvironment = {
 
 const NOTES = '/Volumes/x/notes/a.md'
 
-function renderChip(options: { path?: string; onPreview?: (path: string) => void } = {}) {
+function renderChip(options: { path?: string } = {}) {
   return render(
     <LanguageProvider environment={environment}>
-      <FilePathLink path={options.path ?? NOTES} onPreview={options.onPreview} />
+      <FilePathLink path={options.path ?? NOTES} />
     </LanguageProvider>,
   )
 }
@@ -110,18 +110,13 @@ describe('FilePathLink', () => {
     expect(screen.queryByTestId('chat-file-menu')).toBeNull()
   })
 
-  it('previews a file the pane can draw and does nothing for one it cannot', async () => {
-    const onPreview = vi.fn()
-    render(
-      <LanguageProvider environment={environment}>
-        <FilePathLink path={NOTES} onPreview={onPreview} />
-        <FilePathLink path="/Volumes/x/notes/blob.bin" onPreview={onPreview} />
-      </LanguageProvider>,
-    )
-    const chips = screen.getAllByTestId('chat-file-link')
-    await userEvent.click(chips[0])
-    await userEvent.click(chips[1])
-    expect(onPreview).toHaveBeenCalledTimes(1)
-    expect(onPreview).toHaveBeenCalledWith(NOTES)
+  it('opens the same menu on a plain click instead of opening the file', async () => {
+    renderChip()
+    const chip = screen.getByTestId('chat-file-link')
+    await userEvent.click(chip)
+
+    expect(screen.getByTestId('chat-file-menu')).toBeInTheDocument()
+    expect(invokeHost).not.toHaveBeenCalled()
+    expect(screen.getByTestId('chat-file-menu-open')).toHaveTextContent('用默认应用打开')
   })
 })
