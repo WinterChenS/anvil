@@ -162,7 +162,7 @@ jobs:
             echo "no ONNX Runtime is bundled for ${{ matrix.name }}"
             exit 0
           fi
-          scripts/stage-onnxruntime.sh
+          bash scripts/stage-onnxruntime.sh
 
       - name: Build platform installers
         uses: tauri-apps/tauri-action@v1
