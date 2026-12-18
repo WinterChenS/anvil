@@ -12,6 +12,7 @@ import {
   formatDuration,
   hasScheduleHost,
   loadSchedules,
+  deleteSchedule,
   runScheduleNow,
   toggleSchedule,
   type ScheduleRecord,
@@ -120,6 +121,8 @@ export default function SchedulesPage() {
   const [dialog, setDialog] = useState(false)
   const [paused, setPaused] = useState<string[]>([])
   const [editing, setEditing] = useState<ScheduleRecord | null>(null)
+  const [deleting, setDeleting] = useState<TaskView | null>(null)
+  const [sampleDeleted, setSampleDeleted] = useState<string[]>([])
   const [view, setView] = useState<ScheduleView | null>(null)
   const [loading, setLoading] = useState(false)
   const [failure, setFailure] = useState('')
@@ -276,6 +279,7 @@ export default function SchedulesPage() {
 
   const query = search.trim().toLowerCase()
   const filtered = tasks.filter((task) => {
+    if (sampleDeleted.includes(task.id)) return false
     const matchesSearch = !query || `${task.name} ${task.agent} ${task.meta} ${task.prompt}`.toLowerCase().includes(query)
     const matchesAgent = agent === 'all' || task.agent === agent
     const matchesStatus =
@@ -374,6 +378,31 @@ export default function SchedulesPage() {
       announce(sample ? t('schedules.notice.copy') : t('schedules.notice.copyLive'))
     } catch {
       announce(t('schedules.notice.copy'))
+    }
+  }
+
+  const confirmDelete = async () => {
+    const task = deleting
+    if (!task) return
+    if (sample || !task.record) {
+      setSampleDeleted((list) => [...list, task.id])
+      setDeleting(null)
+      if (selected === task.id) setSelected('')
+      announce(t('schedules.notice.deleted', { name: task.name }))
+      return
+    }
+    setBusy(task.id)
+    try {
+      await deleteSchedule(task.id)
+      setDeleting(null)
+      if (selected === task.id) setSelected('')
+      announce(t('schedules.notice.deleted', { name: task.name }))
+      await reload()
+    } catch (error) {
+      setDeleting(null)
+      announce(t('schedules.notice.deleteFailed', { message: error instanceof Error ? error.message : String(error) }))
+    } finally {
+      setBusy('')
     }
   }
 
@@ -534,20 +563,36 @@ export default function SchedulesPage() {
                         </div>
                       </td>
                       <td className="sc-col-switch">
-                        <button
-                          type="button"
-                          className="sc-switch"
-                          role="switch"
-                          aria-checked={!isPaused(task)}
-                          aria-label={`${t('schedules.table.enabled')} ${task.name}`}
-                          disabled={busy === task.id}
-                          onClick={(event) => {
-                            event.stopPropagation()
-                            void onToggle(task)
-                          }}
-                        >
-                          <span />
-                        </button>
+                        <div className="sc-row-actions">
+                          <button
+                            type="button"
+                            className="sc-switch"
+                            role="switch"
+                            aria-checked={!isPaused(task)}
+                            aria-label={`${t('schedules.table.enabled')} ${task.name}`}
+                            disabled={busy === task.id}
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              void onToggle(task)
+                            }}
+                          >
+                            <span />
+                          </button>
+                          <button
+                            type="button"
+                            className="sc-row-delete"
+                            data-testid="schedule-delete"
+                            aria-label={t('schedules.deleteAria', { name: task.name })}
+                            title={t('schedules.delete')}
+                            disabled={busy === task.id}
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              setDeleting(task)
+                            }}
+                          >
+                            <Icon name="trash" size={14} />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -707,6 +752,47 @@ export default function SchedulesPage() {
           </section>
         </div>
       </div>
+
+      {deleting ? (
+        <div
+          className="sc-backdrop"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && busy !== deleting.id) setDeleting(null)
+          }}
+        >
+          <div
+            className="sc-dialog"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="schedule-delete-title"
+            aria-describedby="schedule-delete-body"
+          >
+            <div className="sc-dialog-head">
+              <div>
+                <h2 id="schedule-delete-title">{t('schedules.deleteTitle')}</h2>
+                <p id="schedule-delete-body">{t('schedules.deleteBody', { name: deleting.name })}</p>
+              </div>
+            </div>
+            <div className="sc-dialog-foot">
+              <span className="sc-spread" />
+              <button type="button" className="sc-btn" disabled={busy === deleting.id} onClick={() => setDeleting(null)}>
+                {t('schedules.form.cancel')}
+              </button>
+              <button
+                type="button"
+                className="sc-btn sc-btn-danger"
+                data-testid="schedule-delete-confirm"
+                disabled={busy === deleting.id}
+                onClick={() => void confirmDelete()}
+              >
+                <Icon name="trash" size={13} />
+                {t('schedules.deleteConfirm')}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       <NewScheduleDialog
         open={dialog}

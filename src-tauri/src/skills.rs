@@ -11,8 +11,9 @@
 //! skill; a name that is already taken gets a `-2` suffix, the same rule the
 //! library import uses.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
+use serde::Serialize;
 use tauri::State;
 
 use crate::catalog::CatalogState;
@@ -90,6 +91,230 @@ pub(crate) fn rescan(state: &State<'_, CatalogState>) -> Result<(), String> {
             .map(|_| ())
             .map_err(|error| error.to_wire())
     })
+}
+
+
+/// Upper bound on a skill file the editor will show or write. Skills are text
+/// instructions and small helper scripts, not media bundles.
+const MAX_SKILL_FILE_BYTES: u64 = 512 * 1024;
+const MAX_SKILL_FILES: usize = 500;
+const MAX_SKILL_DEPTH: usize = 8;
+
+/// One file inside an installed skill folder.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillFile {
+    /// Relative to the skill folder, always with `/` separators.
+    pub path: String,
+    pub size: u64,
+}
+
+/// A skill as the editor opens it: the manifest plus every file in its folder.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillDetail {
+    pub path: String,
+    pub root: String,
+    pub name: String,
+    pub description: String,
+    pub state: String,
+    pub reason: Option<String>,
+    /// Raw `SKILL.md`, so the editor has its main tab before another round trip.
+    pub text: String,
+    pub files: Vec<SkillFile>,
+}
+
+/// One text file read from a skill folder.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillFileContent {
+    pub path: String,
+    pub content: String,
+    pub size: u64,
+}
+
+fn skill_dir_for(skill_path: &str) -> Result<(PathBuf, PathBuf), String> {
+    let root = std::fs::canonicalize(skills_root()).map_err(|error| format!("skill: {error}"))?;
+    let target = std::fs::canonicalize(skill_path).map_err(|error| format!("skill: {error}"))?;
+    let dir = if target.is_dir() {
+        target.clone()
+    } else if target.file_name().and_then(|name| name.to_str()) == Some("SKILL.md") {
+        target
+            .parent()
+            .ok_or_else(|| "skill: the path has no parent folder".to_string())?
+            .to_path_buf()
+    } else {
+        return Err("skill: select the skill's SKILL.md".to_string());
+    };
+    if !dir.starts_with(&root) || dir == root {
+        return Err("skill: that path is outside the skill root".to_string());
+    }
+    Ok((root, dir))
+}
+
+/// Resolve a relative file path inside one skill folder, refusing traversal
+/// and links that leave the folder.
+fn resolve_skill_file(dir: &Path, file: &str) -> Result<PathBuf, String> {
+    let relative = Path::new(file);
+    if relative.as_os_str().is_empty() || relative.is_absolute() {
+        return Err("skill: the file path must be relative".to_string());
+    }
+    let mut normal = PathBuf::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => normal.push(part),
+            _ => return Err("skill: the file path leaves the skill folder".to_string()),
+        }
+    }
+    let target = std::fs::canonicalize(dir.join(&normal)).map_err(|error| format!("skill: {error}"))?;
+    if !target.starts_with(dir) || !target.is_file() {
+        return Err("skill: the file is outside the skill folder".to_string());
+    }
+    Ok(target)
+}
+
+fn relative_skill_path(dir: &Path, path: &Path) -> String {
+    path.strip_prefix(dir)
+        .unwrap_or(path)
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn list_skill_files(dir: &Path) -> Vec<SkillFile> {
+    fn walk(base: &Path, directory: &Path, depth: usize, out: &mut Vec<SkillFile>) {
+        if depth > MAX_SKILL_DEPTH || out.len() >= MAX_SKILL_FILES {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if out.len() >= MAX_SKILL_FILES {
+                return;
+            }
+            let path = entry.path();
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
+                continue;
+            }
+            if metadata.is_dir() {
+                walk(base, &path, depth + 1, out);
+            } else if metadata.is_file() {
+                out.push(SkillFile {
+                    path: relative_skill_path(base, &path),
+                    size: metadata.len(),
+                });
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(dir, dir, 0, &mut files);
+    files.sort_by(|left, right| {
+        (left.path != "SKILL.md", &left.path).cmp(&(right.path != "SKILL.md", &right.path))
+    });
+    files
+}
+
+fn read_skill_manifest(dir: &Path) -> Result<(String, String, String, Option<String>), String> {
+    let manifest = dir.join("SKILL.md");
+    if !manifest.is_file() {
+        return Err("skill: SKILL.md is missing".to_string());
+    }
+    let text = std::fs::read_to_string(&manifest).map_err(|error| format!("skill: {error}"))?;
+    match anvil_catalog::skills::parse_frontmatter(&text) {
+        Some(metadata) if !metadata.name.trim().is_empty() => Ok((
+            metadata.name,
+            metadata.description,
+            "valid".to_string(),
+            None,
+        )),
+        Some(_) => Ok((
+            String::new(),
+            String::new(),
+            "invalid".to_string(),
+            Some("SKILL.md frontmatter has no name field".to_string()),
+        )),
+        None => Ok((
+            String::new(),
+            String::new(),
+            "invalid".to_string(),
+            Some("SKILL.md has no YAML frontmatter".to_string()),
+        )),
+    }
+}
+
+/// Open one installed skill for inspection/editing.
+#[tauri::command]
+pub async fn skill_detail(path: String) -> Result<SkillDetail, String> {
+    let (root, dir) = skill_dir_for(&path)?;
+    let (name, description, state, reason) = read_skill_manifest(&dir)?;
+    let text = std::fs::read_to_string(dir.join("SKILL.md"))
+        .map_err(|error| format!("skill: {error}"))?;
+    Ok(SkillDetail {
+        path: crate::workspace::display_path(&dir.join("SKILL.md")),
+        root: crate::workspace::display_path(&root),
+        name,
+        description,
+        state,
+        reason,
+        text,
+        files: list_skill_files(&dir),
+    })
+}
+
+/// Read one text file from inside an installed skill folder.
+#[tauri::command]
+pub async fn skill_read_file(path: String, file: String) -> Result<SkillFileContent, String> {
+    let (_, dir) = skill_dir_for(&path)?;
+    let target = resolve_skill_file(&dir, &file)?;
+    let metadata = std::fs::metadata(&target).map_err(|error| format!("skill: {error}"))?;
+    if metadata.len() > MAX_SKILL_FILE_BYTES {
+        return Err(format!(
+            "skill: {file} is {} bytes; the editor stops at {MAX_SKILL_FILE_BYTES}",
+            metadata.len()
+        ));
+    }
+    let bytes = std::fs::read(&target).map_err(|error| format!("skill: {error}"))?;
+    if bytes.contains(&0) {
+        return Err(format!("skill: {file} is a binary file and cannot be edited as text"));
+    }
+    let content =
+        String::from_utf8(bytes).map_err(|_| format!("skill: {file} is not UTF-8 text"))?;
+    Ok(SkillFileContent {
+        path: relative_skill_path(&dir, &target),
+        size: content.len() as u64,
+        content,
+    })
+}
+
+/// Save one text file inside an installed skill folder, then rescan so the
+/// catalogue immediately reflects the new manifest.
+#[tauri::command]
+pub async fn skill_save_file(
+    state: State<'_, CatalogState>,
+    path: String,
+    file: String,
+    content: String,
+) -> Result<(), String> {
+    if content.len() as u64 > MAX_SKILL_FILE_BYTES {
+        return Err(format!(
+            "skill: refusing to write more than {MAX_SKILL_FILE_BYTES} bytes"
+        ));
+    }
+    let (_, dir) = skill_dir_for(&path)?;
+    let target = resolve_skill_file(&dir, &file)?;
+    std::fs::write(&target, content.as_bytes()).map_err(|error| format!("skill: {error}"))?;
+    if file == "SKILL.md" {
+        rescan(&state)?;
+    }
+    Ok(())
 }
 
 /// Create a skill from the builder: name, one-line description, and the body.
@@ -207,7 +432,24 @@ fn is_reparse_point(_metadata: &std::fs::Metadata) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::slug;
+    use super::{list_skill_files, relative_skill_path, resolve_skill_file, slug};
+
+    #[test]
+    fn a_skill_file_cannot_escape_its_folder() {
+        let root = std::env::temp_dir().join(format!("anvil-skill-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("refs")).expect("mkdir");
+        std::fs::write(root.join("SKILL.md"), "---\nname: x\n---\n").expect("write");
+        std::fs::write(root.join("refs").join("guide.md"), "hello").expect("write");
+        let canonical = std::fs::canonicalize(&root).expect("canon");
+        let guide = resolve_skill_file(&canonical, "refs/guide.md").expect("inside");
+        assert_eq!(relative_skill_path(&canonical, &guide), "refs/guide.md");
+        assert!(resolve_skill_file(&canonical, "../outside.txt").is_err());
+        let files = list_skill_files(&canonical);
+        assert_eq!(files[0].path, "SKILL.md");
+        assert!(files.iter().any(|file| file.path == "refs/guide.md"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn slugs_keep_it_readable_and_safe() {

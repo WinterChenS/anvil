@@ -24,13 +24,16 @@ import {
   forkSession,
   listProjects,
   listSessions,
+  loadSession,
   pinSession,
   renameSession,
+  sendTurn,
   setSessionProject,
   unbindProject as unbindProjectRequest,
   type ProjectSummary,
   type SessionSummary,
 } from './client'
+import { EMPTY_QUEUE, loadQueueMap, saveQueueMap, type QueuedTurn, type QueueMap } from './queue'
 import { isTauriHost } from '../host/tauri'
 import { useI18n } from '../i18n/LanguageProvider'
 import { useChatSample } from '../pages/chat/sampleData'
@@ -91,6 +94,14 @@ export interface ChatHistory {
   remove: (id: string) => Promise<void>
   fork: (id: string) => Promise<string | null>
   compact: (id: string, keepLast: number) => Promise<void>
+  /** Messages waiting behind a running turn, keyed by conversation id. */
+  queues: QueueMap
+  queueFor: (sessionId: string | null) => QueuedTurn[]
+  enqueueQueued: (sessionId: string, item: QueuedTurn) => void
+  dropQueued: (sessionId: string, id: string) => void
+  moveQueued: (sessionId: string, from: string, to: string) => void
+  /** A manual compaction is in flight for this conversation; its queue waits. */
+  setCompacting: (sessionId: string, active: boolean) => void
   /** Move a conversation out of its project; the folder is left untouched. */
   detach: (id: string) => Promise<void>
   /** Remove a workspace binding; conversations detach, local files are untouched. */
@@ -152,6 +163,15 @@ export function ChatHistoryProvider({ children }: { children: ReactNode }) {
   const [notice, setNotice] = useState<string | null>(null)
   const [noticeTone, setNoticeTone] = useState<'ok' | 'error'>('ok')
   const [showArchived, setShowArchived] = useState(false)
+  const [queues, setQueues] = useState<QueueMap>(() => (sample ? {} : loadQueueMap()))
+  const [queuePulse, setQueuePulse] = useState(0)
+  const [compactingIds, setCompactingIds] = useState<string[]>([])
+  const queuesRef = useRef(queues)
+  queuesRef.current = queues
+  const runningIdRef = useRef<string | null>(null)
+  runningIdRef.current = runningId
+  const compactingRef = useRef<Set<string>>(new Set())
+  const dispatchingRef = useRef<Set<string>>(new Set())
   const mounted = useRef(true)
   const activeRef = useRef<string | null>(null)
   const runningHint = useRef<{ id: string; setAt: number; sawRunning: boolean } | null>(null)
@@ -169,12 +189,60 @@ export function ChatHistoryProvider({ children }: { children: ReactNode }) {
     setRunningIdState(id)
   }, [])
 
+  const updateQueues = useCallback((sessionId: string, update: (items: QueuedTurn[]) => QueuedTurn[]) => {
+    setQueues((previous) => {
+      const current = previous[sessionId] ?? EMPTY_QUEUE
+      const next = update(current)
+      const result = { ...previous }
+      if (next.length === 0) delete result[sessionId]
+      else result[sessionId] = next
+      return result
+    })
+  }, [])
+
+  const queueFor = useCallback(
+    (sessionId: string | null) => (sessionId ? queues[sessionId] ?? EMPTY_QUEUE : EMPTY_QUEUE),
+    [queues],
+  )
+  const enqueueQueued = useCallback(
+    (sessionId: string, item: QueuedTurn) => updateQueues(sessionId, (items) => [...items, item]),
+    [updateQueues],
+  )
+  const dropQueued = useCallback(
+    (sessionId: string, id: string) => updateQueues(sessionId, (items) => items.filter((item) => item.id !== id)),
+    [updateQueues],
+  )
+  const moveQueued = useCallback(
+    (sessionId: string, from: string, to: string) => {
+      updateQueues(sessionId, (items) => {
+        const start = items.findIndex((item) => item.id === from)
+        const target = items.findIndex((item) => item.id === to)
+        if (start < 0 || target < 0 || start === target) return items
+        const next = [...items]
+        const [moved] = next.splice(start, 1)
+        next.splice(target, 0, moved)
+        return next
+      })
+    },
+    [updateQueues],
+  )
+  const setCompacting = useCallback((sessionId: string, active: boolean) => {
+    if (active) compactingRef.current.add(sessionId)
+    else compactingRef.current.delete(sessionId)
+    setCompactingIds(Array.from(compactingRef.current))
+  }, [])
+
   useEffect(() => {
     mounted.current = true
     return () => {
       mounted.current = false
     }
   }, [])
+
+  useEffect(() => {
+    if (sample) return
+    saveQueueMap(queues)
+  }, [queues, sample])
 
   // A confirmation is an answer, not a banner: it goes away on its own.
   useEffect(() => {
@@ -292,6 +360,80 @@ export function ChatHistoryProvider({ children }: { children: ReactNode }) {
     return () => window.clearTimeout(timer)
   }, [sample, runningId, refresh])
 
+  // Drain each conversation's queue only when that conversation is idle:
+  // while its turn is running, while a compaction is rewriting its context, or
+  // while another drained send for it is still in flight. This provider lives
+  // in the shell, so leaving /chat for another page does not stop the drain.
+  useEffect(() => {
+    if (sample || !isTauriHost() || !ready) return
+    const drainOne = async (sessionId: string, item: QueuedTurn) => {
+      if (dispatchingRef.current.has(sessionId)) return
+      if (runningId === sessionId) return
+      if (compactingRef.current.has(sessionId)) return
+      const row = sessions.find((entry) => entry.id === sessionId)
+      if (row?.status === 'running') return
+      dispatchingRef.current.add(sessionId)
+      // The list is a snapshot that can lag the ledger. Before a queued send
+      // starts a new turn, confirm against the session itself that the old turn
+      // really finished — otherwise switching away mid-run would launch the
+      // queue a moment early.
+      try {
+        const detail = await loadSession(sessionId)
+        if (
+          !mounted.current ||
+          detail.session.status === 'running' ||
+          compactingRef.current.has(sessionId) ||
+          runningIdRef.current === sessionId
+        ) {
+          dispatchingRef.current.delete(sessionId)
+          return
+        }
+      } catch {
+        dispatchingRef.current.delete(sessionId)
+        return
+      }
+      if (runningIdRef.current !== sessionId) setRunningId(sessionId)
+      let failure: string | null = null
+      let sending: Promise<{ status: string; error?: string | null }> | null = null
+      try {
+        // Take the head out as soon as the host accepts the turn, not when the
+        // next minute-long generation finishes: otherwise reopening the
+        // conversation during the new run shows the already-sent message as
+        // still queued.
+        sending = sendTurn(
+          sessionId,
+          item.text,
+          item.refs ?? [],
+          item.permission ?? 'medium',
+          item.thinking,
+        )
+        updateQueues(sessionId, (items) => items.filter((entry) => entry.id !== item.id))
+        const report = await sending
+        if (report.status === 'failed' || report.status === 'aborted') {
+          failure = report.error || report.status
+        }
+      } catch (cause) {
+        failure = cause instanceof Error ? cause.message : String(cause)
+      }
+      if (failure && mounted.current) {
+        setNoticeTone('error')
+        setNotice(t('chat.queue.autoFailed', { message: failure }))
+      }
+      await refresh().catch(() => undefined)
+      dispatchingRef.current.delete(sessionId)
+      if (mounted.current) {
+        if (runningIdRef.current === sessionId) setRunningId(null)
+        // A queues update during the run was ignored while this session had a
+        // drain in flight; pulse once more so the next item can go now.
+        setQueuePulse((value) => value + 1)
+      }
+    }
+    for (const [sessionId, items] of Object.entries(queuesRef.current)) {
+      if (items.length === 0) continue
+      void drainOne(sessionId, items[0])
+    }
+  }, [compactingIds, queuePulse, queues, ready, refresh, runningId, sample, sessions, setRunningId, t, updateQueues])
+
   const startNew = useCallback(() => {
     setActive(null)
     setNewSeq((current) => current + 1)
@@ -365,6 +507,7 @@ export function ChatHistoryProvider({ children }: { children: ReactNode }) {
       run(
         async () => {
           await deleteSession(id)
+          updateQueues(id, () => [])
           if (activeRef.current === id) setActive(null)
         },
         t('chat.history.deleted'),
@@ -439,6 +582,12 @@ export function ChatHistoryProvider({ children }: { children: ReactNode }) {
       compact,
       detach,
       unbindProject,
+      queues,
+      queueFor,
+      enqueueQueued,
+      dropQueued,
+      moveQueued,
+      setCompacting,
     }),
     [
       sessions,
@@ -466,6 +615,12 @@ export function ChatHistoryProvider({ children }: { children: ReactNode }) {
       compact,
       detach,
       unbindProject,
+      queues,
+      queueFor,
+      enqueueQueued,
+      dropQueued,
+      moveQueued,
+      setCompacting,
     ],
   )
 
@@ -510,4 +665,10 @@ const EMPTY_HISTORY: ChatHistory = {
   compact: async () => undefined,
   detach: async () => undefined,
   unbindProject: async () => undefined,
+  queues: {},
+  queueFor: () => EMPTY_QUEUE,
+  enqueueQueued: () => undefined,
+  dropQueued: () => undefined,
+  moveQueued: () => undefined,
+  setCompacting: () => undefined,
 }

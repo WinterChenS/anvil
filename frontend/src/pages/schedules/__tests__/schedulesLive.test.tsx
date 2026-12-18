@@ -84,6 +84,7 @@ function installHost(run: () => Promise<unknown> = async () => view) {
       calls.push({ command, args })
       if (command === 'schedule_overview') return run()
       if (command === 'schedule_toggle') return { ...view.schedules[0], enabled: false }
+      if (command === 'schedule_delete') return null
       if (command === 'session_list') return { sessions: [], total: 0 }
       if (command === 'session_projects') return []
       return null
@@ -214,6 +215,31 @@ describe('live schedule rows', () => {  it('keeps a long task name in its own co
     const call = calls.find((entry) => entry.command === 'schedule_toggle')
     expect(call?.args).toMatchObject({ id: 'sch-1', enabled: false })
     expect(screen.getByTestId('schedule-notice')).toHaveTextContent(LONG_NAME)
+  })
+
+  it('reveals a delete icon on row hover and deletes only after the confirm dialog', async () => {
+    const user = userEvent.setup()
+    const calls = installHost()
+    renderSchedules()
+    await waitFor(() => expect(screen.getAllByTestId('schedule-row')).toHaveLength(1))
+    const row = screen.getByTestId('schedule-row')
+    const remove = within(row).getByTestId('schedule-delete')
+    expect(remove).toHaveAttribute('aria-label', expect.stringContaining(LONG_NAME))
+    await user.hover(row)
+    await user.click(remove)
+    // Nothing goes to the host until the destructive confirmation is answered.
+    expect(calls.some((call) => call.command === 'schedule_delete')).toBe(false)
+    const confirm = await screen.findByTestId('schedule-delete-confirm')
+    expect(screen.getByRole('alertdialog')).toHaveTextContent(LONG_NAME)
+    await user.click(confirm)
+    await waitFor(() => expect(calls.some((call) => call.command === 'schedule_delete')).toBe(true))
+    expect(calls.find((call) => call.command === 'schedule_delete')?.args).toMatchObject({ id: 'sch-1' })
+    expect(screen.getByTestId('schedule-notice')).toHaveTextContent('已删除')
+
+    const css = readFileSync(resolve(process.cwd(), 'src/pages/schedules/schedules.css'), 'utf8')
+    const block = css.slice(css.indexOf('.sc-row-delete {'))
+    expect(block.slice(0, block.indexOf('}'))).toContain('opacity: 0')
+    expect(css).toContain('.sc-table tbody tr:hover .sc-row-delete')
   })
 
   it('says it is still reading while the host has not answered', async () => {

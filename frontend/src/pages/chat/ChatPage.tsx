@@ -25,6 +25,7 @@ import {
   type TurnPart,
 } from '../../chat/useChatSession'
 import { turnUsage, type TurnUsage } from '../../chat/usage'
+import type { QueuedTurn } from '../../chat/queue'
 import { useI18n } from '../../i18n/LanguageProvider'
 import type { MessageKey } from '../../i18n/catalogue'
 import Icon from '../../shell/Icon'
@@ -257,12 +258,7 @@ interface LiveComposer {
   compacting: boolean
 }
 
-/** A message the reader wrote while a turn was still running. */
-export interface QueuedTurn {
-  id: string
-  text: string
-  refs: ContextRef[]
-}
+export type { QueuedTurn } from '../../chat/queue'
 
 /** How many trailing messages a compaction leaves verbatim. */
 // The last exchange and the answer in progress; everything older is folded.
@@ -1308,9 +1304,11 @@ export default function ChatPage() {
   const [subAgentOpen, setSubAgentOpen] = useState(false)
   const [subAgentActive, setSubAgentActive] = useState<string | null>(null)
   const [archivedAgents, setArchivedAgents] = useState<string[]>([])
-  // Messages written while a turn is streaming. They are not sent until the
-  // reader says "now" (steer) or the turn ends.
-  const [queue, setQueue] = useState<QueuedTurn[]>([])
+  // Messages written while a turn is streaming. They live in the history
+  // provider keyed by conversation, so switching conversations, leaving the
+  // page and coming back keeps them; sample mode keeps a local copy.
+  const [sampleQueue, setSampleQueue] = useState<QueuedTurn[]>([])
+  const queue = sample ? sampleQueue : history.queueFor(currentId)
   /** Context compaction is in flight; the composer queues behind it as well. */
   const [compactingContext, setCompactingContext] = useState(false)
   /** A queued message handed back to the composer for editing. */
@@ -2330,13 +2328,24 @@ export default function ChatPage() {
   }
 
   // ---- queued messages ----------------------------------------------------
+  const dropQueueItem = (id: string) => {
+    if (sample) setSampleQueue((previous) => previous.filter((entry) => entry.id !== id))
+    else if (currentId) history.dropQueued(currentId, id)
+  }
+
   const enqueue = (text: string, context: ContextRef[]) => {
     const prompt = text.trim()
     if (!prompt) return
-    setQueue((previous) => [
-      ...previous,
-      { id: `q-${Date.now()}-${previous.length}`, text: prompt, refs: context },
-    ])
+    const item: QueuedTurn = {
+      id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      text: prompt,
+      refs: context,
+      permission,
+      thinking,
+      createdAt: Date.now(),
+    }
+    if (sample) setSampleQueue((previous) => [...previous, item])
+    else if (currentId) history.enqueueQueued(currentId, item)
     // A compaction queue is silent: the message stays above the field, and
     // the transcript's compaction card already says what is happening.
     if (!compactingContext) showNotice(t('chat.queue.queued'))
@@ -2350,7 +2359,7 @@ export default function ChatPage() {
         showNotice(t('chat.queue.steerFailed'))
         return
       }
-      setQueue((previous) => previous.filter((entry) => entry.id !== id))
+      dropQueueItem(id)
       showNotice(t('chat.queue.steered'))
     })
   }
@@ -2358,70 +2367,36 @@ export default function ChatPage() {
   const editQueued = (id: string) => {
     const item = queue.find((entry) => entry.id === id)
     if (!item) return
-    setQueue((previous) => previous.filter((entry) => entry.id !== id))
+    dropQueueItem(id)
     setDraftRequest({ id: Date.now(), text: item.text, refs: item.refs })
     showNotice(t('chat.queue.editing'))
   }
 
   const dropQueued = (id: string) => {
-    setQueue((previous) => previous.filter((entry) => entry.id !== id))
+    dropQueueItem(id)
   }
 
   // Dragging a queued row moves it in the send order; the head goes out first
   // when the turn ends, so this is how the reader chooses what goes next.
   const moveQueued = (from: string, to: string) => {
-    setQueue((previous) => {
-      const start = previous.findIndex((entry) => entry.id === from)
-      const target = previous.findIndex((entry) => entry.id === to)
-      if (start < 0 || target < 0 || start === target) return previous
-      const next = [...previous]
-      const [moved] = next.splice(start, 1)
-      next.splice(target, 0, moved)
-      return next
-    })
+    if (sample) {
+      setSampleQueue((previous) => {
+        const start = previous.findIndex((entry) => entry.id === from)
+        const target = previous.findIndex((entry) => entry.id === to)
+        if (start < 0 || target < 0 || start === target) return previous
+        const next = [...previous]
+        const [moved] = next.splice(start, 1)
+        next.splice(target, 0, moved)
+        return next
+      })
+      return
+    }
+    if (currentId) history.moveQueued(currentId, from, to)
   }
 
-  // A queue is a promise about the next idle moment: when the running turn or
-  // the context compaction ends, the head goes out. Both are busy states for
-  // the composer, and the queue must not jump ahead of a compaction that is
-  // still rewriting the context. Refs rather than dependencies so the effect
-  // fires on the busy flag alone instead of on every keystroke that re-creates
-  // a callback.
-  const queueRef = useRef<QueuedTurn[]>([])
-  queueRef.current = queue
-  const sendRef = useRef(live.send)
-  sendRef.current = live.send
-  const busy = live.running || compactingContext
-  const sawBusy = useRef(false)
-  const busyEpoch = useRef<number | null>(null)
+  // A different conversation has its own agents; queued messages stay with
+  // their own conversation and the provider drains them when it is idle again.
   useEffect(() => {
-    if (busy) {
-      sawBusy.current = true
-      busyEpoch.current = live.epoch
-      return
-    }
-    if (!sawBusy.current) return
-    sawBusy.current = false
-    const ended = busyEpoch.current
-    busyEpoch.current = null
-    // The reader changed conversation while the turn or compaction was still
-    // going. That is the same busy→idle transition and the opposite event: the
-    // queue belongs to the conversation they left, and sending its head here
-    // would post their text into the thread they moved to.
-    if (ended !== live.epoch) {
-      setQueue([])
-      return
-    }
-    const next = queueRef.current[0]
-    if (!next) return
-    setQueue((previous) => previous.slice(1))
-    void sendRef.current(next.text, next.refs)
-  }, [busy, live.epoch])
-
-  // A different conversation has its own queue, its own agents and its own
-  // drafts; carrying them across would send text into the wrong thread.
-  useEffect(() => {
-    setQueue([])
     setSubAgentActive(null)
     setSubAgentOpen(false)
   }, [currentId])
@@ -2493,6 +2468,7 @@ export default function ChatPage() {
   const compactHistorySession = (id: string) => {
     const liveHere = liveSession?.id === id
     if (liveHere) setCompactingContext(true)
+    history.setCompacting(id, true)
     void history
       .compact(id, COMPACT_KEEP_LAST)
       .then(() => {
@@ -2503,6 +2479,7 @@ export default function ChatPage() {
         showToast(t('chat.live.compacted'))
       })
       .finally(() => {
+        history.setCompacting(id, false)
         if (liveHere) setCompactingContext(false)
       })
   }
@@ -2517,6 +2494,7 @@ export default function ChatPage() {
       return
     }
     setCompactingContext(true)
+    history.setCompacting(liveSession.id, true)
     void live
       .compact(liveSession.id, COMPACT_KEEP_LAST, instructions)
       .then((report) => {
@@ -2537,7 +2515,10 @@ export default function ChatPage() {
         void refreshHistory()
         return live.refreshContext(liveSession.id)
       })
-      .finally(() => setCompactingContext(false))
+      .finally(() => {
+        history.setCompacting(liveSession.id, false)
+        setCompactingContext(false)
+      })
   }
 
   const openDialog = (kind: ChatDialogKind, trigger?: HTMLElement | null) => {

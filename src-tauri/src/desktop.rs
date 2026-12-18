@@ -245,6 +245,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::meetings::commands::meeting_prepare_chat,
             crate::meetings::commands::meeting_export_audio,
             crate::meetings::commands::meeting_install_skill,
+            crate::skills::skill_detail,
+            crate::skills::skill_read_file,
+            crate::skills::skill_save_file,
             crate::skills::skill_create,
             crate::skills::skill_import,
             crate::skills::skill_remove

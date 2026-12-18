@@ -151,11 +151,15 @@ const streamed: SessionEvent[] = []
 let readDelay = 0
 /** How many turns the page has actually handed to the host. */
 let sendCount = 0
+let sendTexts: string[] = []
+let finishTurn: (() => void) | null = null
 
 function installHost() {
   streaming = false
   readDelay = 0
   sendCount = 0
+  sendTexts = []
+  finishTurn = null
   streamed.length = 0
   const internals = {
     invoke: async (command: string, args?: Record<string, unknown>) => {
@@ -211,7 +215,9 @@ function installHost() {
       }
       if (command === 'session_send') {
         sendCount += 1
+        sendTexts.push(String(args?.text ?? ''))
         streaming = true
+        streamed.length = 0
         streamed.push(
           { sessionId: ALPHA, runId: `${ALPHA}:r2`, seq: 3, kind: 'turn_started', at: 'x', payload: {} },
           {
@@ -223,9 +229,15 @@ function installHost() {
             payload: { delta: 'half an answer' },
           },
         )
-        // The turn never finishes inside this test: the reader is watching a
-        // generation, which is exactly the state they walk away from.
-        await new Promise(() => {})
+        // Tests that need the turn to end call `finishTurn`. Otherwise it stays
+        // in flight: the reader is watching a generation and walks away.
+        await new Promise<void>((resolve) => {
+          finishTurn = () => {
+            streaming = false
+            finishTurn = null
+            resolve()
+          }
+        })
       }
       return null
     },
@@ -361,6 +373,39 @@ describe('leaving a conversation mid-turn', () => {
 
     expect(sendCount).toBe(1)
     expect(screen.queryByTestId('chat-queue-item')).toBeNull()
+
+    // The queue stayed with Alpha instead of disappearing: coming back while
+    // the turn is still running shows what was written.
+    await openRow('Alpha chat')
+    await waitFor(() => expect(screen.getByTestId('chat-queue-item')).toHaveTextContent('second thought'))
+  })
+
+  it('drains a conversation queue after its turn ends even from another page', async () => {
+    installHost()
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+    await openAlphaAndSend()
+    await userEvent.type(composer(), 'late follow-up{enter}')
+    await waitFor(() => expect(screen.getByTestId('chat-queue-item')).toHaveTextContent('late follow-up'))
+    expect(sendCount).toBe(1)
+
+    // Leave the conversation and then the chat page itself: the queue belongs
+    // to Alpha and the shell provider keeps draining it.
+    await openRow('Beta chat')
+    await waitFor(() => expect(screen.getByTestId('chat-thread')).toHaveTextContent('beta answer'))
+    fireEvent.click(document.querySelector('a[href="/skills"]') as HTMLAnchorElement)
+    await waitFor(() => expect(screen.getByTestId('skills-page')).toBeInTheDocument())
+
+    finishTurn?.()
+    await waitFor(() => expect(sendCount).toBe(2), { timeout: 3000 })
+    expect(sendTexts[1]).toBe('late follow-up')
+    await waitFor(() => {
+      const stored = JSON.parse(window.localStorage.getItem('anvil.chat.queues') ?? '{}') as Record<string, unknown[]>
+      expect((stored[ALPHA] ?? []).length).toBe(0)
+    })
   })
 
   it('keeps switching conversations working when the reader clicks around', async () => {

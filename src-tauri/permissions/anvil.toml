@@ -532,6 +532,21 @@ description = "Allows testing one connector against the real service and recordi
 commands.allow = ["connector_probe"]
 
 [[permission]]
+identifier = "allow-skill-detail"
+description = "Allows reading one installed skill's manifest and file list for inspection."
+commands.allow = ["skill_detail"]
+
+[[permission]]
+identifier = "allow-skill-read-file"
+description = "Allows reading a text file inside an installed skill folder."
+commands.allow = ["skill_read_file"]
+
+[[permission]]
+identifier = "allow-skill-save-file"
+description = "Allows editing a text file inside an installed skill folder."
+commands.allow = ["skill_save_file"]
+
+[[permission]]
 identifier = "allow-skill-create"
 description = "Allows authoring a new skill into the runtime's skill root."
 commands.allow = ["skill_create"]

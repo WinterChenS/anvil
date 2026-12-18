@@ -136,6 +136,17 @@
   background: var(--accent-hover);
 }
 
+.sc-btn-danger {
+  border-color: var(--danger);
+  background: var(--danger);
+  color: var(--on-accent);
+}
+
+.sc-btn-danger:hover:not(:disabled) {
+  border-color: color-mix(in oklab, var(--danger) 82%, black);
+  background: color-mix(in oklab, var(--danger) 82%, black);
+}
+
 .sc-iconbtn {
   display: inline-grid;
   place-items: center;
@@ -382,8 +393,59 @@
 }
 
 .sc-col-switch {
-  width: 52px;
+  width: 78px;
   text-align: right;
+}
+
+.sc-row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-3);
+}
+
+/* The delete affordance stays out of the resting table so a row still reads
+   as a schedule, not a row of destructive controls; hover or keyboard focus
+   brings it in. Touch devices always show it. */
+.sc-row-delete {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--muted);
+  opacity: 0;
+  visibility: hidden;
+  cursor: pointer;
+  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.sc-table tbody tr:hover .sc-row-delete,
+.sc-table tbody tr:focus-within .sc-row-delete,
+.sc-row-delete:focus-visible {
+  opacity: 1;
+  visibility: visible;
+}
+
+.sc-row-delete:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--danger) 12%, transparent);
+  color: var(--danger);
+}
+
+.sc-row-delete:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
+@media (hover: none) {
+  .sc-row-delete {
+    opacity: 1;
+    visibility: visible;
+  }
 }
 
 .sc-row-title {

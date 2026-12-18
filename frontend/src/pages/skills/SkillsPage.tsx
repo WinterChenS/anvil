@@ -3,6 +3,7 @@ import { useI18n } from '../../i18n/LanguageProvider'
 import type { MessageKey } from '../../i18n/catalogue'
 import Icon from '../../shell/Icon'
 import SkillDialogs, { type SkillDialogKind } from './SkillDialogs'
+import SkillEditor from './SkillEditor'
 import {
   draftSkills,
   installedSkills,
@@ -36,6 +37,7 @@ export default function SkillsPage() {
   const [notice, setNotice] = useState('')
   const [dialog, setDialog] = useState<SkillDialogKind>(null)
   const [editing, setEditing] = useState<SkillRecord | null>(null)
+  const [editor, setEditor] = useState<CatalogSkill | null>(null)
   const [building, setBuilding] = useState(false)
   const [busy, setBusy] = useState(false)
   const dialogTrigger = useRef<HTMLElement | null>(null)
@@ -204,7 +206,7 @@ export default function SkillsPage() {
       ) : liveReady && tab === 'installed' && liveFiltered.length > 0 ? (
         <div className="skills-grid" data-testid="skills-grid">
           {liveFiltered.map((skill) => (
-            <LiveSkillCard key={`${skill.runtimeId}:${skill.path}`} skill={skill} />
+            <LiveSkillCard key={`${skill.runtimeId}:${skill.path}`} skill={skill} onOpen={() => setEditor(skill)} />
           ))}
         </div>
       ) : liveReady && tab === 'installed' ? (
@@ -216,7 +218,7 @@ export default function SkillsPage() {
       ) : liveReady && tab === 'drafts' && draftLive.length > 0 ? (
         <div className="skills-grid" data-testid="skills-grid">
           {draftLive.map((skill) => (
-            <LiveSkillCard key={`${skill.runtimeId}:${skill.path}`} skill={skill} />
+            <LiveSkillCard key={`${skill.runtimeId}:${skill.path}`} skill={skill} onOpen={() => setEditor(skill)} />
           ))}
         </div>
       ) : liveReady ? (
@@ -244,6 +246,14 @@ export default function SkillsPage() {
       </div>
 
       <SkillDialogs kind={dialog} initial={editing} onClose={closeDialog} onNotice={announce} />
+      {editor ? (
+        <SkillEditor
+          skill={editor}
+          onClose={() => setEditor(null)}
+          onSaved={() => catalog.syncInventory()}
+          onNotice={announce}
+        />
+      ) : null}
       {building ? (
         <LiveSkillBuilder busy={busy} onClose={() => setBuilding(false)} onCreate={(values) => void onCreate(values)} />
       ) : null}
@@ -321,10 +331,11 @@ function LiveSkillBuilder({
 }
 
 /** A real catalog row: name, runtime, validation state and the path on disk. */
-function LiveSkillCard({ skill }: { skill: CatalogSkill }) {
+function LiveSkillCard({ skill, onOpen }: { skill: CatalogSkill; onOpen: () => void }) {
+  const { t } = useI18n()
   return (
     <article className="skills-card" data-testid="skill-item" data-skill={skill.name}>
-      <div className="skills-card-open">
+      <button type="button" className="skills-card-open" aria-label={t('skills.card.open', { name: skill.name })} onClick={onOpen}>
         <span className="skills-card-head">
           <span className="skills-ico"><Icon name="puzzle" size={16} /></span>
           <span className="skills-card-head-copy">
@@ -341,9 +352,10 @@ function LiveSkillCard({ skill }: { skill: CatalogSkill }) {
               for an invalid row is why the host rejected it. */}
           {skill.reason ? <span className="skills-card-reason">{skill.reason}</span> : null}
         </span>
-      </div>
+      </button>
       <div className="skills-card-foot">
         <span className="skills-card-path mono" title={skill.path}>{skill.path}</span>
+        <span className="skills-card-open-hint">{t('skills.card.viewEdit')}</span>
       </div>
     </article>
   )
