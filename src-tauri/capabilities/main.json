@@ -36,6 +36,7 @@
     "allow-session-list",
     "allow-session-detail",
     "allow-session-events",
+    "allow-session-latest-seq",
     "allow-session-open",
     "allow-session-send",
     "allow-session-abort",

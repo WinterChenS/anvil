@@ -108,6 +108,7 @@ pub const APP_COMMANDS: &[&str] = &[
     "session_list",
     "session_detail",
     "session_events",
+    "session_latest_seq",
     "session_open",
     "session_send",
     "session_abort",

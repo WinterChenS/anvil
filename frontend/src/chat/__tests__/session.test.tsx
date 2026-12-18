@@ -227,6 +227,10 @@ function installHost(
     hangSend?: boolean
     /** With `hangSend`, still put the turn's terminal event in the ledger. */
     terminalInLedger?: boolean
+    /** Delay the terminal row so the warm rail read starts first. */
+    terminalAfterMs?: number
+    /** Leave `session_rail` unanswered, as a huge session can appear to. */
+    hangRail?: boolean
     /** Hold compaction long enough for the running card to be asserted. */
     compactDelay?: number
     /** What `session_detail` returns after a compaction. */
@@ -242,6 +246,7 @@ function installHost(
   let abortCalled = false
   let rescanned = false
   let compacted = false
+  let startedAt = Date.now()
   const unboundProjects = new Set<string>()
   const internals = {
     invoke: async (command: string, args?: Record<string, unknown>) => {
@@ -311,17 +316,23 @@ function installHost(
       }
       if (command === 'workspace_create') return `${String(args?.name ?? '')} (created)`
       if (command === 'session_events') {
+        const terminalReady =
+          options.terminalInLedger &&
+          (!options.terminalAfterMs || Date.now() - startedAt >= options.terminalAfterMs)
         return [
           event(1, 'turn_started', { prompt: 'Reply with exactly: ok' }),
           event(2, 'text_delta', { delta: 'o' }),
           event(3, 'text_delta', { delta: 'k' }),
-          ...(options.terminalInLedger
-            ? [event(4, 'turn_completed', { status: 'completed' })]
-            : []),
+          ...(terminalReady ? [event(4, 'turn_completed', { status: 'completed' })] : []),
         ]
+      }
+      if (command === 'session_rail') {
+        if (options.hangRail) await new Promise(() => {})
+        return null
       }
       if (command === 'session_steer') return true
       if (command === 'session_send') {
+        startedAt = Date.now()
         if (options.hangSend) {
           // Never answers: whatever the page shows now came from its own state,
           // not from reading the ledger back after the turn.
@@ -2290,6 +2301,32 @@ describe('chat context and approvals', () => {
     expect(chips).toHaveTextContent('spec.txt')
     expect(chips).toHaveTextContent('plan.md')
     expect(host.calls).toContain('session_send')
+  })
+
+  it('settles the turn even when the warm rail read never answers', async () => {
+    installHost({
+      hangSend: true,
+      terminalInLedger: true,
+      hangRail: true,
+      terminalAfterMs: 650,
+    })
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+    const composer = await screen.findByTestId('chat-composer')
+    await waitFor(() => expect(composer).not.toBeDisabled())
+    await userEvent.type(composer, 'hello')
+    await userEvent.keyboard('{Enter}')
+    await waitFor(() => expect(screen.getByTestId('chat-message-streaming')).toBeInTheDocument())
+    // The rail read starts at 400ms and hangs; the terminal row lands at
+    // 650ms. Running must clear without waiting for the wedged rail IPC.
+    await waitFor(() => expect(screen.queryByTestId('chat-message-streaming')).toBeNull(), {
+      timeout: 4000,
+    })
+    expect(screen.getByTestId('chat-message-agent')).toHaveTextContent('ok')
+    expect(screen.getByTestId('chat-send')).toHaveAttribute('data-mode', 'send')
   })
 
   it('clears a running turn when its terminal event lands before session_send answers', async () => {

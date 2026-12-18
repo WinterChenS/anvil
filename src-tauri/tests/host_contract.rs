@@ -850,6 +850,7 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-session-list",
             "allow-session-detail",
             "allow-session-events",
+            "allow-session-latest-seq",
             "allow-session-open",
             "allow-session-send",
             "allow-session-abort",

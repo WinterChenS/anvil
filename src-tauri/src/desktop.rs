@@ -124,6 +124,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::session::session_list,
             crate::session::session_detail,
             crate::session::session_events,
+            crate::session::session_latest_seq,
             crate::session::session_open,
             crate::session::session_send,
             crate::session::session_abort,

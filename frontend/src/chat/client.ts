@@ -390,8 +390,21 @@ export function loadSession(sessionId: string): Promise<SessionDetail> {
 }
 
 /** Incremental poll of the ledger; `afterSeq: 0` returns the whole stream. */
-export function loadSessionEvents(sessionId: string, afterSeq = 0): Promise<SessionEvent[]> {
-  return hostCall<SessionEvent[]>('session_events', { sessionId, afterSeq })
+export function loadSessionEvents(
+  sessionId: string,
+  afterSeq = 0,
+  runId?: string,
+): Promise<SessionEvent[]> {
+  return hostCall<SessionEvent[]>('session_events', {
+    sessionId,
+    afterSeq,
+    ...(runId ? { runId } : {}),
+  })
+}
+
+/** Latest event sequence in one session, so a fresh view starts at the tail. */
+export function latestSessionSeq(sessionId: string): Promise<number> {
+  return hostCall<number>('session_latest_seq', { sessionId })
 }
 
 export function openSession(input: {

@@ -1347,11 +1347,31 @@ impl Store {
     }
 
     pub fn events(&self, session_id: &str) -> Result<Vec<RunEvent>> {
-        let mut statement = self.connection.prepare(
+        self.events_after(session_id, 0, None)
+    }
+
+    /// Events after a cursor, optionally restricted to one run.
+    ///
+    /// The poll path must not load a long session's whole history on every
+    /// 120 ms tick: a session with tens of thousands of rows per turn made each
+    /// read deserialize every event before filtering in Rust. The cursor is in
+    /// SQL so SQLite walks the `(session_id, seq)` primary key from the point
+    /// the page actually needs.
+    pub fn events_after(
+        &self,
+        session_id: &str,
+        after_seq: i64,
+        run_id: Option<&str>,
+    ) -> Result<Vec<RunEvent>> {
+        let sql = if run_id.is_some() {
             "SELECT session_id, run_id, seq, kind, at, payload
-             FROM events WHERE session_id = ?1 ORDER BY seq",
-        )?;
-        let rows = statement.query_map(params![session_id], |row| {
+             FROM events WHERE session_id = ?1 AND seq > ?2 AND run_id = ?3 ORDER BY seq"
+        } else {
+            "SELECT session_id, run_id, seq, kind, at, payload
+             FROM events WHERE session_id = ?1 AND seq > ?2 ORDER BY seq"
+        };
+        let mut statement = self.connection.prepare(sql)?;
+        let map = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RunEvent> {
             let kind: String = row.get(3)?;
             let payload: String = row.get(5)?;
             Ok(RunEvent {
@@ -1362,8 +1382,21 @@ impl Store {
                 at: row.get(4)?,
                 payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
             })
-        })?;
+        };
+        let rows = match run_id {
+            Some(run) => statement.query_map(params![session_id, after_seq, run], map)?,
+            None => statement.query_map(params![session_id, after_seq], map)?,
+        };
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// The highest event sequence in one session; zero before the first event.
+    pub fn latest_seq(&self, session_id: &str) -> Result<i64> {
+        Ok(self.connection.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?)
     }
 
     #[must_use]
@@ -1943,5 +1976,62 @@ mod concurrency_tests {
         }
         drop(check);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod event_cursor_tests {
+    use super::*;
+
+    fn seed(store: &mut Store) {
+        store
+            .create_session(&NewSession {
+                id: "s1",
+                runtime_id: "pi",
+                title: "cursor",
+                model: "auto/fast",
+                project_path: "D:/work/api",
+                parent_id: "",
+                branch_at: 0,
+                allow_tools: true,
+                tools: &[],
+                agent_id: "",
+                thinking: "",
+                system_prompt: "",
+                append_prompt: "",
+                skills: &[],
+                at: "2026-12-08T00:00:00Z",
+            })
+            .expect("create");
+        for run in ["a", "a", "b", "b"] {
+            store
+                .append_event("s1", run, EventKind::TextDelta, &serde_json::json!({ "delta": run }))
+                .expect("append");
+        }
+    }
+
+    #[test]
+    fn events_after_reads_only_the_tail_and_can_scope_one_run() {
+        let mut store = Store::open_in_memory().expect("store");
+        seed(&mut store);
+        assert_eq!(store.latest_seq("s1").expect("latest"), 4);
+        assert_eq!(store.latest_seq("missing").expect("latest"), 0);
+
+        let tail: Vec<i64> = store
+            .events_after("s1", 2, None)
+            .expect("tail")
+            .into_iter()
+            .map(|event| event.seq)
+            .collect();
+        assert_eq!(tail, vec![3, 4]);
+
+        let run: Vec<i64> = store
+            .events_after("s1", 0, Some("b"))
+            .expect("run")
+            .into_iter()
+            .map(|event| event.seq)
+            .collect();
+        assert_eq!(run, vec![3, 4]);
+        assert_eq!(store.events_after("s1", 4, None).expect("empty").len(), 0);
     }
 }

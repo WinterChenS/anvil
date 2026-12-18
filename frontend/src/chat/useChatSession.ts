@@ -32,6 +32,7 @@ import {
   exportConversation,
   forkSession,
   latestSeq,
+  latestSessionSeq,
   listContext,
   loadRail,
   listProjects,
@@ -1398,7 +1399,7 @@ export function useChatSession({
       let replay: SessionEvent[] = []
       let terminal: SessionEvent | null = null
       try {
-        const ledger = await loadSessionEvents(sessionId, 0)
+        const ledger = await loadSessionEvents(sessionId, 0, run.id)
         since = latestSeq(ledger, 0)
         // Only this run: a session with earlier turns must not pour them into
         // the bubble the reader is coming back to.
@@ -1551,16 +1552,20 @@ export function useChatSession({
       setTurnStartedAt(null)
       setError(null)
       try {
-        const detail = await loadSession(sessionId)
+        const [detail, latest] = await Promise.all([
+          loadSession(sessionId),
+          latestSessionSeq(sessionId).catch(() => null),
+        ])
         // A faster second click has superseded this one. Writing the older
         // conversation here — or starting another `attach` for it — is what
         // made rapid switching dereference the wrong view and then wedge.
         if (!ownsView()) return
         writeDetail(sessionId, detail)
-        // Do not reset the timeline from the ledger here: the cache already
-        // holds every event we painted, including text streamed after the
-        // last stored row. Replaying would duplicate it.
-        eventCursor.current = 0
+        // Start at the ledger's tail. A long conversation holds hundreds of
+        // thousands of events; beginning at zero made the next send's first
+        // poll load the whole history before it could see the new turn.
+        eventCursor.current =
+          typeof latest === 'number' && Number.isFinite(latest) ? latest : 0
         // A run still marked `running` is a turn the host is executing right
         // now — the page was simply not here to watch it. `attach` resumes it
         // from the cache's last seq instead of replaying the whole stream.
@@ -1767,6 +1772,7 @@ export function useChatSession({
         while (!stop && ownsView()) {
           try {
             const events = await loadSessionEvents(sessionId, since)
+            if (stop) return
             if (events.length > 0) {
               since = latestSeq(events, since)
               if (ownsView()) eventCursor.current = Math.max(eventCursor.current, since)
@@ -1874,11 +1880,13 @@ export function useChatSession({
       } finally {
         stop = true
         warmStop = true
-        await polling
-        await drain()
-        // Let the warm read finish before the authoritative one, so a slow tail
-        // cannot overwrite the finished view with the mid-turn copy.
-        await warmRail
+        // These auxiliary reads only ever paint the live view while their stop
+        // flags are clear. Awaiting them here meant one wedged IPC (the rail on
+        // a huge session, or a poll request) kept the composer in "running"
+        // forever even though the ledger had already finished the turn.
+        void polling
+        void drain()
+        void warmRail
         // The turn is over, so the session is up for adoption again. Release
         // only this flow's claim: a newer send, or a reader on another
         // conversation, owns its own, and clearing the slot would let an
@@ -1909,6 +1917,13 @@ export function useChatSession({
           setRunningSession(null)
           setTurnStartedAt(null)
           setTurnFailure(outcome)
+          void latestSessionSeq(sessionId)
+            .then((latest) => {
+              if (ownsView() && typeof latest === 'number' && Number.isFinite(latest)) {
+                eventCursor.current = Math.max(eventCursor.current, latest)
+              }
+            })
+            .catch(() => undefined)
         }
       } catch {
         // Keep the optimistic view; the next refresh will retry.
@@ -1939,6 +1954,61 @@ export function useChatSession({
       releaseRun,
     ],
   )
+
+  // Second line of defence for a settled view. If the terminal ledger row is
+  // already on screen but some IPC in the finishing path never answered, the
+  // page used to stay in "running" (and keep counting) until the reader
+  // switched conversations and back. Read the authoritative detail once the
+  // ledger says the run is over and retire the live article here too.
+  useEffect(() => {
+    if (!available || !runningSession) return
+    const terminal = [...turnEvents]
+      .reverse()
+      .find((event) => event.kind === 'turn_completed' || event.kind === 'aborted')
+    if (!terminal) return
+    const sessionId = runningSession
+    let cancelled = false
+    const check = async () => {
+      try {
+        const detail = await loadSession(sessionId)
+        if (cancelled || !mounted.current || visibleSession.current !== sessionId) return
+        if (detail.session.status === 'running') return
+        if (detail.runs.some((run) => run.status === 'running')) return
+        const mine = detail.runs.find((run) => run.id === terminal.runId)
+        if (mine?.status === 'running') return
+        writeDetail(sessionId, detail)
+        timelines.current.delete(sessionId)
+        setTurnEvents([])
+        setRunningSession((value) => (value === sessionId ? null : value))
+        setTurnStartedAt(null)
+        const payload = (terminal.payload ?? {}) as Record<string, unknown>
+        const status = typeof payload.status === 'string' ? payload.status : 'completed'
+        if (status === 'failed') {
+          setTurnFailure({
+            kind: 'failed',
+            message: String(payload.error ?? 'the turn failed'),
+          })
+        } else if (status === 'aborted') {
+          setTurnFailure({ kind: 'failed', message: 'the turn was stopped' })
+        }
+        void latestSessionSeq(sessionId)
+          .then((latest) => {
+            if (mounted.current && typeof latest === 'number' && Number.isFinite(latest)) {
+              eventCursor.current = Math.max(eventCursor.current, latest)
+            }
+          })
+          .catch(() => undefined)
+        void reloadSessions().catch(() => undefined)
+      } catch {
+        // The next tick retries; a transient read must not settle early.
+      }
+    }
+    const timer = window.setInterval(() => void check(), 2000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [available, runningSession, turnEvents, writeDetail, reloadSessions])
 
   const retry = useCallback(() => sendRef.current(lastPrompt.current), [])
   sendRef.current = send

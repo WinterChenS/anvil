@@ -139,6 +139,11 @@ description = "Allows reading the event ledger after a sequence number (the stre
 commands.allow = ["session_events"]
 
 [[permission]]
+identifier = "allow-session-latest-seq"
+description = "Allows reading the last event sequence of a conversation without loading its history."
+commands.allow = ["session_latest_seq"]
+
+[[permission]]
 identifier = "allow-session-open"
 description = "Allows creating a session on one runtime; nothing is sent yet."
 commands.allow = ["session_open"]

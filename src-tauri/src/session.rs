@@ -898,14 +898,30 @@ pub async fn session_events(
     state: State<'_, SessionState>,
     session_id: String,
     after_seq: Option<i64>,
+    run_id: Option<String>,
 ) -> Result<Vec<RunEvent>, String> {
     let after = after_seq.unwrap_or(0);
     state.with_reader(|store| {
-        let mut events = store
-            .events(&session_id)
-            .map_err(|error| error.to_wire().to_string())?;
-        events.retain(|event| event.seq > after);
-        Ok(events)
+        store
+            .events_after(&session_id, after, run_id.as_deref())
+            .map_err(|error| error.to_wire().to_string())
+    })
+}
+
+/// The cursor the page starts from without replaying history.
+///
+/// A long conversation can hold hundreds of thousands of events; reading them
+/// all just to learn the last sequence is what made every open and first poll
+/// heavy. SQLite can answer this from the primary key alone.
+#[tauri::command]
+pub async fn session_latest_seq(
+    state: State<'_, SessionState>,
+    session_id: String,
+) -> Result<i64, String> {
+    state.with_reader(|store| {
+        store
+            .latest_seq(&session_id)
+            .map_err(|error| error.to_wire().to_string())
     })
 }
 
