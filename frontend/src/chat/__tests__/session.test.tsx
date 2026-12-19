@@ -1260,6 +1260,31 @@ describe('chat history grouping', () => {
     expect(labels[1]).toHaveTextContent('beta')
   })
 
+  it('folds a live project folder from its header and restores its conversations', async () => {
+    installHost()
+    const panel = await openHistory()
+    await waitFor(() => expect(panel).toHaveTextContent('Alpha chat'))
+
+    const alpha = within(panel)
+      .getAllByTestId('chat-history-live-project')
+      .find((label) => label.getAttribute('data-project-path') === 'D:////work////alpha') as HTMLElement
+    const toggle = within(alpha).getByTestId('chat-history-project-toggle')
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+
+    await userEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(within(panel).queryByText('Alpha chat')).toBeNull()
+    // Folding one folder leaves the other project and its rows alone.
+    expect(within(panel).getByText('Beta chat')).toBeInTheDocument()
+    expect(JSON.parse(window.localStorage.getItem('anvil.chat.collapsedProjects') ?? '[]')).toContain(
+      'D:////work////alpha',
+    )
+
+    await userEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    expect(within(panel).getByText('Alpha chat')).toBeInTheDocument()
+  })
+
   it('starts a new conversation in the project whose + was clicked', async () => {
     installHost()
     const panel = await openHistory()

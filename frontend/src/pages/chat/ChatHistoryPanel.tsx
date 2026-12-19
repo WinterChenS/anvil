@@ -17,6 +17,20 @@ type Session = {
   projectPath?: string
 }
 
+const COLLAPSED_PROJECTS_KEY = 'anvil.chat.collapsedProjects'
+
+/** Which project folders the reader has folded, keyed by the project path. */
+function loadCollapsedProjects(): string[] {
+  try {
+    const raw = window.localStorage.getItem(COLLAPSED_PROJECTS_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw) as unknown
+    return Array.isArray(parsed) ? parsed.filter((value): value is string => typeof value === 'string') : []
+  } catch {
+    return []
+  }
+}
+
 type HistoryAction =
   | 'pin'
   | 'rename'
@@ -97,6 +111,17 @@ export default function ChatHistoryPanel({
   const [projects, setProjects] = useState(() =>
     sample ? sampleChat.projects.map((project) => ({ ...project })) : [],
   )
+  const [collapsedProjects, setCollapsedProjects] = useState<string[]>(() =>
+    sample ? [] : loadCollapsedProjects(),
+  )
+  useEffect(() => {
+    if (sample) return
+    try {
+      window.localStorage.setItem(COLLAPSED_PROJECTS_KEY, JSON.stringify(collapsedProjects))
+    } catch {
+      // A full or disabled storage must not break folding the list.
+    }
+  }, [collapsedProjects, sample])
 
   const personal = sample ? sampleChat.personal : []
   const normalized = query.trim().toLowerCase()
@@ -186,6 +211,13 @@ export default function ChatHistoryPanel({
   const toggleProject = (id: string) => {
     if (normalized) return
     setProjects((current) => current.map((project) => (project.id === id ? { ...project, open: !project.open } : project)))
+  }
+
+  const toggleLiveProject = (key: string) => {
+    if (normalized) return
+    setCollapsedProjects((current) =>
+      current.includes(key) ? current.filter((entry) => entry !== key) : [...current, key],
+    )
   }
 
   const runAction = (action: HistoryAction, session: Session) => {
@@ -380,67 +412,87 @@ export default function ChatHistoryPanel({
           </>
         ) : (
           <div className="chat-history-list" data-testid="chat-history-live-list">
-            {liveGroups.map((group) => (
-              <div key={group.path || 'unassigned'} className="chat-history-live-group">
-                {live?.projects.length ? (
-                  <div
-                    className="chat-history-label chat-history-live-project"
-                    data-testid="chat-history-live-project"
-                    data-project-path={group.path}
-                  >
-                    <Icon name="folder" size={10} />
-                    <span className="chat-history-live-project-name">{group.name}</span>
-                    {group.path ? (
+            {liveGroups.map((group) => {
+              const key = group.path || 'unassigned'
+              const open = Boolean(normalized) || !collapsedProjects.includes(key)
+              return (
+                <div
+                  key={key}
+                  className={`chat-history-live-group${open ? ' is-open' : ' is-collapsed'}`}
+                >
+                  {live?.projects.length ? (
+                    <div
+                      className="chat-history-label chat-history-live-project"
+                      data-testid="chat-history-live-project"
+                      data-project-path={group.path}
+                    >
                       <button
                         type="button"
-                        className="chat-history-project-new"
-                        data-testid="chat-history-project-new"
-                        aria-label={t('chat.history.newInProject', { name: group.name })}
-                        title={t('chat.history.newInProject', { name: group.name })}
-                        onClick={() => {
-                          // A new conversation belongs to the project the reader
-                          // clicked, not to whichever folder was open before.
-                          workspace.adopt(group.path)
-                          live?.onNew()
-                        }}
+                        className="chat-history-live-project-toggle"
+                        data-testid="chat-history-project-toggle"
+                        aria-expanded={open}
+                        onClick={() => toggleLiveProject(key)}
                       >
-                        <Icon name="plus" size={11} />
+                        <span className="chat-history-live-project-caret" aria-hidden="true">
+                          <Icon name="chevDown" size={10} />
+                        </span>
+                        <Icon name="folder" size={10} />
+                        <span className="chat-history-live-project-name">{group.name}</span>
                       </button>
-                    ) : null}
-                  </div>
-                ) : null}
-                {group.sessions.map((session) => (
-                  <SessionRow
-                    key={session.id}
-                    session={session}
-                    active={session.id === live?.activeId}
-                    menuOpen={menuFor === session.id}
-                    confirmingDelete={confirming === session.id}
-                    rename={
-                      renaming?.id === session.id
-                        ? {
-                            value: renaming.value,
-                            onChange: (value) => setRenaming({ id: session.id, value }),
-                            commit: () => {
-                              const next = renaming.value.trim()
-                              setRenaming(null)
-                              if (next && next !== session.title) live?.onRename(session.id, next)
-                            },
-                            cancel: () => setRenaming(null),
+                      {group.path ? (
+                        <button
+                          type="button"
+                          className="chat-history-project-new"
+                          data-testid="chat-history-project-new"
+                          aria-label={t('chat.history.newInProject', { name: group.name })}
+                          title={t('chat.history.newInProject', { name: group.name })}
+                          onClick={() => {
+                            // A new conversation belongs to the project the reader
+                            // clicked, not to whichever folder was open before.
+                            workspace.adopt(group.path)
+                            live?.onNew()
+                          }}
+                        >
+                          <Icon name="plus" size={11} />
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
+                  {open
+                    ? group.sessions.map((session) => (
+                        <SessionRow
+                          key={session.id}
+                          session={session}
+                          active={session.id === live?.activeId}
+                          menuOpen={menuFor === session.id}
+                          confirmingDelete={confirming === session.id}
+                          rename={
+                            renaming?.id === session.id
+                              ? {
+                                  value: renaming.value,
+                                  onChange: (value) => setRenaming({ id: session.id, value }),
+                                  commit: () => {
+                                    const next = renaming.value.trim()
+                                    setRenaming(null)
+                                    if (next && next !== session.title) live?.onRename(session.id, next)
+                                  },
+                                  cancel: () => setRenaming(null),
+                                }
+                              : null
                           }
-                        : null
-                    }
-                    onOpen={() => live?.onOpen(session.id)}
-                    onMenu={() => {
-                      setConfirming(null)
-                      setMenuFor((current) => (current === session.id ? null : session.id))
-                    }}
-                    onCloseMenu={() => setMenuFor(null)}
-                    onAction={actionsEnabled ? (action) => runAction(action, session) : undefined}
-                  />
-                ))}
-              </div>
-            ))}
+                          onOpen={() => live?.onOpen(session.id)}
+                          onMenu={() => {
+                            setConfirming(null)
+                            setMenuFor((current) => (current === session.id ? null : session.id))
+                          }}
+                          onCloseMenu={() => setMenuFor(null)}
+                          onAction={actionsEnabled ? (action) => runAction(action, session) : undefined}
+                        />
+                      ))
+                    : null}
+                </div>
+              )
+            })}
           </div>
         )}
 

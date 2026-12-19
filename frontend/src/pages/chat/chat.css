@@ -4056,6 +4056,38 @@ body.is-resizing-rail * {
   color: var(--fg-2);
 }
 
+.chat-history-live-project-toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.chat-history-live-project-toggle:hover {
+  color: var(--fg);
+}
+
+.chat-history-live-project-caret {
+  display: grid;
+  place-items: center;
+  flex: none;
+  color: var(--muted);
+  transition: transform var(--motion-fast) var(--ease-standard);
+}
+
+.chat-history-live-group.is-collapsed .chat-history-live-project-caret {
+  transform: rotate(-90deg);
+}
+
 .chat-history-live-project-name {
   min-width: 0;
   overflow: hidden;
