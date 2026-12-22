@@ -29,6 +29,7 @@ import {
   useSettingsSample,
 } from './settingsData'
 import './settings.css'
+import { formatTokenAmount } from '../../format/tokens'
 import { useCatalog } from '../../catalog/useCatalog'
 import { PREF_AUDIT_MASK, PREF_AUTO_SYNC, PREF_SHOW_TIMELINE, PREF_SHOW_USAGE, useBoolPreference, useSendShortcut, type SendShortcut } from '../../preferences/flags'
 import {
@@ -650,9 +651,9 @@ function ObservabilityPanel({ sample, onNotice }: { sample: boolean; onNotice: (
     ? [
         {
           key: 'tokens',
-          value: totals.reported ? formatCount(totals.tokens) : '—',
+          value: totals.reported ? formatTokenAmount(totals.tokens) : '—',
           sub: totals.reported
-            ? `${t('settings.obs.input')} ${formatCount(totals.input)} · ${t('settings.obs.output')} ${formatCount(totals.output)} · ${t('settings.obs.cached')} ${formatCount(totals.cached)}`
+            ? `${t('settings.obs.input')} ${formatTokenAmount(totals.input)} · ${t('settings.obs.output')} ${formatTokenAmount(totals.output)} · ${t('settings.obs.cached')} ${formatTokenAmount(totals.cached)}`
             : t('settings.obs.noTokens'),
         },
         {
@@ -662,8 +663,8 @@ function ObservabilityPanel({ sample, onNotice }: { sample: boolean; onNotice: (
             cacheRate === null
               ? t('settings.obs.cacheNone')
               : t('settings.obs.cacheSub', {
-                  cached: formatCount(totals.cached),
-                  input: formatCount(totals.input),
+                  cached: formatTokenAmount(totals.cached),
+                  input: formatTokenAmount(totals.input),
                 }),
         },
         { key: 'calls', value: formatCount(totals.calls), sub: `${report?.usage.days.length ?? 0} ${t('settings.obs.usageSub')}` },
@@ -682,7 +683,7 @@ function ObservabilityPanel({ sample, onNotice }: { sample: boolean; onNotice: (
       width: Math.round((row.tokens / max) * 100),
       // Cached tokens ride along with the row so a "cheap" model that is only
       // cheap because of cache reads is visible as such.
-      note: `${formatCount(row.tokens)} · ${formatCount(row.calls)} · ${t('settings.obs.cached')} ${formatCount(row.cached)}`,
+      note: `${formatTokenAmount(row.tokens)} · ${formatCount(row.calls)} · ${t('settings.obs.cached')} ${formatTokenAmount(row.cached)}`,
     }))
   }
 
@@ -790,7 +791,7 @@ function ObservabilityPanel({ sample, onNotice }: { sample: boolean; onNotice: (
                 <div className="st-chart-wrap">
                   <div className="st-chart" role="img" aria-label={t('settings.obs.chartAria')} data-testid="settings-audit-chart">
                     {(report?.usage.days ?? []).map((day) => (
-                      <div key={day.date} className="st-chart-col" title={`${day.date} · ${day.input + day.output} · ${t('settings.obs.cached')} ${day.cached}`}>
+                      <div key={day.date} className="st-chart-col" title={`${day.date} · ${formatTokenAmount(day.input + day.output)} · ${t('settings.obs.cached')} ${formatTokenAmount(day.cached)}`}>
                         <b className="st-seg-in" style={{ height: `${Math.round((day.input / maxDay) * 100)}%` }} />
                         <b className="st-seg-out" style={{ height: `${Math.round((day.output / maxDay) * 100)}%` }} />
                       </div>

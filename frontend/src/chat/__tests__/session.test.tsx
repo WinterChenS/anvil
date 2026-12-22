@@ -2523,7 +2523,7 @@ describe('chat context and approvals', () => {
     // Tokens under the answer, with a real output count. The old reader asked
     // for `outputTokens`, which no runtime sends, so output always read zero.
     const usageLine = await within(agent).findByTestId('chat-usage')
-    expect(usageLine).toHaveTextContent('用量：输入 1,200 · 输出 80 tokens')
+    expect(usageLine).toHaveTextContent('用量：输入 1.2k · 输出 80 tokens')
   })
 
   it('renders the finished answer as markdown in the real chat page', async () => {

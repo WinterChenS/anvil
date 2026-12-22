@@ -81,13 +81,17 @@ export function AssetDetailDialog({
   const ref = useDialogKeys(open, onClose)
   const [preview, setPreview] = useState('')
   const [previewState, setPreviewState] = useState<'idle' | 'loading' | 'text' | 'binary' | 'error'>('idle')
+  const [previewMode, setPreviewMode] = useState<'preview' | 'source'>('preview')
+  const isHtml = Boolean(asset && (asset.ext.toLowerCase() === 'html' || asset.ext.toLowerCase() === 'htm' || /\.html?$/i.test(asset.name)))
 
   useEffect(() => {
     if (sample || !asset?.path) {
       setPreview('')
       setPreviewState('idle')
+      setPreviewMode('preview')
       return
     }
+    setPreviewMode('preview')
     let cancelled = false
     setPreviewState('loading')
     void previewAsset(asset.path)
@@ -231,7 +235,45 @@ export function AssetDetailDialog({
             </div>
           </div>
           <div className="lib-label">{t('library.detail.preview')}</div>
-          {previewState === 'text' ? (
+          {previewState === 'text' && isHtml ? (
+            <>
+              <div className="lib-preview-tabs" role="tablist" aria-label={t('library.preview.mode')}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={previewMode === 'preview'}
+                  className={`lib-preview-tab${previewMode === 'preview' ? ' is-active' : ''}`}
+                  data-testid="library-html-preview-tab"
+                  onClick={() => setPreviewMode('preview')}
+                >
+                  {t('library.preview.preview')}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={previewMode === 'source'}
+                  className={`lib-preview-tab${previewMode === 'source' ? ' is-active' : ''}`}
+                  data-testid="library-html-source-tab"
+                  onClick={() => setPreviewMode('source')}
+                >
+                  {t('library.preview.source')}
+                </button>
+              </div>
+              {previewMode === 'preview' ? (
+                <div className="lib-html-preview" data-testid="library-html-preview">
+                  <iframe
+                    className="lib-html-frame"
+                    title={t('library.preview.frameTitle', { name: asset.name })}
+                    sandbox=""
+                    referrerPolicy="no-referrer"
+                    srcDoc={preview}
+                  />
+                </div>
+              ) : (
+                <pre className="lib-codeblock lib-html-source" data-testid="library-html-source">{preview}</pre>
+              )}
+            </>
+          ) : previewState === 'text' ? (
             <pre className="lib-codeblock">{preview}</pre>
           ) : (
             <div className="lib-codeblock lib-codeblock-empty">

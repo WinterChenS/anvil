@@ -155,7 +155,7 @@ describe('the workbench renders real ledger data', () => {
     expect(statText('sessions')).toContain('+2')
     expect(statText('toolCalls')).toContain('128')
     expect(statText('toolCalls')).toContain('96.0%')
-    expect(statText('tokens')).toContain('4M')
+    expect(statText('tokens')).toContain('4m')
     expect(statText('pending')).toContain('2')
     expect(screen.queryByText('34')).toBeNull()
     expect(screen.queryByText('陈羽')).toBeNull()

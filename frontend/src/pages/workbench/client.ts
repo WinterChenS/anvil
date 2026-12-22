@@ -5,6 +5,7 @@
 // `isTauriHost()` and keeps the honest empty state instead of inventing rows.
 
 import { invokeHost, isTauriHost } from '../../host/tauri'
+import { formatTokenAmount } from '../../format/tokens'
 
 export interface WorkbenchStats {
   sessionsThisWeek: number
@@ -152,15 +153,9 @@ export function formatCount(value: number, language: string): string {
   return new Intl.NumberFormat(language).format(value)
 }
 
-/** Compact but honest: 1.2M means 1,200,000, not an estimate. */
+/** Compact but honest: 1.2m means 1,200,000, not an estimate. */
 export function formatTokens(value: number, language: string): string {
-  if (value >= 1_000_000) {
-    return `${new Intl.NumberFormat(language, { maximumFractionDigits: 1 }).format(value / 1_000_000)}M`
-  }
-  if (value >= 1_000) {
-    return `${new Intl.NumberFormat(language, { maximumFractionDigits: 1 }).format(value / 1_000)}K`
-  }
-  return formatCount(value, language)
+  return formatTokenAmount(value, language)
 }
 
 export function formatBytes(value: number, language: string): string {

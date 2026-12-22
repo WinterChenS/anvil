@@ -100,9 +100,37 @@ describe('the observability view reads the real ledger', () => {
     renderAt('/settings#observability')
     await waitFor(() => expect(calls.some((call) => call.command === 'session_audit')).toBe(true))
     const totals = await screen.findByTestId('settings-audit-totals')
-    expect(within(totals).getByText('2.0K')).toBeInTheDocument()
+    expect(within(totals).getByText('2k')).toBeInTheDocument()
     expect(screen.queryByTestId('settings-usage-empty')).toBeNull()
     expect(screen.getByTestId('settings-audit-by-model').textContent).toContain('claude-sonnet-4')
+  })
+
+  it('formats token totals progressively with k, m and b units', async () => {
+    installHost({
+      ...report,
+      usage: {
+        ...report.usage,
+        days: [{ date: '2026-11-21', input: 1_200_000_000, output: 500_000_000, cached: 250_000_000, cost: 1, calls: 1 }],
+        by_model: [{ label: 'claude-sonnet-4', tokens: 1_700_000_000, calls: 1, cached: 250_000_000 }],
+        totals: {
+          ...report.usage.totals,
+          tokens: 1_700_000_000,
+          input: 1_200_000_000,
+          output: 500_000_000,
+          cached: 250_000_000,
+        },
+      },
+    })
+    renderAt('/settings#observability')
+    const totals = await screen.findByTestId('settings-audit-totals')
+    expect(within(totals).getByText('1.7b')).toBeInTheDocument()
+    expect(totals.textContent).toContain('输入 1.2b')
+    expect(totals.textContent).toContain('输出 500m')
+    expect(totals.textContent).toContain('缓存命中 250m')
+    expect(screen.getByTestId('settings-audit-by-model').textContent).toContain('1.7b')
+    const cell = screen.getByTestId('settings-audit-chart').querySelector('.st-chart-col') as HTMLElement
+    expect(cell.getAttribute('title')).toContain('1.7b')
+    expect(cell.getAttribute('title')).toContain('250m')
   })
 
   it('re-reads the ledger when the period changes', async () => {

@@ -25,6 +25,7 @@ import {
   type TurnPart,
 } from '../../chat/useChatSession'
 import { turnUsage, type TurnUsage } from '../../chat/usage'
+import { formatTokenAmount } from '../../format/tokens'
 import type { QueuedTurn } from '../../chat/queue'
 import { useI18n } from '../../i18n/LanguageProvider'
 import type { MessageKey } from '../../i18n/catalogue'
@@ -543,8 +544,6 @@ export function ThinkingTicker({ text }: { text: string }) {
  * reasons, calls a tool and reasons again reads as exactly that, instead of all
  * its thinking being poured into a single box above the answer.
  */
-/** Token counts are read by people: group them like every other number here. */
-const tokenFormat = new Intl.NumberFormat('en-US')
 
 /**
  * One turn's tokens, as the runtime counted them.
@@ -554,13 +553,13 @@ const tokenFormat = new Intl.NumberFormat('en-US')
  * hidden inside a number that looks too large for one question.
  */
 function UsageLine({ usage }: { usage: TurnUsage }) {
-  const { t } = useI18n()
-  const input = tokenFormat.format(usage.input)
-  const output = tokenFormat.format(usage.output)
+  const { t, language } = useI18n()
+  const input = formatTokenAmount(usage.input, language)
+  const output = formatTokenAmount(usage.output, language)
   return (
     <span data-testid="chat-usage">
       {usage.cached > 0
-        ? t('chat.usage.cached', { input, output, cached: tokenFormat.format(usage.cached) })
+        ? t('chat.usage.cached', { input, output, cached: formatTokenAmount(usage.cached, language) })
         : t('chat.usage.line', { input, output })}
     </span>
   )
@@ -767,8 +766,8 @@ export function TurnPartsList({
             ? part.error || undefined
             : part.tokensBefore !== null && part.tokensAfter !== null
               ? t('chat.compact.autoDoneDetail', {
-                  before: part.tokensBefore.toLocaleString(),
-                  after: part.tokensAfter.toLocaleString(),
+                  before: formatTokenAmount(part.tokensBefore, language),
+                  after: formatTokenAmount(part.tokensAfter, language),
                 })
               : undefined
       return (

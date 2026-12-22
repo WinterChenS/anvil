@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { RailExec, RailView } from '../../chat/client'
 import { useI18n } from '../../i18n/LanguageProvider'
+import { formatTokenAmount } from '../../format/tokens'
 import { invokeHost } from '../../host/tauri'
 import Icon from '../../shell/Icon'
 import { browserPaneMode } from './browserPane'
@@ -889,9 +890,7 @@ function size(bytes: number): string {
 }
 
 function compact(value: number): string {
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`
-  if (value >= 1000) return `${(value / 1000).toFixed(1)}k`
-  return String(value)
+  return formatTokenAmount(value)
 }
 
 /**

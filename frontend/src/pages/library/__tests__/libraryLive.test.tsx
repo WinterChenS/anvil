@@ -55,10 +55,14 @@ const view: LibraryView = {
 function installHost(run: () => Promise<unknown> = async () => view) {
   const calls: string[] = []
   const internals = {
-    invoke: async (command: string) => {
+    invoke: async (command: string, args?: Record<string, unknown>) => {
       calls.push(command)
       if (command === 'library_overview') return run()
-      if (command === 'library_preview') return '# 季度留存复核'
+      if (command === 'library_preview') {
+        return String(args?.path ?? '').toLowerCase().endsWith('.html')
+          ? '<!doctype html><html><body><h1>Pricing</h1><p>三个档位</p></body></html>'
+          : '# 季度留存复核'
+      }
       if (command === 'session_list') return { sessions: [], total: 0 }
       if (command === 'session_projects') return []
       return null
@@ -141,6 +145,42 @@ describe('library live cards', () => {
       name: 'quarterly-retention-review-plan-with-a-very-long-name.md',
     })
     expect(dialog).toHaveTextContent(IMPORTED_PATH)
+  })
+
+  it('previews an HTML artifact as a page and lets the reader switch to its source', async () => {
+    const user = userEvent.setup()
+    const htmlAsset = {
+      id: 'page-1',
+      name: 'pricing.html',
+      path: 'D:/proj/out/pricing.html',
+      relative: 'out/pricing.html',
+      ext: 'html',
+      kind: 'page' as const,
+      bytes: 1200,
+      session: '季度审计',
+      sessionId: 'sess-1',
+      at: '2026-11-21T10:05:00Z',
+      source: 'session',
+    }
+    installHost(async () => ({ ...view, assets: [htmlAsset, ...view.assets] }))
+    renderLibrary()
+    await waitFor(() => expect(screen.getAllByTestId('library-card')).toHaveLength(3))
+    const card = screen.getAllByTestId('library-card')[0]
+    await user.click(within(card).getByRole('button', { name: '打开 pricing.html' }))
+    const dialog = await screen.findByRole('dialog', { name: 'pricing.html' })
+
+    const preview = within(dialog).getByTestId('library-html-preview')
+    const frame = preview.querySelector('iframe') as HTMLIFrameElement
+    expect(frame).not.toBeNull()
+    expect(frame.getAttribute('sandbox')).toBe('')
+    expect(frame.getAttribute('srcdoc')).toContain('<h1>Pricing</h1>')
+
+    await user.click(within(dialog).getByTestId('library-html-source-tab'))
+    expect(within(dialog).queryByTestId('library-html-preview')).toBeNull()
+    expect(within(dialog).getByTestId('library-html-source')).toHaveTextContent('<h1>Pricing</h1>')
+
+    await user.click(within(dialog).getByTestId('library-html-preview-tab'))
+    expect(within(dialog).getByTestId('library-html-preview').querySelector('iframe')).not.toBeNull()
   })
 
   it('says it is still reading while the host has not answered', async () => {
