@@ -1285,6 +1285,32 @@ describe('chat history grouping', () => {
     expect(within(panel).getByText('Alpha chat')).toBeInTheDocument()
   })
 
+  it('opens a new conversation in a project from its right-click menu', async () => {
+    installHost()
+    const panel = await openHistory()
+    const alpha = within(panel)
+      .getAllByTestId('chat-history-live-project')
+      .find((label) => label.getAttribute('data-project-path') === 'D:////work////alpha') as HTMLElement
+    fireEvent.contextMenu(alpha)
+    const menu = await screen.findByTestId('chat-history-project-menu')
+    expect(menu).toHaveTextContent('新建对话')
+    await userEvent.click(within(menu).getByTestId('chat-history-project-menu-new'))
+    await waitFor(() =>
+      expect(screen.getByTestId('chat-project-trigger')).toHaveTextContent('alpha'),
+    )
+  })
+
+  it('opens the same row menu from the conversation title right-click', async () => {
+    installHost()
+    const panel = await openHistory()
+    await waitFor(() => expect(panel).toHaveTextContent('Alpha chat'))
+    const title = within(panel).getByText('Alpha chat')
+    fireEvent.contextMenu(title)
+    const menu = await screen.findByTestId('chat-history-action-menu')
+    expect(menu).toHaveTextContent('分支会话')
+    expect(menu).toHaveTextContent('删除')
+  })
+
   it('starts a new conversation in the project whose + was clicked', async () => {
     installHost()
     const panel = await openHistory()
@@ -2714,6 +2740,26 @@ describe('chat rail', () => {
     // element captured above belongs to the previous render.
     await userEvent.click(within(screen.getByTestId('chat-rail-artifact')).getByTestId('chat-rail-artifact-return'))
     await waitFor(() => expect(turn).toHaveClass('is-focused'))
+  })
+
+  it('opens the shared path menu from an output artifact chip under the answer', async () => {
+    const host = installRailHost()
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+    await waitFor(() => expect(screen.getByTestId('chat-composer')).not.toBeDisabled())
+    await sendOneTurn()
+
+    const chip = await screen.findByTestId('chat-message-file')
+    expect(chip).toHaveTextContent('out/report.md')
+    fireEvent.contextMenu(chip)
+    const menu = await screen.findByTestId('chat-file-menu')
+    expect(within(menu).getAllByRole('menuitem')).toHaveLength(4)
+    await userEvent.click(within(menu).getByTestId('chat-file-menu-reveal'))
+    await waitFor(() => expect(host.calls).toContain('path_reveal'))
+    expect(host.args('path_reveal')).toMatchObject({ path: 'D:/project/out/report.md' })
   })
 
   it('opens an HTML artifact in the pane browser instead of the sandboxed preview', async () => {

@@ -41,6 +41,8 @@ import {
   type PiSubagentStatus,
 } from '../../catalog/client'
 import ChatDialogs, { type ChatDialogKind, type ExportRequest } from './ChatDialogs'
+import { PathActionMenu } from './PathActionMenu'
+import { SelectionMenu } from './SelectionMenu'
 import { browserPaneMode, previewOpensInBrowser } from './browserPane'
 import {
   SubAgentButton,
@@ -1243,6 +1245,18 @@ export default function ChatPage() {
   /** The same, for a path chip in an answer: resolved as it was written. */
   const openPathLink = (path: string) => openPreview(path, 'path')
 
+  const onThreadContextMenu = (event: React.MouseEvent<HTMLDivElement>) => {
+    const selection = window.getSelection()
+    const text = selection?.toString() ?? ''
+    const anchor = selection?.anchorNode
+    if (!text.trim() || !anchor || !threadRef.current?.contains(anchor)) {
+      setSelectionMenu(null)
+      return
+    }
+    event.preventDefault()
+    setSelectionMenu({ x: event.clientX, y: event.clientY, text })
+  }
+
   // The thread follows the answer until the reader scrolls away. A separate
   // expected value distinguishes our own `scrollTop` writes from theirs.
   const threadRef = useRef<HTMLDivElement>(null)
@@ -1312,6 +1326,10 @@ export default function ChatPage() {
   const [compactingContext, setCompactingContext] = useState(false)
   /** A queued message handed back to the composer for editing. */
   const [draftRequest, setDraftRequest] = useState<{ id: number; text: string; refs: ContextRef[] } | null>(null)
+  /** Text selected in the transcript, with the pointer where the menu opened. */
+  const [selectionMenu, setSelectionMenu] = useState<{ x: number; y: number; text: string } | null>(null)
+  /** Selected transcript text waiting to be inserted into the composer. */
+  const [insertRequest, setInsertRequest] = useState<{ id: number; text: string } | null>(null)
   const dialogTrigger = useRef<HTMLElement | null>(null)
   const railToggle = useRef<HTMLButtonElement>(null)
   const historyToggle = useRef<HTMLButtonElement>(null)
@@ -2675,6 +2693,7 @@ export default function ChatPage() {
             ref={threadRef}
             onScroll={onThreadScroll}
             onFocus={rememberActivityFocus}
+            onContextMenu={onThreadContextMenu}
             onWheel={onThreadWheel}
             onTouchStart={onThreadTouchStart}
             onTouchMove={onThreadTouchMove}
@@ -2894,18 +2913,12 @@ export default function ChatPage() {
                       {message.runId && filesByRun[message.runId]?.length ? (
                         <div className="chat-msg-files" data-testid="chat-message-files">
                           {filesByRun[message.runId].map((file) => (
-                            <button
+                            <ArtifactFileChip
                               key={file.path}
-                              type="button"
-                              className="chat-file-chip"
-                              data-testid="chat-message-file"
-                              title={file.path}
-                              onClick={() => openPreview(file.path)}
-                            >
-                              <Icon name="file" size={11} />
-                              <span className="chat-file-chip-name">{file.relative}</span>
-                              <small>{prettySize(file.bytes)}</small>
-                            </button>
+                              file={file}
+                              onPreview={() => openPreview(file.path)}
+                              onError={showNotice}
+                            />
                           ))}
                         </div>
                       ) : null}
@@ -3091,6 +3104,7 @@ export default function ChatPage() {
               )
             }
             draftRequest={draftRequest}
+            insertRequest={insertRequest}
             handoff={handoff}
             onHandoffDone={() => setHandoff(null)}
             onAutoSend={(text, attachment) => sendLive(text, [attachment])}
@@ -3215,6 +3229,21 @@ export default function ChatPage() {
         </div>
       ) : null}
 
+      {selectionMenu ? (
+        <SelectionMenu
+          text={selectionMenu.text}
+          x={selectionMenu.x}
+          y={selectionMenu.y}
+          onClose={() => setSelectionMenu(null)}
+          onAdd={(text) => {
+            setInsertRequest({ id: Date.now(), text })
+            setSelectionMenu(null)
+            showToast(t('chat.selection.added'))
+          }}
+          onNotice={showToast}
+        />
+      ) : null}
+
       <ChatDialogs
         kind={dialog}
         sample={sample}
@@ -3225,6 +3254,47 @@ export default function ChatPage() {
       />
 
     </section>
+  )
+}
+
+/** An output file under an answer: click previews, right-click opens the path menu. */
+function ArtifactFileChip({
+  file,
+  onPreview,
+  onError,
+}: {
+  file: { path: string; relative: string; bytes: number }
+  onPreview: () => void
+  onError: (message: string) => void
+}) {
+  const [at, setAt] = useState<{ x: number; y: number } | null>(null)
+  return (
+    <>
+      <button
+        type="button"
+        className="chat-file-chip"
+        data-testid="chat-message-file"
+        title={file.path}
+        onClick={onPreview}
+        onContextMenu={(event) => {
+          event.preventDefault()
+          setAt({ x: event.clientX, y: event.clientY })
+        }}
+      >
+        <Icon name="file" size={11} />
+        <span className="chat-file-chip-name">{file.relative}</span>
+        <small>{prettySize(file.bytes)}</small>
+      </button>
+      {at ? (
+        <PathActionMenu
+          path={file.path}
+          x={at.x}
+          y={at.y}
+          onClose={() => setAt(null)}
+          onError={onError}
+        />
+      ) : null}
+    </>
   )
 }
 
@@ -4125,6 +4195,7 @@ function Composer({
   projectAside,
   queueAside,
   draftRequest,
+  insertRequest,
   handoff,
   onHandoffDone,
   onAutoSend,
@@ -4182,6 +4253,8 @@ function Composer({
   queueAside?: ReactNode
   /** A queued message handed back for editing; the id makes each handoff fire once. */
   draftRequest?: { id: number; text: string; refs: ContextRef[] } | null
+  /** Text selected in the transcript and inserted at the composer's caret. */
+  insertRequest?: { id: number; text: string } | null
   /** A transcript handed over from a meeting page; fills the draft exactly once. */
   handoff?: MeetingHandoff | null
   /** Called after the handoff was applied or declined, so it cannot repeat. */
@@ -4223,6 +4296,15 @@ function Composer({
   const composerPlusRef = useRef<HTMLButtonElement>(null)
   /** Where the caret must land after React rewrites the draft. */
   const caretTarget = useRef<number | null>(null)
+  /** Last caret/selection in the textarea; right-clicking the thread blurs it. */
+  const selectionRef = useRef({ start: text.length, end: text.length })
+  const rememberSelection = () => {
+    const field = textareaRef.current
+    if (!field) return
+    const start = field.selectionStart ?? field.value.length
+    const end = field.selectionEnd ?? start
+    selectionRef.current = { start, end }
+  }
   const imageHover = useImageHoverPreview()
   /** Last paste event's files, so a duplicated paste event cannot add twice. */
   const pasteGuardRef = useRef<{ key: string; at: number } | null>(null)
@@ -4298,6 +4380,25 @@ function Composer({
     caretTarget.current = draftRequest.text.length
   }, [draftRequest])
 
+  useEffect(() => {
+    if (!insertRequest) return
+    const max = text.length
+    let { start, end } = selectionRef.current
+    if (!Number.isFinite(start) || start < 0) start = max
+    if (!Number.isFinite(end) || end < start) end = start
+    start = Math.min(start, max)
+    end = Math.min(end, max)
+    const inserted = insertRequest.text
+    setText(text.slice(0, start) + inserted + text.slice(end))
+    const caret = start + inserted.length
+    caretTarget.current = caret
+    selectionRef.current = { start: caret, end: caret }
+    textareaRef.current?.focus()
+    // Keyed on the request id: re-renders while the text changes must not insert
+    // the same selected passage twice.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [insertRequest])
+
   // A meeting handed over from its page fills the draft and attaches the
   // snapshot. It never sends: the reader still has to press the button. A
   // draft they were already writing is left exactly as it is — replacing it
@@ -4338,6 +4439,7 @@ function Composer({
     if (!field) return
     field.focus()
     field.setSelectionRange(target, target)
+    selectionRef.current = { start: target, end: target }
   }, [text])
 
   // Keep the highlighted row inside the popover. A 60-row skill list would
@@ -5005,6 +5107,10 @@ function Composer({
               // The mirror only paints: it has to follow the field's scroll.
               if (mirrorRef.current) mirrorRef.current.scrollTop = event.currentTarget.scrollTop
             }}
+            onSelect={rememberSelection}
+            onKeyUp={rememberSelection}
+            onClick={rememberSelection}
+            onBlur={rememberSelection}
             onKeyDown={onKeyDown}
           />
         </div>

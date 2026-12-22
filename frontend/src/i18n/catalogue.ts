@@ -20,6 +20,11 @@ const chatZh = {
   "app.context.cutDone": "已剪切",
   "app.context.pasted": "已粘贴",
   "app.context.failed": "操作失败：{message}",
+  "chat.selection.copy": "复制",
+  "chat.selection.add": "添加到会话",
+  "chat.selection.copied": "已复制",
+  "chat.selection.added": "已添加到输入框",
+  "chat.selection.failed": "复制失败",
   // Process rows and their summaries. Every counted phrase has a `_one` and an
   // `_other` form so `Intl.PluralRules` can pick one per language: Chinese
   // writes the same text twice, English does not. Only the numbers a turn can
@@ -563,6 +568,11 @@ const chatEn: Record<keyof typeof chatZh, string> = {
   "app.context.cutDone": "Cut",
   "app.context.pasted": "Pasted",
   "app.context.failed": "Action failed: {message}",
+  "chat.selection.copy": "Copy",
+  "chat.selection.add": "Add to chat",
+  "chat.selection.copied": "Copied",
+  "chat.selection.added": "Added to the composer",
+  "chat.selection.failed": "Could not copy",
   // See the Chinese block: each counted phrase is written for one and for many.
   // The verbs are lower case on purpose — two actions in one row are one
   // sentence ("Read 2 files, ran 3 commands"), and `describeActivity`

@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { createPortal } from 'react-dom'
 import type { ProjectSummary, SessionSummary } from '../../chat/client'
 import { useI18n } from '../../i18n/LanguageProvider'
 import Icon from '../../shell/Icon'
@@ -114,6 +115,13 @@ export default function ChatHistoryPanel({
   const [collapsedProjects, setCollapsedProjects] = useState<string[]>(() =>
     sample ? [] : loadCollapsedProjects(),
   )
+  const [projectMenu, setProjectMenu] = useState<{
+    path: string
+    name: string
+    x: number
+    y: number
+  } | null>(null)
+  const projectMenuRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (sample) return
     try {
@@ -122,6 +130,30 @@ export default function ChatHistoryPanel({
       // A full or disabled storage must not break folding the list.
     }
   }, [collapsedProjects, sample])
+
+  useEffect(() => {
+    if (!projectMenu) return
+    const close = () => setProjectMenu(null)
+    const onPointer = (event: MouseEvent) => {
+      if (projectMenuRef.current?.contains(event.target as Node)) return
+      close()
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') close()
+    }
+    document.addEventListener('mousedown', onPointer, true)
+    document.addEventListener('keydown', onKey)
+    document.addEventListener('scroll', close, true)
+    window.addEventListener('blur', close)
+    window.addEventListener('resize', close)
+    return () => {
+      document.removeEventListener('mousedown', onPointer, true)
+      document.removeEventListener('keydown', onKey)
+      document.removeEventListener('scroll', close, true)
+      window.removeEventListener('blur', close)
+      window.removeEventListener('resize', close)
+    }
+  }, [projectMenu])
 
   const personal = sample ? sampleChat.personal : []
   const normalized = query.trim().toLowerCase()
@@ -218,6 +250,28 @@ export default function ChatHistoryPanel({
     setCollapsedProjects((current) =>
       current.includes(key) ? current.filter((entry) => entry !== key) : [...current, key],
     )
+  }
+
+  const openProjectMenu = (event: ReactMouseEvent, path: string, name: string) => {
+    event.preventDefault()
+    event.stopPropagation()
+    setProjectMenu({
+      path,
+      name,
+      x: Math.max(8, Math.min(event.clientX, window.innerWidth - 188)),
+      y: Math.max(8, Math.min(event.clientY, window.innerHeight - 60)),
+    })
+  }
+
+  const newChatInProject = (project: { path: string; name: string }) => {
+    setProjectMenu(null)
+    if (sample) {
+      setNotice(t('chat.notice.history'))
+      return
+    }
+    if (!project.path) return
+    workspace.adopt(project.path)
+    live?.onNew()
   }
 
   const runAction = (action: HistoryAction, session: Session) => {
@@ -338,6 +392,7 @@ export default function ChatHistoryPanel({
                     className="chat-history-project-head"
                     aria-expanded={open}
                     onClick={() => toggleProject(project.id)}
+                    onContextMenu={(event) => openProjectMenu(event, project.path, project.name)}
                   >
                     <span className="chat-history-project-icon">
                       <Icon name="folder" size={12} />
@@ -367,6 +422,10 @@ export default function ChatHistoryPanel({
                             setMenuFor((current) => (current === session.id ? null : session.id))
                           }}
                           onCloseMenu={() => setMenuFor(null)}
+                          onContextMenu={() => {
+                            setNotice(t('chat.notice.history'))
+                            setMenuFor(session.id)
+                          }}
                           onAction={() => setNotice(t('chat.notice.history'))}
                         />
                       ))}
@@ -393,6 +452,10 @@ export default function ChatHistoryPanel({
                     setMenuFor((current) => (current === session.id ? null : session.id))
                   }}
                   onCloseMenu={() => setMenuFor(null)}
+                  onContextMenu={() => {
+                    setNotice(t('chat.notice.history'))
+                    setMenuFor(session.id)
+                  }}
                   onAction={() => setNotice(t('chat.notice.history'))}
                 />
               ))}
@@ -425,6 +488,7 @@ export default function ChatHistoryPanel({
                       className="chat-history-label chat-history-live-project"
                       data-testid="chat-history-live-project"
                       data-project-path={group.path}
+                      onContextMenu={(event) => openProjectMenu(event, group.path, group.name)}
                     >
                       <button
                         type="button"
@@ -486,6 +550,10 @@ export default function ChatHistoryPanel({
                             setMenuFor((current) => (current === session.id ? null : session.id))
                           }}
                           onCloseMenu={() => setMenuFor(null)}
+                          onContextMenu={() => {
+                            setConfirming(null)
+                            setMenuFor(session.id)
+                          }}
                           onAction={actionsEnabled ? (action) => runAction(action, session) : undefined}
                         />
                       ))
@@ -502,6 +570,28 @@ export default function ChatHistoryPanel({
           </div>
         ) : null}
       </div>
+      {projectMenu
+        ? createPortal(
+            <div
+              ref={projectMenuRef}
+              className="chat-file-menu chat-history-project-menu"
+              role="menu"
+              aria-label={projectMenu.name}
+              data-testid="chat-history-project-menu"
+              style={{ left: projectMenu.x, top: projectMenu.y }}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="chat-history-project-menu-new"
+                onClick={() => newChatInProject(projectMenu)}
+              >
+                {t('chat.history.newChat')}
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
     </section>
   )
 }
@@ -515,6 +605,7 @@ function SessionRow({
   onOpen,
   onMenu,
   onCloseMenu,
+  onContextMenu,
   onAction,
 }: {
   session: Session
@@ -532,6 +623,7 @@ function SessionRow({
   onOpen: () => void
   onMenu: () => void
   onCloseMenu: () => void
+  onContextMenu?: () => void
   onAction?: (action: HistoryAction) => void
 }) {
   const { t } = useI18n()
@@ -539,6 +631,13 @@ function SessionRow({
   const triggerRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const [anchor, setAnchor] = useState({ top: 0, left: 0 })
+  const placeMenu = (x: number, y: number) => {
+    const width = 184
+    const height = session.projectPath ? 244 : 210
+    const left = Math.max(8, Math.min(x, window.innerWidth - width - 8))
+    const top = y + height > window.innerHeight ? Math.max(8, y - height) : y
+    return { top, left }
+  }
 
   // The sidebar list is an `overflow: auto` container. An absolutely
   // positioned menu inside it is either clipped or grows a scrollbar: the
@@ -589,6 +688,13 @@ function SessionRow({
           type="button"
           className={`chat-history-item${active ? ' is-active' : ''}`}
           onClick={onOpen}
+          onContextMenu={(event) => {
+            if (!onContextMenu) return
+            event.preventDefault()
+            event.stopPropagation()
+            setAnchor(placeMenu(event.clientX, event.clientY))
+            onContextMenu()
+          }}
           // The full name, not "open": titles are truncated with an ellipsis to
           // keep the list scannable, and this is the only way to read the rest
           // without opening the conversation. Keyboard focus reads the same
