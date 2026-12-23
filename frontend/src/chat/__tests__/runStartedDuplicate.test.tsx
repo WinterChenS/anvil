@@ -291,3 +291,164 @@ describe('a turn the page sent', () => {
     ).toEqual(['abc', 'd'])
   })
 })
+
+describe('a wake run racing the previous send cleanup', () => {
+  it('adopts the new run instead of clearing running and rejecting the next message', async () => {
+    const RUN2 = 'pi-1:r2'
+    const WAKE = [
+      {
+        sessionId: SESSION,
+        runId: RUN2,
+        seq: 101,
+        kind: 'turn_started' as const,
+        at: '2026-12-09T00:00:02Z',
+        payload: { prompt: 'worker report' },
+      },
+      {
+        sessionId: SESSION,
+        runId: RUN2,
+        seq: 102,
+        kind: 'text_delta' as const,
+        at: '2026-12-09T00:00:03Z',
+        payload: { delta: 'wake answer' },
+      },
+    ]
+    const handlers = new Map<number, Handler>()
+    const listeners = new Map<string, Set<number>>()
+    let nextId = 0
+    let phase: 'idle' | 'old' | 'new' = 'idle'
+    const announce = (runId: string) => {
+      for (const id of listeners.get(RUN_STARTED_EVENT) ?? []) {
+        handlers.get(id)?.({ event: RUN_STARTED_EVENT, id, payload: { sessionId: SESSION, runId } })
+      }
+    }
+    const internals = {
+      invoke: async (command: string, args?: Record<string, unknown>) => {
+        if (command === 'plugin:event|listen') {
+          const name = String(args?.event ?? '')
+          const id = Number(args?.handler ?? 0)
+          const set = listeners.get(name) ?? new Set<number>()
+          set.add(id)
+          listeners.set(name, set)
+          return id
+        }
+        if (command === 'plugin:event|unlisten') {
+          listeners.get(String(args?.event ?? ''))?.delete(Number(args?.eventId ?? 0))
+          return null
+        }
+        if (command === 'catalog_snapshot' || command === 'catalog_refresh') return catalog
+        if (command === 'session_list') {
+          return {
+            sessions: [{ ...summary(phase === 'idle' ? 'idle' : 'running'), messageCount: 1 }],
+            total: 1,
+          }
+        }
+        if (command === 'session_projects') return []
+        if (command === 'session_open') return { ...summary('idle'), messageCount: 0 }
+        if (command === 'session_detail') {
+          const running = phase !== 'idle'
+          return {
+            session: { ...summary(running ? 'running' : 'idle'), messageCount: phase === 'new' ? 2 : 1 },
+            messages:
+              phase === 'new'
+                ? [
+                    ...detail('completed').messages,
+                    {
+                      id: `${SESSION}:m2`,
+                      sessionId: SESSION,
+                      runId: RUN2,
+                      role: 'user' as const,
+                      text: 'worker report',
+                      seq: 2,
+                      createdAt: '2026-12-09T00:00:02Z',
+                    },
+                  ]
+                : detail('completed').messages,
+            runs:
+              phase === 'new'
+                ? [
+                    { ...detail('completed').runs[0] },
+                    {
+                      id: RUN2,
+                      sessionId: SESSION,
+                      status: 'running' as const,
+                      startedAt: '2026-12-09T00:00:02Z',
+                      prompt: 'worker report',
+                    },
+                  ]
+                : phase === 'old'
+                  ? [
+                      {
+                        id: RUN,
+                        sessionId: SESSION,
+                        status: 'running' as const,
+                        startedAt: '2026-12-09T00:00:00Z',
+                        prompt: 'hello',
+                      },
+                    ]
+                  : [],
+          }
+        }
+        if (command === 'session_events') {
+          const after = Number(args?.afterSeq ?? 0)
+          const runId = typeof args?.runId === 'string' ? args.runId : null
+          const rows =
+            phase === 'old'
+              ? TURN
+              : phase === 'new'
+                ? runId === RUN2
+                  ? WAKE
+                  : runId === RUN
+                    ? []
+                    : [...TURN, ...WAKE]
+                : []
+          return rows.filter((row) => row.seq > after)
+        }
+        if (command === 'session_send') {
+          phase = 'old'
+          announce(RUN)
+          await new Promise((resolve) => setTimeout(resolve, 30))
+          phase = 'new'
+          announce(RUN2)
+          return { runId: RUN, status: 'completed', error: null, eventCount: TURN.length }
+        }
+        if (command === 'workspace_defaults') {
+          return {
+            defaultWorkspace: 'C:////Users////A////Anvil',
+            projectsRoot: 'C:////Users////A////Anvil////Projects',
+          }
+        }
+        return null
+      },
+      transformCallback: (callback: Handler) => {
+        const id = ++nextId
+        handlers.set(id, callback)
+        return id
+      },
+    }
+    ;(window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__ =
+      internals as unknown as TauriInternals
+    window.localStorage.setItem('anvil.chat.session', SESSION)
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+    const composer = screen.getByTestId('chat-composer')
+    await waitFor(() => expect(composer).not.toBeDisabled())
+    await waitFor(() =>
+      expect(listeners.get(RUN_STARTED_EVENT)?.size ?? 0).toBeGreaterThan(0),
+    )
+
+    await userEvent.type(composer, 'hello')
+    await userEvent.click(screen.getByTestId('chat-send'))
+
+    // The old send has returned while the wake run is already streaming: the
+    // page must follow the new run, not show an idle composer that rejects the
+    // next message with "already has a run in flight".
+    const bubble = await screen.findByTestId('chat-message-streaming')
+    await waitFor(() => expect(bubble.textContent).toContain('wake answer'))
+    expect(screen.getByTestId('chat-composer-form')).toHaveAttribute('data-working', 'true')
+    expect(screen.queryByText(/already has a run in flight/)).toBeNull()
+  })
+})

@@ -125,6 +125,7 @@ pub const APP_COMMANDS: &[&str] = &[
     "path_open",
     "path_reveal",
     "path_copy",
+    "worker_overview",
     "browser_open",
     "browser_open_path",
     "browser_tabs",

@@ -1282,6 +1282,23 @@ button.chat-badge:hover {
   border-color: color-mix(in oklab, var(--danger) 32%, var(--border));
 }
 
+.chat-worker-popover {
+  width: 340px;
+}
+
+.chat-worker-item {
+  align-items: flex-start;
+  padding: var(--space-3) var(--space-4);
+}
+
+.chat-worker-item .chat-subagent-item-copy {
+  flex: 1;
+}
+
+.chat-worker-item .chat-subagent-dot {
+  margin-top: 5px;
+}
+
 .chat-subagent-trigger-name {
   white-space: nowrap;
 }

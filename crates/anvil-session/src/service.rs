@@ -441,7 +441,7 @@ pub struct SessionService {
     /// it cannot see: a scheduled fire, and a background worker's wake. Without
     /// this hook the reader sits in an idle conversation while a turn streams
     /// into the ledger unseen.
-    run_started: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>,
+    run_started: Option<std::sync::Arc<dyn Fn(&str, &str) + Send + Sync>>,
 }
 
 impl SessionService {
@@ -485,7 +485,7 @@ impl SessionService {
     }
 
     /// Install the listener that hears about runs this caller did not start.
-    pub fn set_run_started(&mut self, listener: std::sync::Arc<dyn Fn(&str) + Send + Sync>) {
+    pub fn set_run_started(&mut self, listener: std::sync::Arc<dyn Fn(&str, &str) + Send + Sync>) {
         self.run_started = Some(listener);
     }
 
@@ -866,7 +866,7 @@ impl SessionService {
         // conversation has no other way to learn that a turn it did not send
         // (a scheduled fire, a worker wake) is now streaming.
         if let Some(listener) = self.run_started.clone() {
-            listener(session_id);
+            listener(session_id, &run_id);
         }
 
         // The user's own message lands before the runtime answers, so history is

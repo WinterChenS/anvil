@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 use anvil_session::worker::{
     self, WakeReport, WorkerRecord, WorkerRequest, WorkerStatus,
 };
-use tauri::{AppHandle, Manager};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::session::SessionState;
 
@@ -46,6 +47,60 @@ const GRACE: Duration = Duration::from_millis(1200);
 /// keep one of the four queue slots. Half an hour is past any real job this
 /// build expects; the report says why it stopped rather than pretending.
 const WORKER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Event emitted when the running-worker snapshot changes. The page still polls
+/// `worker_overview` so elapsed time keeps moving between changes.
+pub const WORKERS_EVENT: &str = "anvil://workers";
+
+/// One in-flight background worker as the composer status needs it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerOverview {
+    pub id: String,
+    pub session_id: String,
+    pub agent: String,
+    pub task: String,
+    pub model: Option<String>,
+    pub status: WorkerStatus,
+    pub started_at: String,
+    pub elapsed_ms: u64,
+}
+
+/// Running workers, optionally scoped to one conversation.
+pub fn overview(session_id: Option<&str>) -> Vec<WorkerOverview> {
+    let Ok(inner) = shared().lock() else {
+        return Vec::new();
+    };
+    let mut rows: Vec<WorkerOverview> = inner
+        .running
+        .values()
+        .filter(|running| {
+            session_id.is_none_or(|wanted| running.session_id == wanted)
+        })
+        .map(|running| WorkerOverview {
+            id: running.record.id.clone(),
+            session_id: running.session_id.clone(),
+            agent: running.record.agent.clone(),
+            task: running.record.task.clone(),
+            model: running.record.model.clone(),
+            status: running.record.status,
+            started_at: running.record.started_at.clone(),
+            elapsed_ms: running.started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        })
+        .collect();
+    rows.sort_by(|left, right| {
+        left.started_at
+            .cmp(&right.started_at)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    rows
+}
+
+/// Snapshot for the composer's running-worker chip.
+#[tauri::command]
+pub fn worker_overview(session_id: Option<String>) -> Vec<WorkerOverview> {
+    overview(session_id.as_deref())
+}
 
 /// A worker child this process owns.
 struct Running {
@@ -110,12 +165,18 @@ fn run(app: AppHandle) {
     let state = app.state::<SessionState>();
     let root = state.state_dir().join("workers");
     recover(&root);
+    let mut last_snapshot: Option<Vec<WorkerOverview>> = None;
 
     loop {
         std::thread::sleep(TICK);
         let state = app.state::<SessionState>();
         scan(&state, &root);
         reap();
+        let snapshot = overview(None);
+        if last_snapshot.as_ref() != Some(&snapshot) {
+            last_snapshot = Some(snapshot.clone());
+            let _ = app.emit(WORKERS_EVENT, serde_json::json!({ "workers": snapshot }));
+        }
         deliver(&app, &state);
     }
 }
@@ -213,6 +274,7 @@ fn spawn(
         status: WorkerStatus::Running,
         text: String::new(),
         error: None,
+        model: request.model.clone(),
         exit_code: None,
         started_at,
         ended_at: String::new(),
@@ -241,6 +303,7 @@ fn fail(dir: &Path, request: &WorkerRequest, session_id: &str, error: &str) {
         status: WorkerStatus::Failed,
         text: String::new(),
         error: Some(error.to_string()),
+        model: request.model.clone(),
         exit_code: None,
         started_at: at.clone(),
         ended_at: at,

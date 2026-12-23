@@ -5,9 +5,9 @@
 // honest "not connected" state instead of inventing messages.
 
 import { invokeHost, isTauriHost } from '../host/tauri'
-import type { BrowserTabsState } from '../host/tauri'
+import type { BrowserTabsState, WorkerInfo } from '../host/tauri'
 
-export type { BrowserTabInfo, BrowserTabsState } from '../host/tauri'
+export type { BrowserTabInfo, BrowserTabsState, WorkerInfo } from '../host/tauri'
 import type { ThinkingLevel } from '../shell/thinking'
 
 export type SessionStatus = 'idle' | 'running' | 'aborted' | 'failed' | 'archived'
@@ -710,6 +710,11 @@ export function browserAction(method: 'back' | 'forward' | 'reload'): Promise<vo
  */
 export function browserScroll(dy: number): Promise<void> {
   return hostCall<void>('browser_scroll', { dy })
+}
+
+/** Background workers currently running for one conversation. */
+export function workerOverview(sessionId?: string): Promise<WorkerInfo[]> {
+  return hostCall<WorkerInfo[]>('worker_overview', sessionId ? { sessionId } : {})
 }
 
 // ---- observability / audit -------------------------------------------------

@@ -248,12 +248,14 @@ impl SessionState {
             eprintln!("anvil: session: {recovered} interrupted run(s) marked failed");
         }
         if let Some(handle) = self.host.lock().ok().and_then(|slot| slot.clone()) {
-            service.set_run_started(std::sync::Arc::new(move |session_id: &str| {
-                let _ = handle.emit(
-                    "anvil://run-started",
-                    serde_json::json!({ "sessionId": session_id }),
-                );
-            }));
+            service.set_run_started(std::sync::Arc::new(
+                move |session_id: &str, run_id: &str| {
+                    let _ = handle.emit(
+                        "anvil://run-started",
+                        serde_json::json!({ "sessionId": session_id, "runId": run_id }),
+                    );
+                },
+            ));
         }
         let cancels = service.cancels();
         let steers = service.steers();

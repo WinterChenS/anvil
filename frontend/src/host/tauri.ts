@@ -61,6 +61,29 @@ export const RUN_STARTED_EVENT = 'anvil://run-started'
 /** Event payload of {@link RUN_STARTED_EVENT}. */
 export interface RunStartedPayload {
   sessionId?: string
+  /** The run that just started; lets a new wake run be told apart from one
+   * whose finishing flow is still cleaning up. */
+  runId?: string
+}
+
+/** Event the host emits whenever the running background-worker list changes. */
+export const WORKERS_EVENT = 'anvil://workers'
+
+/** One in-flight background worker, as the host reports it. */
+export interface WorkerInfo {
+  id: string
+  sessionId: string
+  agent: string
+  task: string
+  model: string | null
+  status: 'running' | 'completed' | 'failed' | 'interrupted' | string
+  startedAt: string
+  elapsedMs: number
+}
+
+/** Payload of {@link WORKERS_EVENT}. */
+export interface WorkersPayload {
+  workers?: WorkerInfo[]
 }
 
 /** One incremental npm output line while a runtime is being installed. */

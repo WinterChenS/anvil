@@ -1,11 +1,17 @@
-import { cleanup, render, screen, within } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { afterEach, describe, expect, it } from 'vitest'
 import { LanguageProvider } from '../../../i18n/LanguageProvider'
 import type { LanguageEnvironment } from '../../../i18n/language'
 import type { RailSubAgent, SessionEvent } from '../../../chat/client'
 import { buildTurnParts, type LiveSubAgent } from '../../../chat/useChatSession'
-import { SubAgentButton, SubAgentDrawer, mergeSubAgents, subAgentFromLive } from '../SubAgents'
+import {
+  BackgroundWorkerButton,
+  SubAgentButton,
+  SubAgentDrawer,
+  mergeSubAgents,
+  subAgentFromLive,
+} from '../SubAgents'
 import { TurnPartsList } from '../ChatPage'
 
 afterEach(() => cleanup())
@@ -297,6 +303,40 @@ describe('sub-agent surfaces', () => {
     )
     expect(screen.getByText(/已完成/)).toBeInTheDocument()
     expect(screen.getByText('42 files under src')).toBeInTheDocument()
+  })
+})
+
+describe('background worker status', () => {
+  it('shows running workers above the composer and opens their task details', () => {
+    const workers = [
+      {
+        id: 'w-1',
+        sessionId: 'pi-1',
+        agent: 'worker',
+        task: 'implement the tabbed browser',
+        model: 'provider/model',
+        status: 'running',
+        startedAt: '2026-12-23T01:00:00Z',
+        elapsedMs: 65_000,
+      },
+    ]
+    render(wrap(<BackgroundWorkerButton workers={workers} />))
+    const trigger = screen.getByTestId('chat-worker-trigger')
+    expect(trigger).toHaveTextContent('后台任务 1 运行中')
+    expect(screen.queryByTestId('chat-worker-popover')).toBeNull()
+    fireEvent.click(trigger)
+    const popover = screen.getByTestId('chat-worker-popover')
+    expect(popover).toHaveTextContent('worker')
+    expect(popover).toHaveTextContent('implement the tabbed browser')
+    expect(popover).toHaveTextContent('provider/model')
+    expect(popover).toHaveTextContent('已运行 1m 5s')
+    fireEvent.click(within(popover).getByLabelText('关闭后台任务面板'))
+    expect(screen.queryByTestId('chat-worker-popover')).toBeNull()
+  })
+
+  it('renders nothing when no worker is running', () => {
+    const { container } = render(wrap(<BackgroundWorkerButton workers={[]} />))
+    expect(container).toBeEmptyDOMElement()
   })
 })
 

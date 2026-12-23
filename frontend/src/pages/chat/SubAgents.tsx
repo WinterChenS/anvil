@@ -10,8 +10,8 @@
 // * the child's own transcript lives in a floating panel on the right, shaped
 //   like the main conversation: task, reasoning, tool calls, answer.
 
-import { useEffect, useRef } from 'react'
-import type { RailSubAgent, RailSubAgentStep } from '../../chat/client'
+import { useEffect, useRef, useState } from 'react'
+import type { RailSubAgent, RailSubAgentStep, WorkerInfo } from '../../chat/client'
 import type { LiveSubAgent } from '../../chat/useChatSession'
 import { imageSrc } from '../../chat/image'
 import type { MessageKey } from '../../i18n/catalogue'
@@ -176,6 +176,80 @@ export function SubAgentButton({
         </span>
       ) : null}
     </button>
+  )
+}
+
+/** Background workers currently running: shown beside the sub-agent control. */
+export function BackgroundWorkerButton({ workers }: { workers: WorkerInfo[] }) {
+  const { t } = useI18n()
+  const [open, setOpen] = useState(false)
+  const running = workers.filter((worker) => worker.status === 'running')
+  if (running.length === 0) return null
+  const duration = (ms: number) => {
+    const seconds = Math.max(0, Math.floor(ms / 1000))
+    if (seconds < 60) return `${seconds}s`
+    const minutes = Math.floor(seconds / 60)
+    const rest = seconds % 60
+    if (minutes < 60) return `${minutes}m ${rest}s`
+    const hours = Math.floor(minutes / 60)
+    return `${hours}h ${minutes % 60}m`
+  }
+  return (
+    <div className="chat-subagent-slot chat-worker-slot">
+      <button
+        type="button"
+        className={`chat-subagent-trigger chat-worker-trigger${open ? ' is-open' : ''}`}
+        data-testid="chat-worker-trigger"
+        data-running={running.length}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        title={t('chat.worker.panel.title')}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <Icon name="layers" size={12} />
+        <span className="chat-subagent-trigger-name">
+          {t('chat.worker.buttonRunning', { count: running.length })}
+        </span>
+      </button>
+      {open ? (
+        <div
+          className="chat-subagent-popover chat-worker-popover"
+          data-testid="chat-worker-popover"
+          role="dialog"
+          aria-label={t('chat.worker.panel.title')}
+        >
+          <div className="chat-subagent-popover-head">
+            <Icon name="layers" size={12} />
+            <b>{t('chat.worker.panel.title')}</b>
+            <button
+              type="button"
+              className="chat-iconbtn"
+              aria-label={t('chat.worker.panel.close')}
+              onClick={() => setOpen(false)}
+            >
+              <Icon name="x" size={12} />
+            </button>
+          </div>
+          <ul className="chat-subagent-list">
+            {running.map((worker) => (
+              <li key={worker.id} className="chat-subagent-item chat-worker-item">
+                <span className="chat-subagent-dot is-live" data-status={worker.status} />
+                <span className="chat-subagent-item-copy">
+                  <span className="chat-subagent-item-name">
+                    {worker.agent || 'worker'}
+                    {worker.model ? <small>{worker.model}</small> : null}
+                  </span>
+                  <span className="chat-subagent-item-task">{worker.task}</span>
+                  <span className="chat-subagent-item-meta">
+                    {t('chat.worker.elapsed', { duration: duration(worker.elapsedMs) })}
+                  </span>
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+    </div>
   )
 }
 

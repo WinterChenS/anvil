@@ -45,6 +45,7 @@ import { PathActionMenu } from './PathActionMenu'
 import { SelectionMenu } from './SelectionMenu'
 import { browserPaneMode, previewOpensInBrowser } from './browserPane'
 import {
+  BackgroundWorkerButton,
   SubAgentButton,
   SubAgentDrawer,
   SubAgentList,
@@ -75,6 +76,7 @@ import {
   type SessionEvent,
   type SessionMessage,
   setSessionModel,
+  workerOverview,
   type BrowserTabInfo,
   type ThinkingLevel,
   type UiAnswer,
@@ -86,6 +88,9 @@ import {
   listenHost,
   type BrowserShowPayload,
   type BrowserTabsState,
+  WORKERS_EVENT,
+  type WorkersPayload,
+  type WorkerInfo,
 } from '../../host/tauri'
 import {
   bottomOffset,
@@ -1575,6 +1580,7 @@ export default function ChatPage() {
   const [subAgentOpen, setSubAgentOpen] = useState(false)
   const [subAgentActive, setSubAgentActive] = useState<string | null>(null)
   const [archivedAgents, setArchivedAgents] = useState<string[]>([])
+  const [workers, setWorkers] = useState<WorkerInfo[]>([])
   // Messages written while a turn is streaming. They live in the history
   // provider keyed by conversation, so switching conversations, leaving the
   // page and coming back keeps them; sample mode keeps a local copy.
@@ -2578,6 +2584,52 @@ export default function ChatPage() {
     }
   }, [currentId])
 
+  // Background workers outlive the turn that started them; read the host's
+  // running snapshot and follow its change events so they show above the
+  // composer while they run.
+  useEffect(() => {
+    if (sample || !currentId) {
+      setWorkers([])
+      return
+    }
+    let disposed = false
+    let unlisten: (() => void) | null = null
+    const apply = (rows: unknown) => {
+      if (!Array.isArray(rows)) return
+      setWorkers(
+        rows.filter(
+          (worker): worker is WorkerInfo =>
+            Boolean(worker) &&
+            typeof worker === 'object' &&
+            typeof (worker as WorkerInfo).id === 'string' &&
+            (worker as WorkerInfo).sessionId === currentId,
+        ),
+      )
+    }
+    const refresh = () => {
+      void workerOverview(currentId)
+        .then((rows) => {
+          if (!disposed) apply(rows)
+        })
+        .catch(() => undefined)
+    }
+    void listenHost<WorkersPayload>(WORKERS_EVENT, (payload) => {
+      if (!disposed) apply(payload?.workers)
+    })
+      .then((cleanup) => {
+        if (disposed) cleanup()
+        else unlisten = cleanup
+      })
+      .catch(() => undefined)
+    refresh()
+    const timer = window.setInterval(refresh, 1500)
+    return () => {
+      disposed = true
+      unlisten?.()
+      window.clearInterval(timer)
+    }
+  }, [sample, currentId])
+
   const archiveSubAgent = (id: string) => {
     setArchivedAgents((previous) => {
       const next = previous.includes(id) ? previous : [...previous, id]
@@ -3331,22 +3383,25 @@ export default function ChatPage() {
             runtimeId={live.current?.session.runtimeId ?? live.model?.runtimeId ?? ''}
             projectAside={
               sample ? undefined : (
-                <div className="chat-subagent-slot">
-                  <SubAgentButton
-                    agents={visibleAgents}
-                    open={subAgentOpen}
-                    onToggle={() => setSubAgentOpen((open) => !open)}
-                  />
-                  {subAgentOpen ? (
-                    <SubAgentList
+                <>
+                  <div className="chat-subagent-slot">
+                    <SubAgentButton
                       agents={visibleAgents}
-                      activeId={subAgentActive}
-                      onOpen={openSubAgent}
-                      onArchive={archiveSubAgent}
-                      onClose={() => setSubAgentOpen(false)}
+                      open={subAgentOpen}
+                      onToggle={() => setSubAgentOpen((open) => !open)}
                     />
-                  ) : null}
-                </div>
+                    {subAgentOpen ? (
+                      <SubAgentList
+                        agents={visibleAgents}
+                        activeId={subAgentActive}
+                        onOpen={openSubAgent}
+                        onArchive={archiveSubAgent}
+                        onClose={() => setSubAgentOpen(false)}
+                      />
+                    ) : null}
+                  </div>
+                  <BackgroundWorkerButton workers={workers} />
+                </>
               )
             }
             queueAside={

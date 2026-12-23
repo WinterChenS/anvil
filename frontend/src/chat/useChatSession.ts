@@ -1070,6 +1070,15 @@ export function useChatSession({
    */
   const eventCursor = useRef(0)
   /**
+   * The run id the current live flow is following. A wake run can start in the
+   * tiny window after one flow ends host-side but before its promise cleanup
+   * finishes; comparing ids lets the new announcement defer to that cleanup
+   * instead of being mistaken for the old run's own announcement.
+   */
+  const activeRunId = useRef<string | null>(null)
+  /** One attach loop per conversation; duplicate announcements are no-ops. */
+  const attaching = useRef(new Map<string, number>())
+  /**
    * The conversations whose live run this page is already reading, counted.
    *
    * A page has exactly one reader per live turn. `send` claims the session
@@ -1390,6 +1399,10 @@ export function useChatSession({
       // new conversation and its terminal `setCurrent` pulls the view back.
       const mine = viewEpoch.current
       const ownsView = () => mounted.current && viewEpoch.current === mine
+      if ((attaching.current.get(sessionId) ?? 0) > 0) return
+      attaching.current.set(sessionId, 1)
+      activeRunId.current = run.id
+      try {
       // Read the ledger once. The cursor starts at its end so history is not
       // replayed by the poll, and this run's own events are kept to rebuild the
       // half-finished turn. The same read tells us whether the run ended while
@@ -1499,14 +1512,33 @@ export function useChatSession({
         // Cache the finished ledger even if the reader is elsewhere, so a
         // later switch shows the answer immediately rather than a stale copy.
         writeDetail(sessionId, detail)
-        timelines.current.delete(sessionId)
-        if (visibleSession.current === sessionId) setTurnEvents([])
-        if (ownsView()) {
-          // Same batch as `send`: the ledger with its assistant message and the
-          // end of streaming must land together, never two frames apart.
-          setRunningSession(null)
-          setTurnStartedAt(null)
-          setTurnFailure(failure)
+        const nextRunning = detail.runs.find((item) => item.status === 'running')
+        if (nextRunning) {
+          // Another run (a worker wake or a scheduled fire) started before
+          // this flow finished cleaning up. Hand over to it instead of
+          // clearing `running` and leaving the page looking idle while the
+          // host is busy — the next send would be rejected.
+          timelines.current.delete(sessionId)
+          if (visibleSession.current === sessionId) setTurnEvents([])
+          if (ownsView()) {
+            activeRunId.current = nextRunning.id
+            setRunningSession(sessionId)
+            setTurnStartedAt(startedAtFrom(nextRunning) ?? Date.now())
+            setTurnFailure(null)
+            window.setTimeout(() => {
+              if (ownsView()) void attach(sessionId, nextRunning, detail.runs)
+            }, 0)
+          }
+        } else {
+          timelines.current.delete(sessionId)
+          if (visibleSession.current === sessionId) setTurnEvents([])
+          if (ownsView()) {
+            // Same batch as `send`: the ledger with its assistant message and the
+            // end of streaming must land together, never two frames apart.
+            setRunningSession(null)
+            setTurnStartedAt(null)
+            setTurnFailure(failure)
+          }
         }
       } catch {
         // Keep the streamed view; the next open re-reads it.
@@ -1520,6 +1552,9 @@ export function useChatSession({
       if (ownsView()) {
         await refreshRail(sessionId)
         void refreshContext(sessionId)
+      }
+      } finally {
+        attaching.current.delete(sessionId)
       }
     },
     [reloadSessions, refreshRail, refreshContext, writeDetail, appendTimeline, claimRun, releaseRun],
@@ -1536,6 +1571,7 @@ export function useChatSession({
       // says this conversation really is still generating.
       const mine = ++viewEpoch.current
       setEpoch(mine)
+      activeRunId.current = null
       setRunningSession(null)
       const ownsView = () => mounted.current && viewEpoch.current === mine
       // Paint this conversation immediately from its cache — synchronous, no
@@ -1597,6 +1633,7 @@ export function useChatSession({
     let unlisten: (() => void) | null = null
     void listenHost<RunStartedPayload>(RUN_STARTED_EVENT, (payload) => {
       const id = typeof payload?.sessionId === 'string' ? payload.sessionId : ''
+      const runId = typeof payload?.runId === 'string' ? payload.runId : ''
       // Only the conversation on screen follows: another one keeps its events
       // in the ledger and picks them up when the reader opens it.
       if (id === '' || id !== visibleSession.current) return
@@ -1606,8 +1643,18 @@ export function useChatSession({
       // `runningSession`; the state check below is only the late-arrival guard.
       // Membership, not equality: another conversation's reader holds its own
       // claim at the same time.
-      if (following.current.has(id)) return
-      if (runningSession === id) return
+      if (following.current.has(id) || runningSession === id) {
+        // The first announcement while a fresh send is in flight is that
+        // send's own run; remember it so a later run's announcement is not
+        // mistaken for it. If the id differs, the new run started before the
+        // old flow finished cleanup: that flow's post-finish ledger read will
+        // adopt it instead of racing a second reader here.
+        if (runId && activeRunId.current === null && following.current.has(id)) {
+          activeRunId.current = runId
+        }
+        return
+      }
+      if (runId) activeRunId.current = runId
       void (async () => {
         try {
           const detail = await loadSession(id)
@@ -1648,6 +1695,7 @@ export function useChatSession({
     setError(null)
     setTurnFailure(null)
     setTurnStartedAt(null)
+    activeRunId.current = null
     eventCursor.current = 0
   }, [])
 
@@ -1748,6 +1796,7 @@ export function useChatSession({
         // announces every run from inside the command, so this ref — not the
         // state above — is what tells the announcement this page is already
         // reading the run.
+        activeRunId.current = null
         claimRun(sessionId)
       }
 
@@ -1778,6 +1827,8 @@ export function useChatSession({
               if (ownsView()) eventCursor.current = Math.max(eventCursor.current, since)
               const fresh = events.filter((event) => !event.runId || !stale.has(event.runId))
               if (fresh.length > 0 && ownsView()) {
+                const runId = fresh.find((event) => event.runId)?.runId
+                if (runId) activeRunId.current = runId
                 // The turn's parts and approval cards come from the same
                 // stream; keeping the batch lets the page render them without
                 // a second read and without re-deriving text.
@@ -1902,28 +1953,45 @@ export function useChatSession({
         const detail = await loadSession(sessionId)
         // Keep the cache current even while another conversation is on screen.
         writeDetail(sessionId, detail)
-        // The streamed rows are now in the ledger as one message. Drop them so
-        // a later switch does not draw the answer twice — except after a stop,
-        // where the partial answer is exactly what the reader wants kept.
-        if (!stopped) {
+        const nextRunning = detail.runs.find((item) => item.status === 'running')
+        if (nextRunning) {
+          // A worker wake or a scheduled fire claimed the session before this
+          // send finished its cleanup. Keep the running state and adopt the
+          // new run from the ledger; clearing it here would let the reader
+          // type into a busy session and get rejected.
           timelines.current.delete(sessionId)
           if (visibleSession.current === sessionId) setTurnEvents([])
-        }
-        if (ownsView()) {
-          // Land the finished ledger and the end of the streaming state in the
-          // same batch. Clearing the live turn only after the IPC reads below
-          // left a frame where both the stored answer and the streaming bubble
-          // were visible — the same run drawn twice.
-          setRunningSession(null)
-          setTurnStartedAt(null)
-          setTurnFailure(outcome)
-          void latestSessionSeq(sessionId)
-            .then((latest) => {
-              if (ownsView() && typeof latest === 'number' && Number.isFinite(latest)) {
-                eventCursor.current = Math.max(eventCursor.current, latest)
-              }
-            })
-            .catch(() => undefined)
+          if (ownsView()) {
+            activeRunId.current = nextRunning.id
+            setRunningSession(sessionId)
+            setTurnStartedAt(startedAtFrom(nextRunning) ?? Date.now())
+            setTurnFailure(null)
+            void attach(sessionId, nextRunning, detail.runs)
+          }
+        } else {
+          // The streamed rows are now in the ledger as one message. Drop them so
+          // a later switch does not draw the answer twice — except after a stop,
+          // where the partial answer is exactly what the reader wants kept.
+          if (!stopped) {
+            timelines.current.delete(sessionId)
+            if (visibleSession.current === sessionId) setTurnEvents([])
+          }
+          if (ownsView()) {
+            // Land the finished ledger and the end of the streaming state in the
+            // same batch. Clearing the live turn only after the IPC reads below
+            // left a frame where both the stored answer and the streaming bubble
+            // were visible — the same run drawn twice.
+            setRunningSession(null)
+            setTurnStartedAt(null)
+            setTurnFailure(outcome)
+            void latestSessionSeq(sessionId)
+              .then((latest) => {
+                if (ownsView() && typeof latest === 'number' && Number.isFinite(latest)) {
+                  eventCursor.current = Math.max(eventCursor.current, latest)
+                }
+              })
+              .catch(() => undefined)
+          }
         }
       } catch {
         // Keep the optimistic view; the next refresh will retry.
@@ -1952,6 +2020,7 @@ export function useChatSession({
       appendTimeline,
       claimRun,
       releaseRun,
+      attach,
     ],
   )
 
