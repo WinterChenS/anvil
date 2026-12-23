@@ -110,6 +110,20 @@ describe('FilePathLink', () => {
     expect(screen.queryByTestId('chat-file-menu')).toBeNull()
   })
 
+  it('keeps the file menu from bubbling into the transcript selection menu', () => {
+    const parentMenu = vi.fn()
+    render(
+      <LanguageProvider environment={environment}>
+        <div onContextMenu={parentMenu}>
+          <FilePathLink path={NOTES} />
+        </div>
+      </LanguageProvider>,
+    )
+    fireEvent.contextMenu(screen.getByTestId('chat-file-link'))
+    expect(screen.getByTestId('chat-file-menu')).toBeInTheDocument()
+    expect(parentMenu).not.toHaveBeenCalled()
+  })
+
   it('opens the same menu on a plain click instead of opening the file', async () => {
     renderChip()
     const chip = screen.getByTestId('chat-file-link')

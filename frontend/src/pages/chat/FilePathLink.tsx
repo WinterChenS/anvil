@@ -38,7 +38,10 @@ export function FilePathLink({
         title={path}
         onClick={(event) => openMenu(event)}
         onContextMenu={(event) => {
+          // The file menu is the only menu here: bubbling would let the
+          // transcript's text-selection menu open underneath it.
           event.preventDefault()
+          event.stopPropagation()
           openMenu(event)
         }}
       >

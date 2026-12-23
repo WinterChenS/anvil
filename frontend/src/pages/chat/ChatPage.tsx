@@ -1509,6 +1509,17 @@ export default function ChatPage() {
   const openPathLink = (path: string) => openPreview(path, 'path')
 
   const onThreadContextMenu = (event: React.MouseEvent<HTMLDivElement>) => {
+    const target = event.target as Element | null
+    // File chips own the right click; a stale selection elsewhere in the
+    // bubble must not stack the text menu on top of the file menu.
+    if (
+      target?.closest?.(
+        '[data-testid="chat-file-link"], [data-testid="chat-message-file"]',
+      )
+    ) {
+      setSelectionMenu(null)
+      return
+    }
     const selection = window.getSelection()
     const text = selection?.toString() ?? ''
     const anchor = selection?.anchorNode
@@ -3596,6 +3607,7 @@ function ArtifactFileChip({
         onClick={onPreview}
         onContextMenu={(event) => {
           event.preventDefault()
+          event.stopPropagation()
           setAt({ x: event.clientX, y: event.clientY })
         }}
       >

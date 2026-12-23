@@ -2755,7 +2755,18 @@ describe('chat rail', () => {
 
     const chip = await screen.findByTestId('chat-message-file')
     expect(chip).toHaveTextContent('out/report.md')
+    // Even when text elsewhere in the answer is selected, a right click on the
+    // file chip must open only the file menu — never both menus layered.
+    const bubble = document.querySelector('.chat-bubble') as HTMLElement | null
+    if (bubble?.firstChild) {
+      const range = document.createRange()
+      range.selectNodeContents(bubble)
+      const selection = window.getSelection()
+      selection?.removeAllRanges()
+      selection?.addRange(range)
+    }
     fireEvent.contextMenu(chip)
+    expect(screen.queryByTestId('chat-selection-menu')).toBeNull()
     const menu = await screen.findByTestId('chat-file-menu')
     expect(within(menu).getAllByRole('menuitem')).toHaveLength(4)
     await userEvent.click(within(menu).getByTestId('chat-file-menu-reveal'))
