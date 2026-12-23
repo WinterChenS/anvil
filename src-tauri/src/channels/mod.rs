@@ -3,4 +3,8 @@
 pub mod bridge;
 pub mod dingtalk;
 pub mod engine;
+pub mod runtime;
 pub mod split;
+
+/// Event emitted when channel runtime status changes.
+pub const CHANNELS_EVENT: &str = "anvil://channels";

@@ -510,6 +510,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             // Background workers: the queue the `background_worker` tool writes
             // to, the children this host owns, and the wake-up when they finish.
             crate::workers::start(app.handle().clone());
+            // Channel supervisors run after the window and worker plumbing are
+            // ready; startup status flips are emitted for the UI to pick up.
+            crate::channels::runtime::start(app.handle().clone());
             Ok(())
         })
         .build(context)?
@@ -530,6 +533,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 // Workers are children of this process, not of pi: nothing else
                 // would stop them once the window is gone.
                 crate::workers::shutdown();
+                // Channel Stream connections live on their own threads; stop
+                // and join them before the process exits.
+                crate::channels::runtime::shutdown();
                 // Quitting used to abort on macOS with
                 // "Anvil quit unexpectedly". The crash report
                 // (~/Library/Logs/DiagnosticReports/anvil-*.ips) is SIGABRT on
