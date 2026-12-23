@@ -32,10 +32,10 @@ function installTauriMock() {
     invoke: async (command: string, args?: Record<string, unknown>) => {
       calls.push({ command, args })
       if (command === 'get_preferences') {
-        return { theme: 'dark', systemDark: true, resolved: 'dark', language: 'en-US' }
+        return { theme: 'dark', systemDark: true, resolved: 'dark', language: 'en-US', closeToBackground: true }
       }
       if (command === 'set_preferences') {
-        return { theme: 'light', systemDark: true, resolved: 'light', language: 'en-US' }
+        return { theme: 'light', systemDark: true, resolved: 'light', language: 'en-US', closeToBackground: false }
       }
       if (command === 'plugin:event|listen') return 1
       return null
@@ -116,6 +116,7 @@ describe('Tauri host bridge', () => {
       systemDark: true,
       resolved: 'dark',
       language: 'en-US',
+      closeToBackground: true,
     })
     await setHostPreferences({ theme: 'light' })
     expect(mock.calls).toEqual([

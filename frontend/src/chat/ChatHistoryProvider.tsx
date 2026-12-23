@@ -34,7 +34,12 @@ import {
   type SessionSummary,
 } from './client'
 import { EMPTY_QUEUE, loadQueueMap, saveQueueMap, type QueuedTurn, type QueueMap } from './queue'
-import { isTauriHost } from '../host/tauri'
+import {
+  isTauriHost,
+  listenHost,
+  TRAY_NEW_SESSION_EVENT,
+  TRAY_OPEN_SETTINGS_EVENT,
+} from '../host/tauri'
 import { useI18n } from '../i18n/LanguageProvider'
 import { useChatSample } from '../pages/chat/sampleData'
 
@@ -448,6 +453,37 @@ export function ChatHistoryProvider({ children }: { children: ReactNode }) {
     },
     [navigate, setActive],
   )
+
+  // Tray / menu-bar actions: the host hides the window instead of quitting, so
+  // these events are the native controls' way back into the page.
+  useEffect(() => {
+    if (!isTauriHost()) return
+    let disposed = false
+    const stops: Array<() => void> = []
+    const on = (event: string, handler: () => void) => {
+      void listenHost(event, handler)
+        .then((stop) => {
+          if (disposed) stop()
+          else stops.push(stop)
+        })
+        .catch(() => {
+          // Hosts without an event bridge still work through the sidebar.
+        })
+    }
+    on(TRAY_NEW_SESSION_EVENT, () => {
+      if (sample) return
+      startNew()
+      navigate('/chat')
+    })
+    on(TRAY_OPEN_SETTINGS_EVENT, () => {
+      if (sample) return
+      navigate('/settings#general')
+    })
+    return () => {
+      disposed = true
+      for (const stop of stops) stop()
+    }
+  }, [navigate, sample, startNew])
 
   /**
    * Run one row action and say what happened.

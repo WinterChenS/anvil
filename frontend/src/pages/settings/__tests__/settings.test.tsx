@@ -109,6 +109,17 @@ describe('settings sections', () => {
     expect(window.localStorage.getItem('anvil.chat.showUsage')).toBe('0')
   })
 
+  it('lets the reader choose whether closing the window stays in the background', async () => {
+    const user = userEvent.setup()
+    renderAt('/settings')
+    const toggle = screen.getByTestId('settings-close-to-background')
+    expect(toggle).toHaveAttribute('aria-checked', 'true')
+    await user.click(toggle)
+    expect(toggle).toHaveAttribute('aria-checked', 'false')
+    await user.click(toggle)
+    expect(toggle).toHaveAttribute('aria-checked', 'true')
+  })
+
   it('switches the theme from the pane and stays where the reader is', async () => {
     const user = userEvent.setup()
     renderAt('/settings')

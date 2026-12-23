@@ -1,9 +1,9 @@
 //! Persisted host preferences at `<dataDir>/preferences.json`.
 //!
 //! Format, defaults, normalization and logging match the Go host
-//! (`cmd/anvil/theme.go`): `{"theme", "language"}`, 2-space indent, trailing
-//! newline, `tmp` + rename replacement, defaults `system`/`zh-CN`, unknown
-//! values normalized and logged.
+//! (`cmd/anvil/theme.go`): `{"theme", "language", "closeToBackground"}`,
+//! 2-space indent, trailing newline, `tmp` + rename replacement, defaults
+//! `system`/`zh-CN`/resident true, unknown values normalized and logged.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -26,7 +26,13 @@ pub const LANGUAGE_ZH_CN: &str = "zh-CN";
 /// English.
 pub const LANGUAGE_EN_US: &str = "en-US";
 
-/// Persisted theme mode and language.
+/// Whether closing the last window keeps the host (and its workers) resident.
+#[must_use]
+pub fn default_close_to_background() -> bool {
+    true
+}
+
+/// Persisted theme mode, language and close-to-background behaviour.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preferences {
     /// Theme mode: `system`, `light` or `dark`.
@@ -35,6 +41,10 @@ pub struct Preferences {
     /// Language: `zh-CN` or `en-US`.
     #[serde(default)]
     pub language: String,
+    /// Closing the window hides it and keeps the service running. Old files
+    /// without the field are resident by default.
+    #[serde(default = "default_close_to_background", rename = "closeToBackground")]
+    pub close_to_background: bool,
 }
 
 impl Default for Preferences {
@@ -42,6 +52,7 @@ impl Default for Preferences {
         Self {
             theme: THEME_SYSTEM.to_string(),
             language: LANGUAGE_ZH_CN.to_string(),
+            close_to_background: default_close_to_background(),
         }
     }
 }
@@ -197,6 +208,21 @@ impl PreferenceStore {
         self.write(&snapshot)
             .map_err(|error| format!("write {}: {error}", self.path.display()))?;
         log.info(&format!("i18n-options: language={language}"));
+        Ok(snapshot)
+    }
+
+    /// Validates and persists whether closing the window stays resident.
+    pub fn set_close_to_background(&self, value: bool) -> Result<Preferences, String> {
+        let snapshot = {
+            let mut guard = self
+                .preferences
+                .lock()
+                .map_err(|_| "preference state is poisoned".to_string())?;
+            guard.close_to_background = value;
+            guard.clone()
+        };
+        self.write(&snapshot)
+            .map_err(|error| format!("write {}: {error}", self.path.display()))?;
         Ok(snapshot)
     }
 

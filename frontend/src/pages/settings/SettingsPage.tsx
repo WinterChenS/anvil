@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react'
+import { getHostPreferences, isTauriHost, setHostPreferences } from '../../host/tauri'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { useI18n } from '../../i18n/LanguageProvider'
 import type { MessageKey } from '../../i18n/catalogue'
@@ -151,7 +152,7 @@ export default function SettingsPage() {
                 onLanguage={setLanguage}
                 onNotice={announce}
               />
-              <BehaviourCard />
+              <BehaviourCard sample={sample} onNotice={announce} />
               <ThemeSettings />
               <NotificationsCard sample={sample} onNotice={announce} />
             </>
@@ -170,12 +171,55 @@ export default function SettingsPage() {
 
 /** Real UI preferences. These are not sample-only switches: both change the
  *  running app, so they stay enabled outside the prototype fixture mode. */
-function BehaviourCard() {
+function BehaviourCard({
+  sample,
+  onNotice,
+}: {
+  sample: boolean
+  onNotice: (message: string, kind?: NoticeKind) => void
+}) {
   const { t } = useI18n()
   const [showTimeline, setShowTimeline] = useBoolPreference(PREF_SHOW_TIMELINE, false)
   const [showUsage, setShowUsage] = useBoolPreference(PREF_SHOW_USAGE, true)
   const [autoSync, setAutoSync] = useBoolPreference(PREF_AUTO_SYNC, true)
   const [sendShortcut, setSendShortcut] = useSendShortcut()
+  const [closeToBackground, setCloseToBackground] = useState(true)
+  useEffect(() => {
+    if (sample || !isTauriHost()) return
+    let active = true
+    void getHostPreferences()
+      .then((preferences) => {
+        if (active) setCloseToBackground(preferences.closeToBackground !== false)
+      })
+      .catch(() => {
+        // Keep the default resident behaviour when the host cannot answer.
+      })
+    return () => {
+      active = false
+    }
+  }, [sample])
+  const toggleCloseToBackground = () => {
+    const next = !closeToBackground
+    setCloseToBackground(next)
+    if (!isTauriHost()) {
+      if (sample) onNotice(t('settings.notice.toggle'))
+      return
+    }
+    void setHostPreferences({ closeToBackground: next })
+      .then((preferences) => {
+        setCloseToBackground(preferences.closeToBackground !== false)
+        onNotice(
+          t(preferences.closeToBackground !== false
+            ? 'settings.behaviour.closeToBackgroundOn'
+            : 'settings.behaviour.closeToBackgroundOff'),
+          'ok',
+        )
+      })
+      .catch((cause: unknown) => {
+        setCloseToBackground(!next)
+        onNotice(describeSessionError(cause), 'error')
+      })
+  }
   return (
     <Card title={t('settings.behaviour.title')} sub={t('settings.behaviour.sub')} testId="settings-behaviour">
       <div className="st-rows">
@@ -218,13 +262,37 @@ function BehaviourCard() {
             onChange={() => setAutoSync(!autoSync)}
           />
         </SettingRow>
+        <SettingRow
+          title={t('settings.behaviour.closeToBackground')}
+          sub={t('settings.behaviour.closeToBackgroundSub')}
+        >
+          <PrefSwitch
+            checked={closeToBackground}
+            label={t('settings.behaviour.closeToBackground')}
+            testId="settings-close-to-background"
+            disabled={sample}
+            onChange={toggleCloseToBackground}
+          />
+        </SettingRow>
       </div>
     </Card>
   )
 }
 
 /** Controlled switch: unlike the sample-only Switch above it has no local state. */
-function PrefSwitch({ checked, label, testId, onChange }: { checked: boolean; label: string; testId: string; onChange: () => void }) {
+function PrefSwitch({
+  checked,
+  label,
+  testId,
+  disabled,
+  onChange,
+}: {
+  checked: boolean
+  label: string
+  testId: string
+  disabled?: boolean
+  onChange: () => void
+}) {
   return (
     <button
       type="button"
@@ -233,6 +301,7 @@ function PrefSwitch({ checked, label, testId, onChange }: { checked: boolean; la
       aria-checked={checked}
       aria-label={label}
       data-testid={testId}
+      disabled={disabled}
       onClick={onChange}
     >
       <span />

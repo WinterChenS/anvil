@@ -34,6 +34,9 @@ pub struct PreferencesResponse {
     pub resolved: String,
     /// Language (`zh-CN`, `en-US`).
     pub language: String,
+    /// Whether closing the window keeps the host resident in the background.
+    #[serde(rename = "closeToBackground")]
+    pub close_to_background: bool,
 }
 
 /// Payload of the `anvil://system-theme` event.
@@ -142,6 +145,7 @@ impl HostState {
             theme: preferences.theme,
             system_dark,
             language: preferences.language,
+            close_to_background: preferences.close_to_background,
         }
     }
 
@@ -170,9 +174,10 @@ impl HostState {
         &self,
         theme: Option<&str>,
         language: Option<&str>,
+        close_to_background: Option<bool>,
     ) -> Result<PreferencesResponse, String> {
-        if theme.is_none() && language.is_none() {
-            return Err("theme or language is required".to_string());
+        if theme.is_none() && language.is_none() && close_to_background.is_none() {
+            return Err("theme, language or closeToBackground is required".to_string());
         }
         if let Some(theme) = theme {
             match self.config.preferences.set_theme(theme) {
@@ -205,7 +210,24 @@ impl HostState {
                 .info(&format!("i18n-options: reject {language:?}: {error}"));
             return Err(error);
         }
+        if let Some(close) = close_to_background {
+            if let Err(error) = self.config.preferences.set_close_to_background(close) {
+                self.config
+                    .log
+                    .info(&format!("window-options: reject closeToBackground={close}: {error}"));
+                return Err(error);
+            }
+            self.config.log.info(&format!(
+                "window-options: closeToBackground={close} (user selected)"
+            ));
+        }
         self.sync_background();
+        let language = self.config.preferences.snapshot().language;
+        if let Ok(guard) = self.window.lock()
+            && let Some(window) = guard.as_ref()
+        {
+            crate::tray::refresh_language(window.app_handle(), &language);
+        }
         Ok(self.snapshot())
     }
 

@@ -230,6 +230,7 @@ fn preferences_default_to_system_and_zh_cn_when_the_file_is_missing() {
         Preferences {
             theme: THEME_SYSTEM.to_string(),
             language: LANGUAGE_ZH_CN.to_string(),
+            close_to_background: true,
         }
     );
     assert!(!read_log(log.path()).contains("theme-options:"));
@@ -243,6 +244,7 @@ fn preferences_fall_back_and_log_on_invalid_json() {
     let store = PreferenceStore::load(dir.path(), &log);
     assert_eq!(store.snapshot().theme, THEME_SYSTEM);
     assert_eq!(store.snapshot().language, LANGUAGE_ZH_CN);
+    assert!(store.snapshot().close_to_background);
     assert!(read_log(log.path()).contains("theme-options: invalid preferences file"));
 }
 
@@ -289,7 +291,7 @@ fn preferences_write_is_two_space_json_with_trailing_newline_and_atomic_replace(
     let body = fs::read_to_string(&path).expect("read preferences");
     assert_eq!(
         body,
-        "{\n  \"theme\": \"dark\",\n  \"language\": \"zh-CN\"\n}\n"
+        "{\n  \"theme\": \"dark\",\n  \"language\": \"zh-CN\",\n  \"closeToBackground\": true\n}\n"
     );
     assert!(
         !path.with_extension("json.tmp").exists(),
@@ -301,13 +303,19 @@ fn preferences_write_is_two_space_json_with_trailing_newline_and_atomic_replace(
     let body = fs::read_to_string(&path).expect("read preferences");
     assert_eq!(
         body,
-        "{\n  \"theme\": \"dark\",\n  \"language\": \"en-US\"\n}\n"
+        "{\n  \"theme\": \"dark\",\n  \"language\": \"en-US\",\n  \"closeToBackground\": true\n}\n"
     );
     assert!(read_log(log.path()).contains("i18n-options: language=en-US"));
     assert_eq!(
         preferences_json(&store.snapshot()),
-        "{\n  \"theme\": \"dark\",\n  \"language\": \"en-US\"\n}\n"
+        "{\n  \"theme\": \"dark\",\n  \"language\": \"en-US\",\n  \"closeToBackground\": true\n}\n"
     );
+    store
+        .set_close_to_background(false)
+        .expect("set close to background");
+    assert!(!store.snapshot().close_to_background);
+    let body = fs::read_to_string(&path).expect("read preferences");
+    assert!(body.contains("\"closeToBackground\": false"), "{body}");
 }
 
 #[test]
@@ -410,6 +418,7 @@ fn initialization_script_contains_the_persisted_state() {
         &Preferences {
             theme: THEME_DARK.to_string(),
             language: LANGUAGE_EN_US.to_string(),
+            close_to_background: true,
         },
         true,
     );
@@ -432,6 +441,7 @@ fn render_index_injects_before_head_and_sets_the_language() {
         &Preferences {
             theme: THEME_SYSTEM.to_string(),
             language: LANGUAGE_EN_US.to_string(),
+            close_to_background: true,
         },
         false,
     );
@@ -737,6 +747,7 @@ fn asset_provider_serves_the_frontend_and_rewrites_index() {
         &Preferences {
             theme: THEME_DARK.to_string(),
             language: LANGUAGE_EN_US.to_string(),
+            close_to_background: true,
         },
         true,
     ));

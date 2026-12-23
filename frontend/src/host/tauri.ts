@@ -21,6 +21,8 @@ export interface HostPreferences {
   systemDark: boolean
   resolved: string
   language: string
+  /** Closing the window hides the app instead of ending the host. */
+  closeToBackground: boolean
 }
 
 /** Event the host emits when the Windows app theme flips. */
@@ -101,6 +103,11 @@ export interface BrowserShowPayload {
   tabId?: string
 }
 
+/** Event telling the page to start a new conversation from the tray menu. */
+export const TRAY_NEW_SESSION_EVENT = 'anvil://tray-new-session'
+/** Event telling the page to open settings from the tray menu. */
+export const TRAY_OPEN_SETTINGS_EVENT = 'anvil://tray-open-settings'
+
 /** Event payload of {@link SYSTEM_THEME_EVENT}. */
 export interface SystemThemePayload {
   systemDark: boolean
@@ -167,6 +174,7 @@ export function getHostPreferences(): Promise<HostPreferences> {
 export function setHostPreferences(patch: {
   theme?: string
   language?: string
+  closeToBackground?: boolean
 }): Promise<HostPreferences> {
   return invokeHost<HostPreferences>('set_preferences', patch)
 }

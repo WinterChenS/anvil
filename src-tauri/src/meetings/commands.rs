@@ -255,8 +255,9 @@ pub fn meeting_playback(
 /// Answer the "a recording is running" prompt the host raised on close.
 ///
 /// `continue` leaves everything as it is; `stop` seals the recording and then
-/// closes the window. The window is closed here rather than by the page so the
-/// close cannot race the seal.
+/// exits the app. Exit is requested here rather than by the page so the stop
+/// cannot race the seal — and it must bypass close-to-background: this button
+/// is the explicit "stop and quit", not the window hide.
 #[tauri::command]
 pub fn meeting_exit_choice(
     app: tauri::AppHandle,
@@ -271,9 +272,7 @@ pub fn meeting_exit_choice(
                     .stop_for_exit(&recording_id)
                     .map_err(WireError::from)?;
             }
-            if let Some(window) = tauri::Manager::get_webview_window(&app, "main") {
-                let _ = window.close();
-            }
+            app.exit(0);
             Ok(())
         }
         other => Err(WireError::new(

@@ -22,8 +22,9 @@ pub fn set_preferences(
     state: State<'_, HostState>,
     theme: Option<String>,
     language: Option<String>,
+    close_to_background: Option<bool>,
 ) -> Result<PreferencesResponse, String> {
-    state.set_preferences(theme.as_deref(), language.as_deref())
+    state.set_preferences(theme.as_deref(), language.as_deref(), close_to_background)
 }
 
 /// `POST /__anvil/log` equivalent (theme/i18n/layout probe lines).

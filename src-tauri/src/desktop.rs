@@ -370,6 +370,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             // page state: a supervisor keeps it whether or not a window is open.
             crate::meetings::notes::spawn(app.handle().clone());
             create_main_window(app)?;
+            let tray_language = app
+                .state::<HostState>()
+                .config
+                .preferences
+                .snapshot()
+                .language;
+            if let Err(error) = crate::tray::setup(app, &tray_language) {
+                app.state::<HostState>()
+                    .config
+                    .log
+                    .info(&format!("tray: unavailable: {error}"));
+            }
             start_bundled_runtime(app);
             // A provider sign-in waits on a browser, not on the window. Closing
             // the window must not leave its Node process (and a session with no
@@ -381,26 +393,45 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     // click that closes the window. Ask the page first: closing
                     // would otherwise end a capture the user is relying on with
                     // nothing but a truncated file to show for it.
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = event
-                        && let Some((recording_id, state)) = handle
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        if let Some((recording_id, state)) = handle
                             .state::<crate::meetings::service::MeetingService>()
                             .active_recording()
-                    {
-                        api.prevent_close();
-                        let _ = handle.emit_to(
-                            "main",
-                            crate::meetings::service::EXIT_EVENT,
-                            serde_json::json!({
-                                "recordingId": recording_id,
-                                "state": state,
-                            }),
-                        );
+                        {
+                            api.prevent_close();
+                            let _ = handle.emit_to(
+                                "main",
+                                crate::meetings::service::EXIT_EVENT,
+                                serde_json::json!({
+                                    "recordingId": recording_id,
+                                    "state": state,
+                                }),
+                            );
+                            return;
+                        }
+                        // Closing the window can keep the host resident: the
+                        // schedules, workers and any background browser bridge
+                        // stay alive while the tray / Dock icon is the way back.
+                        let background = handle
+                            .state::<HostState>()
+                            .config
+                            .preferences
+                            .snapshot()
+                            .close_to_background;
+                        if background {
+                            api.prevent_close();
+                            crate::tray::hide_main_window(&handle);
+                            handle
+                                .state::<HostState>()
+                                .config
+                                .log
+                                .info("window-options: window hidden to background");
+                            return;
+                        }
+                        handle.state::<crate::pi_auth::PiLoginState>().cancel_all();
                         return;
                     }
-                    if matches!(
-                        event,
-                        tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
-                    ) {
+                    if matches!(event, tauri::WindowEvent::Destroyed) {
                         handle.state::<crate::pi_auth::PiLoginState>().cancel_all();
                     }
                 });
@@ -483,7 +514,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         })
         .build(context)?
         .run(|handle, event| {
+            #[cfg(target_os = "macos")]
+            if matches!(event, tauri::RunEvent::Reopen { .. }) {
+                crate::tray::show_main_window(handle);
+                return;
+            }
             if matches!(event, tauri::RunEvent::Exit) {
+                handle.state::<crate::pi_auth::PiLoginState>().cancel_all();
                 handle.state::<HostState>().stop();
                 // A running turn owns a pi `node.exe` under the data directory;
                 // leave it alive and the next installer cannot overwrite the

@@ -54,6 +54,7 @@ pub mod updater;
 pub mod skills;
 pub mod subagents;
 pub mod system_theme;
+pub mod tray;
 pub mod workbench;
 pub mod workspace;
 pub mod workers;
