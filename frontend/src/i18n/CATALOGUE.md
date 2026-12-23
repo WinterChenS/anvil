@@ -806,3 +806,78 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `mcp.validation.addressRequired` | 请填写启动命令或地址 | Enter a launch command or address |
 | `mcp.validation.urlInvalid` | 远端服务地址必须是有效的 http/https URL | Remote server address must be a valid http/https URL |
 | `mcp.validation.envInvalid` | 环境变量格式应为 KEY=VALUE | Environment variables must use KEY=VALUE |
+| `nav.channels` | 渠道 | Channels |
+| `page.channels.title` | 渠道 | Channels |
+| `channels.title` | 渠道 | Channels |
+| `channels.description` | 把钉钉企业内部应用机器人接到本机 Agent：收到的消息进入真实会话，Agent 的最终回复发回钉钉。 | Connect a DingTalk enterprise-app bot to a local agent. Incoming messages open a real chat session, and the agent\'s final reply goes back to DingTalk. |
+| `channels.add` | 添加渠道 | Add channel |
+| `channels.empty` | 还没有配置渠道 | No channels configured yet |
+| `channels.emptyBody` | 在钉钉开放平台创建企业内部应用并开启机器人 Stream 模式，准备好 AppKey、AppSecret 与 RobotCode，设置发送者白名单和群白名单，再绑定一个 Agent 即可开始。 | Create an enterprise app on the DingTalk open platform with Stream mode, prepare the AppKey, AppSecret and RobotCode, set the sender and group allowlists, then bind an agent to get started. |
+| `channels.loading` | 正在读取渠道… | Reading channels… |
+| `channels.hostUnavailable` | 渠道管理仅在桌面应用内可用。 | Channel management is only available in the desktop app. |
+| `channels.agent` | 绑定 Agent | Agent |
+| `channels.peerCountLabel` | 会话 | Chats |
+| `channels.peerCount` | {count} 个 | {count} |
+| `channels.lastConnected` | 最后连接 | Last connected |
+| `channels.connectedAt` | 已连接 {time} | Connected {time} |
+| `channels.neverConnected` | 未连接 | Never connected |
+| `channels.status.stopped` | 已停止 | Stopped |
+| `channels.status.starting` | 启动中 | Starting |
+| `channels.status.running` | 运行中 | Running |
+| `channels.status.reconnecting` | 重连中 | Reconnecting |
+| `channels.status.error` | 错误 | Error |
+| `channels.action.enable` | 启用 | Enable |
+| `channels.action.disable` | 停用 | Disable |
+| `channels.action.restart` | 重载 | Reload |
+| `channels.action.edit` | 编辑 | Edit |
+| `channels.action.delete` | 删除 | Delete |
+| `channels.action.peers` | 会话 | Chats |
+| `channels.form.addTitle` | 添加渠道 | Add channel |
+| `channels.form.editTitle` | 编辑渠道 | Edit channel |
+| `channels.form.name` | 渠道名称 | Channel name |
+| `channels.form.namePlaceholder` | 例如：值班机器人 | e.g. On-call bot |
+| `channels.form.agent` | 绑定 Agent | Agent |
+| `channels.form.noAgent` | 没有可用 Agent | No agent available |
+| `channels.form.enabled` | 保存后立即启用 | Enable after saving |
+| `channels.form.secretStored` | 已保存，留空不改 | Saved — leave blank to keep |
+| `channels.form.stored` | 已保存 | Saved |
+| `channels.form.save` | 保存 | Save |
+| `channels.form.saving` | 保存中… | Saving… |
+| `channels.form.cancel` | 取消 | Cancel |
+| `channels.form.deleteConfirm` | 确认删除 | Confirm delete |
+| `channels.form.required` | {field} 必填 | {field} is required |
+| `channels.form.close` | 关闭 | Close |
+| `channels.form.closeDialog` | 关闭对话框 | Close dialog |
+| `channels.peers.title` | 渠道会话 | Channel chats |
+| `channels.peers.empty` | 还没有会话，收到第一条白名单消息后会出现在这里。 | No chats yet. One appears after the first allowlisted message arrives. |
+| `channels.peers.loading` | 正在读取会话… | Reading chats… |
+| `channels.peers.rename` | 改名 | Rename |
+| `channels.peers.save` | 保存 | Save |
+| `channels.peers.cancel` | 取消 | Cancel |
+| `channels.peers.direct` | 单聊 | Direct |
+| `channels.peers.group` | 群聊 | Group |
+| `channels.peers.session` | 会话 ID | Session |
+| `channels.peers.key` | PeerKey | Peer key |
+| `channels.peers.lastActive` | 最近活跃 | Last active |
+| `channels.peers.name` | 显示名 | Display name |
+| `channels.notice.saved` | 已保存渠道「{name}」 | Saved channel {name} |
+| `channels.notice.toggled` | 已更新渠道「{name}」的启用状态 | Updated whether {name} is enabled |
+| `channels.notice.restarted` | 已重载渠道「{name}」 | Reloaded {name} |
+| `channels.notice.deleted` | 已删除渠道「{name}」 | Deleted {name} |
+| `channels.notice.renamed` | 已重命名会话 | Chat renamed |
+| `channels.notice.failed` | 操作失败：{message} | Action failed: {message} |
+| `channels.permission.readonly` | 只读（默认） | Read only (default) |
+| `channels.permission.full` | 完全访问（允许写入、命令和生成产物） | Full access (writes, commands and artifacts) |
+| `channels.permission.hint` | 完全访问会让来自钉钉的消息写入文件、执行命令和生成产物，请确认这个渠道只接入可信人员。 | Full access lets messages from DingTalk write files, run commands and create artifacts. Only allow trusted senders on this channel. |
+| `channels.fields.appKey.label` | AppKey | AppKey |
+| `channels.fields.appKey.hint` | 钉钉开放平台 → 应用 → 凭证与基础信息（Client ID） | DingTalk Open Platform → App → Credentials (Client ID) |
+| `channels.fields.appSecret.label` | AppSecret | AppSecret |
+| `channels.fields.appSecret.hint` | 钉钉开放平台 → 应用 → 凭证与基础信息（Client Secret）；修改时留空表示不改 | DingTalk Open Platform → App → Credentials (Client Secret); leave blank when editing to keep the stored value |
+| `channels.fields.robotCode.label` | RobotCode | RobotCode |
+| `channels.fields.robotCode.hint` | 机器人编码，通常与 AppKey 相同 | Robot code, usually the same as AppKey |
+| `channels.fields.allowedStaffIds.label` | 允许的发送者 StaffId | Allowed sender StaffIds |
+| `channels.fields.allowedStaffIds.hint` | senderStaffId 白名单，逗号或换行分隔；必须至少填一个 | senderStaffId allowlist, comma or newline separated; at least one is required |
+| `channels.fields.allowedGroupIds.label` | 允许的群 ConversationId（可选） | Allowed group ConversationIds (optional) |
+| `channels.fields.allowedGroupIds.hint` | 群 conversationId 白名单，逗号或换行分隔；留空 = 不使用群聊 | Group conversationId allowlist, comma or newline separated; leave empty to disable group chat |
+| `channels.fields.permission.label` | 渠道权限 | Channel permission |
+| `channels.fields.permission.hint` | 默认只读；只有显式选择完全访问才允许写入、命令和生成产物 | Read-only by default; writes, commands and artifacts are allowed only when full access is explicitly selected |

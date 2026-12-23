@@ -49,6 +49,17 @@ describe('shared shell', () => {
     }
   })
 
+  it('marks the channels product route active without touching the frozen nine', () => {
+    const { container } = renderAt('/channels')
+    expect(screen.getByTestId('channels-page')).toHaveAttribute('data-sample', 'false')
+    expect(screen.getByTestId('page-marker')).toHaveTextContent('DINGTALK-IM channels · /channels')
+    const current = container.querySelectorAll('[aria-current="page"]')
+    expect(current).toHaveLength(1)
+    expect(current[0].getAttribute('data-route-path')).toBe('/channels')
+    expect(SHELL_ROUTES.some((route) => route.path === '/channels')).toBe(false)
+    expect(PRODUCT_ROUTES.some((route) => route.id === 'channels')).toBe(true)
+  })
+
   it('renders the placeholder heading and marker for each route', () => {
     for (const route of SHELL_ROUTES) {
       cleanup()

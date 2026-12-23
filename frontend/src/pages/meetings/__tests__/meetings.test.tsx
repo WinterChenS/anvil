@@ -9,6 +9,7 @@ import {
   type Meeting,
 } from '../../../meetings/client'
 import {
+  CHANNELS_ROUTE,
   MEETINGS_ROUTE,
   PRODUCT_ROUTES,
   SHELL_ROUTES,
@@ -45,13 +46,14 @@ describe('meetings route', () => {
     // evidence for G0 depends on it.
     expect(SHELL_ROUTES).toHaveLength(9)
     expect(SHELL_ROUTES.some((route) => route.id === 'meetings')).toBe(false)
-    expect(PRODUCT_ROUTES).toEqual([MEETINGS_ROUTE])
-    // One primary entry more, in the sidebar after the conversation.
+    expect(PRODUCT_ROUTES).toEqual([MEETINGS_ROUTE, CHANNELS_ROUTE])
+    // Two primary entries more, in the sidebar after the conversation and Bot.
     expect(SIDE_NAV_ROUTES.map((route) => route.id)).toEqual([
       'workbench',
       'chat',
       'meetings',
       'agents',
+      'channels',
     ])
   })
 
@@ -60,13 +62,17 @@ describe('meetings route', () => {
     expect(resolveRoute('/meetings/mtg-0000000000001-0000')?.id).toBe('meetings')
     // Prefix matching must not swallow a neighbouring screen.
     expect(resolveRoute('/meetingsomething')).toBeUndefined()
+    expect(resolveRoute('/channels')?.id).toBe('channels')
+    expect(resolveRoute('/channelsomething')).toBeUndefined()
     expect(resolveRoute('/chat')?.id).toBe('chat')
   })
 
   it('has a title the shell can render in both languages', () => {
     for (const language of ['zh-CN', 'en-US'] as const) {
-      expect(translate(language, MEETINGS_ROUTE.titleKey).length).toBeGreaterThan(0)
-      expect(translate(language, MEETINGS_ROUTE.navKey).length).toBeGreaterThan(0)
+      for (const route of PRODUCT_ROUTES) {
+        expect(translate(language, route.titleKey).length).toBeGreaterThan(0)
+        expect(translate(language, route.navKey).length).toBeGreaterThan(0)
+      }
     }
   })
 })

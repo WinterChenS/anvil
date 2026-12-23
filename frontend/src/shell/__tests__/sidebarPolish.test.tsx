@@ -140,12 +140,12 @@ describe('sidebar rows', () => {
     expect(ruleFor(shellCss, '.nav-item > svg:first-child')).toMatch(/width:\s*16px/)
   })
 
-  it('keeps meetings between the conversation and Bot, in the product order', () => {
+  it('keeps meetings and channels after the conversation and Bot, in the product order', () => {
     const { container } = renderAt('/')
     const ids = Array.from(container.querySelectorAll('[data-nav-entry][data-group="primary"]')).map(
       (entry) => entry.id,
     )
-    expect(ids).toEqual(['nav-workbench', 'nav-chat', 'nav-meetings', 'nav-agents'])
+    expect(ids).toEqual(['nav-workbench', 'nav-chat', 'nav-meetings', 'nav-agents', 'nav-channels'])
   })
 
   it('marks the current row with a quiet plate and leaves focus its own outline', () => {

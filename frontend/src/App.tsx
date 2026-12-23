@@ -13,6 +13,7 @@ import LibraryPage from './pages/library/LibraryPage'
 import MeetingsPage from './pages/meetings/MeetingsPage'
 import RecordPage from './pages/meetings/RecordPage'
 import MeetingDetailPage from './pages/meetings/MeetingDetailPage'
+import ChannelsPage from './pages/channels/ChannelsPage'
 import { ThemeProvider } from './preferences/ThemeProvider'
 import PagePlaceholder from './shell/PagePlaceholder'
 import Shell from './shell/Shell'
@@ -78,6 +79,8 @@ function RoutesTree() {
         <Route path="/meetings" element={<RecordPage />} />
         <Route path="/meetings/history" element={<MeetingsPage />} />
         <Route path="/meetings/:meetingId" element={<MeetingDetailPage />} />
+        {/* IM channels: inbound DingTalk bot conversations feed real chats. */}
+        <Route path="/channels" element={<ChannelsPage />} />
         <Route path="/__sample/workbench" element={<WorkbenchPage />} />
         <Route path="/__sample/chat" element={<ChatPage />} />
         <Route path="/__sample/agents" element={<AgentsPage />} />

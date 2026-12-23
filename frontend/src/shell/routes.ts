@@ -60,6 +60,7 @@ export const ROUTE_ICONS: Record<string, string> = {
   schedules: 'clock',
   settings: 'settings',
   meetings: 'mic',
+  channels: 'link',
 }
 
 /** The icon for a route, never the same guess for every unlisted id. */
@@ -93,17 +94,40 @@ export const MEETINGS_ROUTE: ShellRoute = {
   marker: 'MT-04 meetings · /meetings',
 }
 
+/**
+ * Channels: IM channels (DingTalk bots) feed inbound messages into real Anvil
+ * sessions, so the screen lives beside the other product extensions.
+ */
+export const CHANNELS_ROUTE: ShellRoute = {
+  id: 'channels',
+  path: '/channels',
+  source: '',
+  role: 'product',
+  title: '渠道',
+  navLabel: '渠道',
+  navKey: 'nav.channels',
+  titleKey: 'page.channels.title',
+  breadcrumbKey: 'nav.channels',
+  group: 'primary',
+  breadcrumbParent: '自动化',
+  topbarActions: [],
+  chrome: 'shell',
+  futureTask: 'DINGTALK-IM-08',
+  marker: 'DINGTALK-IM channels · /channels',
+}
+
 /** Routes the product adds on top of the prototype, prefix-matched. */
-export const PRODUCT_ROUTES: readonly ShellRoute[] = [MEETINGS_ROUTE]
+export const PRODUCT_ROUTES: readonly ShellRoute[] = [MEETINGS_ROUTE, CHANNELS_ROUTE]
 
 /**
  * The sidebar's primary list: the prototype's own order, with meetings after
- * the conversation it is a sibling of.
+ * the conversation it is a sibling of and channels after bots.
  */
 export const SIDE_NAV_ROUTES: readonly ShellRoute[] = [
   ...PRIMARY_ROUTES.slice(0, 2),
   MEETINGS_ROUTE,
   ...PRIMARY_ROUTES.slice(2),
+  CHANNELS_ROUTE,
 ]
 
 export const ROUTES_BY_PATH = new Map(SHELL_ROUTES.map((route) => [route.path, route]))

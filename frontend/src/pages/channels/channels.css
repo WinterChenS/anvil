@@ -1,0 +1,687 @@
+/* IM channels page. Semantic tokens only. */
+
+.ch-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.ch-page {
+  min-width: 0;
+}
+
+.ch-page-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-10);
+  margin-bottom: var(--space-6);
+}
+
+.ch-page-head > div:first-child {
+  min-width: 0;
+  flex: 1;
+}
+
+.ch-page-head h1 {
+  margin: 0;
+  letter-spacing: -0.02em;
+}
+
+.ch-page-head p {
+  max-width: 72ch;
+  margin-top: var(--space-2);
+  color: var(--muted);
+  font-size: var(--text-base);
+  line-height: 1.6;
+}
+
+.ch-head-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: none;
+  padding-top: var(--space-1);
+}
+
+.ch-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  height: 30px;
+  padding: 0 var(--space-5);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: var(--text-base);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color var(--motion-fast) var(--ease-standard),
+    background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+}
+
+.ch-btn:hover:not(:disabled) {
+  border-color: var(--muted);
+  background: var(--surface-2);
+}
+
+.ch-btn:focus-visible {
+  outline: 0;
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--accent) 22%, transparent);
+}
+
+.ch-btn:disabled {
+  opacity: 0.55;
+  border-color: var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+.ch-btn-sm {
+  height: 24px;
+  padding: 0 var(--space-4);
+  border-radius: var(--r-xs);
+  font-size: var(--text-xs);
+}
+
+.ch-btn-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+  box-shadow: var(--shadow-xs);
+}
+
+.ch-btn-primary:hover:not(:disabled) {
+  border-color: var(--accent-hover);
+  background: var(--accent-hover);
+}
+
+.ch-btn-ghost {
+  border-color: var(--border);
+  background: transparent;
+  color: var(--fg-2);
+}
+
+.ch-btn-danger {
+  border-color: color-mix(in oklab, var(--danger) 35%, var(--border));
+  background: transparent;
+  color: var(--danger);
+}
+
+.ch-btn-danger:hover:not(:disabled),
+.ch-btn-danger.is-confirming {
+  border-color: color-mix(in oklab, var(--danger) 45%, var(--border));
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.ch-iconbtn {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.ch-iconbtn:hover {
+  background: var(--surface-3);
+  color: var(--fg);
+}
+
+.ch-banner {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-bottom: var(--space-5);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--fg-2);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+.ch-banner.is-danger {
+  border-color: color-mix(in oklab, var(--danger) 32%, var(--border));
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.ch-banner.is-notice {
+  border-color: color-mix(in oklab, var(--success) 28%, var(--border));
+  background: var(--success-soft);
+  color: var(--fg-2);
+}
+
+.ch-loading {
+  margin-bottom: var(--space-4);
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+
+.ch-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: var(--space-4);
+  margin-bottom: var(--space-8);
+}
+
+.ch-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+  padding: var(--space-5);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  box-shadow: var(--shadow-xs);
+  transition: border-color var(--motion-base) var(--ease-standard),
+    box-shadow var(--motion-base) var(--ease-standard);
+}
+
+.ch-card:hover {
+  border-color: color-mix(in oklab, var(--accent) 30%, var(--border));
+  box-shadow: var(--shadow-sm);
+}
+
+.ch-card-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.ch-logo {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  border: 1px solid color-mix(in oklab, var(--accent) 20%, var(--border));
+  border-radius: var(--r-sm);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.ch-card-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.ch-card-name-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.ch-card-name-row h3 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-size: var(--text-md);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ch-card-kind {
+  margin-top: var(--space-1);
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+.ch-status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: none;
+  padding: 1px var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-full);
+  background: var(--surface-2);
+  color: var(--fg-2);
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.ch-status i {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--r-full);
+  background: var(--muted);
+}
+
+.ch-status.is-running {
+  border-color: color-mix(in oklab, var(--success) 30%, var(--border));
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.ch-status.is-running i {
+  background: var(--success);
+}
+
+.ch-status.is-starting,
+.ch-status.is-reconnecting {
+  border-color: color-mix(in oklab, var(--warn) 30%, var(--border));
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.ch-status.is-starting i,
+.ch-status.is-reconnecting i {
+  background: var(--warn);
+}
+
+.ch-status.is-error {
+  border-color: color-mix(in oklab, var(--danger) 30%, var(--border));
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.ch-status.is-error i {
+  background: var(--danger);
+}
+
+.ch-status.is-stopped i {
+  background: var(--muted);
+}
+
+.ch-facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3) var(--space-4);
+  margin: 0;
+}
+
+.ch-facts > div {
+  min-width: 0;
+}
+
+.ch-facts dt {
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+.ch-facts dd {
+  margin: var(--space-1) 0 0;
+  overflow: hidden;
+  color: var(--fg-2);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ch-card-error {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid color-mix(in oklab, var(--danger) 28%, var(--border));
+  border-radius: var(--r-xs);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.ch-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: auto;
+}
+
+.ch-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-12) var(--space-8);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  text-align: center;
+}
+
+.ch-empty h2 {
+  margin: 0;
+  font-size: var(--text-lg);
+  font-weight: 600;
+}
+
+.ch-empty p {
+  max-width: 56ch;
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  line-height: 1.7;
+}
+
+.ch-empty-compact {
+  padding: var(--space-8) var(--space-5);
+  color: var(--muted);
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  text-align: center;
+}
+
+.ch-muted {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+
+/* Dialog */
+
+.ch-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: grid;
+  place-items: center;
+  padding: var(--space-8);
+  background: var(--scrim);
+}
+
+.ch-dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(520px, 100%);
+  max-height: calc(100vh - 64px);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+}
+
+.ch-dialog-wide {
+  width: min(640px, 100%);
+}
+
+.ch-dialog-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-6);
+  padding: var(--space-8);
+  border-bottom: 1px solid var(--border);
+}
+
+.ch-dialog-head > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.ch-dialog-head h2 {
+  margin: 0;
+  font-size: var(--text-lg);
+}
+
+.ch-dialog-head p {
+  margin: var(--space-1) 0 0;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+.ch-dialog-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-8);
+}
+
+.ch-dialog-foot {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-5) var(--space-8);
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 var(--r-lg) var(--r-lg);
+  background: var(--surface-2);
+}
+
+.ch-spacer {
+  flex: 1;
+}
+
+.ch-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  margin-bottom: var(--space-6);
+  color: var(--fg-2);
+  font-size: var(--text-xs);
+}
+
+.ch-field > span {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.ch-field input,
+.ch-field select {
+  width: 100%;
+  min-width: 0;
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: var(--text-base);
+}
+
+.ch-field input:focus,
+.ch-field select:focus {
+  outline: 0;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--accent) 16%, transparent);
+}
+
+.ch-field select.is-danger {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+  color: var(--fg);
+}
+
+.ch-field-hint {
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+}
+
+.ch-required {
+  color: var(--danger);
+  font-style: normal;
+}
+
+.ch-chip {
+  padding: 1px var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-full);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  font-style: normal;
+}
+
+.ch-permission-warning {
+  margin: var(--space-1) 0 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid color-mix(in oklab, var(--danger) 30%, var(--border));
+  border-radius: var(--r-xs);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+}
+
+.ch-check {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+  color: var(--fg-2);
+  font-size: var(--text-sm);
+}
+
+.ch-error {
+  margin: var(--space-2) 0 0;
+  color: var(--danger);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+/* Peers */
+
+.ch-peer-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.ch-peer-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+}
+
+.ch-peer-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.ch-badge {
+  display: inline-block;
+  padding: 1px var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-full);
+  background: var(--surface);
+  color: var(--fg-2);
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.ch-badge.is-group {
+  border-color: color-mix(in oklab, var(--accent) 25%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.ch-peer-name {
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--text-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ch-peer-input {
+  flex: 1;
+  min-width: 0;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-xs);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: var(--text-sm);
+}
+
+.ch-peer-facts {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+}
+
+.ch-peer-facts > div {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr);
+  gap: var(--space-3);
+  align-items: baseline;
+}
+
+.ch-peer-facts dt {
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+.ch-peer-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--fg-2);
+  font-size: var(--text-xs);
+}
+
+.ch-peer-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.ch-peer-facts .mono,
+.ch-facts .mono {
+  font-family: var(--font-mono);
+}
+
+@media (max-width: 900px) {
+  .ch-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 620px) {
+  .ch-page-head {
+    flex-direction: column;
+  }
+
+  .ch-head-actions {
+    width: 100%;
+  }
+
+  .ch-head-actions .ch-btn {
+    flex: 1;
+  }
+
+  .ch-facts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .ch-dialog-head,
+  .ch-dialog-body,
+  .ch-dialog-foot {
+    padding: var(--space-5);
+  }
+
+  .ch-peer-facts > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
