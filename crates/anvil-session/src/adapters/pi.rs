@@ -34,8 +34,8 @@ use crate::adapter::{
 };
 use crate::error::{Error, Result};
 use crate::model::{
-    EventKind, OpenedSession, RunStatus, SessionCapabilities, SessionContext, SessionSpec,
-    UiAnswer, UiRequest,
+    EventKind, OpenedSession, ResolvedRef, RunStatus, SessionCapabilities, SessionContext,
+    SessionSpec, UiAnswer, UiRequest,
 };
 use crate::subagent::{SubAgentReport, SubAgentStatus};
 
@@ -46,7 +46,24 @@ pub const ID: &str = "pi";
 /// injected and must therefore record itself.
 enum Feed {
     Line(String),
-    Steer(String),
+    Steer {
+        text: String,
+        context: Vec<ResolvedRef>,
+    },
+}
+
+/// The `user_steer` event for one injected steer.
+///
+/// `text` is what the reader typed; `context` is the resolved attachment
+/// metadata the service already planned. Keep old text-only events unchanged
+/// and only add `context` when at least one reference travelled with it.
+fn steer_event(text: String, context: &[ResolvedRef]) -> AdapterEvent {
+    let mut payload = serde_json::json!({ "text": text });
+    if !context.is_empty() {
+        payload["context"] =
+            serde_json::to_value(context).unwrap_or_else(|_| serde_json::Value::Array(Vec::new()));
+    }
+    AdapterEvent::new(EventKind::UserSteer, payload)
 }
 
 /// A turn that is still streaming: the pipe into pi and the loop's feed.
@@ -621,15 +638,12 @@ impl SessionAdapter for PiAdapter {
                 )));
             }
             match receiver.recv_timeout(Duration::from_millis(100)) {
-                Ok(Feed::Steer(text)) => {
+                Ok(Feed::Steer { text, context }) => {
                     steered = true;
                     // pi keeps the text in its own queue; recording it here is
                     // what puts the row in this run's ledger at the moment it
                     // was injected instead of after the answer.
-                    sink(AdapterEvent::new(
-                        EventKind::UserSteer,
-                        serde_json::json!({ "text": text }),
-                    ));
+                    sink(steer_event(text, &context));
                 }
                 Ok(Feed::Line(line)) => {
                     let Some(value) = parse_line(&line) else {
@@ -1120,7 +1134,7 @@ impl SessionAdapter for PiAdapter {
     }
 
     fn steer(&self, opened: &OpenedSession, text: &str) -> Result<bool> {
-        self.steer_turn(opened, text, text, &[])
+        self.steer_turn(opened, text, text, &[], &[])
     }
 
     fn steer_turn(
@@ -1129,6 +1143,7 @@ impl SessionAdapter for PiAdapter {
         prompt: &str,
         display: &str,
         images: &[PathBuf],
+        context: &[ResolvedRef],
     ) -> Result<bool> {
         let prompt = prompt.trim();
         if prompt.is_empty() {
@@ -1155,7 +1170,10 @@ impl SessionAdapter for PiAdapter {
         // The runtime's own stream will show this text on its next step; the
         // feed carries it now so the ledger can place it in time. The ledger
         // keeps the reader's display text (`[图片1]`), not the folded prompt.
-        let _ = run.feed.send(Feed::Steer(display.to_string()));
+        let _ = run.feed.send(Feed::Steer {
+            text: display.to_string(),
+            context: context.to_vec(),
+        });
         Ok(true)
     }
 }
@@ -2942,5 +2960,41 @@ mod tests {
             "a refused open must not create session directories"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+    /// A steer event keeps the reader's text and carries the resolved context
+    /// metadata when attachments were part of the steer. Text-only steers keep
+    /// the old payload shape with no empty `context` field.
+    #[test]
+    fn a_steer_feed_event_carries_its_context_metadata() {
+        let context = vec![ResolvedRef {
+            kind: crate::model::ContextKind::File,
+            path: "/work/uploads/report.pdf".into(),
+            label: Some("report.pdf".into()),
+            bytes: 4096,
+            chars: 120,
+            truncated: false,
+            outside_root: false,
+        }];
+        let feed = Feed::Steer {
+            text: "请查看附件".into(),
+            context: context.clone(),
+        };
+        let Feed::Steer { text, context } = feed else {
+            panic!("expected a steer feed");
+        };
+        let event = steer_event(text, &context);
+        assert_eq!(event.kind, EventKind::UserSteer);
+        assert_eq!(event.payload["text"], "请查看附件");
+        let refs = event.payload["context"].as_array().expect("context array");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0]["kind"], "file");
+        assert_eq!(refs[0]["path"], "/work/uploads/report.pdf");
+        assert_eq!(refs[0]["label"], "report.pdf");
+        assert_eq!(refs[0]["bytes"], 4096);
+
+        let plain = steer_event("纯文字".into(), &[]);
+        assert_eq!(plain.kind, EventKind::UserSteer);
+        assert_eq!(plain.payload["text"], "纯文字");
+        assert!(plain.payload.get("context").is_none());
     }
 }

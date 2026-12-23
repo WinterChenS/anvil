@@ -400,10 +400,14 @@ impl Steers {
                 target.opened.runtime_id
             )));
         }
+        let resolved: Vec<crate::model::ResolvedRef> = prepared
+            .iter()
+            .map(|entry| entry.resolved.clone())
+            .collect();
         let folded = context::fold(prompt, &prepared);
         target
             .adapter
-            .steer_turn(&target.opened, &folded, prompt, &images)
+            .steer_turn(&target.opened, &folded, prompt, &images, &resolved)
     }
 
     pub fn forget(&self, session_id: &str) {
@@ -1006,18 +1010,42 @@ impl SessionService {
             // reader reopening this conversation must see what was said while
             // the turn was still running. It is written before the event so the
             // two rows keep the order they happened in.
-            if event.kind == crate::model::EventKind::UserSteer
-                && let Some(text) = event.payload.get("text").and_then(|value| value.as_str())
-                && !text.trim().is_empty()
-            {
-                let _ = self.store.append_message(
-                    session_id,
-                    Some(&run_id),
-                    Role::User,
-                    text,
-                    &now_rfc3339(),
-                    Some(&serde_json::json!({ "steer": true })),
-                );
+            if event.kind == crate::model::EventKind::UserSteer {
+                // A steer carries the same resolved context metadata as an
+                // ordinary user turn. Keep it on the event for the live
+                // transcript and copy it into the user row so reopening the
+                // conversation still shows the attachments that joined the
+                // running turn. Old text-only steers keep their old shape.
+                let steer_context = event
+                    .payload
+                    .get("context")
+                    .and_then(|value| value.as_array())
+                    .filter(|refs| !refs.is_empty())
+                    .cloned();
+                if let Some(context) = &steer_context {
+                    event.payload["context"] = serde_json::Value::Array(context.clone());
+                } else if let Some(object) = event.payload.as_object_mut() {
+                    object.remove("context");
+                }
+                if let Some(text) = event.payload.get("text").and_then(|value| value.as_str())
+                    && !text.trim().is_empty()
+                {
+                    let meta = match &steer_context {
+                        Some(context) => serde_json::json!({
+                            "steer": true,
+                            "context": context,
+                        }),
+                        None => serde_json::json!({ "steer": true }),
+                    };
+                    let _ = self.store.append_message(
+                        session_id,
+                        Some(&run_id),
+                        Role::User,
+                        text,
+                        &now_rfc3339(),
+                        Some(&meta),
+                    );
+                }
             }
             if event.kind == crate::model::EventKind::TextDelta
                 && let Some(delta) = event.payload.get("delta").and_then(|value| value.as_str())
@@ -2744,7 +2772,16 @@ mod tests {
 
     /// Records the directory each turn was given.
     struct SteerProbe {
-        seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String, Vec<std::path::PathBuf>)>>>,
+        seen: std::sync::Arc<
+            std::sync::Mutex<
+                Vec<(
+                    String,
+                    String,
+                    Vec<std::path::PathBuf>,
+                    Vec<crate::model::ResolvedRef>,
+                )>,
+            >,
+        >,
     }
 
     impl SessionAdapter for SteerProbe {
@@ -2789,11 +2826,14 @@ mod tests {
             prompt: &str,
             display: &str,
             images: &[std::path::PathBuf],
+            context: &[crate::model::ResolvedRef],
         ) -> Result<bool> {
-            self.seen
-                .lock()
-                .expect("steer probe")
-                .push((prompt.to_string(), display.to_string(), images.to_vec()));
+            self.seen.lock().expect("steer probe").push((
+                prompt.to_string(),
+                display.to_string(),
+                images.to_vec(),
+                context.to_vec(),
+            ));
             Ok(true)
         }
     }
@@ -2850,15 +2890,147 @@ mod tests {
                 .expect("steer")
         );
         let seen = seen.lock().expect("seen");
-        let (prompt, display, images) = seen.first().expect("one steer");
+        let (prompt, display, images, context) = seen.first().expect("one steer");
         assert_eq!(display, "请总结[文件1]并看图[图片1]");
         assert!(!prompt.contains("[文件1]"), "{prompt}");
         assert!(!prompt.contains("[图片1]"), "{prompt}");
         assert!(prompt.contains("README.md"), "{prompt}");
         assert_eq!(images.len(), 1);
         assert!(images[0].ends_with("shot.png"));
+        assert_eq!(context.len(), 2);
+        assert_eq!(context[0].kind, crate::model::ContextKind::File);
+        assert_eq!(context[0].label.as_deref(), Some("[文件1]"));
+        assert!(context[0].path.ends_with("README.md"));
+        assert_eq!(context[1].kind, crate::model::ContextKind::File);
+        assert_eq!(context[1].label.as_deref(), Some("[图片1]"));
+        assert!(context[1].path.ends_with("shot.png"));
         drop(seen);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A steer that the runtime accepted during the run is recorded twice: as
+    /// a `user_steer` event for the timeline, and as the steered user message
+    /// for history. Both have to carry the resolved attachments so the
+    /// transcript can show them without drawing the hidden user row twice.
+    struct SteerEventProbe {
+        context: Option<serde_json::Value>,
+    }
+
+    impl SessionAdapter for SteerEventProbe {
+        fn id(&self) -> &str {
+            "pi"
+        }
+
+        fn capabilities(&self) -> SessionCapabilities {
+            SessionCapabilities::full()
+        }
+
+        fn open(&self, _context: &SessionContext, spec: &SessionSpec) -> Result<OpenedSession> {
+            Ok(OpenedSession {
+                runtime_id: spec.runtime_id.clone(),
+                native_id: "native-steer-event".into(),
+                model: spec.model.clone(),
+                cwd: spec.cwd.clone(),
+                allow_tools: spec.allow_tools,
+                tools: spec.tools.clone(),
+                ..Default::default()
+            })
+        }
+
+        fn send(
+            &self,
+            _context: &SessionContext,
+            _opened: &OpenedSession,
+            _prompt: &str,
+            _cancel: &Cancel,
+            sink: &mut dyn FnMut(AdapterEvent),
+        ) -> Result<RunOutcome> {
+            let mut payload = serde_json::json!({ "text": "请查看附件" });
+            if let Some(context) = &self.context {
+                payload["context"] = context.clone();
+            }
+            sink(AdapterEvent::new(EventKind::UserSteer, payload));
+            Ok(RunOutcome::completed("done", None))
+        }
+    }
+
+    #[test]
+    fn a_steered_user_message_and_event_keep_the_resolved_context() {
+        let context = serde_json::json!([{
+            "kind": "file",
+            "path": "/work/uploads/spec.txt",
+            "label": "spec.txt",
+            "bytes": 42,
+            "chars": 12,
+            "truncated": false,
+            "outsideRoot": false
+        }]);
+        let mut registry = Registry::new();
+        registry
+            .register(std::sync::Arc::new(SteerEventProbe {
+                context: Some(context.clone()),
+            }))
+            .expect("register");
+        let mut service = SessionService::new(
+            Store::open_in_memory().expect("store"),
+            registry,
+            SessionContext {
+                state_dir: std::path::PathBuf::from(".tmp/test/session"),
+                run_timeout: Some(std::time::Duration::from_secs(5)),
+            },
+        );
+        let session = service.open(&spec()).expect("open");
+        service.send(&session.id, "first").expect("send");
+
+        let events = service.events(&session.id).expect("events");
+        let steer = events
+            .iter()
+            .find(|event| event.kind == EventKind::UserSteer)
+            .expect("user_steer event");
+        assert_eq!(steer.payload["text"], "请查看附件");
+        assert_eq!(steer.payload["context"], context);
+
+        let detail = service.detail(&session.id).expect("detail");
+        let row = detail
+            .messages
+            .iter()
+            .find(|message| message.role == Role::User && message.text == "请查看附件")
+            .expect("steered user row");
+        let meta = row.meta.as_ref().expect("meta");
+        assert_eq!(meta["steer"], true);
+        assert_eq!(meta["context"], context);
+
+        // Old text-only steers keep the old meta shape with no context key.
+        let mut plain_registry = Registry::new();
+        plain_registry
+            .register(std::sync::Arc::new(SteerEventProbe { context: None }))
+            .expect("register");
+        let mut plain = SessionService::new(
+            Store::open_in_memory().expect("store"),
+            plain_registry,
+            SessionContext {
+                state_dir: std::path::PathBuf::from(".tmp/test/session"),
+                run_timeout: Some(std::time::Duration::from_secs(5)),
+            },
+        );
+        let plain_session = plain.open(&spec()).expect("open");
+        plain.send(&plain_session.id, "first").expect("send");
+        let plain_events = plain.events(&plain_session.id).expect("events");
+        let plain_steer = plain_events
+            .iter()
+            .find(|event| event.kind == EventKind::UserSteer)
+            .expect("user_steer event");
+        assert_eq!(plain_steer.payload, serde_json::json!({ "text": "请查看附件" }));
+        let plain_detail = plain.detail(&plain_session.id).expect("detail");
+        let plain_row = plain_detail
+            .messages
+            .iter()
+            .find(|message| message.role == Role::User && message.text == "请查看附件")
+            .expect("steered user row");
+        assert_eq!(
+            plain_row.meta.as_ref().expect("meta"),
+            &serde_json::json!({ "steer": true })
+        );
     }
 
     struct CwdProbe {

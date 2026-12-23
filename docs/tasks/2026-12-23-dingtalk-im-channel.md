@@ -22,6 +22,7 @@
 | 16 | [DINGTALK-IM-16] | 渠道权限默认跟随绑定 Agent 权限 | PASS | 自动测试与隔离实例 agent-desktop 真机编辑通过；渠道新增 `inherit` 默认项，显式 `readonly`/`full` 保留覆盖 |
 | 17 | [DINGTALK-IM-17] | 钉钉 IM 入站媒体解析与诊断日志 | PASS | commit `9d3542e`；richText 内嵌图片、`content` JSON 字符串、数字 `conversationType`、嵌套媒体字段及诊断日志；自动测试与隔离实例重启通过 |
 | 18 | [DINGTALK-IM-18] | 带附件 follow-up 优先 steering | PASS | 自动测试通过；媒体 follow-up 在独立线程下载/保存附件后携带 `ContextRef` steering 当前运行 turn，失败回退串行队列；隔离实例重启运行 |
+| 19 | [DINGTALK-IM-19] | steering 附件上下文在会话与前端保留显示 | PASS | 自动测试通过；`SessionAdapter::steer_turn` 携带 resolved context，`user_steer` 事件与 steered 用户消息 meta 保留 `context`，前端在单条 steer note 内显示附件 chips；隔离实例重启运行 |
 
 ## Task 13 自动验证记录
 
@@ -130,3 +131,39 @@
 - `CARGO_TARGET_DIR=/Volumes/work/anvil-target cargo build --locked -p anvil`（exit 0），更新 `.tmp/anvil-dingtalk-e2e/stage/target/debug/anvil`。
 - 重启 isolated 实例：pid `98145`（写入 `.tmp/anvil-dingtalk-e2e/pid`），窗口 `w-27047`（Anvil，snapshot bounds 1180x820，complete=true，页面显示「渠道 / my-agent 钉钉机器人 / 运行中」）；日志追加到 `.tmp/anvil-dingtalk-e2e/anvil.log`；渠道 `ch_1798023623243_0` 状态 `running`，`last_connected_at=2026-12-23T13:33:15Z`。
 - `~/.anvil/bridge.json` 与 `browser.json` 已恢复为真实用户端口 `53066`；截图 `.tmp/anvil-dingtalk-e2e/screenshot-task18.png`，快照 `.tmp/anvil-dingtalk-e2e/snapshot-task18.json`。
+
+
+## Task 19 记录（[DINGTALK-IM-19]）
+
+**问题**：钉钉带附件同一 peer follow-up steering 已注入当前 turn，Agent 也读到了附件，但 Anvil 会话的 steering 行只显示纯文字（如「请查看附件」），不显示附件 chip/文件信息。
+
+**根因**：`Steers::steer` 用 `context::plan` 解析了 `ContextRef` 并传给 adapter，但只把折叠后的 prompt/display 文本和图片路径传入；`Feed::Steer(String)`/`UserSteer` 事件 payload 只有 `{"text":...}`，service 写 steered 用户消息时 meta 只有 `{"steer":true}`，前端 `TurnPart steer` 也只有 `text`，`chat-steer-note` 只渲染文本。
+
+**修复**：
+
+- `crates/anvil-session/src/adapter.rs`：`SessionAdapter::steer_turn` 增加 `context: &[ResolvedRef]` 参数（默认实现仍回退 `steer`），明确把解析后的上下文元数据交给 adapter 供 ledger 记录。
+- `crates/anvil-session/src/service.rs`：`Steers::steer` 将 `prepared` 的 `resolved` 收集为 `Vec<ResolvedRef>` 传给 `steer_turn`，runtime 实际收到的 `folded` prompt 与 `images` 不变；sink 处理 `UserSteer` 时保留 `text`，非空 `context` 原样写入事件 payload，并将 steered 用户消息 meta 写成 `{"steer":true,"context":[...]}`，纯文本 steer 仍保持旧 `{"steer":true}` 形状。
+- `crates/anvil-session/src/adapters/pi.rs`：`Feed::Steer { text, context }`；`PiAdapter::steer_turn` 接收 resolved context 并随 feed 发送；`steer_event()` 生成 `UserSteer` payload 为 `{"text":display}`，有非空 context 时追加 `context` 数组（形状与普通用户消息 meta.context 相同）；`message_command("steer", ...)` 实际传给 pi 的文本/图片内容保持不变。
+- 前端 `frontend/src/chat/useChatSession.ts`：`TurnPart steer` 增加可选 `context?: ResolvedRef[]`，`buildTurnParts` 从 `user_steer` 事件 payload 解析 `context`（过滤无效项，兼容旧事件无 context），历史 ledger 与实时事件走同一路径。
+- 前端 `frontend/src/pages/chat/ChatPage.tsx` / `chat.css`：`chat-steer-note` 内按需渲染 `<ContextChips meta={{ context: part.context }} />`，仅在 notes 内显示附件 chips；隐藏的 steered 用户消息过滤逻辑保持不变，steer 只渲染一次；补 chips 在 note 内的 semantic token 间距/布局。
+
+**新增/更新测试**：
+
+- Rust `service.rs`：`a_steer_carries_its_files_and_images_into_the_running_turn` 断言 adapter 收到 resolved context；新增 `a_steered_user_message_and_event_keep_the_resolved_context` 覆盖带 context 的 `UserSteer` 事件 payload、steered 用户消息 meta 以及纯文本 steer 的旧形状兼容。
+- Rust `pi.rs`：新增 `a_steer_feed_event_carries_its_context_metadata` 覆盖带 context 的 `Feed::Steer` → `UserSteer` payload 与纯文本无 `context` 字段。
+- 前端新增 `frontend/src/chat/__tests__/steerContext.test.tsx`：`buildTurnParts` 解析/兼容事件；完整 `AppRoutes` 历史 ledger 路径渲染单条 `chat-steer-note` 内 `chat-context-chips` 与 `spec.txt`，隐藏的 steered user row 不重复显示；无 context 时不渲染 chips。
+- `frontend/src/pages/chat/__tests__/turnActivity.test.ts` fixture 类型保持兼容，无需变更。
+
+**自动验证**：
+
+- `CARGO_TARGET_DIR=/Volumes/work/anvil-target cargo test --locked -p anvil-session`（exit 0；lib 260 passed / 0 failed，contract 19 passed，live suites 按既有约定 ignored）
+- `CARGO_TARGET_DIR=/Volumes/work/anvil-target cargo test --locked -p anvil -- channels::`（exit 0；88 passed / 0 failed）
+- `CARGO_TARGET_DIR=/Volumes/work/anvil-target cargo check --locked -p anvil`（exit 0；仅既有 warnings）
+- `frontend`：`./node_modules/.bin/tsc -b`（exit 0）、`./node_modules/.bin/vitest run src/chat src/pages/chat src/pages/channels`（exit 0；51 files / 491 tests passed）、`./node_modules/.bin/vite build`（exit 0）
+
+**隔离实例**：
+
+- 重建 debug 二进制：`CARGO_TARGET_DIR=/Volumes/work/anvil-target cargo build --locked -p anvil`（exit 0），复制到 `.tmp/anvil-dingtalk-e2e/stage/target/debug/anvil`（sha256 `5e6edfc48059355ffa0a1aa8abdc3be013bd5a0d3dda31aabb71f17dc4260164`）。
+- 重启隔离实例：pid `9871`（写入 `.tmp/anvil-dingtalk-e2e/pid`），保留 `data/`、`webview/`、渠道配置与 Pi stage 布局，日志追加到 `.tmp/anvil-dingtalk-e2e/anvil.log`；已恢复 `~/.anvil/bridge.json` 与 `~/.anvil/browser.json` 为真实用户端口 `53066`。
+- `agent-desktop status` 权限 granted；`list-windows` 确认 `w-27163`（Anvil，pid 9871，1180x820，focused，visible，accessible）；`snapshot --window-id w-27163` 与 `screenshot` 成功，保存 `.tmp/anvil-dingtalk-e2e/snapshot-task19.json`、`.tmp/anvil-dingtalk-e2e/screenshot-task19.png`；日志确认渠道 `ch_1798023623243_0` 状态 `running`，`last_connected_at=2026-12-23T13:55:12Z`。
+- 未执行真实钉钉消息复测，等待用户发送带附件 follow-up 后验证会话 steering note 中显示附件 chip；真实端到端凭据限制仍按 Task 09/13 BLOCKED 记录。

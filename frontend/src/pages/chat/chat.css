@@ -1607,6 +1607,14 @@ button.chat-badge:hover {
   word-break: break-word;
 }
 
+/* The attachments that joined the running turn sit under the steer text, in
+   the same chip vocabulary as an ordinary user turn. */
+.chat-steer-note .chat-context-chips {
+  justify-content: flex-start;
+  margin-top: var(--space-2);
+  margin-bottom: 0;
+}
+
 /* A conversation that does not exist yet: no transcript, so the field moves to
    the middle and the workspace chip it will run in sits right above it. */
 .chat-thread-col.is-blank {

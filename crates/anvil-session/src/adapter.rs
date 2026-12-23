@@ -15,8 +15,8 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::model::{
-    AdapterFailure, EventKind, OpenedSession, RunStatus, SessionCapabilities, SessionContext,
-    SessionSpec,
+    AdapterFailure, EventKind, OpenedSession, ResolvedRef, RunStatus, SessionCapabilities,
+    SessionContext, SessionSpec,
 };
 
 /// How full a runtime's context window is right now.
@@ -300,15 +300,18 @@ pub trait SessionAdapter: Send + Sync {
     /// `prompt` is the folded text the runtime reads (placeholders expanded,
     /// text-file blocks attached); `display` is what the reader typed, kept for
     /// the ledger; `images` are the actual picture files to send as image
-    /// content blocks. Runtimes with no attachment channel fall back to the
-    /// plain steer and drop nothing silently at the service layer, which
-    /// refuses images first.
+    /// content blocks; `context` is the resolved context metadata (paths,
+    /// labels, sizes) the ledger records next to the steer so the transcript
+    /// can show the attachments that joined that live turn. Runtimes with no
+    /// attachment channel fall back to the plain steer and drop nothing
+    /// silently at the service layer, which refuses images first.
     fn steer_turn(
         &self,
         opened: &OpenedSession,
         prompt: &str,
         _display: &str,
         _images: &[std::path::PathBuf],
+        _context: &[ResolvedRef],
     ) -> Result<bool> {
         self.steer(opened, prompt)
     }

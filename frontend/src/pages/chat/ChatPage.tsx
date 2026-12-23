@@ -813,6 +813,9 @@ export function TurnPartsList({
         >
           <span>{t('chat.subagent.steerLabel')}</span>
           <p>{part.text}</p>
+          {part.context && part.context.length > 0 ? (
+            <ContextChips meta={{ context: part.context }} />
+          ) : null}
         </div>
       )
     }

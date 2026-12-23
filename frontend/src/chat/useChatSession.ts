@@ -54,6 +54,7 @@ import {
   type PiImage,
   type ContextRef,
   type ExportReport,
+  type ResolvedRef,
   type PermissionMode,
   type ProjectSummary,
   type RailView,
@@ -324,8 +325,11 @@ export type TurnPart =
   | { kind: 'thinking'; key: string; text: string }
   | { kind: 'tool'; key: string; tool: LiveTool }
   | { kind: 'agent'; key: string; agent: LiveSubAgent }
-  /** A message the reader injected while this turn was already running. */
-  | { kind: 'steer'; key: string; text: string }
+  /**
+   * A message the reader injected while this turn was already running, with
+   * the resolved context attachments that joined the turn with it.
+   */
+  | { kind: 'steer'; key: string; text: string; context?: ResolvedRef[] }
   /** A question the runtime asked on its own, and the answer it got. */
   | { kind: 'extension_ui'; key: string; request: UiRequest; answer: UiAnswer | null }
   | { kind: 'text'; key: string; text: string }
@@ -369,6 +373,16 @@ function asText(value: unknown): string {
 function stringifyValue(value: unknown): string {
   if (value === null || value === undefined) return ''
   return typeof value === 'string' ? value : JSON.stringify(value)
+}
+
+/** Resolved context metadata carried by a steer event, when it has any. */
+function resolvedContextOf(value: unknown): ResolvedRef[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const refs = value.filter(
+    (entry): entry is ResolvedRef =>
+      Boolean(entry) && typeof entry === 'object' && typeof (entry as { path?: unknown }).path === 'string',
+  )
+  return refs.length > 0 ? refs : undefined
 }
 
 /** Convert a snapshot's `steps` payload into the card's own vocabulary. */
@@ -612,12 +626,20 @@ export function buildTurnParts(
     }
     if (event.kind === 'user_steer') {
       // A steer is not a new turn: it belongs in the transcript at the point
-      // the reader sent it, between the work it interrupted.
+      // the reader sent it, between the work it interrupted. Attachments are
+      // kept on the part so the note can show the chips; old events without
+      // context still render the plain text line.
       flushReasoning()
       flushAnswer()
       const text = event.payload.text
       if (typeof text === 'string' && text.trim() !== '') {
-        parts.push({ kind: 'steer', key: `${event.runId}:steer:${event.seq}`, text })
+        const context = resolvedContextOf(event.payload.context)
+        parts.push({
+          kind: 'steer',
+          key: `${event.runId}:steer:${event.seq}`,
+          text,
+          ...(context ? { context } : {}),
+        })
       }
       continue
     }
