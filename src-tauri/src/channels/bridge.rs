@@ -80,6 +80,15 @@ pub fn outcome_text(report: &SendReport) -> Result<String, String> {
         .unwrap_or_default())
 }
 
+/// Refreshes only the activity timestamp on an existing peer so a reused
+/// session keeps its renamed `peer_name`, `created_at` and `session_id`.
+fn refresh_peer_activity(peer: &ChannelPeerRecord, now: String) -> ChannelPeerRecord {
+    ChannelPeerRecord {
+        last_active_at: now,
+        ..peer.clone()
+    }
+}
+
 /// Maps a DingTalk peer to a persistent Anvil session.
 pub struct ChannelSessionBridge {
     app: AppHandle,
@@ -110,6 +119,13 @@ impl ChannelSessions for ChannelSessionBridge {
         let session_state = self.app.state::<SessionState>();
         if let Some(peer) = existing.as_ref() {
             if !peer.session_id.trim().is_empty() && session_state.is_live(&peer.session_id) {
+                let refreshed = refresh_peer_activity(peer, anvil_catalog::clock::now_rfc3339());
+                catalog.with_service(|service| {
+                    service
+                        .store()
+                        .upsert_channel_peer(&refreshed)
+                        .map_err(|error| error.to_wire())
+                })?;
                 return Ok(peer.session_id.clone());
             }
         }
@@ -359,6 +375,27 @@ mod tests {
         assert!(!root.join("state").join("channels").join("escape").exists());
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn refresh_peer_activity_only_updates_last_active() {
+        let peer = ChannelPeerRecord {
+            channel_id: "ch_1_0".to_string(),
+            peer_key: "staff-1".to_string(),
+            peer_kind: "direct".to_string(),
+            peer_name: "用户改过的名字".to_string(),
+            session_id: "session-1".to_string(),
+            last_active_at: "2026-01-01T00:00:00Z".to_string(),
+            created_at: "2025-12-31T00:00:00Z".to_string(),
+        };
+        let refreshed = refresh_peer_activity(&peer, "2026-01-02T00:00:00Z".to_string());
+        assert_eq!(refreshed.last_active_at, "2026-01-02T00:00:00Z");
+        assert_eq!(refreshed.channel_id, peer.channel_id);
+        assert_eq!(refreshed.peer_key, peer.peer_key);
+        assert_eq!(refreshed.peer_kind, peer.peer_kind);
+        assert_eq!(refreshed.peer_name, "用户改过的名字");
+        assert_eq!(refreshed.session_id, "session-1");
+        assert_eq!(refreshed.created_at, "2025-12-31T00:00:00Z");
     }
 
     #[test]
