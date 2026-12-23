@@ -198,6 +198,7 @@ function installHost(options: HostOptions = {}) {
       peers = peers.map((peer) => (peer.peerKey === key ? { ...peer, peerName: name } : peer))
       return peers
     }
+    if (command === 'channel_push') return 1
     return null
   })
 
@@ -496,6 +497,60 @@ describe('channels page', () => {
     await user.click(screen.getByTestId('channel-peers-ch_1'))
     const emptyDialog = await screen.findByTestId('channel-peers-dialog')
     await waitFor(() => expect(emptyDialog).toHaveTextContent('还没有会话'))
+  })
+
+  it('pushes a test message to a peer and reports success and failure', async () => {
+    const user = userEvent.setup()
+    const host = installHost()
+    renderAt('/channels')
+    await screen.findAllByTestId('channel-card')
+
+    await user.click(screen.getByTestId('channel-peers-ch_1'))
+    const dialog = await screen.findByTestId('channel-peers-dialog')
+    await waitFor(() => expect(within(dialog).getByTestId('channel-peer-row-staff-1')).toBeInTheDocument())
+    const input = within(dialog).getByTestId('channel-peer-push-input-staff-1')
+    expect(input).toHaveValue('')
+    const button = within(dialog).getByTestId('channel-peer-push-staff-1')
+    expect(button).toBeDisabled()
+
+    await user.type(input, '部署完成了')
+    expect(button).toBeEnabled()
+    await user.click(button)
+
+    await waitFor(() =>
+      expect(host.invoke).toHaveBeenCalledWith('channel_push', {
+        id: 'ch_1',
+        peerKey: 'staff-1',
+        text: '部署完成了',
+      }),
+    )
+    await waitFor(() => expect(screen.getByTestId('channel-notice')).toHaveTextContent('已推送'))
+    cleanup()
+
+    installHost({ failAction: { command: 'channel_push', message: 'peer unavailable' } })
+    renderAt('/channels')
+    await screen.findAllByTestId('channel-card')
+    await user.click(screen.getByTestId('channel-peers-ch_1'))
+    const failedDialog = await screen.findByTestId('channel-peers-dialog')
+    await waitFor(() => expect(within(failedDialog).getByTestId('channel-peer-row-staff-1')).toBeInTheDocument())
+    await user.type(within(failedDialog).getByTestId('channel-peer-push-input-staff-1'), '重试')
+    await user.click(within(failedDialog).getByTestId('channel-peer-push-staff-1'))
+    const alert = await within(failedDialog).findByRole('alert')
+    expect(alert).toHaveTextContent('peer unavailable')
+  })
+
+  it('disables the push test for a disabled channel', async () => {
+    const user = userEvent.setup()
+    installHost()
+    renderAt('/channels')
+    await screen.findAllByTestId('channel-card')
+
+    await user.click(screen.getByTestId('channel-peers-ch_2'))
+    const dialog = await screen.findByTestId('channel-peers-dialog')
+    await waitFor(() => expect(within(dialog).getByTestId('channel-peer-row-staff-1')).toBeInTheDocument())
+    expect(within(dialog).getByTestId('channel-peer-push-input-staff-1')).toBeDisabled()
+    expect(within(dialog).getByTestId('channel-peer-push-staff-1')).toBeDisabled()
+    expect(within(dialog).getByTestId('channel-push-disabled')).toHaveTextContent('渠道未启用')
   })
 
   it('renders API failures as an alert and translates in English', async () => {

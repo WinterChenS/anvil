@@ -1027,6 +1027,15 @@ cron 为五段式：分 时 日 月 周（例：`0 9 * * 1-5` 工作日 9:00，`
 
 kind 取 preference（偏好）/ fact（事实）/ constraint（约束）/ workflow（习惯）。只记用户明确要求保留的内容，一条一句话；不要自己推测着往里写，也不要替用户记录聊天里顺口提到的琐事。写进记忆库的东西会出现在「设置 → 记忆」，并且从下一轮开始每轮都会带上。用户说「忘掉…」时先 list 找到 id 再 forget，不要凭记忆猜 id。
 
+## IM 渠道（钉钉）
+
+用户说“发到钉钉 / 完成后通知我 / 提醒我”且当前有已连接的钉钉渠道时，先 list 再 send：
+
+  node ~/.anvil/bin/anvil-channel.mjs list
+  node ~/.anvil/bin/anvil-channel.mjs send '{"channel":"ch_...","peer":"...","text":"...","paths":["out/result.png"]}'
+
+channel 可用渠道 id 或名称；peer 可用 peerKey 或显示名；paths 只能是当前渠道工作区内相对/绝对路径；不要编造 peer，没有渠道就如实说明。
+
 ## 技能（Skills）
 
 用户说「帮我安装 / 新建一个技能」时，文件必须落在应用读取的那个目录，否则「技能」页看不到：
@@ -1658,6 +1667,11 @@ mod tests {
             "",
         );
         assert!(spec.append_system_prompt.contains("anvil-browser.mjs navigate"));
+        assert!(spec.append_system_prompt.contains("anvil-channel.mjs list"));
+        assert!(
+            spec.append_system_prompt
+                .contains("anvil-channel.mjs send")
+        );
 
         let agent = anvil_catalog::model::AgentRecord::default_persona();
         let with_memory = spec_for_agent(
@@ -1671,6 +1685,18 @@ mod tests {
         // The persona's own text is not replaced; the app appends to it.
         assert!(with_memory.append_system_prompt.starts_with("历史结论摘要"));
         assert!(with_memory.append_system_prompt.contains("anvil-browser.mjs navigate"));
+        assert!(with_memory.append_system_prompt.contains("anvil-channel.mjs"));
+    }
+
+    /// A proactive push needs the agent to know the loopback CLI exists.
+    #[test]
+    fn every_session_is_told_about_the_channel_cli() {
+        let prompt = with_context(String::new(), "");
+        assert!(prompt.contains("## IM 渠道（钉钉）"));
+        assert!(prompt.contains("anvil-channel.mjs list"));
+        assert!(prompt.contains("anvil-channel.mjs send"));
+        assert!(prompt.contains("peerKey"));
+        assert!(prompt.contains("工作区"));
     }
 
     /// Read-only is the one permission mode that changes runtime arguments.

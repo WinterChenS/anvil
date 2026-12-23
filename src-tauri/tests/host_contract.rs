@@ -957,6 +957,7 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-channel-restart",
             "allow-channel-peers",
             "allow-channel-rename-peer",
+            "allow-channel-push",
             "allow-skill-detail",
             "allow-skill-read-file",
             "allow-skill-save-file",

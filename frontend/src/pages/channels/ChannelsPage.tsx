@@ -9,6 +9,7 @@ import {
   hasChannelHost,
   loadChannelPeers,
   loadChannels,
+  pushChannel,
   renameChannelPeer,
   restartChannel,
   saveChannel,
@@ -657,6 +658,8 @@ function ChannelPeersDialog({
   const [editing, setEditing] = useState<string | null>(null)
   const [name, setName] = useState('')
   const [saving, setSaving] = useState(false)
+  const [pushTexts, setPushTexts] = useState<Record<string, string>>({})
+  const [pushing, setPushing] = useState<string | null>(null)
 
   useEffect(() => {
     let active = true
@@ -684,6 +687,26 @@ function ChannelPeersDialog({
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [onClose])
+
+  const pushTest = async (peer: ChannelPeer) => {
+    if (!channel.enabled) return
+    const text = (pushTexts[peer.peerKey] ?? '').trim()
+    if (!text) {
+      setError(t('channels.push.empty'))
+      return
+    }
+    setPushing(peer.peerKey)
+    setError('')
+    try {
+      const sent = await pushChannel(channel.id, peer.peerKey, text)
+      setPushTexts((current) => ({ ...current, [peer.peerKey]: '' }))
+      onNotice(t('channels.push.sent', { count: sent }))
+    } catch (cause) {
+      setError(errorMessage(cause))
+    } finally {
+      setPushing(null)
+    }
+  }
 
   const saveRename = async (peer: ChannelPeer) => {
     const trimmed = name.trim()
@@ -745,6 +768,11 @@ function ChannelPeersDialog({
               {t('channels.peers.empty')}
             </div>
           ) : null}
+          {peers && peers.length > 0 && !channel.enabled ? (
+            <p className="ch-field-hint" data-testid="channel-push-disabled">
+              {t('channels.push.disabled')}
+            </p>
+          ) : null}
           {peers && peers.length > 0 ? (
             <div className="ch-peer-list">
               {peers.map((peer) => (
@@ -786,6 +814,36 @@ function ChannelPeersDialog({
                       <dd className="mono">{peer.lastActiveAt}</dd>
                     </div>
                   </dl>
+                  <div className="ch-peer-actions">
+                    <input
+                      className="ch-peer-input"
+                      data-testid={`channel-peer-push-input-${peer.peerKey}`}
+                      value={pushTexts[peer.peerKey] ?? ''}
+                      placeholder={t('channels.push.placeholder')}
+                      aria-label={t('channels.push.label')}
+                      disabled={!channel.enabled}
+                      onChange={(event) => {
+                        const value = event.target.value
+                        setPushTexts((current) => ({ ...current, [peer.peerKey]: value }))
+                        setError('')
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="ch-btn ch-btn-sm ch-btn-primary"
+                      data-testid={`channel-peer-push-${peer.peerKey}`}
+                      disabled={
+                        !channel.enabled ||
+                        pushing === peer.peerKey ||
+                        !(pushTexts[peer.peerKey] ?? '').trim()
+                      }
+                      onClick={() => void pushTest(peer)}
+                    >
+                      {pushing === peer.peerKey
+                        ? t('channels.push.sending')
+                        : t('channels.push.action')}
+                    </button>
+                  </div>
                   <div className="ch-peer-actions">
                     {editing === peer.peerKey ? (
                       <>
@@ -829,7 +887,6 @@ function ChannelPeersDialog({
               ))}
             </div>
           ) : null}
-          {/* Reserved for Task 12: the push test input mounts in this footer. */}
         </div>
 
         <div className="ch-dialog-foot">

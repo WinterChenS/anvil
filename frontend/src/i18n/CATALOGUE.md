@@ -860,6 +860,13 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `channels.peers.key` | PeerKey | Peer key |
 | `channels.peers.lastActive` | 最近活跃 | Last active |
 | `channels.peers.name` | 显示名 | Display name |
+| `channels.push.label` | 推送测试 | Push test |
+| `channels.push.placeholder` | 输入要推送到钉钉的测试消息 | Message to push to DingTalk |
+| `channels.push.action` | 推送测试 | Push test |
+| `channels.push.sending` | 推送中… | Sending… |
+| `channels.push.sent` | 已推送 {count} 条消息 | Pushed {count} message(s) |
+| `channels.push.disabled` | 渠道未启用，启用后才能推送 | Enable the channel before pushing |
+| `channels.push.empty` | 请输入要推送的内容 | Enter a message to push |
 | `channels.notice.saved` | 已保存渠道「{name}」 | Saved channel {name} |
 | `channels.notice.toggled` | 已更新渠道「{name}」的启用状态 | Updated whether {name} is enabled |
 | `channels.notice.restarted` | 已重载渠道「{name}」 | Reloaded {name} |

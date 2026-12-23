@@ -205,6 +205,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::channels::commands::channel_restart,
             crate::channels::commands::channel_peers,
             crate::channels::commands::channel_rename_peer,
+            crate::channels::commands::channel_push,
             crate::meetings::commands::meeting_capabilities,
             crate::meetings::commands::meeting_permission,
             crate::meetings::commands::meeting_request_permission,

@@ -193,6 +193,7 @@ pub const APP_COMMANDS: &[&str] = &[
     "channel_restart",
     "channel_peers",
     "channel_rename_peer",
+    "channel_push",
     "skill_detail",
     "skill_read_file",
     "skill_save_file",

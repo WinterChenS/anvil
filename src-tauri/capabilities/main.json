@@ -132,6 +132,7 @@
     "allow-channel-restart",
     "allow-channel-peers",
     "allow-channel-rename-peer",
+    "allow-channel-push",
     "allow-skill-detail",
     "allow-skill-read-file",
     "allow-skill-save-file",

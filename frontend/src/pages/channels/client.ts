@@ -122,3 +122,8 @@ export function loadChannelPeers(id: string): Promise<ChannelPeer[]> {
 export function renameChannelPeer(id: string, peerKey: string, name: string): Promise<ChannelPeer[]> {
   return invokeHost<ChannelPeer[]>('channel_rename_peer', { id, peerKey, name })
 }
+
+/** Push a test message to one existing peer of an enabled channel. */
+export function pushChannel(id: string, peerKey: string, text: string): Promise<number> {
+  return invokeHost<number>('channel_push', { id, peerKey, text })
+}

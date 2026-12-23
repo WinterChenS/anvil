@@ -400,6 +400,25 @@ pub async fn channel_rename_peer(
     Ok(peers)
 }
 
+/// Push a test message from the channels page to one existing peer.
+///
+/// Shares [`crate::channels::push::push_text`] with the loopback bridge: the
+/// channel must be enabled, the peer must exist and empty text is rejected.
+#[tauri::command]
+pub async fn channel_push(
+    app: AppHandle,
+    state: State<'_, CatalogState>,
+    id: String,
+    peer_key: String,
+    text: String,
+) -> Result<usize, String> {
+    let _ = &state;
+    if text.trim().is_empty() {
+        return Err("推送内容不能为空".to_string());
+    }
+    crate::channels::push::push_text(&app, &id, &peer_key, &text, &[])
+}
+
 #[cfg(test)]
 mod tests {
     use anvil_catalog::channel::{

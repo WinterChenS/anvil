@@ -90,6 +90,12 @@ fn handle(mut stream: TcpStream, app: &AppHandle, browser: &Arc<Browser>) -> std
         ("POST", "/memory/forget") => crate::memory::forget_from_agent(app, &request.body).to_string(),
         ("GET", "/connectors") => crate::connectors::list_for_agent(app).to_string(),
         ("POST", "/connector/call") => connector_call(app, &request.body).to_string(),
+        // IM channels: what an agent can push to, and the push itself. The
+        // same rows the 渠道 page shows, with no credentials in the reply.
+        ("GET", "/channels") => crate::channels::push::list_for_agent(app).to_string(),
+        ("POST", "/channel/send") => {
+            crate::channels::push::send_from_bridge(app, &request.body).to_string()
+        }
         _ => {
             return respond(
                 &mut stream,
@@ -420,6 +426,8 @@ fn write_render(port: &u16) -> Result<(), String> {
         .map_err(|error| format!("connector bridge: {error}"))?;
     std::fs::write(bin.join("anvil-memory.mjs"), MEMORY_CLI)
         .map_err(|error| format!("memory bridge: {error}"))?;
+    std::fs::write(bin.join("anvil-channel.mjs"), CHANNEL_CLI)
+        .map_err(|error| format!("channel bridge: {error}"))?;
     Ok(())
 }
 
@@ -689,6 +697,72 @@ try {
   process.exit(data.ok ? 0 : 1)
 } catch (error) {
   console.error('the Anvil bridge is not reachable: ' + error.message)
+  process.exit(1)
+}
+"##;
+
+/// The command an agent runs to push a message to a DingTalk channel peer.
+///
+/// One JSON reply, one exit code, no dependencies beyond Node itself. The
+/// channel and peer may be ids/keys or their display names; paths must stay
+/// inside the channel workspace.
+const CHANNEL_CLI: &str = r##"#!/usr/bin/env node
+// Push a message to an Anvil IM channel peer.
+//
+//   node anvil-channel.mjs list
+//   node anvil-channel.mjs send '{"channel":"ch_...","peer":"staff-1","text":"...","paths":["out/result.png"]}'
+//
+// `channel` may be a channel id or name; `peer` may be a peerKey or display
+// name. `paths` is optional and limited to files inside the channel workspace.
+import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+
+function readPort() {
+  for (const name of ['bridge.json', 'browser.json']) {
+    try {
+      return JSON.parse(readFileSync(join(homedir(), '.anvil', name), 'utf8')).port
+    } catch {}
+  }
+  return null
+}
+
+const port = readPort()
+if (!port) {
+  console.error('the Anvil bridge is not running (no ~/.anvil/bridge.json)')
+  process.exit(1)
+}
+
+const [action, ...rest] = process.argv.slice(2)
+if (!action || !['list', 'send'].includes(action)) {
+  console.error('usage: anvil-channel <list|send> [json]')
+  process.exit(2)
+}
+let params = {}
+if (rest.length > 0) {
+  try {
+    params = JSON.parse(rest.join(' '))
+  } catch (error) {
+    console.error('params must be JSON: ' + error.message)
+    process.exit(2)
+  }
+}
+
+const url =
+  action === 'list'
+    ? `http://127.0.0.1:${port}/channels`
+    : `http://127.0.0.1:${port}/channel/send`
+try {
+  const response = await fetch(url, {
+    method: action === 'list' ? 'GET' : 'POST',
+    headers: action === 'list' ? undefined : { 'content-type': 'application/json' },
+    body: action === 'list' ? undefined : JSON.stringify(params),
+  })
+  const data = await response.json()
+  console.log(JSON.stringify(data, null, 2))
+  process.exit(data.ok ? 0 : 1)
+} catch (error) {
+  console.error('the Anvil bridge did not answer: ' + error.message)
   process.exit(1)
 }
 "##;
