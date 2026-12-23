@@ -1,4 +1,4 @@
-import { cleanup, configure, fireEvent, getConfig, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, configure, fireEvent, getConfig, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -8,6 +8,7 @@ import {
   describeSessionError,
   latestSeq,
   mergeDeltaText,
+  type BrowserTabInfo,
   type RailView,
   type SessionDetail,
   type SessionEvent,
@@ -2973,6 +2974,216 @@ describe('chat rail', () => {
     expect(screen.getByTestId('chat-rail-browser-unavailable')).toHaveTextContent(
       '没有可在本机预览的页面',
     )
+  })
+})
+
+describe('chat rail browser tabs', () => {
+  afterEach(() => {
+    delete document.documentElement.dataset.browserPane
+  })
+
+  /** Host with an event bridge and a mutable browser tab strip. */
+  function installTabsHost(initialTabs: BrowserTabInfo[] = []) {
+    const calls: string[] = []
+    const lastArgs = new Map<string, unknown>()
+    const callbacks = new Map<number, (event: unknown) => void>()
+    const listeners: { event: string; id: number }[] = []
+    let nextCallback = 1
+    let nextTab = initialTabs.length
+    let tabs = initialTabs.map((tab) => ({ ...tab }))
+    let activeId = tabs.find((tab) => tab.active)?.id ?? tabs[0]?.id ?? null
+    const snapshot = () => ({
+      tabs: tabs.map((tab) => ({ ...tab, active: tab.id === activeId })),
+      activeId,
+      open: tabs.length > 0,
+      port: 1234,
+    })
+    const emit = (event: string, payload: unknown) => {
+      for (const entry of listeners.filter((item) => item.event === event)) {
+        callbacks.get(entry.id)?.({ event, id: entry.id, payload })
+      }
+    }
+    const internals = {
+      invoke: async (command: string, args?: Record<string, unknown>) => {
+        calls.push(command)
+        if (args) lastArgs.set(command, args)
+        if (command === 'plugin:event|listen') {
+          const event = String(args?.event ?? '')
+          const id = Number(args?.handler ?? 0)
+          listeners.push({ event, id })
+          return 1
+        }
+        if (command === 'plugin:event|unlisten') {
+          const id = Number(args?.eventId ?? 0)
+          const index = listeners.findIndex((entry) => entry.id === id)
+          if (index >= 0) listeners.splice(index, 1)
+          return null
+        }
+        if (command === 'catalog_snapshot' || command === 'catalog_refresh') {
+          return catalogSnapshot(false)
+        }
+        if (command === 'session_list') return { sessions: [], total: 0 }
+        if (command === 'session_projects') return []
+        if (command === 'session_open') return summary()
+        if (command === 'session_events') return []
+        if (command === 'session_detail') return detail('ok')
+        if (command === 'session_context_list') return []
+        if (command === 'session_rail') {
+          return {
+            turns: [],
+            exec: [],
+            artifacts: [],
+            sources: [],
+            references: [],
+            subagents: [],
+            browser: { state: 'unavailable', reason: '' },
+            outsidePaths: 0,
+            empty: true,
+          }
+        }
+        if (command === 'browser_tabs') return snapshot()
+        if (command === 'browser_tab_new') {
+          const id = `t${++nextTab}`
+          const url = typeof args?.url === 'string' ? args.url : 'about:blank'
+          tabs.push({ id, url, title: '', active: false })
+          activeId = id
+          return snapshot()
+        }
+        if (command === 'browser_tab_select') {
+          const id = String(args?.id ?? '')
+          if (tabs.some((tab) => tab.id === id)) activeId = id
+          return snapshot()
+        }
+        if (command === 'browser_tab_close') {
+          const id = String(args?.id ?? '')
+          const index = tabs.findIndex((tab) => tab.id === id)
+          if (index >= 0) {
+            tabs = tabs.filter((tab) => tab.id !== id)
+            if (activeId === id) {
+              activeId = tabs[Math.min(index, tabs.length - 1)]?.id ?? null
+            }
+          }
+          return snapshot()
+        }
+        return null
+      },
+      transformCallback: (callback: (event: unknown) => void) => {
+        const id = nextCallback++
+        callbacks.set(id, callback)
+        return id
+      },
+    }
+    ;(window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__ =
+      internals as unknown as TauriInternals
+    return { calls, args: (command: string) => lastArgs.get(command), emit }
+  }
+
+  async function openBrowserRail() {
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+    await waitFor(() => expect(screen.getByTestId('chat-composer')).not.toBeDisabled())
+    await userEvent.click(screen.getByTestId('chat-rail-toggle'))
+    expect(screen.getByTestId('chat-browser-tabs')).toBeInTheDocument()
+  }
+
+  it('restores native tabs, follows host events and sends tab commands', async () => {
+    const host = installTabsHost([
+      { id: 't1', url: 'https://one.example/a', title: '', active: true },
+      { id: 't2', url: 'https://two.example/b', title: 'Two', active: false },
+    ])
+    await openBrowserRail()
+
+    await waitFor(() => expect(screen.getAllByTestId('chat-browser-tab')).toHaveLength(2))
+    expect(screen.getAllByTestId('chat-browser-tab')[0]).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getAllByTestId('chat-browser-tab')[0]).toHaveTextContent('one.example')
+    expect(screen.getByTestId('chat-browser-url')).toHaveValue('https://one.example/a')
+
+    await userEvent.click(screen.getAllByTestId('chat-browser-tab')[1])
+    await waitFor(() => expect(host.args('browser_tab_select')).toMatchObject({ id: 't2' }))
+    await waitFor(() =>
+      expect(screen.getAllByTestId('chat-browser-tab')[1]).toHaveAttribute('aria-selected', 'true'),
+    )
+    await waitFor(() =>
+      expect(screen.getByTestId('chat-browser-url')).toHaveValue('https://two.example/b'),
+    )
+
+    await userEvent.click(screen.getByTestId('chat-browser-tab-new'))
+    await waitFor(() => expect(host.calls).toContain('browser_tab_new'))
+    expect(host.args('browser_tab_new')).toEqual({})
+    await waitFor(() => expect(screen.getAllByTestId('chat-browser-tab')).toHaveLength(3))
+
+    const second = screen.getAllByTestId('chat-browser-tab').find((tab) => tab.dataset.tabId === 't2')
+    expect(second).toBeDefined()
+    await userEvent.click(within(second!).getByTestId('chat-browser-tab-close'))
+    await waitFor(() => expect(host.args('browser_tab_close')).toMatchObject({ id: 't2' }))
+    await waitFor(() => expect(screen.getAllByTestId('chat-browser-tab')).toHaveLength(2))
+
+    act(() => {
+      host.emit('anvil://browser-tabs', {
+        tabs: [{ id: 't9', url: 'https://pushed.example/page', title: 'Pushed', active: true }],
+        activeId: 't9',
+        open: true,
+        port: 1234,
+      })
+    })
+    await waitFor(() => expect(screen.getByTestId('chat-browser-tab')).toHaveTextContent('Pushed'))
+    await waitFor(() =>
+      expect(screen.getByTestId('chat-browser-url')).toHaveValue('https://pushed.example/page'),
+    )
+  })
+
+  it('opens and closes tabs with Cmd/Ctrl+T and Cmd/Ctrl+W in the browser rail', async () => {
+    const host = installTabsHost([
+      { id: 't1', url: 'https://one.example/a', title: 'One', active: true },
+    ])
+    await openBrowserRail()
+    await waitFor(() => expect(screen.getAllByTestId('chat-browser-tab')).toHaveLength(1))
+
+    fireEvent.keyDown(window, { key: 't', ctrlKey: true })
+    await waitFor(() => expect(host.args('browser_tab_new')).toEqual({}))
+    await waitFor(() => expect(screen.getAllByTestId('chat-browser-tab')).toHaveLength(2))
+
+    fireEvent.keyDown(window, { key: 'w', metaKey: true })
+    await waitFor(() => expect(host.calls).toContain('browser_tab_close'))
+    await waitFor(() => expect(screen.getAllByTestId('chat-browser-tab')).toHaveLength(1))
+  })
+
+  it('keeps tabs local in iframe mode without calling native browser commands', async () => {
+    document.documentElement.dataset.browserPane = 'iframe'
+    const host = installTabsHost([])
+    await openBrowserRail()
+    expect(screen.queryByTestId('chat-browser-tab')).toBeNull()
+
+    await userEvent.click(screen.getByTestId('chat-browser-tab-new'))
+    await waitFor(() => expect(screen.getAllByTestId('chat-browser-tab')).toHaveLength(1))
+    let input = screen.getByTestId('chat-browser-url') as HTMLInputElement
+    expect(input.value).toBe('')
+    fireEvent.change(input, { target: { value: 'https://local.example/page' } })
+    fireEvent.submit(input.closest('form')!)
+    await waitFor(() =>
+      expect(screen.getByTestId('chat-rail-browser-page')).toHaveAttribute(
+        'src',
+        'https://local.example/page',
+      ),
+    )
+
+    await userEvent.click(screen.getByTestId('chat-browser-tab-new'))
+    await waitFor(() => expect(screen.getAllByTestId('chat-browser-tab')).toHaveLength(2))
+    input = screen.getByTestId('chat-browser-url') as HTMLInputElement
+    expect(input.value).toBe('')
+
+    const first = screen.getAllByTestId('chat-browser-tab')[0]
+    await userEvent.click(first)
+    await waitFor(() =>
+      expect(screen.getByTestId('chat-browser-url')).toHaveValue('https://local.example/page'),
+    )
+    await userEvent.click(within(first).getByTestId('chat-browser-tab-close'))
+    await waitFor(() => expect(screen.getAllByTestId('chat-browser-tab')).toHaveLength(1))
+    await waitFor(() => expect(screen.getByTestId('chat-browser-url')).toHaveValue(''))
+    expect(host.calls.filter((command) => command.startsWith('browser_'))).toEqual([])
   })
 })
 

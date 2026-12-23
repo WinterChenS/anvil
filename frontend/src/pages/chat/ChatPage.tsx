@@ -59,6 +59,10 @@ import {
   browserBounds,
   browserOpen,
   browserOpenFile,
+  browserTabs as fetchBrowserTabs,
+  browserTabNew,
+  browserTabSelect,
+  browserTabClose,
   loadSessionEvents,
   THINKING_LEVELS,
   type ApprovalDecision,
@@ -71,11 +75,18 @@ import {
   type SessionEvent,
   type SessionMessage,
   setSessionModel,
+  type BrowserTabInfo,
   type ThinkingLevel,
   type UiAnswer,
   type UiRequest,
 } from '../../chat/client'
-import { BROWSER_SHOW_EVENT, listenHost, type BrowserShowPayload } from '../../host/tauri'
+import {
+  BROWSER_SHOW_EVENT,
+  BROWSER_TABS_EVENT,
+  listenHost,
+  type BrowserShowPayload,
+  type BrowserTabsState,
+} from '../../host/tauri'
 import {
   bottomOffset,
   captureAnchor,
@@ -1170,6 +1181,179 @@ export default function ChatPage() {
     setRailWidthState(width)
     writeRailWidth(width)
   }
+  // Browser tab strip state is shared by the native host (events/commands) and
+  // the iframe fallback (local tabs). `browserUrl` stays the address the
+  // address bar shows; the native host remains the source of truth whenever it
+  // answers with a snapshot.
+  const [browserUrl, setBrowserUrl] = useState('')
+  const [browserTabs, setBrowserTabs] = useState<BrowserTabInfo[]>([])
+  const [browserActiveId, setBrowserActiveId] = useState<string | null>(null)
+  const browserTabsRef = useRef<BrowserTabInfo[]>([])
+  const browserActiveIdRef = useRef<string | null>(null)
+  const browserUrlRef = useRef('')
+  const localTabSeqRef = useRef(0)
+  browserTabsRef.current = browserTabs
+  browserActiveIdRef.current = browserActiveId
+  browserUrlRef.current = browserUrl
+  const noticeRef = useRef<((message: string) => void) | null>(null)
+
+  const commitBrowserTabs = useCallback((tabs: BrowserTabInfo[], activeId: string | null) => {
+    const normalized = tabs.map((tab) => ({ ...tab, active: tab.id === activeId }))
+    browserTabsRef.current = normalized
+    browserActiveIdRef.current = activeId
+    setBrowserTabs(normalized)
+    setBrowserActiveId(activeId)
+    const active = normalized.find((tab) => tab.id === activeId)
+    setBrowserUrl(active?.url ?? '')
+  }, [])
+
+  const applyBrowserTabs = useCallback(
+    (state: unknown): boolean => {
+      if (!state || typeof state !== 'object') return false
+      const payload = state as { tabs?: unknown; activeId?: unknown }
+      if (!Array.isArray(payload.tabs)) return false
+      const tabs: BrowserTabInfo[] = []
+      for (const entry of payload.tabs) {
+        if (!entry || typeof entry !== 'object') continue
+        const raw = entry as Record<string, unknown>
+        if (typeof raw.id !== 'string') continue
+        tabs.push({
+          id: raw.id,
+          url: typeof raw.url === 'string' ? raw.url : '',
+          title: typeof raw.title === 'string' ? raw.title : '',
+          active: raw.active === true,
+        })
+      }
+      const activeId =
+        typeof payload.activeId === 'string'
+          ? payload.activeId
+          : (tabs.find((tab) => tab.active)?.id ?? null)
+      commitBrowserTabs(tabs, activeId)
+      return true
+    },
+    [commitBrowserTabs],
+  )
+
+  const refreshNativeBrowserTabs = useCallback(() => {
+    if (browserPaneMode() !== 'native') return
+    void fetchBrowserTabs()
+      .then((state) => {
+        applyBrowserTabs(state)
+      })
+      .catch(() => undefined)
+  }, [applyBrowserTabs])
+
+  const openLocalBrowserUrl = useCallback(
+    (url: string, tabId?: string) => {
+      const current = browserTabsRef.current
+      if (tabId) {
+        const exists = current.some((tab) => tab.id === tabId)
+        const next = exists
+          ? current.map((tab) => (tab.id === tabId ? { ...tab, url, title: '' } : tab))
+          : [
+              ...current.map((tab) => ({ ...tab, active: false })),
+              { id: tabId, url, title: '', active: true },
+            ]
+        commitBrowserTabs(next, tabId)
+        return
+      }
+      const activeId = browserActiveIdRef.current
+      const active =
+        current.find((tab) => tab.id === activeId) ??
+        current.find((tab) => tab.active) ??
+        current[0]
+      if (active) {
+        commitBrowserTabs(
+          current.map((tab) => (tab.id === active.id ? { ...tab, url, title: '' } : tab)),
+          active.id,
+        )
+        return
+      }
+      const id = `local-${++localTabSeqRef.current}`
+      commitBrowserTabs([{ id, url, title: '', active: true }], id)
+    },
+    [commitBrowserTabs],
+  )
+
+  const removeLocalBrowserTab = useCallback(
+    (id: string) => {
+      const current = browserTabsRef.current
+      const index = current.findIndex((tab) => tab.id === id)
+      if (index < 0) return
+      const remaining = current.filter((tab) => tab.id !== id)
+      const activeId = browserActiveIdRef.current
+      let nextActive = activeId
+      if (activeId === id) {
+        const next = remaining[Math.min(index, remaining.length - 1)] ?? remaining[0] ?? null
+        nextActive = next?.id ?? null
+      }
+      commitBrowserTabs(remaining, nextActive)
+    },
+    [commitBrowserTabs],
+  )
+
+  const newBrowserTab = useCallback(() => {
+    if (browserPaneMode() === 'iframe') {
+      const id = `local-${++localTabSeqRef.current}`
+      commitBrowserTabs(
+        [...browserTabsRef.current, { id, url: '', title: '', active: true }],
+        id,
+      )
+      return
+    }
+    void browserTabNew()
+      .then((state) => {
+        if (!applyBrowserTabs(state)) {
+          const id = `local-${++localTabSeqRef.current}`
+          commitBrowserTabs(
+            [...browserTabsRef.current, { id, url: '', title: '', active: true }],
+            id,
+          )
+        }
+      })
+      .catch((cause: unknown) =>
+        noticeRef.current?.(cause instanceof Error ? cause.message : String(cause)),
+      )
+  }, [applyBrowserTabs, commitBrowserTabs])
+
+  const selectBrowserTab = useCallback(
+    (id: string) => {
+      if (browserPaneMode() === 'iframe') {
+        const current = browserTabsRef.current
+        if (current.some((tab) => tab.id === id)) commitBrowserTabs(current, id)
+        return
+      }
+      void browserTabSelect(id)
+        .then((state) => {
+          if (!applyBrowserTabs(state)) {
+            const current = browserTabsRef.current
+            if (current.some((tab) => tab.id === id)) commitBrowserTabs(current, id)
+          }
+        })
+        .catch((cause: unknown) =>
+          noticeRef.current?.(cause instanceof Error ? cause.message : String(cause)),
+        )
+    },
+    [applyBrowserTabs, commitBrowserTabs],
+  )
+
+  const closeBrowserTab = useCallback(
+    (id: string) => {
+      if (browserPaneMode() === 'iframe') {
+        removeLocalBrowserTab(id)
+        return
+      }
+      void browserTabClose(id)
+        .then((state) => {
+          if (!applyBrowserTabs(state)) removeLocalBrowserTab(id)
+        })
+        .catch((cause: unknown) =>
+          noticeRef.current?.(cause instanceof Error ? cause.message : String(cause)),
+        )
+    },
+    [applyBrowserTabs, removeLocalBrowserTab],
+  )
+
   // The agent can open a page through the bridge without touching this page.
   // The pane is the only place the user can see it, so the pane comes forward.
   useEffect(() => {
@@ -1178,9 +1362,11 @@ export default function ChatPage() {
     void listenHost<BrowserShowPayload>(BROWSER_SHOW_EVENT, (payload) => {
       const url = typeof payload?.url === 'string' ? payload.url : ''
       if (!url) return
-      setBrowserUrl(url)
+      const tabId = typeof payload?.tabId === 'string' && payload.tabId ? payload.tabId : undefined
       setRailOpen(true)
       setRailTab('browser')
+      openLocalBrowserUrl(url, tabId)
+      if (browserPaneMode() === 'native') refreshNativeBrowserTabs()
     })
       .then((cleanup) => {
         if (disposed) cleanup()
@@ -1194,17 +1380,68 @@ export default function ChatPage() {
       disposed = true
       if (unlisten) unlisten()
     }
-  }, [])
+  }, [openLocalBrowserUrl, refreshNativeBrowserTabs])
+
+  // Restore an existing host tab strip when the pane mounts, and follow every
+  // later change the host pushes. Iframe mode has no native tabs to follow.
+  useEffect(() => {
+    if (sample || browserPaneMode() !== 'native') return
+    let disposed = false
+    let unlisten: (() => void) | null = null
+    void listenHost<BrowserTabsState>(BROWSER_TABS_EVENT, (payload) => {
+      if (!disposed) applyBrowserTabs(payload)
+    })
+      .then((cleanup) => {
+        if (disposed) cleanup()
+        else unlisten = cleanup
+      })
+      .catch(() => {
+        // Older host without the tab event: the snapshot below still works.
+      })
+    void fetchBrowserTabs()
+      .then((state) => {
+        if (!disposed) applyBrowserTabs(state)
+      })
+      .catch(() => undefined)
+    return () => {
+      disposed = true
+      if (unlisten) unlisten()
+    }
+  }, [sample, applyBrowserTabs])
+
+  // Cmd/Ctrl+T opens a tab and Cmd/Ctrl+W closes the active one while the
+  // browser pane is the visible rail pane.
+  useEffect(() => {
+    if (sample || !railOpen || railTab !== 'browser') return
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return
+      const key = event.key.toLowerCase()
+      if (key === 't') {
+        event.preventDefault()
+        newBrowserTab()
+        return
+      }
+      if (key !== 'w') return
+      event.preventDefault()
+      const activeId =
+        browserActiveIdRef.current ??
+        browserTabsRef.current.find((tab) => tab.active)?.id ??
+        null
+      if (activeId) {
+        closeBrowserTab(activeId)
+      } else if (browserUrlRef.current) {
+        commitBrowserTabs([], null)
+        if (browserPaneMode() === 'native') void browserClose().catch(() => undefined)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [sample, railOpen, railTab, newBrowserTab, closeBrowserTab, commitBrowserTabs])
 
   const closePreview = () => {
     setPreview(null)
     setRailTab('artifacts')
   }
-  // The address the right pane's browser holds. The page lives in a native
-  // webview the host places over the pane, so the app only remembers where it
-  // is and asks for it.
-  const [browserUrl, setBrowserUrl] = useState('')
-  const noticeRef = useRef<((message: string) => void) | null>(null)
 
   /** Read a file in the preview pane. `origin` says how to resolve its path. */
   const showPreview = (path: string, origin: 'session' | 'path' = 'session') => {
@@ -1235,7 +1472,28 @@ export default function ChatPage() {
     setRailOpen(true)
     setRailTab('browser')
     void browserOpenFile(path)
-      .then((url) => setBrowserUrl(url))
+      .then((url) => {
+        const next = typeof url === 'string' ? url : ''
+        if (!next) return
+        setBrowserUrl(next)
+        const applyLocal = () => {
+          const id = `local-${++localTabSeqRef.current}`
+          const current = browserTabsRef.current
+          commitBrowserTabs(
+            [...current.map((tab) => ({ ...tab, active: false })), { id, url: next, title: '', active: true }],
+            id,
+          )
+        }
+        if (browserPaneMode() === 'iframe') {
+          applyLocal()
+          return
+        }
+        void fetchBrowserTabs()
+          .then((state) => {
+            if (!applyBrowserTabs(state) || browserTabsRef.current.length === 0) applyLocal()
+          })
+          .catch(() => applyLocal())
+      })
       .catch((cause: unknown) => {
         showPreview(path, origin)
         noticeRef.current?.(cause instanceof Error ? cause.message : String(cause))
@@ -1531,14 +1789,14 @@ export default function ChatPage() {
       // would only raise errors nobody can act on ("bounds" runs on every
       // resize).
       open: (url: string) => {
-        setBrowserUrl(url)
+        openLocalBrowserUrl(url)
         if (browserPaneMode() === 'iframe') return
         void browserOpen(url).catch((cause: unknown) =>
           noticeRef.current?.(cause instanceof Error ? cause.message : String(cause)),
         )
       },
       close: () => {
-        setBrowserUrl('')
+        commitBrowserTabs([], null)
         if (browserPaneMode() === 'iframe') return
         void browserClose().catch(() => undefined)
       },
@@ -1560,7 +1818,7 @@ export default function ChatPage() {
         void browserBounds(rect).catch(() => undefined)
       },
     }),
-    [],
+    [commitBrowserTabs, openLocalBrowserUrl],
   )
 
 
@@ -3157,6 +3415,11 @@ export default function ChatPage() {
                 : undefined,
             browser: browserControl,
             browserUrl,
+            browserTabs,
+            browserActiveId,
+            onBrowserTabNew: newBrowserTab,
+            onBrowserTabSelect: selectBrowserTab,
+            onBrowserTabClose: closeBrowserTab,
           }}
           open={railOpen}
           tab={railTab}

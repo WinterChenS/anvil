@@ -167,13 +167,31 @@ fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> String {
                 .get("url")
                 .and_then(Value::as_str)
                 .unwrap_or("about:blank");
-            if browser.is_open() {
-                // The address is vetted here, then handed to the page as a
-                // normalised http(s) URL — the page must not navigate to
-                // whatever a tool happened to pass.
-                match crate::browser::parse_url(url) {
-                    Ok(parsed) => {
-                        let target = parsed.to_string();
+            let new_tab = params
+                .get("newTab")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let tab_id = params
+                .get("tabId")
+                .or_else(|| params.get("tab"))
+                .and_then(Value::as_str);
+            match crate::browser::parse_url(url) {
+                Ok(parsed) => {
+                    let target = parsed.to_string();
+                    if new_tab {
+                        browser.open_new_tab(app, Some(target.clone())).map(|_| {
+                            show_active(app, browser);
+                            json!({
+                                "url": target,
+                                "tabId": browser.active_tab_id(),
+                            })
+                        })
+                    } else if let Some(id) = tab_id {
+                        browser.navigate_tab(app, Some(id), &target).map(|()| {
+                            show_pane(app, &target, Some(id));
+                            json!({ "url": target, "tabId": id })
+                        })
+                    } else if browser.is_open() {
                         // Fire-and-forget: the page draws the caption and then
                         // leaves, so waiting for an answer would wait for a
                         // document that no longer exists.
@@ -185,17 +203,53 @@ fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> String {
                             "window.__anvilBrowser ? window.__anvilBrowser.run(0, 'navigate', {params}) : (location.href = {literal})"
                         );
                         browser.run_script(&script).map(|()| {
-                            show_pane(app, &target);
+                            show_pane(app, &target, browser.active_tab_id().as_deref());
+                            json!({ "url": target })
+                        })
+                    } else {
+                        browser.open(app, &target).map(|()| {
+                            show_pane(app, &target, browser.active_tab_id().as_deref());
                             json!({ "url": target })
                         })
                     }
-                    Err(error) => Err(error),
                 }
-            } else {
-                browser.open(app, url).map(|()| {
-                    show_pane(app, url);
-                    json!({ "url": url })
-                })
+                Err(error) => Err(error),
+            }
+        }
+        "tabs" => Ok(browser.tabs_payload()),
+        "newTab" => {
+            let url = params
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            browser.open_new_tab(app, url).map(|state| {
+                show_active(app, browser);
+                state
+            })
+        }
+        "selectTab" => {
+            match params
+                .get("id")
+                .or_else(|| params.get("tabId"))
+                .or_else(|| params.get("tab"))
+                .and_then(Value::as_str)
+            {
+                Some(id) => browser.select_tab(app, id).map(|state| {
+                    show_active(app, browser);
+                    state
+                }),
+                None => Err("selectTab requires an id".to_string()),
+            }
+        }
+        "closeTab" => {
+            match params
+                .get("id")
+                .or_else(|| params.get("tabId"))
+                .or_else(|| params.get("tab"))
+                .and_then(Value::as_str)
+            {
+                Some(id) => browser.close_tab(app, id),
+                None => Err("closeTab requires an id".to_string()),
             }
         }
         "close" => browser.close().map(|()| json!(true)),
@@ -242,8 +296,34 @@ fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> String {
 /// The click the user asked for has to end somewhere they can see: a runtime
 /// that navigates while the pane is closed still gets its page loaded, so the
 /// window is told to open the pane and show it.
-fn show_pane(app: &AppHandle, url: &str) {
-    let _ = app.emit(crate::browser::SHOW_EVENT, json!({ "url": url }));
+fn show_pane(app: &AppHandle, url: &str, tab_id: Option<&str>) {
+    let payload = match tab_id {
+        Some(id) => json!({ "url": url, "tabId": id }),
+        None => json!({ "url": url }),
+    };
+    let _ = app.emit(crate::browser::SHOW_EVENT, payload);
+}
+
+/// Bring the pane forward on whichever tab is active after a tab command.
+fn show_active(app: &AppHandle, browser: &Arc<Browser>) {
+    let state = browser.tabs_payload();
+    let active_id = state
+        .get("activeId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let url = state
+        .get("tabs")
+        .and_then(Value::as_array)
+        .and_then(|tabs| {
+            tabs.iter()
+                .find(|tab| tab.get("active").and_then(Value::as_bool) == Some(true))
+        })
+        .and_then(|tab| tab.get("url"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !url.is_empty() {
+        show_pane(app, url, active_id.as_deref());
+    }
 }
 
 fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {

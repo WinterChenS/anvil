@@ -29,6 +29,25 @@ export const SYSTEM_THEME_EVENT = 'anvil://system-theme'
 /** Event the host emits when the pane should come forward on a URL. */
 export const BROWSER_SHOW_EVENT = 'anvil://browser-show'
 
+/** Event the host emits whenever the browser tab strip changes. */
+export const BROWSER_TABS_EVENT = 'anvil://browser-tabs'
+
+/** One tab in the pane browser, as the host reports it. */
+export interface BrowserTabInfo {
+  id: string
+  url: string
+  title: string
+  active: boolean
+}
+
+/** Snapshot of the pane browser's tabs, as returned by `browser_tabs`/events. */
+export interface BrowserTabsState {
+  tabs: BrowserTabInfo[]
+  activeId: string | null
+  open: boolean
+  port: number
+}
+
 /**
  * Event the host emits when a turn starts that the page did not send.
  *
@@ -56,6 +75,7 @@ export interface RuntimeInstallLogPayload {
 /** Event payload of {@link BROWSER_SHOW_EVENT}. */
 export interface BrowserShowPayload {
   url: string
+  tabId?: string
 }
 
 /** Event payload of {@link SYSTEM_THEME_EVENT}. */

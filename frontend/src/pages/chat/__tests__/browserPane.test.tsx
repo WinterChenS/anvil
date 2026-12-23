@@ -6,10 +6,10 @@
 // silently: an iframe that is never rendered, or a `bounds` report that still
 // fires and ends up moving a native view that does not exist.
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { RailView } from '../../../chat/client'
+import type { BrowserTabInfo, RailView } from '../../../chat/client'
 import { LanguageProvider } from '../../../i18n/LanguageProvider'
 import type { LanguageEnvironment } from '../../../i18n/language'
 import ChatRail, { type RailLive } from '../ChatRail'
@@ -214,6 +214,108 @@ describe('the address bar and the IME', () => {
     fireEvent.compositionEnd(input, { target: { value: 'woshi' } })
     fireEvent.submit(form!)
     expect(open).toHaveBeenCalledWith('woshi')
+  })
+})
+
+describe('browser tabs strip', () => {
+  function renderLive(live: Partial<RailLive>) {
+    const full: RailLive = {
+      view: emptyView(),
+      running: false,
+      browserUrl: 'https://example.com/report',
+      browser: { open: vi.fn(), close: vi.fn(), action: vi.fn(), bounds: vi.fn(), scroll: vi.fn() },
+      onTurn: () => undefined,
+      ...live,
+    }
+    render(
+      <LanguageProvider environment={environment}>
+        <ChatRail
+          sample={false}
+          live={full}
+          open
+          tab="browser"
+          onTab={() => undefined}
+          onClose={() => undefined}
+          onNotice={() => undefined}
+          onResize={() => undefined}
+          width={420}
+        />
+      </LanguageProvider>,
+    )
+  }
+
+  it('renders each host tab and reports select, close and new', () => {
+    const onSelect = vi.fn()
+    const onClose = vi.fn()
+    const onNew = vi.fn()
+    const tabs: BrowserTabInfo[] = [
+      { id: 't1', url: 'https://one.example/a', title: 'One', active: false },
+      { id: 't2', url: 'https://two.example/b', title: '', active: true },
+    ]
+    renderLive({
+      browserTabs: tabs,
+      browserActiveId: 't2',
+      onBrowserTabSelect: onSelect,
+      onBrowserTabClose: onClose,
+      onBrowserTabNew: onNew,
+    })
+
+    const strip = screen.getByTestId('chat-browser-tabs')
+    expect(strip).toBeInTheDocument()
+    const rows = within(strip).getAllByTestId('chat-browser-tab')
+    expect(rows).toHaveLength(2)
+    expect(rows[0]).toHaveAttribute('data-tab-id', 't1')
+    expect(rows[0]).toHaveAttribute('aria-selected', 'false')
+    expect(rows[0]).toHaveTextContent('One')
+    expect(rows[1]).toHaveAttribute('data-tab-id', 't2')
+    expect(rows[1]).toHaveAttribute('aria-selected', 'true')
+    // An empty title falls back to the URL's hostname.
+    expect(rows[1]).toHaveTextContent('two.example')
+
+    fireEvent.click(rows[0])
+    expect(onSelect).toHaveBeenCalledWith('t1')
+    fireEvent.keyDown(rows[0], { key: 'Enter' })
+    fireEvent.keyDown(rows[0], { key: ' ' })
+    expect(onSelect).toHaveBeenCalledTimes(3)
+    expect(onSelect).toHaveBeenLastCalledWith('t1')
+
+    const closeButtons = within(strip).getAllByTestId('chat-browser-tab-close')
+    expect(closeButtons[0]).toHaveAttribute('aria-label', '关闭标签页 One')
+    fireEvent.click(closeButtons[0])
+    expect(onClose).toHaveBeenCalledWith('t1')
+    // The close button must not also select the tab under it.
+    expect(onSelect).toHaveBeenCalledTimes(3)
+
+    fireEvent.click(screen.getByTestId('chat-browser-tab-new'))
+    expect(onNew).toHaveBeenCalledTimes(1)
+  })
+
+  it('falls back to untitled when a tab has neither title nor usable URL', () => {
+    renderLive({
+      browserTabs: [{ id: 't1', url: 'about:blank', title: '', active: true }],
+      browserActiveId: 't1',
+    })
+    const tab = screen.getByTestId('chat-browser-tab')
+    expect(tab).toHaveTextContent('未命名页面')
+    expect(screen.getByTestId('chat-browser-tab-close')).toHaveAttribute(
+      'aria-label',
+      '关闭标签页 未命名页面',
+    )
+  })
+
+  it('synthesizes one active tab for a lone URL and still shows the strip when empty', () => {
+    renderLive({ browserUrl: 'https://solo.example/page' })
+    const synthetic = screen.getByTestId('chat-browser-tab')
+    expect(synthetic).toHaveAttribute('data-tab-id', '__current')
+    expect(synthetic).toHaveAttribute('aria-selected', 'true')
+    expect(synthetic).toHaveTextContent('solo.example')
+    expect(screen.getByTestId('chat-browser-tab-new')).toBeInTheDocument()
+
+    cleanup()
+    renderLive({ browserUrl: '', browserTabs: [] })
+    expect(screen.getByTestId('chat-browser-tabs')).toBeInTheDocument()
+    expect(screen.queryByTestId('chat-browser-tab')).toBeNull()
+    expect(screen.getByTestId('chat-browser-tab-new')).toBeInTheDocument()
   })
 })
 

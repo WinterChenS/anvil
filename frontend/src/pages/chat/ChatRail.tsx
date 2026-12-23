@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { RailExec, RailView } from '../../chat/client'
+import type { BrowserTabInfo, RailExec, RailView } from '../../chat/client'
 import { useI18n } from '../../i18n/LanguageProvider'
 import { formatTokenAmount } from '../../format/tokens'
 import { invokeHost } from '../../host/tauri'
@@ -62,6 +62,13 @@ export interface RailLive {
   }
   /** The address the pane holds, for the address bar. */
   browserUrl?: string
+  /** The pane browser's tab strip; absent in older hosts and iframe tests. */
+  browserTabs?: BrowserTabInfo[]
+  /** Which tab the host says is active, when it reports a strip. */
+  browserActiveId?: string | null
+  onBrowserTabNew?: () => void
+  onBrowserTabSelect?: (id: string) => void
+  onBrowserTabClose?: (id: string) => void
   /**
    * Send the reader back to the turn a row came from.
    *
@@ -201,7 +208,16 @@ export default function ChatRail({
             aria-labelledby="chat-rail-tab-browser"
             className="chat-rail-pane is-browser"
           >
-            <LiveBrowser view={view} browser={live?.browser} url={live?.browserUrl ?? ''} />
+            <LiveBrowser
+              view={view}
+              browser={live?.browser}
+              url={live?.browserUrl ?? ''}
+              browserTabs={live?.browserTabs}
+              browserActiveId={live?.browserActiveId}
+              onTabNew={live?.onBrowserTabNew}
+              onTabSelect={live?.onBrowserTabSelect}
+              onTabClose={live?.onBrowserTabClose}
+            />
           </div>
         ) : null}
 
@@ -606,6 +622,28 @@ function referenceBadge(reference: { kind: string; label: string }): string {
   return (ext || 'file').slice(0, 4).toUpperCase()
 }
 
+/** The label a tab shows: its title, else its host/path, else "untitled". */
+function tabLabel(tab: BrowserTabInfo, untitled: string): string {
+  const title = tab.title.trim()
+  if (title) return title
+  const raw = tab.url.trim()
+  if (raw && raw !== 'about:blank') {
+    try {
+      const parsed = new URL(raw)
+      if (parsed.hostname) return parsed.hostname
+      const path = parsed.pathname.replace(/\/+$/, '')
+      if (path && path !== 'blank') {
+        const parts = path.split('/').filter(Boolean)
+        return parts[parts.length - 1] ?? path
+      }
+    } catch {
+      return raw
+    }
+    return raw
+  }
+  return untitled
+}
+
 /** Browser: a real webview, or the local page this build read from the project.
  *
  *  A frame cannot show most of the web — a site may refuse to be embedded — so
@@ -616,12 +654,22 @@ function LiveBrowser({
   view,
   browser,
   url,
+  browserTabs,
+  browserActiveId,
+  onTabNew,
+  onTabSelect,
+  onTabClose,
 }: {
   /** Null when no conversation is open: the browser still works, it just has
    *  no page the project produced to show. */
   view: RailView | null
   browser?: RailLive['browser']
   url: string
+  browserTabs?: BrowserTabInfo[]
+  browserActiveId?: string | null
+  onTabNew?: () => void
+  onTabSelect?: (id: string) => void
+  onTabClose?: (id: string) => void
 }) {
   const { t } = useI18n()
   const viewRef = useRef<HTMLDivElement>(null)
@@ -763,9 +811,75 @@ function LiveBrowser({
 
   const page = view?.browser.page
   const localReady = view?.browser.state === 'local' && page && showLocal
+  // A host with no tab strip yet (or a test rendering one URL) still gets a
+  // single read-only tab for the address on screen, so the strip never blinks
+  // away just because the backend is older or a fixture omits it.
+  const synthetic = !browserTabs || browserTabs.length === 0
+  const tabs: BrowserTabInfo[] =
+    !synthetic
+      ? browserTabs!
+      : url
+        ? [{ id: '__current', url, title: '', active: true }]
+        : []
+  const isActive = (tab: BrowserTabInfo) => {
+    if (synthetic) return true
+    return browserActiveId !== undefined && browserActiveId !== null
+      ? tab.id === browserActiveId
+      : tab.active
+  }
+  const untitled = t('chat.rail.browser.untitled')
 
   return (
     <div className="chat-browser" data-testid="chat-rail-browser">
+      <div className="chat-browser-tabs" data-testid="chat-browser-tabs" role="tablist">
+        {tabs.map((tab) => {
+          const label = tabLabel(tab, untitled)
+          const active = isActive(tab)
+          return (
+            <div
+              key={tab.id}
+              role="tab"
+              aria-selected={active}
+              tabIndex={active ? 0 : -1}
+              data-testid="chat-browser-tab"
+              data-tab-id={tab.id}
+              className={`chat-browser-tab${active ? ' is-active' : ''}`}
+              title={tab.url || label}
+              onClick={() => onTabSelect?.(tab.id)}
+              onKeyDown={(event) => {
+                if (event.target !== event.currentTarget) return
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault()
+                  onTabSelect?.(tab.id)
+                }
+              }}
+            >
+              <span className="chat-browser-tab-title">{label}</span>
+              <button
+                type="button"
+                className="chat-browser-tab-close"
+                data-testid="chat-browser-tab-close"
+                aria-label={t('chat.rail.browser.closeTab', { title: label })}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  onTabClose?.(tab.id)
+                }}
+              >
+                <Icon name="x" size={10} />
+              </button>
+            </div>
+          )
+        })}
+        <button
+          type="button"
+          className="chat-browser-tab-new"
+          data-testid="chat-browser-tab-new"
+          aria-label={t('chat.rail.browser.newTab')}
+          onClick={() => onTabNew?.()}
+        >
+          <Icon name="plus" size={12} />
+        </button>
+      </div>
       <form
         className="chat-browser-bar"
         onSubmit={(event) => {

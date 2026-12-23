@@ -866,6 +866,10 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-path-copy",
             "allow-browser-open",
             "allow-browser-open-path",
+            "allow-browser-tabs",
+            "allow-browser-tab-new",
+            "allow-browser-tab-select",
+            "allow-browser-tab-close",
             "allow-browser-bounds",
             "allow-browser-close",
             "allow-browser-status",
@@ -1117,7 +1121,7 @@ fn the_browser_pane_may_only_report_an_answer() {
         .iter()
         .map(|item| item.as_str().expect("string webview"))
         .collect();
-    assert_eq!(webviews, vec!["anvil-browser"]);
+    assert_eq!(webviews, vec!["anvil-browser-*"]);
     let permissions: Vec<&str> = value["permissions"]
         .as_array()
         .expect("permissions array")

@@ -1,8 +1,8 @@
 {
   "identifier": "browser-pane",
-  "description": "The page in the browser pane may report the answer to a command it ran. Nothing else: this capability is not the main window's, and the pane's webview is not in it either. The remote URLs are whatever the user asks the pane to open, so the grant has to cover any origin the pane can be on.",
+  "description": "Any page in a browser-pane tab may report the answer to a command it ran, or its URL and title. Nothing else: this capability is not the main window's, and the app webview is not in it. The remote URLs are whatever the user asks the pane to open, so the grant covers any origin the pane can be on.",
   "webviews": [
-    "anvil-browser"
+    "anvil-browser-*"
   ],
   "local": true,
   "remote": {

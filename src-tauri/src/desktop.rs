@@ -140,6 +140,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::file_actions::path_copy,
             crate::browser::browser_open,
             crate::browser::browser_open_path,
+            crate::browser::browser_tabs,
+            crate::browser::browser_tab_new,
+            crate::browser::browser_tab_select,
+            crate::browser::browser_tab_close,
             crate::browser::browser_bounds,
             crate::browser::browser_close,
             crate::browser::browser_status,
@@ -439,9 +443,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 });
             }
-            // The right pane's browser: one child webview, plus the loopback
-            // bridge a runtime's shell commands use to drive it.
+            // The right pane's browser: a tab manager over child webviews, plus
+            // the loopback bridge a runtime's shell commands use to drive it.
             let browser = std::sync::Arc::new(crate::browser::Browser::new());
+            browser.attach_app(app.handle().clone());
             app.manage(crate::browser::BrowserHandle(browser.clone()));
             // A platform can move a child view without telling anyone; this
             // reads the frame back and corrects it.

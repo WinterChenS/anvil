@@ -54,9 +54,9 @@ pub const NATIVE_PANE: bool = cfg!(any(target_os = "windows", target_os = "macos
 /// uses, and does not hold for a title bar AppKit draws (the page then starts a
 /// title bar lower, and the child lands that much too high). `apply_place` uses
 /// the AppKit conversion, which takes the inset into account either way.
-fn place_native(app: &AppHandle, x: f64, y: f64, w: f64, h: f64) -> Result<(f64, f64, f64, f64), String> {
+fn place_native(app: &AppHandle, label: &str, x: f64, y: f64, w: f64, h: f64) -> Result<(f64, f64, f64, f64), String> {
     let webview = app
-        .get_webview("anvil-browser")
+        .get_webview(label)
         .ok_or_else(|| "browser webview not found".to_string())?;
     webview
         .set_bounds(rect_for(x, y, w, h))
@@ -151,8 +151,8 @@ fn macos_describe(main: usize, child: usize, app: &AppHandle) -> Option<String> 
 
 /// Read the pane's frame back in the same coordinates `getBoundingClientRect`
 /// reports, so a drift check compares like with like.
-fn read_native(app: &AppHandle) -> Option<(f64, f64, f64, f64)> {
-    let webview = app.get_webview("anvil-browser")?;
+fn read_native(app: &AppHandle, label: &str) -> Option<(f64, f64, f64, f64)> {
+    let webview = app.get_webview(label)?;
     webview.bounds().ok().and_then(logical_of)
 }
 
@@ -418,84 +418,100 @@ fn silence_reason(attached: Option<bool>, loaded: Option<&str>, page: &str) -> S
     }
 }
 
-pub struct Browser {
-    /// The child webview, once the pane has been opened.
-    webview: Mutex<Option<Webview<tauri::Wry>>>,
+/// Event telling the window that the pane's browser tab state changed.
+pub const TABS_EVENT: &str = "anvil://browser-tabs";
+
+/// A browser with more tabs than this would spawn one native webview process
+/// per page; the cap keeps a stray `target="_blank"` loop from exhausting RAM.
+const MAX_TABS: usize = 12;
+
+#[derive(Clone)]
+struct Tab {
+    id: String,
+    label: String,
+    token: String,
+    webview: Option<Webview<tauri::Wry>>,
     /// A URL asked for while the pane had no rect to place a view on. It waits
     /// here until the pane reports one, because a webview created at a
     /// degenerate rect is created off-screen — and a page that starts its life
-    /// there may never commit its first navigation, which leaves every
-    /// following command waiting for a script the page never ran.
-    pending: Mutex<Option<String>>,
-    /// Commands waiting for the page to post their answer.
-    pending_replies: Mutex<HashMap<u64, Sender<Reply>>>,
-    /// The URL of the last load that finished. A command that times out asks
-    /// this: a page that never finished loading never had the runtime, and that
-    /// is a different failure from a page that ran it and could not answer.
-    last_load: Mutex<Option<String>>,
+    /// there may never commit its first navigation.
+    pending_url: Option<String>,
+    /// The URL of the last load that finished, for the silence diagnosis.
+    last_load: Option<String>,
+    url: String,
+    title: String,
+    /// The requested pane rect this tab was last placed at, so repeated reports
+    /// of the same rect do not make the page lay itself out again.
+    placed: Option<(f64, f64, f64, f64)>,
+    /// macOS: the main webview's `NSView` and this child's, captured once when
+    /// the child is created.
+    #[cfg(target_os = "macos")]
+    views: Option<(usize, usize)>,
+}
+
+struct TabTable {
+    tabs: Vec<Tab>,
+    active: Option<String>,
+    next: u64,
+}
+
+pub struct Browser {
+    tabs: Mutex<TabTable>,
+    /// Commands waiting for the page to post their answer, keyed by tab id and
+    /// request id. The tab token in the reply keeps one arbitrary-origin page
+    /// from answering a command that belongs to another tab.
+    pending_replies: Mutex<HashMap<(String, u64), Sender<Reply>>>,
     next_id: AtomicU64,
     /// The loopback port the page posts answers to.
     port: AtomicU16,
     /// Where the pane sits, in logical pixels.
     bounds: Mutex<(f64, f64, f64, f64)>,
-    /// How many times the native view was actually moved. A number the pane can
-    /// be asked for, because "it keeps flickering" needs a count and not an
-    /// opinion.
+    /// How many times a native view was actually moved.
     placements: AtomicU64,
-    /// macOS: the main webview's `NSView` and the child's, captured once when
-    /// the child is created. Placement needs both — the page reports a rect in
-    /// the main webview's viewport, and the child is framed in their shared
-    /// superview, whose origin the main view usually does not sit on (title bar
-    /// area). Converting between the two with AppKit needs the pair; holding
-    /// them here makes each placement a *single* main-thread hop instead of
-    /// three, which is what the timeout-prone version got wrong.
-    #[cfg(target_os = "macos")]
-    views: Mutex<Option<(usize, usize)>>,
+    /// The app handle is attached after Tauri builds the app so page state
+    /// reports and tab mutations can notify the window.
+    app: Mutex<Option<AppHandle>>,
+}
+
+fn new_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|gap| gap.as_nanos())
+        .unwrap_or(0);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u128(now);
+    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    hasher.write_u32(std::process::id());
+    format!(
+        "{:016x}{:016x}",
+        hasher.finish(),
+        (now as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    )
 }
 
 impl Browser {
     pub fn new() -> Self {
         Self {
-            webview: Mutex::new(None),
-            pending: Mutex::new(None),
+            tabs: Mutex::new(TabTable {
+                tabs: Vec::new(),
+                active: None,
+                next: 1,
+            }),
             pending_replies: Mutex::new(HashMap::new()),
-            last_load: Mutex::new(None),
             next_id: AtomicU64::new(1),
             port: AtomicU16::new(0),
             bounds: Mutex::new((0.0, 0.0, 0.0, 0.0)),
             placements: AtomicU64::new(0),
-            #[cfg(target_os = "macos")]
-            views: Mutex::new(None),
+            app: Mutex::new(None),
         }
     }
 
-    /// Place the view, using whichever path this platform needs. On macOS the
-    /// cached view pair lets placement convert through AppKit's geometry; if
-    /// the pair is missing (capture failed), native `set_bounds` still moves
-    /// the view, just without the layout-viewport correction.
-    fn apply_place(&self, app: &AppHandle, x: f64, y: f64, w: f64, h: f64) -> Result<(f64, f64, f64, f64), String> {
-        #[cfg(target_os = "macos")]
-        {
-            let pair = self.views.lock().ok().and_then(|slot| *slot);
-            if let Some((main, child)) = pair {
-                let (px, py, pw, ph) = placement(x, y, w, h);
-                return macos_place(main, child, app, px, py, pw, ph);
-            }
+    pub fn attach_app(&self, app: AppHandle) {
+        if let Ok(mut slot) = self.app.lock() {
+            *slot = Some(app);
         }
-        place_native(app, x, y, w, h)
-    }
-
-    fn apply_read(&self, app: &AppHandle) -> Option<(f64, f64, f64, f64)> {
-        #[cfg(target_os = "macos")]
-        {
-            let pair = self.views.lock().ok().and_then(|slot| *slot);
-            if let Some((main, child)) = pair {
-                if let Some(rect) = macos_read(main, child, app) {
-                    return Some(rect);
-                }
-            }
-        }
-        read_native(app)
     }
 
     pub fn set_port(&self, port: u16) {
@@ -506,38 +522,209 @@ impl Browser {
         self.port.load(Ordering::Relaxed)
     }
 
-    /// Remember that a page finished loading, so a later silence can be told
-    /// apart from a page that never got that far.
-    fn note_loaded(&self, url: String) {
-        if let Ok(mut slot) = self.last_load.lock() {
-            *slot = Some(url);
+    fn bounds_now(&self) -> Result<(f64, f64, f64, f64), String> {
+        self.bounds
+            .lock()
+            .map(|slot| *slot)
+            .map_err(|_| "browser bounds".to_string())
+    }
+
+    fn active_tab(&self) -> Option<Tab> {
+        let table = self.tabs.lock().ok()?;
+        let active = table.active.as_deref()?;
+        table.tabs.iter().find(|tab| tab.id == active).cloned()
+    }
+
+    pub fn active_tab_id(&self) -> Option<String> {
+        self.tabs.lock().ok().and_then(|table| table.active.clone())
+    }
+
+    fn is_active(&self, id: &str) -> bool {
+        self.tabs
+            .lock()
+            .ok()
+            .map(|table| table.active.as_deref() == Some(id))
+            .unwrap_or(false)
+    }
+
+    fn tab_by_id(&self, id: &str) -> Option<Tab> {
+        let table = self.tabs.lock().ok()?;
+        table.tabs.iter().find(|tab| tab.id == id).cloned()
+    }
+
+    fn tab_by_label(&self, label: &str) -> Option<Tab> {
+        let table = self.tabs.lock().ok()?;
+        table.tabs.iter().find(|tab| tab.label == label).cloned()
+    }
+
+    fn update_tab(&self, id: &str, change: impl FnOnce(&mut Tab)) {
+        if let Ok(mut table) = self.tabs.lock()
+            && let Some(tab) = table.tabs.iter_mut().find(|tab| tab.id == id)
+        {
+            change(tab);
         }
     }
 
-    fn last_load(&self) -> Option<String> {
-        self.last_load.lock().ok().and_then(|slot| slot.clone())
+    fn clear_replies(&self, tab_id: &str) {
+        if let Ok(mut pending) = self.pending_replies.lock() {
+            pending.retain(|(id, _), _| id != tab_id);
+        }
+    }
+
+    /// The public snapshot the window renders as its tab strip.
+    pub fn tabs_payload(&self) -> Value {
+        let table = match self.tabs.lock() {
+            Ok(table) => table,
+            Err(_) => {
+                return serde_json::json!({
+                    "tabs": [],
+                    "activeId": null,
+                    "open": false,
+                    "port": self.port()
+                });
+            }
+        };
+        let tabs: Vec<Value> = table
+            .tabs
+            .iter()
+            .map(|tab| {
+                serde_json::json!({
+                    "id": tab.id,
+                    "url": tab.url,
+                    "title": tab.title,
+                    "active": table.active.as_deref() == Some(tab.id.as_str()),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "tabs": tabs,
+            "activeId": table.active,
+            "open": table
+                .tabs
+                .iter()
+                .any(|tab| tab.webview.is_some()),
+            "port": self.port(),
+        })
+    }
+
+    fn emit_tabs(&self) {
+        let payload = self.tabs_payload();
+        let app = self.app.lock().ok().and_then(|slot| slot.clone());
+        if let Some(app) = app {
+            let _ = tauri::Emitter::emit(&app, TABS_EVENT, payload);
+        }
+    }
+
+    /// Place the view, using whichever path this platform needs. On macOS the
+    /// cached view pair lets placement convert through AppKit's geometry; if
+    /// the pair is missing, native `set_bounds` still moves the view.
+    fn apply_place(
+        &self,
+        app: &AppHandle,
+        tab: &Tab,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    ) -> Result<(f64, f64, f64, f64), String> {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some((main, child)) = tab.views {
+                let (px, py, pw, ph) = placement(x, y, w, h);
+                return macos_place(main, child, app, px, py, pw, ph);
+            }
+        }
+        place_native(app, &tab.label, x, y, w, h)
+    }
+
+    fn apply_read(&self, app: &AppHandle, tab: &Tab) -> Option<(f64, f64, f64, f64)> {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some((main, child)) = tab.views {
+                if let Some(rect) = macos_read(main, child, app) {
+                    return Some(rect);
+                }
+            }
+        }
+        read_native(app, &tab.label)
+    }
+
+    fn place_tab(
+        &self,
+        app: &AppHandle,
+        tab: &Tab,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    ) -> Result<(f64, f64, f64, f64), String> {
+        let actual = self.apply_place(app, tab, x, y, w, h)?;
+        self.update_tab(&tab.id, |current| {
+            current.placed = Some((x, y, w, h));
+        });
+        Ok(actual)
+    }
+
+    fn park_tab(&self, app: &AppHandle, tab: &Tab) {
+        if tab.webview.is_none() {
+            return;
+        }
+        let _ = self.place_tab(app, tab, 0.0, 0.0, 0.0, 0.0);
+    }
+
+    /// Remember that a page finished loading, so a later silence can be told
+    /// apart from a page that never got that far.
+    fn note_loaded(&self, tab_id: &str, url: String) {
+        let mut changed = false;
+        if let Ok(mut table) = self.tabs.lock()
+            && let Some(tab) = table.tabs.iter_mut().find(|tab| tab.id == tab_id)
+        {
+            tab.last_load = Some(url.clone());
+            if tab.url != url {
+                tab.url = url;
+                changed = true;
+            }
+            tab.pending_url = None;
+        }
+        if changed {
+            self.emit_tabs();
+        }
+    }
+
+    fn note_state(&self, tab_id: &str, url: Option<String>, title: Option<String>) {
+        let mut changed = false;
+        if let Ok(mut table) = self.tabs.lock()
+            && let Some(tab) = table.tabs.iter_mut().find(|tab| tab.id == tab_id)
+        {
+            if let Some(url) = url
+                && !url.is_empty()
+                && tab.url != url
+            {
+                tab.url = url;
+                changed = true;
+            }
+            if let Some(title) = title
+                && tab.title != title
+            {
+                tab.title = title;
+                changed = true;
+            }
+        }
+        if changed {
+            self.emit_tabs();
+        }
     }
 
     /// Whether the captured native view is still in a window, when the platform
     /// can say.
-    ///
-    /// A pane that is closed from its own chrome, or rebuilt, can leave the
-    /// handle pointing at a view AppKit already removed: every later command
-    /// then talks to nothing, and `open` looks like it worked because the call
-    /// itself succeeded. macOS answers this (`superview` goes nil); elsewhere
-    /// there is no cheap fact, and the answer is `None` rather than a guess.
-    ///
-    /// Deliberately does not touch the webview slot: every caller already holds
-    /// that lock (`std::sync::Mutex` does not re-enter).
-    fn views_attached(&self) -> Option<bool> {
+    fn views_attached(&self, tab: &Tab) -> Option<bool> {
         #[cfg(target_os = "macos")]
         {
             use objc2::msg_send;
-            if let Some((_, child)) = self.views.lock().ok().and_then(|slot| *slot) {
+            if let Some((_, child)) = tab.views {
                 let view = child as *mut objc2::runtime::AnyObject;
                 // SAFETY: the pair is captured from live views and cleared when
-                // the pane closes; AppKit answers nil for a torn-down view
-                // instead of trapping.
+                // the tab closes; AppKit answers nil for a torn-down view.
                 let (superview, was_in): (
                     *mut objc2::runtime::AnyObject,
                     *mut objc2::runtime::AnyObject,
@@ -545,148 +732,266 @@ impl Browser {
                 return Some(!superview.is_null() && !was_in.is_null());
             }
         }
+        let _ = tab;
         None
     }
 
-    /// Open the pane on `url`, or navigate the one that is already open.
+    /// Open `url` in the active tab, or create the first tab if none exists.
     pub fn open(&self, app: &AppHandle, url: &str) -> Result<(), String> {
         if !NATIVE_PANE {
-            // A real failure, not something the caller can retry around: the
-            // view would land as a sibling of the app's own webview and eat
-            // half the window. The page knows and uses a frame, so this is only
-            // reachable from a tool call — say what to do instead of what broke.
             return Err(
                 "this platform cannot place an embedded webview; open the address with the system browser"
                     .to_string(),
             );
         }
-        let mut slot = self
-            .webview
-            .lock()
-            .map_err(|_| "browser lock".to_string())?;
-        if slot.is_some() && self.views_attached() == Some(false) {
-            // The view was torn down from under the handle (pane closed, or a
-            // rebuild): `navigate` on it succeeds and does nothing, which is
-            // the "open returns ok, the page never changes" report. Drop it and
-            // start over instead of pretending.
-            if let Some(stale) = slot.take() {
-                let _ = stale.close();
-            }
-            #[cfg(target_os = "macos")]
-            {
-                if let Ok(mut views) = self.views.lock() {
-                    *views = None;
-                }
-            }
+        let parsed = parse_url(url)?;
+        let target = parsed.to_string();
+        let Some(tab) = self.active_tab() else {
+            self.new_tab(app, Some(target), true)?;
+            return Ok(());
+        };
+        self.navigate_tab_state(app, tab, parsed, target)
+    }
+
+    /// Navigate one tab (or the active one when `tab_id` is absent).
+    pub fn navigate_tab(
+        &self,
+        app: &AppHandle,
+        tab_id: Option<&str>,
+        url: &str,
+    ) -> Result<(), String> {
+        if !NATIVE_PANE {
+            return Err(
+                "this platform cannot place an embedded webview; open the address with the system browser"
+                    .to_string(),
+            );
         }
-        if let Some(webview) = slot.as_ref() {
-            let parsed = parse_url(url)?;
+        let parsed = parse_url(url)?;
+        let target = parsed.to_string();
+        let tab = match tab_id {
+            Some(id) => self
+                .tab_by_id(id)
+                .ok_or_else(|| format!("no browser tab {id}"))?,
+            None => match self.active_tab() {
+                Some(tab) => tab,
+                None => {
+                    self.new_tab(app, Some(target), true)?;
+                    return Ok(());
+                }
+            },
+        };
+        self.navigate_tab_state(app, tab, parsed, target)
+    }
+
+    fn navigate_tab_state(
+        &self,
+        app: &AppHandle,
+        tab: Tab,
+        parsed: tauri::Url,
+        target: String,
+    ) -> Result<(), String> {
+        if let Some(webview) = tab.webview.as_ref() {
+            if self.views_attached(&tab) == Some(false) {
+                // The view was torn down from under the handle: drop it and
+                // start over instead of pretending navigation worked.
+                if let Some(stale) = tab.webview.as_ref() {
+                    let _ = stale.close();
+                }
+                self.update_tab(&tab.id, |current| {
+                    current.webview = None;
+                    current.pending_url = Some(target.clone());
+                    current.url = target.clone();
+                    current.placed = None;
+                    #[cfg(target_os = "macos")]
+                    {
+                        current.views = None;
+                    }
+                });
+                self.emit_tabs();
+                let (_, _, w, h) = self.bounds_now()?;
+                if w > 1.0 && h > 1.0 && self.is_active(&tab.id) {
+                    self.spawn_tab(app, &tab.id)?;
+                }
+                return Ok(());
+            }
             webview
                 .navigate(parsed)
                 .map_err(|error| format!("navigate: {error}"))?;
+            self.update_tab(&tab.id, |current| {
+                current.url = target;
+                current.title.clear();
+            });
+            self.emit_tabs();
             return Ok(());
         }
-        let (_, _, w, h) = *self
-            .bounds
-            .lock()
-            .map_err(|_| "browser bounds".to_string())?;
-        if w <= 1.0 || h <= 1.0 {
-            // No rect to place a view on yet. The pane is told to come forward
-            // (`SHOW_EVENT`); when it does, its first rect report creates the
-            // view on-screen. Creating it here would park it off-screen at
-            // 1×1, and a page born there can stall before its first commit —
-            // every command after that waits for a script that never ran,
-            // which is exactly "the site stays blank and `text` times out".
-            *self
-                .pending
-                .lock()
-                .map_err(|_| "browser pending".to_string())? = Some(url.to_string());
-            return Ok(());
+        self.update_tab(&tab.id, |current| {
+            current.pending_url = Some(target.clone());
+            current.url = target;
+        });
+        self.emit_tabs();
+        let bounds = self.bounds_now()?;
+        if bounds.2 > 1.0 && bounds.3 > 1.0 && self.is_active(&tab.id) {
+            self.spawn_tab(app, &tab.id)?;
         }
-        self.spawn(app, url, &mut slot)
+        Ok(())
     }
 
-    /// Create the webview at the rect the pane last reported. The caller holds
-    /// the webview lock; `add_child` blocks on the main thread, and nothing on
-    /// the main thread takes that lock, so the wait is safe.
-    fn spawn(
+    /// Create a tab. `url` may be omitted for a blank new-tab page.
+    pub fn new_tab(
         &self,
         app: &AppHandle,
-        url: &str,
-        slot: &mut Option<Webview<tauri::Wry>>,
-    ) -> Result<(), String> {
-        let (x, y, w, h) = *self
-            .bounds
-            .lock()
-            .map_err(|_| "browser bounds".to_string())?;
+        url: Option<String>,
+        activate: bool,
+    ) -> Result<Value, String> {
+        if !NATIVE_PANE {
+            return Err(
+                "this platform cannot place an embedded webview; open the address with the system browser"
+                    .to_string(),
+            );
+        }
+        let raw = url.unwrap_or_else(|| "about:blank".to_string());
+        let parsed = parse_url(&raw)?;
+        let target = parsed.to_string();
+        let (id, old_active) = {
+            let mut table = self
+                .tabs
+                .lock()
+                .map_err(|_| "browser tabs".to_string())?;
+            if table.tabs.len() >= MAX_TABS {
+                return Err(format!("too many browser tabs (limit {MAX_TABS})"));
+            }
+            let number = table.next;
+            table.next += 1;
+            let id = format!("t{number}");
+            let label = format!("anvil-browser-t{number}");
+            let token = new_token();
+            let old_active = if activate {
+                table.active.clone().and_then(|active| {
+                    table.tabs.iter().find(|tab| tab.id == active).cloned()
+                })
+            } else {
+                None
+            };
+            table.tabs.push(Tab {
+                id: id.clone(),
+                label,
+                token,
+                webview: None,
+                pending_url: Some(target.clone()),
+                last_load: None,
+                url: target.clone(),
+                title: String::new(),
+                placed: None,
+                #[cfg(target_os = "macos")]
+                views: None,
+            });
+            if activate {
+                table.active = Some(id.clone());
+            }
+            (id, old_active)
+        };
+        if let Some(old) = old_active {
+            if old.id != id && old.webview.is_some() {
+                self.park_tab(app, &old);
+            }
+        }
+        self.emit_tabs();
+        let bounds = self.bounds_now()?;
+        if bounds.2 > 1.0 && bounds.3 > 1.0 {
+            self.spawn_tab(app, &id)?;
+        }
+        Ok(self.tabs_payload())
+    }
+
+    /// Create a new active tab on `url` (or about:blank).
+    pub fn open_new_tab(&self, app: &AppHandle, url: Option<String>) -> Result<Value, String> {
+        self.new_tab(app, url, true)
+    }
+
+    /// Create the native webview for a tab at the rect the pane last reported.
+    fn spawn_tab(&self, app: &AppHandle, tab_id: &str) -> Result<(), String> {
+        let Some(tab) = self.tab_by_id(tab_id) else {
+            return Err(format!("no browser tab {tab_id}"));
+        };
+        if tab.webview.is_some() {
+            return Ok(());
+        }
+        let (x, y, w, h) = self.bounds_now()?;
+        if w <= 1.0 || h <= 1.0 {
+            // Wait for the pane's first real rect; a page born off-screen can
+            // stall before its first commit.
+            return Ok(());
+        }
+        let active = self.is_active(tab_id);
+        let target = tab
+            .pending_url
+            .clone()
+            .or_else(|| (!tab.url.is_empty()).then(|| tab.url.clone()))
+            .unwrap_or_else(|| "about:blank".to_string());
+        let parsed = parse_url(&target)?;
         let window = app
             .get_window("main")
             .ok_or_else(|| "main window is gone".to_string())?;
-        let script = page_runtime(self.port());
+        let script = page_runtime(&tab.id, &tab.token, self.port());
         let boot = script.clone();
         let watcher = app.try_state::<BrowserHandle>().map(|handle| handle.get());
-        // Following a link is the pane's own job. See `on_new_window` below.
-        let follow = app.clone();
-        let (px, py, pw, ph) = placement(x, y, w, h);
+        let watcher_load = watcher.clone();
+        let watcher_new = watcher.clone();
+        let tab_id_owned = tab.id.clone();
+        let follow_app = app.clone();
+        let label = tab.label.clone();
+        let (cx, cy, cw, ch) = if active {
+            placement(x, y, w, h)
+        } else {
+            placement(0.0, 0.0, 0.0, 0.0)
+        };
         let webview = window
             .add_child(
                 tauri::WebviewBuilder::new(
-                    "anvil-browser",
-                    tauri::WebviewUrl::External(parse_url(url)?),
+                    label,
+                    tauri::WebviewUrl::External(parsed),
                 )
                 .initialization_script(&script)
-                // The same runtime again once a load finishes. The
-                // initialization script is what normally installs it, but a
-                // page that starts on `about:blank` and is replaced by the real
-                // document is exactly where an injection can race the commit —
-                // and a runtime that is not there is a pointer that never
-                // appears. The script returns immediately when already present.
+                // Re-inject the runtime after every finished load: an
+                // initialization script can race the first real document when
+                // the page starts on about:blank.
                 .on_page_load(move |webview, payload| {
                     if payload.event() == tauri::webview::PageLoadEvent::Finished {
-                        if let Some(browser) = watcher.as_ref() {
-                            browser.note_loaded(payload.url().to_string());
+                        if let Some(browser) = watcher_load.as_ref() {
+                            browser.note_loaded(&tab_id_owned, payload.url().to_string());
                         }
                         let _ = webview.eval(&boot);
                     }
                 })
-                // `target="_blank"` and `window.open` used to be dead clicks:
-                // wry cancels a new-window request when no handler is
-                // installed, so the browser never showed the page and the
-                // reader saw a link that did nothing. The pane is where this
-                // app shows pages, so the page follows the link in place.
-                // `about:blank` is the "open a popup, then set its location"
-                // pattern; navigating there would throw the current page away
-                // for a window that no longer exists, so it is ignored.
+                // A real browser opens target="_blank" / window.open in a new
+                // tab. This callback runs on the main thread, so creating the
+                // child webview is handed to a worker: `add_child` waits for
+                // the main thread and would otherwise wait for itself.
                 .on_new_window(move |url, _features| {
-                    if url.scheme() != "about"
-                        && let Some(pane) = follow.get_webview("anvil-browser")
-                    {
-                        let _ = pane.navigate(url);
+                    if url.scheme() != "about" {
+                        let app = follow_app.clone();
+                        let watcher = watcher_new.clone();
+                        std::thread::spawn(move || {
+                            if let Some(browser) = watcher.as_ref() {
+                                let _ = browser.new_tab(&app, Some(url.to_string()), true);
+                            }
+                        });
                     }
                     tauri::webview::NewWindowResponse::Deny
                 }),
-                LogicalPosition::new(px, py),
-                LogicalSize::new(pw, ph),
+                LogicalPosition::new(cx, cy),
+                LogicalSize::new(cw, ch),
             )
             .map_err(|error| format!("open browser: {error}"))?;
-        // Clear wry's autoresizing mask (AppKit would otherwise move the child
-        // on its own after the pane has reported) and capture the view pair
-        // every later placement converts through — both in one main-thread hop.
-        // A failed capture is not fatal: placement falls back to native
-        // `set_bounds`, which moves the view but without the title-bar
-        // correction, so say so in the log rather than failing silently.
+        #[cfg(target_os = "macos")]
+        let mut pair = None;
         #[cfg(target_os = "macos")]
         {
             match capture_views(app, &webview) {
-                Some(pair) => {
-                    if let Ok(mut views) = self.views.lock() {
-                        *views = Some(pair);
-                    }
-                    // `add_child` framed the view from the raw DOM rect, which
-                    // ignores the main view's title-bar offset. Re-place it now,
-                    // through the AppKit conversion, so the page is born on the
-                    // pane instead of over the address bar.
-                    let _ = macos_place(pair.0, pair.1, app, px, py, pw, ph);
+                Some(captured) => {
+                    pair = Some(captured);
+                    let (px, py, pw, ph) = placement(cx, cy, cw, ch);
+                    let _ = macos_place(captured.0, captured.1, app, px, py, pw, ph);
                 }
                 None => {
                     if let Some(host) = app.try_state::<crate::state::HostState>() {
@@ -697,25 +1002,129 @@ impl Browser {
                 }
             }
         }
-        *slot = Some(webview);
-        // The view was created at whatever rect the pane had reported so far. A
-        // report that arrives as the pane settles (the address bar appearing,
-        // a tab change) updates that rect; this places the view there once the
-        // layout is quiet, so a page is never created over the address bar.
+        self.update_tab(tab_id, |current| {
+            current.webview = Some(webview);
+            current.pending_url = None;
+            current.url = target;
+            current.placed = None;
+            #[cfg(target_os = "macos")]
+            {
+                current.views = pair;
+            }
+        });
+        let updated = self.tab_by_id(tab_id).unwrap_or(tab);
+        if active {
+            self.place_tab(app, &updated, x, y, w, h)?;
+        } else {
+            self.park_tab(app, &updated);
+        }
         #[cfg(target_os = "macos")]
         settle_later(app);
+        self.emit_tabs();
         Ok(())
     }
 
-    /// Move the pane. A closed pane is parked off-screen rather than destroyed:
-    /// coming back should not reload the page the agent was in the middle of.
-    /// Move the pane to a reported rect.
-    ///
-    /// `Ok(true)` means the view was actually placed: the rect was new, or the
-    /// previous placement failed and this one retried. `Ok(false)` is a report
-    /// that asked for where the view already is — placing again would only make
-    /// it lay itself out a second time (a flicker, and on macOS a frame change
-    /// under a focused page, which is exactly what an open IME does not want).
+    /// Make one tab active, parking the previous one off-screen.
+    pub fn select_tab(&self, app: &AppHandle, id: &str) -> Result<Value, String> {
+        let (old_active, selected) = {
+            let mut table = self
+                .tabs
+                .lock()
+                .map_err(|_| "browser tabs".to_string())?;
+            let selected = table
+                .tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .cloned()
+                .ok_or_else(|| format!("no browser tab {id}"))?;
+            let old_id = table.active.clone();
+            if old_id.as_deref() == Some(id) {
+                (None, selected)
+            } else {
+                table.active = Some(id.to_string());
+                let old = old_id.and_then(|old_id| {
+                    table.tabs.iter().find(|tab| tab.id == old_id).cloned()
+                });
+                (old, selected)
+            }
+        };
+        if let Some(old) = old_active
+            && old.webview.is_some()
+        {
+            self.park_tab(app, &old);
+        }
+        let selected = self.tab_by_id(&selected.id).unwrap_or(selected);
+        if selected.webview.is_some() {
+            let (x, y, w, h) = self.bounds_now()?;
+            if w > 1.0 && h > 1.0 {
+                let _ = self.place_tab(app, &selected, x, y, w, h);
+            } else {
+                self.park_tab(app, &selected);
+            }
+        } else {
+            let (_, _, w, h) = self.bounds_now()?;
+            if w > 1.0 && h > 1.0 {
+                self.spawn_tab(app, &selected.id)?;
+            }
+        }
+        self.emit_tabs();
+        #[cfg(target_os = "macos")]
+        settle_later(app);
+        Ok(self.tabs_payload())
+    }
+
+    /// Close one tab, selecting its neighbour when the active tab goes away.
+    pub fn close_tab(&self, app: &AppHandle, id: &str) -> Result<Value, String> {
+        let (removed, was_active) = {
+            let mut table = self
+                .tabs
+                .lock()
+                .map_err(|_| "browser tabs".to_string())?;
+            let Some(position) = table.tabs.iter().position(|tab| tab.id == id) else {
+                return Ok(self.tabs_payload());
+            };
+            let was_active = table.active.as_deref() == Some(id);
+            let removed = table.tabs.remove(position);
+            if was_active {
+                if table.tabs.is_empty() {
+                    table.active = None;
+                } else {
+                    let next = if position < table.tabs.len() {
+                        position
+                    } else {
+                        table.tabs.len() - 1
+                    };
+                    table.active = Some(table.tabs[next].id.clone());
+                }
+            }
+            (removed, was_active)
+        };
+        if let Some(webview) = removed.webview.as_ref() {
+            let _ = webview.close();
+        }
+        self.clear_replies(&removed.id);
+        if was_active
+            && let Some(tab) = self.active_tab()
+        {
+            let (x, y, w, h) = self.bounds_now()?;
+            if tab.webview.is_some() {
+                if w > 1.0 && h > 1.0 {
+                    let _ = self.place_tab(app, &tab, x, y, w, h);
+                } else {
+                    self.park_tab(app, &tab);
+                }
+            } else if w > 1.0 && h > 1.0 {
+                let _ = self.spawn_tab(app, &tab.id);
+            }
+        }
+        self.emit_tabs();
+        #[cfg(target_os = "macos")]
+        settle_later(app);
+        Ok(self.tabs_payload())
+    }
+
+    /// Move the pane to a reported rect. A closed pane is parked off-screen
+    /// rather than destroyed: coming back should not reload the page.
     pub fn set_bounds(
         &self,
         app: &AppHandle,
@@ -725,83 +1134,47 @@ impl Browser {
         h: f64,
     ) -> Result<bool, String> {
         let real = w > 1.0 && h > 1.0;
-        let mut slot = self
-            .webview
-            .lock()
-            .map_err(|_| "browser lock".to_string())?;
-        if slot.is_some() {
-            let same = *self
-                .bounds
-                .lock()
-                .map_err(|_| "browser bounds".to_string())?
-                == (x, y, w, h);
-            if same {
-                // Same place, same size. Placing a webview makes it lay itself out
-                // again, and a repeated placement is a visible flicker with nothing
-                // to show for it.
-                return Ok(false);
-            }
-            return match self.apply_place(app, x, y, w, h) {
-                Ok(_) => {
-                    *self
-                        .bounds
-                        .lock()
-                        .map_err(|_| "browser bounds".to_string())? = (x, y, w, h);
-                    self.placements.fetch_add(1, Ordering::Relaxed);
-                    Ok(true)
-                }
-                Err(error) => {
-                    // A failed placement must not be remembered. The pane keeps
-                    // reporting the same rect, and the check above would swallow
-                    // every retry — the native view would sit at its old place for
-                    // good, which is exactly what "the page drifted and stayed
-                    // there" looks like.
-                    Err(format!("browser bounds: {error}"))
-                }
-            };
-        }
-        // There is no view yet. Remembering the rect — even a degenerate one,
-        // which is a closed pane — is what makes the next `open` or the report
-        // below create the view where the pane already is. A page the runtime
-        // asked for while the pane had no rect has been waiting for exactly
-        // this report: the pane's first real rect, which is where the view is
-        // created — on-screen, where its first navigation can commit and its
-        // script can answer.
         *self
             .bounds
             .lock()
             .map_err(|_| "browser bounds".to_string())? = (x, y, w, h);
-        if real
-            && let Some(url) = self
-                .pending
-                .lock()
-                .map_err(|_| "browser pending".to_string())?
-                .take()
-        {
-            return self.spawn(app, &url, &mut slot).map(|()| true);
+        let Some(tab) = self.active_tab() else {
+            return Ok(false);
+        };
+        if tab.webview.is_some() {
+            if tab.placed == Some((x, y, w, h)) {
+                return Ok(false);
+            }
+            return match self.place_tab(app, &tab, x, y, w, h) {
+                Ok(_) => {
+                    self.placements.fetch_add(1, Ordering::Relaxed);
+                    Ok(true)
+                }
+                Err(error) => Err(format!("browser bounds: {error}")),
+            };
+        }
+        if real && tab.pending_url.is_some() {
+            self.spawn_tab(app, &tab.id)?;
+            return Ok(true);
         }
         Ok(false)
     }
 
-    /// Place the view at the last reported rect again, ignoring the "same
-    /// place" shortcut, and report what the native view says its frame is.
-    ///
-    /// The readback is the point: a placement the platform ignored looks
-    /// exactly like a placement that arrived too early, and only the view's own
-    /// frame tells them apart. It travels back to the host log, so "it still
-    /// drifts" can be answered with a number instead of another guess.
+    /// Place the active view at the last reported rect again, ignoring the
+    /// "same place" shortcut, and report what the native view says its frame is.
     pub fn reapply(&self, app: &AppHandle) -> Result<String, String> {
-        let (x, y, w, h) = *self
-            .bounds
-            .lock()
-            .map_err(|_| "browser bounds".to_string())?;
-        if !self.is_open() {
+        let Some(tab) = self.active_tab() else {
+            return Ok("no webview".to_string());
+        };
+        if tab.webview.is_none() {
             return Ok("no webview".to_string());
         }
+        let (x, y, w, h) = self.bounds_now()?;
         let (px, py, pw, ph) = placement(x, y, w, h);
-        // On macOS the placement also brings the view to the front, so a
-        // theme switch cannot bury the page under the app's own webview.
-        let read = self.apply_place(app, x, y, w, h)?;
+        let read = self.apply_place(app, &tab, x, y, w, h)?;
+        self.update_tab(&tab.id, |current| {
+            current.placed = Some((x, y, w, h));
+        });
         self.placements.fetch_add(1, Ordering::Relaxed);
         let asked = format!("{px:.0},{py:.0} {pw:.0}x{ph:.0}");
         Ok(format!(
@@ -810,21 +1183,19 @@ impl Browser {
         ))
     }
 
-    /// Puts the view back if it is not where the pane says it should be.
-    ///
-    /// The last resort against a platform that moves a child view behind the
-    /// app's back: one readback every second and a half, and a placement only
-    /// when the numbers disagree. A parked pane (no size) is left alone — it is
-    /// off-screen on purpose.
+    /// Puts the active view back if it is not where the pane says it should be.
     pub fn check(&self, app: &AppHandle) -> Result<Option<String>, String> {
-        let want = *self
-            .bounds
-            .lock()
-            .map_err(|_| "browser bounds".to_string())?;
-        if want.2 <= 1.0 || want.3 <= 1.0 || !self.is_open() {
+        let Some(tab) = self.active_tab() else {
+            return Ok(None);
+        };
+        if tab.webview.is_none() {
             return Ok(None);
         }
-        let Some(actual) = self.apply_read(app) else {
+        let want = self.bounds_now()?;
+        if want.2 <= 1.0 || want.3 <= 1.0 {
+            return Ok(None);
+        }
+        let Some(actual) = self.apply_read(app, &tab) else {
             return Ok(None);
         };
         let close_enough = (actual.0 - want.0).abs() <= 1.5
@@ -838,7 +1209,10 @@ impl Browser {
             "{:.0},{:.0} {:.0}x{:.0}",
             actual.0, actual.1, actual.2, actual.3
         );
-        self.apply_place(app, want.0, want.1, want.2, want.3)?;
+        self.apply_place(app, &tab, want.0, want.1, want.2, want.3)?;
+        self.update_tab(&tab.id, |current| {
+            current.placed = Some(want);
+        });
         self.placements.fetch_add(1, Ordering::Relaxed);
         Ok(Some(format!(
             "was at {found}, put back on {:.0},{:.0} {:.0}x{:.0}",
@@ -846,81 +1220,55 @@ impl Browser {
         )))
     }
 
+    /// Close every tab and release their native views.
     pub fn close(&self) -> Result<(), String> {
-        let mut slot = self
-            .webview
-            .lock()
-            .map_err(|_| "browser lock".to_string())?;
-        if let Some(webview) = slot.take() {
-            webview
-                .close()
-                .map_err(|error| format!("close browser: {error}"))?;
-        }
-        // A URL waiting for a rect belongs to the view that is now gone; the
-        // next `open` decides again where its page starts life.
-        *self
-            .pending
-            .lock()
-            .map_err(|_| "browser pending".to_string())? = None;
-        if let Ok(mut slot) = self.last_load.lock() {
-            *slot = None;
-        }
-        // The captured pair points at the view that just died. Dropping it
-        // makes the next spawn capture fresh ones; placement meanwhile falls
-        // back to native `set_bounds` instead of messaging a freed view.
-        #[cfg(target_os = "macos")]
-        {
-            if let Ok(mut views) = self.views.lock() {
-                *views = None;
+        let tabs = {
+            let mut table = self
+                .tabs
+                .lock()
+                .map_err(|_| "browser tabs".to_string())?;
+            table.active = None;
+            std::mem::take(&mut table.tabs)
+        };
+        for tab in tabs {
+            if let Some(webview) = tab.webview.as_ref() {
+                let _ = webview.close();
             }
+            self.clear_replies(&tab.id);
         }
+        self.emit_tabs();
         Ok(())
     }
 
-    /// How many real placements the view has had since launch.
+    /// How many real placements views have had since launch.
     pub fn placements(&self) -> u64 {
         self.placements.load(Ordering::Relaxed)
     }
 
     pub fn is_open(&self) -> bool {
-        self.webview
-            .lock()
-            .map(|slot| slot.is_some())
+        self.active_tab()
+            .map(|tab| tab.webview.is_some())
             .unwrap_or(false)
     }
 
-    /// The address the page is on, for the watchdog's log. A page that stays on
-    /// `about:blank` after a navigation never committed it; that is the one
-    /// fact that separates "the network never answered" from "the script did".
+    /// The address the active page is on, for the watchdog's log.
     pub fn page_url(&self) -> Option<String> {
-        let slot = self.webview.lock().ok()?;
-        let webview = slot.as_ref()?;
-        webview.url().ok().map(|url| url.to_string())
+        let tab = self.active_tab()?;
+        tab.webview
+            .as_ref()?
+            .url()
+            .ok()
+            .map(|url| url.to_string())
     }
 
-    /// A PNG of what the page looks like right now.
-    ///
-    /// Reading the DOM tells a caller what the page *says*; it cannot tell it
-    /// whether the page actually rendered, whether a dialog is covering the
-    /// button, or whether the layout broke. This is the other half.
-    ///
-    /// The picture goes to a file because that is what a caller can pass on:
-    /// a tool result, an attachment, a preview. `target` is honoured when given
-    /// (a relative path resolves against the working directory); otherwise the
-    /// shot lands in the system temp folder, which every reader can reach.
+    /// A PNG of what the active page looks like right now.
     pub fn capture(&self, target: Option<&str>) -> Result<Value, String> {
-        let webview = {
-            let slot = self
-                .webview
-                .lock()
-                .map_err(|_| "browser lock".to_string())?;
-            slot.as_ref()
-                .cloned()
-                .ok_or_else(|| "the browser pane is not open".to_string())?
+        let Some(tab) = self.active_tab() else {
+            return Err("the browser pane is not open".to_string());
         };
-        // Let the page finish before looking at it: a shot taken mid-load is a
-        // half-painted picture, which is worse than no picture because it looks
-        // like an answer. A page that cannot answer still gets captured.
+        let Some(webview) = tab.webview.clone() else {
+            return Err("the browser pane is not open".to_string());
+        };
         let _ = self.call("settle", &Value::Null);
         let bytes = platform::capture_png(&webview)?;
         let path = shot_path(target);
@@ -939,16 +1287,12 @@ impl Browser {
         }))
     }
 
-    /// Run a script in the page without waiting for an answer.
-    ///
-    /// Navigation verbs are fire-and-forget: the page that would answer is
-    /// gone by the time it could, so waiting would only time out.
+    /// Run a script in the active page without waiting for an answer.
     pub fn run_script(&self, script: &str) -> Result<(), String> {
-        let slot = self
-            .webview
-            .lock()
-            .map_err(|_| "browser lock".to_string())?;
-        let Some(webview) = slot.as_ref() else {
+        let Some(tab) = self.active_tab() else {
+            return Err("the browser pane is not open".to_string());
+        };
+        let Some(webview) = tab.webview.as_ref() else {
             return Err("the browser pane is not open".to_string());
         };
         webview
@@ -956,25 +1300,27 @@ impl Browser {
             .map_err(|error| format!("eval: {error}"))
     }
 
-    /// Run one command in the page and wait for the page's own answer.
+    /// Run one command in the active page and wait for the page's own answer.
     pub fn call(&self, method: &str, params: &Value) -> Reply {
-        let slot = self
-            .webview
-            .lock()
-            .map_err(|_| "browser lock".to_string())?;
-        let Some(webview) = slot.as_ref() else {
+        let Some(tab) = self.active_tab() else {
+            return Err("the browser pane is not open".to_string());
+        };
+        let Some(webview) = tab.webview.clone() else {
             return Err("the browser pane is not open".to_string());
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let key = (tab.id.clone(), id);
         let (tx, rx) = channel();
-        self.pending_replies
+        if let Err(error) = self
+            .pending_replies
             .lock()
-            .map_err(|_| "browser pending".to_string())?
-            .insert(id, tx);
-        // The port goes with every call: the pane can be rebuilt under the
-        // page (a new listener, a new number), and the runtime that was
-        // installed earlier would otherwise keep posting answers to a closed
-        // port — a page that ran the command and whose answer never arrived.
+            .map_err(|_| "browser pending".to_string())
+            .map(|mut pending| {
+                pending.insert(key.clone(), tx);
+            })
+        {
+            return Err(error);
+        }
         let script = format!(
             "window.__anvilBrowser && window.__anvilBrowser.run({id}, {}, {}, {});",
             serde_json::to_string(method).unwrap_or_else(|_| "\"\"".to_string()),
@@ -984,7 +1330,7 @@ impl Browser {
         if let Err(error) = webview.eval(&script) {
             self.pending_replies
                 .lock()
-                .map(|mut pending| pending.remove(&id))
+                .map(|mut pending| pending.remove(&key))
                 .ok();
             return Err(format!("eval: {error}"));
         }
@@ -993,17 +1339,13 @@ impl Browser {
             Err(_) => {
                 self.pending_replies
                     .lock()
-                    .map(|mut pending| pending.remove(&id))
+                    .map(|mut pending| pending.remove(&key))
                     .ok();
-                // The page's own address in the timeout turns the CLI output
-                // into the diagnosis: a page that is still on `about:blank`
-                // never committed its navigation, while a page on the asked-for
-                // URL has the script and chose not to answer.
                 let page = webview
                     .url()
                     .map(|url| url.to_string())
                     .unwrap_or_else(|_| "unreadable".to_string());
-                let reason = self.silence(&page, self.views_attached());
+                let reason = self.silence(&tab.id, &page);
                 Err(format!(
                     "the page did not answer `{method}` in time (page: {page}): {reason}"
                 ))
@@ -1011,52 +1353,92 @@ impl Browser {
         }
     }
 
-    /// Why a page stayed silent, in the terms that decide what to do next.
-    ///
-    /// The three cases look identical from the caller's side and are three
-    /// different bugs: a view that is gone, a page that never finished
-    /// loading (so it never ran the runtime), and a page that ran it but whose
-    /// answer could not reach the app.
-    fn silence(&self, page: &str, attached: Option<bool>) -> String {
-        let loaded = self.last_load();
-        silence_reason(attached, loaded.as_deref(), page)
+    fn silence(&self, tab_id: &str, page: &str) -> String {
+        let tab = self.tab_by_id(tab_id);
+        let loaded = tab
+            .as_ref()
+            .and_then(|tab| tab.last_load.as_deref());
+        let attached = tab.as_ref().and_then(|tab| self.views_attached(tab));
+        silence_reason(attached, loaded, page)
     }
 
     /// Complete one pending command with the page's answer.
-    pub fn settle(&self, id: u64, reply: Reply) {
+    fn settle_key(&self, key: (String, u64), reply: Reply) {
         if let Ok(mut pending) = self.pending_replies.lock()
-            && let Some(tx) = pending.remove(&id)
+            && let Some(tx) = pending.remove(&key)
         {
             let _ = tx.send(reply);
         }
     }
 
-    /// Complete a pending command from the page's own report.
-    ///
-    /// Both channels (the loopback `POST /result` and the IPC command) carry
-    /// the same `{id, ok, value}` shape, so the parse lives here once. A report
-    /// for an id nobody waits on — the answer that arrived twice, or after the
-    /// caller gave up — is dropped.
-    pub fn settle_value(&self, value: &Value) {
+    fn apply_reply(&self, tab_id: &str, value: &Value) {
+        if value.get("type").and_then(Value::as_str) == Some("state") {
+            let url = value.get("url").and_then(Value::as_str).map(str::to_string);
+            let title = value.get("title").and_then(Value::as_str).map(str::to_string);
+            self.note_state(tab_id, url, title);
+            return;
+        }
         let Some(id) = value.get("id").and_then(Value::as_u64) else {
             return;
         };
         let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
         let payload = value.get("value").cloned().unwrap_or(Value::Null);
-        if ok {
-            self.settle(id, Ok(payload));
+        let reply = if ok {
+            Ok(payload)
         } else {
-            self.settle(
-                id,
-                Err(payload.as_str().unwrap_or("the page failed").to_string()),
-            );
+            Err(payload.as_str().unwrap_or("the page failed").to_string())
+        };
+        self.settle_key((tab_id.to_string(), id), reply);
+    }
+
+    /// Complete a pending command from the loopback bridge. The payload must
+    /// name a live tab and carry that tab's secret token.
+    pub fn settle_value(&self, value: &Value) {
+        let Some(tab_id) = value.get("tab").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(token) = value.get("token").and_then(Value::as_str) else {
+            return;
+        };
+        let valid = self
+            .tabs
+            .lock()
+            .ok()
+            .map(|table| {
+                table
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.id == tab_id && tab.token == token)
+            })
+            .unwrap_or(false);
+        if valid {
+            self.apply_reply(tab_id, value);
         }
+    }
+
+    /// Complete a pending command from the pane's own IPC channel, checking
+    /// that the calling webview is the tab that owns the token.
+    pub fn settle_from_webview(&self, label: &str, value: &Value) -> Result<(), String> {
+        let Some(tab) = self.tab_by_label(label) else {
+            return Err("browser pane is not a live tab".to_string());
+        };
+        let token = value.get("token").and_then(Value::as_str).unwrap_or_default();
+        if token != tab.token {
+            return Err("browser pane token mismatch".to_string());
+        }
+        if let Some(tab_id) = value.get("tab").and_then(Value::as_str)
+            && tab_id != tab.id
+        {
+            return Err("browser pane tab mismatch".to_string());
+        }
+        self.apply_reply(&tab.id, value);
+        Ok(())
     }
 }
 
 pub(crate) fn parse_url(url: &str) -> Result<tauri::Url, String> {
     let trimmed = url.trim();
-    let candidate = if trimmed.contains("://") {
+    let candidate = if trimmed.contains("://") || trimmed.to_ascii_lowercase().starts_with("about:") {
         trimmed.to_string()
     } else if trimmed.is_empty() {
         "about:blank".to_string()
@@ -1116,7 +1498,9 @@ fn file_url(path: &str) -> Result<String, String> {
 ///
 /// It only knows how to look at and act on the page; the decisions are made by
 /// whoever called the bridge.
-fn page_runtime(port: u16) -> String {
+fn page_runtime(tab_id: &str, token: &str, port: u16) -> String {
+    let tab_json = serde_json::to_string(tab_id).unwrap_or_else(|_| "\"\"".to_string());
+    let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
     format!(
         // `r##` because the page carries CSS colours like `fill="#ffffff"`, and
         // `"#` would end a single-hash raw string in the middle of the script.
@@ -1127,10 +1511,14 @@ fn page_runtime(port: u16) -> String {
     return;
   }}
   var port = {port};
+  var tabId = {tab_json};
+  var token = {token_json};
   function setPort(value) {{
     if (typeof value === 'number' && value > 0) port = value;
   }}
   function post(payload) {{
+    payload.tab = tabId;
+    payload.token = token;
     // The app's own IPC channel first. It is a message handler, not a request,
     // so an `https` page can use it — WebKit blocks a plain-http fetch from an
     // https document as mixed content, which is why every page action timed out
@@ -1496,6 +1884,38 @@ fn page_runtime(port: u16) -> String {
   window.addEventListener('scroll', closeContext, true);
   window.addEventListener('resize', closeContext);
 
+  // Keep the host's tab strip and address bar in step with in-page navigation.
+  // A finished load is only half the story: SPAs change history and title
+  // without leaving the document, so hook history and poll as a fallback.
+  var lastReportedState = '';
+  function reportState() {{
+    try {{
+      var next = location.href + '\n' + document.title;
+      if (next === lastReportedState) return;
+      lastReportedState = next;
+      post({{ type: 'state', url: location.href, title: document.title }});
+    }} catch (error) {{}}
+  }}
+  try {{
+    var originalPush = history.pushState;
+    history.pushState = function () {{
+      var result = originalPush.apply(this, arguments);
+      window.setTimeout(reportState, 0);
+      return result;
+    }};
+    var originalReplace = history.replaceState;
+    history.replaceState = function () {{
+      var result = originalReplace.apply(this, arguments);
+      window.setTimeout(reportState, 0);
+      return result;
+    }};
+  }} catch (error) {{}}
+  window.addEventListener('popstate', reportState);
+  window.addEventListener('hashchange', reportState);
+  window.addEventListener('load', reportState);
+  window.setTimeout(reportState, 0);
+  window.setInterval(reportState, 700);
+
   window.__anvilBrowser = {{
     setPort: setPort,
     act: function (verb) {{
@@ -1634,20 +2054,26 @@ impl BrowserHandle {
     }
 }
 
-/// The page reporting the answer to a command it ran.
+/// A browser tab reporting the answer to a command it ran (or its URL/title).
 ///
 /// This is the reply channel that works from any origin: Tauri's IPC is a
 /// message handler on every platform, while the loopback `POST /result` is a
 /// plain-http request that WebKit refuses to make from an `https` page. The
-/// permission lives in its own capability, granted only to the pane's webview,
-/// so a page can report an answer and nothing else.
+/// permission lives in its own capability, granted only to `anvil-browser-*`
+/// tabs, and each reply must carry the tab's own token so one arbitrary-origin
+/// page cannot answer another tab's command.
 #[tauri::command]
-pub fn browser_page_reply(state: tauri::State<'_, BrowserHandle>, reply: Value) -> Result<(), String> {
-    state.get().settle_value(&reply);
-    Ok(())
+pub fn browser_page_reply(
+    webview: tauri::Webview<tauri::Wry>,
+    state: tauri::State<'_, BrowserHandle>,
+    reply: Value,
+) -> Result<(), String> {
+    state.get().settle_from_webview(webview.label(), &reply)
 }
 
-/// Open the pane (or navigate the page already in it).
+/// Open the pane (or navigate the page already in it). `tab_id` targets one
+/// tab; without it the active tab is used, creating one when the browser is
+/// empty.
 ///
 /// Async on purpose: `add_child` hands the work to the main thread and waits
 /// for it, so a command that already runs on the main thread would wait for
@@ -1657,17 +2083,13 @@ pub async fn browser_open(
     app: AppHandle,
     state: tauri::State<'_, BrowserHandle>,
     url: String,
+    tab_id: Option<String>,
 ) -> Result<(), String> {
-    state.get().open(&app, &url)
+    state.get().navigate_tab(&app, tab_id.as_deref(), &url)
 }
 
-/// Open a file the turn wrote in the pane, as the page it is.
-///
-/// The reader asked to look at an HTML artifact or reference; running it in the
-/// pane's browser is the only way its own scripts and relative assets work. The
-/// URL the host used is returned so the address bar says what is on screen
-/// instead of guessing it. Anything that is not a file is refused here rather
-/// than left to a blank webview.
+/// Open a file the turn wrote in the pane, as the page it is. Each artifact
+/// gets its own tab so opening a second report does not replace the first.
 #[tauri::command]
 pub async fn browser_open_path(
     app: AppHandle,
@@ -1675,8 +2097,44 @@ pub async fn browser_open_path(
     path: String,
 ) -> Result<String, String> {
     let url = file_url(&path)?;
-    state.get().open(&app, &url)?;
+    state.get().open_new_tab(&app, Some(url.clone()))?;
     Ok(url)
+}
+
+/// Snapshot of the tab strip.
+#[tauri::command]
+pub fn browser_tabs(state: tauri::State<'_, BrowserHandle>) -> Value {
+    state.get().tabs_payload()
+}
+
+/// Open a new active tab on `url` (or about:blank).
+#[tauri::command]
+pub async fn browser_tab_new(
+    app: AppHandle,
+    state: tauri::State<'_, BrowserHandle>,
+    url: Option<String>,
+) -> Result<Value, String> {
+    state.get().open_new_tab(&app, url)
+}
+
+/// Switch the active tab.
+#[tauri::command]
+pub async fn browser_tab_select(
+    app: AppHandle,
+    state: tauri::State<'_, BrowserHandle>,
+    id: String,
+) -> Result<Value, String> {
+    state.get().select_tab(&app, &id)
+}
+
+/// Close one tab.
+#[tauri::command]
+pub async fn browser_tab_close(
+    app: AppHandle,
+    state: tauri::State<'_, BrowserHandle>,
+    id: String,
+) -> Result<Value, String> {
+    state.get().close_tab(&app, &id)
 }
 
 /// Place the native view over the pane's content rect. A zero size parks it
@@ -1722,7 +2180,7 @@ pub async fn browser_bounds(
         if placed.is_ok()
             && (every || DESCRIBED.fetch_add(1, Ordering::Relaxed) < 3)
             && let Some(host) = app.try_state::<crate::state::HostState>()
-            && let Some((main, child)) = browser.views.lock().ok().and_then(|slot| *slot)
+            && let Some((main, child)) = browser.active_tab().and_then(|tab| tab.views)
             && let Some(note) = macos_describe(main, child, &app)
         {
             host.config.log.info(&format!(
@@ -1754,7 +2212,12 @@ pub async fn browser_close(state: tauri::State<'_, BrowserHandle>) -> Result<(),
 #[tauri::command]
 pub fn browser_status(state: tauri::State<'_, BrowserHandle>) -> serde_json::Value {
     let browser = state.get();
-    serde_json::json!({ "open": browser.is_open(), "port": browser.port() })
+    serde_json::json!({
+        "open": browser.is_open(),
+        "port": browser.port(),
+        "activeId": browser.active_tab_id(),
+        "tabs": browser.tabs_payload()["tabs"],
+    })
 }
 
 /// Navigation verbs the pane's own toolbar uses.
@@ -2088,7 +2551,7 @@ mod placement_tests {
 
     #[test]
     fn the_page_runtime_answers_over_the_app_channel_first() {
-        let script = page_runtime(57121);
+        let script = page_runtime("t1", "secret-token", 57121);
         // Tauri's IPC is a message handler, so an `https` page can use it.
         // WebKit refuses the loopback POST from an https document (mixed
         // content) — the macOS-only timeout this exists for.
@@ -2108,6 +2571,113 @@ mod placement_tests {
         // A rebuilt pane changes the port; the page takes the new one with it.
         assert!(script.contains("window.__anvilBrowser.setPort(57121)"));
         assert!(script.contains("run: function (id, method, params, currentPort)"));
+        // Every reply names its tab and carries the per-tab token so one page
+        // cannot answer another tab's command.
+        assert!(script.contains("var tabId = \"t1\""));
+        assert!(script.contains("var token = \"secret-token\""));
+        assert!(script.contains("payload.tab = tabId"));
+        assert!(script.contains("payload.token = token"));
+        assert!(script.contains("type: 'state'"));
+    }
+
+    #[test]
+    fn a_new_blank_tab_parses_as_about_blank() {
+        let parsed = parse_url("about:blank").expect("about:blank");
+        assert_eq!(parsed.as_str(), "about:blank");
+        assert_eq!(parse_url("").expect("empty").as_str(), "about:blank");
+        assert_eq!(
+            parse_url("example.com/path").expect("host").as_str(),
+            "https://example.com/path"
+        );
+    }
+
+    #[test]
+    fn tab_tokens_are_unique_and_tabs_start_empty() {
+        let browser = Browser::new();
+        let first = new_token();
+        let second = new_token();
+        assert_ne!(first, second);
+        assert!(first.len() >= 32);
+        let payload = browser.tabs_payload();
+        assert_eq!(payload["activeId"], Value::Null);
+        assert_eq!(payload["tabs"].as_array().map(Vec::len), Some(0));
+        assert_eq!(payload["open"], false);
+        assert!(!browser.is_open());
+        assert!(browser.active_tab_id().is_none());
+    }
+
+    #[test]
+    fn a_page_cannot_answer_another_tabs_command() {
+        let browser = Browser::new();
+        let make_tab = |id: &str, label: &str, token: &str| Tab {
+            id: id.to_string(),
+            label: label.to_string(),
+            token: token.to_string(),
+            webview: None,
+            pending_url: None,
+            last_load: None,
+            url: "https://example.com/".to_string(),
+            title: "Example".to_string(),
+            placed: None,
+            #[cfg(target_os = "macos")]
+            views: None,
+        };
+        {
+            let mut table = browser.tabs.lock().expect("tabs");
+            table.tabs.push(make_tab("t1", "anvil-browser-t1", "token-a"));
+            table.tabs.push(make_tab("t2", "anvil-browser-t2", "token-b"));
+            table.active = Some("t1".to_string());
+        }
+        let (tx, rx) = channel();
+        browser
+            .pending_replies
+            .lock()
+            .expect("pending")
+            .insert(("t1".to_string(), 7), tx);
+        // Wrong token over the loopback channel is ignored.
+        browser.settle_value(&serde_json::json!({
+            "tab": "t1", "token": "token-b", "id": 7, "ok": true, "value": "spoofed"
+        }));
+        assert!(rx.recv_timeout(Duration::from_millis(20)).is_err());
+        // The right token from the wrong webview is refused too.
+        assert!(
+            browser
+                .settle_from_webview(
+                    "anvil-browser-t2",
+                    &serde_json::json!({
+                        "tab": "t1", "token": "token-a", "id": 7, "ok": true, "value": "spoofed"
+                    }),
+                )
+                .is_err()
+        );
+        // The owning tab's reply completes the command.
+        browser
+            .settle_from_webview(
+                "anvil-browser-t1",
+                &serde_json::json!({
+                    "tab": "t1", "token": "token-a", "id": 7, "ok": true, "value": "ok"
+                }),
+            )
+            .expect("settle");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(100))
+                .expect("reply")
+                .expect("ok"),
+            Value::String("ok".to_string())
+        );
+        // In-page state reports update the tab metadata without touching a
+        // pending command.
+        browser.settle_from_webview(
+            "anvil-browser-t1",
+            &serde_json::json!({
+                "type": "state", "tab": "t1", "token": "token-a",
+                "url": "https://example.com/next", "title": "Next"
+            }),
+        )
+        .expect("state");
+        let tab = browser.tab_by_id("t1").expect("tab");
+        assert_eq!(tab.url, "https://example.com/next");
+        assert_eq!(tab.title, "Next");
     }
 
     #[test]

@@ -5,6 +5,9 @@
 // honest "not connected" state instead of inventing messages.
 
 import { invokeHost, isTauriHost } from '../host/tauri'
+import type { BrowserTabsState } from '../host/tauri'
+
+export type { BrowserTabInfo, BrowserTabsState } from '../host/tauri'
 import type { ThinkingLevel } from '../shell/thinking'
 
 export type SessionStatus = 'idle' | 'running' | 'aborted' | 'failed' | 'archived'
@@ -649,8 +652,28 @@ export function latestSeq(events: SessionEvent[], fallback: number): number {
 }
 
 /** Open a page in the right pane's browser (a real webview, not a frame). */
-export function browserOpen(url: string): Promise<void> {
-  return hostCall<void>('browser_open', { url })
+export function browserOpen(url: string, tabId?: string): Promise<void> {
+  return hostCall<void>('browser_open', tabId ? { url, tabId } : { url })
+}
+
+/** Read the pane browser's current tab strip. */
+export function browserTabs(): Promise<BrowserTabsState> {
+  return hostCall<BrowserTabsState>('browser_tabs')
+}
+
+/** Open a new active tab, blank when no URL is given. */
+export function browserTabNew(url?: string): Promise<BrowserTabsState> {
+  return hostCall<BrowserTabsState>('browser_tab_new', url ? { url } : {})
+}
+
+/** Make one tab the active one. */
+export function browserTabSelect(id: string): Promise<BrowserTabsState> {
+  return hostCall<BrowserTabsState>('browser_tab_select', { id })
+}
+
+/** Close one tab; the host picks its neighbour when it was active. */
+export function browserTabClose(id: string): Promise<BrowserTabsState> {
+  return hostCall<BrowserTabsState>('browser_tab_close', { id })
 }
 
 /**

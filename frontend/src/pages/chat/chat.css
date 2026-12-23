@@ -6142,6 +6142,120 @@ body.is-resizing-rail * {
   background: var(--surface);
 }
 
+.chat-browser-tabs {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  padding: var(--space-1) var(--space-2);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.chat-browser-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.chat-browser-tab {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 64px;
+  max-width: 160px;
+  padding: 3px var(--space-1) 3px var(--space-3);
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  cursor: pointer;
+  user-select: none;
+}
+
+.chat-browser-tab:hover {
+  background: var(--surface);
+  color: var(--fg-2);
+}
+
+.chat-browser-tab.is-active {
+  border-color: var(--border);
+  background: var(--surface);
+  color: var(--fg);
+}
+
+.chat-browser-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.chat-browser-tab-title {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-browser-tab-close {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0;
+}
+
+.chat-browser-tab:hover .chat-browser-tab-close,
+.chat-browser-tab.is-active .chat-browser-tab-close,
+.chat-browser-tab-close:focus-visible {
+  opacity: 1;
+}
+
+.chat-browser-tab-close:hover {
+  background: var(--surface-2);
+  color: var(--fg);
+}
+
+.chat-browser-tab-new {
+  position: sticky;
+  right: 0;
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  margin-left: auto;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.chat-browser-tab-new:hover {
+  border-color: var(--border);
+  background: var(--surface);
+  color: var(--fg);
+}
+
+.chat-browser-tab-new:focus-visible,
+.chat-browser-tab-close:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .chat-browser-bar {
   display: flex;
   flex: none;

@@ -432,6 +432,26 @@ description = "Allows opening a file the turn wrote in the right pane's browser,
 commands.allow = ["browser_open_path"]
 
 [[permission]]
+identifier = "allow-browser-tabs"
+description = "Allows reading the browser pane's tab strip."
+commands.allow = ["browser_tabs"]
+
+[[permission]]
+identifier = "allow-browser-tab-new"
+description = "Allows opening a new tab in the browser pane."
+commands.allow = ["browser_tab_new"]
+
+[[permission]]
+identifier = "allow-browser-tab-select"
+description = "Allows switching the browser pane's active tab."
+commands.allow = ["browser_tab_select"]
+
+[[permission]]
+identifier = "allow-browser-tab-close"
+description = "Allows closing one browser pane tab."
+commands.allow = ["browser_tab_close"]
+
+[[permission]]
 identifier = "allow-browser-bounds"
 description = "Allows placing the native browser view over the pane's content."
 commands.allow = ["browser_bounds"]
