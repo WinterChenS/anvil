@@ -496,9 +496,14 @@ impl ChannelSessions for ChannelSessionBridge {
         Ok(TurnReply { text: reply, files })
     }
 
-    fn steer(&self, session_id: &str, text: &str) -> Result<bool, String> {
+    fn steer(
+        &self,
+        session_id: &str,
+        text: &str,
+        context: &[ContextRef],
+    ) -> Result<bool, String> {
         let state = self.app.state::<SessionState>();
-        state.steer(session_id, text, &[])
+        state.steer(session_id, text, context)
     }
 }
 

@@ -21,6 +21,7 @@
 | 13 | [DINGTALK-IM-13] | 定时任务投递到钉钉渠道 | PASS | 自动实现与测试通过；真实钉钉/agent-desktop 验收 BLOCKED（见下）。schedule schema 补列、`output_target=im` 投递、bridge `channel`/`recipient` 解析、前端 IM 渠道/接收人选择与详情、i18n |
 | 16 | [DINGTALK-IM-16] | 渠道权限默认跟随绑定 Agent 权限 | PASS | 自动测试与隔离实例 agent-desktop 真机编辑通过；渠道新增 `inherit` 默认项，显式 `readonly`/`full` 保留覆盖 |
 | 17 | [DINGTALK-IM-17] | 钉钉 IM 入站媒体解析与诊断日志 | PASS | commit `9d3542e`；richText 内嵌图片、`content` JSON 字符串、数字 `conversationType`、嵌套媒体字段及诊断日志；自动测试与隔离实例重启通过 |
+| 18 | [DINGTALK-IM-18] | 带附件 follow-up 优先 steering | PASS | 自动测试通过；媒体 follow-up 在独立线程下载/保存附件后携带 `ContextRef` steering 当前运行 turn，失败回退串行队列；隔离实例重启运行 |
 
 ## Task 13 自动验证记录
 
@@ -103,3 +104,29 @@
 - 重启 isolated 实例：pid `83113`（`.tmp/anvil-dingtalk-e2e/pid`），窗口 `w-26763`（Anvil，1180x820，visible）；渠道 `ch_1798023623243_0` 状态 `running`，`last_connected_at=2026-12-23T12:34:33Z`；stdout/stderr 追加到 `.tmp/anvil-dingtalk-e2e/anvil.log`。
 - 已恢复 `~/.anvil/bridge.json` / `browser.json` 为真实用户实例端口 `53066`。
 - `agent-desktop status` 显示 accessibility/screen_recording 均 granted；`list-windows` 确认 isolated 窗口 `w-26763`（pid 83113）；`list-apps` 确认 isolated Anvil 进程。当前系统无活动显示器（`list-displays` 返回空），`snapshot` 对该 WKWebView 窗口返回 `ACTION_NOT_SUPPORTED`（`accessible:false`），`screenshot` 返回 `CoreGraphics returned no active displays`，未取得新截图（非代码问题，需活动桌面会话后重试）。
+
+
+## Task 18 记录（[DINGTALK-IM-18]）
+
+**问题**：同一 peer 已有运行中的 turn 时，带图片/文件的 follow-up 没有 steering 到当前 turn，而是等整轮结束后作为新的 turn 运行，导致用户追加的文件/图片消息延迟处理。
+
+**根因**：`ChannelEngine::dispatch_payload` 只对纯文本 follow-up 调用 `ChannelSessions::steer`；带附件的 follow-up 被刻意绕过 steer 直接进入 per-peer 串行队列。同时 `ChannelSessions::steer` 签名没有 `context`，桥接层无法把下载保存的附件 `ContextRef` 交给正在运行的 pi turn。
+
+**修复**：
+
+- `ChannelSessions::steer` 扩展为 `fn steer(&self, session_id: &str, text: &str, context: &[ContextRef]) -> Result<bool, String>`（默认 `Ok(false)`）；`ChannelSessionBridge::steer` 原样传递 `context` 调用 `SessionState::steer(session_id, text, context)`。
+- `ChannelEngine`：纯文本 active follow-up 继续同步 `sessions.steer(session_id, text, &[])`；带附件 follow-up 在独立线程中调用 `sessions.attachments(&channel, &inbound)` 下载并保存附件，再 `sessions.steer(session_id, text, &refs)`（空文本使用 `请查看附件`，有 caption 保留原文本）。`Ok(true)` 不入队、不创建第二个 turn、不单独回复；`Ok(false)` 或 attachments/steer 失败（含线程创建失败）安全回退原 per-peer 串行队列并记录日志，消息不丢。`dispatch_payload` 不等待附件下载，保持非阻塞。
+- 抽取 `try_steer_follow_up` / `steer_now` / `run_media_steer` / `follow_up_text` / `thread_key` helper；白名单、`msgId` 去重、peer 队列、不同 peer 并发行为保持不变。
+- `engine.rs` 测试 fake 适配新签名并记录 steer 的 `ContextRef`；新增媒体 follow-up steering 成功（含非阻塞 dispatch、refs 传递、空文本默认文案、richText caption）、attachments 失败回退、steer false 回退、steer Err 回退、不同 peer 不误 steer 等测试。
+
+**自动验证**：
+
+- `CARGO_TARGET_DIR=/Volumes/work/anvil-target cargo test --locked -p anvil -- channels::engine channels::bridge`（exit 0；36 passed / 0 failed）
+- `CARGO_TARGET_DIR=/Volumes/work/anvil-target cargo test --locked -p anvil channels::`（exit 0；88 passed / 0 failed）
+- `CARGO_TARGET_DIR=/Volumes/work/anvil-target cargo check --locked -p anvil`（exit 0）
+
+**隔离实例**：
+
+- `CARGO_TARGET_DIR=/Volumes/work/anvil-target cargo build --locked -p anvil`（exit 0），更新 `.tmp/anvil-dingtalk-e2e/stage/target/debug/anvil`。
+- 重启 isolated 实例：pid `98145`（写入 `.tmp/anvil-dingtalk-e2e/pid`），窗口 `w-27047`（Anvil，snapshot bounds 1180x820，complete=true，页面显示「渠道 / my-agent 钉钉机器人 / 运行中」）；日志追加到 `.tmp/anvil-dingtalk-e2e/anvil.log`；渠道 `ch_1798023623243_0` 状态 `running`，`last_connected_at=2026-12-23T13:33:15Z`。
+- `~/.anvil/bridge.json` 与 `browser.json` 已恢复为真实用户端口 `53066`；截图 `.tmp/anvil-dingtalk-e2e/screenshot-task18.png`，快照 `.tmp/anvil-dingtalk-e2e/snapshot-task18.json`。

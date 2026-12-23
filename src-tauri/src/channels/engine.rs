@@ -68,10 +68,16 @@ pub trait ChannelSessions: Send + Sync {
         permission: &str,
     ) -> Result<TurnReply, String>;
 
-    /// Inject text into the turn that is currently streaming for `session_id`.
-    /// `Ok(true)` means the live turn accepted it; `Ok(false)` means there was
-    /// nothing to steer and the caller must fall back to the serial queue.
-    fn steer(&self, _session_id: &str, _text: &str) -> Result<bool, String> {
+    /// Inject text (and optional context references) into the turn that is
+    /// currently streaming for `session_id`. `Ok(true)` means the live turn
+    /// accepted it; `Ok(false)` means there was nothing to steer and the caller
+    /// must fall back to the serial queue.
+    fn steer(
+        &self,
+        _session_id: &str,
+        _text: &str,
+        _context: &[ContextRef],
+    ) -> Result<bool, String> {
         Ok(false)
     }
 }
@@ -231,6 +237,27 @@ fn describe_payload(payload: &Value) -> String {
     )
 }
 
+fn thread_key(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn follow_up_text(inbound: &InboundMessage) -> String {
+    if inbound.text.trim().is_empty() {
+        ATTACHMENT_ONLY_TEXT.to_string()
+    } else {
+        inbound.text.clone()
+    }
+}
+
 impl EngineInner {
     fn dispatch_payload(self: &Arc<Self>, payload: &Value) {
         let Some(inbound) = parse_robot_payload(payload) else {
@@ -297,25 +324,96 @@ impl EngineInner {
             return;
         }
         let peer_key = inbound.peer_key.clone();
-        // Text-only follow-ups can join a turn that is already running for
-        // this peer instead of waiting behind it in the serial queue. Media
-        // messages still go through the queue because attachments must be
-        // downloaded and resolved before they can become context.
-        if inbound.media.is_empty() && !inbound.text.trim().is_empty() {
-            if let Some(session_id) = self.active_session(&peer_key) {
-                match self.sessions.steer(&session_id, &inbound.text) {
-                    Ok(true) => return,
-                    Ok(false) => {}
-                    Err(error) => {
-                        eprintln!(
-                            "anvil: channel {}: steer to {peer_key} failed: {error}",
-                            self.channel.id
-                        );
-                    }
-                }
+        // Same-peer follow-ups can join a turn that is already running instead
+        // of waiting behind it in the serial queue. Text-only follow-ups steer
+        // synchronously; media follow-ups download and save attachments on a
+        // worker thread so the Stream read loop stays non-blocking, then steer
+        // the active turn with the saved references.
+        if let Some(session_id) = self.active_session(&peer_key) {
+            if self.try_steer_follow_up(&peer_key, session_id, &inbound) {
+                return;
             }
         }
         self.enqueue(peer_key, Job::Message { inbound });
+    }
+
+    fn try_steer_follow_up(
+        self: &Arc<Self>,
+        peer_key: &str,
+        session_id: String,
+        inbound: &InboundMessage,
+    ) -> bool {
+        if inbound.media.is_empty() {
+            if inbound.text.trim().is_empty() {
+                return false;
+            }
+            return self.steer_now(peer_key, &session_id, &inbound.text, &[]);
+        }
+        let worker_inbound = inbound.clone();
+        let worker_peer = peer_key.to_string();
+        let inner = Arc::clone(self);
+        let name_key = thread_key(&worker_peer);
+        let spawned = thread::Builder::new()
+            .name(format!("anvil-channel-steer-{name_key}"))
+            .spawn(move || inner.run_media_steer(worker_peer, session_id, worker_inbound));
+        match spawned {
+            Ok(_) => true,
+            Err(error) => {
+                eprintln!(
+                    "anvil: channel {}: failed to spawn media steer worker: {error}",
+                    self.channel.id
+                );
+                false
+            }
+        }
+    }
+
+    fn steer_now(
+        &self,
+        peer_key: &str,
+        session_id: &str,
+        text: &str,
+        context: &[ContextRef],
+    ) -> bool {
+        match self.sessions.steer(session_id, text, context) {
+            Ok(true) => true,
+            Ok(false) => false,
+            Err(error) => {
+                eprintln!(
+                    "anvil: channel {}: steer to {peer_key} failed: {error}",
+                    self.channel.id
+                );
+                false
+            }
+        }
+    }
+
+    fn run_media_steer(
+        self: Arc<Self>,
+        peer_key: String,
+        session_id: String,
+        inbound: InboundMessage,
+    ) {
+        let msg_id = inbound.msg_id.clone();
+        let refs = match self.sessions.attachments(&self.channel, &inbound) {
+            Ok(refs) => refs,
+            Err(error) => {
+                eprintln!(
+                    "anvil: channel {}: media follow-up msg {msg_id} attachments failed while steering: {error}; falling back to queue",
+                    self.channel.id
+                );
+                self.enqueue(peer_key, Job::Message { inbound });
+                return;
+            }
+        };
+        let text = follow_up_text(&inbound);
+        if !self.steer_now(&peer_key, &session_id, &text, &refs) {
+            eprintln!(
+                "anvil: channel {}: media follow-up msg {msg_id} could not join active turn; falling back to queue",
+                self.channel.id
+            );
+            self.enqueue(peer_key, Job::Message { inbound });
+        }
     }
 
     fn active_session(&self, peer_key: &str) -> Option<String> {
@@ -381,16 +479,7 @@ impl EngineInner {
         };
         let worker_key = peer_key.clone();
         let inner = Arc::clone(self);
-        let name_key: String = worker_key
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+        let name_key = thread_key(&worker_key);
         let result = thread::Builder::new()
             .name(format!("anvil-channel-peer-{name_key}"))
             .spawn(move || inner.run_worker(worker_key));
@@ -551,7 +640,7 @@ mod tests {
     use anvil_session::model::{ContextKind, ContextRef};
     use serde_json::{Map, Value, json};
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
 
@@ -681,7 +770,8 @@ mod tests {
     >;
     type RunFn =
         Box<dyn Fn(&str, &str, &[ContextRef], &str) -> Result<TurnReply, String> + Send + Sync>;
-    type SteerFn = Box<dyn Fn(&str, &str) -> Result<bool, String> + Send + Sync>;
+    type SteerFn =
+        Box<dyn Fn(&str, &str, &[ContextRef]) -> Result<bool, String> + Send + Sync>;
 
     struct FakeSessions {
         ensure: EnsureFn,
@@ -692,7 +782,7 @@ mod tests {
         attachment_calls: Mutex<Vec<(String, String)>>,
         run_calls: Mutex<Vec<(String, String, String)>>,
         run_contexts: Mutex<Vec<Vec<ContextRef>>>,
-        steer_calls: Mutex<Vec<(String, String)>>,
+        steer_calls: Mutex<Vec<(String, String, Vec<ContextRef>)>>,
         permission: Mutex<Option<String>>,
     }
 
@@ -712,7 +802,7 @@ mod tests {
                 + Sync
                 + 'static,
         {
-            Self::with_all_steer(ensure, attachments, run, |_sid, _text| Ok(false))
+            Self::with_all_steer(ensure, attachments, run, |_sid, _text, _context| Ok(false))
         }
 
         fn with_all_steer<E, A, F, S>(
@@ -734,7 +824,7 @@ mod tests {
                 + Send
                 + Sync
                 + 'static,
-            S: Fn(&str, &str) -> Result<bool, String> + Send + Sync + 'static,
+            S: Fn(&str, &str, &[ContextRef]) -> Result<bool, String> + Send + Sync + 'static,
         {
             Arc::new(Self {
                 ensure: Box::new(ensure),
@@ -752,7 +842,7 @@ mod tests {
 
         fn with_steer<S, F>(steer: S, run: F) -> Arc<Self>
         where
-            S: Fn(&str, &str) -> Result<bool, String> + Send + Sync + 'static,
+            S: Fn(&str, &str, &[ContextRef]) -> Result<bool, String> + Send + Sync + 'static,
             F: Fn(&str, &str, &[ContextRef], &str) -> Result<TurnReply, String>
                 + Send
                 + Sync
@@ -879,12 +969,18 @@ mod tests {
             (self.run)(session_id, text, context, permission)
         }
 
-        fn steer(&self, session_id: &str, text: &str) -> Result<bool, String> {
-            self.steer_calls
-                .lock()
-                .unwrap()
-                .push((session_id.to_string(), text.to_string()));
-            (self.steer)(session_id, text)
+        fn steer(
+            &self,
+            session_id: &str,
+            text: &str,
+            context: &[ContextRef],
+        ) -> Result<bool, String> {
+            self.steer_calls.lock().unwrap().push((
+                session_id.to_string(),
+                text.to_string(),
+                context.to_vec(),
+            ));
+            (self.steer)(session_id, text, context)
         }
     }
 
@@ -1227,7 +1323,7 @@ mod tests {
         let (entered_tx, entered_rx) = mpsc::channel::<String>();
         let gate_run = Arc::clone(&gate_state);
         let sessions = FakeSessions::with_steer(
-            |_sid, _text| Ok(true),
+            |_sid, _text, _context| Ok(true),
             move |_sid, text, _context, _permission| {
                 let _ = entered_tx.send(text.to_string());
                 if text == "first" {
@@ -1259,7 +1355,11 @@ mod tests {
         wait_until(|| sessions.steer_calls.lock().unwrap().len() == 1);
         assert_eq!(
             sessions.steer_calls.lock().unwrap().clone(),
-            vec![("session-staff-1".to_string(), "second".to_string())]
+            vec![(
+                "session-staff-1".to_string(),
+                "second".to_string(),
+                Vec::new()
+            )]
         );
         assert_eq!(sessions.run_count(), 1);
         assert_eq!(sessions.ensure_count(), 1);
@@ -1286,7 +1386,7 @@ mod tests {
         let (entered_tx, entered_rx) = mpsc::channel::<String>();
         let gate_run = Arc::clone(&gate_state);
         let sessions = FakeSessions::with_steer(
-            |_sid, _text| Ok(false),
+            |_sid, _text, _context| Ok(false),
             move |_sid, text, _context, _permission| {
                 let _ = entered_tx.send(text.to_string());
                 if text == "first" {
@@ -1316,7 +1416,11 @@ mod tests {
         engine.dispatch_payload(&direct_payload("m2", "staff-1", "second"));
         assert_eq!(
             sessions.steer_calls.lock().unwrap().clone(),
-            vec![("session-staff-1".to_string(), "second".to_string())]
+            vec![(
+                "session-staff-1".to_string(),
+                "second".to_string(),
+                Vec::new()
+            )]
         );
         assert_eq!(
             entered_rx.recv_timeout(Duration::from_millis(200)),
@@ -1351,7 +1455,7 @@ mod tests {
         let (entered_tx, entered_rx) = mpsc::channel::<String>();
         let gate_run = Arc::clone(&gate_state);
         let sessions = FakeSessions::with_steer(
-            |_sid, _text| Err("steer pipe closed".to_string()),
+            |_sid, _text, _context| Err("steer pipe closed".to_string()),
             move |_sid, text, _context, _permission| {
                 let _ = entered_tx.send(text.to_string());
                 if text == "first" {
@@ -1425,6 +1529,463 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("condition not met in time");
+    }
+
+    #[test]
+    fn media_follow_up_downloads_on_worker_and_steers_active_turn() {
+        let gate_state = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (entered_tx, entered_rx) = mpsc::channel::<String>();
+        let gate_run = Arc::clone(&gate_state);
+        let attachment = ContextRef {
+            kind: ContextKind::File,
+            path: "/tmp/channel/uploads/report.pdf".to_string(),
+            label: Some("report.pdf".to_string()),
+        };
+        let attachment_for_attach = attachment.clone();
+        let attachment_for_steer = attachment.clone();
+        let attach_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (attach_entered_tx, attach_entered_rx) = mpsc::channel::<String>();
+        let attach_gate_run = Arc::clone(&attach_gate);
+        let sessions = FakeSessions::with_all_steer(
+            |_channel, inbound| Ok(format!("session-{}", inbound.peer_key)),
+            move |_channel, inbound| {
+                let _ = attach_entered_tx.send(inbound.msg_id.clone());
+                {
+                    let (lock, cv) = &*attach_gate_run;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cv.wait(released).unwrap();
+                    }
+                }
+                Ok(vec![attachment_for_attach.clone()])
+            },
+            move |_sid, text, _context, _permission| {
+                let _ = entered_tx.send(text.to_string());
+                if text == "first" {
+                    let (lock, cv) = &*gate_run;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cv.wait(released).unwrap();
+                    }
+                }
+                Ok(text_reply(format!("reply-{text}")))
+            },
+            move |_sid, text, context| {
+                assert_eq!(text, ATTACHMENT_ONLY_TEXT);
+                assert_eq!(context, std::slice::from_ref(&attachment_for_steer));
+                Ok(true)
+            },
+        );
+        let events = Arc::new(FakeEvents::default());
+        let (replier, rx) = fake_replier();
+        let engine = Arc::new(engine_with(
+            channel("staff-1", "", "readonly"),
+            events,
+            sessions.clone(),
+            replier,
+        ));
+
+        engine.dispatch_payload(&direct_payload("m1", "staff-1", "first"));
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "first"
+        );
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let dispatcher = {
+            let engine = Arc::clone(&engine);
+            let payload = picture_payload("m-media", "staff-1");
+            thread::spawn(move || {
+                engine.dispatch_payload(&payload);
+                let _ = done_tx.send(());
+            })
+        };
+        assert_eq!(
+            attach_entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap(),
+            "m-media"
+        );
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+            "dispatch_payload must not block on attachment download"
+        );
+        assert_eq!(sessions.steer_calls.lock().unwrap().len(), 0);
+
+        {
+            let (lock, cv) = &*attach_gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        wait_until(|| sessions.steer_calls.lock().unwrap().len() == 1);
+        assert_eq!(
+            sessions.steer_calls.lock().unwrap().clone(),
+            vec![(
+                "session-staff-1".to_string(),
+                ATTACHMENT_ONLY_TEXT.to_string(),
+                vec![attachment.clone()]
+            )]
+        );
+        assert_eq!(sessions.run_count(), 1);
+        assert_eq!(sessions.ensure_count(), 1);
+        assert_eq!(sessions.attachment_count(), 1);
+
+        {
+            let (lock, cv) = &*gate_state;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let replies = collect_replies(&rx, 1);
+        assert_eq!(replies[0].text, "reply-first");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(sessions.run_count(), 1);
+        assert_eq!(sessions.ensure_count(), 1);
+        dispatcher.join().unwrap();
+    }
+
+    #[test]
+    fn media_follow_up_with_caption_steers_original_text() {
+        let gate_state = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (entered_tx, entered_rx) = mpsc::channel::<String>();
+        let gate_run = Arc::clone(&gate_state);
+        let attachment = ContextRef {
+            kind: ContextKind::File,
+            path: "/tmp/channel/uploads/pic.png".to_string(),
+            label: Some("pic.png".to_string()),
+        };
+        let attachment_for_attach = attachment.clone();
+        let sessions = FakeSessions::with_all_steer(
+            |_channel, inbound| Ok(format!("session-{}", inbound.peer_key)),
+            move |_channel, _inbound| Ok(vec![attachment_for_attach.clone()]),
+            move |_sid, text, _context, _permission| {
+                let _ = entered_tx.send(text.to_string());
+                if text == "first" {
+                    let (lock, cv) = &*gate_run;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cv.wait(released).unwrap();
+                    }
+                }
+                Ok(text_reply(format!("reply-{text}")))
+            },
+            |_sid, _text, _context| Ok(true),
+        );
+        let events = Arc::new(FakeEvents::default());
+        let (replier, rx) = fake_replier();
+        let engine = engine_with(
+            channel("staff-1", "", "readonly"),
+            events,
+            sessions.clone(),
+            replier,
+        );
+        engine.dispatch_payload(&direct_payload("m1", "staff-1", "first"));
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "first"
+        );
+        engine.dispatch_payload(&json!({
+            "conversationType": "1",
+            "senderStaffId": "staff-1",
+            "senderId": "sid-staff-1",
+            "chatbotUserId": "bot",
+            "senderNick": "张三",
+            "conversationId": "cid-staff-1",
+            "msgId": "m-rich-steer",
+            "robotCode": "robot",
+            "msgtype": "richText",
+            "content": {"richText": [
+                {"text": "看这张图"},
+                {"type": "picture", "downloadCode": "dc-rich"}
+            ]}
+        }));
+        wait_until(|| sessions.steer_calls.lock().unwrap().len() == 1);
+        assert_eq!(
+            sessions.steer_calls.lock().unwrap().clone(),
+            vec![(
+                "session-staff-1".to_string(),
+                "看这张图".to_string(),
+                vec![attachment]
+            )]
+        );
+        assert_eq!(sessions.run_count(), 1);
+        {
+            let (lock, cv) = &*gate_state;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let replies = collect_replies(&rx, 1);
+        assert_eq!(replies[0].text, "reply-first");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(sessions.run_count(), 1);
+    }
+
+    #[test]
+    fn media_follow_up_attachment_failure_falls_back_to_queue() {
+        let gate_state = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (entered_tx, entered_rx) = mpsc::channel::<String>();
+        let gate_run = Arc::clone(&gate_state);
+        let attachment = ContextRef {
+            kind: ContextKind::File,
+            path: "/tmp/channel/uploads/report.pdf".to_string(),
+            label: Some("report.pdf".to_string()),
+        };
+        let attachment_for_attach = attachment.clone();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_for_attach = Arc::clone(&attempts);
+        let sessions = FakeSessions::with_all_steer(
+            |_channel, inbound| Ok(format!("session-{}", inbound.peer_key)),
+            move |_channel, _inbound| {
+                if attempts_for_attach.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err("第一次下载附件失败".to_string())
+                } else {
+                    Ok(vec![attachment_for_attach.clone()])
+                }
+            },
+            move |_sid, text, _context, _permission| {
+                let _ = entered_tx.send(text.to_string());
+                if text == "first" {
+                    let (lock, cv) = &*gate_run;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cv.wait(released).unwrap();
+                    }
+                }
+                Ok(text_reply(format!("reply-{text}")))
+            },
+            |_sid, _text, _context| Ok(true),
+        );
+        let events = Arc::new(FakeEvents::default());
+        let (replier, rx) = fake_replier();
+        let engine = engine_with(
+            channel("staff-1", "", "readonly"),
+            events,
+            sessions.clone(),
+            replier,
+        );
+        engine.dispatch_payload(&direct_payload("m1", "staff-1", "first"));
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "first"
+        );
+        engine.dispatch_payload(&picture_payload("m-media-fail", "staff-1"));
+        wait_until(|| sessions.attachment_count() >= 1);
+        {
+            let (lock, cv) = &*gate_state;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ATTACHMENT_ONLY_TEXT
+        );
+        let replies = collect_replies(&rx, 2);
+        assert_eq!(
+            replies
+                .iter()
+                .map(|reply| reply.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["reply-first", "reply-请查看附件"]
+        );
+        assert_eq!(sessions.run_count(), 2);
+        assert_eq!(sessions.attachment_count(), 2);
+        assert!(sessions.steer_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn media_steer_false_falls_back_to_queue_and_runs_second_turn() {
+        let gate_state = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (entered_tx, entered_rx) = mpsc::channel::<String>();
+        let gate_run = Arc::clone(&gate_state);
+        let attachment = ContextRef {
+            kind: ContextKind::File,
+            path: "/tmp/channel/uploads/report.pdf".to_string(),
+            label: Some("report.pdf".to_string()),
+        };
+        let attachment_for_attach = attachment.clone();
+        let sessions = FakeSessions::with_all_steer(
+            |_channel, inbound| Ok(format!("session-{}", inbound.peer_key)),
+            move |_channel, _inbound| Ok(vec![attachment_for_attach.clone()]),
+            move |_sid, text, _context, _permission| {
+                let _ = entered_tx.send(text.to_string());
+                if text == "first" {
+                    let (lock, cv) = &*gate_run;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cv.wait(released).unwrap();
+                    }
+                }
+                Ok(text_reply(format!("reply-{text}")))
+            },
+            |_sid, _text, _context| Ok(false),
+        );
+        let events = Arc::new(FakeEvents::default());
+        let (replier, rx) = fake_replier();
+        let engine = engine_with(
+            channel("staff-1", "", "readonly"),
+            events,
+            sessions.clone(),
+            replier,
+        );
+        engine.dispatch_payload(&direct_payload("m1", "staff-1", "first"));
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "first"
+        );
+        engine.dispatch_payload(&picture_payload("m-media-false", "staff-1"));
+        wait_until(|| sessions.steer_calls.lock().unwrap().len() == 1);
+        assert_eq!(
+            sessions.steer_calls.lock().unwrap().clone(),
+            vec![(
+                "session-staff-1".to_string(),
+                ATTACHMENT_ONLY_TEXT.to_string(),
+                vec![attachment.clone()]
+            )]
+        );
+        {
+            let (lock, cv) = &*gate_state;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ATTACHMENT_ONLY_TEXT
+        );
+        let replies = collect_replies(&rx, 2);
+        assert_eq!(
+            replies
+                .iter()
+                .map(|reply| reply.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["reply-first", "reply-请查看附件"]
+        );
+        assert_eq!(sessions.run_count(), 2);
+        assert_eq!(sessions.attachment_count(), 2);
+    }
+
+    #[test]
+    fn media_steer_error_falls_back_to_queue_and_runs_second_turn() {
+        let gate_state = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (entered_tx, entered_rx) = mpsc::channel::<String>();
+        let gate_run = Arc::clone(&gate_state);
+        let attachment = ContextRef {
+            kind: ContextKind::File,
+            path: "/tmp/channel/uploads/report.pdf".to_string(),
+            label: Some("report.pdf".to_string()),
+        };
+        let attachment_for_attach = attachment.clone();
+        let sessions = FakeSessions::with_all_steer(
+            |_channel, inbound| Ok(format!("session-{}", inbound.peer_key)),
+            move |_channel, _inbound| Ok(vec![attachment_for_attach.clone()]),
+            move |_sid, text, _context, _permission| {
+                let _ = entered_tx.send(text.to_string());
+                if text == "first" {
+                    let (lock, cv) = &*gate_run;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cv.wait(released).unwrap();
+                    }
+                }
+                Ok(text_reply(format!("reply-{text}")))
+            },
+            |_sid, _text, _context| Err("media steer pipe closed".to_string()),
+        );
+        let events = Arc::new(FakeEvents::default());
+        let (replier, rx) = fake_replier();
+        let engine = engine_with(
+            channel("staff-1", "", "readonly"),
+            events,
+            sessions.clone(),
+            replier,
+        );
+        engine.dispatch_payload(&direct_payload("m1", "staff-1", "first"));
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "first"
+        );
+        engine.dispatch_payload(&picture_payload("m-media-err", "staff-1"));
+        wait_until(|| sessions.steer_calls.lock().unwrap().len() == 1);
+        {
+            let (lock, cv) = &*gate_state;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ATTACHMENT_ONLY_TEXT
+        );
+        let replies = collect_replies(&rx, 2);
+        assert_eq!(
+            replies
+                .iter()
+                .map(|reply| reply.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["reply-first", "reply-请查看附件"]
+        );
+        assert_eq!(sessions.run_count(), 2);
+        assert_eq!(sessions.attachment_count(), 2);
+        assert_eq!(sessions.steer_calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn media_from_another_peer_is_not_steered() {
+        let gate_state = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (entered_tx, entered_rx) = mpsc::channel::<String>();
+        let gate_run = Arc::clone(&gate_state);
+        let attachment = ContextRef {
+            kind: ContextKind::File,
+            path: "/tmp/channel/uploads/pic.png".to_string(),
+            label: Some("pic.png".to_string()),
+        };
+        let attachment_for_attach = attachment.clone();
+        let sessions = FakeSessions::with_all_steer(
+            |_channel, inbound| Ok(format!("session-{}", inbound.peer_key)),
+            move |_channel, _inbound| Ok(vec![attachment_for_attach.clone()]),
+            move |_sid, text, _context, _permission| {
+                let _ = entered_tx.send(text.to_string());
+                if text == "slow" {
+                    let (lock, cv) = &*gate_run;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cv.wait(released).unwrap();
+                    }
+                }
+                Ok(text_reply(format!("reply-{text}")))
+            },
+            |_sid, _text, _context| Ok(true),
+        );
+        let events = Arc::new(FakeEvents::default());
+        let (replier, rx) = fake_replier();
+        let engine = engine_with(
+            channel("staff-1,staff-2", "", "readonly"),
+            events,
+            sessions.clone(),
+            replier,
+        );
+        engine.dispatch_payload(&direct_payload("m1", "staff-1", "slow"));
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "slow"
+        );
+        engine.dispatch_payload(&picture_payload("m2", "staff-2"));
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ATTACHMENT_ONLY_TEXT
+        );
+        let fast_reply = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(fast_reply.peer, "staff-2");
+        assert_eq!(fast_reply.text, "reply-请查看附件");
+        assert!(sessions.steer_calls.lock().unwrap().is_empty());
+        assert_eq!(sessions.attachment_count(), 1);
+
+        {
+            let (lock, cv) = &*gate_state;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let slow_reply = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(slow_reply.peer, "staff-1");
+        assert_eq!(slow_reply.text, "reply-slow");
+        assert_eq!(sessions.run_count(), 2);
     }
 
     #[test]
