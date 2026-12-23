@@ -20,7 +20,7 @@
 //! rasterise what is on screen, because a broken layout and a hidden button are
 //! invisible to a DOM query.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -455,8 +455,22 @@ struct TabTable {
     next: u64,
 }
 
+/// Clamp the pause an agent asked for, in milliseconds.
+fn wait_ms(params: &Value) -> u64 {
+    params
+        .get("ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(500)
+        .min(5000)
+}
+
 pub struct Browser {
     tabs: Mutex<TabTable>,
+    /// Tabs whose native view is being created right now. `new_tab` and the
+    /// pane's first bounds report can both decide to spawn the same tab at the
+    /// same moment; without this claim the second `add_child` fails with
+    /// "a webview with label ... already exists".
+    spawning: Mutex<HashSet<String>>,
     /// Commands waiting for the page to post their answer, keyed by tab id and
     /// request id. The tab token in the reply keeps one arbitrary-origin page
     /// from answering a command that belongs to another tab.
@@ -491,6 +505,19 @@ fn new_token() -> String {
     )
 }
 
+struct SpawnGuard<'a> {
+    browser: &'a Browser,
+    tab_id: String,
+}
+
+impl Drop for SpawnGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut spawning) = self.browser.spawning.lock() {
+            spawning.remove(&self.tab_id);
+        }
+    }
+}
+
 impl Browser {
     pub fn new() -> Self {
         Self {
@@ -499,6 +526,7 @@ impl Browser {
                 active: None,
                 next: 1,
             }),
+            spawning: Mutex::new(HashSet::new()),
             pending_replies: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             port: AtomicU16::new(0),
@@ -916,6 +944,19 @@ impl Browser {
         if tab.webview.is_some() {
             return Ok(());
         }
+        let _spawn_guard = {
+            let mut spawning = self
+                .spawning
+                .lock()
+                .map_err(|_| "browser spawning".to_string())?;
+            if !spawning.insert(tab_id.to_string()) {
+                return Ok(());
+            }
+            SpawnGuard {
+                browser: self,
+                tab_id: tab_id.to_string(),
+            }
+        };
         let (x, y, w, h) = self.bounds_now()?;
         if w <= 1.0 || h <= 1.0 {
             // Wait for the pane's first real rect; a page born off-screen can
@@ -1081,6 +1122,10 @@ impl Browser {
                 .lock()
                 .map_err(|_| "browser tabs".to_string())?;
             let Some(position) = table.tabs.iter().position(|tab| tab.id == id) else {
+                // Drop the table lock before reading the public snapshot: the
+                // snapshot takes the same lock, and re-entering it deadlocked
+                // every later browser command on a stale tab id.
+                drop(table);
                 return Ok(self.tabs_payload());
             };
             let was_active = table.active.as_deref() == Some(id);
@@ -1302,6 +1347,14 @@ impl Browser {
 
     /// Run one command in the active page and wait for the page's own answer.
     pub fn call(&self, method: &str, params: &Value) -> Reply {
+        // A pause is the host's promise, not the page's: an agent that runs
+        // `back` and then `wait` navigates away inside the 380 ms hint window,
+        // and a timer owned by the departing document would never report back.
+        if method == "wait" {
+            let ms = wait_ms(params);
+            std::thread::sleep(Duration::from_millis(ms));
+            return Ok(serde_json::json!(ms));
+        }
         let Some(tab) = self.active_tab() else {
             return Err("the browser pane is not open".to_string());
         };
@@ -2589,6 +2642,14 @@ mod placement_tests {
             parse_url("example.com/path").expect("host").as_str(),
             "https://example.com/path"
         );
+    }
+
+    #[test]
+    fn a_wait_is_clamped_to_five_seconds() {
+        assert_eq!(wait_ms(&serde_json::json!({})), 500);
+        assert_eq!(wait_ms(&serde_json::json!({ "ms": 1200 })), 1200);
+        assert_eq!(wait_ms(&serde_json::json!({ "ms": 999_999 })), 5000);
+        assert_eq!(wait_ms(&serde_json::json!({ "ms": "bad" })), 500);
     }
 
     #[test]

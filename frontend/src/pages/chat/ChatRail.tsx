@@ -838,23 +838,27 @@ function LiveBrowser({
           return (
             <div
               key={tab.id}
-              role="tab"
-              aria-selected={active}
-              tabIndex={active ? 0 : -1}
-              data-testid="chat-browser-tab"
-              data-tab-id={tab.id}
-              className={`chat-browser-tab${active ? ' is-active' : ''}`}
-              title={tab.url || label}
-              onClick={() => onTabSelect?.(tab.id)}
-              onKeyDown={(event) => {
-                if (event.target !== event.currentTarget) return
-                if (event.key === 'Enter' || event.key === ' ') {
-                  event.preventDefault()
-                  onTabSelect?.(tab.id)
-                }
-              }}
+              className={`chat-browser-tab-wrap${active ? ' is-active' : ''}`}
             >
-              <span className="chat-browser-tab-title">{label}</span>
+              <div
+                role="tab"
+                aria-selected={active}
+                tabIndex={active ? 0 : -1}
+                data-testid="chat-browser-tab"
+                data-tab-id={tab.id}
+                className={`chat-browser-tab${active ? ' is-active' : ''}`}
+                title={tab.url || label}
+                onClick={() => onTabSelect?.(tab.id)}
+                onKeyDown={(event) => {
+                  if (event.target !== event.currentTarget) return
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault()
+                    onTabSelect?.(tab.id)
+                  }
+                }}
+              >
+                <span className="chat-browser-tab-title">{label}</span>
+              </div>
               <button
                 type="button"
                 className="chat-browser-tab-close"

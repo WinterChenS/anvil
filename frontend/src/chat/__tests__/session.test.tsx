@@ -3117,7 +3117,7 @@ describe('chat rail browser tabs', () => {
 
     const second = screen.getAllByTestId('chat-browser-tab').find((tab) => tab.dataset.tabId === 't2')
     expect(second).toBeDefined()
-    await userEvent.click(within(second!).getByTestId('chat-browser-tab-close'))
+    await userEvent.click(within(second!.parentElement!).getByTestId('chat-browser-tab-close'))
     await waitFor(() => expect(host.args('browser_tab_close')).toMatchObject({ id: 't2' }))
     await waitFor(() => expect(screen.getAllByTestId('chat-browser-tab')).toHaveLength(2))
 
@@ -3180,7 +3180,7 @@ describe('chat rail browser tabs', () => {
     await waitFor(() =>
       expect(screen.getByTestId('chat-browser-url')).toHaveValue('https://local.example/page'),
     )
-    await userEvent.click(within(first).getByTestId('chat-browser-tab-close'))
+    await userEvent.click(within(first.parentElement!).getByTestId('chat-browser-tab-close'))
     await waitFor(() => expect(screen.getAllByTestId('chat-browser-tab')).toHaveLength(1))
     await waitFor(() => expect(screen.getByTestId('chat-browser-url')).toHaveValue(''))
     expect(host.calls.filter((command) => command.startsWith('browser_'))).toEqual([])
