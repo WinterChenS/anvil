@@ -1,6 +1,7 @@
 //! IM channel domain (DingTalk bot first).
 
 pub mod bridge;
+pub mod commands;
 pub mod dingtalk;
 pub mod engine;
 pub mod runtime;
