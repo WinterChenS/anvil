@@ -1,17 +1,23 @@
 //! Production bridges from the channel engine to Anvil's catalog and session
 //! state, plus the DingTalk API replier.
 
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anvil_catalog::channel::{ChannelPeerRecord, ChannelRecord};
-use anvil_session::model::ContextRef;
+use anvil_session::model::{ContextKind, ContextRef};
+use anvil_session::rail::RailArtifact;
 use tauri::{AppHandle, Manager};
 
 use crate::catalog::CatalogState;
 use crate::channels::dingtalk::api::DingTalkApi;
-use crate::channels::dingtalk::protocol::{InboundMessage, PeerKind};
-use crate::channels::engine::{ChannelEvents, ChannelReplier, ChannelSessions, EMPTY_REPLY_TEXT};
+use crate::channels::dingtalk::protocol::{InboundMediaKind, InboundMessage, PeerKind};
+use crate::channels::engine::{ChannelEvents, ChannelReplier, ChannelSessions, TurnReply};
+use crate::channels::media::{
+    MAX_MEDIA_BYTES, MAX_MEDIA_COUNT, is_image_name, safe_upload_name, save_unique_upload,
+};
 use crate::session::{SendReport, SessionState};
 
 pub fn parse_peer_kind(kind: &str) -> PeerKind {
@@ -80,6 +86,164 @@ pub fn outcome_text(report: &SendReport) -> Result<String, String> {
         .unwrap_or_default())
 }
 
+/// Snapshot of rail artifacts as `(path, bytes)` pairs before/after a turn.
+fn artifact_snapshot(artifacts: &[RailArtifact]) -> BTreeSet<(String, u64)> {
+    artifacts
+        .iter()
+        .map(|artifact| (artifact.path.clone(), artifact.bytes))
+        .collect()
+}
+
+/// New or changed artifacts from a turn, images first, limited to four.
+pub fn new_artifacts(before: &BTreeSet<(String, u64)>, after: &[RailArtifact]) -> Vec<PathBuf> {
+    changed_artifacts(before, after, None)
+}
+
+/// Same as [`new_artifacts`], additionally confining files to `workspace`.
+fn new_artifacts_in_workspace(
+    before: &BTreeSet<(String, u64)>,
+    after: &[RailArtifact],
+    workspace: &Path,
+) -> Vec<PathBuf> {
+    changed_artifacts(before, after, Some(workspace))
+}
+
+fn changed_artifacts(
+    before: &BTreeSet<(String, u64)>,
+    after: &[RailArtifact],
+    workspace: Option<&Path>,
+) -> Vec<PathBuf> {
+    let workspace = match workspace {
+        Some(workspace) => match std::fs::canonicalize(workspace) {
+            Ok(path) => Some(path),
+            Err(_) => return Vec::new(),
+        },
+        None => None,
+    };
+    let mut images = Vec::new();
+    let mut others = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for artifact in after {
+        if artifact.path.trim().is_empty()
+            || before.contains(&(artifact.path.clone(), artifact.bytes))
+        {
+            continue;
+        }
+        let Ok(path) = std::fs::canonicalize(&artifact.path) else {
+            continue;
+        };
+        if let Some(workspace) = workspace.as_ref() {
+            if !path.starts_with(workspace) {
+                continue;
+            }
+        }
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() || !seen.insert(path.clone()) {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if is_image_name(name) {
+            images.push(path);
+        } else {
+            others.push(path);
+        }
+    }
+    images
+        .into_iter()
+        .chain(others)
+        .take(MAX_MEDIA_COUNT)
+        .collect()
+}
+
+fn looks_like_image(head: &[u8]) -> bool {
+    head.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a])
+        || (head.starts_with(&[0xff, 0xd8, 0xff]) && head.get(3) != Some(&0xf7))
+        || head.starts_with(b"GIF87a")
+        || head.starts_with(b"GIF89a")
+        || (head.len() >= 12 && head.starts_with(b"RIFF") && &head[8..12] == b"WEBP")
+        || (head.len() >= 2 && head.starts_with(b"BM"))
+}
+
+fn is_image_context(reference: &ContextRef) -> bool {
+    if reference.kind != ContextKind::File {
+        return false;
+    }
+    if reference.label.as_deref().is_some_and(is_image_name) || is_image_name(&reference.path) {
+        return true;
+    }
+    let Ok(mut file) = std::fs::File::open(&reference.path) else {
+        return false;
+    };
+    let mut head = [0u8; 16];
+    let Ok(read) = file.read(&mut head) else {
+        return false;
+    };
+    looks_like_image(&head[..read])
+}
+
+/// Drop image context references and explain where the images were saved.
+fn degrade_image_context(text: &str, context: &[ContextRef]) -> Option<(String, Vec<ContextRef>)> {
+    let mut kept = Vec::new();
+    let mut images = Vec::new();
+    for reference in context {
+        if is_image_context(reference) {
+            images.push(reference.clone());
+        } else {
+            kept.push(reference.clone());
+        }
+    }
+    if images.is_empty() {
+        return None;
+    }
+    let mut prompt = text.trim_end().to_string();
+    for image in &images {
+        let name = image
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                Path::new(&image.path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "image".to_string());
+        prompt.push_str(&format!(
+            "\n（用户发来图片，已保存到 uploads/{name}，当前运行时/模型不能看图）"
+        ));
+    }
+    Some((prompt, kept))
+}
+
+fn session_artifacts(
+    state: &SessionState,
+    session_id: &str,
+) -> Result<(String, Vec<RailArtifact>), String> {
+    state.with_reader(|store| {
+        let session = store
+            .session(session_id)
+            .map_err(|error| error.to_wire().to_string())?;
+        let messages = store
+            .messages(session_id)
+            .map_err(|error| error.to_wire().to_string())?;
+        let runs = store
+            .runs(session_id)
+            .map_err(|error| error.to_wire().to_string())?;
+        let events = store
+            .events(session_id)
+            .map_err(|error| error.to_wire().to_string())?;
+        let view = anvil_session::rail::build(&session.project_path, &messages, &runs, &events);
+        Ok((session.project_path, view.artifacts))
+    })
+}
+
 /// Refreshes only the activity timestamp on an existing peer so a reused
 /// session keeps its renamed `peer_name`, `created_at` and `session_id`.
 fn refresh_peer_activity(peer: &ChannelPeerRecord, now: String) -> ChannelPeerRecord {
@@ -92,8 +256,6 @@ fn refresh_peer_activity(peer: &ChannelPeerRecord, now: String) -> ChannelPeerRe
 /// Maps a DingTalk peer to a persistent Anvil session.
 pub struct ChannelSessionBridge {
     app: AppHandle,
-    /// Phase two media download/upload will use the channel's API client.
-    #[allow(dead_code)]
     api: Arc<DingTalkApi>,
 }
 
@@ -165,27 +327,109 @@ impl ChannelSessions for ChannelSessionBridge {
         Ok(session_id)
     }
 
+    fn attachments(
+        &self,
+        channel: &ChannelRecord,
+        inbound: &InboundMessage,
+    ) -> Result<Vec<ContextRef>, String> {
+        if inbound.media.is_empty() {
+            return Ok(Vec::new());
+        }
+        if inbound.media.len() > MAX_MEDIA_COUNT {
+            return Err(format!("附件数量超过上限（最多 {MAX_MEDIA_COUNT} 个）"));
+        }
+        let state = self.app.state::<SessionState>();
+        let workspace = channel_workspace(&state, &channel.id)?;
+        let uploads = workspace.join("uploads");
+        let mut refs = Vec::with_capacity(inbound.media.len());
+        let mut total_bytes = 0usize;
+        for (index, media) in inbound.media.iter().enumerate() {
+            let bytes = self
+                .api
+                .download_media(&media.download_code)
+                .map_err(|error| format!("下载第 {} 个附件失败：{error}", index + 1))?;
+            total_bytes = total_bytes.saturating_add(bytes.len());
+            if total_bytes > MAX_MEDIA_BYTES {
+                return Err(format!(
+                    "附件总大小超过上限 {}MB",
+                    MAX_MEDIA_BYTES / 1024 / 1024
+                ));
+            }
+            let default_name = match media.kind {
+                InboundMediaKind::Image => "image.png",
+                InboundMediaKind::File => "file",
+                InboundMediaKind::Video => "video.mp4",
+            };
+            let raw_name = if media.file_name.trim().is_empty() {
+                default_name
+            } else {
+                media.file_name.trim()
+            };
+            let name = safe_upload_name(raw_name);
+            let saved = save_unique_upload(&uploads, &name, &bytes)
+                .map_err(|error| format!("保存第 {} 个附件失败：{error}", index + 1))?;
+            let absolute = std::fs::canonicalize(&saved)
+                .map_err(|error| format!("解析第 {} 个附件路径失败：{error}", index + 1))?;
+            let file_name = absolute
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&name)
+                .to_string();
+            refs.push(ContextRef {
+                kind: ContextKind::File,
+                path: absolute.to_string_lossy().to_string(),
+                label: Some(file_name),
+            });
+        }
+        Ok(refs)
+    }
+
     fn run_turn(
         &self,
         session_id: &str,
         text: &str,
         context: &[ContextRef],
         permission: &str,
-    ) -> Result<String, String> {
+    ) -> Result<TurnReply, String> {
         let state = self.app.state::<SessionState>();
-        let report = state.send(
+        let (project_path, before_artifacts) = session_artifacts(&state, session_id)?;
+        let before = artifact_snapshot(&before_artifacts);
+        let report = match state.send(
             session_id,
             text,
             context.to_vec(),
             Some(permission.to_string()),
             None,
-        )?;
+        ) {
+            Ok(report) => report,
+            Err(error) if error.contains("cannot attach images") => {
+                let Some((degraded_text, kept)) = degrade_image_context(text, context) else {
+                    return Err(error);
+                };
+                state.send(
+                    session_id,
+                    &degraded_text,
+                    kept,
+                    Some(permission.to_string()),
+                    None,
+                )?
+            }
+            Err(error) => return Err(error),
+        };
         let reply = outcome_text(&report)?;
-        if reply.is_empty() {
-            Ok(EMPTY_REPLY_TEXT.to_string())
-        } else {
-            Ok(reply)
-        }
+        let files = match session_artifacts(&state, session_id) {
+            Ok((_, after_artifacts)) => {
+                new_artifacts_in_workspace(&before, &after_artifacts, Path::new(&project_path))
+            }
+            Err(error) => {
+                eprintln!(
+                    "anvil: channel session {session_id}: read artifacts after turn failed: {error}"
+                );
+                Vec::new()
+            }
+        };
+        Ok(TurnReply { text: reply, files })
     }
 }
 
@@ -227,13 +471,45 @@ impl ChannelReplier for DingTalkReplier {
     fn reply(&self, peer_kind: PeerKind, peer_key: &str, text: &str) -> Result<(), String> {
         self.api.send_text(peer_kind, peer_key, text)
     }
+
+    fn send_file(&self, peer_kind: PeerKind, peer_key: &str, file: &Path) -> Result<(), String> {
+        let metadata = std::fs::metadata(file)
+            .map_err(|error| format!("读取待发送文件失败 {}：{error}", file.display()))?;
+        if !metadata.is_file() {
+            return Err(format!("待发送路径不是常规文件：{}", file.display()));
+        }
+        if metadata.len() > MAX_MEDIA_BYTES as u64 {
+            return Err(format!(
+                "媒体文件超过上限 {}MB：{}",
+                MAX_MEDIA_BYTES / 1024 / 1024,
+                file.display()
+            ));
+        }
+        let bytes = std::fs::read(file)
+            .map_err(|error| format!("读取待发送文件失败 {}：{error}", file.display()))?;
+        if bytes.len() > MAX_MEDIA_BYTES {
+            return Err(format!(
+                "媒体文件超过上限 {}MB：{}",
+                MAX_MEDIA_BYTES / 1024 / 1024,
+                file.display()
+            ));
+        }
+        let file_name = file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("file");
+        self.api.send_media(peer_kind, peer_key, file_name, &bytes)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anvil_session::model::{Message, Role};
+    use anvil_session::model::{ContextKind, Message, Role};
+    use anvil_session::rail::RailArtifact;
     use serde_json::Value;
+    use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -403,5 +679,149 @@ mod tests {
         // Keep serde_json linked through the module under test.
         let value: Value = serde_json::json!({"ok": true});
         assert_eq!(value["ok"], true);
+    }
+
+    fn artifact(path: &std::path::Path, bytes: u64) -> RailArtifact {
+        RailArtifact {
+            path: path.to_string_lossy().to_string(),
+            relative: "artifact".to_string(),
+            bytes,
+            turn: 1,
+            run_id: "run-1".to_string(),
+            seq: 1,
+            touches: 1,
+            ext: path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("")
+                .to_string(),
+        }
+    }
+
+    #[test]
+    fn new_artifacts_returns_changed_files_images_first_limited_to_four() {
+        let (state, root) = temp_state();
+        let workspace = root.join("ws");
+        std::fs::create_dir_all(workspace.join("dir.png")).expect("dir");
+        let old = workspace.join("old.txt");
+        let changed = workspace.join("changed.png");
+        let pdf = workspace.join("c.pdf");
+        let a_png = workspace.join("a.png");
+        let d_txt = workspace.join("d.txt");
+        let b_jpg = workspace.join("b.jpg");
+        let e_png = workspace.join("e.png");
+        std::fs::write(&old, b"same").unwrap();
+        std::fs::write(&changed, b"new-bytes").unwrap();
+        std::fs::write(&pdf, b"pdf").unwrap();
+        std::fs::write(&a_png, b"png").unwrap();
+        std::fs::write(&d_txt, b"txt").unwrap();
+        std::fs::write(&b_jpg, b"jpg").unwrap();
+        std::fs::write(&e_png, b"png2").unwrap();
+        let missing = workspace.join("missing.png");
+
+        let mut before = BTreeSet::new();
+        before.insert((old.to_string_lossy().to_string(), 4));
+        before.insert((changed.to_string_lossy().to_string(), 1));
+        let after = vec![
+            artifact(&old, 4),
+            artifact(&pdf, 3),
+            artifact(&a_png, 3),
+            artifact(&changed, 9),
+            artifact(&missing, 5),
+            artifact(&d_txt, 3),
+            artifact(&b_jpg, 3),
+            artifact(&workspace.join("dir.png"), 0),
+            artifact(&e_png, 4),
+        ];
+
+        let files = new_artifacts(&before, &after);
+        let canonical = |path: &std::path::Path| std::fs::canonicalize(path).unwrap();
+        assert_eq!(
+            files,
+            vec![
+                canonical(&a_png),
+                canonical(&changed),
+                canonical(&b_jpg),
+                canonical(&e_png),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn new_artifacts_scoped_to_channel_workspace_rejects_outside_files() {
+        let (_state, root) = temp_state();
+        let workspace = root.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let inside = workspace.join("inside.png");
+        let outside = root.join("outside.png");
+        std::fs::write(&inside, b"in").unwrap();
+        std::fs::write(&outside, b"out").unwrap();
+        let after = vec![artifact(&outside, 3), artifact(&inside, 2)];
+        let files = new_artifacts_in_workspace(&BTreeSet::new(), &after, &workspace);
+        assert_eq!(files, vec![std::fs::canonicalize(&inside).unwrap()]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn replier_send_file_rejects_missing_directory_and_oversize_before_network() {
+        let api = Arc::new(DingTalkApi::new(
+            crate::channels::dingtalk::api::DingTalkConfig::new(
+                "key",
+                "secret",
+                "robot",
+                "http://127.0.0.1:1",
+                "http://127.0.0.1:1",
+            ),
+        ));
+        let replier = DingTalkReplier::new(api);
+        let (_state, root) = temp_state();
+
+        let missing = root.join("missing.png");
+        let err = replier
+            .send_file(PeerKind::Direct, "staff-1", &missing)
+            .unwrap_err();
+        assert!(err.contains("读取待发送文件失败"), "{err}");
+
+        let dir = root.join("dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = replier
+            .send_file(PeerKind::Direct, "staff-1", &dir)
+            .unwrap_err();
+        assert!(err.contains("不是常规文件"), "{err}");
+
+        let big = root.join("big.bin");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(MAX_MEDIA_BYTES as u64 + 1)
+            .unwrap();
+        let err = replier
+            .send_file(PeerKind::Direct, "staff-1", &big)
+            .unwrap_err();
+        assert!(err.contains("超过上限"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn incompatible_image_context_is_removed_with_saved_path_notice() {
+        let context = vec![
+            ContextRef {
+                kind: ContextKind::File,
+                path: "/tmp/channel/uploads/photo.png".to_string(),
+                label: Some("photo.png".to_string()),
+            },
+            ContextRef {
+                kind: ContextKind::File,
+                path: "/tmp/channel/uploads/report.pdf".to_string(),
+                label: Some("report.pdf".to_string()),
+            },
+        ];
+        let (text, kept) = degrade_image_context("看看这个", &context).expect("degrade");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].label.as_deref(), Some("report.pdf"));
+        assert!(text.starts_with(
+            "看看这个\n（用户发来图片，已保存到 uploads/photo.png，当前运行时/模型不能看图）"
+        ));
+        assert!(degrade_image_context("hi", &kept).is_none());
     }
 }

@@ -2,6 +2,7 @@
 //! final-text replies.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -14,10 +15,21 @@ use crate::channels::split::{DEFAULT_MAX_CHARS, split_text};
 
 /// Reply sent to a direct-chat sender who is not in `allowedStaffIds`.
 pub const DENIED_TEXT: &str = "你不在允许名单中，无法使用这个机器人。";
-/// Phase one only understands text and audio transcription; media is rejected.
+/// Legacy phase-one media rejection text, kept for compatibility.
 pub const UNSUPPORTED_MEDIA_TEXT: &str = "当前只支持文字消息。";
 /// Fallback when a completed turn produced no assistant text.
 pub const EMPTY_REPLY_TEXT: &str = "（模型没有返回文字内容）";
+/// Prompt used when the user sent only attachments without text.
+pub const ATTACHMENT_ONLY_TEXT: &str = "请查看附件";
+/// Prefix for readable attachment failures.
+pub const ATTACHMENTS_FAILED_PREFIX: &str = "附件处理失败：";
+
+/// Final assistant text plus channel-workspace files produced by a turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnReply {
+    pub text: String,
+    pub files: Vec<PathBuf>,
+}
 
 /// Persistent dedup store for channel events (`msgId`).
 pub trait ChannelEvents: Send + Sync {
@@ -32,18 +44,31 @@ pub trait ChannelSessions: Send + Sync {
         inbound: &InboundMessage,
     ) -> Result<String, String>;
 
+    /// Download and persist inbound media as session context references.
+    fn attachments(
+        &self,
+        _channel: &ChannelRecord,
+        _inbound: &InboundMessage,
+    ) -> Result<Vec<ContextRef>, String> {
+        Ok(Vec::new())
+    }
+
     fn run_turn(
         &self,
         session_id: &str,
         text: &str,
         context: &[ContextRef],
         permission: &str,
-    ) -> Result<String, String>;
+    ) -> Result<TurnReply, String>;
 }
 
 /// Outbound reply transport (DingTalk API in production).
 pub trait ChannelReplier: Send + Sync {
     fn reply(&self, peer_kind: PeerKind, peer_key: &str, text: &str) -> Result<(), String>;
+
+    fn send_file(&self, _peer_kind: PeerKind, _peer_key: &str, _file: &Path) -> Result<(), String> {
+        Err("当前渠道不支持发送文件".to_string())
+    }
 }
 
 /// Non-blocking entry point handed to the Stream reader loop.
@@ -253,12 +278,9 @@ impl EngineInner {
     fn handle_message(&self, inbound: InboundMessage) {
         let peer_kind = inbound.peer_kind;
         let peer_key = inbound.peer_key.clone();
-        if !inbound.media.is_empty() {
-            // Phase one has no attachment download; reject media explicitly.
-            self.reply_logged(peer_kind, &peer_key, UNSUPPORTED_MEDIA_TEXT);
-            return;
-        }
-        if inbound.text.trim().is_empty() {
+        let has_media = !inbound.media.is_empty();
+        let has_text = !inbound.text.trim().is_empty();
+        if !has_media && !has_text {
             return;
         }
         let session_id = match self.sessions.ensure_session(&self.channel, &inbound) {
@@ -268,24 +290,62 @@ impl EngineInner {
                 return;
             }
         };
-        let reply =
+        let refs = if has_media {
+            match self.sessions.attachments(&self.channel, &inbound) {
+                Ok(refs) => refs,
+                Err(error) => {
+                    if !has_text {
+                        self.reply_logged(
+                            peer_kind,
+                            &peer_key,
+                            &format!("{ATTACHMENTS_FAILED_PREFIX}{error}"),
+                        );
+                        return;
+                    }
+                    eprintln!(
+                        "anvil: channel {}: attachments for {} failed: {error}",
+                        self.channel.id, inbound.msg_id
+                    );
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let text = if has_text {
+            inbound.text.clone()
+        } else if !refs.is_empty() {
+            ATTACHMENT_ONLY_TEXT.to_string()
+        } else {
+            return;
+        };
+        let turn =
             match self
                 .sessions
-                .run_turn(&session_id, &inbound.text, &[], self.channel.permission())
+                .run_turn(&session_id, &text, &refs, self.channel.permission())
             {
-                Ok(reply) => reply,
+                Ok(turn) => turn,
                 Err(error) => {
                     self.reply_logged(peer_kind, &peer_key, &format!("这条没跑成功：{error}"));
                     return;
                 }
             };
-        let reply = if reply.trim().is_empty() {
+        let reply = if turn.text.trim().is_empty() {
             EMPTY_REPLY_TEXT.to_string()
         } else {
-            reply
+            turn.text
         };
         for part in split_text(&reply, DEFAULT_MAX_CHARS) {
             self.reply_logged(peer_kind, &peer_key, &part);
+        }
+        for file in turn.files {
+            if let Err(error) = self.replier.send_file(peer_kind, &peer_key, &file) {
+                eprintln!(
+                    "anvil: channel {}: send file {} to {peer_key} failed: {error}",
+                    self.channel.id,
+                    file.display()
+                );
+            }
         }
     }
 
@@ -303,8 +363,9 @@ impl EngineInner {
 mod tests {
     use super::*;
     use anvil_catalog::channel::ChannelRecord;
-    use anvil_session::model::ContextRef;
+    use anvil_session::model::{ContextKind, ContextRef};
     use serde_json::{Map, Value, json};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
@@ -316,12 +377,43 @@ mod tests {
         text: String,
     }
 
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Sent {
+        Text {
+            kind: PeerKind,
+            peer: String,
+            text: String,
+        },
+        File {
+            kind: PeerKind,
+            peer: String,
+            path: PathBuf,
+        },
+    }
+
     struct FakeReplier {
         tx: Mutex<mpsc::Sender<Reply>>,
+        sent: Mutex<Vec<Sent>>,
+        fail_files: Mutex<Vec<PathBuf>>,
+    }
+
+    impl FakeReplier {
+        fn sent(&self) -> Vec<Sent> {
+            self.sent.lock().unwrap().clone()
+        }
+
+        fn fail_file(&self, path: &std::path::Path) {
+            self.fail_files.lock().unwrap().push(path.to_path_buf());
+        }
     }
 
     impl ChannelReplier for FakeReplier {
         fn reply(&self, peer_kind: PeerKind, peer_key: &str, text: &str) -> Result<(), String> {
+            self.sent.lock().unwrap().push(Sent::Text {
+                kind: peer_kind,
+                peer: peer_key.to_string(),
+                text: text.to_string(),
+            });
             self.tx
                 .lock()
                 .unwrap()
@@ -332,11 +424,48 @@ mod tests {
                 })
                 .map_err(|error| error.to_string())
         }
+
+        fn send_file(
+            &self,
+            peer_kind: PeerKind,
+            peer_key: &str,
+            file: &std::path::Path,
+        ) -> Result<(), String> {
+            self.sent.lock().unwrap().push(Sent::File {
+                kind: peer_kind,
+                peer: peer_key.to_string(),
+                path: file.to_path_buf(),
+            });
+            if self
+                .fail_files
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| path == file)
+            {
+                return Err("模拟上传失败".to_string());
+            }
+            Ok(())
+        }
     }
 
     fn fake_replier() -> (Arc<FakeReplier>, mpsc::Receiver<Reply>) {
         let (tx, rx) = mpsc::channel();
-        (Arc::new(FakeReplier { tx: Mutex::new(tx) }), rx)
+        (
+            Arc::new(FakeReplier {
+                tx: Mutex::new(tx),
+                sent: Mutex::new(Vec::new()),
+                fail_files: Mutex::new(Vec::new()),
+            }),
+            rx,
+        )
+    }
+
+    fn text_reply(text: impl Into<String>) -> TurnReply {
+        TurnReply {
+            text: text.into(),
+            files: Vec::new(),
+        }
     }
 
     #[derive(Default)]
@@ -362,30 +491,61 @@ mod tests {
 
     type EnsureFn =
         Box<dyn Fn(&ChannelRecord, &InboundMessage) -> Result<String, String> + Send + Sync>;
+    type AttachmentsFn = Box<
+        dyn Fn(&ChannelRecord, &InboundMessage) -> Result<Vec<ContextRef>, String> + Send + Sync,
+    >;
     type RunFn =
-        Box<dyn Fn(&str, &str, &[ContextRef], &str) -> Result<String, String> + Send + Sync>;
+        Box<dyn Fn(&str, &str, &[ContextRef], &str) -> Result<TurnReply, String> + Send + Sync>;
 
     struct FakeSessions {
         ensure: EnsureFn,
+        attachments: AttachmentsFn,
         run: RunFn,
         ensure_calls: Mutex<Vec<(String, String, String)>>,
+        attachment_calls: Mutex<Vec<(String, String)>>,
         run_calls: Mutex<Vec<(String, String, String)>>,
+        run_contexts: Mutex<Vec<Vec<ContextRef>>>,
     }
 
     impl FakeSessions {
-        fn new<F>(run: F) -> Arc<Self>
+        fn with_all<E, A, F>(ensure: E, attachments: A, run: F) -> Arc<Self>
         where
-            F: Fn(&str, &str, &[ContextRef], &str) -> Result<String, String>
+            E: Fn(&ChannelRecord, &InboundMessage) -> Result<String, String>
+                + Send
+                + Sync
+                + 'static,
+            A: Fn(&ChannelRecord, &InboundMessage) -> Result<Vec<ContextRef>, String>
+                + Send
+                + Sync
+                + 'static,
+            F: Fn(&str, &str, &[ContextRef], &str) -> Result<TurnReply, String>
                 + Send
                 + Sync
                 + 'static,
         {
             Arc::new(Self {
-                ensure: Box::new(|_channel, inbound| Ok(format!("session-{}", inbound.peer_key))),
+                ensure: Box::new(ensure),
+                attachments: Box::new(attachments),
                 run: Box::new(run),
                 ensure_calls: Mutex::new(Vec::new()),
+                attachment_calls: Mutex::new(Vec::new()),
                 run_calls: Mutex::new(Vec::new()),
+                run_contexts: Mutex::new(Vec::new()),
             })
+        }
+
+        fn new<F>(run: F) -> Arc<Self>
+        where
+            F: Fn(&str, &str, &[ContextRef], &str) -> Result<TurnReply, String>
+                + Send
+                + Sync
+                + 'static,
+        {
+            Self::with_all(
+                |_channel, inbound| Ok(format!("session-{}", inbound.peer_key)),
+                |_channel, _inbound| Ok(Vec::new()),
+                run,
+            )
         }
 
         fn with_ensure<E, F>(ensure: E, run: F) -> Arc<Self>
@@ -394,21 +554,38 @@ mod tests {
                 + Send
                 + Sync
                 + 'static,
-            F: Fn(&str, &str, &[ContextRef], &str) -> Result<String, String>
+            F: Fn(&str, &str, &[ContextRef], &str) -> Result<TurnReply, String>
                 + Send
                 + Sync
                 + 'static,
         {
-            Arc::new(Self {
-                ensure: Box::new(ensure),
-                run: Box::new(run),
-                ensure_calls: Mutex::new(Vec::new()),
-                run_calls: Mutex::new(Vec::new()),
-            })
+            Self::with_all(ensure, |_channel, _inbound| Ok(Vec::new()), run)
+        }
+
+        fn with_attachments<A, F>(attachments: A, run: F) -> Arc<Self>
+        where
+            A: Fn(&ChannelRecord, &InboundMessage) -> Result<Vec<ContextRef>, String>
+                + Send
+                + Sync
+                + 'static,
+            F: Fn(&str, &str, &[ContextRef], &str) -> Result<TurnReply, String>
+                + Send
+                + Sync
+                + 'static,
+        {
+            Self::with_all(
+                |_channel, inbound| Ok(format!("session-{}", inbound.peer_key)),
+                attachments,
+                run,
+            )
         }
 
         fn ensure_count(&self) -> usize {
             self.ensure_calls.lock().unwrap().len()
+        }
+
+        fn attachment_count(&self) -> usize {
+            self.attachment_calls.lock().unwrap().len()
         }
 
         fn run_count(&self) -> usize {
@@ -430,18 +607,31 @@ mod tests {
             (self.ensure)(channel, inbound)
         }
 
+        fn attachments(
+            &self,
+            channel: &ChannelRecord,
+            inbound: &InboundMessage,
+        ) -> Result<Vec<ContextRef>, String> {
+            self.attachment_calls
+                .lock()
+                .unwrap()
+                .push((channel.id.clone(), inbound.msg_id.clone()));
+            (self.attachments)(channel, inbound)
+        }
+
         fn run_turn(
             &self,
             session_id: &str,
             text: &str,
             context: &[ContextRef],
             permission: &str,
-        ) -> Result<String, String> {
+        ) -> Result<TurnReply, String> {
             self.run_calls.lock().unwrap().push((
                 session_id.to_string(),
                 text.to_string(),
                 permission.to_string(),
             ));
+            self.run_contexts.lock().unwrap().push(context.to_vec());
             (self.run)(session_id, text, context, permission)
         }
     }
@@ -527,8 +717,9 @@ mod tests {
         let long = "好".repeat(2500);
         let long_clone = long.clone();
         let events = Arc::new(FakeEvents::default());
-        let sessions =
-            FakeSessions::new(move |_sid, _text, _context, _permission| Ok(long_clone.clone()));
+        let sessions = FakeSessions::new(move |_sid, _text, _context, _permission| {
+            Ok(text_reply(long_clone.clone()))
+        });
         let (replier, rx) = fake_replier();
         let engine = engine_with(
             channel("staff-1", "", "readonly"),
@@ -576,10 +767,9 @@ mod tests {
     #[test]
     fn non_allowlisted_direct_gets_denial_and_never_runs_session() {
         let events = Arc::new(FakeEvents::default());
-        let sessions =
-            FakeSessions::new(
-                |_sid, _text, _context, _permission| Ok("should not run".to_string()),
-            );
+        let sessions = FakeSessions::new(|_sid, _text, _context, _permission| {
+            Ok(text_reply("should not run"))
+        });
         let (replier, rx) = fake_replier();
         let engine = engine_with(
             channel("staff-ok", "", "readonly"),
@@ -601,7 +791,7 @@ mod tests {
     fn group_requires_both_group_and_sender_allowlists() {
         // Group not in allowedGroupIds: drop silently.
         let events = Arc::new(FakeEvents::default());
-        let sessions = FakeSessions::new(|_sid, _text, _context, _permission| Ok("ok".to_string()));
+        let sessions = FakeSessions::new(|_sid, _text, _context, _permission| Ok(text_reply("ok")));
         let (replier, rx) = fake_replier();
         let engine = engine_with(
             channel("staff-1", "", "readonly"),
@@ -617,7 +807,7 @@ mod tests {
 
         // Group allowed but sender not in allowedStaffIds: drop silently.
         let events = Arc::new(FakeEvents::default());
-        let sessions = FakeSessions::new(|_sid, _text, _context, _permission| Ok("ok".to_string()));
+        let sessions = FakeSessions::new(|_sid, _text, _context, _permission| Ok(text_reply("ok")));
         let (replier, rx) = fake_replier();
         let engine = engine_with(
             channel("staff-1", "cid-1", "readonly"),
@@ -633,8 +823,9 @@ mod tests {
 
         // Both group and sender allowlisted: run and reply to conversation.
         let events = Arc::new(FakeEvents::default());
-        let sessions =
-            FakeSessions::new(|_sid, text, _context, _permission| Ok(format!("echo {text}")));
+        let sessions = FakeSessions::new(|_sid, text, _context, _permission| {
+            Ok(text_reply(format!("echo {text}")))
+        });
         let (replier, rx) = fake_replier();
         let engine = engine_with(
             channel("staff-1\nstaff-2", "cid-1", "readonly"),
@@ -668,7 +859,7 @@ mod tests {
                     released = cv.wait(released).unwrap();
                 }
             }
-            Ok(format!("reply-{text}"))
+            Ok(text_reply(format!("reply-{text}")))
         });
         let events = Arc::new(FakeEvents::default());
         let (replier, rx) = fake_replier();
@@ -738,7 +929,7 @@ mod tests {
                     released = cv.wait(released).unwrap();
                 }
             }
-            Ok(format!("reply-{text}"))
+            Ok(text_reply(format!("reply-{text}")))
         });
         let events = Arc::new(FakeEvents::default());
         let (replier, rx) = fake_replier();
@@ -774,13 +965,207 @@ mod tests {
         assert_eq!(sessions.run_count(), 2);
     }
 
+    fn picture_payload(msg_id: &str, staff: &str) -> Value {
+        json!({
+            "conversationType": "1",
+            "senderStaffId": staff,
+            "senderId": format!("sid-{staff}"),
+            "chatbotUserId": "bot",
+            "senderNick": "张三",
+            "conversationId": format!("cid-{staff}"),
+            "msgId": msg_id,
+            "robotCode": "robot",
+            "msgtype": "picture",
+            "content": { "downloadCode": "dc", "pictureDownloadCode": "pc" }
+        })
+    }
+
+    fn wait_until(mut condition: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if condition() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("condition not met in time");
+    }
+
     #[test]
-    fn media_and_run_error_reply_without_panicking() {
+    fn inbound_image_is_downloaded_saved_and_passed_as_context() {
+        let events = Arc::new(FakeEvents::default());
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let attachment = ContextRef {
+            kind: ContextKind::File,
+            path: "/tmp/channel/uploads/pic.png".to_string(),
+            label: Some("pic.png".to_string()),
+        };
+        let attachment_for_run = attachment.clone();
+        let sessions = FakeSessions::with_all(
+            {
+                let order = Arc::clone(&order);
+                move |_channel, inbound| {
+                    order.lock().unwrap().push("ensure");
+                    Ok(format!("session-{}", inbound.peer_key))
+                }
+            },
+            {
+                let order = Arc::clone(&order);
+                let attachment = attachment.clone();
+                move |_channel, _inbound| {
+                    order.lock().unwrap().push("attachments");
+                    Ok(vec![attachment.clone()])
+                }
+            },
+            {
+                let order = Arc::clone(&order);
+                move |_sid, text, context, _permission| {
+                    order.lock().unwrap().push("run");
+                    assert_eq!(text, "请查看附件");
+                    assert_eq!(context, std::slice::from_ref(&attachment_for_run));
+                    Ok(text_reply("看到图片了"))
+                }
+            },
+        );
+        let (replier, rx) = fake_replier();
+        let engine = engine_with(
+            channel("staff-1", "", "readonly"),
+            events,
+            sessions.clone(),
+            replier,
+        );
+        engine.dispatch_payload(&picture_payload("m-media", "staff-1"));
+
+        let replies = collect_replies(&rx, 1);
+        assert_eq!(replies[0].text, "看到图片了");
+        assert_eq!(sessions.ensure_count(), 1);
+        assert_eq!(sessions.attachment_count(), 1);
+        assert_eq!(sessions.run_count(), 1);
+        assert_eq!(*order.lock().unwrap(), vec!["ensure", "attachments", "run"]);
+        assert_eq!(sessions.run_calls.lock().unwrap()[0].1, "请查看附件");
+    }
+
+    #[test]
+    fn media_attachment_failure_without_text_replies_readable_error() {
+        let events = Arc::new(FakeEvents::default());
+        let sessions = FakeSessions::with_attachments(
+            |_channel, _inbound| Err("下载附件失败".to_string()),
+            |_sid, _text, _context, _permission| Ok(text_reply("unused")),
+        );
+        let (replier, rx) = fake_replier();
+        let engine = engine_with(
+            channel("staff-1", "", "readonly"),
+            events,
+            sessions.clone(),
+            replier,
+        );
+        engine.dispatch_payload(&picture_payload("m-media-fail", "staff-1"));
+
+        let replies = collect_replies(&rx, 1);
+        assert_eq!(replies[0].text, "附件处理失败：下载附件失败");
+        assert_eq!(sessions.ensure_count(), 1);
+        assert_eq!(sessions.attachment_count(), 1);
+        assert_eq!(sessions.run_count(), 0);
+    }
+
+    #[test]
+    fn media_with_caption_keeps_text_when_attachment_download_fails() {
+        use crate::channels::dingtalk::protocol::{InboundMedia, InboundMediaKind};
+        let events = Arc::new(FakeEvents::default());
+        let sessions = FakeSessions::with_attachments(
+            |_channel, _inbound| Err("下载附件失败".to_string()),
+            |_sid, text, context, _permission| {
+                assert_eq!(text, "看这张图");
+                assert!(context.is_empty());
+                Ok(text_reply("收到文字"))
+            },
+        );
+        let (replier, rx) = fake_replier();
+        let engine = engine_with(
+            channel("staff-1", "", "readonly"),
+            events,
+            sessions.clone(),
+            replier,
+        );
+        engine.inner.handle_message(InboundMessage {
+            msg_id: "m-media-caption".to_string(),
+            peer_kind: PeerKind::Direct,
+            peer_key: "staff-1".to_string(),
+            peer_name: "张三".to_string(),
+            sender_staff_id: "staff-1".to_string(),
+            sender_id: "sid-staff-1".to_string(),
+            sender_nick: "张三".to_string(),
+            chatbot_user_id: "bot".to_string(),
+            conversation_id: "cid-staff-1".to_string(),
+            conversation_title: String::new(),
+            robot_code: "robot".to_string(),
+            text: "看这张图".to_string(),
+            media: vec![InboundMedia {
+                kind: InboundMediaKind::Image,
+                download_code: "dc".to_string(),
+                file_name: "pic.png".to_string(),
+                secondary_code: Some("pc".to_string()),
+            }],
+        });
+        let replies = collect_replies(&rx, 1);
+        assert_eq!(replies[0].text, "收到文字");
+        assert_eq!(sessions.run_count(), 1);
+    }
+
+    #[test]
+    fn engine_sends_text_then_files_and_keeps_text_when_file_send_fails() {
+        let first = PathBuf::from("/tmp/channel/out/result.png");
+        let second = PathBuf::from("/tmp/channel/out/report.pdf");
+        let files = vec![first.clone(), second.clone()];
+        let events = Arc::new(FakeEvents::default());
+        let sessions = FakeSessions::new(move |_sid, _text, _context, _permission| {
+            Ok(TurnReply {
+                text: "结果如下".to_string(),
+                files: files.clone(),
+            })
+        });
+        let (replier, rx) = fake_replier();
+        replier.fail_file(&first);
+        let engine = engine_with(
+            channel("staff-1", "", "readonly"),
+            events,
+            sessions,
+            replier.clone(),
+        );
+        engine.dispatch_payload(&direct_payload("m-files", "staff-1", "执行"));
+
+        let replies = collect_replies(&rx, 1);
+        assert_eq!(replies[0].text, "结果如下");
+        wait_until(|| replier.sent().len() == 3);
+        assert_eq!(
+            replier.sent(),
+            vec![
+                Sent::Text {
+                    kind: PeerKind::Direct,
+                    peer: "staff-1".to_string(),
+                    text: "结果如下".to_string(),
+                },
+                Sent::File {
+                    kind: PeerKind::Direct,
+                    peer: "staff-1".to_string(),
+                    path: first,
+                },
+                Sent::File {
+                    kind: PeerKind::Direct,
+                    peer: "staff-1".to_string(),
+                    path: second,
+                },
+            ]
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn run_error_and_empty_response_reply_without_panicking() {
         let events = Arc::new(FakeEvents::default());
         let sessions = FakeSessions::new(|_sid, text, _context, _permission| match text {
             "boom" => Err("模型超时".to_string()),
-            "empty" => Ok("   ".to_string()),
-            other => Ok(format!("echo {other}")),
+            "empty" => Ok(text_reply("   ")),
+            other => Ok(text_reply(format!("echo {other}"))),
         });
         let (replier, rx) = fake_replier();
         let engine = engine_with(
@@ -789,24 +1174,6 @@ mod tests {
             sessions.clone(),
             replier,
         );
-
-        // Phase one rejects media with a readable message and never opens a session.
-        let media = json!({
-            "conversationType": "1",
-            "senderStaffId": "staff-1",
-            "senderId": "sid-staff-1",
-            "chatbotUserId": "bot",
-            "senderNick": "张三",
-            "conversationId": "cid-staff-1",
-            "msgId": "m-media",
-            "msgtype": "picture",
-            "content": { "downloadCode": "dc", "pictureDownloadCode": "pc" }
-        });
-        engine.dispatch_payload(&media);
-        let replies = collect_replies(&rx, 1);
-        assert_eq!(replies[0].text, UNSUPPORTED_MEDIA_TEXT);
-        assert_eq!(sessions.ensure_count(), 0);
-        assert_eq!(sessions.run_count(), 0);
 
         engine.dispatch_payload(&direct_payload("m-boom", "staff-1", "boom"));
         engine.dispatch_payload(&direct_payload("m-empty", "staff-1", "empty"));
@@ -821,7 +1188,7 @@ mod tests {
         let events = Arc::new(FakeEvents::default());
         let sessions = FakeSessions::with_ensure(
             |_channel, _inbound| Err("没有这个 Agent".to_string()),
-            |_sid, _text, _context, _permission| Ok("unused".to_string()),
+            |_sid, _text, _context, _permission| Ok(text_reply("unused")),
         );
         let (replier, rx) = fake_replier();
         let engine = engine_with(
@@ -841,8 +1208,9 @@ mod tests {
     fn dedup_failure_does_not_swallow_message() {
         let events = Arc::new(FakeEvents::default());
         events.fail.store(true, Ordering::SeqCst);
-        let sessions =
-            FakeSessions::new(|_sid, text, _context, _permission| Ok(format!("echo {text}")));
+        let sessions = FakeSessions::new(|_sid, text, _context, _permission| {
+            Ok(text_reply(format!("echo {text}")))
+        });
         let (replier, rx) = fake_replier();
         let engine = engine_with(
             channel("staff-1", "", "readonly"),
