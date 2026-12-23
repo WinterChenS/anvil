@@ -20,6 +20,7 @@
 | 12 | [DINGTALK-IM-12] | 主动推送、loopback CLI 与 Agent 提示 | PASS | commit `f6ab3eb`；push/bridge/session/host_contract 及前端 channels 测试 |
 | 13 | [DINGTALK-IM-13] | 定时任务投递到钉钉渠道 | PASS | 自动实现与测试通过；真实钉钉/agent-desktop 验收 BLOCKED（见下）。schedule schema 补列、`output_target=im` 投递、bridge `channel`/`recipient` 解析、前端 IM 渠道/接收人选择与详情、i18n |
 | 16 | [DINGTALK-IM-16] | 渠道权限默认跟随绑定 Agent 权限 | PASS | 自动测试与隔离实例 agent-desktop 真机编辑通过；渠道新增 `inherit` 默认项，显式 `readonly`/`full` 保留覆盖 |
+| 17 | [DINGTALK-IM-17] | 钉钉 IM 入站媒体解析与诊断日志 | PASS | commit `9d3542e`；richText 内嵌图片、`content` JSON 字符串、数字 `conversationType`、嵌套媒体字段及诊断日志；自动测试与隔离实例重启通过 |
 
 ## Task 13 自动验证记录
 
@@ -70,3 +71,35 @@
 - 使用 `agent-desktop`（权限 granted）打开 `/channels`，编辑 `my-agent 钉钉机器人`，渠道权限从旧配置改为「跟随 Agent 权限」并保存；保存后渠道卡片状态保持「运行中」，重新打开编辑对话框确认权限值为「跟随 Agent 权限」（持久化成功）。
 - 截图：`.tmp/anvil-dingtalk-e2e/channel-inherit-permission.png`（编辑对话框显示跟随 Agent 权限）；辅助截图 `.tmp/anvil-dingtalk-e2e/channel-inherit-permission-running.png`。
 - 新实例：pid `71766`，窗口 `w-26201`（Anvil，1180x820，focused），状态 running。
+
+
+## Task 17 记录（[DINGTALK-IM-17]）
+
+**问题**：用户钉钉单聊发送图片/文件时 Anvil 未收到媒体消息（`channel_events` 无对应行，日志无 error），文字消息正常。
+
+**修复与防御性解析**（`src-tauri/src/channels/dingtalk/protocol.rs`）：
+
+- 保留并整理 richText 内嵌图片提取：`richText` 数组中的 `picture`/`file`/`video` 项提取为 `InboundMedia`，纯图片 richText 也作为媒体消息进入附件链路。
+- `content` 为 JSON 字符串时先 `serde_json::from_str`，解析为对象则按对象处理；顶层与嵌套字段共用解析路径。
+- `conversationType` 兼容字符串 `"1"`/`"2"` 与数字 `1`/`2`，其他值继续拒绝。
+- `picture`/`file`/`video` 的 `downloadCode`、`pictureDownloadCode`、`fileName` 保持顶层优先、`content` 嵌套兼容；白名单、自身消息过滤与 `peer_key`（direct=`senderStaffId` / group=`conversationId`）保持不变。
+
+**诊断日志**（`src-tauri/src/channels/engine.rs`、`src-tauri/src/channels/bridge.rs`）：
+
+- `dispatch_payload` 解析返回 `None` 时打印 channel id、`msgId` 是否存在（不打印值）、`msgtype`、`conversationType`、顶层 keys、`content` 类型及结构 keys（`content` 为 JSON 字符串时含解析后的 keys）；不打印文本内容、下载码或凭据。
+- 媒体消息解析成功时打印 channel id、msgId、媒体数量和类型列表。
+- 会话建立、附件下载/保存/大小校验失败、媒体轮次失败均打印 channel id、msgId、媒体类型和错误；下载码/路由仍脱敏。
+- 用户重发图片/文件后查看 `.tmp/anvil-dingtalk-e2e/anvil.log`：出现 `dropped unparsed robot payload` 表示 parser 丢弃（看其结构摘要）；出现 `inbound media msg ... kinds=[...]` 后接 `attachments failed` 或 `media kind=...: 下载/保存...` 表示解析成功但下载/保存失败；无下载错误且出现入站媒体行则说明进入附件上下文与 agent 轮次。
+
+**自动验证**：
+
+- `CARGO_TARGET_DIR=/Volumes/work/anvil-target cargo test --locked -p anvil channels::`（exit 0；82 passed / 0 failed）
+- `CARGO_TARGET_DIR=/Volumes/work/anvil-target cargo check --locked -p anvil`（exit 0）
+- 协议新增覆盖：richText 图文/仅图片、JSON 字符串 content（picture/file/video/richText 及嵌套 payload）、数字 conversationType 1/2；engine 新增 richText 图片与字符串 content+数字 conversationType 走 attachments 集成测试。
+
+**隔离实例**：
+
+- 重建 debug 二进制：`CARGO_TARGET_DIR=/Volumes/work/anvil-target cargo build --locked -p anvil`（exit 0），更新 `.tmp/anvil-dingtalk-e2e/stage/target/debug/anvil`。
+- 重启 isolated 实例：pid `83113`（`.tmp/anvil-dingtalk-e2e/pid`），窗口 `w-26763`（Anvil，1180x820，visible）；渠道 `ch_1798023623243_0` 状态 `running`，`last_connected_at=2026-12-23T12:34:33Z`；stdout/stderr 追加到 `.tmp/anvil-dingtalk-e2e/anvil.log`。
+- 已恢复 `~/.anvil/bridge.json` / `browser.json` 为真实用户实例端口 `53066`。
+- `agent-desktop status` 显示 accessibility/screen_recording 均 granted；`list-windows` 确认 isolated 窗口 `w-26763`（pid 83113）；`list-apps` 确认 isolated Anvil 进程。当前系统无活动显示器（`list-displays` 返回空），`snapshot` 对该 WKWebView 窗口返回 `ACTION_NOT_SUPPORTED`（`accessible:false`），`screenshot` 返回 `CoreGraphics returned no active displays`，未取得新截图（非代码问题，需活动桌面会话后重试）。
