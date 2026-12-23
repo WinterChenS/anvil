@@ -387,13 +387,25 @@ impl ChannelSessions for ChannelSessionBridge {
             let bytes = self
                 .api
                 .download_media(&media.download_code)
-                .map_err(|error| format!("下载第 {} 个附件失败：{error}", index + 1))?;
+                .map_err(|error| {
+                    let message = format!("下载第 {} 个附件失败：{error}", index + 1);
+                    eprintln!(
+                        "anvil: channel {}: msg {} media kind={:?}: {message}",
+                        channel.id, inbound.msg_id, media.kind
+                    );
+                    message
+                })?;
             total_bytes = total_bytes.saturating_add(bytes.len());
             if total_bytes > MAX_MEDIA_BYTES {
-                return Err(format!(
+                let message = format!(
                     "附件总大小超过上限 {}MB",
                     MAX_MEDIA_BYTES / 1024 / 1024
-                ));
+                );
+                eprintln!(
+                    "anvil: channel {}: msg {} media kind={:?}: {message}",
+                    channel.id, inbound.msg_id, media.kind
+                );
+                return Err(message);
             }
             let default_name = match media.kind {
                 InboundMediaKind::Image => "image.png",
@@ -406,10 +418,22 @@ impl ChannelSessions for ChannelSessionBridge {
                 media.file_name.trim()
             };
             let name = safe_upload_name(raw_name);
-            let saved = save_unique_upload(&uploads, &name, &bytes)
-                .map_err(|error| format!("保存第 {} 个附件失败：{error}", index + 1))?;
-            let absolute = std::fs::canonicalize(&saved)
-                .map_err(|error| format!("解析第 {} 个附件路径失败：{error}", index + 1))?;
+            let saved = save_unique_upload(&uploads, &name, &bytes).map_err(|error| {
+                let message = format!("保存第 {} 个附件失败：{error}", index + 1);
+                eprintln!(
+                    "anvil: channel {}: msg {} media kind={:?}: {message}",
+                    channel.id, inbound.msg_id, media.kind
+                );
+                message
+            })?;
+            let absolute = std::fs::canonicalize(&saved).map_err(|error| {
+                let message = format!("解析第 {} 个附件路径失败：{error}", index + 1);
+                eprintln!(
+                    "anvil: channel {}: msg {} media kind={:?}: {message}",
+                    channel.id, inbound.msg_id, media.kind
+                );
+                message
+            })?;
             let file_name = absolute
                 .file_name()
                 .and_then(|name| name.to_str())

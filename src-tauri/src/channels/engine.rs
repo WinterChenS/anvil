@@ -145,11 +145,120 @@ impl InboundSink for ChannelEngine {
     }
 }
 
+fn object_keys(value: &Value) -> String {
+    let Some(object) = value.as_object() else {
+        return String::new();
+    };
+    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    keys.join(",")
+}
+
+fn truncate_log_value(value: &str) -> String {
+    const MAX_CHARS: usize = 80;
+    let mut out: String = value.chars().take(MAX_CHARS).collect();
+    if value.chars().count() > MAX_CHARS {
+        out.push_str("...");
+    }
+    out
+}
+
+/// Structural summary of an unparsed payload for diagnostics. Never prints
+/// message text, download codes or credentials.
+fn describe_payload(payload: &Value) -> String {
+    let parsed_content: Option<Value> = match payload.get("content") {
+        Some(Value::String(raw)) => serde_json::from_str::<Value>(raw.trim())
+            .ok()
+            .filter(Value::is_object),
+        _ => None,
+    };
+    let content_view: Option<&Value> = payload
+        .get("content")
+        .filter(|value| value.is_object())
+        .or(parsed_content.as_ref());
+    let field = |key: &str| -> Option<&Value> {
+        payload
+            .get(key)
+            .or_else(|| content_view.and_then(|content| content.get(key)))
+    };
+    let field_label = |key: &str| -> String {
+        match field(key) {
+            None | Some(Value::Null) => "missing".to_string(),
+            Some(Value::String(text)) => {
+                format!("\"{}\"", truncate_log_value(text.trim()))
+            }
+            Some(Value::Number(number)) => number.to_string(),
+            Some(Value::Bool(flag)) => flag.to_string(),
+            Some(Value::Array(items)) => format!("array(len={})", items.len()),
+            Some(Value::Object(object)) => format!("object(keys=[{}])", object_keys(&Value::Object(object.clone()))),
+        }
+    };
+    let msg_id_state = match field("msgId") {
+        None | Some(Value::Null) => "missing",
+        Some(Value::String(text)) if text.trim().is_empty() => "empty",
+        Some(_) => "present",
+    };
+    let msg_type = field("msgtype").or_else(|| field("msgType"));
+    let msg_type_label = match msg_type {
+        None | Some(Value::Null) => "missing".to_string(),
+        Some(Value::String(text)) => format!("\"{}\"", truncate_log_value(text.trim())),
+        Some(other) => format!("{}", other.get("type").map(Value::to_string).unwrap_or_default()),
+    };
+    let content_label = match payload.get("content") {
+        None | Some(Value::Null) => "missing".to_string(),
+        Some(Value::Object(object)) => {
+            let value = Value::Object(object.clone());
+            format!("object(keys=[{}])", object_keys(&value))
+        }
+        Some(Value::String(raw)) => {
+            let len = raw.chars().count();
+            match parsed_content.as_ref() {
+                Some(parsed) => format!("string(len={len},json_keys=[{}])", object_keys(parsed)),
+                None => format!("string(len={len})"),
+            }
+        }
+        Some(Value::Array(items)) => format!("array(len={})", items.len()),
+        Some(Value::Number(number)) => format!("number({number})"),
+        Some(Value::Bool(flag)) => format!("bool({flag})"),
+    };
+    format!(
+        "keys=[{}] msgId={} msgtype={} conversationType={} content={}",
+        object_keys(payload),
+        msg_id_state,
+        msg_type_label,
+        field_label("conversationType"),
+        content_label
+    )
+}
+
 impl EngineInner {
     fn dispatch_payload(self: &Arc<Self>, payload: &Value) {
         let Some(inbound) = parse_robot_payload(payload) else {
+            eprintln!(
+                "anvil: channel {}: dropped unparsed robot payload: {}",
+                self.channel.id,
+                describe_payload(payload)
+            );
             return;
         };
+        if !inbound.media.is_empty() {
+            let kinds: Vec<&str> = inbound
+                .media
+                .iter()
+                .map(|media| match media.kind {
+                    crate::channels::dingtalk::protocol::InboundMediaKind::Image => "image",
+                    crate::channels::dingtalk::protocol::InboundMediaKind::File => "file",
+                    crate::channels::dingtalk::protocol::InboundMediaKind::Video => "video",
+                })
+                .collect();
+            eprintln!(
+                "anvil: channel {}: inbound media msg {} count={} kinds=[{}]",
+                self.channel.id,
+                inbound.msg_id,
+                inbound.media.len(),
+                kinds.join(",")
+            );
+        }
         let allowed_staff = self.channel.allowed_staff_ids();
         let staff_ok = !inbound.sender_staff_id.trim().is_empty()
             && allowed_staff
@@ -346,6 +455,10 @@ impl EngineInner {
         let session_id = match self.sessions.ensure_session(&self.channel, &inbound) {
             Ok(session_id) => session_id,
             Err(error) => {
+                eprintln!(
+                    "anvil: channel {}: session setup failed for msg {}: {error}",
+                    self.channel.id, inbound.msg_id
+                );
                 self.reply_logged(peer_kind, &peer_key, &format!("这条没跑成功：{error}"));
                 return;
             }
@@ -354,6 +467,13 @@ impl EngineInner {
             match self.sessions.attachments(&self.channel, &inbound) {
                 Ok(refs) => refs,
                 Err(error) => {
+                    eprintln!(
+                        "anvil: channel {}: attachments failed for msg {} (media={}, text={}): {error}",
+                        self.channel.id,
+                        inbound.msg_id,
+                        inbound.media.len(),
+                        has_text
+                    );
                     if !has_text {
                         self.reply_logged(
                             peer_kind,
@@ -362,10 +482,6 @@ impl EngineInner {
                         );
                         return;
                     }
-                    eprintln!(
-                        "anvil: channel {}: attachments for {} failed: {error}",
-                        self.channel.id, inbound.msg_id
-                    );
                     Vec::new()
                 }
             }
@@ -391,6 +507,10 @@ impl EngineInner {
         let turn = match turn_result {
             Ok(turn) => turn,
             Err(error) => {
+                eprintln!(
+                    "anvil: channel {}: turn failed for msg {}: {error}",
+                    self.channel.id, inbound.msg_id
+                );
                 self.reply_logged(peer_kind, &peer_key, &format!("这条没跑成功：{error}"));
                 return;
             }
@@ -1359,6 +1479,108 @@ mod tests {
         assert_eq!(sessions.run_count(), 1);
         assert_eq!(*order.lock().unwrap(), vec!["ensure", "attachments", "run"]);
         assert_eq!(sessions.run_calls.lock().unwrap()[0].1, "请查看附件");
+    }
+
+    #[test]
+    fn rich_text_picture_is_dispatched_to_attachments() {
+        let events = Arc::new(FakeEvents::default());
+        let sessions = FakeSessions::with_all(
+            |_channel, _inbound| Ok("session-staff-1".to_string()),
+            |_channel, inbound| {
+                assert_eq!(inbound.text, "看这张图");
+                assert_eq!(inbound.media.len(), 1);
+                assert_eq!(inbound.media[0].download_code, "dc-rich");
+                Ok(vec![ContextRef {
+                    kind: ContextKind::File,
+                    path: "/tmp/channel/uploads/pic.png".to_string(),
+                    label: Some("pic.png".to_string()),
+                }])
+            },
+            |_sid, text, context, _permission| {
+                assert_eq!(text, "看这张图");
+                assert_eq!(context.len(), 1);
+                Ok(text_reply("看到图了"))
+            },
+        );
+        let (replier, rx) = fake_replier();
+        let engine = engine_with(
+            channel("staff-1", "", "readonly"),
+            events,
+            sessions.clone(),
+            replier,
+        );
+        engine.dispatch_payload(&json!({
+            "conversationType": "1",
+            "senderStaffId": "staff-1",
+            "senderId": "sid-staff-1",
+            "chatbotUserId": "bot",
+            "senderNick": "张三",
+            "conversationId": "cid-staff-1",
+            "msgId": "m-rich-media",
+            "robotCode": "robot",
+            "msgtype": "richText",
+            "content": {"richText": [
+                {"text": "看这张图"},
+                {"type": "picture", "downloadCode": "dc-rich"}
+            ]}
+        }));
+
+        let replies = collect_replies(&rx, 1);
+        assert_eq!(replies[0].text, "看到图了");
+        assert_eq!(sessions.attachment_count(), 1);
+        assert_eq!(sessions.run_count(), 1);
+    }
+
+    #[test]
+    fn rich_text_string_content_with_numeric_conversation_type_reaches_attachments() {
+        let events = Arc::new(FakeEvents::default());
+        let sessions = FakeSessions::with_all(
+            |_channel, inbound| {
+                assert_eq!(inbound.peer_kind, PeerKind::Group);
+                assert_eq!(inbound.peer_key, "cid-group");
+                Ok("session-group".to_string())
+            },
+            |_channel, inbound| {
+                assert_eq!(inbound.text, "");
+                assert_eq!(inbound.media.len(), 1);
+                assert_eq!(inbound.media[0].download_code, "dc-rich-str");
+                Ok(vec![ContextRef {
+                    kind: ContextKind::File,
+                    path: "/tmp/channel/uploads/pic.png".to_string(),
+                    label: Some("pic.png".to_string()),
+                }])
+            },
+            |sid, text, context, _permission| {
+                assert_eq!(sid, "session-group");
+                assert_eq!(text, "请查看附件");
+                assert_eq!(context.len(), 1);
+                Ok(text_reply("群里的图看到了"))
+            },
+        );
+        let (replier, rx) = fake_replier();
+        let engine = engine_with(
+            channel("staff-1", "cid-group", "readonly"),
+            events,
+            sessions.clone(),
+            replier,
+        );
+        engine.dispatch_payload(&json!({
+            "conversationType": 2,
+            "senderStaffId": "staff-1",
+            "senderId": "sid-staff-1",
+            "chatbotUserId": "bot",
+            "conversationId": "cid-group",
+            "conversationTitle": "研发群",
+            "msgId": "m-rich-media-string",
+            "robotCode": "robot",
+            "msgtype": "richText",
+            "content": "{\"richText\":[{\"type\":\"picture\",\"downloadCode\":\"dc-rich-str\"}]}"
+        }));
+
+        let replies = collect_replies(&rx, 1);
+        assert_eq!(replies[0].text, "群里的图看到了");
+        assert_eq!(sessions.attachment_count(), 1);
+        assert_eq!(sessions.run_count(), 1);
     }
 
     #[test]

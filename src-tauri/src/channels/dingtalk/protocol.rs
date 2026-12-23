@@ -1,5 +1,7 @@
 //! DingTalk Stream robot message payload parsing and frame ACKs.
 
+use std::borrow::Cow;
+
 use serde_json::Value;
 
 /// Whether a conversation is a one-to-one chat or a group chat.
@@ -59,6 +61,46 @@ fn content_object(value: &Value) -> Option<&Value> {
     value.get("content").filter(|v| v.is_object())
 }
 
+/// DingTalk sometimes encodes `content` as a JSON string. When it parses to
+/// an object, treat it like an object so top-level and nested fields share the
+/// same code paths. Non-JSON strings are left untouched for `text` messages.
+fn normalized_payload(payload: &Value) -> Cow<'_, Value> {
+    let Some(raw) = payload.get("content").and_then(Value::as_str) else {
+        return Cow::Borrowed(payload);
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(raw.trim()) else {
+        return Cow::Borrowed(payload);
+    };
+    if !parsed.is_object() {
+        return Cow::Borrowed(payload);
+    }
+    let Some(mut object) = payload.as_object().cloned() else {
+        return Cow::Borrowed(payload);
+    };
+    object.insert("content".to_string(), parsed);
+    Cow::Owned(Value::Object(object))
+}
+
+/// Read `conversationType` from either the top level or `content`, accepting
+/// both string ("1"/"2") and numeric (1/2) encodings.
+fn conversation_type(payload: &Value) -> Option<String> {
+    fn read(value: &Value) -> Option<String> {
+        match value {
+            Value::String(text) => Some(text.trim().to_string()),
+            Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        }
+    }
+    payload
+        .get("conversationType")
+        .and_then(read)
+        .or_else(|| {
+            content_object(payload)
+                .and_then(|content| content.get("conversationType"))
+                .and_then(read)
+        })
+}
+
 /// Read a string field at the top level first, then inside `content`.
 fn field_str<'a>(payload: &'a Value, key: &str) -> &'a str {
     if let Some(value) = payload.get(key).and_then(Value::as_str) {
@@ -98,6 +140,26 @@ fn text_field_value(value: &Value) -> Option<&str> {
     }
 }
 
+/// All `richText` arrays from the payload, checking `content` before top-level.
+fn rich_text_arrays(payload: &Value) -> Vec<&Value> {
+    let mut arrays: Vec<&Value> = Vec::new();
+    if let Some(content) = content_object(payload) {
+        if let Some(rich) = content.get("richText") {
+            arrays.push(rich);
+        }
+        if let Some(rich) = content.get("richtext") {
+            arrays.push(rich);
+        }
+    }
+    if let Some(rich) = payload.get("richText") {
+        arrays.push(rich);
+    }
+    if let Some(rich) = payload.get("richtext") {
+        arrays.push(rich);
+    }
+    arrays
+}
+
 fn extract_text(payload: &Value, msg_type: &str) -> String {
     match msg_type {
         "text" => {
@@ -118,22 +180,7 @@ fn extract_text(payload: &Value, msg_type: &str) -> String {
             String::new()
         }
         "richText" | "richtext" => {
-            let mut arrays: Vec<&Value> = Vec::new();
-            if let Some(content) = content_object(payload) {
-                if let Some(rich) = content.get("richText") {
-                    arrays.push(rich);
-                }
-                if let Some(rich) = content.get("richtext") {
-                    arrays.push(rich);
-                }
-            }
-            if let Some(rich) = payload.get("richText") {
-                arrays.push(rich);
-            }
-            if let Some(rich) = payload.get("richtext") {
-                arrays.push(rich);
-            }
-            for array in arrays {
+            for array in rich_text_arrays(payload) {
                 let Some(items) = array.as_array() else {
                     continue;
                 };
@@ -207,6 +254,41 @@ fn parse_media_item(item: &Value, kind: InboundMediaKind) -> Option<InboundMedia
     })
 }
 
+fn rich_text_item_kind(item: &Value) -> InboundMediaKind {
+    match item
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "file" => InboundMediaKind::File,
+        "video" => InboundMediaKind::Video,
+        _ => InboundMediaKind::Image,
+    }
+}
+
+/// Images embedded in a `richText` message (DingTalk puts picture items into
+/// the `richText` array alongside text fragments).
+fn extract_rich_text_media(payload: &Value) -> Vec<InboundMedia> {
+    let mut media: Vec<InboundMedia> = Vec::new();
+    for array in rich_text_arrays(payload) {
+        let Some(items) = array.as_array() else {
+            continue;
+        };
+        for item in items {
+            let kind = rich_text_item_kind(item);
+            if let Some(parsed) = parse_media_item(item, kind) {
+                if !media.contains(&parsed) {
+                    media.push(parsed);
+                }
+            }
+        }
+    }
+    media
+}
+
 fn extract_media(payload: &Value, kind: InboundMediaKind) -> Vec<InboundMedia> {
     let media_value = payload
         .get("media")
@@ -231,6 +313,8 @@ fn extract_media(payload: &Value, kind: InboundMediaKind) -> Vec<InboundMedia> {
 
 /// Parse a DingTalk Stream callback payload into an inbound message.
 pub fn parse_robot_payload(payload: &Value) -> Option<InboundMessage> {
+    let normalized = normalized_payload(payload);
+    let payload = normalized.as_ref();
     let msg_id = field_str(payload, "msgId").trim();
     if msg_id.is_empty() {
         return None;
@@ -245,14 +329,14 @@ pub fn parse_robot_payload(payload: &Value) -> Option<InboundMessage> {
         return None;
     }
 
-    let conversation_type = field_str(payload, "conversationType").trim();
+    let conversation_type = conversation_type(payload);
     let conversation_id = field_str(payload, "conversationId").trim().to_string();
     let conversation_title = field_str(payload, "conversationTitle").trim().to_string();
     let sender_nick = field_str(payload, "senderNick").trim().to_string();
     let robot_code = field_str(payload, "robotCode").trim().to_string();
 
-    let (peer_kind, peer_key, peer_name) = match conversation_type {
-        "1" => {
+    let (peer_kind, peer_key, peer_name) = match conversation_type.as_deref() {
+        Some("1") => {
             if sender_staff_id.is_empty() {
                 return None;
             }
@@ -263,7 +347,7 @@ pub fn parse_robot_payload(payload: &Value) -> Option<InboundMessage> {
             };
             (PeerKind::Direct, sender_staff_id.clone(), name)
         }
-        "2" => {
+        Some("2") => {
             if conversation_id.is_empty() {
                 return None;
             }
@@ -294,6 +378,7 @@ pub fn parse_robot_payload(payload: &Value) -> Option<InboundMessage> {
     };
     let media = match media_kind {
         Some(kind) => extract_media(payload, kind),
+        None if matches!(msg_type, "richText" | "richtext") => extract_rich_text_media(payload),
         None => Vec::new(),
     };
     if text.is_empty() && media.is_empty() {
@@ -419,7 +504,18 @@ mod tests {
         assert!(parse_robot_payload(&base(json!({"senderId":"bot"}))).is_none());
         assert!(parse_robot_payload(&base(json!({"senderStaffId":"bot"}))).is_none());
         assert!(parse_robot_payload(&base(json!({"conversationType":"3"}))).is_none());
-        assert!(parse_robot_payload(&base(json!({"conversationType":1}))).is_none());
+        assert!(parse_robot_payload(&base(json!({"conversationType":3}))).is_none());
+        assert!(parse_robot_payload(&base(json!({"conversationType":"0"}))).is_none());
+        let numeric_direct = parse_robot_payload(&base(json!({"conversationType":1})))
+            .expect("numeric conversationType 1");
+        assert_eq!(numeric_direct.peer_kind, PeerKind::Direct);
+        assert_eq!(numeric_direct.peer_key, "staff-1");
+        let numeric_group = parse_robot_payload(&base(json!({
+            "conversationType":2,"conversationId":"cid-num"
+        })))
+        .expect("numeric conversationType 2");
+        assert_eq!(numeric_group.peer_kind, PeerKind::Group);
+        assert_eq!(numeric_group.peer_key, "cid-num");
         assert!(
             parse_robot_payload(&base(json!({"conversationType":"1","senderStaffId":""})))
                 .is_none()
@@ -526,6 +622,104 @@ mod tests {
         let msg = parse_robot_payload(&precedence).expect("precedence");
         assert_eq!(msg.media[0].download_code, "top");
         assert_eq!(msg.media[0].secondary_code.as_deref(), Some("pc"));
+    }
+
+    #[test]
+    fn parses_json_string_content_and_nested_media_fields() {
+        let picture = json!({
+            "conversationType":1,"senderStaffId":"staff-1","senderId":"sid",
+            "chatbotUserId":"bot","msgId":"m-str-picture","msgtype":"picture",
+            "content":"{\"downloadCode\":\"dc-str\",\"pictureDownloadCode\":\"pc-str\",\"fileName\":\"shot.png\"}"
+        });
+        let msg = parse_robot_payload(&picture).expect("string content picture");
+        assert_eq!(msg.peer_kind, PeerKind::Direct);
+        assert_eq!(msg.media.len(), 1);
+        assert_eq!(msg.media[0].kind, InboundMediaKind::Image);
+        assert_eq!(msg.media[0].download_code, "dc-str");
+        assert_eq!(msg.media[0].secondary_code.as_deref(), Some("pc-str"));
+        assert_eq!(msg.media[0].file_name, "shot.png");
+
+        let nested = json!({
+            "content":"{\"conversationType\":2,\"senderStaffId\":\"staff-1\",\"senderId\":\"sid\",\"chatbotUserId\":\"bot\",\"conversationId\":\"cid-9\",\"msgId\":\"m-str-nested\",\"msgtype\":\"file\",\"downloadCode\":\"dc-nested\",\"fileName\":\"报告.pdf\"}"
+        });
+        let msg = parse_robot_payload(&nested).expect("string content nested payload");
+        assert_eq!(msg.peer_kind, PeerKind::Group);
+        assert_eq!(msg.peer_key, "cid-9");
+        assert_eq!(msg.media.len(), 1);
+        assert_eq!(msg.media[0].kind, InboundMediaKind::File);
+        assert_eq!(msg.media[0].download_code, "dc-nested");
+        assert_eq!(msg.media[0].file_name, "报告.pdf");
+
+        let video = json!({
+            "conversationType":"2","senderStaffId":"staff-1","senderId":"sid",
+            "chatbotUserId":"bot","conversationId":"cid-9","msgId":"m-str-video",
+            "msgtype":"video",
+            "content":"{\"downloadCode\":\"dc-video\",\"fileName\":\"clip.mp4\"}"
+        });
+        let msg = parse_robot_payload(&video).expect("string content video");
+        assert_eq!(msg.media[0].kind, InboundMediaKind::Video);
+        assert_eq!(msg.media[0].download_code, "dc-video");
+        assert_eq!(msg.media[0].file_name, "clip.mp4");
+
+        let rich = json!({
+            "conversationType":2,"senderStaffId":"staff-1","senderId":"sid",
+            "chatbotUserId":"bot","conversationId":"cid-9","msgId":"m-str-rich",
+            "msgtype":"richText",
+            "content":"{\"richText\":[{\"text\":\"看图\"},{\"type\":\"picture\",\"downloadCode\":\"dc-rich-str\"}]}"
+        });
+        let msg = parse_robot_payload(&rich).expect("string content richText");
+        assert_eq!(msg.text, "看图");
+        assert_eq!(msg.media.len(), 1);
+        assert_eq!(msg.media[0].download_code, "dc-rich-str");
+    }
+
+    #[test]
+    fn parses_rich_text_embedded_pictures_with_text() {
+        let rich = json!({
+            "conversationType":"1","senderStaffId":"staff-1","senderId":"sid",
+            "chatbotUserId":"bot","senderNick":"张三","msgId":"m-rich-media",
+            "msgtype":"richText","content":{"richText":[
+                {"text":"  看这张图"},
+                {"type":"picture","downloadCode":"dc-1","pictureDownloadCode":"pc-1"},
+                {"text":" 和这张\u{2005} "},
+                {"pictureDownloadCode":"pc-2"}
+            ]}
+        });
+        let msg = parse_robot_payload(&rich).expect("rich media");
+        assert_eq!(msg.text, "看这张图 和这张");
+        assert_eq!(msg.media.len(), 2);
+        assert_eq!(msg.media[0].kind, InboundMediaKind::Image);
+        assert_eq!(msg.media[0].download_code, "dc-1");
+        assert_eq!(msg.media[0].secondary_code.as_deref(), Some("pc-1"));
+        assert_eq!(msg.media[1].kind, InboundMediaKind::Image);
+        assert_eq!(msg.media[1].download_code, "pc-2");
+    }
+
+    #[test]
+    fn rich_text_with_only_pictures_is_a_media_message() {
+        let rich = json!({
+            "conversationType":"2","senderStaffId":"staff-1","senderId":"sid",
+            "chatbotUserId":"bot","conversationId":"cid-1","msgId":"m-rich-only",
+            "msgtype":"richText","content":{"richText":[
+                {"type":"picture","downloadCode":"dc-only","fileName":"shot.png"}
+            ]}
+        });
+        let msg = parse_robot_payload(&rich).expect("rich media only");
+        assert_eq!(msg.peer_kind, PeerKind::Group);
+        assert_eq!(msg.text, "");
+        assert_eq!(msg.media.len(), 1);
+        assert_eq!(msg.media[0].kind, InboundMediaKind::Image);
+        assert_eq!(msg.media[0].download_code, "dc-only");
+        assert_eq!(msg.media[0].file_name, "shot.png");
+
+        let plain = json!({
+            "conversationType":"1","senderStaffId":"staff-1","senderId":"sid",
+            "chatbotUserId":"bot","msgId":"m-rich-text-only",
+            "msgtype":"richText","content":{"richText":[{"text":"  hi  "}]}
+        });
+        let msg = parse_robot_payload(&plain).expect("plain rich text");
+        assert_eq!(msg.text, "hi");
+        assert!(msg.media.is_empty());
     }
 
     #[test]
