@@ -553,7 +553,7 @@ impl SessionState {
     /// Deliberately outside the writer lock for the same reason as `abort`: the
     /// run holds that lock for its whole duration, so a steer queued behind it
     /// would arrive after the answer it was meant to change.
-    fn steer(
+    pub(crate) fn steer(
         &self,
         session_id: &str,
         text: &str,

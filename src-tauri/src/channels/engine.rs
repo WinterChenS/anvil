@@ -60,6 +60,13 @@ pub trait ChannelSessions: Send + Sync {
         context: &[ContextRef],
         permission: &str,
     ) -> Result<TurnReply, String>;
+
+    /// Inject text into the turn that is currently streaming for `session_id`.
+    /// `Ok(true)` means the live turn accepted it; `Ok(false)` means there was
+    /// nothing to steer and the caller must fall back to the serial queue.
+    fn steer(&self, _session_id: &str, _text: &str) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 /// Outbound reply transport (DingTalk API in production).
@@ -93,6 +100,8 @@ struct EngineInner {
     replier: Arc<dyn ChannelReplier>,
     clock: Arc<dyn Fn() -> String + Send + Sync>,
     queues: Mutex<HashMap<String, VecDeque<Job>>>,
+    /// peer_key -> session_id for a turn that is currently inside `run_turn`.
+    active: Mutex<HashMap<String, String>>,
 }
 
 /// One channel's inbound processor. `dispatch_payload` filters, dedups and
@@ -117,6 +126,7 @@ impl ChannelEngine {
                 replier,
                 clock,
                 queues: Mutex::new(HashMap::new()),
+                active: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -171,7 +181,50 @@ impl EngineInner {
             return;
         }
         let peer_key = inbound.peer_key.clone();
+        // Text-only follow-ups can join a turn that is already running for
+        // this peer instead of waiting behind it in the serial queue. Media
+        // messages still go through the queue because attachments must be
+        // downloaded and resolved before they can become context.
+        if inbound.media.is_empty() && !inbound.text.trim().is_empty() {
+            if let Some(session_id) = self.active_session(&peer_key) {
+                match self.sessions.steer(&session_id, &inbound.text) {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(error) => {
+                        eprintln!(
+                            "anvil: channel {}: steer to {peer_key} failed: {error}",
+                            self.channel.id
+                        );
+                    }
+                }
+            }
+        }
         self.enqueue(peer_key, Job::Message { inbound });
+    }
+
+    fn active_session(&self, peer_key: &str) -> Option<String> {
+        self.active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(peer_key)
+            .cloned()
+    }
+
+    fn mark_active(&self, peer_key: &str, session_id: &str) {
+        self.active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(peer_key.to_string(), session_id.to_string());
+    }
+
+    fn clear_active(&self, peer_key: &str, session_id: &str) {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if active.get(peer_key).map(String::as_str) == Some(session_id) {
+            active.remove(peer_key);
+        }
     }
 
     /// Returns true when the event is new (or dedup failed and the message must
@@ -319,17 +372,21 @@ impl EngineInner {
         } else {
             return;
         };
-        let turn =
-            match self
+        let turn_result = {
+            self.mark_active(&peer_key, &session_id);
+            let turn = self
                 .sessions
-                .run_turn(&session_id, &text, &refs, self.channel.permission())
-            {
-                Ok(turn) => turn,
-                Err(error) => {
-                    self.reply_logged(peer_kind, &peer_key, &format!("这条没跑成功：{error}"));
-                    return;
-                }
-            };
+                .run_turn(&session_id, &text, &refs, self.channel.permission());
+            self.clear_active(&peer_key, &session_id);
+            turn
+        };
+        let turn = match turn_result {
+            Ok(turn) => turn,
+            Err(error) => {
+                self.reply_logged(peer_kind, &peer_key, &format!("这条没跑成功：{error}"));
+                return;
+            }
+        };
         let reply = if turn.text.trim().is_empty() {
             EMPTY_REPLY_TEXT.to_string()
         } else {
@@ -496,15 +553,18 @@ mod tests {
     >;
     type RunFn =
         Box<dyn Fn(&str, &str, &[ContextRef], &str) -> Result<TurnReply, String> + Send + Sync>;
+    type SteerFn = Box<dyn Fn(&str, &str) -> Result<bool, String> + Send + Sync>;
 
     struct FakeSessions {
         ensure: EnsureFn,
         attachments: AttachmentsFn,
         run: RunFn,
+        steer: SteerFn,
         ensure_calls: Mutex<Vec<(String, String, String)>>,
         attachment_calls: Mutex<Vec<(String, String)>>,
         run_calls: Mutex<Vec<(String, String, String)>>,
         run_contexts: Mutex<Vec<Vec<ContextRef>>>,
+        steer_calls: Mutex<Vec<(String, String)>>,
     }
 
     impl FakeSessions {
@@ -523,15 +583,57 @@ mod tests {
                 + Sync
                 + 'static,
         {
+            Self::with_all_steer(ensure, attachments, run, |_sid, _text| Ok(false))
+        }
+
+        fn with_all_steer<E, A, F, S>(
+            ensure: E,
+            attachments: A,
+            run: F,
+            steer: S,
+        ) -> Arc<Self>
+        where
+            E: Fn(&ChannelRecord, &InboundMessage) -> Result<String, String>
+                + Send
+                + Sync
+                + 'static,
+            A: Fn(&ChannelRecord, &InboundMessage) -> Result<Vec<ContextRef>, String>
+                + Send
+                + Sync
+                + 'static,
+            F: Fn(&str, &str, &[ContextRef], &str) -> Result<TurnReply, String>
+                + Send
+                + Sync
+                + 'static,
+            S: Fn(&str, &str) -> Result<bool, String> + Send + Sync + 'static,
+        {
             Arc::new(Self {
                 ensure: Box::new(ensure),
                 attachments: Box::new(attachments),
                 run: Box::new(run),
+                steer: Box::new(steer),
                 ensure_calls: Mutex::new(Vec::new()),
                 attachment_calls: Mutex::new(Vec::new()),
                 run_calls: Mutex::new(Vec::new()),
                 run_contexts: Mutex::new(Vec::new()),
+                steer_calls: Mutex::new(Vec::new()),
             })
+        }
+
+        fn with_steer<S, F>(steer: S, run: F) -> Arc<Self>
+        where
+            S: Fn(&str, &str) -> Result<bool, String> + Send + Sync + 'static,
+            F: Fn(&str, &str, &[ContextRef], &str) -> Result<TurnReply, String>
+                + Send
+                + Sync
+                + 'static,
+        {
+            Self::with_all_steer(
+                |_channel, inbound| Ok(format!("session-{}", inbound.peer_key)),
+                |_channel, _inbound| Ok(Vec::new()),
+                run,
+                steer,
+            )
         }
 
         fn new<F>(run: F) -> Arc<Self>
@@ -633,6 +735,14 @@ mod tests {
             ));
             self.run_contexts.lock().unwrap().push(context.to_vec());
             (self.run)(session_id, text, context, permission)
+        }
+
+        fn steer(&self, session_id: &str, text: &str) -> Result<bool, String> {
+            self.steer_calls
+                .lock()
+                .unwrap()
+                .push((session_id.to_string(), text.to_string()));
+            (self.steer)(session_id, text)
         }
     }
 
@@ -962,6 +1072,191 @@ mod tests {
         let slow_reply = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(slow_reply.peer, "staff-1");
         assert_eq!(slow_reply.text, "reply-slow");
+        assert_eq!(sessions.run_count(), 2);
+        assert!(
+            sessions.steer_calls.lock().unwrap().is_empty(),
+            "a message from another peer must not steer the active peer's turn"
+        );
+    }
+
+    #[test]
+    fn follow_up_during_running_turn_steers_once_and_skips_second_turn() {
+        let gate_state = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (entered_tx, entered_rx) = mpsc::channel::<String>();
+        let gate_run = Arc::clone(&gate_state);
+        let sessions = FakeSessions::with_steer(
+            |_sid, _text| Ok(true),
+            move |_sid, text, _context, _permission| {
+                let _ = entered_tx.send(text.to_string());
+                if text == "first" {
+                    let (lock, cv) = &*gate_run;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cv.wait(released).unwrap();
+                    }
+                }
+                Ok(text_reply(format!("reply-{text}")))
+            },
+        );
+        let events = Arc::new(FakeEvents::default());
+        let (replier, rx) = fake_replier();
+        let engine = engine_with(
+            channel("staff-1", "", "readonly"),
+            events,
+            sessions.clone(),
+            replier,
+        );
+
+        engine.dispatch_payload(&direct_payload("m1", "staff-1", "first"));
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "first"
+        );
+        engine.dispatch_payload(&direct_payload("m2", "staff-1", "second"));
+
+        wait_until(|| sessions.steer_calls.lock().unwrap().len() == 1);
+        assert_eq!(
+            sessions.steer_calls.lock().unwrap().clone(),
+            vec![("session-staff-1".to_string(), "second".to_string())]
+        );
+        assert_eq!(sessions.run_count(), 1);
+        assert_eq!(sessions.ensure_count(), 1);
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+
+        {
+            let (lock, cv) = &*gate_state;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let replies = collect_replies(&rx, 1);
+        assert_eq!(replies[0].text, "reply-first");
+        assert_eq!(sessions.run_count(), 1);
+        assert_eq!(sessions.ensure_count(), 1);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn steer_false_falls_back_to_serial_queue_and_runs_second_turn() {
+        let gate_state = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (entered_tx, entered_rx) = mpsc::channel::<String>();
+        let gate_run = Arc::clone(&gate_state);
+        let sessions = FakeSessions::with_steer(
+            |_sid, _text| Ok(false),
+            move |_sid, text, _context, _permission| {
+                let _ = entered_tx.send(text.to_string());
+                if text == "first" {
+                    let (lock, cv) = &*gate_run;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cv.wait(released).unwrap();
+                    }
+                }
+                Ok(text_reply(format!("reply-{text}")))
+            },
+        );
+        let events = Arc::new(FakeEvents::default());
+        let (replier, rx) = fake_replier();
+        let engine = engine_with(
+            channel("staff-1", "", "readonly"),
+            events,
+            sessions.clone(),
+            replier,
+        );
+
+        engine.dispatch_payload(&direct_payload("m1", "staff-1", "first"));
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "first"
+        );
+        engine.dispatch_payload(&direct_payload("m2", "staff-1", "second"));
+        assert_eq!(
+            sessions.steer_calls.lock().unwrap().clone(),
+            vec![("session-staff-1".to_string(), "second".to_string())]
+        );
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        assert_eq!(sessions.run_count(), 1);
+
+        {
+            let (lock, cv) = &*gate_state;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "second"
+        );
+        let replies = collect_replies(&rx, 2);
+        assert_eq!(
+            replies
+                .iter()
+                .map(|reply| reply.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["reply-first", "reply-second"]
+        );
+        assert_eq!(sessions.run_count(), 2);
+        assert_eq!(sessions.steer_calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn steer_error_logs_and_keeps_message_in_serial_queue() {
+        let gate_state = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (entered_tx, entered_rx) = mpsc::channel::<String>();
+        let gate_run = Arc::clone(&gate_state);
+        let sessions = FakeSessions::with_steer(
+            |_sid, _text| Err("steer pipe closed".to_string()),
+            move |_sid, text, _context, _permission| {
+                let _ = entered_tx.send(text.to_string());
+                if text == "first" {
+                    let (lock, cv) = &*gate_run;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cv.wait(released).unwrap();
+                    }
+                }
+                Ok(text_reply(format!("reply-{text}")))
+            },
+        );
+        let events = Arc::new(FakeEvents::default());
+        let (replier, rx) = fake_replier();
+        let engine = engine_with(
+            channel("staff-1", "", "readonly"),
+            events,
+            sessions.clone(),
+            replier,
+        );
+
+        engine.dispatch_payload(&direct_payload("m1", "staff-1", "first"));
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "first"
+        );
+        engine.dispatch_payload(&direct_payload("m2", "staff-1", "second"));
+        assert_eq!(sessions.steer_calls.lock().unwrap().len(), 1);
+        assert_eq!(sessions.run_count(), 1);
+
+        {
+            let (lock, cv) = &*gate_state;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "second"
+        );
+        let replies = collect_replies(&rx, 2);
+        assert_eq!(
+            replies
+                .iter()
+                .map(|reply| reply.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["reply-first", "reply-second"]
+        );
         assert_eq!(sessions.run_count(), 2);
     }
 
