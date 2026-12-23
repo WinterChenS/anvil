@@ -12,6 +12,7 @@
 //! * `runtime` — the adapter contract, the registry, the scan/sync service and
 //!   the four shipped adapters (Pi, Codex, Claude Code, OpenCode).
 
+pub mod channel;
 pub mod clock;
 pub mod connector;
 pub mod error;

@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
+use crate::channel::{ChannelPeerRecord, ChannelRecord};
 use crate::connector::{ConnectorCall, ConnectorCallStat, ConnectorRow};
 use crate::error::{Error, Result};
 use crate::ids::{instance_key, path_key};
@@ -200,6 +201,24 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS connector_calls_at
                 ON connector_calls (connector_id, at);
+            CREATE TABLE IF NOT EXISTS channels (
+              id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, agent_id TEXT NOT NULL,
+              config_enc BLOB NOT NULL, enabled INTEGER NOT NULL DEFAULT 0,
+              status TEXT NOT NULL DEFAULT 'stopped', last_error TEXT, last_connected_at TEXT,
+              created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS channel_peers (
+              channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+              peer_key TEXT NOT NULL, peer_kind TEXT NOT NULL, peer_name TEXT NOT NULL DEFAULT '',
+              session_id TEXT NOT NULL DEFAULT '', last_active_at TEXT NOT NULL DEFAULT '',
+              created_at TEXT NOT NULL, PRIMARY KEY (channel_id, peer_key)
+            );
+            CREATE TABLE IF NOT EXISTS channel_events (
+              channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+              event_key TEXT NOT NULL, seen_at TEXT NOT NULL,
+              PRIMARY KEY (channel_id, event_key)
+            );
+            CREATE INDEX IF NOT EXISTS channel_events_seen ON channel_events(seen_at);
             "#,
         )?;
         // `CREATE TABLE IF NOT EXISTS` never adds a column to a database that
@@ -1808,6 +1827,256 @@ impl Store {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    // ---- channels ---------------------------------------------------------
+
+    /// Every configured channel, oldest first.
+    pub fn channels(&self) -> Result<Vec<ChannelRecord>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, kind, name, agent_id, config_enc, enabled, status, last_error,
+                    last_connected_at, created_at, updated_at
+             FROM channels ORDER BY created_at, id",
+        )?;
+        let raw = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Vec<u8>>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, String>(10)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut channels = Vec::with_capacity(raw.len());
+        for (
+            id,
+            kind,
+            name,
+            agent_id,
+            blob,
+            enabled,
+            status,
+            last_error,
+            last_connected_at,
+            created_at,
+            updated_at,
+        ) in raw
+        {
+            let json = crate::secrets::unprotect(self.dir(), &blob)?;
+            let config: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&json)?;
+            channels.push(ChannelRecord {
+                id,
+                kind,
+                name,
+                agent_id,
+                config,
+                enabled: enabled != 0,
+                status,
+                last_error,
+                last_connected_at,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(channels)
+    }
+
+    /// One channel by id.
+    pub fn channel(&self, id: &str) -> Result<Option<ChannelRecord>> {
+        Ok(self.channels()?.into_iter().find(|row| row.id == id))
+    }
+
+    /// Insert or update a channel. The config JSON is sealed before it hits
+    /// `config_enc`; a later save keeps the original `created_at`.
+    pub fn save_channel(&self, row: &ChannelRecord) -> Result<()> {
+        let json = serde_json::to_string(&row.config)?;
+        let sealed = crate::secrets::protect(self.dir(), &json)?;
+        self.connection.execute(
+            "INSERT INTO channels (
+                id, kind, name, agent_id, config_enc, enabled, status, last_error,
+                last_connected_at, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+                kind = excluded.kind, name = excluded.name, agent_id = excluded.agent_id,
+                config_enc = excluded.config_enc, enabled = excluded.enabled,
+                status = excluded.status, last_error = excluded.last_error,
+                last_connected_at = COALESCE(excluded.last_connected_at, channels.last_connected_at),
+                updated_at = excluded.updated_at",
+            params![
+                row.id,
+                row.kind,
+                row.name,
+                row.agent_id,
+                sealed,
+                i64::from(row.enabled),
+                row.status,
+                row.last_error,
+                row.last_connected_at,
+                row.created_at,
+                row.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Remove a channel together with its peers and dedup events.
+    pub fn delete_channel(&self, id: &str) -> Result<()> {
+        self.connection.execute(
+            "DELETE FROM channel_events WHERE channel_id = ?1",
+            params![id],
+        )?;
+        self.connection.execute(
+            "DELETE FROM channel_peers WHERE channel_id = ?1",
+            params![id],
+        )?;
+        self.connection
+            .execute("DELETE FROM channels WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn set_channel_enabled(&self, id: &str, enabled: bool, at: &str) -> Result<()> {
+        self.connection.execute(
+            "UPDATE channels SET enabled = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, i64::from(enabled), at],
+        )?;
+        Ok(())
+    }
+
+    /// Record a runtime status transition. A `None` connection time keeps the
+    /// last successful connection stamp instead of erasing it.
+    pub fn set_channel_status(
+        &self,
+        id: &str,
+        status: &str,
+        error: Option<&str>,
+        connected_at: Option<&str>,
+        at: &str,
+    ) -> Result<()> {
+        self.connection.execute(
+            "UPDATE channels
+                SET status = ?2, last_error = ?3,
+                    last_connected_at = COALESCE(?4, last_connected_at),
+                    updated_at = ?5
+              WHERE id = ?1",
+            params![id, status, error, connected_at, at],
+        )?;
+        Ok(())
+    }
+
+    /// One peer mapping by channel and peer key.
+    pub fn channel_peer(
+        &self,
+        channel_id: &str,
+        peer_key: &str,
+    ) -> Result<Option<ChannelPeerRecord>> {
+        let mut statement = self.connection.prepare(
+            "SELECT channel_id, peer_key, peer_kind, peer_name, session_id,
+                    last_active_at, created_at
+             FROM channel_peers WHERE channel_id = ?1 AND peer_key = ?2",
+        )?;
+        let mut rows = statement.query_map(params![channel_id, peer_key], |row| {
+            Ok(ChannelPeerRecord {
+                channel_id: row.get(0)?,
+                peer_key: row.get(1)?,
+                peer_kind: row.get(2)?,
+                peer_name: row.get(3)?,
+                session_id: row.get(4)?,
+                last_active_at: row.get(5)?,
+                created_at: row.get(6)?,
+            })
+        })?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Every peer of one channel, most recently active first.
+    pub fn channel_peers(&self, channel_id: &str) -> Result<Vec<ChannelPeerRecord>> {
+        let mut statement = self.connection.prepare(
+            "SELECT channel_id, peer_key, peer_kind, peer_name, session_id,
+                    last_active_at, created_at
+             FROM channel_peers WHERE channel_id = ?1
+             ORDER BY last_active_at DESC, peer_key",
+        )?;
+        let rows = statement.query_map(params![channel_id], |row| {
+            Ok(ChannelPeerRecord {
+                channel_id: row.get(0)?,
+                peer_key: row.get(1)?,
+                peer_kind: row.get(2)?,
+                peer_name: row.get(3)?,
+                session_id: row.get(4)?,
+                last_active_at: row.get(5)?,
+                created_at: row.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Insert or update a peer mapping, preserving `created_at` on update.
+    pub fn upsert_channel_peer(&self, peer: &ChannelPeerRecord) -> Result<()> {
+        self.connection.execute(
+            "INSERT INTO channel_peers (
+                channel_id, peer_key, peer_kind, peer_name, session_id,
+                last_active_at, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(channel_id, peer_key) DO UPDATE SET
+                peer_kind = excluded.peer_kind,
+                peer_name = excluded.peer_name,
+                session_id = excluded.session_id,
+                last_active_at = excluded.last_active_at",
+            params![
+                peer.channel_id,
+                peer.peer_key,
+                peer.peer_kind,
+                peer.peer_name,
+                peer.session_id,
+                peer.last_active_at,
+                peer.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn rename_channel_peer(&self, channel_id: &str, peer_key: &str, name: &str) -> Result<()> {
+        self.connection.execute(
+            "UPDATE channel_peers SET peer_name = ?3 WHERE channel_id = ?1 AND peer_key = ?2",
+            params![channel_id, peer_key, name],
+        )?;
+        Ok(())
+    }
+
+    /// Mark a msgId as processed; `false` means it was already seen.
+    pub fn mark_channel_event_seen(
+        &self,
+        channel_id: &str,
+        event_key: &str,
+        at: &str,
+    ) -> Result<bool> {
+        let key: String = event_key.chars().take(256).collect();
+        let rows = self.connection.execute(
+            "INSERT OR IGNORE INTO channel_events (channel_id, event_key, seen_at)
+             VALUES (?1, ?2, ?3)",
+            params![channel_id, key, at],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Drop dedup rows older than `before`; returns the number removed.
+    pub fn prune_channel_events(&self, before: &str) -> Result<usize> {
+        let rows = self.connection.execute(
+            "DELETE FROM channel_events WHERE seen_at < ?1",
+            params![before],
+        )?;
+        Ok(rows)
+    }
+
     /// Assemble the payload the UI renders.
     pub fn snapshot(
         &self,
@@ -2256,6 +2525,187 @@ mod tests {
             (None, None),
             "an old row must not claim a window nobody wrote"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn channel_record(id: &str, secret: &str) -> crate::channel::ChannelRecord {
+        let mut config = serde_json::Map::new();
+        config.insert("appKey".into(), serde_json::json!("key"));
+        config.insert("appSecret".into(), serde_json::json!(secret));
+        config.insert("robotCode".into(), serde_json::json!("robot"));
+        config.insert(
+            "allowedStaffIds".into(),
+            serde_json::json!("staff-1, staff-2"),
+        );
+        config.insert("allowedGroupIds".into(), serde_json::json!("cid-1\ncid-2"));
+        crate::channel::ChannelRecord {
+            id: id.to_string(),
+            kind: crate::channel::KIND_DINGTALK_BOT.to_string(),
+            name: "钉钉".to_string(),
+            agent_id: "default".to_string(),
+            config,
+            enabled: true,
+            status: "stopped".to_string(),
+            last_error: None,
+            last_connected_at: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn channel_config_is_encrypted_and_peer_events_roundtrip() {
+        let root = std::env::temp_dir().join(format!(
+            "anvil-store-channels-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("scratch");
+        let store = Store::open(&root.join("catalog.sqlite")).expect("store");
+        let mut row = channel_record("ch_1_0", "top-secret-value");
+        store.save_channel(&row).expect("save");
+
+        let blob: Vec<u8> = store
+            .connection
+            .query_row(
+                "SELECT config_enc FROM channels WHERE id = ?1",
+                params![row.id],
+                |row| row.get(0),
+            )
+            .expect("ciphertext");
+        assert!(
+            !blob
+                .windows(b"top-secret-value".len() as usize)
+                .any(|window| window == b"top-secret-value"),
+            "plaintext secret must not appear in config_enc"
+        );
+
+        let loaded = store.channel("ch_1_0").expect("load").expect("row");
+        assert_eq!(loaded.config.get("appSecret").unwrap(), "top-secret-value");
+        assert!(loaded.enabled);
+        assert_eq!(loaded.allowed_staff_ids(), vec!["staff-1", "staff-2"]);
+        assert_eq!(loaded.allowed_group_ids(), vec!["cid-1", "cid-2"]);
+        assert_eq!(loaded.permission(), "readonly");
+        assert_eq!(store.channels().expect("list").len(), 1);
+
+        // Update keeps status fields and replaces only what was written.
+        row.name = "改名".to_string();
+        row.config
+            .insert("permission".into(), serde_json::json!("full"));
+        store.save_channel(&row).expect("resave");
+        let loaded = store.channel("ch_1_0").expect("load").expect("row");
+        assert_eq!(loaded.name, "改名");
+        assert_eq!(loaded.permission(), "full");
+
+        store
+            .set_channel_enabled("ch_1_0", false, "2026-01-01T00:00:01Z")
+            .expect("disable");
+        assert!(!store.channel("ch_1_0").unwrap().unwrap().enabled);
+        store
+            .set_channel_status(
+                "ch_1_0",
+                "running",
+                None,
+                Some("2026-01-01T00:00:02Z"),
+                "2026-01-01T00:00:02Z",
+            )
+            .expect("status");
+        let loaded = store.channel("ch_1_0").unwrap().unwrap();
+        assert_eq!(loaded.status, "running");
+        assert_eq!(
+            loaded.last_connected_at.as_deref(),
+            Some("2026-01-01T00:00:02Z")
+        );
+        store
+            .set_channel_status(
+                "ch_1_0",
+                "error",
+                Some("boom"),
+                Some("2026-01-01T00:00:03Z"),
+                "2026-01-01T00:00:03Z",
+            )
+            .expect("status error");
+        let loaded = store.channel("ch_1_0").unwrap().unwrap();
+        assert_eq!(loaded.last_error.as_deref(), Some("boom"));
+
+        let peer = crate::channel::ChannelPeerRecord {
+            channel_id: "ch_1_0".to_string(),
+            peer_key: "staff-1".to_string(),
+            peer_kind: "direct".to_string(),
+            peer_name: "张三".to_string(),
+            session_id: "session-1".to_string(),
+            last_active_at: "2026-01-01T00:00:00Z".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        store.upsert_channel_peer(&peer).expect("peer");
+        let updated = crate::channel::ChannelPeerRecord {
+            peer_name: "张三改名".to_string(),
+            session_id: "session-2".to_string(),
+            last_active_at: "2026-01-01T00:01:00Z".to_string(),
+            created_at: "2026-01-01T00:05:00Z".to_string(),
+            ..peer.clone()
+        };
+        store.upsert_channel_peer(&updated).expect("peer update");
+        let loaded = store
+            .channel_peer("ch_1_0", "staff-1")
+            .expect("get peer")
+            .expect("peer exists");
+        assert_eq!(loaded.peer_name, "张三改名");
+        assert_eq!(loaded.session_id, "session-2");
+        assert_eq!(loaded.last_active_at, "2026-01-01T00:01:00Z");
+        assert_eq!(loaded.created_at, "2026-01-01T00:00:00Z");
+        store
+            .rename_channel_peer("ch_1_0", "staff-1", "新名字")
+            .expect("rename");
+        assert_eq!(
+            store.channel_peers("ch_1_0").unwrap()[0].peer_name,
+            "新名字"
+        );
+
+        assert!(
+            store
+                .mark_channel_event_seen("ch_1_0", "msg-1", "2026-01-01T00:00:00Z")
+                .expect("first seen")
+        );
+        assert!(
+            !store
+                .mark_channel_event_seen("ch_1_0", "msg-1", "2026-01-01T00:00:01Z")
+                .expect("second seen")
+        );
+        let long_key = "x".repeat(300);
+        assert!(
+            store
+                .mark_channel_event_seen("ch_1_0", &long_key, "2026-01-01T00:00:00Z")
+                .expect("long seen")
+        );
+        let stored_key: String = store
+            .connection
+            .query_row(
+                "SELECT event_key FROM channel_events WHERE event_key <> 'msg-1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("stored key");
+        assert_eq!(stored_key.chars().count(), 256);
+        assert!(
+            store
+                .mark_channel_event_seen("ch_1_0", "msg-2", "2026-01-03T00:00:00Z")
+                .expect("new event")
+        );
+        let pruned = store
+            .prune_channel_events("2026-01-02T00:00:00Z")
+            .expect("prune");
+        assert_eq!(pruned, 2);
+
+        store.delete_channel("ch_1_0").expect("delete");
+        assert!(store.channel("ch_1_0").unwrap().is_none());
+        assert!(store.channel_peers("ch_1_0").unwrap().is_empty());
+        let remaining: i64 = store
+            .connection
+            .query_row("SELECT COUNT(*) FROM channel_events", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(remaining, 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
