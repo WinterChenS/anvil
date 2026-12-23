@@ -1,14 +1,17 @@
 //! DingTalk HTTP OpenAPI client: accessToken cache, Stream registration and
 //! robot message sending.
 
+use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anvil_catalog::channel::ChannelRecord;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::channels::dingtalk::protocol::PeerKind;
-use crate::channels::split::{DEFAULT_MAX_CHARS, split_text};
+use crate::channels::media::{is_image_name, safe_upload_name, MAX_MEDIA_BYTES};
+use crate::channels::split::{split_text, DEFAULT_MAX_CHARS};
 
 /// DingTalk OpenAPI base URL.
 pub const DEFAULT_API_BASE: &str = "https://api.dingtalk.com";
@@ -97,7 +100,7 @@ impl RequestError {
     }
 
     fn render(&self, config: &DingTalkConfig, tokens: &[&str]) -> String {
-        let mut text = match self.status {
+        let text = match self.status {
             Some(status) => {
                 let code = self.code.trim();
                 let message = self.message.trim();
@@ -116,16 +119,21 @@ impl RequestError {
             }
             None => self.raw.clone(),
         };
-        if !config.app_secret.is_empty() {
-            text = text.replace(&config.app_secret, "[REDACTED]");
-        }
-        for token in tokens {
-            if !token.is_empty() {
-                text = text.replace(token, "[REDACTED]");
-            }
-        }
-        text
+        redact_sensitive(&text, config, tokens)
     }
+}
+
+fn redact_sensitive(text: &str, config: &DingTalkConfig, tokens: &[&str]) -> String {
+    let mut text = text.to_string();
+    if !config.app_secret.is_empty() {
+        text = text.replace(&config.app_secret, "[REDACTED]");
+    }
+    for token in tokens {
+        if !token.is_empty() {
+            text = text.replace(token, "[REDACTED]");
+        }
+    }
+    text
 }
 
 fn parse_request_error(status: u16, raw: String) -> RequestError {
@@ -160,10 +168,14 @@ fn parse_request_error(status: u16, raw: String) -> RequestError {
         }
     }
     let lower = code.to_ascii_lowercase();
+    let message_lower = message.to_ascii_lowercase();
     let invalid_token = status == 401
+        || matches!(code.as_str(), "40014" | "41001" | "42001")
         || lower == "invalidauthentication"
         || lower.contains("invalidauthentication")
-        || lower.contains("token.invalid");
+        || lower.contains("token.invalid")
+        || message_lower.contains("invalid access_token")
+        || message_lower.contains("access_token");
     RequestError {
         status: Some(status),
         code,
@@ -246,12 +258,15 @@ pub fn send_request_body(
     }
 }
 
-/// DingTalk HTTP API client with an in-process accessToken cache.
+/// DingTalk HTTP API client with in-process v1 and OAPI accessToken caches.
 pub struct DingTalkApi {
     config: DingTalkConfig,
     agent: ureq::Agent,
     token: Mutex<Option<CachedToken>>,
+    oapi_token: Mutex<Option<CachedToken>>,
 }
+
+static MEDIA_BOUNDARY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 impl DingTalkApi {
     pub fn new(config: DingTalkConfig) -> Self {
@@ -263,6 +278,7 @@ impl DingTalkApi {
             config,
             agent,
             token: Mutex::new(None),
+            oapi_token: Mutex::new(None),
         }
     }
 
@@ -391,20 +407,24 @@ impl DingTalkApi {
         Ok(StreamEndpoint { url, ticket })
     }
 
-    fn send_once(&self, path: &str, body: &Value) -> Result<(), String> {
+    fn post_with_token_retry(&self, path: &str, body: &Value) -> Result<Value, String> {
         let token = self.access_token()?;
         match self.post_json(path, body, Some(&token)) {
-            Ok(_) => Ok(()),
+            Ok(value) => Ok(value),
             Err(error) if error.invalid_token => {
                 self.invalidate_token(&token);
                 let fresh = self.access_token()?;
                 match self.post_json(path, body, Some(&fresh)) {
-                    Ok(_) => Ok(()),
+                    Ok(value) => Ok(value),
                     Err(error) => Err(error.render(&self.config, &[&token, &fresh])),
                 }
             }
             Err(error) => Err(error.render(&self.config, &[&token])),
         }
+    }
+
+    fn send_once(&self, path: &str, body: &Value) -> Result<(), String> {
+        self.post_with_token_retry(path, body).map(|_| ())
     }
 
     pub fn send_text(&self, peer_kind: PeerKind, peer_key: &str, text: &str) -> Result<(), String> {
@@ -419,13 +439,384 @@ impl DingTalkApi {
         }
         Ok(())
     }
+
+    fn store_oapi_token(&self, token: String, expire_in: u64) {
+        let ttl = expire_in.saturating_sub(120);
+        let mut guard = self
+            .oapi_token
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *guard = if ttl == 0 {
+            None
+        } else {
+            Some(CachedToken {
+                token,
+                expires_at: Instant::now() + Duration::from_secs(ttl),
+            })
+        };
+    }
+
+    fn invalidate_oapi_token(&self, token: &str) {
+        let mut guard = self
+            .oapi_token
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if guard.as_ref().is_some_and(|cached| cached.token == token) {
+            *guard = None;
+        }
+    }
+
+    fn fetch_oapi_token(&self) -> Result<String, String> {
+        let url = format!("{}/gettoken", self.config.oapi_base.trim_end_matches('/'));
+        let response = match self
+            .agent
+            .get(&url)
+            .query("appkey", &self.config.app_key)
+            .query("appsecret", &self.config.app_secret)
+            .call()
+        {
+            Ok(response) => response,
+            Err(ureq::Error::Status(status, response)) => {
+                let raw = response.into_string().unwrap_or_default();
+                return Err(parse_request_error(status, raw).render(&self.config, &[]));
+            }
+            Err(ureq::Error::Transport(error)) => {
+                let text = format!("请求钉钉 oapi token 失败：{error}");
+                return Err(redact_sensitive(&text, &self.config, &[&url]));
+            }
+        };
+        let status = response.status();
+        let text = response.into_string().map_err(|error| {
+            let text = format!("读取钉钉 oapi token 响应失败：{error}");
+            redact_sensitive(&text, &self.config, &[&url])
+        })?;
+        if !(200..300).contains(&status) {
+            return Err(parse_request_error(status, text).render(&self.config, &[]));
+        }
+        let value: Value = serde_json::from_str(&text).map_err(|error| {
+            let text = format!("钉钉 oapi token 响应不是合法 JSON：{error}");
+            redact_sensitive(&text, &self.config, &[&url])
+        })?;
+        let errcode = value.get("errcode").and_then(Value::as_i64).unwrap_or(0);
+        if errcode != 0 {
+            let error = parse_request_error(status, value.to_string());
+            return Err(error.render(&self.config, &[]));
+        }
+        let token = value
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| "钉钉 oapi 响应缺少 access_token".to_string())?
+            .to_string();
+        let expire_in = value
+            .get("expires_in")
+            .and_then(|value| {
+                value
+                    .as_u64()
+                    .or_else(|| value.as_f64().map(|number| number.max(0.0) as u64))
+            })
+            .unwrap_or(7200);
+        self.store_oapi_token(token.clone(), expire_in);
+        Ok(token)
+    }
+
+    fn oapi_access_token(&self) -> Result<String, String> {
+        {
+            let guard = self
+                .oapi_token
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(cached) = guard.as_ref() {
+                if Instant::now() < cached.expires_at {
+                    return Ok(cached.token.clone());
+                }
+            }
+        }
+        self.fetch_oapi_token()
+    }
+
+    fn post_oapi_multipart(
+        &self,
+        path_and_query: &str,
+        content_type: &str,
+        body: &[u8],
+    ) -> Result<Value, RequestError> {
+        let url = format!(
+            "{}{}",
+            self.config.oapi_base.trim_end_matches('/'),
+            path_and_query
+        );
+        let response = match self
+            .agent
+            .post(&url)
+            .set("Content-Type", content_type)
+            .send_bytes(body)
+        {
+            Ok(response) => response,
+            Err(ureq::Error::Status(status, response)) => {
+                let raw = response.into_string().unwrap_or_default();
+                return Err(parse_request_error(status, raw));
+            }
+            Err(ureq::Error::Transport(error)) => {
+                return Err(RequestError::transport(format!("请求钉钉失败：{error}")));
+            }
+        };
+        let status = response.status();
+        let text = response
+            .into_string()
+            .map_err(|error| RequestError::transport(format!("读取钉钉响应失败：{error}")))?;
+        if !(200..300).contains(&status) {
+            return Err(parse_request_error(status, text));
+        }
+        serde_json::from_str(&text).map_err(|error| RequestError {
+            status: Some(status),
+            code: "invalidResponse".to_string(),
+            message: format!("钉钉响应不是合法 JSON：{error}"),
+            raw: text,
+            invalid_token: false,
+        })
+    }
+
+    fn upload_media_once(
+        &self,
+        kind: &str,
+        content_type: &str,
+        body: &[u8],
+        token: &str,
+    ) -> Result<String, RequestError> {
+        let path = format!(
+            "/media/upload?access_token={}&type={}",
+            url_encode_component(token),
+            kind
+        );
+        let value = self.post_oapi_multipart(&path, content_type, body)?;
+        let errcode = value.get("errcode").and_then(Value::as_i64).unwrap_or(0);
+        if errcode != 0 {
+            return Err(parse_request_error(200, value.to_string()));
+        }
+        value
+            .get("media_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|media_id| !media_id.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| RequestError::transport("钉钉上传媒体响应缺少 media_id".to_string()))
+    }
+
+    pub fn download_media(&self, download_code: &str) -> Result<Vec<u8>, String> {
+        let download_code = download_code.trim();
+        if download_code.is_empty() {
+            return Err("钉钉媒体缺少 downloadCode".to_string());
+        }
+        let body = json!({
+            "downloadCode": download_code,
+            "robotCode": self.config.robot_code,
+        });
+        let value = self.post_with_token_retry("/v1.0/robot/messageFiles/download", &body)?;
+        let url = value
+            .get("downloadUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .ok_or_else(|| "钉钉媒体下载响应缺少 downloadUrl".to_string())?
+            .to_string();
+        let token = self.access_token()?;
+        let response = match self.agent.get(&url).call() {
+            Ok(response) => response,
+            Err(ureq::Error::Status(status, response)) => {
+                let raw = response.into_string().unwrap_or_default();
+                let preview: String = raw.trim().chars().take(300).collect();
+                let text = if preview.is_empty() {
+                    format!("下载钉钉媒体失败：HTTP {status}")
+                } else {
+                    format!("下载钉钉媒体失败：HTTP {status}: {preview}")
+                };
+                return Err(redact_sensitive(&text, &self.config, &[&url, &token]));
+            }
+            Err(ureq::Error::Transport(error)) => {
+                let text = format!("下载钉钉媒体失败：{error}");
+                return Err(redact_sensitive(&text, &self.config, &[&url, &token]));
+            }
+        };
+        if let Some(length) = response
+            .header("Content-Length")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+        {
+            if length > MAX_MEDIA_BYTES as u64 {
+                return Err(format!(
+                    "媒体文件超过上限 {}MB",
+                    MAX_MEDIA_BYTES / 1024 / 1024
+                ));
+            }
+        }
+        let mut reader = response
+            .into_reader()
+            .take((MAX_MEDIA_BYTES as u64).saturating_add(1));
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).map_err(|error| {
+            let text = format!("读取钉钉媒体内容失败：{error}");
+            redact_sensitive(&text, &self.config, &[&url, &token])
+        })?;
+        if bytes.len() > MAX_MEDIA_BYTES {
+            return Err(format!(
+                "媒体文件超过上限 {}MB",
+                MAX_MEDIA_BYTES / 1024 / 1024
+            ));
+        }
+        Ok(bytes)
+    }
+
+    pub fn upload_media(&self, file_name: &str, bytes: &[u8]) -> Result<String, String> {
+        if bytes.len() > MAX_MEDIA_BYTES {
+            return Err(format!(
+                "媒体文件超过上限 {}MB",
+                MAX_MEDIA_BYTES / 1024 / 1024
+            ));
+        }
+        let safe_name = safe_upload_name(file_name);
+        let kind = if is_image_name(&safe_name) {
+            "image"
+        } else {
+            "file"
+        };
+        let boundary = format!(
+            "----anvil-media-{}",
+            MEDIA_BOUNDARY_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let body = multipart_body(&boundary, &safe_name, bytes);
+        let content_type = format!("multipart/form-data; boundary={boundary}");
+        let token = self.oapi_access_token()?;
+        match self.upload_media_once(kind, &content_type, &body, &token) {
+            Ok(media_id) => Ok(media_id),
+            Err(error) if error.invalid_token => {
+                self.invalidate_oapi_token(&token);
+                let fresh = self.oapi_access_token()?;
+                match self.upload_media_once(kind, &content_type, &body, &fresh) {
+                    Ok(media_id) => Ok(media_id),
+                    Err(error) => Err(error.render(&self.config, &[&token, &fresh])),
+                }
+            }
+            Err(error) => Err(error.render(&self.config, &[&token])),
+        }
+    }
+
+    pub fn send_media(
+        &self,
+        peer_kind: PeerKind,
+        peer_key: &str,
+        file_name: &str,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let peer_key = peer_key.trim();
+        if peer_key.is_empty() {
+            return Err("钉钉消息缺少接收方".to_string());
+        }
+        let robot_code = self.config.robot_code.trim();
+        if robot_code.is_empty() {
+            return Err("钉钉渠道缺少 robotCode".to_string());
+        }
+        if bytes.is_empty() {
+            return Err("媒体内容为空".to_string());
+        }
+        if bytes.len() > MAX_MEDIA_BYTES {
+            return Err(format!(
+                "媒体文件超过上限 {}MB",
+                MAX_MEDIA_BYTES / 1024 / 1024
+            ));
+        }
+        let safe_name = safe_upload_name(file_name);
+        let media_id = self.upload_media(&safe_name, bytes)?;
+        let (path, body) =
+            media_send_request_body(robot_code, peer_kind, peer_key, &safe_name, &media_id)?;
+        self.send_once(path, &body)
+    }
+}
+
+fn extension_of_name(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => ext.to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
+fn media_send_request_body(
+    robot_code: &str,
+    peer_kind: PeerKind,
+    peer_key: &str,
+    file_name: &str,
+    media_id: &str,
+) -> Result<(&'static str, Value), String> {
+    let (msg_key, param) = if is_image_name(file_name) {
+        ("sampleImageMsg", json!({"photoURL": media_id}))
+    } else {
+        (
+            "sampleFile",
+            json!({
+                "mediaId": media_id,
+                "fileName": file_name,
+                "fileType": extension_of_name(file_name),
+            }),
+        )
+    };
+    let msg_param = serde_json::to_string(&param)
+        .map_err(|error| format!("钉钉消息参数序列化失败：{error}"))?;
+    match peer_kind {
+        PeerKind::Direct => Ok((
+            "/v1.0/robot/oToMessages/batchSend",
+            json!({
+                "robotCode": robot_code,
+                "userIds": [peer_key],
+                "msgKey": msg_key,
+                "msgParam": msg_param,
+            }),
+        )),
+        PeerKind::Group => Ok((
+            "/v1.0/robot/groupMessages/send",
+            json!({
+                "robotCode": robot_code,
+                "openConversationId": peer_key,
+                "msgKey": msg_key,
+                "msgParam": msg_param,
+            }),
+        )),
+    }
+}
+
+fn url_encode_component(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(*byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn multipart_body(boundary: &str, file_name: &str, bytes: &[u8]) -> Vec<u8> {
+    let header_name = file_name
+        .replace('"', "_")
+        .replace('\r', "_")
+        .replace('\n', "_");
+    let head = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"media\"; filename=\"{header_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+    );
+    let tail = format!("\r\n--{boundary}--\r\n");
+    let mut body = Vec::with_capacity(head.len() + bytes.len() + tail.len());
+    body.extend_from_slice(head.as_bytes());
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(tail.as_bytes());
+    body
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channels::media::MAX_MEDIA_BYTES;
     use anvil_catalog::channel::ChannelRecord;
-    use serde_json::{Map, Value, json};
+    use serde_json::{json, Map, Value};
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -441,6 +832,14 @@ mod tests {
     }
 
     impl Recorded {
+        fn method(&self) -> &str {
+            self.headers
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().next())
+                .unwrap_or("")
+        }
+
         fn header(&self, name: &str) -> Option<String> {
             let wanted = name.to_ascii_lowercase();
             self.headers.lines().find_map(|line| {
@@ -509,6 +908,13 @@ mod tests {
         where
             F: Fn(usize, &Recorded) -> (u16, String) + Send + 'static,
         {
+            Self::start_with_base(move |index, request, _base| responder(index, request))
+        }
+
+        fn start_with_base<F>(responder: F) -> Self
+        where
+            F: Fn(usize, &Recorded, &str) -> (u16, String) + Send + 'static,
+        {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let requests = Arc::new(Mutex::new(Vec::new()));
@@ -517,6 +923,7 @@ mod tests {
             let stop_thread = stop.clone();
             let handle = thread::spawn(move || {
                 let mut index = 0usize;
+                let base = format!("http://{addr}");
                 while let Ok((mut stream, _)) = listener.accept() {
                     if stop_thread.load(Ordering::Relaxed) {
                         break;
@@ -528,7 +935,7 @@ mod tests {
                         continue;
                     };
                     recorded.lock().unwrap().push(request.clone());
-                    let (status, body) = responder(index, &request);
+                    let (status, body) = responder(index, &request, &base);
                     index += 1;
                     let response = format!(
                         "HTTP/1.1 {status} TEST\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -927,6 +1334,346 @@ mod tests {
             body["subscriptions"][0]["topic"],
             "/v1.0/im/bot/messages/get"
         );
+    }
+
+    #[test]
+    fn download_media_posts_json_with_token_then_gets_download_url() {
+        let fixture = Fixture::start_with_base(|_, req, base| {
+            if req.path == "/v1.0/oauth2/accessToken" {
+                token_response("v1-token")
+            } else if req.path == "/v1.0/robot/messageFiles/download" {
+                (
+                    200,
+                    json!({"downloadUrl": format!("{base}/files/a.png")}).to_string(),
+                )
+            } else if req.path == "/files/a.png" {
+                (200, "PNGDATA".to_string())
+            } else {
+                (404, "{}".to_string())
+            }
+        });
+        let config = DingTalkConfig::new(
+            "app-key",
+            "secret-xyz",
+            "robot",
+            fixture.base.clone(),
+            fixture.base.clone(),
+        );
+        let api = DingTalkApi::new(config);
+        let bytes = api.download_media("code-1").unwrap();
+        assert_eq!(bytes, b"PNGDATA");
+
+        let requests = fixture.requests();
+        let post = requests
+            .iter()
+            .find(|req| req.path == "/v1.0/robot/messageFiles/download")
+            .unwrap();
+        assert_eq!(post.method(), "POST");
+        assert_eq!(
+            post.header("x-acs-dingtalk-access-token").as_deref(),
+            Some("v1-token")
+        );
+        let body: Value = serde_json::from_str(&post.body).unwrap();
+        assert_eq!(body["downloadCode"], "code-1");
+        assert_eq!(body["robotCode"], "robot");
+        let get = requests
+            .iter()
+            .find(|req| req.path == "/files/a.png")
+            .unwrap();
+        assert_eq!(get.method(), "GET");
+    }
+
+    #[test]
+    fn download_media_rejects_oversize_payload_and_empty_code() {
+        let oversized = "x".repeat(MAX_MEDIA_BYTES + 1);
+        let fixture = Fixture::start_with_base(move |_, req, base| {
+            if req.path == "/v1.0/oauth2/accessToken" {
+                token_response("v1-token")
+            } else if req.path == "/v1.0/robot/messageFiles/download" {
+                (
+                    200,
+                    json!({"downloadUrl": format!("{base}/files/big.bin")}).to_string(),
+                )
+            } else {
+                (200, oversized.clone())
+            }
+        });
+        let config = DingTalkConfig::new(
+            "app-key",
+            "secret-xyz",
+            "robot",
+            fixture.base.clone(),
+            fixture.base.clone(),
+        );
+        let api = DingTalkApi::new(config);
+        let err = api.download_media("code-big").unwrap_err();
+        assert!(err.contains("上限"), "{err}");
+        let err = api.download_media("   ").unwrap_err();
+        assert!(err.contains("downloadCode"), "{err}");
+    }
+
+    #[test]
+    fn upload_media_uploads_multipart_and_caches_oapi_token() {
+        let fixture = Fixture::start(|_, req| {
+            if req.path.starts_with("/gettoken?") {
+                assert!(req.path.contains("appkey=app-key"), "{}", req.path);
+                assert!(req.path.contains("appsecret=secret-xyz"), "{}", req.path);
+                (
+                    200,
+                    json!({"errcode": 0, "errmsg": "ok", "access_token": "oapi-tok", "expires_in": 7200})
+                        .to_string(),
+                )
+            } else if req.path.starts_with("/media/upload?") {
+                let media_id = if req.path.contains("type=image") {
+                    "@media-img"
+                } else {
+                    "@media-file"
+                };
+                (
+                    200,
+                    json!({"errcode": 0, "errmsg": "ok", "media_id": media_id}).to_string(),
+                )
+            } else {
+                (404, "{}".to_string())
+            }
+        });
+        let config = DingTalkConfig::new(
+            "app-key",
+            "secret-xyz",
+            "robot",
+            fixture.base.clone(),
+            fixture.base.clone(),
+        );
+        let api = DingTalkApi::new(config);
+        assert_eq!(api.upload_media("a.png", b"PNGDATA").unwrap(), "@media-img");
+        assert_eq!(
+            api.upload_media("报告.pdf", b"PDFDATA").unwrap(),
+            "@media-file"
+        );
+
+        let requests = fixture.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|req| req.path.starts_with("/gettoken?"))
+                .count(),
+            1
+        );
+        let uploads: Vec<_> = requests
+            .iter()
+            .filter(|req| req.path.starts_with("/media/upload?"))
+            .collect();
+        assert_eq!(uploads.len(), 2);
+        assert!(uploads[0].path.contains("access_token=oapi-tok"));
+        assert!(uploads[0].path.contains("type=image"));
+        assert!(uploads[1].path.contains("type=file"));
+        let content_type = uploads[0]
+            .header("content-type")
+            .expect("multipart content type");
+        assert!(content_type.starts_with("multipart/form-data; boundary="));
+        assert!(uploads[0].body.contains("name=\"media\""));
+        assert!(uploads[0].body.contains("filename=\"a.png\""));
+        assert!(uploads[0].body.contains("PNGDATA"));
+        assert!(uploads[1].body.contains("name=\"media\""));
+        assert!(uploads[1].body.contains("report") == false);
+        assert!(uploads[1].body.contains("PDFDATA"));
+        assert!(uploads[1].body.contains("报告.pdf"));
+    }
+
+    #[test]
+    fn upload_media_rejects_oversize_before_network_and_retries_invalid_token() {
+        let fixture = Fixture::start(|idx, req| {
+            if req.path.starts_with("/gettoken?") {
+                let token = if idx == 0 { "oapi-old" } else { "oapi-new" };
+                (
+                    200,
+                    json!({"errcode": 0, "errmsg": "ok", "access_token": token, "expires_in": 7200})
+                        .to_string(),
+                )
+            } else if req.path.starts_with("/media/upload?") {
+                if req.path.contains("access_token=oapi-old") {
+                    (
+                        200,
+                        json!({"errcode": 40014, "errmsg": "invalid access_token"}).to_string(),
+                    )
+                } else {
+                    (
+                        200,
+                        json!({"errcode": 0, "errmsg": "ok", "media_id": "@media-new"}).to_string(),
+                    )
+                }
+            } else {
+                (404, "{}".to_string())
+            }
+        });
+        let config = DingTalkConfig::new(
+            "app-key",
+            "secret-xyz",
+            "robot",
+            fixture.base.clone(),
+            fixture.base.clone(),
+        );
+        let api = DingTalkApi::new(config);
+
+        let big = vec![0u8; MAX_MEDIA_BYTES + 1];
+        let err = api.upload_media("big.bin", &big).unwrap_err();
+        assert!(err.contains("上限"), "{err}");
+        let requests = fixture.requests();
+        assert!(requests.is_empty());
+
+        assert_eq!(api.upload_media("a.png", b"ok").unwrap(), "@media-new");
+        let requests = fixture.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|req| req.path.starts_with("/gettoken?"))
+                .count(),
+            2
+        );
+        let uploads: Vec<_> = requests
+            .iter()
+            .filter(|req| req.path.starts_with("/media/upload?"))
+            .collect();
+        assert_eq!(uploads.len(), 2);
+        assert!(uploads[1].path.contains("access_token=oapi-new"));
+    }
+
+    #[test]
+    fn send_media_posts_image_and_file_payloads_with_robot_code_and_token() {
+        let fixture = Fixture::start(|_, req| {
+            if req.path == "/v1.0/oauth2/accessToken" {
+                token_response("v1-token")
+            } else if req.path.starts_with("/gettoken?") {
+                (
+                    200,
+                    json!({"errcode": 0, "errmsg": "ok", "access_token": "oapi-tok", "expires_in": 7200})
+                        .to_string(),
+                )
+            } else if req.path.starts_with("/media/upload?") {
+                let media_id = if req.path.contains("type=image") {
+                    "@media-img"
+                } else {
+                    "@media-file"
+                };
+                (
+                    200,
+                    json!({"errcode": 0, "errmsg": "ok", "media_id": media_id}).to_string(),
+                )
+            } else if req.path == "/v1.0/robot/oToMessages/batchSend"
+                || req.path == "/v1.0/robot/groupMessages/send"
+            {
+                (200, json!({"processQueryKey": "ok"}).to_string())
+            } else {
+                (404, "{}".to_string())
+            }
+        });
+        let config = DingTalkConfig::new(
+            "app-key",
+            "secret-xyz",
+            "robot",
+            fixture.base.clone(),
+            fixture.base.clone(),
+        );
+        let api = DingTalkApi::new(config);
+        api.send_media(PeerKind::Direct, "staff-1", "photo.PNG", b"PNGDATA")
+            .unwrap();
+        api.send_media(PeerKind::Group, "cid-1", "报告.pdf", b"PDFDATA")
+            .unwrap();
+
+        let requests = fixture.requests();
+        let direct = requests
+            .iter()
+            .find(|req| req.path == "/v1.0/robot/oToMessages/batchSend")
+            .unwrap();
+        assert_eq!(
+            direct.header("x-acs-dingtalk-access-token").as_deref(),
+            Some("v1-token")
+        );
+        let body: Value = serde_json::from_str(&direct.body).unwrap();
+        assert_eq!(body["robotCode"], "robot");
+        assert_eq!(body["userIds"], json!(["staff-1"]));
+        assert_eq!(body["msgKey"], "sampleImageMsg");
+        let param: Value = serde_json::from_str(body["msgParam"].as_str().unwrap()).unwrap();
+        assert_eq!(param["photoURL"], "@media-img");
+
+        let group = requests
+            .iter()
+            .find(|req| req.path == "/v1.0/robot/groupMessages/send")
+            .unwrap();
+        assert_eq!(
+            group.header("x-acs-dingtalk-access-token").as_deref(),
+            Some("v1-token")
+        );
+        let body: Value = serde_json::from_str(&group.body).unwrap();
+        assert_eq!(body["robotCode"], "robot");
+        assert_eq!(body["openConversationId"], "cid-1");
+        assert_eq!(body["msgKey"], "sampleFile");
+        let param: Value = serde_json::from_str(body["msgParam"].as_str().unwrap()).unwrap();
+        assert_eq!(param["mediaId"], "@media-file");
+        assert_eq!(param["fileName"], "报告.pdf");
+        assert_eq!(param["fileType"], "pdf");
+
+        let upload_paths: Vec<_> = requests
+            .iter()
+            .filter(|req| req.path.starts_with("/media/upload?"))
+            .map(|req| req.path.clone())
+            .collect();
+        assert_eq!(upload_paths.len(), 2);
+        assert!(upload_paths[0].contains("type=image"));
+        assert!(upload_paths[1].contains("type=file"));
+    }
+
+    #[test]
+    fn media_api_errors_do_not_leak_secret_or_token() {
+        let fixture = Fixture::start(|_, req| {
+            if req.path == "/v1.0/oauth2/accessToken" {
+                token_response("v1-secret-token")
+            } else if req.path == "/v1.0/robot/messageFiles/download" {
+                (
+                    401,
+                    json!({
+                        "code": "InvalidAuthentication",
+                        "message": "token v1-secret-token secret-xyz bad"
+                    })
+                    .to_string(),
+                )
+            } else if req.path.starts_with("/gettoken?") {
+                (
+                    200,
+                    json!({
+                        "errcode": 0,
+                        "errmsg": "ok",
+                        "access_token": "oapi-secret-token",
+                        "expires_in": 7200
+                    })
+                    .to_string(),
+                )
+            } else {
+                (
+                    200,
+                    json!({
+                        "errcode": 40014,
+                        "errmsg": "oapi-secret-token secret-xyz bad"
+                    })
+                    .to_string(),
+                )
+            }
+        });
+        let config = DingTalkConfig::new(
+            "app-key",
+            "secret-xyz",
+            "robot",
+            fixture.base.clone(),
+            fixture.base.clone(),
+        );
+        let api = DingTalkApi::new(config);
+        let err = api.download_media("code-1").unwrap_err();
+        assert!(err.contains("InvalidAuthentication"), "{err}");
+        assert!(!err.contains("secret-xyz"), "{err}");
+        assert!(!err.contains("v1-secret-token"), "{err}");
+        let err = api.upload_media("a.png", b"data").unwrap_err();
+        assert!(!err.contains("secret-xyz"), "{err}");
+        assert!(!err.contains("oapi-secret-token"), "{err}");
     }
 
     #[test]

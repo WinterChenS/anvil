@@ -4,4 +4,4 @@ pub mod api;
 pub mod protocol;
 pub mod stream;
 
-pub use api::DingTalkConfig;
+pub use api::{DingTalkApi, DingTalkConfig};

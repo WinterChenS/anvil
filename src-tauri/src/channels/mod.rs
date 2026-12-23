@@ -4,6 +4,7 @@ pub mod bridge;
 pub mod commands;
 pub mod dingtalk;
 pub mod engine;
+pub mod media;
 pub mod runtime;
 pub mod split;
 
