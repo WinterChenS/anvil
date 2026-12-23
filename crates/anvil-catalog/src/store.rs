@@ -2586,7 +2586,7 @@ mod tests {
         assert!(loaded.enabled);
         assert_eq!(loaded.allowed_staff_ids(), vec!["staff-1", "staff-2"]);
         assert_eq!(loaded.allowed_group_ids(), vec!["cid-1", "cid-2"]);
-        assert_eq!(loaded.permission(), "readonly");
+        assert_eq!(loaded.permission(), "inherit");
         assert_eq!(store.channels().expect("list").len(), 1);
 
         // Update keeps status fields and replaces only what was written.

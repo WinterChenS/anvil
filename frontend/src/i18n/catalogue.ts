@@ -4915,7 +4915,8 @@ const channelsZh = {
   'channels.notice.deleted': '已删除渠道「{name}」',
   'channels.notice.renamed': '已重命名会话',
   'channels.notice.failed': '操作失败：{message}',
-  'channels.permission.readonly': '只读（默认）',
+  'channels.permission.inherit': '跟随 Agent 权限',
+  'channels.permission.readonly': '只读',
   'channels.permission.full': '完全访问（允许写入、命令和生成产物）',
   'channels.permission.hint': '完全访问会让来自钉钉的消息写入文件、执行命令和生成产物，请确认这个渠道只接入可信人员。',
   'channels.fields.appKey.label': 'AppKey',
@@ -4929,7 +4930,7 @@ const channelsZh = {
   'channels.fields.allowedGroupIds.label': '允许的群 ConversationId（可选）',
   'channels.fields.allowedGroupIds.hint': '群 conversationId 白名单，逗号或换行分隔；留空 = 不使用群聊',
   'channels.fields.permission.label': '渠道权限',
-  'channels.fields.permission.hint': '默认只读；只有显式选择完全访问才允许写入、命令和生成产物',
+  'channels.fields.permission.hint': '默认跟随绑定的 Agent 权限；显式选择只读或完全访问会覆盖 Agent 设置',
 }
 
 const channelsEn: Record<keyof typeof channelsZh, string> = {
@@ -5000,7 +5001,8 @@ const channelsEn: Record<keyof typeof channelsZh, string> = {
   'channels.notice.deleted': 'Deleted {name}',
   'channels.notice.renamed': 'Chat renamed',
   'channels.notice.failed': 'Action failed: {message}',
-  'channels.permission.readonly': 'Read only (default)',
+  'channels.permission.inherit': 'Follow agent permission',
+  'channels.permission.readonly': 'Read only',
   'channels.permission.full': 'Full access (writes, commands and artifacts)',
   'channels.permission.hint': 'Full access lets messages from DingTalk write files, run commands and create artifacts. Only allow trusted senders on this channel.',
   'channels.fields.appKey.label': 'AppKey',
@@ -5014,7 +5016,7 @@ const channelsEn: Record<keyof typeof channelsZh, string> = {
   'channels.fields.allowedGroupIds.label': 'Allowed group ConversationIds (optional)',
   'channels.fields.allowedGroupIds.hint': 'Group conversationId allowlist, comma or newline separated; leave empty to disable group chat',
   'channels.fields.permission.label': 'Channel permission',
-  'channels.fields.permission.hint': 'Read-only by default; writes, commands and artifacts are allowed only when full access is explicitly selected',
+  'channels.fields.permission.hint': 'Follows the bound agent permission by default; explicitly choosing read-only or full access overrides the agent setting',
 }
 
 const zhCN = {

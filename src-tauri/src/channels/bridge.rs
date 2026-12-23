@@ -20,6 +20,27 @@ use crate::channels::media::{
 };
 use crate::session::{SendReport, SessionState};
 
+/// Resolve the permission a channel turn runs under.
+///
+/// Explicit channel overrides (`readonly` / `full`) always win. For `inherit`
+/// (the default, including empty/unknown values) use the bound agent's own
+/// permission; missing or unrecognised agent permissions fall back to the safe
+/// `readonly`.
+pub fn resolve_permission(channel_permission: &str, agent_permission: Option<&str>) -> String {
+    let channel = channel_permission.trim().to_ascii_lowercase();
+    if channel == "readonly" || channel == "full" {
+        return channel;
+    }
+    let agent = agent_permission
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match agent.as_str() {
+        "readonly" | "medium" | "high" | "full" => agent,
+        _ => "readonly".to_string(),
+    }
+}
+
 pub fn parse_peer_kind(kind: &str) -> PeerKind {
     if kind.trim() == "group" {
         PeerKind::Group
@@ -266,6 +287,25 @@ impl ChannelSessionBridge {
 }
 
 impl ChannelSessions for ChannelSessionBridge {
+    fn permission(&self, channel: &ChannelRecord) -> String {
+        let channel_permission = channel.permission();
+        if channel_permission == "readonly" || channel_permission == "full" {
+            return channel_permission.to_string();
+        }
+        let catalog = self.app.state::<CatalogState>();
+        let agent_permission = catalog
+            .with_service(|service| {
+                service
+                    .store()
+                    .agent(&channel.agent_id)
+                    .map_err(|error| error.to_wire())
+            })
+            .ok()
+            .flatten()
+            .map(|agent| agent.permission);
+        resolve_permission(channel_permission, agent_permission.as_deref())
+    }
+
     fn ensure_session(
         &self,
         channel: &ChannelRecord,
@@ -606,6 +646,22 @@ mod tests {
         let title = channel_title(&long_group);
         assert_eq!(title.chars().count(), 40);
         assert!(title.starts_with("钉钉群 · "));
+    }
+
+    #[test]
+    fn resolve_permission_inherits_agent_and_honors_explicit_override() {
+        assert_eq!(resolve_permission("inherit", Some("full")), "full");
+        assert_eq!(resolve_permission("inherit", Some("medium")), "medium");
+        assert_eq!(resolve_permission("inherit", Some("high")), "high");
+        assert_eq!(resolve_permission("", Some("full")), "full");
+        assert_eq!(resolve_permission("unknown", Some("medium")), "medium");
+        assert_eq!(resolve_permission("readonly", Some("full")), "readonly");
+        assert_eq!(resolve_permission("full", Some("readonly")), "full");
+        assert_eq!(resolve_permission("inherit", None), "readonly");
+        assert_eq!(resolve_permission("inherit", Some("")), "readonly");
+        assert_eq!(resolve_permission("inherit", Some("admin")), "readonly");
+        assert_eq!(resolve_permission("readonly", None), "readonly");
+        assert_eq!(resolve_permission("full", None), "full");
     }
 
     #[test]

@@ -873,7 +873,8 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `channels.notice.deleted` | 已删除渠道「{name}」 | Deleted {name} |
 | `channels.notice.renamed` | 已重命名会话 | Chat renamed |
 | `channels.notice.failed` | 操作失败：{message} | Action failed: {message} |
-| `channels.permission.readonly` | 只读（默认） | Read only (default) |
+| `channels.permission.inherit` | 跟随 Agent 权限 | Follow agent permission |
+| `channels.permission.readonly` | 只读 | Read only |
 | `channels.permission.full` | 完全访问（允许写入、命令和生成产物） | Full access (writes, commands and artifacts) |
 | `channels.permission.hint` | 完全访问会让来自钉钉的消息写入文件、执行命令和生成产物，请确认这个渠道只接入可信人员。 | Full access lets messages from DingTalk write files, run commands and create artifacts. Only allow trusted senders on this channel. |
 | `channels.fields.appKey.label` | AppKey | AppKey |
@@ -887,7 +888,7 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `channels.fields.allowedGroupIds.label` | 允许的群 ConversationId（可选） | Allowed group ConversationIds (optional) |
 | `channels.fields.allowedGroupIds.hint` | 群 conversationId 白名单，逗号或换行分隔；留空 = 不使用群聊 | Group conversationId allowlist, comma or newline separated; leave empty to disable group chat |
 | `channels.fields.permission.label` | 渠道权限 | Channel permission |
-| `channels.fields.permission.hint` | 默认只读；只有显式选择完全访问才允许写入、命令和生成产物 | Read-only by default; writes, commands and artifacts are allowed only when full access is explicitly selected |
+| `channels.fields.permission.hint` | 默认跟随绑定的 Agent 权限；显式选择只读或完全访问会覆盖 Agent 设置 | Follows the bound agent permission by default; explicitly choosing read-only or full access overrides the agent setting |
 | `schedules.form.output.im` | IM 渠道 | IM channel |
 | `schedules.form.channel` | 渠道 | Channel |
 | `schedules.form.channelPlaceholder` | 请选择已启用的渠道 | Select an enabled channel |

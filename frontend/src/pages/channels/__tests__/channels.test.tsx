@@ -25,13 +25,14 @@ function makeOverview(): ChannelOverview {
           {
             key: 'permission',
             label: '渠道权限',
-            hint: '默认只读',
+            hint: '默认跟随绑定的 Agent 权限',
             placeholder: '',
             kind: 'select',
             secret: false,
             required: false,
             options: [
-              { value: 'readonly', label: '只读（默认）' },
+              { value: 'inherit', label: '跟随 Agent 权限' },
+              { value: 'readonly', label: '只读' },
               { value: 'full', label: '完全访问（允许写入、命令和生成产物）' },
             ],
           },
@@ -56,7 +57,7 @@ function makeOverview(): ChannelOverview {
           robotCode: 'robot-code',
           allowedStaffIds: 'staff-1',
           allowedGroupIds: '',
-          permission: 'readonly',
+          permission: 'inherit',
         },
         secretsSet: ['appSecret'],
         peerCount: 1,
@@ -343,7 +344,14 @@ describe('channels page', () => {
     await user.type(within(dialog).getByTestId('channel-field-robotCode'), 'robot-code')
     await user.type(within(dialog).getByTestId('channel-field-allowedStaffIds'), 'staff-1, staff-2')
     await user.type(within(dialog).getByTestId('channel-field-allowedGroupIds'), 'cid-1')
-    await user.selectOptions(within(dialog).getByTestId('channel-field-permission'), 'full')
+    const permissionSelect = within(dialog).getByTestId('channel-field-permission')
+    expect(permissionSelect).toHaveValue('inherit')
+    expect(Array.from(permissionSelect.querySelectorAll('option')).map((option) => option.textContent)).toEqual([
+      '跟随 Agent 权限',
+      '只读',
+      '完全访问（允许写入、命令和生成产物）',
+    ])
+    await user.selectOptions(permissionSelect, 'full')
     expect(within(dialog).getByTestId('channel-permission-warning')).toHaveTextContent('完全访问')
     expect(within(dialog).getByTestId('channel-field-permission')).toHaveClass('is-danger')
     expect(within(dialog).getByTestId('channel-form-enabled')).toBeChecked()
@@ -385,7 +393,7 @@ describe('channels page', () => {
     expect(within(dialog).getByTestId('channel-form-agent')).toHaveValue('agent-1')
     expect(within(dialog).getByTestId('channel-field-appKey')).toHaveValue('ding-key')
     expect(within(dialog).getByTestId('channel-field-allowedStaffIds')).toHaveValue('staff-1')
-    expect(within(dialog).getByTestId('channel-field-permission')).toHaveValue('readonly')
+    expect(within(dialog).getByTestId('channel-field-permission')).toHaveValue('inherit')
     const secret = within(dialog).getByTestId('channel-field-appSecret')
     expect(secret).toHaveAttribute('type', 'password')
     expect(secret).toHaveValue('')
@@ -408,8 +416,40 @@ describe('channels page', () => {
             robotCode: 'robot-code',
             allowedStaffIds: 'staff-1',
             allowedGroupIds: '',
-            permission: 'readonly',
+            permission: 'inherit',
           }),
+        }),
+      })
+    })
+  })
+
+  it('defaults a new channel permission to inherit and saves that payload', async () => {
+    const user = userEvent.setup()
+    const host = installHost()
+    renderAt('/channels')
+    await screen.findAllByTestId('channel-card')
+
+    await user.click(screen.getByTestId('channels-add'))
+    const dialog = screen.getByRole('dialog', { name: '添加渠道' })
+    await user.type(within(dialog).getByTestId('channel-form-name'), '默认跟随')
+    await user.type(within(dialog).getByTestId('channel-field-appKey'), 'ding-app-key')
+    await user.type(within(dialog).getByTestId('channel-field-appSecret'), 'new-secret')
+    await user.type(within(dialog).getByTestId('channel-field-robotCode'), 'robot-code')
+    await user.type(within(dialog).getByTestId('channel-field-allowedStaffIds'), 'staff-1')
+    const permission = within(dialog).getByTestId('channel-field-permission')
+    expect(permission).toHaveValue('inherit')
+    expect(within(permission).getByRole('option', { name: '跟随 Agent 权限' })).toBeInTheDocument()
+    expect(within(permission).getByRole('option', { name: '只读' })).toBeInTheDocument()
+    expect(within(dialog).queryByTestId('channel-permission-warning')).toBeNull()
+    expect(within(dialog).getByText('默认跟随绑定的 Agent 权限；显式选择只读或完全访问会覆盖 Agent 设置')).toBeInTheDocument()
+
+    await user.click(within(dialog).getByTestId('channel-form-submit'))
+    await waitFor(() => {
+      expect(host.invoke).toHaveBeenCalledWith('channel_save', {
+        draft: expect.objectContaining({
+          kind: 'DINGTALK_BOT',
+          name: '默认跟随',
+          config: expect.objectContaining({ permission: 'inherit' }),
         }),
       })
     })

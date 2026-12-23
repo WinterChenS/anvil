@@ -38,6 +38,13 @@ pub trait ChannelEvents: Send + Sync {
 
 /// Session mapping and turn execution for one peer.
 pub trait ChannelSessions: Send + Sync {
+    /// Permission passed to every channel turn. Explicit channel overrides
+    /// (`readonly` / `full`) win; `inherit` resolves to the bound agent's own
+    /// permission in the production bridge.
+    fn permission(&self, channel: &ChannelRecord) -> String {
+        channel.permission().to_string()
+    }
+
     fn ensure_session(
         &self,
         channel: &ChannelRecord,
@@ -373,10 +380,11 @@ impl EngineInner {
             return;
         };
         let turn_result = {
+            let permission = self.sessions.permission(&self.channel);
             self.mark_active(&peer_key, &session_id);
             let turn = self
                 .sessions
-                .run_turn(&session_id, &text, &refs, self.channel.permission());
+                .run_turn(&session_id, &text, &refs, &permission);
             self.clear_active(&peer_key, &session_id);
             turn
         };
@@ -565,6 +573,7 @@ mod tests {
         run_calls: Mutex<Vec<(String, String, String)>>,
         run_contexts: Mutex<Vec<Vec<ContextRef>>>,
         steer_calls: Mutex<Vec<(String, String)>>,
+        permission: Mutex<Option<String>>,
     }
 
     impl FakeSessions {
@@ -617,6 +626,7 @@ mod tests {
                 run_calls: Mutex::new(Vec::new()),
                 run_contexts: Mutex::new(Vec::new()),
                 steer_calls: Mutex::new(Vec::new()),
+                permission: Mutex::new(None),
             })
         }
 
@@ -693,9 +703,21 @@ mod tests {
         fn run_count(&self) -> usize {
             self.run_calls.lock().unwrap().len()
         }
+
+        fn return_permission(&self, permission: &str) {
+            *self.permission.lock().unwrap() = Some(permission.to_string());
+        }
     }
 
     impl ChannelSessions for FakeSessions {
+        fn permission(&self, channel: &ChannelRecord) -> String {
+            self.permission
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| channel.permission().to_string())
+        }
+
         fn ensure_session(
             &self,
             channel: &ChannelRecord,
@@ -1517,5 +1539,52 @@ mod tests {
         let replies = collect_replies(&rx, 1);
         assert_eq!(replies[0].text, "echo hi");
         assert_eq!(sessions.run_count(), 1);
+    }
+
+    #[test]
+    fn inherit_channel_uses_the_permission_resolved_by_sessions() {
+        let events = Arc::new(FakeEvents::default());
+        let sessions = FakeSessions::new(|_sid, text, _context, _permission| {
+            Ok(text_reply(format!("echo {text}")))
+        });
+        sessions.return_permission("full");
+        let (replier, rx) = fake_replier();
+        let engine = engine_with(
+            channel("staff-1", "", "inherit"),
+            events,
+            sessions.clone(),
+            replier,
+        );
+        engine.dispatch_payload(&direct_payload("m1", "staff-1", "hi"));
+        let replies = collect_replies(&rx, 1);
+        assert_eq!(replies[0].text, "echo hi");
+        let run_calls = sessions.run_calls.lock().unwrap().clone();
+        assert_eq!(
+            run_calls,
+            vec![(
+                "session-staff-1".to_string(),
+                "hi".to_string(),
+                "full".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn explicit_channel_permission_is_passed_through_by_default() {
+        let events = Arc::new(FakeEvents::default());
+        let sessions = FakeSessions::new(|_sid, text, _context, _permission| {
+            Ok(text_reply(format!("echo {text}")))
+        });
+        let (replier, rx) = fake_replier();
+        let engine = engine_with(
+            channel("staff-1", "", "full"),
+            events,
+            sessions.clone(),
+            replier,
+        );
+        engine.dispatch_payload(&direct_payload("m1", "staff-1", "hi"));
+        let replies = collect_replies(&rx, 1);
+        assert_eq!(replies[0].text, "echo hi");
+        assert_eq!(sessions.run_calls.lock().unwrap()[0].2, "full");
     }
 }

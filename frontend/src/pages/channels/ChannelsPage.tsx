@@ -545,11 +545,13 @@ function ChannelFormDialog({
                   >
                     {field.options.map((option) => (
                       <option key={option.value} value={option.value}>
-                        {option.value === 'readonly'
-                          ? t('channels.permission.readonly')
-                          : option.value === 'full'
-                            ? t('channels.permission.full')
-                            : option.label}
+                        {option.value === 'inherit'
+                          ? t('channels.permission.inherit')
+                          : option.value === 'readonly'
+                            ? t('channels.permission.readonly')
+                            : option.value === 'full'
+                              ? t('channels.permission.full')
+                              : option.label}
                       </option>
                     ))}
                   </select>

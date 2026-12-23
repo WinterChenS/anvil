@@ -269,12 +269,14 @@ impl ChannelRecord {
         split_ids(&self.config_string("allowedGroupIds"))
     }
 
-    /// Effective channel permission: empty or unknown values fall back to the
-    /// safe default `readonly`.
+    /// Effective channel permission: `readonly` / `full` are explicit
+    /// overrides; empty, unknown or `inherit` follows the bound agent's own
+    /// permission.
     pub fn permission(&self) -> &str {
         match self.config_string("permission").as_str() {
+            "readonly" => "readonly",
             "full" => "full",
-            _ => "readonly",
+            _ => "inherit",
         }
     }
 }
@@ -305,8 +307,12 @@ fn split_ids(raw: &str) -> Vec<String> {
 
 const PERMISSION_OPTIONS: &[ChannelFieldOption] = &[
     ChannelFieldOption {
+        value: "inherit",
+        label: "跟随 Agent 权限",
+    },
+    ChannelFieldOption {
         value: "readonly",
-        label: "只读（默认）",
+        label: "只读",
     },
     ChannelFieldOption {
         value: "full",
@@ -352,7 +358,7 @@ const DINGTALK_BOT_FIELDS: &[ChannelField] = &[
     ChannelField::select(
         "permission",
         "渠道权限",
-        "默认只读；只有显式选择完全访问才允许写入、命令和生成产物",
+        "默认跟随绑定的 Agent 权限；显式只读或完全访问会覆盖 Agent 设置",
         PERMISSION_OPTIONS,
     ),
 ];
@@ -417,9 +423,22 @@ mod tests {
         let (public, secrets) = kind.public_config(&cfg);
         assert_eq!(public.get("appSecret").unwrap(), "");
         assert_eq!(secrets, vec!["appSecret".to_string()]);
+        let permission = kind
+            .fields
+            .iter()
+            .find(|f| f.key == "permission")
+            .expect("permission field");
+        assert_eq!(
+            permission
+                .options
+                .iter()
+                .map(|option| option.value)
+                .collect::<Vec<_>>(),
+            vec!["inherit", "readonly", "full"]
+        );
         assert_eq!(
             kind.normalize(&cfg, None).get("permission").unwrap(),
-            "readonly"
+            "inherit"
         );
     }
 
@@ -439,6 +458,13 @@ mod tests {
         assert_eq!(normalized.get("permission").unwrap(), "full");
         assert!(kind.validate(&cfg, Some(&saved)).is_ok());
 
+        cfg.insert("permission".into(), json!("inherit"));
+        assert!(kind.validate(&cfg, Some(&saved)).is_ok());
+        assert_eq!(
+            kind.normalize(&cfg, Some(&saved)).get("permission").unwrap(),
+            "inherit"
+        );
+
         cfg.insert("permission".into(), json!("admin"));
         assert!(kind.validate(&cfg, Some(&saved)).is_err());
 
@@ -456,7 +482,7 @@ mod tests {
         config.insert("allowedStaffIds".into(), json!("s1, s2\n\ns3"));
         config.insert("allowedGroupIds".into(), json!(" g1 ,"));
         config.insert("permission".into(), json!("weird"));
-        let row = ChannelRecord {
+        let mut row = ChannelRecord {
             id: "ch_1_0".into(),
             kind: KIND_DINGTALK_BOT.into(),
             name: "n".into(),
@@ -472,7 +498,13 @@ mod tests {
         assert_eq!(row.config_string("appKey"), "key");
         assert_eq!(row.allowed_staff_ids(), vec!["s1", "s2", "s3"]);
         assert_eq!(row.allowed_group_ids(), vec!["g1"]);
+        assert_eq!(row.permission(), "inherit");
+        row.config.insert("permission".into(), json!(""));
+        assert_eq!(row.permission(), "inherit");
+        row.config.insert("permission".into(), json!("readonly"));
         assert_eq!(row.permission(), "readonly");
+        row.config.insert("permission".into(), json!("full"));
+        assert_eq!(row.permission(), "full");
         assert!(descriptor("UNKNOWN").is_none());
     }
 }

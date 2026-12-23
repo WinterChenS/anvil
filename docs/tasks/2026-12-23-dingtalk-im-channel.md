@@ -19,6 +19,7 @@
 | 11 | [DINGTALK-IM-11] | 二期入站媒体与出站产物接入 | PASS | commit `f8252e9`；入站媒体/出站产物自动测试 |
 | 12 | [DINGTALK-IM-12] | 主动推送、loopback CLI 与 Agent 提示 | PASS | commit `f6ab3eb`；push/bridge/session/host_contract 及前端 channels 测试 |
 | 13 | [DINGTALK-IM-13] | 定时任务投递到钉钉渠道 | PASS | 自动实现与测试通过；真实钉钉/agent-desktop 验收 BLOCKED（见下）。schedule schema 补列、`output_target=im` 投递、bridge `channel`/`recipient` 解析、前端 IM 渠道/接收人选择与详情、i18n |
+| 16 | [DINGTALK-IM-16] | 渠道权限默认跟随绑定 Agent 权限 | PASS | 自动测试与隔离实例 agent-desktop 真机编辑通过；渠道新增 `inherit` 默认项，显式 `readonly`/`full` 保留覆盖 |
 
 ## Task 13 自动验证记录
 
@@ -36,3 +37,36 @@
 - 缺真实企业内部应用凭据：`AppKey` / `AppSecret` / `RobotCode` 及测试账号 `senderStaffId`（企业内部应用机器人、测试群）。因此一期 1–8 步真实钉钉收发、白名单拒绝、群聊、长文本拆分，以及二期 9（真实 `anvil-channel.mjs send`、定时任务到点后钉钉收到结果、入站媒体落盘、Agent 出站产物）均无法执行。
 - 前端 `agent-desktop` 真实桌面自测在 macOS 本机被系统权限阻塞：`permissions` 返回 `accessibility: denied`、`screen_recording: denied`；`status` 同样为 denied；`list-windows` 返回 host reply lost（`INTERNAL`）；`snapshot --app Anvil` 返回 `PERM_DENIED: Accessibility permission not granted`。未修改用户真实配置/登录，未启动或操作真实渠道，未使用外部浏览器。
 - 解除阻塞所需操作：在 System Settings > Privacy & Security 为运行 agent-desktop 的终端/宿主授予 Accessibility 与 Screen Recording 权限，并提供隔离的 Anvil 配置和真实钉钉测试应用凭据后，再按 Task 09 / Task 13 验收步骤在真实桌面验证 `/schedules` 的 IM 输出选择、`/channels` 推送测试及到点钉钉消息。
+
+
+## Task 16 记录（[DINGTALK-IM-16]）
+
+**问题**：用户在 Agent 设置里把默认 Agent「阿梅」权限设为 `full`（isolated catalog：`agents.permission=full`，工具含 `read/write/edit/bash/grep/find/ls/subagent`），但钉钉渠道里的机器人回答自己只有 `read/grep/find/ls` 四个只读工具。
+
+**根因**：
+
+- 渠道有独立的 `permission` 配置，创建渠道时 descriptor 选项第一项是 `readonly`，空值 normalize 也写成 `readonly`。
+- `ChannelEngine::handle_message` 把 `self.channel.permission()` 直接传给每轮 `SessionState::send(..., Some(permission), ...)`，覆盖了绑定 Agent 自身的 `permission` 设置；因此 Agent 页面看起来是 `full`，渠道运行时却默认按 `readonly` 收窄工具白名单。
+
+**修复**：
+
+- `crates/anvil-catalog/src/channel.rs`：`ChannelRecord::permission()` 将空/未知/`inherit` 归一为 `inherit`，保留显式 `readonly`/`full`；`permission` descriptor 选项顺序改为 `inherit`（跟随 Agent 权限）/`readonly`（只读）/`full`（完全访问），空值 normalize 为 `inherit`，validate 仅接受三者（空值由 normalize 补齐默认）。
+- `src-tauri/src/channels/engine.rs`：`ChannelSessions` 新增 `permission(&self, channel)`（默认返回 `channel.permission()`）；`handle_message` 改为通过 `self.sessions.permission(&self.channel)` 获取本轮权限后传给 `run_turn`，不再直接透传渠道配置。
+- `src-tauri/src/channels/bridge.rs`：`ChannelSessionBridge::permission` 对显式 `readonly`/`full` 直接返回；`inherit` 时从 `CatalogState` 的 agent 行读取 `agent.permission`（`readonly|medium|high|full`），缺失/空/未知/找不到 Agent 一律安全回退 `readonly`。新增纯函数 `resolve_permission(channel_permission, agent_permission)` 与单元测试。
+- 前端 `ChannelsPage.tsx` 与 i18n：`inherit` 显示「跟随 Agent 权限」，`readonly` 显示「只读」，`full` 保留「完全访问」与 danger 警告；hint 说明默认跟随绑定 Agent、显式只读/完全访问会覆盖 Agent。中英文 `catalogue.ts` 与 `CATALOGUE.md` 同步。
+- 测试：catalog 默认权限期望更新为 `inherit` 并覆盖显式 `readonly`/`full`；engine 新增 `inherit` 由 sessions 解析为 Agent 有效权限（fake 返回 `full`）与显式权限透传测试；bridge 新增 `resolve_permission` 继承/覆盖/回退测试；前端 channels 测试覆盖新建默认 `inherit`、编辑回显与保存 payload、选项文案与 full 警告。
+
+**自动验证**：
+
+- `CARGO_TARGET_DIR=/Volumes/work/anvil-target cargo test --locked -p anvil-catalog`（exit 0；macOS 本机需用环境变量覆盖 `.cargo/config.toml` 的 Windows `D:/anvil-target`，否则 cargo 的 `DYLD_FALLBACK_LIBRARY_PATH` 解析失败）
+- `CARGO_TARGET_DIR=/Volumes/work/anvil-target cargo test --locked -p anvil -- channels::engine channels::bridge channels::commands`（exit 0；30 passed）
+- `CARGO_TARGET_DIR=/Volumes/work/anvil-target cargo check --locked -p anvil`（exit 0）
+- `frontend`：`./node_modules/.bin/tsc -b`（exit 0）、`./node_modules/.bin/vitest run src/pages/channels/__tests__/channels.test.tsx src/i18n/__tests__/catalogue.test.ts`（exit 0；2 files / 22 tests passed）、`./node_modules/.bin/vite build`（exit 0）
+- 重建 debug 二进制：`CARGO_TARGET_DIR=/Volumes/work/anvil-target cargo build --locked -p anvil`（exit 0）
+
+**隔离实例真机验证**：
+
+- 实例根目录 `.tmp/anvil-dingtalk-e2e`，数据 `data/`、webview `webview/`、Pi stage 布局与 `ANVIL_INITIAL_URL=/channels` 保持不变；更新 `stage/target/debug/anvil` 后重启隔离实例，并恢复 `~/.anvil/bridge.json` / `browser.json` 为真实用户端口 53066（未打印 secret/ticket）。
+- 使用 `agent-desktop`（权限 granted）打开 `/channels`，编辑 `my-agent 钉钉机器人`，渠道权限从旧配置改为「跟随 Agent 权限」并保存；保存后渠道卡片状态保持「运行中」，重新打开编辑对话框确认权限值为「跟随 Agent 权限」（持久化成功）。
+- 截图：`.tmp/anvil-dingtalk-e2e/channel-inherit-permission.png`（编辑对话框显示跟随 Agent 权限）；辅助截图 `.tmp/anvil-dingtalk-e2e/channel-inherit-permission-running.png`。
+- 新实例：pid `71766`，窗口 `w-26201`（Anvil，1180x820，focused），状态 running。
