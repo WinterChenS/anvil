@@ -42,6 +42,8 @@ CREATE TABLE IF NOT EXISTS schedules (
     prompt               TEXT NOT NULL,
     permission           TEXT NOT NULL DEFAULT 'medium',
     output_target        TEXT NOT NULL DEFAULT '',
+    channel_id           TEXT NOT NULL DEFAULT '',
+    channel_peer_key     TEXT NOT NULL DEFAULT '',
     enabled              INTEGER NOT NULL DEFAULT 1,
     last_run_at          TEXT NOT NULL DEFAULT '',
     last_status          TEXT NOT NULL DEFAULT '',
@@ -75,6 +77,33 @@ CREATE INDEX IF NOT EXISTS schedule_occurrences_order
 /// every call.
 pub fn ensure_schema(connection: &Connection) -> Result<()> {
     connection.execute_batch(SCHEMA)?;
+    ensure_column(connection, "schedules", "channel_id", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(
+        connection,
+        "schedules",
+        "channel_peer_key",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    Ok(())
+}
+
+/// Add a column to an existing table when it is missing.
+fn ensure_column(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    declaration: &str,
+) -> Result<()> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let existing = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if existing.iter().any(|name| name == column) {
+        return Ok(());
+    }
+    connection.execute_batch(&format!(
+        "ALTER TABLE {table} ADD COLUMN {column} {declaration}"
+    ))?;
     Ok(())
 }
 
@@ -257,6 +286,10 @@ pub struct ScheduleRecord {
     pub prompt: String,
     pub permission: String,
     pub output_target: String,
+    #[serde(default)]
+    pub channel_id: String,
+    #[serde(default)]
+    pub channel_peer_key: String,
     pub enabled: bool,
     pub last_run_at: String,
     pub last_status: String,
@@ -303,6 +336,10 @@ pub struct ScheduleDraft {
     pub permission: String,
     #[serde(default)]
     pub output_target: String,
+    #[serde(default)]
+    pub channel_id: String,
+    #[serde(default)]
+    pub channel_peer_key: String,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
 }
@@ -358,8 +395,9 @@ pub struct ScheduleTrendPoint {
 // ---- reads ----------------------------------------------------------------
 
 const COLUMNS: &str = "id, name, cron, time_zone, utc_offset_minutes, agent_id, agent_name, \
-     runtime_id, model, prompt, permission, output_target, enabled, last_run_at, last_status, \
-     last_duration_ms, next_run_at, consecutive_failures, created_at, updated_at";
+     runtime_id, model, prompt, permission, output_target, channel_id, channel_peer_key, \
+     enabled, last_run_at, last_status, last_duration_ms, next_run_at, consecutive_failures, \
+     created_at, updated_at";
 
 fn read_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRecord> {
     Ok(ScheduleRecord {
@@ -375,14 +413,16 @@ fn read_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRecord> {
         prompt: row.get(9)?,
         permission: row.get(10)?,
         output_target: row.get(11)?,
-        enabled: row.get::<_, i64>(12)? != 0,
-        last_run_at: row.get(13)?,
-        last_status: row.get(14)?,
-        last_duration_ms: row.get::<_, i64>(15)?.max(0) as u64,
-        next_run_at: row.get(16)?,
-        consecutive_failures: row.get::<_, i64>(17)?.max(0) as u32,
-        created_at: row.get(18)?,
-        updated_at: row.get(19)?,
+        channel_id: row.get(12)?,
+        channel_peer_key: row.get(13)?,
+        enabled: row.get::<_, i64>(14)? != 0,
+        last_run_at: row.get(15)?,
+        last_status: row.get(16)?,
+        last_duration_ms: row.get::<_, i64>(17)?.max(0) as u64,
+        next_run_at: row.get(18)?,
+        consecutive_failures: row.get::<_, i64>(19)?.max(0) as u32,
+        created_at: row.get(20)?,
+        updated_at: row.get(21)?,
     })
 }
 
@@ -530,6 +570,13 @@ fn validate(draft: &ScheduleDraft) -> Result<Cron> {
             "schedule: unknown permission {permission:?}"
         )));
     }
+    if draft.output_target.trim().eq_ignore_ascii_case("im")
+        && (draft.channel_id.trim().is_empty() || draft.channel_peer_key.trim().is_empty())
+    {
+        return Err(Error::Rejected(
+            "output_target=im requires channel_id and channel_peer_key".into(),
+        ));
+    }
     Cron::parse(&draft.cron)
 }
 
@@ -578,9 +625,9 @@ pub fn save(
     connection.execute(
         "INSERT INTO schedules (
             id, name, cron, time_zone, utc_offset_minutes, agent_id, agent_name,
-            runtime_id, model, prompt, permission, output_target, enabled,
-            next_run_at, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)
+            runtime_id, model, prompt, permission, output_target, channel_id,
+            channel_peer_key, enabled, next_run_at, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17)
          ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             cron = excluded.cron,
@@ -593,6 +640,8 @@ pub fn save(
             prompt = excluded.prompt,
             permission = excluded.permission,
             output_target = excluded.output_target,
+            channel_id = excluded.channel_id,
+            channel_peer_key = excluded.channel_peer_key,
             enabled = excluded.enabled,
             next_run_at = excluded.next_run_at,
             updated_at = excluded.updated_at",
@@ -609,6 +658,8 @@ pub fn save(
             draft.prompt.trim(),
             permission,
             draft.output_target.trim(),
+            draft.channel_id.trim(),
+            draft.channel_peer_key.trim(),
             i64::from(enabled),
             next,
             now,
@@ -911,6 +962,8 @@ mod tests {
             prompt: "汇总今天的会议记录".into(),
             permission: "medium".into(),
             output_target: "library".into(),
+            channel_id: String::new(),
+            channel_peer_key: String::new(),
             enabled: true,
         }
     }
@@ -1047,6 +1100,127 @@ mod tests {
             last_workspace(&connection, &saved.id).expect("lookup").as_deref(),
             Some("D:/workspace/schedules/每日站会纪要")
         );
+    }
+
+    #[test]
+    fn im_target_roundtrips_channel_and_peer_fields() {
+        let connection = ledger();
+        let mut row = draft(None, "0 9 * * *");
+        row.output_target = "im".into();
+        row.channel_id = " ch-1 ".into();
+        row.channel_peer_key = " staff-1 ".into();
+        let saved = save(&connection, &row, &target()).expect("save im schedule");
+        assert_eq!(saved.output_target, "im");
+        assert_eq!(saved.channel_id, "ch-1");
+        assert_eq!(saved.channel_peer_key, "staff-1");
+        let listed = list(&connection).expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].channel_id, "ch-1");
+        assert_eq!(listed[0].channel_peer_key, "staff-1");
+        let view = view(&connection, 480).expect("view");
+        assert_eq!(view.schedules[0].channel_id, "ch-1");
+        assert_eq!(view.schedules[0].channel_peer_key, "staff-1");
+
+        let mut update = row.clone();
+        update.id = Some(saved.id.clone());
+        update.channel_id = "ch-2".into();
+        update.channel_peer_key = "cid-2".into();
+        let updated = save(&connection, &update, &target()).expect("update im schedule");
+        assert_eq!(updated.channel_id, "ch-2");
+        assert_eq!(updated.channel_peer_key, "cid-2");
+        let wire = serde_json::to_value(&updated).expect("wire");
+        assert_eq!(wire["channelId"], "ch-2");
+        assert_eq!(wire["channelPeerKey"], "cid-2");
+    }
+
+    #[test]
+    fn im_target_requires_channel_and_peer_while_other_targets_stay_unchanged() {
+        let connection = ledger();
+        for (index, target_name) in ["library", "inline", "mail"].into_iter().enumerate() {
+            let mut row = draft(None, "0 9 * * *");
+            row.name = format!("任务-{index}");
+            row.output_target = target_name.into();
+            assert!(
+                save(&connection, &row, &target()).is_ok(),
+                "non-im target {target_name} should not require channel fields"
+            );
+        }
+
+        let mut missing_channel = draft(None, "0 9 * * *");
+        missing_channel.output_target = "im".into();
+        missing_channel.channel_peer_key = "staff-1".into();
+        let error = save(&connection, &missing_channel, &target()).expect_err("missing channel");
+        assert_eq!(error.code(), "rejected");
+        assert!(error.to_string().contains("channel_id"), "{error}");
+
+        let mut missing_peer = draft(None, "0 9 * * *");
+        missing_peer.output_target = "im".into();
+        missing_peer.channel_id = "ch-1".into();
+        let error = save(&connection, &missing_peer, &target()).expect_err("missing peer");
+        assert_eq!(error.code(), "rejected");
+        assert!(error.to_string().contains("channel_peer_key"), "{error}");
+
+        let mut blank_peer = missing_peer.clone();
+        blank_peer.channel_peer_key = "   ".into();
+        let error = save(&connection, &blank_peer, &target()).expect_err("blank peer");
+        assert!(error.to_string().contains("channel_peer_key"), "{error}");
+
+        let mut uppercase = draft(None, "0 9 * * *");
+        uppercase.output_target = "IM".into();
+        uppercase.channel_id = "ch-1".into();
+        let error = save(&connection, &uppercase, &target()).expect_err("uppercase IM missing peer");
+        assert_eq!(error.code(), "rejected");
+    }
+
+    #[test]
+    fn old_ledger_is_migrated_with_channel_columns() {
+        let connection = Connection::open_in_memory().expect("open");
+        connection
+            .execute_batch(
+                "CREATE TABLE schedules (
+                    id                   TEXT PRIMARY KEY,
+                    name                 TEXT NOT NULL,
+                    cron                 TEXT NOT NULL,
+                    time_zone            TEXT NOT NULL DEFAULT '',
+                    utc_offset_minutes   INTEGER NOT NULL DEFAULT 0,
+                    agent_id             TEXT NOT NULL DEFAULT '',
+                    agent_name           TEXT NOT NULL DEFAULT '',
+                    runtime_id           TEXT NOT NULL DEFAULT '',
+                    model                TEXT NOT NULL DEFAULT '',
+                    prompt               TEXT NOT NULL,
+                    permission           TEXT NOT NULL DEFAULT 'medium',
+                    output_target        TEXT NOT NULL DEFAULT '',
+                    enabled              INTEGER NOT NULL DEFAULT 1,
+                    last_run_at          TEXT NOT NULL DEFAULT '',
+                    last_status          TEXT NOT NULL DEFAULT '',
+                    last_duration_ms     INTEGER NOT NULL DEFAULT 0,
+                    next_run_at          TEXT NOT NULL DEFAULT '',
+                    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                    created_at           TEXT NOT NULL,
+                    updated_at           TEXT NOT NULL
+                );
+                INSERT INTO schedules (id, name, cron, prompt, output_target, created_at, updated_at)
+                VALUES ('sch-old', '旧任务', '0 9 * * *', '旧指令', 'library',
+                        '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+            )
+            .expect("old schema");
+        ensure_schema(&connection).expect("migrate");
+        ensure_schema(&connection).expect("migrate is idempotent");
+        let rows = list(&connection).expect("list old rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "sch-old");
+        assert_eq!(rows[0].output_target, "library");
+        assert_eq!(rows[0].channel_id, "");
+        assert_eq!(rows[0].channel_peer_key, "");
+
+        let mut update = draft(Some("sch-old"), "0 9 * * *");
+        update.name = "旧任务".into();
+        update.output_target = "im".into();
+        update.channel_id = "ch-1".into();
+        update.channel_peer_key = "staff-1".into();
+        let updated = save(&connection, &update, &target()).expect("update migrated row");
+        assert_eq!(updated.channel_id, "ch-1");
+        assert_eq!(updated.channel_peer_key, "staff-1");
     }
 
     #[test]

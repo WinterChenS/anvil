@@ -888,3 +888,14 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `channels.fields.allowedGroupIds.hint` | 群 conversationId 白名单，逗号或换行分隔；留空 = 不使用群聊 | Group conversationId allowlist, comma or newline separated; leave empty to disable group chat |
 | `channels.fields.permission.label` | 渠道权限 | Channel permission |
 | `channels.fields.permission.hint` | 默认只读；只有显式选择完全访问才允许写入、命令和生成产物 | Read-only by default; writes, commands and artifacts are allowed only when full access is explicitly selected |
+| `schedules.form.output.im` | IM 渠道 | IM channel |
+| `schedules.form.channel` | 渠道 | Channel |
+| `schedules.form.channelPlaceholder` | 请选择已启用的渠道 | Select an enabled channel |
+| `schedules.form.noChannels` | 没有已启用的钉钉渠道 | No enabled DingTalk channels |
+| `schedules.form.recipient` | 接收人 | Recipient |
+| `schedules.form.recipientPlaceholder` | 请选择接收人 | Select a recipient |
+| `schedules.form.noPeers` | 该渠道还没有会话 | No chats in this channel yet |
+| `schedules.validation.channelRequired` | 请选择 IM 渠道 | Select an IM channel |
+| `schedules.validation.peerRequired` | 请选择接收人 | Select a recipient |
+| `schedules.detail.channel` | 渠道 | Channel |
+| `schedules.detail.recipient` | 接收人 | Recipient |

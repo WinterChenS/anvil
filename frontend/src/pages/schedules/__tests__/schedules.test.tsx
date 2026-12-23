@@ -20,7 +20,10 @@ beforeEach(() => {
   document.title = ''
 })
 
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
+})
 
 describe('schedules normal entry', () => {
   it('renders zero statistics, no tasks and disabled actions', () => {
@@ -144,6 +147,26 @@ describe('schedules sample entry', () => {
     await user.keyboard('{Escape}')
     await waitFor(() => expect(screen.queryByRole('dialog', { name: '新建定时任务' })).toBeNull())
     await waitFor(() => expect(document.activeElement).toBe(opener))
+  })
+
+  it('offers the IM output in the dialog without calling the host in sample mode', async () => {
+    const calls: string[] = []
+    ;(window as unknown as { __TAURI_INTERNALS__?: { invoke: (command: string) => Promise<unknown> } }).__TAURI_INTERNALS__ = {
+      invoke: async (command: string) => {
+        calls.push(command)
+        return null
+      },
+    }
+    const user = userEvent.setup()
+    renderAt('/?sample=schedules')
+    await user.click(screen.getByTestId('schedule-new'))
+    const dialog = screen.getByRole('dialog', { name: '新建定时任务' })
+    await user.selectOptions(within(dialog).getByLabelText('输出位置'), 'im')
+    await waitFor(() => expect(within(dialog).getByLabelText('渠道')).toBeInTheDocument())
+    expect(within(dialog).getByLabelText('接收人')).toBeInTheDocument()
+    expect(within(dialog).getByLabelText('渠道')).toHaveTextContent('没有已启用的钉钉渠道')
+    expect(calls).not.toContain('channels_overview')
+    expect(calls).not.toContain('channel_peers')
   })
 
   it('translates statistics, table headers and run labels', async () => {

@@ -77,14 +77,28 @@ const view: ScheduleView = {
   ],
 }
 
-function installHost(run: () => Promise<unknown> = async () => view) {
+function installHost(
+  run: () => Promise<unknown> = async () => view,
+  extras: {
+    channelsOverview?: unknown
+    peers?: Record<string, unknown[]>
+    catalog?: unknown
+  } = {},
+) {
   const calls: Array<{ command: string; args?: Record<string, unknown> }> = []
   const internals = {
     invoke: async (command: string, args?: Record<string, unknown>) => {
       calls.push({ command, args })
       if (command === 'schedule_overview') return run()
+      if (command === 'schedule_save') {
+        const draft = args?.draft as Record<string, unknown> | undefined
+        return { ...view.schedules[0], ...draft, id: 'sch-new' }
+      }
       if (command === 'schedule_toggle') return { ...view.schedules[0], enabled: false }
       if (command === 'schedule_delete') return null
+      if (command === 'channels_overview') return extras.channelsOverview ?? null
+      if (command === 'channel_peers') return extras.peers?.[String(args?.id ?? '')] ?? []
+      if (command === 'catalog_snapshot' || command === 'catalog_refresh' || command === 'catalog_sync_inventory') return extras.catalog ?? null
       if (command === 'session_list') return { sessions: [], total: 0 }
       if (command === 'session_projects') return []
       return null
@@ -93,6 +107,82 @@ function installHost(run: () => Promise<unknown> = async () => view) {
   ;(window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__ =
     internals as unknown as TauriInternals
   return calls
+}
+
+const channelOverview = {
+  types: [],
+  channels: [
+    {
+      id: 'ch_1',
+      kind: 'DINGTALK_BOT',
+      kindName: '钉钉机器人',
+      name: '值班渠道',
+      agentId: 'agent-1',
+      agentName: '文档助手',
+      enabled: true,
+      status: 'running',
+      lastError: null,
+      lastConnectedAt: '2026-12-23T10:00:00Z',
+      config: {},
+      secretsSet: ['appSecret'],
+      peerCount: 1,
+      createdAt: '2026-12-20T09:00:00Z',
+      updatedAt: '2026-12-23T10:00:00Z',
+    },
+    {
+      id: 'ch_2',
+      kind: 'DINGTALK_BOT',
+      kindName: '钉钉机器人',
+      name: '停用渠道',
+      agentId: 'agent-2',
+      agentName: '文档助手',
+      enabled: false,
+      status: 'stopped',
+      lastError: null,
+      lastConnectedAt: null,
+      config: {},
+      secretsSet: ['appSecret'],
+      peerCount: 0,
+      createdAt: '2026-12-20T09:00:00Z',
+      updatedAt: '2026-12-23T10:00:00Z',
+    },
+  ],
+  agents: [],
+}
+
+const channelPeers = {
+  ch_1: [
+    {
+      peerKey: 'staff-1',
+      peerKind: 'direct',
+      peerName: '张三',
+      sessionId: 'sess-1',
+      lastActiveAt: '2026-12-23T10:05:00Z',
+    },
+  ],
+}
+
+const catalogSnapshot = {
+  runtimes: [],
+  models: [],
+  agents: [
+    {
+      id: 'agent-1',
+      slug: 'agent-1',
+      name: '文档助手',
+      runtimeId: 'pi',
+      modelId: 'claude-haiku-4.5',
+      isDefault: true,
+      enabled: true,
+    },
+  ],
+  skills: [],
+  tools: [],
+  mcp: [],
+  syncs: [],
+  adapterFailures: [],
+  scannedAt: null,
+  scanning: false,
 }
 
 function renderSchedules() {
@@ -252,6 +342,93 @@ describe('live schedule rows', () => {  it('keeps a long task name in its own co
     expect(await screen.findByText('正在读取运行记录…')).toBeInTheDocument()
     finish(view)
     await waitFor(() => expect(screen.getAllByTestId('schedule-row')).toHaveLength(1))
+  })
+})
+
+describe('IM schedule targets', () => {
+  it('creates an IM schedule with the selected enabled channel and peer', async () => {
+    const user = userEvent.setup()
+    const calls = installHost(async () => emptyView, {
+      channelsOverview: channelOverview,
+      peers: channelPeers,
+      catalog: catalogSnapshot,
+    })
+    renderSchedules()
+    await waitFor(() => expect(screen.getByTestId('schedule-empty')).toBeInTheDocument())
+    await waitFor(() => expect(calls.some((call) => call.command === 'catalog_snapshot')).toBe(true))
+    await user.click(screen.getByTestId('schedule-new'))
+    const dialog = await screen.findByRole('dialog', { name: '新建定时任务' })
+    await waitFor(() => expect(within(dialog).getByLabelText('执行 Bot')).toHaveValue('agent-1'))
+    await user.type(within(dialog).getByLabelText('任务名称'), '钉钉汇报')
+    await user.type(within(dialog).getByLabelText('执行指令'), '汇总今天')
+    await user.selectOptions(within(dialog).getByLabelText('输出位置'), 'im')
+    const channelSelect = within(dialog).getByLabelText('渠道')
+    await waitFor(() =>
+      expect(within(channelSelect).getByRole('option', { name: '值班渠道' })).toBeInTheDocument(),
+    )
+    expect(within(channelSelect).queryByRole('option', { name: '停用渠道' })).toBeNull()
+
+    await user.click(within(dialog).getByRole('button', { name: '创建任务' }))
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('请选择 IM 渠道')
+
+    await user.selectOptions(channelSelect, 'ch_1')
+    const peerSelect = within(dialog).getByLabelText('接收人')
+    await waitFor(() =>
+      expect(within(peerSelect).getByRole('option', { name: '张三' })).toBeInTheDocument(),
+    )
+    await user.click(within(dialog).getByRole('button', { name: '创建任务' }))
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('请选择接收人')
+
+    await user.selectOptions(peerSelect, 'staff-1')
+    await user.click(within(dialog).getByRole('button', { name: '创建任务' }))
+    await waitFor(() => expect(calls.some((call) => call.command === 'schedule_save')).toBe(true))
+    const save = calls.find((call) => call.command === 'schedule_save')
+    expect(save?.args?.draft).toMatchObject({
+      name: '钉钉汇报',
+      agentId: 'agent-1',
+      outputTarget: 'im',
+      channelId: 'ch_1',
+      channelPeerKey: 'staff-1',
+    })
+    expect(calls.some((call) => call.command === 'channels_overview')).toBe(true)
+    expect(
+      calls.some((call) => call.command === 'channel_peers' && call.args?.id === 'ch_1'),
+    ).toBe(true)
+  })
+
+  it('shows the IM channel and peer names in the schedule detail', async () => {
+    const imView: ScheduleView = {
+      ...emptyView,
+      schedules: [
+        {
+          ...view.schedules[0],
+          outputTarget: 'im',
+          channelId: 'ch_1',
+          channelPeerKey: 'staff-1',
+        },
+      ],
+      stats: {
+        ...emptyView.stats,
+        total: 1,
+        enabled: 1,
+        nextRunAt: '2026-11-24T01:00:00Z',
+      },
+    }
+    const calls = installHost(async () => imView, {
+      channelsOverview: channelOverview,
+      peers: channelPeers,
+    })
+    renderSchedules()
+    await waitFor(() => expect(screen.getAllByTestId('schedule-row')).toHaveLength(1))
+    const detail = screen.getByTestId('schedule-detail')
+    await waitFor(() => expect(within(detail).getByTestId('schedule-im-channel')).toHaveTextContent('值班渠道'))
+    expect(within(detail).getByTestId('schedule-im-peer')).toHaveTextContent('张三')
+    expect(within(detail).getByTestId('schedule-im-channel')).toHaveTextContent('渠道')
+    expect(within(detail).getByTestId('schedule-im-peer')).toHaveTextContent('接收人')
+    expect(calls.some((call) => call.command === 'channels_overview')).toBe(true)
+    expect(
+      calls.some((call) => call.command === 'channel_peers' && call.args?.id === 'ch_1'),
+    ).toBe(true)
   })
 })
 

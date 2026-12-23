@@ -19,6 +19,8 @@ export interface ScheduleRecord {
   prompt: string
   permission: string
   outputTarget: string
+  channelId?: string
+  channelPeerKey?: string
   enabled: boolean
   lastRunAt: string
   lastStatus: string
@@ -76,6 +78,8 @@ export interface ScheduleDraft {
   prompt: string
   permission: string
   outputTarget: string
+  channelId?: string
+  channelPeerKey?: string
   enabled: boolean
 }
 

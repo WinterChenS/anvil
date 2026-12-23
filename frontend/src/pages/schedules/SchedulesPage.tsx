@@ -5,6 +5,7 @@ import type { MessageKey } from '../../i18n/catalogue'
 import Icon from '../../shell/Icon'
 import { useCatalog } from '../../catalog/useCatalog'
 import { listenHost } from '../../host/tauri'
+import { loadChannelPeers, loadChannels } from '../channels/client'
 import NewScheduleDialog from './NewScheduleDialog'
 import { sampleScheduleStats, sampleSchedules, sampleTrend, useSchedulesSample, type RunLabel, type ScheduleState } from './sampleData'
 import {
@@ -32,6 +33,11 @@ const OUTPUT_KEYS: Record<string, MessageKey> = {
   library: 'schedules.form.output.library',
   inline: 'schedules.form.output.inline',
   mail: 'schedules.form.output.mail',
+  im: 'schedules.form.output.im',
+}
+
+function isImOutput(value: string | undefined): boolean {
+  return (value ?? '').trim().toLowerCase() === 'im'
 }
 
 const PERMISSION_KEYS: Record<string, MessageKey> = {
@@ -127,6 +133,7 @@ export default function SchedulesPage() {
   const [loading, setLoading] = useState(false)
   const [failure, setFailure] = useState('')
   const [busy, setBusy] = useState('')
+  const [imTargetNames, setImTargetNames] = useState<Record<string, { channel: string; peer: string }>>({})
   const trigger = useRef<HTMLElement | null>(null)
 
   const reload = useCallback(async () => {
@@ -157,6 +164,54 @@ export default function SchedulesPage() {
       .catch(() => {})
     return () => dispose?.()
   }, [host, reload, sample])
+
+  useEffect(() => {
+    if (sample || !host || !view) {
+      setImTargetNames({})
+      return
+    }
+    const rows = view.schedules.filter((row) => isImOutput(row.outputTarget) && row.channelId)
+    if (rows.length === 0) {
+      setImTargetNames({})
+      return
+    }
+    let cancelled = false
+    const load = async () => {
+      const names: Record<string, { channel: string; peer: string }> = {}
+      try {
+        const overview = await loadChannels()
+        const channels = Array.isArray(overview?.channels) ? overview.channels : []
+        for (const row of rows) {
+          const channelId = row.channelId ?? ''
+          const peerKey = row.channelPeerKey ?? ''
+          const channelName = channels.find((channel) => channel.id === channelId)?.name || channelId
+          let peerName = peerKey
+          if (channelId) {
+            try {
+              const peers = await loadChannelPeers(channelId)
+              const list = Array.isArray(peers) ? peers : []
+              peerName = list.find((peer) => peer.peerKey === peerKey)?.peerName || peerKey
+            } catch {
+              // Fall back to the stored peer key when peers cannot be read.
+            }
+          }
+          names[row.id] = { channel: channelName, peer: peerName }
+        }
+      } catch {
+        for (const row of rows) {
+          names[row.id] = {
+            channel: row.channelId ?? '',
+            peer: row.channelPeerKey ?? '',
+          }
+        }
+      }
+      if (!cancelled) setImTargetNames(names)
+    }
+    void load()
+    return () => {
+      cancelled = true
+    }
+  }, [host, sample, view])
 
   // Sample rows and live rows become one shape here, so the table, filters and
   // detail panel have a single code path.
@@ -649,6 +704,16 @@ export default function SchedulesPage() {
                             : current.output
                           : t('schedules.detail.outputInline')}
                       </span>
+                      {current.record && isImOutput(current.output) ? (
+                        <>
+                          <span className="sc-tag" data-testid="schedule-im-channel">
+                            {t('schedules.detail.channel')}: {imTargetNames[current.record.id]?.channel || current.record.channelId || '—'}
+                          </span>
+                          <span className="sc-tag" data-testid="schedule-im-peer">
+                            {t('schedules.detail.recipient')}: {imTargetNames[current.record.id]?.peer || current.record.channelPeerKey || '—'}
+                          </span>
+                        </>
+                      ) : null}
                       {current.record ? null : <span className="sc-tag">{t('schedules.detail.mailNotify')}</span>}
                     </div>
                   </div>

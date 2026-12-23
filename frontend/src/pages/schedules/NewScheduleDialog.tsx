@@ -3,6 +3,12 @@ import { useI18n } from '../../i18n/LanguageProvider'
 import type { MessageKey } from '../../i18n/catalogue'
 import Icon from '../../shell/Icon'
 import {
+  loadChannelPeers,
+  loadChannels,
+  type ChannelPeer,
+  type ChannelRecord,
+} from '../channels/client'
+import {
   localTimeZone,
   saveSchedule,
   utcOffsetMinutes,
@@ -18,11 +24,12 @@ const PERMISSION_KEYS: Record<(typeof PERMISSIONS)[number], MessageKey> = {
   full: 'schedules.form.permission.full',
   readonly: 'schedules.form.permission.readonly',
 }
-const OUTPUTS = ['library', 'inline', 'mail'] as const
+const OUTPUTS = ['library', 'inline', 'mail', 'im'] as const
 const OUTPUT_KEYS: Record<(typeof OUTPUTS)[number], MessageKey> = {
   library: 'schedules.form.output.library',
   inline: 'schedules.form.output.inline',
   mail: 'schedules.form.output.mail',
+  im: 'schedules.form.output.im',
 }
 
 export interface ScheduleAgentChoice {
@@ -59,6 +66,10 @@ export default function NewScheduleDialog({
   const [prompt, setPrompt] = useState('')
   const [permission, setPermission] = useState<(typeof PERMISSIONS)[number]>('medium')
   const [output, setOutput] = useState<(typeof OUTPUTS)[number]>('library')
+  const [channels, setChannels] = useState<ChannelRecord[]>([])
+  const [channelId, setChannelId] = useState('')
+  const [peers, setPeers] = useState<ChannelPeer[]>([])
+  const [channelPeerKey, setChannelPeerKey] = useState('')
   const [notify, setNotify] = useState(true)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
@@ -80,6 +91,10 @@ export default function NewScheduleDialog({
         ? (initial?.outputTarget as (typeof OUTPUTS)[number])
         : 'library',
     )
+    setChannels([])
+    setChannelId(initial?.outputTarget?.toLowerCase() === 'im' ? initial?.channelId ?? '' : '')
+    setPeers([])
+    setChannelPeerKey(initial?.outputTarget?.toLowerCase() === 'im' ? initial?.channelPeerKey ?? '' : '')
     setNotify(true)
     setError('')
     setSaving(false)
@@ -122,6 +137,56 @@ export default function NewScheduleDialog({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [open, onClose])
 
+  useEffect(() => {
+    if (!open || sample || output !== 'im') {
+      setChannels([])
+      return
+    }
+    let cancelled = false
+    void loadChannels()
+      .then((overview) => {
+        if (cancelled) return
+        const enabled = Array.isArray(overview?.channels)
+          ? overview.channels.filter((channel) => channel.enabled)
+          : []
+        setChannels(enabled)
+        setChannelId((current) =>
+          current && enabled.some((channel) => channel.id === current) ? current : '',
+        )
+      })
+      .catch(() => {
+        if (cancelled) return
+        setChannels([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [open, output, sample])
+
+  useEffect(() => {
+    if (!open || sample || output !== 'im' || !channelId) {
+      setPeers([])
+      return
+    }
+    let cancelled = false
+    void loadChannelPeers(channelId)
+      .then((rows) => {
+        if (cancelled) return
+        const list = Array.isArray(rows) ? rows : []
+        setPeers(list)
+        setChannelPeerKey((current) =>
+          current && list.some((peer) => peer.peerKey === current) ? current : '',
+        )
+      })
+      .catch(() => {
+        if (cancelled) return
+        setPeers([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [channelId, open, output, sample])
+
   if (!open) return null
 
   const submit = async () => {
@@ -136,6 +201,16 @@ export default function NewScheduleDialog({
     if (!sample && !agentId) {
       setError(t('schedules.validation.agentRequired'))
       return
+    }
+    if (!sample && output === 'im') {
+      if (!channelId) {
+        setError(t('schedules.validation.channelRequired'))
+        return
+      }
+      if (!channelPeerKey) {
+        setError(t('schedules.validation.peerRequired'))
+        return
+      }
     }
     if (sample) {
       setError('')
@@ -155,6 +230,8 @@ export default function NewScheduleDialog({
         prompt: prompt.trim() || name.trim(),
         permission,
         outputTarget: output,
+        channelId: output === 'im' ? channelId : '',
+        channelPeerKey: output === 'im' ? channelPeerKey : '',
         enabled: initial ? initial.enabled : true,
       })
       setError('')
@@ -232,6 +309,52 @@ export default function NewScheduleDialog({
               </select>
             </label>
           </div>
+          {output === 'im' ? (
+            <div className="sc-form-grid">
+              <label className="sc-field">
+                <span>{t('schedules.form.channel')}</span>
+                <select
+                  value={channelId}
+                  onChange={(event) => {
+                    setChannelId(event.target.value)
+                    setChannelPeerKey('')
+                    setError('')
+                  }}
+                >
+                  <option value="">
+                    {channels.length > 0
+                      ? t('schedules.form.channelPlaceholder')
+                      : t('schedules.form.noChannels')}
+                  </option>
+                  {channels.map((channel) => (
+                    <option key={channel.id} value={channel.id}>{channel.name}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="sc-field">
+                <span>{t('schedules.form.recipient')}</span>
+                <select
+                  value={channelPeerKey}
+                  disabled={!channelId}
+                  onChange={(event) => {
+                    setChannelPeerKey(event.target.value)
+                    setError('')
+                  }}
+                >
+                  <option value="">
+                    {peers.length > 0
+                      ? t('schedules.form.recipientPlaceholder')
+                      : t('schedules.form.noPeers')}
+                  </option>
+                  {peers.map((peer) => (
+                    <option key={peer.peerKey} value={peer.peerKey}>
+                      {peer.peerName || peer.peerKey}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          ) : null}
           <label className="sc-check">
             <input type="checkbox" checked={notify} onChange={(event) => setNotify(event.target.checked)} />
             <span>
