@@ -27,6 +27,7 @@
 
 pub mod assets;
 pub mod catalog;
+pub mod channels;
 pub mod commands;
 pub mod browser;
 pub mod bridge;
