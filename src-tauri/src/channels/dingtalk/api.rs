@@ -2,16 +2,16 @@
 //! robot message sending.
 
 use std::io::Read;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anvil_catalog::channel::ChannelRecord;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::channels::dingtalk::protocol::PeerKind;
-use crate::channels::media::{is_image_name, safe_upload_name, MAX_MEDIA_BYTES};
-use crate::channels::split::{split_text, DEFAULT_MAX_CHARS};
+use crate::channels::media::{MAX_MEDIA_BYTES, is_image_name, safe_upload_name};
+use crate::channels::split::{DEFAULT_MAX_CHARS, split_text};
 
 /// DingTalk OpenAPI base URL.
 pub const DEFAULT_API_BASE: &str = "https://api.dingtalk.com";
@@ -259,9 +259,13 @@ pub fn send_request_body(
 }
 
 /// DingTalk HTTP API client with in-process v1 and OAPI accessToken caches.
+///
+/// Every request builds a fresh `ureq::Agent` instead of reusing a pooled
+/// connection: this client lives for the whole channel session, and a pooled
+/// connection that sat idle can be reset by the peer (`Connection reset by
+/// peer`, os error 54) right when a reply or token refresh is needed.
 pub struct DingTalkApi {
     config: DingTalkConfig,
-    agent: ureq::Agent,
     token: Mutex<Option<CachedToken>>,
     oapi_token: Mutex<Option<CachedToken>>,
 }
@@ -270,27 +274,28 @@ static MEDIA_BOUNDARY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 impl DingTalkApi {
     pub fn new(config: DingTalkConfig) -> Self {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(20))
-            .build();
         Self {
             config,
-            agent,
             token: Mutex::new(None),
             oapi_token: Mutex::new(None),
         }
     }
 
-    fn post_json(
+    fn fresh_agent() -> ureq::Agent {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(20))
+            .build()
+    }
+
+    fn post_json_once(
         &self,
         path: &str,
         body: &Value,
         token: Option<&str>,
     ) -> Result<Value, RequestError> {
         let url = format!("{}{}", self.config.api_base.trim_end_matches('/'), path);
-        let mut request = self
-            .agent
+        let mut request = Self::fresh_agent()
             .post(&url)
             .set("Content-Type", "application/json");
         if let Some(token) = token {
@@ -324,6 +329,33 @@ impl DingTalkApi {
         })
     }
 
+    /// Execute a JSON POST without a second attempt. Used for message sends:
+    /// a transport failure after the request was written could otherwise
+    /// duplicate a message on the recipient side.
+    fn post_json(
+        &self,
+        path: &str,
+        body: &Value,
+        token: Option<&str>,
+    ) -> Result<Value, RequestError> {
+        self.post_json_once(path, body, token)
+    }
+
+    /// Execute a JSON POST that is safe to retry after a transport failure
+    /// (token fetch and Stream registration). Only a transport-level error
+    /// (no HTTP status) gets one retry; HTTP error responses are returned as-is.
+    fn post_json_transport_retry(
+        &self,
+        path: &str,
+        body: &Value,
+        token: Option<&str>,
+    ) -> Result<Value, RequestError> {
+        match self.post_json_once(path, body, token) {
+            Err(error) if error.status.is_none() => self.post_json_once(path, body, token),
+            result => result,
+        }
+    }
+
     fn store_token(&self, token: String, expire_in: u64) {
         let ttl = expire_in.saturating_sub(120);
         let mut guard = self.token.lock().unwrap_or_else(|error| error.into_inner());
@@ -340,7 +372,7 @@ impl DingTalkApi {
     fn fetch_access_token(&self) -> Result<String, String> {
         let body = access_token_body(&self.config.app_key, &self.config.app_secret);
         let value = self
-            .post_json("/v1.0/oauth2/accessToken", &body, None)
+            .post_json_transport_retry("/v1.0/oauth2/accessToken", &body, None)
             .map_err(|error| error.render(&self.config, &[]))?;
         let token = value
             .get("accessToken")
@@ -388,7 +420,7 @@ impl DingTalkApi {
     pub fn register_stream(&self) -> Result<StreamEndpoint, String> {
         let body = stream_open_body(&self.config);
         let value = self
-            .post_json("/v1.0/gateway/connections/open", &body, None)
+            .post_json_transport_retry("/v1.0/gateway/connections/open", &body, None)
             .map_err(|error| error.render(&self.config, &[]))?;
         let url = value
             .get("endpoint")
@@ -468,21 +500,26 @@ impl DingTalkApi {
 
     fn fetch_oapi_token(&self) -> Result<String, String> {
         let url = format!("{}/gettoken", self.config.oapi_base.trim_end_matches('/'));
-        let response = match self
-            .agent
-            .get(&url)
-            .query("appkey", &self.config.app_key)
-            .query("appsecret", &self.config.app_secret)
-            .call()
-        {
-            Ok(response) => response,
-            Err(ureq::Error::Status(status, response)) => {
-                let raw = response.into_string().unwrap_or_default();
-                return Err(parse_request_error(status, raw).render(&self.config, &[]));
-            }
-            Err(ureq::Error::Transport(error)) => {
-                let text = format!("请求钉钉 oapi token 失败：{error}");
-                return Err(redact_sensitive(&text, &self.config, &[&url]));
+        let mut transport_retried = false;
+        let response = loop {
+            match Self::fresh_agent()
+                .get(&url)
+                .query("appkey", &self.config.app_key)
+                .query("appsecret", &self.config.app_secret)
+                .call()
+            {
+                Ok(response) => break response,
+                Err(ureq::Error::Status(status, response)) => {
+                    let raw = response.into_string().unwrap_or_default();
+                    return Err(parse_request_error(status, raw).render(&self.config, &[]));
+                }
+                Err(ureq::Error::Transport(_error)) if !transport_retried => {
+                    transport_retried = true;
+                }
+                Err(ureq::Error::Transport(error)) => {
+                    let text = format!("请求钉钉 oapi token 失败：{error}");
+                    return Err(redact_sensitive(&text, &self.config, &[&url]));
+                }
             }
         };
         let status = response.status();
@@ -547,8 +584,7 @@ impl DingTalkApi {
             self.config.oapi_base.trim_end_matches('/'),
             path_and_query
         );
-        let response = match self
-            .agent
+        let response = match Self::fresh_agent()
             .post(&url)
             .set("Content-Type", content_type)
             .send_bytes(body)
@@ -622,7 +658,7 @@ impl DingTalkApi {
             .ok_or_else(|| "钉钉媒体下载响应缺少 downloadUrl".to_string())?
             .to_string();
         let token = self.access_token()?;
-        let response = match self.agent.get(&url).call() {
+        let response = match Self::fresh_agent().get(&url).call() {
             Ok(response) => response,
             Err(ureq::Error::Status(status, response)) => {
                 let raw = response.into_string().unwrap_or_default();
@@ -816,9 +852,9 @@ mod tests {
     use super::*;
     use crate::channels::media::MAX_MEDIA_BYTES;
     use anvil_catalog::channel::ChannelRecord;
-    use serde_json::{json, Map, Value};
+    use serde_json::{Map, Value, json};
     use std::io::{Read, Write};
-    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
@@ -960,6 +996,79 @@ mod tests {
     }
 
     impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = TcpStream::connect(self.addr);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    struct ScriptedFixture {
+        base: String,
+        requests: Arc<Mutex<Vec<Recorded>>>,
+        stop: Arc<AtomicBool>,
+        addr: SocketAddr,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl ScriptedFixture {
+        fn start<F>(handler: F) -> Self
+        where
+            F: Fn(usize, &mut TcpStream, &Recorded) + Send + 'static,
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let recorded = requests.clone();
+            let stop_thread = stop.clone();
+            let handle = thread::spawn(move || {
+                let mut index = 0usize;
+                while !stop_thread.load(Ordering::Relaxed) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    if stop_thread.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let Some(request) = read_request(&mut stream) else {
+                        continue;
+                    };
+                    recorded.lock().unwrap().push(request.clone());
+                    handler(index, &mut stream, &request);
+                    index += 1;
+                }
+            });
+            Self {
+                base: format!("http://{addr}"),
+                requests,
+                stop,
+                addr,
+                handle: Some(handle),
+            }
+        }
+
+        fn requests(&self) -> Vec<Recorded> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        fn write_reply(stream: &mut TcpStream, status: u16, body: &str, keep_alive: bool) {
+            let connection = if keep_alive { "keep-alive" } else { "close" };
+            let response = format!(
+                "HTTP/1.1 {status} TEST\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    }
+
+    impl Drop for ScriptedFixture {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Relaxed);
             let _ = TcpStream::connect(self.addr);
@@ -1689,5 +1798,114 @@ mod tests {
         let api = DingTalkApi::new(config);
         let err = api.register_stream().unwrap_err();
         assert!(err.contains("ticket"), "{err}");
+    }
+
+    #[test]
+    fn access_token_retries_once_after_connection_reset() {
+        let fixture = ScriptedFixture::start(|index, stream, _request| {
+            if index == 0 {
+                // Simulate a peer resetting the connection before any response.
+                let _ = stream.shutdown(Shutdown::Both);
+                return;
+            }
+            let (status, body) = token_response("tok-after-reset");
+            ScriptedFixture::write_reply(stream, status, &body, false);
+        });
+        let config = DingTalkConfig::new(
+            "app-key",
+            "secret-xyz",
+            "robot",
+            fixture.base.clone(),
+            fixture.base.clone(),
+        );
+        let api = DingTalkApi::new(config);
+        assert_eq!(api.access_token().unwrap(), "tok-after-reset");
+
+        let requests = fixture.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.path == "/v1.0/oauth2/accessToken")
+        );
+    }
+
+    #[test]
+    fn send_uses_fresh_connection_instead_of_stale_keep_alive_connection() {
+        let fixture = ScriptedFixture::start(|index, stream, _request| {
+            if index == 0 {
+                let (status, body) = token_response("tok-keepalive");
+                ScriptedFixture::write_reply(stream, status, &body, true);
+                // Keep the first connection idle, then reset it like a stale
+                // pooled connection after the peer has gone away.
+                thread::sleep(Duration::from_millis(150));
+                let _ = stream.shutdown(Shutdown::Both);
+            } else {
+                ScriptedFixture::write_reply(
+                    stream,
+                    200,
+                    &json!({"processQueryKey": "ok"}).to_string(),
+                    false,
+                );
+            }
+        });
+        let config = DingTalkConfig::new(
+            "app-key",
+            "secret-xyz",
+            "robot",
+            fixture.base.clone(),
+            fixture.base.clone(),
+        );
+        let api = DingTalkApi::new(config);
+        api.send_text(PeerKind::Direct, "staff-1", "hello").unwrap();
+
+        let requests = fixture.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].path, "/v1.0/oauth2/accessToken");
+        assert_eq!(requests[1].path, "/v1.0/robot/oToMessages/batchSend");
+        assert_eq!(
+            requests[1].header("x-acs-dingtalk-access-token").as_deref(),
+            Some("tok-keepalive")
+        );
+    }
+
+    #[test]
+    fn send_does_not_retry_message_after_transport_failure() {
+        let fixture = ScriptedFixture::start(|index, stream, request| {
+            if index == 0 {
+                let (status, body) = token_response("tok-cached");
+                ScriptedFixture::write_reply(stream, status, &body, false);
+            } else if index == 1 {
+                // Peer resets the send attempt. Retrying here could duplicate
+                // a message that the server may already have received.
+                let _ = stream.shutdown(Shutdown::Both);
+            } else if request.path == "/v1.0/robot/oToMessages/batchSend" {
+                ScriptedFixture::write_reply(
+                    stream,
+                    200,
+                    &json!({"processQueryKey": "unexpected-retry"}).to_string(),
+                    false,
+                );
+            }
+        });
+        let config = DingTalkConfig::new(
+            "app-key",
+            "secret-xyz",
+            "robot",
+            fixture.base.clone(),
+            fixture.base.clone(),
+        );
+        let api = DingTalkApi::new(config);
+        api.preflight().unwrap();
+        let error = api
+            .send_text(PeerKind::Direct, "staff-1", "hello")
+            .unwrap_err();
+        assert!(error.contains("请求钉钉失败"), "{error}");
+
+        thread::sleep(Duration::from_millis(100));
+        let requests = fixture.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].path, "/v1.0/oauth2/accessToken");
+        assert_eq!(requests[1].path, "/v1.0/robot/oToMessages/batchSend");
     }
 }
