@@ -414,22 +414,22 @@ const NOTION_FIELDS: &[ConnectorField] = &[
 const DINGTALK_FIELDS: &[ConnectorField] = &[
     ConnectorField::password(
         "appKey",
-        "AppKey",
-        "钉钉开放平台 → 应用 → 凭证与基础信息；应用需要文档相关权限",
-        true,
+        "AppKey（可选）",
+        "留空 = 复用已启用的钉钉机器人渠道凭据；手动填写时优先使用这里的值",
+        false,
     ),
     ConnectorField::password(
         "appSecret",
-        "AppSecret",
-        "与 AppKey 同一个位置；修改时留空表示不改",
-        true,
+        "AppSecret（可选）",
+        "留空 = 复用已启用的钉钉机器人渠道凭据；修改时留空表示不改",
+        false,
     ),
     ConnectorField::text(
         "operatorId",
-        "操作人 unionId",
-        "以谁的钉钉身份操作，决定能看哪些文档",
+        "操作人 unionId / staffId（可选）",
+        "留空 = 自动使用已启用钉钉机器人渠道最近直聊用户（staffId 会自动换算 unionId）；手动填写优先",
         "",
-        true,
+        false,
     ),
     ConnectorField::text(
         "defaultWorkspaceId",
@@ -479,12 +479,23 @@ pub fn types() -> Vec<ConnectorType> {
         ConnectorType {
             id: "DINGTALK_DOC",
             name: "钉钉文档",
-            description: "让 Agent 搜索、读取你的钉钉文档 / 知识库（以你的钉钉身份操作）",
+            description: "让 Agent 只读搜索、读取你的钉钉文档 / 知识库（复用已启用的钉钉机器人渠道凭据，以最近直聊或手动指定的钉钉身份操作）",
             capabilities: &["read", "search"],
             fields: DINGTALK_FIELDS,
             tools: &[
-                ("dingtalk_search_docs", "按关键词搜索文档"),
-                ("dingtalk_read_doc", "按 docKey 读取文档正文块"),
+                (
+                    "dingtalk_search_docs",
+                    "按关键词搜索可访问的文档（返回 docKey、标题、知识库与链接）",
+                ),
+                (
+                    "dingtalk_read_doc",
+                    "按 docKey 或钉钉链接读取文档正文（转成 Markdown）",
+                ),
+                ("dingtalk_list_workspaces", "列出可访问的知识库 / 我的空间"),
+                (
+                    "dingtalk_get_doc_by_url",
+                    "按钉钉文档链接查节点并尝试读取正文，受平台限制时说明原因",
+                ),
             ],
         },
     ]
@@ -580,14 +591,49 @@ mod tests {
     fn every_type_declares_tools_and_required_keys() {
         for kind in types() {
             assert!(!kind.tools.is_empty(), "{} has no tools", kind.id);
-            assert!(
-                !kind.required_keys().is_empty(),
-                "{} has no required",
-                kind.id
-            );
             assert!(descriptor(kind.id).is_some());
         }
+        assert!(!descriptor("MAIL").unwrap().required_keys().is_empty());
+        assert!(!descriptor("NOTION").unwrap().required_keys().is_empty());
         assert!(descriptor("nope").is_none());
+    }
+
+    #[test]
+    fn dingtalk_doc_reuses_channel_credentials_and_is_read_only() {
+        let kind = descriptor("DINGTALK_DOC").expect("dingtalk doc");
+        assert!(
+            kind.required_keys().is_empty(),
+            "appKey/appSecret/operatorId are optional"
+        );
+        let keys: Vec<&str> = kind.fields.iter().map(|field| field.key).collect();
+        for key in [
+            "appKey",
+            "appSecret",
+            "operatorId",
+            "maxBlocks",
+            "allowWrite",
+        ] {
+            assert!(keys.contains(&key), "missing field {key}");
+        }
+        let max_blocks = kind
+            .fields
+            .iter()
+            .find(|field| field.key == "maxBlocks")
+            .expect("maxBlocks");
+        assert_eq!(max_blocks.placeholder, "300");
+        let tools: Vec<&str> = kind.tools.iter().map(|(name, _)| *name).collect();
+        for tool in [
+            "dingtalk_search_docs",
+            "dingtalk_read_doc",
+            "dingtalk_list_workspaces",
+            "dingtalk_get_doc_by_url",
+        ] {
+            assert!(tools.contains(&tool), "missing tool {tool}");
+        }
+        assert_eq!(kind.capabilities, &["read", "search"]);
+        let draft = config(&[("operatorId", "staff-1")]);
+        assert!(kind.validate(&draft, None).is_ok());
+        assert!(kind.normalize(&draft, None).contains_key("appKey"));
     }
 
     #[test]

@@ -17,6 +17,7 @@ mod notion;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
+use anvil_catalog::channel::{ChannelPeerRecord, ChannelRecord, KIND_DINGTALK_BOT};
 use anvil_catalog::connector::{
     self, ConnectorCallStat, ConnectorField, ConnectorRow, ConnectorType, FieldKind, FieldOption,
 };
@@ -203,6 +204,113 @@ fn is_write_tool(name: &str) -> bool {
     name.contains("create") || name.contains("send") || name.contains("append")
 }
 
+fn config_text(config: &serde_json::Map<String, Value>, key: &str) -> String {
+    config
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn set_if_empty(config: &mut serde_json::Map<String, Value>, key: &str, value: &str) {
+    if !value.trim().is_empty() && config_text(config, key).is_empty() {
+        config.insert(key.to_string(), Value::String(value.trim().to_string()));
+    }
+}
+
+/// Pick the enabled DingTalk bot channel that should back the doc connector:
+/// the most recently updated one with complete app credentials, otherwise the
+/// most recently updated enabled one (useful when credentials were filled in
+/// manually but the operator still comes from its recent direct peer).
+fn pick_dingtalk_channel(channels: &[ChannelRecord]) -> Option<&ChannelRecord> {
+    let enabled = || {
+        channels
+            .iter()
+            .filter(|row| row.kind.eq_ignore_ascii_case(KIND_DINGTALK_BOT) && row.enabled)
+    };
+    enabled()
+        .filter(|row| {
+            !row.config_string("appKey").is_empty() && !row.config_string("appSecret").is_empty()
+        })
+        .max_by(|left, right| {
+            (&left.updated_at, &left.created_at, &left.id).cmp(&(
+                &right.updated_at,
+                &right.created_at,
+                &right.id,
+            ))
+        })
+        .or_else(|| {
+            enabled().max_by(|left, right| {
+                (&left.updated_at, &left.created_at, &left.id).cmp(&(
+                    &right.updated_at,
+                    &right.created_at,
+                    &right.id,
+                ))
+            })
+        })
+}
+
+/// Most recently active direct peer's `peer_key` — DingTalk direct peers use
+/// `senderStaffId`, which is exactly the staffId the doc API needs converted
+/// to a unionId.
+fn latest_direct_peer(peers: &[ChannelPeerRecord]) -> Option<&ChannelPeerRecord> {
+    peers
+        .iter()
+        .filter(|peer| {
+            peer.peer_kind.eq_ignore_ascii_case("direct") && !peer.peer_key.trim().is_empty()
+        })
+        .max_by(|left, right| {
+            (&left.last_active_at, &left.created_at, &left.peer_key).cmp(&(
+                &right.last_active_at,
+                &right.created_at,
+                &right.peer_key,
+            ))
+        })
+}
+
+/// Fill blank DingTalk doc connector fields from the enabled bot channel.
+/// Manual connector values always win; the channel config is already
+/// decrypted in memory by `Store::channels`, and no secret is logged/returned.
+fn apply_dingtalk_channel_fallback(
+    config: &mut serde_json::Map<String, Value>,
+    channel: &ChannelRecord,
+    peers: &[ChannelPeerRecord],
+) {
+    set_if_empty(config, "appKey", &channel.config_string("appKey"));
+    set_if_empty(config, "appSecret", &channel.config_string("appSecret"));
+    if let Some(peer) = latest_direct_peer(peers) {
+        set_if_empty(config, "operatorId", &peer.peer_key);
+    }
+}
+
+/// Effective config for a DINGTALK_DOC connector. Other kinds pass through.
+fn resolve_dingtalk_config(
+    store: &anvil_catalog::Store,
+    kind: &str,
+    config: &serde_json::Map<String, Value>,
+) -> Result<serde_json::Map<String, Value>, String> {
+    if !kind.eq_ignore_ascii_case("DINGTALK_DOC") {
+        return Ok(config.clone());
+    }
+    let mut effective = config.clone();
+    let channels = store
+        .channels()
+        .map_err(|error| format!("读取已启用的钉钉机器人渠道失败：{}", error.to_wire()))?;
+    let Some(channel) = pick_dingtalk_channel(&channels) else {
+        return Ok(effective);
+    };
+    let peers = if config_text(&effective, "operatorId").is_empty() {
+        store
+            .channel_peers(&channel.id)
+            .map_err(|error| format!("读取钉钉机器人渠道最近直聊用户失败：{}", error.to_wire()))?
+    } else {
+        Vec::new()
+    };
+    apply_dingtalk_channel_fallback(&mut effective, channel, &peers);
+    Ok(effective)
+}
+
 fn since_days(utc_offset_minutes: i64, days: i64) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -332,10 +440,7 @@ fn build_overview(
         failed: view.iter().filter(|row| row.state == "failed").count() as u64,
         calls: stats.iter().map(|row| row.calls).sum(),
         failures: stats.iter().map(|row| row.failures).sum(),
-        tools: types
-            .iter()
-            .flat_map(|kind| kind.tools.iter())
-            .count() as u64,
+        tools: types.iter().flat_map(|kind| kind.tools.iter()).count() as u64,
     };
     ConnectorOverview {
         types,
@@ -457,7 +562,9 @@ pub async fn connector_save(
                 .filter(|field| field.secret)
                 .any(|field| old.config.get(field.key) != row.config.get(field.key))
         });
-        store.save_connector(&row).map_err(|error| error.to_wire())?;
+        store
+            .save_connector(&row)
+            .map_err(|error| error.to_wire())?;
         if changed_secret || existing.is_none() {
             store
                 .set_connector_state(&row.id, "declared", None, None)
@@ -516,10 +623,11 @@ pub async fn connector_probe(
     };
     let kind = connector::descriptor(&row.kind)
         .ok_or_else(|| format!("不支持的连接器类型：{}", row.kind))?;
+    let effective = state
+        .with_service(|service| resolve_dingtalk_config(service.store(), &row.kind, &row.config))?;
     // curl blocks for as long as the server takes; keep it off the UI thread.
-    let probe_row = row.clone();
     let outcome = tauri::async_runtime::spawn_blocking(move || {
-        let config = Config::new(&probe_row.config);
+        let config = Config::new(&effective);
         match kind.id {
             "MAIL" => mail::probe(&config),
             "NOTION" => notion::probe(&config),
@@ -580,8 +688,14 @@ pub fn call_tool(app: &AppHandle, connector_id: &str, tool: &str, params: &Value
         });
     }
 
+    let effective = match state
+        .with_service(|service| resolve_dingtalk_config(service.store(), &row.kind, &row.config))
+    {
+        Ok(config) => config,
+        Err(error) => return json!({ "ok": false, "error": error }),
+    };
     let started = Instant::now();
-    let config = Config::new(&row.config);
+    let config = Config::new(&effective);
     let result = match kind.id {
         "MAIL" => mail::call(&config, tool, params),
         "NOTION" => notion::call(&config, tool, params),
@@ -722,12 +836,17 @@ mod tests {
         assert_eq!(overview.stats.failed, 1);
         assert_eq!(overview.stats.calls, 3);
         assert_eq!(overview.connectors[0].calls, 3);
-        assert_eq!(overview.connectors[0].last_call_at.as_deref(), Some("2026-11-22T01:00:00Z"));
+        assert_eq!(
+            overview.connectors[0].last_call_at.as_deref(),
+            Some("2026-11-22T01:00:00Z")
+        );
         // A stored token never travels to the page.
-        assert!(overview.connectors[0]
-            .config
-            .values()
-            .all(|value| value.as_str() != Some("secret")));
+        assert!(
+            overview.connectors[0]
+                .config
+                .values()
+                .all(|value| value.as_str() != Some("secret"))
+        );
     }
 
     #[test]
@@ -735,5 +854,113 @@ mod tests {
         let config = Config::from_pairs(&[]);
         assert_eq!(config.number("imapPort", 993), 993);
         assert!(config.flag("allowWrite", true));
+    }
+
+    fn channel_row(
+        id: &str,
+        enabled: bool,
+        updated_at: &str,
+        app_key: &str,
+        app_secret: &str,
+    ) -> ChannelRecord {
+        let mut config = serde_json::Map::new();
+        config.insert("appKey".into(), json!(app_key));
+        config.insert("appSecret".into(), json!(app_secret));
+        ChannelRecord {
+            id: id.into(),
+            kind: KIND_DINGTALK_BOT.into(),
+            name: "bot".into(),
+            agent_id: "agent".into(),
+            config,
+            enabled,
+            status: "running".into(),
+            last_error: None,
+            last_connected_at: None,
+            created_at: updated_at.into(),
+            updated_at: updated_at.into(),
+        }
+    }
+
+    fn direct_peer(channel_id: &str, key: &str, active: &str) -> ChannelPeerRecord {
+        ChannelPeerRecord {
+            channel_id: channel_id.into(),
+            peer_key: key.into(),
+            peer_kind: "direct".into(),
+            peer_name: "p".into(),
+            session_id: "s".into(),
+            last_active_at: active.into(),
+            created_at: active.into(),
+        }
+    }
+
+    #[test]
+    fn dingtalk_doc_reuses_enabled_bot_credentials_and_latest_direct_peer() {
+        let enabled = channel_row(
+            "ch-new",
+            true,
+            "2026-12-23T02:00:00Z",
+            "key-new",
+            "secret-new",
+        );
+        let old = channel_row(
+            "ch-old",
+            true,
+            "2026-12-23T01:00:00Z",
+            "key-old",
+            "secret-old",
+        );
+        let disabled = channel_row(
+            "ch-off",
+            false,
+            "2026-12-23T03:00:00Z",
+            "key-off",
+            "secret-off",
+        );
+        let channels = vec![old, enabled.clone(), disabled];
+        let picked = pick_dingtalk_channel(&channels).expect("channel");
+        assert_eq!(picked.id, "ch-new");
+
+        let mut config = serde_json::Map::new();
+        config.insert("operatorId".into(), json!(""));
+        let peers = vec![
+            direct_peer("ch-new", "staff-old", "2026-12-23T01:00:00Z"),
+            direct_peer("ch-new", "staff-latest", "2026-12-23T03:00:00Z"),
+            ChannelPeerRecord {
+                peer_kind: "group".into(),
+                peer_key: "group-1".into(),
+                last_active_at: "2026-12-23T04:00:00Z".into(),
+                ..direct_peer("ch-new", "group-1", "2026-12-23T04:00:00Z")
+            },
+        ];
+        apply_dingtalk_channel_fallback(&mut config, picked, &peers);
+        assert_eq!(config_text(&config, "appKey"), "key-new");
+        assert_eq!(config_text(&config, "appSecret"), "secret-new");
+        assert_eq!(config_text(&config, "operatorId"), "staff-latest");
+    }
+
+    #[test]
+    fn dingtalk_doc_manual_values_win_over_channel_fallback() {
+        let channel = channel_row(
+            "ch-1",
+            true,
+            "2026-12-23T02:00:00Z",
+            "key-new",
+            "secret-new",
+        );
+        let mut config = serde_json::Map::new();
+        config.insert("appKey".into(), json!("manual-key"));
+        config.insert("appSecret".into(), json!("manual-secret"));
+        config.insert("operatorId".into(), json!("manual-operator"));
+        let peers = vec![direct_peer("ch-1", "staff-1", "2026-12-23T03:00:00Z")];
+        apply_dingtalk_channel_fallback(&mut config, &channel, &peers);
+        assert_eq!(config_text(&config, "appKey"), "manual-key");
+        assert_eq!(config_text(&config, "appSecret"), "manual-secret");
+        assert_eq!(config_text(&config, "operatorId"), "manual-operator");
+
+        // Per-field fallback when only one credential is blank.
+        config.insert("appKey".into(), json!(""));
+        apply_dingtalk_channel_fallback(&mut config, &channel, &peers);
+        assert_eq!(config_text(&config, "appKey"), "key-new");
+        assert_eq!(config_text(&config, "appSecret"), "manual-secret");
     }
 }

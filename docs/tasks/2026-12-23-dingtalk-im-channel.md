@@ -167,3 +167,37 @@
 - 重启隔离实例：pid `9871`（写入 `.tmp/anvil-dingtalk-e2e/pid`），保留 `data/`、`webview/`、渠道配置与 Pi stage 布局，日志追加到 `.tmp/anvil-dingtalk-e2e/anvil.log`；已恢复 `~/.anvil/bridge.json` 与 `~/.anvil/browser.json` 为真实用户端口 `53066`。
 - `agent-desktop status` 权限 granted；`list-windows` 确认 `w-27163`（Anvil，pid 9871，1180x820，focused，visible，accessible）；`snapshot --window-id w-27163` 与 `screenshot` 成功，保存 `.tmp/anvil-dingtalk-e2e/snapshot-task19.json`、`.tmp/anvil-dingtalk-e2e/screenshot-task19.png`；日志确认渠道 `ch_1798023623243_0` 状态 `running`，`last_connected_at=2026-12-23T13:55:12Z`。
 - 未执行真实钉钉消息复测，等待用户发送带附件 follow-up 后验证会话 steering note 中显示附件 chip；真实端到端凭据限制仍按 Task 09/13 BLOCKED 记录。
+
+
+## Task 20 记录（[DINGTALK-IM-20]）
+
+**目标**：让现有 `DINGTALK_DOC` 连接器复用已启用钉钉机器人渠道（`DINGTALK_BOT`）的企业应用凭据与最近直聊用户身份，并修复与真实钉钉文档 API 不兼容的读写解析。
+
+**实现**：
+
+- `crates/anvil-catalog/src/connector.rs`：`DINGTALK_DOC` 的 `appKey`、`appSecret`、`operatorId` 改为非必填并更新 hint（留空复用已启用的钉钉机器人渠道凭据 / 自动取该渠道最近直聊用户）；保留 `maxBlocks` 默认 300 与 `allowWrite`；工具增加 `dingtalk_list_workspaces`、`dingtalk_get_doc_by_url`，保留 `dingtalk_search_docs`、`dingtalk_read_doc`；能力保持只读 `read/search`；同步 catalog 测试。
+- `src-tauri/src/connectors/mod.rs`：在 `connector_probe` 与 `call_tool` 前解析 `DINGTALK_DOC` 有效配置——`row.config` 留空的 `appKey`/`appSecret` 从已启用 `DINGTALK_BOT` channel（store 已解密配置）补齐；`operatorId` 留空时取该渠道 `channel_peers` 最近活跃 direct peer 的 `peer_key`（staffId）；手动填写值优先；不记录/返回 secret。
+- `src-tauri/src/connectors/dingtalk.rs`：
+  - 保留 v1 accessToken 缓存；新增 oapi gettoken + `/topapi/v2/user/get` 的 staffId→unionId 换算，按 `(appKey, raw)` 缓存 6 小时，失败回退 raw；所有文档接口的 `operatorId` 使用解析后的 unionId；错误信息脱敏（不包含 AppSecret/accessToken）。
+  - probe 使用 unionId 调 `mineWorkspaces`，兼容 `workspace`/`workspaces`/`result` 计数；缺少操作人/换算权限时给出明确提示。
+  - search 修复真实响应 `docs[].workspaceBO/nodeBO`（兼容旧扁平字段），docKey 优先 `nodeBO.nodeId`/`docKey`/`dentryUuid`，返回 name/workspaceId/url/updatedAt；keyword 为空直接给出清晰错误。
+  - read_doc 支持 docKey 或钉钉链接（`/nodes/`、`/docs/`、`/i/` 等提取）；请求 blocks 带 `startIndex=0&endIndex=limit`；解析 `result.data`/`data`/`blocks`；按参考 `DingTalkDocMarkdown` 宽容转换标题/列表/待办/引用/代码/分割线/图片/段落，递归 `content`/`text`/`textRun.content`/`richText` 且跳过 children 重复；空/权限/格式错误返回可读说明并提示 blocks 对「我的文档」等既有文档的平台限制。
+  - list_workspaces 仅调用 `mineWorkspaces`（不依赖缺权限的 `/v1.0/doc/workspaces`），返回 `workspaces[{workspaceId,name,url,type,role}]/count/text`。
+  - get_doc_by_url 调 `/v2.0/wiki/nodes/queryByUrl` 解析节点（兼容 `result`/`nodeBO`/`node`），找到 docKey/nodeId 后复用 read_doc，失败时返回明确限制说明与可重试提示。
+  - 新增本地 fixture/纯函数测试：嵌套搜索解析、块 Markdown 转换、unionId 解析/缓存/回退（注入 fake fetcher，不访问外网）、workspace 解析、ID 提取、错误脱敏、渠道配置回退与手动优先。
+
+**已证实的真实 API 兼容点（依据任务前实测，本任务未直接调用生产钉钉修改文档）**：
+
+- 文档 OpenAPI 的 `operatorId` 需要 unionId；机器人渠道 peer_key 是 staffId，需经 oapi `gettoken` + `/topapi/v2/user/get` 的 `result.unionid` 换算。
+- `GET /v2.0/wiki/mineWorkspaces?operatorId=<unionId>` 可用作探测与列知识库。
+- `GET /v1.0/doc/docs?operatorId=<unionId>&keyword=...` 返回 `docs[].workspaceBO/nodeBO` 嵌套结构（`nodeBO.nodeId/name/docType/url/lastEditTime`）。
+- `GET /v1.0/doc/suites/documents/{id}/blocks` 需要 `startIndex`/`endIndex`，返回 `result.data` 数组；既有「我的文档」等非 API 创建文档可能受权限/参数限制。
+- `/v1.0/doc/workspaces` 与 `recentEditDocs` 当前应用缺 `Document.Workspace.Read` 返回 403，list_workspaces 不依赖它们。
+
+**遗留限制**：仍为只读（未实现写工具）；blocks 对 API 创建的文档可用，对既有「我的文档」/表格等可能读不到正文，错误已人话化；真实隔离实例配置重启与真实只读接口验证由协调者后续执行（未触碰当前 `.tmp/anvil-dingtalk-e2e` 运行实例 pid 9871）。
+
+**自动验证**：
+
+- `CARGO_TARGET_DIR=/Volumes/work/anvil-target cargo test --locked -p anvil-catalog`（exit 0）
+- `CARGO_TARGET_DIR=/Volumes/work/anvil-target cargo test --locked -p anvil -- connectors::dingtalk connectors::`（exit 0；30 passed，其余 target 过滤后 0）
+- `CARGO_TARGET_DIR=/Volumes/work/anvil-target cargo check --locked -p anvil`（exit 0）
