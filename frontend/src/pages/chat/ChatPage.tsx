@@ -1003,6 +1003,36 @@ export function TurnPartsList({
   )
 }
 
+export function applyArchiveCompletedSubAgents(options: {
+  archived: string[]
+  ids: string[]
+  activeId: string | null
+  conversationId: string | null
+  notify: (message: string) => void
+  message: string
+}): { archived: string[]; activeId: string | null } {
+  const next = [...options.archived]
+  for (const id of options.ids) {
+    if (!next.includes(id)) next.push(id)
+  }
+  try {
+    if (options.conversationId) {
+      window.localStorage.setItem(
+        `anvil.chat.subagents.archived.${options.conversationId}`,
+        JSON.stringify(next),
+      )
+    }
+  } catch {
+    // A locked-down webview keeps the row; nothing else breaks.
+  }
+  options.notify(options.message)
+  return {
+    archived: next,
+    activeId:
+      options.activeId && options.ids.includes(options.activeId) ? null : options.activeId,
+  }
+}
+
 export default function ChatPage() {
   const { t, language } = useI18n()
   const sample = useChatSample()
@@ -2663,6 +2693,20 @@ export default function ChatPage() {
     showNotice(t('chat.subagent.panel.archived'))
   }
 
+  const archiveCompletedSubAgents = (ids: string[]) => {
+    if (ids.length === 0) return
+    const result = applyArchiveCompletedSubAgents({
+      archived: archivedAgents,
+      ids,
+      activeId: subAgentActive,
+      conversationId: currentId,
+      notify: showNotice,
+      message: t('chat.subagent.panel.archivedCompleted', { count: ids.length }),
+    })
+    setArchivedAgents(result.archived)
+    setSubAgentActive(result.activeId)
+  }
+
   const openSubAgent = (id: string) => {
     setSubAgentActive(id)
     setSubAgentOpen(false)
@@ -3410,6 +3454,7 @@ export default function ChatPage() {
                         activeId={subAgentActive}
                         onOpen={openSubAgent}
                         onArchive={archiveSubAgent}
+                        onArchiveCompleted={archiveCompletedSubAgents}
                         onClose={() => setSubAgentOpen(false)}
                       />
                     ) : null}

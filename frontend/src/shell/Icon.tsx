@@ -81,6 +81,7 @@ const ICONS: Record<string, ReactNode> = {
   send: <path d="M20 4L3.8 10.4l6.4 2.4 2.4 6.4z" />,
   copy: <><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" /></>,
   refresh: <><path d="M20 11a8 8 0 0 0-14-4L4 9M4 4v5h5M4 13a8 8 0 0 0 14 4l2-2M20 20v-5h-5" /></>,
+  loader: <path d="M20.5 12a8.5 8.5 0 1 1-2.6-6.1" />,
   x: <path d="M6 6l12 12M18 6L6 18" />,
   check: <path d="M5 12l4 4L19 6" />,
   trash: <><path d="M4 7h16M9 7V4.5h6V7M6.5 7l1 13h9l1-13M10 11v5M14 11v5" /></>,

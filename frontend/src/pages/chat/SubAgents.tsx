@@ -156,7 +156,17 @@ export function SubAgentButton({
       title={t('chat.subagent.panel.title')}
       onClick={onToggle}
     >
-      <Icon name="layers" size={12} />
+      {running > 0 ? (
+        <span
+          className="chat-subagent-trigger-icon is-loading"
+          data-testid="chat-subagent-running-icon"
+          aria-hidden="true"
+        >
+          <Icon name="loader" size={12} />
+        </span>
+      ) : (
+        <Icon name="layers" size={12} />
+      )}
       <span className="chat-subagent-trigger-name">
         {running > 0
           ? t('chat.subagent.buttonRunning', { count: running })
@@ -259,15 +269,20 @@ export function SubAgentList({
   activeId,
   onOpen,
   onArchive,
+  onArchiveCompleted,
   onClose,
 }: {
   agents: SubAgentView[]
   activeId: string | null
   onOpen: (id: string) => void
   onArchive: (id: string) => void
+  onArchiveCompleted: (ids: string[]) => void
   onClose: () => void
 }) {
   const { t } = useI18n()
+  const finishedIds = agents
+    .filter((agent) => !isRunningStatus(agent.status))
+    .map((agent) => agent.id)
   return (
     <div
       className="chat-subagent-popover"
@@ -282,6 +297,19 @@ export function SubAgentList({
           <Icon name="x" size={12} />
         </button>
       </div>
+      {finishedIds.length > 0 ? (
+        <div className="chat-subagent-popover-actions">
+          <button
+            type="button"
+            className="chat-subagent-archive-completed"
+            data-testid="chat-subagent-archive-completed"
+            onClick={() => onArchiveCompleted(finishedIds)}
+          >
+            <Icon name="archive" size={11} />
+            {t('chat.subagent.panel.archiveCompleted')}
+          </button>
+        </div>
+      ) : null}
       {agents.length === 0 ? (
         <p className="chat-subagent-popover-empty">{t('chat.subagent.panel.empty')}</p>
       ) : (

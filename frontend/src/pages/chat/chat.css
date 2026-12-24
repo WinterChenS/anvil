@@ -1282,6 +1282,32 @@ button.chat-badge:hover {
   border-color: color-mix(in oklab, var(--danger) 32%, var(--border));
 }
 
+.chat-subagent-trigger-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.chat-subagent-trigger-icon.is-loading {
+  animation: chat-subagent-spin 0.9s linear infinite;
+}
+
+@keyframes chat-subagent-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-subagent-trigger-icon.is-loading {
+    animation: none;
+  }
+}
+
 .chat-worker-popover {
   width: 340px;
 }
@@ -1349,6 +1375,31 @@ button.chat-badge:hover {
   flex: 1;
   min-width: 0;
   font-size: var(--text-sm);
+  color: var(--fg);
+}
+
+.chat-subagent-popover-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding: var(--space-2) var(--space-3) 0;
+}
+
+.chat-subagent-archive-completed {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: 24px;
+  padding: 0 var(--space-3);
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--fg-2);
+  font-size: var(--text-2xs);
+  cursor: pointer;
+}
+
+.chat-subagent-archive-completed:hover {
+  background: var(--surface-2);
   color: var(--fg);
 }
 

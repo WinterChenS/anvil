@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import type { ReactNode } from 'react'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LanguageProvider } from '../../../i18n/LanguageProvider'
 import type { LanguageEnvironment } from '../../../i18n/language'
 import type { RailSubAgent, SessionEvent } from '../../../chat/client'
@@ -9,10 +9,11 @@ import {
   BackgroundWorkerButton,
   SubAgentButton,
   SubAgentDrawer,
+  SubAgentList,
   mergeSubAgents,
   subAgentFromLive,
 } from '../SubAgents'
-import { TurnPartsList } from '../ChatPage'
+import { TurnPartsList, applyArchiveCompletedSubAgents } from '../ChatPage'
 
 afterEach(() => cleanup())
 
@@ -367,6 +368,111 @@ describe('sub-agent counts and merging', () => {
     expect(trigger.getAttribute('data-failed')).toBe('1')
     expect(within(trigger).getByText('2 运行中')).toBeInTheDocument()
     expect(within(screen.getByTestId('chat-subagent-failed')).getByText('1 失败')).toBeInTheDocument()
+  })
+
+  it('uses a spinning loader icon while any sub-agent is running and layers otherwise', () => {
+    const running = [
+      subAgentFromLive({ ...base, id: 'a', status: 'running' }),
+      subAgentFromLive({ ...base, id: 'b', status: 'completed' }),
+    ]
+    const { rerender } = render(
+      wrap(<SubAgentButton agents={running} open={false} onToggle={() => undefined} />),
+    )
+    const trigger = screen.getByTestId('chat-subagent-trigger')
+    const icon = screen.getByTestId('chat-subagent-running-icon')
+    expect(icon).toHaveClass('is-loading')
+    expect(icon.querySelector('svg')).not.toBeNull()
+    expect(trigger).toHaveAttribute('title', '子 Bot')
+
+    rerender(
+      wrap(
+        <SubAgentButton
+          agents={[subAgentFromLive({ ...base, id: 'b', status: 'completed' })]}
+          open={false}
+          onToggle={() => undefined}
+        />,
+      ),
+    )
+    expect(screen.queryByTestId('chat-subagent-running-icon')).toBeNull()
+    expect(screen.getByTestId('chat-subagent-trigger').querySelector('svg')).not.toBeNull()
+  })
+
+  it('offers archive-completed only when finished agents are visible', () => {
+    const onlyRunning = [
+      subAgentFromLive({ ...base, id: 'r', status: 'running' }),
+      subAgentFromLive({ ...base, id: 'p', status: 'pending' }),
+      subAgentFromLive({ ...base, id: 'w', status: 'waiting' }),
+    ]
+    const { rerender } = render(
+      wrap(
+        <SubAgentList
+          agents={onlyRunning}
+          activeId={null}
+          onOpen={() => undefined}
+          onArchive={() => undefined}
+          onArchiveCompleted={() => undefined}
+          onClose={() => undefined}
+        />,
+      ),
+    )
+    expect(screen.queryByTestId('chat-subagent-archive-completed')).toBeNull()
+
+    const onArchiveCompleted = vi.fn()
+    rerender(
+      wrap(
+        <SubAgentList
+          agents={[
+            ...onlyRunning,
+            subAgentFromLive({ ...base, id: 'done', status: 'completed' }),
+            subAgentFromLive({ ...base, id: 'failed', status: 'failed' }),
+            subAgentFromLive({ ...base, id: 'stopped', status: 'interrupted' }),
+          ]}
+          activeId={null}
+          onOpen={() => undefined}
+          onArchive={() => undefined}
+          onArchiveCompleted={onArchiveCompleted}
+          onClose={() => undefined}
+        />,
+      ),
+    )
+    const button = screen.getByTestId('chat-subagent-archive-completed')
+    expect(button).toHaveTextContent('归档已完成')
+    fireEvent.click(button)
+    expect(onArchiveCompleted).toHaveBeenCalledWith(['done', 'failed', 'stopped'])
+  })
+
+  it('persists bulk archives, closes an archived drawer and notifies with the count', () => {
+    window.localStorage.clear()
+    window.localStorage.setItem(
+      'anvil.chat.subagents.archived.conv-1',
+      JSON.stringify(['older']),
+    )
+    const notify = vi.fn()
+    const result = applyArchiveCompletedSubAgents({
+      archived: ['older'],
+      ids: ['done', 'failed'],
+      activeId: 'done',
+      conversationId: 'conv-1',
+      notify,
+      message: '已归档 2 个已完成的子 Bot。',
+    })
+    expect(result.archived).toEqual(['older', 'done', 'failed'])
+    expect(result.activeId).toBeNull()
+    expect(
+      JSON.parse(window.localStorage.getItem('anvil.chat.subagents.archived.conv-1') ?? 'null'),
+    ).toEqual(['older', 'done', 'failed'])
+    expect(notify).toHaveBeenCalledWith('已归档 2 个已完成的子 Bot。')
+
+    const keepActive = applyArchiveCompletedSubAgents({
+      archived: result.archived,
+      ids: ['failed'],
+      activeId: 'live',
+      conversationId: 'conv-1',
+      notify,
+      message: '已归档 1 个已完成的子 Bot。',
+    })
+    expect(keepActive.activeId).toBe('live')
+    expect(keepActive.archived).toEqual(['older', 'done', 'failed'])
   })
 
   it('merges the stored list with the live one by agent id and puts live work first', () => {
