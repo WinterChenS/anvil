@@ -1,5 +1,5 @@
 import { BrowserRouter, Route, Routes, useLocation } from 'react-router-dom'
-import type { ReactNode } from 'react'
+import { useEffect, type ReactNode } from 'react'
 import { LanguageProvider } from './i18n/LanguageProvider'
 import SettingsPage from './pages/settings/SettingsPage'
 import WorkbenchPage from './pages/workbench/WorkbenchPage'
@@ -18,6 +18,7 @@ import { ThemeProvider } from './preferences/ThemeProvider'
 import PagePlaceholder from './shell/PagePlaceholder'
 import Shell from './shell/Shell'
 import { SHELL_ROUTES, WORKBENCH_ROUTE } from './shell/routes'
+import { installInputSanitizer } from './shell/inputSanitizer'
 
 function FallbackPage() {
   const { pathname } = useLocation()
@@ -32,6 +33,7 @@ function RootPage() {
 
 /** Theme + language, the two providers every screen sits inside. */
 function AppProviders({ children }: { children: ReactNode }) {
+  useEffect(() => installInputSanitizer(), [])
   return (
     <ThemeProvider>
       <LanguageProvider>

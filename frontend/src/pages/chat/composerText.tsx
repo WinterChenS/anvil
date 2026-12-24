@@ -1,4 +1,10 @@
 import { memo, useMemo, type ReactNode } from 'react'
+import {
+  isControlChar,
+  sanitizeInputEdit,
+  sanitizeInputText,
+  type InputTextEdit,
+} from '../../design/inputText'
 
 /**
  * A skill the composer draft mentions inline. The draft keeps it as plain
@@ -15,62 +21,32 @@ export type SkillRange = {
 }
 
 /**
- * Control characters that WebKit/macOS input sometimes injects while moving the
- * caret (for example U+001D from a synthetic key event). U+001D has no glyph,
- * so it paints as a tofu box and gets stored in drafts. Strip C0/C1 controls
- * while keeping ordinary text, Chinese, emoji, tab and newline.
+ * Composer-facing names kept for existing callers and tests. The actual
+ * control-character rules live in the shared input text module so every field
+ * in the app uses the same definition.
  */
-const CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g
-
 export function isComposerControlChar(code: number): boolean {
-  return (
-    (code >= 0x00 && code <= 0x08) ||
-    code === 0x0b ||
-    code === 0x0c ||
-    (code >= 0x0e && code <= 0x1f) ||
-    (code >= 0x7f && code <= 0x9f)
-  )
+  return isControlChar(code)
 }
 
 /** Remove non-printable control characters from a composer draft. */
 export function sanitizeComposerText(text: string): string {
-  return text.replace(CONTROL_CHARS, '')
+  return sanitizeInputText(text)
 }
 
 /**
- * Sanitize an edit while carrying the caret/selection through. Each removed
- * character before a caret index shifts that index left by one; callers use
- * the adjusted start with the existing caret restore effect so a cleaned edit
- * keeps the caret where the reader was typing instead of jumping to the end.
+ * Sanitize a composer edit while carrying the caret/selection through. Each
+ * removed character before a caret index shifts that index left by one; callers
+ * use the adjusted start with the existing caret restore effect so a cleaned
+ * edit keeps the caret where the reader was typing instead of jumping to the
+ * end.
  */
 export function sanitizeComposerEdit(
   value: string,
   selectionStart: number | null,
   selectionEnd: number | null,
-): { value: string; start: number; end: number; changed: boolean } {
-  const clean = sanitizeComposerText(value)
-  if (clean === value) {
-    const start = selectionStart ?? value.length
-    const end = selectionEnd ?? start
-    return { value, start, end, changed: false }
-  }
-  const adjust = (index: number | null): number => {
-    if (index === null || !Number.isFinite(index)) return clean.length
-    const clamped = Math.max(0, Math.min(value.length, index))
-    let removed = 0
-    for (let cursor = 0; cursor < clamped; cursor += 1) {
-      if (isComposerControlChar(value.charCodeAt(cursor))) removed += 1
-    }
-    return Math.max(0, Math.min(clean.length, clamped - removed))
-  }
-  const start = adjust(selectionStart)
-  const end = selectionEnd === null ? start : adjust(selectionEnd)
-  return {
-    value: clean,
-    start: Math.min(start, end),
-    end: Math.max(start, end),
-    changed: true,
-  }
+): InputTextEdit {
+  return sanitizeInputEdit(value, selectionStart, selectionEnd)
 }
 
 const RANGE_CACHE_LIMIT = 8
