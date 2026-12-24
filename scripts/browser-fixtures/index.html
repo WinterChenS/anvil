@@ -12,6 +12,7 @@
     #hover-box, #long-box, #dbl-box { display: inline-block; padding: 10px 14px; margin-right: 8px; border: 1px solid #99a; border-radius: 6px; }
     iframe { width: 340px; height: 110px; border: 1px solid #ccd; }
     canvas { border: 1px solid #ccd; display: block; margin-top: 8px; }
+    #drop-zone { padding: 18px; border: 2px dashed #99a; border-radius: 8px; max-width: 320px; }
     .spacer { height: 500px; }
   </style>
 </head>
@@ -61,6 +62,24 @@
   <section id="canvas-section">
     <h2>Canvas</h2>
     <canvas id="fixture-canvas" width="120" height="60" aria-label="Fixture canvas"></canvas>
+  </section>
+
+  <section id="p1-section">
+    <h2>P1 browser capabilities</h2>
+    <div id="drop-zone">Drop files here</div>
+    <div class="row">
+      <a id="data-download" href="data:text/plain;base64,YW52aWwgZGF0YSBkb3dubG9hZA==" download="fixture-data.txt">Data download</a>
+      <button id="blob-download" type="button">Blob download</button>
+    </div>
+    <div class="row">
+      <button id="alert-btn" type="button">Alert</button>
+      <button id="confirm-btn" type="button">Confirm</button>
+      <button id="prompt-btn" type="button">Prompt</button>
+    </div>
+    <div class="row">
+      <a id="blank-link" href="/window-target.html" target="_blank">Open new tab link</a>
+      <button id="open-window" type="button">Open window</button>
+    </div>
   </section>
 
   <div class="spacer"></div>

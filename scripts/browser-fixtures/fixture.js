@@ -12,7 +12,12 @@
     dblClicks: 0,
     longPresses: 0,
     revealed: false,
-    delayedVisible: false
+    delayedVisible: false,
+    uploadedFiles: [],
+    droppedFiles: [],
+    dialogCount: 0,
+    dialogResults: { alert: null, confirm: null, prompt: null },
+    windowOpenAttempts: 0
   };
   var posted = false;
   function postState() {
@@ -157,6 +162,68 @@
     if (longStart && Date.now() - longStart >= 300) window.fixtureRecord('longpress');
     longStart = 0;
     if (longTimer) clearTimeout(longTimer);
+  });
+
+  var uploadInput = document.getElementById('upload');
+  uploadInput.addEventListener('change', function () {
+    window.fixtureState.uploadedFiles = Array.prototype.map.call(uploadInput.files || [], function (file) {
+      return { name: file.name, size: file.size, type: file.type };
+    });
+    postState();
+  });
+
+  var dropZone = document.getElementById('drop-zone');
+  dropZone.addEventListener('dragover', function (event) { event.preventDefault(); });
+  dropZone.addEventListener('drop', function (event) {
+    event.preventDefault();
+    var transfer = event.dataTransfer;
+    var files = transfer && transfer.files ? Array.prototype.slice.call(transfer.files) : [];
+    window.fixtureState.droppedFiles = files.map(function (file) {
+      return { name: file.name, size: file.size, type: file.type };
+    });
+    postState();
+  });
+
+  document.getElementById('alert-btn').addEventListener('click', function () {
+    var result = window.alert('fixture alert message');
+    window.fixtureState.dialogResults.alert = result === undefined ? null : result;
+    window.fixtureState.dialogCount += 1;
+    postState();
+  });
+  document.getElementById('confirm-btn').addEventListener('click', function () {
+    var result = window.confirm('fixture confirm message');
+    window.fixtureState.dialogResults.confirm = result;
+    window.fixtureState.dialogCount += 1;
+    postState();
+  });
+  document.getElementById('prompt-btn').addEventListener('click', function () {
+    var result = window.prompt('fixture prompt message', 'fixture-default');
+    window.fixtureState.dialogResults.prompt = result;
+    window.fixtureState.dialogCount += 1;
+    postState();
+  });
+
+  document.getElementById('blob-download').addEventListener('click', function () {
+    var blob = new Blob(['anvil blob download'], { type: 'text/plain' });
+    var url = URL.createObjectURL(blob);
+    var anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = 'fixture-blob.txt';
+    anchor.style.display = 'none';
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    window.setTimeout(function () { URL.revokeObjectURL(url); }, 1500);
+  });
+
+  document.getElementById('blank-link').addEventListener('click', function () {
+    window.fixtureState.windowOpenAttempts += 1;
+    postState();
+  });
+  document.getElementById('open-window').addEventListener('click', function () {
+    window.fixtureState.windowOpenAttempts += 1;
+    postState();
+    window.open('/window-target.html', '_blank');
   });
 
   var canvas = document.getElementById('fixture-canvas');

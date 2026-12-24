@@ -40,6 +40,91 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Synchronous dialog policy (alert/confirm/prompt)
+  // ---------------------------------------------------------------------------
+  // Page scripts call these synchronously, so the wrapper either answers from
+  // an explicit auto policy/one-shot or calls the saved native method. Default
+  // `auto:false` keeps native behavior and only records what was shown.
+  var nativeDialogs = {
+    alert: typeof window.alert === 'function' ? window.alert : null,
+    confirm: typeof window.confirm === 'function' ? window.confirm : null,
+    prompt: typeof window.prompt === 'function' ? window.prompt : null
+  };
+  var dialogPolicy = { auto: false, accept: true, promptText: undefined };
+  var dialogOneShot = null;
+  var dialogLog = [];
+  var dialogSeq = 1;
+  function recordDialog(type, message, defaultValue, response, handled) {
+    var entry = {
+      id: dialogSeq++,
+      type: type,
+      message: message == null ? '' : String(message),
+      defaultValue: defaultValue == null ? null : String(defaultValue),
+      response: response === undefined ? null : response,
+      handled: handled,
+      at: Date.now()
+    };
+    dialogLog.push(entry);
+    if (dialogLog.length > 200) dialogLog.shift();
+    return entry;
+  }
+  function currentDialogPolicy() {
+    if (dialogPolicy.auto) {
+      return {
+        accept: dialogPolicy.accept !== false,
+        text: dialogPolicy.promptText,
+        mode: 'policy'
+      };
+    }
+    if (dialogOneShot) {
+      var shot = dialogOneShot;
+      dialogOneShot = null;
+      return { accept: shot.accept, text: shot.text, mode: 'one_shot' };
+    }
+    return null;
+  }
+  (function wrapNativeDialogs() {
+    try {
+      window.alert = function (message) {
+        var policy = currentDialogPolicy();
+        if (policy) {
+          recordDialog('alert', message, null, null, policy.mode);
+          return undefined;
+        }
+        recordDialog('alert', message, null, null, 'native');
+        if (nativeDialogs.alert) return nativeDialogs.alert.apply(window, arguments);
+        return undefined;
+      };
+      window.confirm = function (message) {
+        var policy = currentDialogPolicy();
+        if (policy) {
+          recordDialog('confirm', message, null, !!policy.accept, policy.mode);
+          return !!policy.accept;
+        }
+        var nativeResult = nativeDialogs.confirm ? nativeDialogs.confirm.apply(window, arguments) : false;
+        recordDialog('confirm', message, null, !!nativeResult, 'native');
+        return nativeResult;
+      };
+      window.prompt = function (message, defaultValue) {
+        var policy = currentDialogPolicy();
+        if (policy) {
+          if (!policy.accept) {
+            recordDialog('prompt', message, defaultValue, null, policy.mode);
+            return null;
+          }
+          var fallback = defaultValue === undefined || defaultValue === null ? '' : String(defaultValue);
+          var text = policy.text === undefined || policy.text === null ? fallback : String(policy.text);
+          recordDialog('prompt', message, defaultValue, text, policy.mode);
+          return text;
+        }
+        var nativeResult = nativeDialogs.prompt ? nativeDialogs.prompt.apply(window, arguments) : null;
+        recordDialog('prompt', message, defaultValue, nativeResult, 'native');
+        return nativeResult;
+      };
+    } catch (error) {}
+  })();
+
+  // ---------------------------------------------------------------------------
   // Structured errors, helpers, refs and traversal
   // ---------------------------------------------------------------------------
 
@@ -1635,6 +1720,193 @@
     post(out);
   }
 
+  // ---------------------------------------------------------------------------
+  // Byte/base64 helpers for uploads, downloads and drop events
+  // ---------------------------------------------------------------------------
+  var MAX_TRANSFER_BYTES = 25 * 1024 * 1024;
+  function base64ToBytes(data) {
+    var binary = atob(String(data == null ? '' : data));
+    var bytes = new Uint8Array(binary.length);
+    for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+  function bytesToBase64(bytes) {
+    var out = '';
+    for (var i = 0; i < bytes.length; i += 0x8000) {
+      var chunk = bytes.subarray(i, Math.min(i + 0x8000, bytes.length));
+      var binary = '';
+      for (var j = 0; j < chunk.length; j++) binary += String.fromCharCode(chunk[j]);
+      out += btoa(binary);
+    }
+    return out;
+  }
+  function safePageFilename(name) {
+    var raw = String(name == null ? '' : name);
+    var parts = raw.split(/[\/\\]+/).filter(Boolean);
+    var base = parts.length ? parts[parts.length - 1] : '';
+    base = base.replace(/[\u0000-\u001f<>:"|?*]/g, '_').trim().replace(/^[. ]+|[. ]+$/g, '');
+    if (!base) base = 'download';
+    return base.slice(0, 180);
+  }
+  function filenameFromUrl(raw) {
+    var url = String(raw == null ? '' : raw);
+    if (url.indexOf('data:') === 0) {
+      var header = url.slice(5).split(',')[0] || '';
+      var mime = header.split(';')[0] || '';
+      var ext = mime === 'text/plain' ? '.txt' : mime === 'text/html' ? '.html' : mime === 'application/json' ? '.json' : mime === 'image/png' ? '.png' : mime === 'image/jpeg' ? '.jpg' : '';
+      return 'download' + ext;
+    }
+    if (url.indexOf('blob:') === 0) return 'download';
+    try {
+      var parsed = new URL(url, location.href);
+      var last = parsed.pathname.split('/').filter(Boolean).pop() || '';
+      try { last = decodeURIComponent(last); } catch (error) {}
+      return safePageFilename(last || 'download');
+    } catch (error) {
+      return 'download';
+    }
+  }
+  function parseContentDisposition(value) {
+    if (!value) return '';
+    var star = /filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^;]+)/i.exec(String(value));
+    if (star) {
+      try { return safePageFilename(decodeURIComponent(star[1].trim().replace(/^"|"$/g, ''))); } catch (error) {}
+    }
+    var plain = /filename\s*=\s*"([^"]*)"|filename\s*=\s*([^;]+)/i.exec(String(value));
+    if (plain) return safePageFilename((plain[1] || plain[2] || '').trim());
+    return '';
+  }
+  function fetchDownloadBytes(href) {
+    var url = String(href == null ? '' : href);
+    if (!url) fail('param_error', 'download requires a URL or an element with href');
+    if (url.indexOf('data:') === 0) {
+      var comma = url.indexOf(',');
+      if (comma < 0) fail('param_error', 'malformed data URL');
+      var header = url.slice(5, comma);
+      var payload = url.slice(comma + 1);
+      var mime = header.split(';')[0] || 'application/octet-stream';
+      var isBase64 = /;base64/i.test(header);
+      var bytes;
+      if (isBase64) {
+        try { bytes = base64ToBytes(decodeURIComponent(payload)); }
+        catch (error) { bytes = base64ToBytes(payload); }
+      } else {
+        try { bytes = new TextEncoder().encode(decodeURIComponent(payload)); }
+        catch (error) { bytes = new TextEncoder().encode(payload); }
+      }
+      if (bytes.length > MAX_TRANSFER_BYTES) fail('download_too_large', 'download exceeds the 25 MiB limit');
+      return Promise.resolve({
+        bytes: bytes,
+        mime: mime,
+        url: url.length > 2048 ? url.slice(0, 2048) : url,
+        headerFilename: ''
+      });
+    }
+    return fetch(url, { credentials: 'include', cache: 'no-store' }).then(function (response) {
+      if (!response.ok) {
+        fail('download_fetch_failed', 'download fetch failed with HTTP ' + response.status);
+      }
+      var length = Number(response.headers.get('content-length') || 0);
+      if (length > MAX_TRANSFER_BYTES) fail('download_too_large', 'download exceeds the 25 MiB limit');
+      var mime = response.headers.get('content-type') || '';
+      var headerFilename = parseContentDisposition(response.headers.get('content-disposition'));
+      var finalUrl = response.url || url;
+      return response.arrayBuffer().then(function (buffer) {
+        if (buffer.byteLength > MAX_TRANSFER_BYTES) fail('download_too_large', 'download exceeds the 25 MiB limit');
+        return {
+          bytes: new Uint8Array(buffer),
+          mime: mime,
+          url: finalUrl.length > 2048 ? finalUrl.slice(0, 2048) : finalUrl,
+          headerFilename: headerFilename
+        };
+      });
+    }, function (error) {
+      fail('download_fetch_failed', 'could not fetch download URL: ' + String((error && error.message) || error));
+    });
+  }
+  var downloadTransferSeq = 0;
+  function nextDownloadTransferId() {
+    downloadTransferSeq += 1;
+    return 'dl-' + Date.now() + '-' + downloadTransferSeq;
+  }
+  function postDownloadError(href, filename, error, transferId) {
+    var code = error && error.code ? error.code : 'download_failed';
+    var message = String((error && error.message) || error || 'download failed');
+    post({
+      type: 'download',
+      ok: false,
+      source: 'click',
+      transferId: transferId || nextDownloadTransferId(),
+      filename: safePageFilename(filename || filenameFromUrl(href)),
+      url: String(href || '').slice(0, 2048),
+      code: code,
+      message: message
+    });
+  }
+  function stagedFilesToTransfer(params, win) {
+    if (!Array.isArray(params.files) || !params.files.length) {
+      fail('param_error', 'files must be a non-empty staged files array');
+    }
+    var dt;
+    try { dt = new win.DataTransfer(); }
+    catch (error) { fail('unsupported_platform', 'DataTransfer is unavailable in this page: ' + String((error && error.message) || error)); }
+    var names = [];
+    var total = 0;
+    for (var i = 0; i < params.files.length; i++) {
+      var entry = params.files[i] || {};
+      if (typeof entry.data !== 'string') fail('param_error', 'staged file is missing base64 data');
+      var bytes = base64ToBytes(entry.data);
+      var name = safePageFilename(entry.name || 'file');
+      var file;
+      var init = { type: String(entry.mime || ''), lastModified: Date.now() };
+      try { file = new win.File([bytes], name, init); }
+      catch (error) {
+        try { file = new File([bytes], name, init); }
+        catch (error2) { fail('param_error', 'could not construct File for upload: ' + String((error2 && error2.message) || error2)); }
+      }
+      dt.items.add(file);
+      names.push(file.name);
+      total += bytes.length;
+    }
+    return { transfer: dt, names: names, total: total };
+  }
+  function dispatchDropFiles(entry, params) {
+    var win = entry.win || window;
+    var built = stagedFilesToTransfer(params, win);
+    var dt = built.transfer;
+    var local = localCenter(entry);
+    function dragEvent(type) {
+      try {
+        return new win.DragEvent(type, {
+          bubbles: true, cancelable: true, composed: true,
+          dataTransfer: dt, clientX: local.x, clientY: local.y
+        });
+      } catch (error) {
+        var event;
+        try { event = new win.Event(type, { bubbles: true, cancelable: true, composed: true }); }
+        catch (error2) {
+          event = document.createEvent('Event');
+          event.initEvent(type, true, true);
+        }
+        try { Object.defineProperty(event, 'dataTransfer', { value: dt }); } catch (error3) {}
+        try { Object.defineProperty(event, 'clientX', { value: local.x }); } catch (error4) {}
+        try { Object.defineProperty(event, 'clientY', { value: local.y }); } catch (error5) {}
+        return event;
+      }
+    }
+    entry.el.dispatchEvent(dragEvent('dragenter'));
+    entry.el.dispatchEvent(dragEvent('dragover'));
+    entry.el.dispatchEvent(dragEvent('drop'));
+    return {
+      target: describe(entry.el),
+      files: built.names,
+      count: built.names.length,
+      bytes: built.total,
+      x: round2(local.x),
+      y: round2(local.y)
+    };
+  }
+
   function handle(method, params) {
     params = params || {};
     if (method === 'menu') {
@@ -2005,12 +2277,394 @@
       if (accepted) inserted = insertTextInto(pasteEntry.el, pasteText);
       return { inserted: inserted, handledByPage: !accepted, target: describe(pasteEntry.el) };
     }
+    if (method === 'setDialogPolicy') {
+      if (typeof params.auto === 'boolean') dialogPolicy.auto = params.auto;
+      if (typeof params.accept === 'boolean') dialogPolicy.accept = params.accept;
+      if (Object.prototype.hasOwnProperty.call(params, 'promptText')) {
+        dialogPolicy.promptText = params.promptText == null ? undefined : String(params.promptText);
+      }
+      return {
+        auto: dialogPolicy.auto,
+        accept: dialogPolicy.accept,
+        promptText: dialogPolicy.promptText === undefined ? null : dialogPolicy.promptText,
+        oneShot: dialogOneShot
+          ? {
+              accept: !!dialogOneShot.accept,
+              text: dialogOneShot.text === undefined ? null : dialogOneShot.text
+            }
+          : null
+      };
+    }
+    if (method === 'dialogs') {
+      var logged = dialogLog.slice();
+      if (params.clear === true) dialogLog = [];
+      return {
+        dialogs: logged,
+        count: logged.length,
+        policy: {
+          auto: dialogPolicy.auto,
+          accept: dialogPolicy.accept,
+          promptText: dialogPolicy.promptText === undefined ? null : dialogPolicy.promptText
+        },
+        oneShot: dialogOneShot
+          ? {
+              accept: !!dialogOneShot.accept,
+              text: dialogOneShot.text === undefined ? null : dialogOneShot.text
+            }
+          : null
+      };
+    }
+    if (method === 'dialog') {
+      var dialogAction = String(params.action == null ? '' : params.action).toLowerCase();
+      if (dialogAction !== 'accept' && dialogAction !== 'dismiss') {
+        fail('param_error', 'dialog requires action accept or dismiss');
+      }
+      if (params.id != null && params.id !== '') {
+        var recorded = null;
+        for (var di = 0; di < dialogLog.length; di++) {
+          if (String(dialogLog[di].id) === String(params.id)) { recorded = dialogLog[di]; break; }
+        }
+        if (!recorded) fail('target_not_found', 'no recorded dialog with id ' + String(params.id));
+        var followup = {
+          action: dialogAction,
+          text: dialogAction === 'accept' && params.text != null ? String(params.text) : null,
+          applied: false,
+          at: Date.now()
+        };
+        recorded.followup = followup;
+        return {
+          id: recorded.id,
+          type: recorded.type,
+          message: recorded.message,
+          response: recorded.response,
+          action: dialogAction,
+          applied: false,
+          followup: followup,
+          note: 'synchronous alert/confirm/prompt already returned; use setDialogPolicy or dialog {action, text, once:true} for future dialogs'
+        };
+      }
+      dialogOneShot = {
+        accept: dialogAction === 'accept',
+        text: dialogAction === 'accept' && params.text != null ? String(params.text) : undefined
+      };
+      return {
+        once: true,
+        action: dialogAction,
+        accept: dialogOneShot.accept,
+        text: dialogOneShot.text === undefined ? null : dialogOneShot.text
+      };
+    }
+    if (method === 'cookies') {
+      if (params.authorize !== true) fail('authorization_required', 'cookies requires explicit authorize:true');
+      var cookieOrigin = location.origin;
+      if (params.url != null && params.url !== '') {
+        var cookieUrlOrigin;
+        try { cookieUrlOrigin = new URL(String(params.url), location.href).origin; }
+        catch (error) { fail('param_error', 'invalid cookie url: ' + String(params.url).slice(0, 120)); }
+        if (cookieUrlOrigin !== cookieOrigin) {
+          fail('origin_not_allowed', 'cookies are limited to the current page origin ' + cookieOrigin + ', not ' + cookieUrlOrigin);
+        }
+      }
+      var cookieAction = String(params.action || 'list').toLowerCase();
+      var cookieMeta = window.__anvilCookieMeta || (window.__anvilCookieMeta = {});
+      function parseDocumentCookies() {
+        var raw = '';
+        try { raw = document.cookie || ''; } catch (error) { fail('cookie_unavailable', 'document.cookie is not readable: ' + String((error && error.message) || error)); }
+        if (!raw) return [];
+        var out = [];
+        var parts = raw.split(';');
+        for (var ci = 0; ci < parts.length; ci++) {
+          var part = parts[ci].trim();
+          if (!part) continue;
+          var eq = part.indexOf('=');
+          if (eq <= 0) continue;
+          var cname = part.slice(0, eq).trim();
+          var cvalue = part.slice(eq + 1);
+          var meta = cookieMeta[cname] || {};
+          out.push({
+            name: cname,
+            value: cvalue,
+            path: meta.path || null,
+            domain: meta.domain || null,
+            expires: meta.expires || null,
+            secure: !!meta.secure,
+            sameSite: meta.sameSite || null,
+            httpOnly: false
+          });
+        }
+        return out;
+      }
+      if (cookieAction === 'list') {
+        var listed = parseDocumentCookies();
+        return {
+          origin: cookieOrigin,
+          action: 'list',
+          cookies: listed,
+          count: listed.length,
+          note: 'only cookies visible to document.cookie on the current origin (non-HttpOnly) are listed; attributes are unknown unless set through this runtime'
+        };
+      }
+      if (cookieAction === 'set') {
+        var setterName = params.name == null ? '' : String(params.name).trim();
+        if (!setterName || !/^[^\s=;,\u0000-\u001f]+$/.test(setterName)) {
+          fail('param_error', 'cookie name is required and must not contain whitespace, =, ; or commas');
+        }
+        var setterValue = params.value == null ? '' : String(params.value);
+        if (/[;\u0000-\u001f]/.test(setterValue)) {
+          fail('param_error', 'cookie value must not contain ; or control characters');
+        }
+        var setterPath = params.path == null ? '/' : String(params.path);
+        if (!setterPath || setterPath.charAt(0) !== '/' || /[;\s\u0000-\u001f]/.test(setterPath)) {
+          fail('param_error', 'cookie path must start with / and contain no whitespace or ;');
+        }
+        var setterDomain = '';
+        if (params.domain != null && String(params.domain).trim() !== '') {
+          var normalizedDomain = String(params.domain).trim().toLowerCase().replace(/^\./, '');
+          var host = String(location.hostname || '').toLowerCase();
+          if (!normalizedDomain || !(host === normalizedDomain || host.endsWith('.' + normalizedDomain))) {
+            fail('origin_not_allowed', 'cookie domain ' + normalizedDomain + ' is outside the current site ' + host);
+          }
+          setterDomain = normalizedDomain;
+        }
+        var setterExpires = null;
+        if (params.expires != null && params.expires !== '') {
+          var expiryDate;
+          if (typeof params.expires === 'number') expiryDate = new Date(params.expires);
+          else expiryDate = new Date(String(params.expires));
+          if (isNaN(expiryDate.getTime())) fail('param_error', 'cookie expires must be epoch milliseconds or a valid date string');
+          setterExpires = expiryDate;
+        }
+        var secureFlag = params.secure === true;
+        var sameSite = params.sameSite == null ? '' : String(params.sameSite);
+        if (sameSite && ['lax', 'strict', 'none'].indexOf(sameSite.toLowerCase()) === -1) {
+          fail('param_error', 'cookie sameSite must be lax, strict or none');
+        }
+        var cookieText = setterName + '=' + setterValue + '; path=' + setterPath;
+        if (setterDomain) cookieText += '; domain=' + setterDomain;
+        if (setterExpires) cookieText += '; expires=' + setterExpires.toUTCString();
+        if (secureFlag) cookieText += '; secure';
+        if (sameSite) cookieText += '; samesite=' + sameSite.toLowerCase();
+        try { document.cookie = cookieText; }
+        catch (error) { fail('cookie_unavailable', 'document.cookie is not writable: ' + String((error && error.message) || error)); }
+        cookieMeta[setterName] = {
+          path: setterPath,
+          domain: setterDomain || null,
+          expires: setterExpires ? setterExpires.toISOString() : null,
+          secure: secureFlag,
+          sameSite: sameSite ? sameSite.toLowerCase() : null
+        };
+        return {
+          origin: cookieOrigin,
+          action: 'set',
+          name: setterName,
+          path: setterPath,
+          domain: setterDomain || null,
+          expires: setterExpires ? setterExpires.toISOString() : null,
+          secure: secureFlag,
+          sameSite: sameSite ? sameSite.toLowerCase() : null,
+          set: true
+        };
+      }
+      if (cookieAction === 'clear') {
+        var targetName = params.name == null ? '' : String(params.name).trim();
+        var current = parseDocumentCookies();
+        var names = [];
+        for (var cj = 0; cj < current.length; cj++) {
+          var cookie = current[cj];
+          if (targetName && cookie.name !== targetName) continue;
+          if (names.indexOf(cookie.name) === -1) names.push(cookie.name);
+        }
+        if (targetName && names.length === 0) names.push(targetName);
+        var cleared = [];
+        var fallbackPath = params.path != null && String(params.path).charAt(0) === '/' ? String(params.path) : '/';
+        for (var ck = 0; ck < names.length; ck++) {
+          var expireText = names[ck] + '=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=' + fallbackPath;
+          var entryMeta = cookieMeta[names[ck]] || {};
+          if (entryMeta.path && entryMeta.path !== fallbackPath) {
+            try { document.cookie = names[ck] + '=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=' + entryMeta.path; } catch (error) {}
+          }
+          try { document.cookie = expireText; } catch (error) {}
+          delete cookieMeta[names[ck]];
+          cleared.push(names[ck]);
+        }
+        return { origin: cookieOrigin, action: 'clear', cleared: cleared, count: cleared.length };
+      }
+      fail('param_error', 'cookies action must be list, set or clear');
+    }
+    if (method === 'storage') {
+      if (params.authorize !== true) fail('authorization_required', 'storage requires explicit authorize:true');
+      var storageArea = String(params.area || 'local').toLowerCase();
+      if (storageArea !== 'local' && storageArea !== 'session') {
+        fail('param_error', 'storage area must be local or session');
+      }
+      var store;
+      try { store = storageArea === 'session' ? window.sessionStorage : window.localStorage; }
+      catch (error) { fail('storage_unavailable', storageArea + 'Storage is not accessible: ' + String((error && error.message) || error)); }
+      if (!store) fail('storage_unavailable', storageArea + 'Storage is unavailable');
+      var storageAction = String(params.action || 'get').toLowerCase();
+      try {
+        if (storageAction === 'get') {
+          if (Object.prototype.hasOwnProperty.call(params, 'key') && params.key !== undefined && params.key !== null) {
+            var getKey = String(params.key);
+            var stored = store.getItem(getKey);
+            return {
+              area: storageArea,
+              action: 'get',
+              key: getKey,
+              found: stored !== null,
+              value: stored
+            };
+          }
+          var entries = {};
+          for (var si = 0; si < store.length; si++) {
+            var keyName = store.key(si);
+            if (keyName == null) continue;
+            entries[keyName] = store.getItem(keyName);
+          }
+          return { area: storageArea, action: 'get', entries: entries, count: store.length };
+        }
+        if (storageAction === 'set') {
+          if (params.key == null || String(params.key) === '') fail('param_error', 'storage set requires a non-empty key');
+          if (params.value === undefined) fail('param_error', 'storage set requires value');
+          var setKey = String(params.key);
+          var setValue;
+          if (typeof params.value === 'string') setValue = params.value;
+          else if (params.value === null) setValue = '';
+          else if (typeof params.value === 'object') setValue = JSON.stringify(params.value);
+          else setValue = String(params.value);
+          store.setItem(setKey, setValue);
+          return { area: storageArea, action: 'set', key: setKey, stored: true, length: setValue.length };
+        }
+        if (storageAction === 'remove') {
+          if (params.key == null || String(params.key) === '') fail('param_error', 'storage remove requires a non-empty key');
+          var removeKey = String(params.key);
+          var existed = store.getItem(removeKey) !== null;
+          store.removeItem(removeKey);
+          return { area: storageArea, action: 'remove', key: removeKey, removed: existed };
+        }
+        if (storageAction === 'clear') {
+          var countBefore = store.length;
+          store.clear();
+          return { area: storageArea, action: 'clear', cleared: countBefore };
+        }
+        fail('param_error', 'storage action must be get, set, remove or clear');
+      } catch (error) {
+        if (error instanceof ToolError) throw error;
+        fail('storage_unavailable', storageArea + 'Storage operation failed: ' + String((error && error.message) || error));
+      }
+    }
+    if (method === 'setInputFiles') {
+      if (params.ref == null && params.selector == null) {
+        fail('target_not_found', 'setInputFiles requires ref or selector for an <input type=file>');
+      }
+      var fileEntry = resolveTarget(params);
+      var input = fileEntry.el;
+      if (tagOf(input) !== 'input' || inputType(input) !== 'file') {
+        fail('wrong_input_type', 'target ' + describe(input) + ' is not an <input type="file">');
+      }
+      var uploadWin = fileEntry.win || window;
+      var uploaded = stagedFilesToTransfer(params, uploadWin);
+      try { input.files = uploaded.transfer.files; }
+      catch (error) {
+        try { Object.defineProperty(input, 'files', { value: uploaded.transfer.files, configurable: true }); }
+        catch (error2) {
+          fail('page_error', 'could not assign files to input: ' + String((error2 && error2.message) || error2));
+        }
+      }
+      try { input.dispatchEvent(new uploadWin.Event('input', { bubbles: true, composed: true })); } catch (error) {}
+      try { input.dispatchEvent(new uploadWin.Event('change', { bubbles: true, composed: true })); } catch (error) {}
+      return {
+        target: describe(input),
+        files: uploaded.names,
+        count: uploaded.names.length,
+        bytes: uploaded.total
+      };
+    }
+    if (method === 'dropFiles') {
+      var dropEntry = null;
+      if (params.ref != null || params.selector != null || params.text != null) {
+        dropEntry = resolveTarget(params);
+      } else if (typeof params.x === 'number' && typeof params.y === 'number') {
+        var dropPoint = pointInfo(Number(params.x), Number(params.y));
+        if (!dropPoint.el) fail('target_not_found', 'no element at drop point ' + params.x + ',' + params.y);
+        dropEntry = { el: dropPoint.el, doc: dropPoint.doc, win: dropPoint.win, frames: dropPoint.frames, path: 'top', shadow: false };
+      } else {
+        fail('param_error', 'dropFiles requires ref, selector or numeric x and y');
+      }
+      return dispatchDropFiles(dropEntry, params);
+    }
+    if (method === 'download') {
+      if (params.url == null && params.ref == null && params.selector == null && params.text == null) {
+        fail('param_error', 'download requires url, ref, selector or text');
+      }
+      var downloadHref = params.url != null && String(params.url) !== '' ? String(params.url) : '';
+      var requestedName = params.filename != null ? String(params.filename) : '';
+      if (!downloadHref) {
+        var downloadEntry = resolveTarget(params);
+        var downloadEl = downloadEntry.el;
+        downloadHref = (downloadEl.getAttribute &&
+          (downloadEl.getAttribute('href') || downloadEl.getAttribute('data-download-url') || downloadEl.getAttribute('src'))) || '';
+        if (!requestedName && downloadEl.getAttribute) {
+          requestedName = downloadEl.getAttribute('download') || downloadEl.getAttribute('data-download-filename') || '';
+        }
+      }
+      if (!downloadHref) fail('param_error', 'download target has no href/url');
+      return fetchDownloadBytes(downloadHref).then(function (result) {
+        var finalName = safePageFilename(requestedName || result.headerFilename || filenameFromUrl(result.url));
+        return {
+          filename: finalName,
+          url: result.url,
+          mime: result.mime || '',
+          bytes: result.bytes.length,
+          base64: bytesToBase64(result.bytes),
+          source: 'explicit'
+        };
+      });
+    }
     if (method === 'snapshotOverlay') return overlaySnapshot();
     if (method === 'clearOverlay') return clearOverlay();
     if (method === 'scrollTo') return scrollToPoint(params);
     if (method === 'scrollIntoView') return scrollToElement(params);
     return fail('unknown_method', 'unknown method: ' + method);
   }
+
+  // ---------------------------------------------------------------------------
+  // Click capture for anchor/button downloads (a[download], blob:, data:)
+  // ---------------------------------------------------------------------------
+  document.addEventListener('click', function (event) {
+    var node = event.target && event.target.nodeType === 1 ? event.target : null;
+    if (!node || !node.closest) return;
+    var trigger = null;
+    try {
+      trigger = node.closest('a[download],a[href^="blob:"],a[href^="data:"],[data-download-url]');
+    } catch (error) { trigger = null; }
+    if (!trigger) return;
+    var href = tagOf(trigger) === 'a' ? trigger.href : trigger.getAttribute('data-download-url');
+    if (!href) {
+      href = trigger.getAttribute('href') || trigger.getAttribute('src') || '';
+    }
+    if (!href) return;
+    event.preventDefault();
+    var requested = trigger.getAttribute('download') || trigger.getAttribute('data-download-filename') || '';
+    if (!requested) requested = filenameFromUrl(href);
+    var transferId = nextDownloadTransferId();
+    fetchDownloadBytes(href).then(function (result) {
+      var finalName = safePageFilename(requested || result.headerFilename || filenameFromUrl(result.url));
+      post({
+        type: 'download',
+        ok: true,
+        source: 'click',
+        transferId: transferId,
+        filename: finalName,
+        url: result.url,
+        mime: result.mime || '',
+        bytes: result.bytes.length,
+        data: bytesToBase64(result.bytes)
+      });
+    }).catch(function (error) {
+      postDownloadError(href, requested, error, transferId);
+    });
+  }, true);
 
   // Keep the host's tab strip and address bar in step with in-page navigation.
   var lastReportedState = '';

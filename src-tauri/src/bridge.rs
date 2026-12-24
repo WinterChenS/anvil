@@ -287,22 +287,15 @@ fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> String {
                 })
                 .map_err(host)
         }
-        "selectTab" => {
-            match params
-                .get("id")
-                .or_else(|| params.get("tabId"))
-                .or_else(|| params.get("tab"))
-                .and_then(Value::as_str)
-            {
-                Some(id) => browser
-                    .select_tab(app, id)
-                    .map(|state| {
-                        show_active(app, browser);
-                        CallReply::value(state)
-                    })
-                    .map_err(host),
-                None => Err(BrowserError::new("param_error", "selectTab requires an id")),
-            }
+        "selectTab" | "switchTab" => match browser.resolve_tab_id(&params) {
+            Ok(id) => browser
+                .select_tab(app, &id)
+                .map(|state| {
+                    show_active(app, browser);
+                    CallReply::new(state, browser.current_post_state())
+                })
+                .map_err(host),
+            Err(error) => Err(error),
         }
         "closeTab" => {
             match params
@@ -319,6 +312,15 @@ fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> String {
             .close()
             .map(|()| CallReply::value(json!(true)))
             .map_err(host),
+        "setInputFiles" => browser.set_input_files(&params),
+        "dropFiles" => browser.drop_files(&params),
+        "setDownloadDir" => browser.set_download_dir(&params),
+        "downloads" => browser.downloads(&params),
+        "waitForDownload" => browser.wait_for_download(&params),
+        "download" => browser.download(&params),
+        "cookies" => browser.cookies(&params),
+        "storage" => browser.storage(&params),
+        "setDialogPolicy" | "dialogs" | "dialog" => browser.call(&method, &params),
         // The picture of the page: what the DOM cannot say — that the layout
         // broke, that a banner covers the button, that the page is blank.
         "screenshot" | "capture" => browser.screenshot(&params),
@@ -374,6 +376,21 @@ pub fn redact_params(method: &str, params: &Value) -> Value {
                     object.insert("functionBody".to_string(), json!("[redacted]"));
                 }
             }
+            "cookies" | "storage" => {
+                if object.contains_key("value") {
+                    object.insert("value".to_string(), json!("[redacted]"));
+                }
+            }
+            "dialog" => {
+                if object.contains_key("text") {
+                    object.insert("text".to_string(), json!("[redacted]"));
+                }
+            }
+            "setDialogPolicy" => {
+                if object.contains_key("promptText") {
+                    object.insert("promptText".to_string(), json!("[redacted]"));
+                }
+            }
             _ => {}
         }
     }
@@ -392,6 +409,8 @@ fn redact_value(value: &mut Value) {
                     || lower.contains("token")
                     || lower == "authorization"
                     || lower == "cookie"
+                    || lower == "data"
+                    || lower == "base64"
                 {
                     *child = json!("[redacted]");
                 } else {
@@ -555,7 +574,7 @@ const RENDER_CLI: &str = r##"#!/usr/bin/env node
 //
 // Navigation / tabs (host):
 //   open|navigate      {"url":"https://example.com","newTab":false,"tabId":"t1"}
-//   tabs | newTab {"url"} | selectTab {"id"} | closeTab {"id"} | close
+//   tabs | newTab {"url"} | selectTab|switchTab {"id"|"tabId"|"tab"|"title"|"url"|"index"} | closeTab {"id"} | close
 //   back | forward | reload
 // Page reading:
 //   text | title | url | html {"selector"?} | metrics
@@ -578,6 +597,21 @@ const RENDER_CLI: &str = r##"#!/usr/bin/env node
 //   press              {"key","ref"?|"selector"?|"text"?,"modifiers"?:["Meta","Shift","Control","Alt"],"repeat"?}
 //   keyDown|keyUp      {"key","ref"?|"selector"?|"text"?,"modifiers"?,"repeat"?}
 //   paste              {"text","ref"|"selector"?}  (host swaps/restores the system clipboard)
+// Dialogs (sync page alert/confirm/prompt):
+//   setDialogPolicy    {"auto":false,"accept":true,"promptText"?}  (default auto=false preserves native calls)
+//   dialogs            {"clear"?}  -> {"dialogs":[{id,type,message,defaultValue,response,at,handled}],"count"}
+//   dialog             {"action":"accept|dismiss","text"?} one-shot; {"id","action"} notes an already-resolved dialog
+// Files / uploads (host reads absolute paths, base64 to page; <=25MB/file, <=50MB total):
+//   setInputFiles      {"ref"|"selector"?,"files":["/abs/file"],"index"?}  -> <input type=file> via DataTransfer
+//   dropFiles          {"ref"|"selector"|"x","y","files":["/abs/file"]}   -> dragenter/dragover/drop with files
+// Downloads (host writes under setDownloadDir; <=25MB; click capture + explicit fetch):
+//   setDownloadDir     {"dir"?}  -> {"dir":"/abs/downloads"}
+//   downloads          {"clear"?} -> {"downloads":[{id,path,bytes,filename,url,tabId,at,mime,source}],"count"}
+//   waitForDownload    {"timeoutMs":10000,"pathContains"?,"count"?} -> matching records/paths
+//   download           {"url"|"ref"|"selector"|"text","filename"?,"path"?} -> host-written file record
+// Cookies / storage (explicit authorize:true required; current origin only; no HttpOnly cookies):
+//   cookies            {"authorize":true,"action":"list|set|clear","name"?,"value"?,"path"?,"domain"?,"expires"?,"url"?}
+//   storage            {"authorize":true,"action":"get|set|remove|clear","area"?:"local|session","key"?,"value"?}
 // Screenshots (CSS px clip; selector scrolled into view):
 //   screenshot         {"path"?,"format"?:"png|jpeg","quality"?,"fullPage"?,"clip"?:{"x","y","w","h"},"selector"?,"snapshotImage"?}
 // Misc:
@@ -587,10 +621,12 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 const usage = `usage: anvil-browser <method> [json-params]
-methods: open navigate tabs newTab selectTab closeTab close back forward reload
+methods: open navigate tabs newTab selectTab switchTab closeTab close back forward reload
          text title url html metrics snapshot boundingBox evaluate waitFor waitForFunction
          click fill hover dblclick longPress mouseMove mouseDown mouseUp drag
-         press keyDown keyUp paste screenshot scroll wait menu hint`
+         press keyDown keyUp paste screenshot scroll wait menu hint
+         setDialogPolicy dialogs dialog setInputFiles dropFiles
+         setDownloadDir downloads waitForDownload download cookies storage`
 const [method, ...rest] = process.argv.slice(2)
 if (!method || method === '--help' || method === '-h' || method === 'help') {
   console.error(usage)
@@ -955,6 +991,7 @@ mod bridge_tests {
             "tabs",
             "newTab",
             "selectTab",
+            "switchTab",
             "closeTab",
             "close",
             "back",
@@ -988,6 +1025,17 @@ mod bridge_tests {
             "wait",
             "menu",
             "hint",
+            "setDialogPolicy",
+            "dialogs",
+            "dialog",
+            "setInputFiles",
+            "dropFiles",
+            "setDownloadDir",
+            "downloads",
+            "waitForDownload",
+            "download",
+            "cookies",
+            "storage",
         ] {
             assert!(RENDER_CLI.contains(method), "CLI usage is missing {method}");
         }
@@ -1010,8 +1058,22 @@ mod bridge_tests {
         assert_eq!(eval["expression"], "[redacted]");
         assert_eq!(eval["args"]["password"], "[redacted]");
         assert_eq!(eval["args"]["token"], "[redacted]");
+        let cookies = redact_params(
+            "cookies",
+            &json!({"authorize": true, "action": "set", "name": "sid", "value": "cookie-secret"}),
+        );
+        assert_eq!(cookies["value"], "[redacted]");
+        let storage = redact_params(
+            "storage",
+            &json!({"authorize": true, "action": "set", "key": "k", "value": "storage-secret"}),
+        );
+        assert_eq!(storage["value"], "[redacted]");
+        let dialog = redact_params("dialog", &json!({"action": "accept", "text": "typed-secret"}));
+        assert_eq!(dialog["text"], "[redacted]");
         let raw = redact_params("click", &json!({"selector": "#go"}));
         assert_eq!(raw["selector"], "#go");
         assert!(!raw.to_string().contains("hunter2"));
+        assert!(!cookies.to_string().contains("cookie-secret"));
+        assert!(!storage.to_string().contains("storage-secret"));
     }
 }

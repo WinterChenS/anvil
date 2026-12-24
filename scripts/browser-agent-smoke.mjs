@@ -9,7 +9,7 @@
 //   node scripts/browser-agent-smoke.mjs [--cli <path>] [--base-url <url>]
 //                                        [--screenshot-dir <dir>] [--no-fullpage]
 // Exit: 0 all steps passed, 1 step failed, 2 configuration/argument error.
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -91,7 +91,7 @@ async function main() {
     : await startFixtureServer(0)
   const steps = []
   const screenshots = []
-  const state = { fixtureUrl: fixture.url, bridgePort, screenshotDir: options.screenshotDir }
+  const state = { fixtureUrl: fixture.url, bridgePort, screenshotDir: options.screenshotDir, p1: {} }
 
   function call(name, method, params) {
     const result = runCli(options.cli, method, params)
@@ -113,6 +113,41 @@ async function main() {
     return result.response
   }
 
+  function expectFailure(name, method, params, expectedCode) {
+    const result = runCli(options.cli, method, params)
+    const response = result.response
+    const ok = result.exitCode !== 0 && response && response.ok === false && response.code === expectedCode
+    steps.push({
+      name,
+      method,
+      exitCode: result.exitCode,
+      ok,
+      code: response && response.code,
+      error: response && response.error,
+    })
+    if (!ok) {
+      throw new Error(`${name} (${method}) expected ${expectedCode}, got exit=${result.exitCode} ${JSON.stringify(response).slice(0, 1200)}`)
+    }
+    if (response.disposition && (response.disposition.delivered !== 'not_delivered' || response.disposition.retry !== 'safe')) {
+      throw new Error(`${name} (${method}) returned unexpected disposition: ${JSON.stringify(response.disposition)}`)
+    }
+    return response
+  }
+
+  async function pollTabs(predicate, timeoutMs = 8000) {
+    const start = Date.now()
+    let last = null
+    while (Date.now() - start < timeoutMs) {
+      const result = runCli(options.cli, 'tabs', {})
+      if (result.exitCode === 0 && result.response && result.response.ok === true) {
+        last = result.response.value
+        if (predicate(last)) return last
+      }
+      await new Promise((resolve) => setTimeout(resolve, 150))
+    }
+    throw new Error('timed out waiting for tabs: ' + JSON.stringify(last))
+  }
+
   async function waitFor(name, params) {
     const response = call(name, 'waitFor', params)
     return response
@@ -123,7 +158,8 @@ async function main() {
   }
 
   try {
-    call('open fixture tab', 'newTab', { url: fixture.url })
+    const fixtureOpened = call('open fixture tab', 'newTab', { url: fixture.url })
+    state.fixtureTabId = fixtureOpened.value && fixtureOpened.value.activeId
     await waitForFunction('fixture ready', "document.readyState === 'complete' && !!window.fixtureState && !!document.getElementById('slider-pointer')", 15000)
     call('wait for fixture url', 'waitFor', { url: fixture.url, timeoutMs: 10000 })
 
@@ -189,6 +225,115 @@ async function main() {
 
     call('click reveal', 'click', { selector: '#reveal' })
     await waitFor('waitFor delayed visible', { selector: '#delayed', state: 'visible', timeoutMs: 5000 })
+
+    // --- P1 capabilities: dialogs, uploads, downloads, authorization, tabs ---
+    call('set auto dialog policy', 'setDialogPolicy', { auto: true, accept: true, promptText: 'fixture-prompt-reply' })
+    call('trigger alert', 'click', { selector: '#alert-btn' })
+    call('trigger confirm', 'click', { selector: '#confirm-btn' })
+    call('trigger prompt', 'click', { selector: '#prompt-btn' })
+    const dialogList = call('list dialogs', 'dialogs', { clear: true }).value
+    const dialogs = (dialogList && dialogList.dialogs) || []
+    const alertDialog = dialogs.find((entry) => entry.type === 'alert')
+    const confirmDialog = dialogs.find((entry) => entry.type === 'confirm')
+    const promptDialog = dialogs.find((entry) => entry.type === 'prompt')
+    if (!alertDialog || !confirmDialog || !promptDialog) {
+      throw new Error('dialog log did not record all three synchronous dialogs: ' + JSON.stringify(dialogs))
+    }
+    if (confirmDialog.response !== true) throw new Error('auto confirm did not return true')
+    if (promptDialog.response !== 'fixture-prompt-reply') throw new Error('auto prompt did not return promptText')
+    call('set one-shot dismiss', 'dialog', { action: 'dismiss', once: true })
+    call('trigger one-shot confirm', 'click', { selector: '#confirm-btn' })
+    await waitForFunction('one-shot confirm dismissed', "window.fixtureState.dialogResults.confirm === false")
+    call('restore native dialog policy', 'setDialogPolicy', { auto: false, accept: true })
+    state.p1.dialogs = { count: dialogs.length, confirm: confirmDialog.response, prompt: promptDialog.response }
+
+    expectFailure('cookies require authorize', 'cookies', { action: 'list' }, 'authorization_required')
+    expectFailure('storage require authorize', 'storage', { action: 'get', area: 'local' }, 'authorization_required')
+    call('set authorized cookie', 'cookies', {
+      authorize: true,
+      action: 'set',
+      name: 'anvil_fixture_cookie',
+      value: 'fixture-cookie-value',
+      path: '/',
+      expires: Date.now() + 60000,
+    })
+    const cookieList = call('list authorized cookies', 'cookies', { authorize: true, action: 'list' }).value
+    if (!cookieList || !Array.isArray(cookieList.cookies) || !cookieList.cookies.some((cookie) => cookie.name === 'anvil_fixture_cookie')) {
+      throw new Error('cookie list did not include the cookie set on the current origin')
+    }
+    call('clear authorized cookie', 'cookies', { authorize: true, action: 'clear', name: 'anvil_fixture_cookie' })
+
+    call('set local storage', 'storage', { authorize: true, action: 'set', area: 'local', key: 'anvil_fixture_key', value: 'fixture-storage' })
+    const localStored = call('get local storage', 'storage', { authorize: true, action: 'get', area: 'local', key: 'anvil_fixture_key' }).value
+    if (!localStored || localStored.value !== 'fixture-storage') throw new Error('localStorage get did not return the value')
+    call('remove local storage', 'storage', { authorize: true, action: 'remove', area: 'local', key: 'anvil_fixture_key' })
+    call('set session storage', 'storage', { authorize: true, action: 'set', area: 'session', key: 'anvil_fixture_session', value: 'session-value' })
+    const sessionStored = call('get session storage', 'storage', { authorize: true, action: 'get', area: 'session', key: 'anvil_fixture_session' }).value
+    if (!sessionStored || sessionStored.value !== 'session-value') throw new Error('sessionStorage get did not return the value')
+    call('clear session storage', 'storage', { authorize: true, action: 'clear', area: 'session' })
+    state.p1.cookies = { authorizedListed: true }
+    state.p1.storage = { local: localStored.value !== undefined, session: sessionStored.value !== undefined }
+
+    const uploadPath = join(options.screenshotDir, 'anvil-upload-fixture.txt')
+    writeFileSync(uploadPath, 'anvil upload fixture content\n')
+    call('set input files', 'setInputFiles', { selector: '#upload', files: [uploadPath] })
+    await waitForFunction('upload files recorded', "Array.isArray(window.fixtureState.uploadedFiles) && window.fixtureState.uploadedFiles.length === 1 && window.fixtureState.uploadedFiles[0].name === 'anvil-upload-fixture.txt'")
+    call('drop files on zone', 'dropFiles', { selector: '#drop-zone', files: [uploadPath] })
+    await waitForFunction('drop files recorded', "Array.isArray(window.fixtureState.droppedFiles) && window.fixtureState.droppedFiles.length === 1 && window.fixtureState.droppedFiles[0].name === 'anvil-upload-fixture.txt'")
+    state.p1.files = { uploaded: true, dropped: true }
+
+    const downloadDir = join(options.screenshotDir, 'downloads')
+    const downloadDirResponse = call('set download dir', 'setDownloadDir', { dir: downloadDir })
+    if (!downloadDirResponse.value || !downloadDirResponse.value.dir) throw new Error('setDownloadDir did not return an absolute dir')
+    call('clear downloads', 'downloads', { clear: true })
+    call('click download link', 'click', { selector: '#download' })
+    const waitedDownload = call('wait for click download', 'waitForDownload', { timeoutMs: 10000, pathContains: 'fixture' })
+    if (!waitedDownload.value || !Array.isArray(waitedDownload.value.paths) || waitedDownload.value.paths.length < 1) {
+      throw new Error('waitForDownload did not return a path for the fixture download')
+    }
+    const clickedDownloadPath = waitedDownload.value.paths[0]
+    if (!existsSync(clickedDownloadPath) || statSync(clickedDownloadPath).size <= 0) {
+      throw new Error('click-intercepted download did not write a non-empty file: ' + clickedDownloadPath)
+    }
+    const explicitDownload = call('explicit data download', 'download', { selector: '#data-download' })
+    if (!explicitDownload.value || !explicitDownload.value.path || !existsSync(explicitDownload.value.path)) {
+      throw new Error('explicit download did not write a file')
+    }
+    if (!readFileSync(explicitDownload.value.path, 'utf8').includes('anvil data download')) {
+      throw new Error('explicit data download content did not match')
+    }
+    call('click blob download', 'click', { selector: '#blob-download' })
+    const blobDownload = call('wait for blob download', 'waitForDownload', { timeoutMs: 10000, pathContains: 'fixture-blob' })
+    const blobPath = blobDownload.value && blobDownload.value.paths && blobDownload.value.paths[0]
+    if (!blobPath || !existsSync(blobPath) || !readFileSync(blobPath, 'utf8').includes('anvil blob download')) {
+      throw new Error('blob click download did not produce the expected file')
+    }
+    const allDownloads = call('list downloads', 'downloads', {}).value
+    if (!allDownloads || allDownloads.count < 3) throw new Error('downloads list did not record all downloads')
+    state.p1.downloads = { click: clickedDownloadPath, explicit: explicitDownload.value.path, blob: blobPath, count: allDownloads.count }
+
+    const tabsBefore = call('tabs before window open', 'tabs', {}).value
+    call('click blank link', 'click', { selector: '#blank-link' })
+    const tabsWithBlank = await pollTabs((value) => Array.isArray(value.tabs) && value.tabs.some((tab) => tab.id !== state.fixtureTabId && String(tab.url || '').includes('window-target.html')))
+    const blankTab = tabsWithBlank.tabs.find((tab) => tab.id !== state.fixtureTabId && String(tab.url || '').includes('window-target.html'))
+    call('switch tab by url', 'switchTab', { url: 'window-target.html' })
+    const activeBlank = call('verify active window target tab', 'tabs', {}).value
+    if (!activeBlank || activeBlank.activeId !== blankTab.id) throw new Error('switchTab by url did not activate the window target tab')
+    call('wait window target loaded', 'waitFor', { selector: '#window-target', state: 'visible', timeoutMs: 8000 })
+    await pollTabs((value) => Array.isArray(value.tabs) && value.tabs.some((tab) => tab.id === blankTab.id && String(tab.title || '').includes('Anvil Window Target')))
+    call('switch tab by title', 'switchTab', { title: 'Anvil Window Target' })
+    call('switch back to fixture by id', 'switchTab', { id: state.fixtureTabId })
+    call('close blank target tab', 'closeTab', { id: blankTab.id })
+
+    call('click open window button', 'click', { selector: '#open-window' })
+    const tabsAfterOpen = await pollTabs((value) => Array.isArray(value.tabs) && value.tabs.some((tab) => !tabsBefore.tabs.some((old) => old.id === tab.id) && String(tab.url || '').includes('window-target.html')))
+    const openedTab = tabsAfterOpen.tabs.find((tab) => !tabsBefore.tabs.some((old) => old.id === tab.id) && String(tab.url || '').includes('window-target.html'))
+    const openedIndex = tabsAfterOpen.tabs.findIndex((tab) => tab.id === openedTab.id)
+    call('switch window tab by index', 'switchTab', { index: openedIndex })
+    call('wait window.open target loaded', 'waitFor', { selector: '#window-target', state: 'visible', timeoutMs: 8000 })
+    call('switch back to fixture after window.open', 'switchTab', { id: state.fixtureTabId })
+    call('close window.open tab', 'closeTab', { id: openedTab.id })
+    state.p1.tabs = { blank: blankTab.id, windowOpen: openedTab.id }
 
     const evaluated = call('evaluate read-only', 'evaluate', {
       expression: '({ title: document.title, slider: window.fixtureState.sliderPointer, url: location.href })',

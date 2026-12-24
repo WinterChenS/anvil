@@ -1,6 +1,6 @@
 # Anvil 浏览器 Agent 操作桥设计（BROWSER-AGENT-01）
 
-状态：P0 实现完成（本机 macOS 自动测试与脚本准备）；真机跨层验收由协调者在隔离实例执行。
+状态：P0 + P1 实现完成（本机 macOS 自动测试与夹具/脚本准备）；真机跨层验收由协调者在隔离实例执行。P2 仍为预留范围。
 关联任务：`docs/tasks/2026-12-24-browser-agent-bridge.md`。
 
 ## 1. 目标与范围
@@ -9,9 +9,11 @@
 
 **阶段 1（P0，本任务已实现）**：协议/错误语义、ref/目标解析、指针序列、跨平台截图、增强 snapshot、waitFor/waitForFunction、完整键盘与粘贴、evaluate、基础查询、测试与验证夹具。
 
-**阶段 2 预留（本次不实现、不写入 CLI usage）**：
-- P1：上传文件（`setInputFiles`）、下载拦截/产物落盘、跨域 iframe 受控代理、多 tab 串行队列/接管授权（control generation）、网络请求拦截/等待、窗口弹窗策略。
-- P2：可访问性树深度/虚拟滚动、录屏/视频、截图自动裁剪与 OCR、脚本注入隔离世界、长期会话 profile/下载管理。
+**阶段 2（BROWSER-02，P1 已实现）**：`switchTab` 别名与多 tab/window.open 接管、同步弹窗策略与记录、文件上传/拖放、下载拦截/落盘与显式下载、显式授权的 cookies/storage 读写，以及登录+滑块验收夹具。CLI usage 已列出全部已实现方法。
+
+**阶段 3 预留（P2，本次不实现、不写入 CLI usage）**：
+- 跨域 iframe 受控代理、多 tab 串行队列/接管授权（control generation）、网络请求拦截/等待。
+- 可访问性树深度/虚拟滚动、录屏/视频、截图自动裁剪与 OCR、脚本注入隔离世界、长期会话 profile/下载分块管理、审计/域白名单/隔离开关/可信物理输入。
 - 接口预留：bridge 的 `_ => browser.call(&method, &params)` 默认路由 + 页面 runtime `handle()` 分派 + 结构化错误/`post_state`/`disposition`；后续方法只需在前端/页面增加 handler，或在 bridge 增加宿主侧方法，复用同一 `CallReply`/`BrowserError` 外壳。未实现方法不会出现在 CLI usage 中。
 
 ## 2. 传输与协议
@@ -134,15 +136,49 @@
 - `snapshotImage:true`：在当前 snapshot 的 refs 上（若 refs 为空则先生成默认 snapshot）临时注入 `data-anvil-ui` 覆盖层（编号+边框，绝对定位随页面滚动，`pointer-events:none`、不影响布局）；截图结束无论成功失败都在 finally 中调用 `clearOverlay` 移除，不永久影响页面事件/布局。
 - 平台实现：macOS 通过 `with_webview` 在 main thread 调用 `WKWebView takeSnapshotWithConfiguration:completionHandler:`（objc2/WebKit），completion 中把 `NSImage` 转 PNG 字节，再统一用 `image` crate 裁剪/拼接/编码；Windows 继续/完善 WebView2 `CapturePreview`；Linux 等不支持平台返回 `unsupported_platform` 并说明「Linux 下浏览器面板是 iframe，没有可栅格化的原生视图；macOS 用 WKWebView，Windows 用 WebView2」。平台捕获失败映射 `screenshot_failed`。
 
+### 4.7 多标签/窗口与弹窗（P1）
+
+- `tabs {}`：保留 `{tabs,activeId,open,port}`；每个 tab 带 `{id,url,title,active}`，新增顶层 `active`（活跃 tab 对象或 null）。`window.open`/`target="_blank"` 经 `on_new_window` 创建新 tab（http/https/file/about 允许；`javascript:` 等其它 scheme 拒绝），随后可用 `tabs` 看到并接管。
+- `switchTab` 是 `selectTab` 的完整别名，接受 `{id}`/`{tabId}`/`{tab}`（精确 tab id）或 `{title}`/`{url}`（精确优先，其次大小写不敏感子串）或 `{index}`（0 起始）。无匹配返回 `target_not_found`，缺参数返回 `param_error`，均为 `not_delivered`/`safe`；成功返回 tabs payload + `post_state`。旧 `selectTab` 也复用同一解析。
+- `setDialogPolicy {auto?:boolean, accept?:boolean, promptText?:string}`：初始化脚本在页面脚本执行前包装 `window.alert/confirm/prompt`，保留原 native 方法。默认 `auto:false` 不劫持：记录后调用 native（保持网页默认行为）。`auto:true` 时：`alert` 记录并返回 `undefined`；`confirm` 记录并返回 `accept`（缺省 `true`）；`prompt` 在 `accept:true` 时记录并返回 `promptText ?? defaultValue ?? ''`，`accept:false` 时记录并返回 `null`。返回 `{auto,accept,promptText,oneShot}`。
+- `dialog {action:"accept"|"dismiss", text?, once?:true, id?}`：不带 `id` 时为一次性策略，只影响下一次同步弹窗：`accept` 返回 `true`（prompt 返回 `text ?? defaultValue`），`dismiss` 返回 `false`/`null`；随后恢复 auto/native 规则。带 `id` 时查找已记录弹窗并写入 `followup`，但因同步弹窗已经执行，返回 `{applied:false, response, followup, note}`，不会篡改已发生的页面返回值；需要影响未来弹窗用 `setDialogPolicy` 或一次性 `dialog`。不能等待 host（同步 API 会阻塞页面）。
+- `dialogs {clear?:boolean}` → `{dialogs:[{id,type,message,defaultValue,response,at,handled}], count, policy, oneShot}`，最多保留最近 200 条；`clear:true` 返回当前列表后清空。`at` 为 epoch ms，`response` 中 `undefined`/native 无返回值归一为 null。不记录到审计日志。
+
+### 4.8 文件上传与拖放（P1）
+
+- `setInputFiles {ref?|selector?, files:[绝对路径...], index?}`：宿主读取文件（二进制安全，base64 传入页面；不把路径/内容写入日志或错误文本），限制单文件 ≤25 MiB、总大小 ≤50 MiB、每次 ≤64 个文件；非绝对路径/空数组/超限为 `param_error`，文件不可读为 `file_read_failed`，均 `not_delivered`/`safe`。页面用该页面窗口的 `DataTransfer` + `File` 构造文件列表并按顺序赋给 `<input type=file>.files`（赋值失败时尝试 `defineProperty`），派发 `input` 与 `change`。目标不是 file input 返回 `wrong_input_type`；无匹配 `target_not_found`；`DataTransfer` 不可用返回 `unsupported_platform`。成功值 `{target, files:[names], count, bytes}` + `post_state`。
+- `dropFiles {ref?|selector?|x,y, files:[...]}`：同样由宿主读取并限制大小；页面构造 `DataTransfer` 文件列表，在目标元素（ref/selector/text 或坐标命中的元素）依次派发 `dragenter`/`dragover`/`drop`（带 `dataTransfer`、局部 client 坐标；不默认补 pointer/mouse 序列），监听 drop 的组件可从 `event.dataTransfer.files` 取到文件。成功值 `{target, files, count, bytes, x, y}` + `post_state`。
+
+### 4.9 下载拦截/显式下载（P1）
+
+- `setDownloadDir {dir?}`：解析并创建目录（相对路径相对用户 home），返回 `{dir:"绝对路径"}` + `post_state`；省略 `dir` 使用 `~/.anvil/downloads`（无 home 回退系统 temp）。目录创建失败 `download_dir_failed`。
+- `downloads {clear?:boolean}`：返回 `{downloads:[{id,path,bytes,filename,url,tabId,at,mime,source}],count,dir,errors}`；`clear:true` 返回当前快照后清空 records 与 errors。`at` 为 epoch ms。最多保留最近 500 条记录/50 条错误。
+- `waitForDownload {timeoutMs?=10000, pathContains?, count?}`：宿主轮询记录；`pathContains` 对 path 做大小写不敏感子串匹配，`count` 为要求匹配条数（省略时要求至少 1 条）。成功 `{matched:true,count,total,downloads,paths,elapsedMs}` + `post_state`；超时 `code:"timeout"`、`not_delivered`/`safe` + `post_state`。
+- 页面点击捕获（document capture 阶段）：命中 `a[download]`、`a[href^="blob:"]`、`a[href^="data:"]`、`[data-download-url]` 时 `preventDefault`，在页面上下文用 `fetch(credentials:'include')`（data: 直接解码）读取字节（≤25 MiB），转为 base64 后以 `{type:"download", ok:true, source:"click", filename, url, mime, bytes, data}` 经页面通道回宿主；宿主按 tab/token 校验，并用 `transferId` 去重（同一消息会经 Tauri IPC 与 loopback 两路到达）后清洗文件名、写盘并记录。页面错误以 `{type:"download", ok:false, code, message, ...}` 回宿主进入 `errors`。文件名经宿主 `sanitize_download_filename` 去除 `/`、`\`、`..`、控制字符与 Windows 保留标点，重名自动追加 `-1` 等避免覆盖；`a[download]`/Content-Disposition 提供文件名。
+- `download {url?|ref?|selector?|text?, filename?, path?}`：在当前页面上下文读取目标 URL（ref/selector 取其 `href`/`data-download-url`/`src`；`data:` 直接解码），响应/默认 30s 超时；base64 回宿主写盘（≤25 MiB，超限 `download_too_large`，解码失败 `download_decode_failed`，读取失败 `download_fetch_failed`，写入失败 `download_write_failed`）。`path` 可指定显式目标（相对路径相对下载目录；若指向目录则追加清洗后的文件名），否则写入下载目录唯一文件名；同时追加到 `downloads` 记录并返回该记录（含 path/bytes/filename/url/tabId/at/mime/source="explicit"）+ `post_state`。
+- 限制：只拦截页面内可捕获的点击与上述显式方法；WebView 原生下载事件/`Content-Disposition: attachment` 触发的浏览器引擎直接下载、未点击的程序化网络下载、跨域受 CORS 限制的 fetch 可能无法读取；传输上限 25 MiB，未做分块续传（P2 预留）。
+
+### 4.10 Cookie / Storage 显式授权（P1）
+
+- `cookies {authorize:true, action:"list"|"set"|"clear", name?, value?, path?, domain?, expires?, url?}`：`authorize` 必须为布尔 `true`，主机与页面双重检查；否则 `code:"authorization_required"`、`not_delivered`/`safe`（并带可用 `post_state`），不触碰页面。只作用于当前标签页的当前 origin，`url` 若给出必须与当前 origin 相同否则 `origin_not_allowed`。只读/写 `document.cookie` 可访问的非 HttpOnly cookie；`list` 返回 `{origin, action:"list", cookies:[{name,value,path?,domain?,expires?,secure,sameSite,httpOnly:false}], count, note}`（已有 cookie 的 Path/Domain/Expires 属性无法从 `document.cookie` 得知，除本 runtime 设置过的由内存 meta 补充外为 null）。`set` 校验名称/值/路径/域名（域名必须是当前 host 或其父域）/`expires`（epoch ms 或日期字符串）/`sameSite`/`secure`，返回不含值回显的 `{origin,action:"set",name,path,domain,expires,secure,sameSite,set:true}`；`clear` 支持按 `name` 或清空当前可见 cookie（尽力按已知 path/默认 `/` 过期，未知 path 或 HttpOnly 无法保证清除），返回 `{origin,action:"clear",cleared,count}`。Cookie 值绝不写入 RPC 日志/审计（`redact_params` 对 cookies/storage 的 value 统一脱敏）。
+- `storage {authorize:true, action:"get"|"set"|"remove"|"clear", area?:"local"|"session", key?, value?}`：同样必须 `authorize:true`，否则 `authorization_required`。只操作当前页面 origin 的 `localStorage`/`sessionStorage`；`get`（带 key 返回 `{area,action:"get",key,found,value}`，不带 key 返回 `{entries,count}`）、`set`（非字符串值按字符串/JSON 存储，返回 `{key,stored,length}` 不回显值）、`remove`（`{key,removed}`）、`clear`（`{cleared}`）。无权限/异常映射 `storage_unavailable`；非法 area/action 为 `param_error`。值同样不进入审计日志。
+
+### 4.11 验收夹具与脚本（P1）
+
+- `scripts/browser-fixtures/login.html` + `login.js`：本地登录夹具，包含账号/密码输入与登录按钮，提交后显示滑块验证（`#captcha-track` 同时监听 `pointerdown/pointermove/pointerup` 与 `mousedown/mousemove/mouseup`，记录 `intermediateSteps`、`maxProgress`、`maxTravel`、事件类型），必须从起点拖过中间步骤并达到最右阈值；验证通过后校验夹具凭据，成功展示欢迎页、更新标题与 `?success=1`（可截图），错误凭据/未拖到位给出失败状态。夹具凭据仅存在于夹具与验收脚本内部，脚本输出与步骤记录不打印。
+- `scripts/browser-agent-login-acceptance.mjs`：只通过 `--cli`（默认 `~/.anvil/bin/anvil-browser.mjs`）和本地夹具服务器执行 `newTab → wait → snapshot → fill 账号/密码（日志脱敏）→ click 登录 → waitFor 滑块可见 → 真实时长+jitter drag 到最右 → waitFor 成功页/文本 → title 校验 → screenshot 落盘 → evaluate 只读读取滑块状态`；参数 `--cli`、`--screenshot-dir`、可选 `--base-url`/`--config`；成功 exit 0，步骤失败 exit 1，缺 CLI/桥配置 exit 2；输出 JSON（每步命令/脱敏参数/退出码/产物路径）。夹具服务器新增 `/login.html`、`/login.js`、`/window-target.html`。
+- `scripts/browser-agent-smoke.mjs` 扩展 P1 覆盖：弹窗策略/记录/one-shot、cookies/storage 未授权拒绝与授权读写、`setInputFiles`/`dropFiles`、`setDownloadDir`/点击下载/data+blob 下载/显式 `download`/`waitForDownload`/`downloads`、`window.open`/`target=_blank` 新 tab 的 `tabs`/`switchTab`（id/url/title/index）/`closeTab`。
+
 ## 5. 安全、授权与错误语义
 
 - 只监听 `127.0.0.1` 随机端口；页面回复必须带当前 tab token，且通过仅授予 `anvil-browser-*` 的能力命令 `browser_page_reply`；`capabilities/browser-pane.json` 仍只含该命令。RPC 只通过本机 CLI/bridge 访问，不暴露给页面。
 - 密码值在 snapshot 中固定掩码，不进入 `post_state.focused/name`；paste/fill/evaluate 文本不写日志，审计使用 `bridge::redact_params`。
 - 剪贴板操作遵循「备份-写入-恢复」且异常路径恢复；恢复失败会作为错误上报而不是静默成功。
-- 错误码：`param_error`、`invalid_url`、`browser_closed`、`browser_pending`、`eval_failed`、`target_not_found`、`stale_ref`、`not_editable`、`timeout`、`expression_error`、`readonly_violation`、`not_serializable`、`result_too_large`、`unsupported_platform`、`screenshot_failed`、`screenshot_too_large`、`screenshot_clip_empty`、`screenshot_scroll_failed`、`screenshot_encode_failed`、`screenshot_write_failed`、`screenshot_overlay_failed`、`clipboard_unavailable`、`clipboard_restore_failed`、`unknown_method`、`page_error`、`host_error`。所有错误都带 `code` 和 `disposition`；宿主超时/关闭/页面错误尽量带 `post_state`。
+- 错误码：`param_error`、`invalid_url`、`browser_closed`、`browser_pending`、`eval_failed`、`target_not_found`、`stale_ref`、`not_editable`、`timeout`、`expression_error`、`readonly_violation`、`not_serializable`、`result_too_large`、`unsupported_platform`、`screenshot_failed`、`screenshot_too_large`、`screenshot_clip_empty`、`screenshot_scroll_failed`、`screenshot_encode_failed`、`screenshot_write_failed`、`screenshot_overlay_failed`、`clipboard_unavailable`、`clipboard_restore_failed`、`unknown_method`、`page_error`、`host_error`、`wrong_input_type`、`file_read_failed`、`download_dir_failed`、`download_write_failed`、`download_too_large`、`download_decode_failed`、`download_fetch_failed`、`download_failed`、`authorization_required`、`origin_not_allowed`、`cookie_unavailable`、`storage_unavailable`。所有错误都带 `code` 和 `disposition`；宿主超时/关闭/页面错误尽量带 `post_state`。P1 超时 disposition：`setInputFiles`/`dropFiles`/`setDialogPolicy`/`dialog`，以及 `cookies`/`storage` 的写动作（set/clear/remove）视为 `maybe_delivered`/`unsafe`；只读查询与参数/授权/目标错误为 `not_delivered`/`safe`。
+- 新增授权边界：cookies/storage 必须显式 `authorize:true`；Host 在转发前拦截并在页面 runtime 再次校验；`redact_params` 对 cookie/storage 的 `value`、`dialog.text`、`setDialogPolicy.promptText`、`base64/data` 字段脱敏；上传/下载只传 base64 不写日志，错误不含文件内容。
 
 ## 6. 验证与限制
 
 - Rust 单测覆盖结构化错误/disposition、动态超时、URL/truthiness 纯 helper、页面脚本关键能力与密码脱敏、截图格式/CSS→像素换算、RPC 兼容、CLI usage 完整性、审计脱敏。
-- 验证夹具：`scripts/browser-fixtures/`（滑块 div ×2 分别监听 pointer/mouse、同源 iframe 按钮、open shadow DOM 按钮、表单/键盘/密码、hover/dblclick/longPress、延迟显示、canvas、文件/下载占位）与 `scripts/browser-agent-smoke.mjs`（通过真实 `anvil-browser.mjs` CLI 调运行中的 Anvil，检查 `~/.anvil/browser.json`，输出 JSON 和截图路径/退出码；自身不启动/干扰真实 Anvil）。
-- 已知限制：不支持跨域 iframe 内部 DOM 操作（只给占位/建议坐标/截图）；closed shadow root 只在宿主为空自定义元素时给提示占位，纯 div 的 closed shadow 无法检测；不覆盖 CSS transform 缩放的 iframe 坐标；fullPage 只垂直接页且 fixed 元素重复；Linux 无原生截图/浏览器面板本就是 iframe；`readOnly` 为部分护栏而非沙箱；Windows/Linux 剪贴板为文本级恢复（macOS 备份全部 pasteboard items）。
+- 验证夹具：`scripts/browser-fixtures/`（滑块 div ×2 分别监听 pointer/mouse、同源 iframe 按钮、open shadow DOM 按钮、表单/键盘/密码、hover/dblclick/longPress、延迟显示、canvas、文件/下载占位，以及 P1 的上传/拖放区、data/blob 下载、弹窗按钮、target=_blank/window.open 入口、`login.html`/`login.js` 与 `window-target.html`）与 `scripts/browser-agent-smoke.mjs`（P0+P1 覆盖，通过真实 `anvil-browser.mjs` CLI 调运行中的 Anvil，检查 `~/.anvil/browser.json`，输出 JSON 和截图路径/退出码；自身不启动/干扰真实 Anvil）、`scripts/browser-agent-login-acceptance.mjs`（登录+滑块验收，输出每步命令/退出码/产物路径，失败 exit 1/缺配置 exit 2）。
+- 已知限制：不支持跨域 iframe 内部 DOM 操作（只给占位/建议坐标/截图），cookies/storage/弹窗/下载均只在当前顶层页面 runtime 和当前 origin 生效，不穿透跨域 iframe；closed shadow root 只在宿主为空自定义元素时给提示占位，纯 div 的 closed shadow 无法检测；不覆盖 CSS transform 缩放的 iframe 坐标；fullPage 只垂直接页且 fixed 元素重复；Linux 无原生截图/浏览器面板本就是 iframe；`readOnly` 为部分护栏而非沙箱；Windows/Linux 剪贴板为文本级恢复（macOS 备份全部 pasteboard items）。P1 限制：同步 `alert/confirm/prompt` 不能等待 host，`dialog {id}` 只能记录 followup 不能改变已返回值；HttpOnly / 未知 path cookies 不在 `document.cookie` 可见范围、无法保证列出/清除；下载拦截仅覆盖 click 捕获与显式 `download`，不接管 WebView 原生下载/未点击请求/CORS 阻断的跨域 fetch，单文件上限 25 MiB 且未分块；上传文件上限 25 MiB/文件、50 MiB/总；dropFiles 默认不补 pointer/mouse 序列。

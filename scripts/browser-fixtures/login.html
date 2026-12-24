@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Anvil Fixture Login</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; margin: 28px; color: #141416; background: #f7f8fa; }
+    main { max-width: 440px; padding: 24px; border: 1px solid #d7dae3; border-radius: 12px; background: #fff; box-shadow: 0 8px 28px rgba(20, 20, 22, .08); }
+    h1 { margin: 0 0 6px; font-size: 20px; }
+    h2 { margin: 0 0 10px; font-size: 18px; }
+    p { margin: 6px 0; }
+    label { display: block; margin: 14px 0 4px; font-weight: 600; }
+    input { width: 100%; padding: 9px 11px; border: 1px solid #b9bfd0; border-radius: 8px; font: inherit; }
+    input:focus { outline: 2px solid #3b6ef5; outline-offset: 1px; }
+    button { margin-top: 16px; padding: 10px 18px; border: 0; border-radius: 8px; background: #3b6ef5; color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
+    [hidden] { display: none !important; }
+    .error { margin-top: 14px; padding: 9px 11px; border-radius: 8px; background: #fde8e8; color: #a51d1d; }
+    .track { position: relative; width: 320px; height: 44px; margin: 14px 0 8px; border-radius: 10px; background: #e5e8f0; touch-action: none; user-select: none; overflow: hidden; }
+    .track .fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: #cfe0ff; }
+    .thumb { position: absolute; top: 4px; left: 0; width: 44px; height: 36px; display: flex; align-items: center; justify-content: center; border-radius: 8px; background: #3b6ef5; color: #fff; font-weight: 700; box-shadow: 0 2px 8px rgba(59, 110, 245, .35); cursor: grab; }
+    .panel { margin-top: 18px; }
+    #success-panel { padding: 16px; border-radius: 10px; background: #e8f7ee; color: #135c2d; }
+    #captcha-panel { padding: 16px; border-radius: 10px; background: #f1f4ff; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Anvil Fixture Login</h1>
+    <p>本地夹具：登录后需要完成滑块验证。</p>
+
+    <form id="login-form" novalidate>
+      <label for="login-account">账号</label>
+      <input id="login-account" name="account" type="text" autocomplete="username" placeholder="请输入账号" />
+      <label for="login-password">密码</label>
+      <input id="login-password" name="password" type="password" autocomplete="current-password" placeholder="请输入密码" />
+      <button id="login-submit" type="submit">登录</button>
+    </form>
+
+    <div id="login-error" class="error" role="alert" hidden></div>
+
+    <section id="captcha-panel" class="panel" hidden>
+      <h2>安全验证</h2>
+      <p>按住滑块，拖到最右端完成验证。</p>
+      <div id="captcha-track" class="track" role="slider" aria-label="安全验证滑块" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+        <div id="captcha-fill" class="fill"></div>
+        <div id="captcha-thumb" class="thumb">→</div>
+      </div>
+      <div id="captcha-status" aria-live="polite">等待拖动</div>
+      <div id="captcha-error" class="error" role="alert" hidden></div>
+    </section>
+
+    <section id="success-panel" class="panel" hidden>
+      <h2 id="success-title">登录成功</h2>
+      <p>欢迎，<span id="account-name"></span></p>
+      <p id="success-status">滑块验证通过，已进入目标页。</p>
+    </section>
+  </main>
+  <script src="/login.js"></script>
+</body>
+</html>

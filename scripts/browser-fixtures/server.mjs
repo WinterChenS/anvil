@@ -14,6 +14,9 @@ const files = new Map([
   ['/iframe.html', ['iframe.html', 'text/html; charset=utf-8']],
   ['/fixture.js', ['fixture.js', 'text/javascript; charset=utf-8']],
   ['/download.txt', ['download.txt', 'text/plain; charset=utf-8']],
+  ['/login.html', ['login.html', 'text/html; charset=utf-8']],
+  ['/login.js', ['login.js', 'text/javascript; charset=utf-8']],
+  ['/window-target.html', ['window-target.html', 'text/html; charset=utf-8']],
 ])
 
 export async function startFixtureServer(port = 0) {

@@ -21,6 +21,7 @@
 //! invisible to a DOM query.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -535,6 +536,10 @@ pub fn is_mutating_method(method: &str) -> bool {
             | "menu"
             | "hint"
             | "snapshotOverlay"
+            | "setInputFiles"
+            | "dropFiles"
+            | "setDialogPolicy"
+            | "dialog"
     )
 }
 
@@ -577,8 +582,11 @@ fn timeout_disposition(method: &str, params: &Value) -> (&'static str, &'static 
         .get("readOnly")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let action = params.get("action").and_then(Value::as_str).unwrap_or("");
     let mutating = is_mutating_method(method)
-        || (method == "evaluate" && !read_only);
+        || (method == "evaluate" && !read_only)
+        || (method == "cookies" && matches!(action, "set" | "clear"))
+        || (method == "storage" && matches!(action, "set" | "remove" | "clear"));
     if mutating {
         ("maybe_delivered", "unsafe")
     } else {
@@ -709,6 +717,15 @@ struct TabTable {
     next: u64,
 }
 
+#[derive(Default)]
+struct DownloadState {
+    dir: Option<PathBuf>,
+    records: Vec<Value>,
+    errors: Vec<Value>,
+    next_id: u64,
+    seen_transfers: Vec<String>,
+}
+
 /// Clamp the pause an agent asked for, in milliseconds.
 fn wait_ms(params: &Value) -> u64 {
     params
@@ -716,6 +733,348 @@ fn wait_ms(params: &Value) -> u64 {
         .and_then(Value::as_u64)
         .unwrap_or(500)
         .min(5000)
+}
+
+const MAX_UPLOAD_FILE_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_UPLOAD_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
+
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_ALPHABET[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(B64_ALPHABET[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64_ALPHABET[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_ALPHABET[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn b64_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bytes.len() % 4 == 1 {
+        return Err("invalid base64 length".to_string());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let mut index = 0;
+    while index < bytes.len() {
+        let remaining = bytes.len() - index;
+        let take = remaining.min(4);
+        let mut chunk = [0u8; 4];
+        let mut padding = 0usize;
+        for slot in 0..take {
+            let byte = bytes[index + slot];
+            if byte == b'=' {
+                if slot < 2 || index + take != bytes.len() {
+                    return Err("invalid base64 padding".to_string());
+                }
+                chunk[slot] = 0;
+                padding += 1;
+            } else {
+                chunk[slot] = b64_value(byte)
+                    .ok_or_else(|| "invalid base64 character".to_string())?;
+            }
+        }
+        if padding > 0 && take != 4 {
+            return Err("invalid base64 padding".to_string());
+        }
+        let triple = ((chunk[0] as u32) << 18)
+            | ((chunk[1] as u32) << 12)
+            | ((chunk[2] as u32) << 6)
+            | (chunk[3] as u32);
+        out.push(((triple >> 16) & 0xff) as u8);
+        if take > 2 && padding < 2 {
+            out.push(((triple >> 8) & 0xff) as u8);
+        }
+        if take > 3 && padding == 0 {
+            out.push((triple & 0xff) as u8);
+        }
+        index += take;
+    }
+    Ok(out)
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn default_download_dir() -> PathBuf {
+    home_dir()
+        .map(|home| home.join(".anvil").join("downloads"))
+        .unwrap_or_else(|| std::env::temp_dir().join("anvil-downloads"))
+}
+
+fn resolve_download_dir(explicit: Option<&str>) -> Result<PathBuf, BrowserError> {
+    let raw = explicit.map(str::trim).filter(|value| !value.is_empty());
+    let dir = match raw {
+        Some(raw) => {
+            let path = PathBuf::from(raw);
+            if path.is_absolute() {
+                path
+            } else if let Some(home) = home_dir() {
+                home.join(path)
+            } else {
+                path
+            }
+        }
+        None => default_download_dir(),
+    };
+    std::fs::create_dir_all(&dir).map_err(|error| {
+        BrowserError::new(
+            "download_dir_failed",
+            format!("cannot create download directory {}: {error}", dir.display()),
+        )
+    })?;
+    let absolute = if dir.is_absolute() {
+        dir.clone()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&dir))
+            .unwrap_or_else(|_| dir.clone())
+    };
+    let canonical = absolute.canonicalize().unwrap_or(absolute);
+    Ok(plain_path(&canonical))
+}
+
+/// Turn a page/remote supplied filename into a single safe file name.
+///
+/// Path separators are dropped by taking only the final component, Windows
+/// reserved punctuation and control characters become `_`, leading/trailing
+/// dots and spaces are stripped, and the result is bounded in length.
+pub fn sanitize_download_filename(raw: &str) -> String {
+    let base = raw
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .last()
+        .unwrap_or("");
+    let mut cleaned = String::new();
+    for ch in base.chars() {
+        if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '/' | '\\') {
+            cleaned.push('_');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        return "download".to_string();
+    }
+    let mut limited: String = trimmed.chars().take(180).collect();
+    let upper = limited
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    ) {
+        limited.insert(0, '_');
+    }
+    limited
+}
+
+fn unique_download_path(dir: &Path, filename: &str) -> PathBuf {
+    let candidate = dir.join(filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(filename);
+    let stem = path.file_stem().and_then(|value| value.to_str()).unwrap_or("download");
+    let extension = path.extension().and_then(|value| value.to_str());
+    for index in 1..=9999 {
+        let name = match extension {
+            Some(extension) => format!("{stem}-{index}.{extension}"),
+            None => format!("{stem}-{index}"),
+        };
+        let next = dir.join(name);
+        if !next.exists() {
+            return next;
+        }
+    }
+    dir.join(filename)
+}
+
+fn guess_mime(filename: &str) -> &'static str {
+    let extension = Path::new(filename)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "txt" => "text/plain",
+        "html" | "htm" => "text/html",
+        "js" | "mjs" => "text/javascript",
+        "json" => "application/json",
+        "css" => "text/css",
+        "csv" => "text/csv",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|gap| gap.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Read upload/drop files on the host, enforcing size ceilings, and return
+/// JSON-safe staged entries carrying base64 bytes for the page.
+///
+/// Paths and bytes are never echoed in errors, and only the staged base64 is
+/// sent to the page action (the page never sees host file paths).
+fn stage_files(params: &Value, max_file: u64, max_total: u64) -> Result<Value, BrowserError> {
+    let files = params
+        .get("files")
+        .and_then(Value::as_array)
+        .filter(|files| !files.is_empty())
+        .ok_or_else(|| {
+            BrowserError::new("param_error", "files must be a non-empty array of absolute paths")
+        })?;
+    if files.len() > 64 {
+        return Err(BrowserError::new(
+            "param_error",
+            "too many files (limit 64 per call)",
+        ));
+    }
+    let mut staged = Vec::with_capacity(files.len());
+    let mut total: u64 = 0;
+    for item in files {
+        let raw = item.as_str().map(str::trim).unwrap_or("");
+        if raw.is_empty() {
+            return Err(BrowserError::new(
+                "param_error",
+                "each file must be a non-empty absolute path",
+            ));
+        }
+        let path = PathBuf::from(raw);
+        if !path.is_absolute() {
+            return Err(BrowserError::new(
+                "param_error",
+                format!("file path must be absolute: {raw}"),
+            ));
+        }
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .map(sanitize_download_filename)
+            .unwrap_or_else(|| "file".to_string());
+        let metadata = std::fs::metadata(&path).map_err(|error| {
+            BrowserError::new(
+                "file_read_failed",
+                format!("could not read file {raw}: {error}"),
+            )
+        })?;
+        if !metadata.is_file() {
+            return Err(BrowserError::new(
+                "file_read_failed",
+                format!("not a regular file: {raw}"),
+            ));
+        }
+        let size = metadata.len();
+        if size > max_file {
+            return Err(BrowserError::new(
+                "param_error",
+                format!(
+                    "file {name} is {} bytes; single-file limit is {max_file} bytes",
+                    size
+                ),
+            ));
+        }
+        total = total.saturating_add(size);
+        if total > max_total {
+            return Err(BrowserError::new(
+                "param_error",
+                format!("total upload size exceeds limit of {max_total} bytes"),
+            ));
+        }
+        let bytes = std::fs::read(&path).map_err(|error| {
+            BrowserError::new(
+                "file_read_failed",
+                format!("could not read file {raw}: {error}"),
+            )
+        })?;
+        if bytes.len() as u64 > max_file {
+            return Err(BrowserError::new(
+                "param_error",
+                format!(
+                    "file {name} grew to {} bytes; single-file limit is {max_file} bytes",
+                    bytes.len()
+                ),
+            ));
+        }
+        if total.saturating_sub(size).saturating_add(bytes.len() as u64) > max_total {
+            return Err(BrowserError::new(
+                "param_error",
+                format!("total upload size exceeds limit of {max_total} bytes"),
+            ));
+        }
+        total = total.saturating_sub(size).saturating_add(bytes.len() as u64);
+        staged.push(json!({
+            "name": name,
+            "size": bytes.len(),
+            "mime": guess_mime(&name),
+            "data": base64_encode(&bytes),
+        }));
+    }
+    Ok(json!({
+        "files": staged,
+        "count": staged.len(),
+        "totalBytes": total,
+    }))
+}
+
+/// Whether `on_new_window` should open the URL in a new pane tab. Only web,
+/// local-file and blank URLs are accepted; script/javascript schemes are not.
+pub fn new_window_target(url: &tauri::Url) -> Option<String> {
+    match url.scheme() {
+        "http" | "https" | "file" | "about" => Some(url.to_string()),
+        _ => None,
+    }
 }
 
 pub struct Browser {
@@ -739,6 +1098,8 @@ pub struct Browser {
     /// The app handle is attached after Tauri builds the app so page state
     /// reports and tab mutations can notify the window.
     app: Mutex<Option<AppHandle>>,
+    /// Where intercepted/explicit downloads are written and what finished.
+    downloads: Mutex<DownloadState>,
 }
 
 fn new_token() -> String {
@@ -787,6 +1148,7 @@ impl Browser {
             bounds: Mutex::new((0.0, 0.0, 0.0, 0.0)),
             placements: AtomicU64::new(0),
             app: Mutex::new(None),
+            downloads: Mutex::new(DownloadState::default()),
         }
     }
 
@@ -829,7 +1191,7 @@ impl Browser {
         (url, title)
     }
 
-    fn current_post_state(&self) -> Option<Value> {
+    pub(crate) fn current_post_state(&self) -> Option<Value> {
         let (url, title) = self.current_url_title();
         match (url, title) {
             (None, None) => None,
@@ -907,15 +1269,96 @@ impl Browser {
                 })
             })
             .collect();
+        let active = table
+            .active
+            .as_deref()
+            .and_then(|id| table.tabs.iter().find(|tab| tab.id == id))
+            .map(|tab| {
+                serde_json::json!({
+                    "id": tab.id,
+                    "url": tab.url,
+                    "title": tab.title,
+                    "active": true,
+                })
+            });
         serde_json::json!({
             "tabs": tabs,
             "activeId": table.active,
+            "active": active,
             "open": table
                 .tabs
                 .iter()
                 .any(|tab| tab.webview.is_some()),
             "port": self.port(),
         })
+    }
+
+    /// Resolve a tab selector for `selectTab`/`switchTab`: exact id/tabId/tab,
+    /// then title/url (exact, then case-insensitive substring), then 0-based
+    /// index. Structured errors stay `not_delivered`/`safe`.
+    pub fn resolve_tab_id(&self, params: &Value) -> Result<String, BrowserError> {
+        let table = self
+            .tabs
+            .lock()
+            .map_err(|_| BrowserError::new("host_error", "browser tabs"))?;
+        for key in ["id", "tabId", "tab"] {
+            if let Some(value) = params.get(key) {
+                let raw = value.as_str().map(str::trim).filter(|s| !s.is_empty());
+                let Some(raw) = raw else {
+                    return Err(BrowserError::new(
+                        "param_error",
+                        format!("{key} must be a non-empty tab id string"),
+                    ));
+                };
+                if table.tabs.iter().any(|tab| tab.id == raw) {
+                    return Ok(raw.to_string());
+                }
+                return Err(BrowserError::new(
+                    "target_not_found",
+                    format!("no browser tab {raw}"),
+                ));
+            }
+        }
+        for key in ["title", "url"] {
+            if let Some(wanted) = params
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let pick = |candidate: &str| candidate == wanted;
+                if let Some(tab) = table.tabs.iter().find(|tab| match key {
+                    "title" => pick(&tab.title),
+                    _ => pick(&tab.url),
+                }) {
+                    return Ok(tab.id.clone());
+                }
+                let lower = wanted.to_lowercase();
+                if let Some(tab) = table.tabs.iter().find(|tab| {
+                    let field = if key == "title" { &tab.title } else { &tab.url };
+                    field.to_lowercase().contains(&lower)
+                }) {
+                    return Ok(tab.id.clone());
+                }
+                return Err(BrowserError::new(
+                    "target_not_found",
+                    format!("no browser tab matches {key} {wanted}"),
+                ));
+            }
+        }
+        if let Some(index) = params.get("index") {
+            let raw = index.as_u64().ok_or_else(|| {
+                BrowserError::new("param_error", "index must be a non-negative integer")
+            })?;
+            let tab = table.tabs.get(raw as usize).ok_or_else(|| {
+                BrowserError::new("target_not_found", format!("no browser tab at index {raw}"))
+            })?;
+            return Ok(tab.id.clone());
+        }
+        Err(BrowserError::new(
+            "param_error",
+            "selectTab/switchTab requires id, tabId, tab, title, url or index",
+        ))
     }
 
     fn emit_tabs(&self) {
@@ -1292,12 +1735,12 @@ impl Browser {
                 // child webview is handed to a worker: `add_child` waits for
                 // the main thread and would otherwise wait for itself.
                 .on_new_window(move |url, _features| {
-                    if url.scheme() != "about" {
+                    if let Some(target) = new_window_target(&url) {
                         let app = follow_app.clone();
                         let watcher = watcher_new.clone();
                         std::thread::spawn(move || {
                             if let Some(browser) = watcher.as_ref() {
-                                let _ = browser.new_tab(&app, Some(url.to_string()), true);
+                                let _ = browser.new_tab(&app, Some(target), true);
                             }
                         });
                     }
@@ -1727,11 +2170,18 @@ impl Browser {
     }
 
     fn apply_reply(&self, tab_id: &str, value: &Value) {
-        if value.get("type").and_then(Value::as_str) == Some("state") {
-            let url = value.get("url").and_then(Value::as_str).map(str::to_string);
-            let title = value.get("title").and_then(Value::as_str).map(str::to_string);
-            self.note_state(tab_id, url, title);
-            return;
+        match value.get("type").and_then(Value::as_str) {
+            Some("state") => {
+                let url = value.get("url").and_then(Value::as_str).map(str::to_string);
+                let title = value.get("title").and_then(Value::as_str).map(str::to_string);
+                self.note_state(tab_id, url, title);
+                return;
+            }
+            Some("download") => {
+                self.handle_download_message(tab_id, value);
+                return;
+            }
+            _ => {}
         }
         let Some(id) = value.get("id").and_then(Value::as_u64) else {
             return;
@@ -2122,6 +2572,468 @@ impl Browser {
                 Err(error)
             }
         }
+    }
+
+    /// Stage host file bytes and hand them to the page's DataTransfer/file
+    /// input action. File paths stay on the host; only names and base64 cross.
+    pub fn set_input_files(&self, params: &Value) -> Reply {
+        let staged = stage_files(params, MAX_UPLOAD_FILE_BYTES, MAX_UPLOAD_TOTAL_BYTES)?;
+        let mut page = params.clone();
+        page["files"] = staged["files"].clone();
+        self.call("setInputFiles", &page)
+    }
+
+    /// Stage host file bytes for a page drop event carrying DataTransfer files.
+    pub fn drop_files(&self, params: &Value) -> Reply {
+        let staged = stage_files(params, MAX_UPLOAD_FILE_BYTES, MAX_UPLOAD_TOTAL_BYTES)?;
+        let mut page = params.clone();
+        page["files"] = staged["files"].clone();
+        self.call("dropFiles", &page)
+    }
+
+    fn require_authorize(&self, method: &str, params: &Value) -> Result<(), BrowserError> {
+        if params.get("authorize").and_then(Value::as_bool) == Some(true) {
+            return Ok(());
+        }
+        Err(
+            BrowserError::new(
+                "authorization_required",
+                format!("{method} requires explicit authorization: pass authorize:true"),
+            )
+            .with_post_state(self.current_post_state()),
+        )
+    }
+
+    /// Cookie list/set/clear limited to the current page origin; explicit
+    /// `authorize:true` is enforced here and again in the page runtime.
+    pub fn cookies(&self, params: &Value) -> Reply {
+        self.require_authorize("cookies", params)?;
+        self.call("cookies", params)
+    }
+
+    pub fn storage(&self, params: &Value) -> Reply {
+        self.require_authorize("storage", params)?;
+        self.call("storage", params)
+    }
+
+    pub fn set_download_dir(&self, params: &Value) -> Reply {
+        let raw = match params.get("dir") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) if text.trim().is_empty() => None,
+            Some(Value::String(text)) => Some(text.as_str()),
+            Some(_) => {
+                return Err(BrowserError::new(
+                    "param_error",
+                    "setDownloadDir dir must be a path string",
+                ));
+            }
+        };
+        let dir = resolve_download_dir(raw)?;
+        {
+            let mut state = self
+                .downloads
+                .lock()
+                .map_err(|_| BrowserError::new("host_error", "downloads"))?;
+            state.dir = Some(dir.clone());
+        }
+        Ok(CallReply::new(
+            json!({ "dir": plain_path(&dir).display().to_string() }),
+            self.current_post_state(),
+        ))
+    }
+
+    pub fn downloads(&self, params: &Value) -> Reply {
+        let mut state = self
+            .downloads
+            .lock()
+            .map_err(|_| BrowserError::new("host_error", "downloads"))?;
+        let dir = state
+            .dir
+            .clone()
+            .unwrap_or_else(default_download_dir);
+        let records = state.records.clone();
+        let errors = state.errors.clone();
+        if params.get("clear").and_then(Value::as_bool) == Some(true) {
+            state.records.clear();
+            state.errors.clear();
+            state.seen_transfers.clear();
+        }
+        drop(state);
+        Ok(CallReply::new(
+            json!({
+                "downloads": records,
+                "count": records.len(),
+                "dir": plain_path(&dir).display().to_string(),
+                "errors": errors,
+            }),
+            self.current_post_state(),
+        ))
+    }
+
+    pub fn wait_for_download(&self, params: &Value) -> Reply {
+        let start = Instant::now();
+        let timeout_ms = params
+            .get("timeoutMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(10_000)
+            .clamp(1, 120_000);
+        let interval_ms = params
+            .get("intervalMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(100)
+            .clamp(10, 2_000);
+        let path_contains = params
+            .get("pathContains")
+            .or_else(|| params.get("path_contains"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_lowercase);
+        let wanted_count = match params.get("count") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let count = value.as_u64().filter(|count| *count > 0).ok_or_else(|| {
+                    BrowserError::new("param_error", "waitForDownload count must be a positive integer")
+                })?;
+                Some(count)
+            }
+        };
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let records = {
+                let state = self
+                    .downloads
+                    .lock()
+                    .map_err(|_| BrowserError::new("host_error", "downloads"))?;
+                state.records.clone()
+            };
+            let matched: Vec<Value> = records
+                .iter()
+                .filter(|record| match &path_contains {
+                    Some(needle) => record
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(|path| path.to_lowercase().contains(needle))
+                        .unwrap_or(false),
+                    None => true,
+                })
+                .cloned()
+                .collect();
+            let enough = match wanted_count {
+                Some(count) => matched.len() as u64 >= count,
+                None => !matched.is_empty(),
+            };
+            if enough {
+                let paths: Vec<Value> = matched
+                    .iter()
+                    .filter_map(|record| record.get("path").cloned())
+                    .collect();
+                return Ok(CallReply::new(
+                    json!({
+                        "matched": true,
+                        "count": matched.len(),
+                        "total": records.len(),
+                        "downloads": matched,
+                        "paths": paths,
+                        "elapsedMs": start.elapsed().as_millis() as u64,
+                    }),
+                    self.current_post_state(),
+                ));
+            }
+            if Instant::now() >= deadline {
+                let mut error = BrowserError::new(
+                    "timeout",
+                    format!(
+                        "waitForDownload timed out after {timeout_ms}ms (have {} downloads, want {})",
+                        records.len(),
+                        wanted_count
+                            .map(|count| count.to_string())
+                            .unwrap_or_else(|| "at least 1".to_string())
+                    ),
+                );
+                error.post_state = self.current_post_state();
+                return Err(error);
+            }
+            let sleep_for = Duration::from_millis(interval_ms)
+                .min(deadline.saturating_duration_since(Instant::now()));
+            std::thread::sleep(sleep_for);
+        }
+    }
+
+    fn download_dir(&self) -> Result<PathBuf, BrowserError> {
+        let mut state = self
+            .downloads
+            .lock()
+            .map_err(|_| BrowserError::new("host_error", "downloads"))?;
+        if let Some(dir) = &state.dir {
+            return Ok(dir.clone());
+        }
+        let dir = resolve_download_dir(None)?;
+        state.dir = Some(dir.clone());
+        Ok(dir)
+    }
+
+    /// Write download bytes to the configured directory and append a record.
+    fn save_download_bytes(
+        &self,
+        tab_id: &str,
+        filename: &str,
+        url: &str,
+        mime: &str,
+        source: &str,
+        bytes: &[u8],
+        explicit_path: Option<&Path>,
+    ) -> Result<Value, BrowserError> {
+        if bytes.len() > MAX_DOWNLOAD_BYTES {
+            return Err(BrowserError::new(
+                "download_too_large",
+                format!(
+                    "download is {} bytes; limit is {MAX_DOWNLOAD_BYTES} bytes",
+                    bytes.len()
+                ),
+            ));
+        }
+        let dir = self.download_dir()?;
+        let safe_name = sanitize_download_filename(filename);
+        let destination = match explicit_path {
+            Some(raw) => {
+                let mut destination = if raw.is_absolute() {
+                    raw.to_path_buf()
+                } else {
+                    dir.join(raw)
+                };
+                let raw_text = raw.to_string_lossy();
+                if destination.is_dir() || raw_text.ends_with('/') || raw_text.ends_with('\\') {
+                    destination = destination.join(&safe_name);
+                }
+                destination
+            }
+            None => unique_download_path(&dir, &safe_name),
+        };
+        if let Some(parent) = destination.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                BrowserError::new(
+                    "download_write_failed",
+                    format!("cannot create {}: {error}", parent.display()),
+                )
+            })?;
+        }
+        std::fs::write(&destination, bytes).map_err(|error| {
+            BrowserError::new(
+                "download_write_failed",
+                format!("cannot write {}: {error}", destination.display()),
+            )
+        })?;
+        let url = if url.chars().count() > 4096 {
+            url.chars().take(4096).collect::<String>()
+        } else {
+            url.to_string()
+        };
+        let record = {
+            let mut state = self
+                .downloads
+                .lock()
+                .map_err(|_| BrowserError::new("host_error", "downloads"))?;
+            state.next_id += 1;
+            let id = state.next_id;
+            let record = json!({
+                "id": id,
+                "path": plain_path(&destination).display().to_string(),
+                "bytes": bytes.len(),
+                "filename": safe_name,
+                "url": url,
+                "mime": mime,
+                "tabId": tab_id,
+                "source": source,
+                "at": now_ms(),
+            });
+            state.records.push(record.clone());
+            if state.records.len() > 500 {
+                state.records.remove(0);
+            }
+            record
+        };
+        Ok(record)
+    }
+
+    fn record_download_error(&self, tab_id: &str, value: &Value, message: String) {
+        if let Ok(mut state) = self.downloads.lock() {
+            let filename = value
+                .get("filename")
+                .and_then(Value::as_str)
+                .unwrap_or("download");
+            let url = value.get("url").and_then(Value::as_str).unwrap_or("");
+            let code = value
+                .get("code")
+                .or_else(|| value.get("error").and_then(|error| error.get("code")))
+                .and_then(Value::as_str)
+                .unwrap_or("download_failed");
+            state.errors.push(json!({
+                "tabId": tab_id,
+                "filename": sanitize_download_filename(filename),
+                "url": url.chars().take(4096).collect::<String>(),
+                "code": code,
+                "message": message,
+                "at": now_ms(),
+            }));
+            if state.errors.len() > 50 {
+                state.errors.remove(0);
+            }
+        }
+    }
+
+    /// Handle an unsolicited page download message (`type:"download"`), which
+    /// is written under the configured download dir and recorded.
+    fn handle_download_message(&self, tab_id: &str, value: &Value) {
+        // The page posts each answer on both the IPC and loopback channels;
+        // normal commands dedupe by pending id, while download messages carry
+        // their own transfer id so one click is written and recorded once.
+        if let Some(transfer_id) = value.get("transferId").and_then(Value::as_str) {
+            if let Ok(mut state) = self.downloads.lock() {
+                if state.seen_transfers.iter().any(|seen| seen == transfer_id) {
+                    return;
+                }
+                state.seen_transfers.push(transfer_id.to_string());
+                if state.seen_transfers.len() > 200 {
+                    state.seen_transfers.remove(0);
+                }
+            }
+        }
+        let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
+        if !ok {
+            let message = value
+                .get("message")
+                .or_else(|| value.get("error").and_then(|error| error.get("message")))
+                .or_else(|| value.get("error"))
+                .and_then(Value::as_str)
+                .unwrap_or("the page could not download the target")
+                .to_string();
+            self.record_download_error(tab_id, value, message);
+            return;
+        }
+        let Some(data) = value.get("data").and_then(Value::as_str) else {
+            self.record_download_error(tab_id, value, "download message has no data".to_string());
+            return;
+        };
+        if data.len() > MAX_DOWNLOAD_BYTES.div_ceil(3) * 4 + 16 {
+            self.record_download_error(
+                tab_id,
+                value,
+                format!("download exceeds {MAX_DOWNLOAD_BYTES} byte limit"),
+            );
+            return;
+        }
+        let filename = value
+            .get("filename")
+            .and_then(Value::as_str)
+            .unwrap_or("download");
+        let url = value.get("url").and_then(Value::as_str).unwrap_or("");
+        let mime = value.get("mime").and_then(Value::as_str).unwrap_or("");
+        let source = value
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("click");
+        let bytes = match base64_decode(data) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.record_download_error(
+                    tab_id,
+                    value,
+                    format!("download base64 could not be decoded: {error}"),
+                );
+                return;
+            }
+        };
+        if let Err(error) =
+            self.save_download_bytes(tab_id, filename, url, mime, source, &bytes, None)
+        {
+            self.record_download_error(tab_id, value, error.message);
+        }
+    }
+
+    /// Explicit `download`: fetch bytes in the current page context (keeping
+    /// same-origin cookies), then write them on the host and return the record.
+    pub fn download(&self, params: &Value) -> Reply {
+        let has_target = params
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+            || params
+                .get("ref")
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty())
+            || params
+                .get("selector")
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty())
+            || params
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty());
+        if !has_target {
+            return Err(BrowserError::new(
+                "param_error",
+                "download requires url, ref, selector or text",
+            ));
+        }
+        let mut page_params = params.clone();
+        if page_params.get("timeoutMs").is_none() {
+            page_params["timeoutMs"] = json!(30_000);
+        }
+        let reply = self.call("download", &page_params)?;
+        let page = &reply.value;
+        let Some(data) = page.get("base64").and_then(Value::as_str) else {
+            return Err(BrowserError::new(
+                "download_failed",
+                "page download did not return base64 data",
+            ));
+        };
+        if data.len() > MAX_DOWNLOAD_BYTES.div_ceil(3) * 4 + 16 {
+            return Err(BrowserError::new(
+                "download_too_large",
+                format!("download exceeds {MAX_DOWNLOAD_BYTES} byte limit"),
+            ));
+        }
+        let bytes = base64_decode(data).map_err(|error| {
+            BrowserError::new(
+                "download_decode_failed",
+                format!("page download base64 could not be decoded: {error}"),
+            )
+        })?;
+        let filename = params
+            .get("filename")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| page.get("filename").and_then(Value::as_str))
+            .unwrap_or("download");
+        let url = page
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| params.get("url").and_then(Value::as_str).unwrap_or(""));
+        let mime = page.get("mime").and_then(Value::as_str).unwrap_or("");
+        let explicit_path = params
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let tab_id = self.active_tab_id().unwrap_or_default();
+        let record = self.save_download_bytes(
+            &tab_id,
+            filename,
+            url,
+            mime,
+            "explicit",
+            &bytes,
+            explicit_path.as_deref(),
+        )?;
+        Ok(CallReply::new(
+            record,
+            reply.post_state.or_else(|| self.current_post_state()),
+        ))
     }
 
     fn screenshot_page_region(
@@ -3883,6 +4795,310 @@ mod placement_tests {
                 .and_then(|e| e.to_str())
                 == Some("jpg")
         );
+    }
+
+    #[test]
+    fn base64_helpers_roundtrip_binary_and_reject_bad_input() {
+        assert_eq!(base64_encode(b"Hello"), "SGVsbG8=");
+        assert_eq!(base64_encode(b"Hi"), "SGk=");
+        assert_eq!(base64_decode("SGVsbG8=").expect("decode"), b"Hello");
+        let bytes: Vec<u8> = (0..=255u8).collect();
+        let encoded = base64_encode(&bytes);
+        assert_eq!(base64_decode(&encoded).expect("roundtrip"), bytes);
+        assert!(base64_decode("!!!").is_err());
+        assert!(base64_decode("A").is_err());
+    }
+
+    #[test]
+    fn upload_staging_reads_files_and_enforces_size_limits() {
+        let dir = std::env::temp_dir().join(format!("anvil-stage-{}", new_token()));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let one = dir.join("note.txt");
+        let two = dir.join("data.bin");
+        std::fs::write(&one, b"hello upload").expect("write one");
+        std::fs::write(&two, [0u8, 1, 2, 255]).expect("write two");
+        let staged = stage_files(
+            &json!({ "files": [one.to_string_lossy(), two.to_string_lossy()] }),
+            MAX_UPLOAD_FILE_BYTES,
+            MAX_UPLOAD_TOTAL_BYTES,
+        )
+        .expect("stage");
+        assert_eq!(staged["count"], 2);
+        assert_eq!(staged["files"][0]["name"], "note.txt");
+        assert_eq!(staged["files"][0]["mime"], "text/plain");
+        let decoded = base64_decode(staged["files"][0]["data"].as_str().expect("data")).expect("decode");
+        assert_eq!(decoded, b"hello upload");
+        let binary = base64_decode(staged["files"][1]["data"].as_str().expect("data")).expect("decode");
+        assert_eq!(binary, vec![0u8, 1, 2, 255]);
+        assert!(!staged.to_string().contains("hello upload"));
+        // A file over the configured per-file limit is a parameter error.
+        let too_big = stage_files(&json!({ "files": [one.to_string_lossy()] }), 3, 1000)
+            .expect_err("too big");
+        assert_eq!(too_big.code, "param_error");
+        assert_eq!(too_big.delivered, "not_delivered");
+        // A total-size ceiling is enforced across files.
+        let total_big = stage_files(
+            &json!({ "files": [one.to_string_lossy(), two.to_string_lossy()] }),
+            100,
+            8,
+        )
+        .expect_err("total too big");
+        assert_eq!(total_big.code, "param_error");
+        // Missing files and relative paths are structured failures.
+        let missing = stage_files(
+            &json!({ "files": [dir.join("nope.txt").to_string_lossy()] }),
+            MAX_UPLOAD_FILE_BYTES,
+            MAX_UPLOAD_TOTAL_BYTES,
+        )
+        .expect_err("missing");
+        assert_eq!(missing.code, "file_read_failed");
+        let relative = stage_files(&json!({ "files": ["relative.txt"] }), 100, 100)
+            .expect_err("relative");
+        assert_eq!(relative.code, "param_error");
+        let empty = stage_files(&json!({ "files": [] }), 100, 100).expect_err("empty");
+        assert_eq!(empty.code, "param_error");
+        assert_eq!(empty.retry, "safe");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_filenames_are_sanitized_and_paths_stay_in_dir() {
+        assert_eq!(sanitize_download_filename("../../evil.txt"), "evil.txt");
+        assert_eq!(sanitize_download_filename("C:\\Windows\\file.txt"), "file.txt");
+        assert_eq!(sanitize_download_filename("a/b/.."), "download");
+        assert_eq!(sanitize_download_filename(".."), "download");
+        assert_eq!(sanitize_download_filename("bad<>:\"|?*name.txt"), "bad_______name.txt");
+        assert_eq!(sanitize_download_filename("CON"), "_CON");
+        assert!(sanitize_download_filename(&"x".repeat(400)).len() <= 180);
+        let dir = std::env::temp_dir().join(format!("anvil-dl-{}", new_token()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join("file.txt"), b"one").expect("write");
+        let unique = unique_download_path(&dir, "file.txt");
+        assert_eq!(unique.file_name().and_then(|n| n.to_str()), Some("file-1.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_records_decode_base64_write_files_and_clear() {
+        let browser = Browser::new();
+        let dir = std::env::temp_dir().join(format!("anvil-dl-state-{}", new_token()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let canonical_dir = dir.canonicalize().expect("canonical dir");
+        let set = browser
+            .set_download_dir(&json!({ "dir": dir.to_string_lossy() }))
+            .expect("set dir");
+        assert_eq!(set.value["dir"], plain_path(&canonical_dir).display().to_string());
+        browser
+            .handle_download_message(
+                "t1",
+                &json!({
+                    "type": "download",
+                    "ok": true,
+                    "filename": "../../fixture.txt",
+                    "url": "http://127.0.0.1/download",
+                    "mime": "text/plain",
+                    "source": "click",
+                    "transferId": "dl-test-1",
+                    "data": base64_encode(b"downloaded bytes"),
+                }),
+            );
+        // The same transfer arriving on the second channel is ignored.
+        browser.handle_download_message(
+            "t1",
+            &json!({
+                "type": "download",
+                "ok": true,
+                "filename": "../../fixture.txt",
+                "url": "http://127.0.0.1/download",
+                "mime": "text/plain",
+                "source": "click",
+                "transferId": "dl-test-1",
+                "data": base64_encode(b"downloaded bytes"),
+            }),
+        );
+        let listed = browser.downloads(&json!({})).expect("list");
+        let records = listed.value["downloads"].as_array().expect("array");
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record["filename"], "fixture.txt");
+        assert_eq!(record["bytes"], 16);
+        assert_eq!(record["tabId"], "t1");
+        let path = record["path"].as_str().expect("path");
+        assert!(path.starts_with(&plain_path(&canonical_dir).display().to_string()));
+        assert!(!path.contains(".."));
+        assert_eq!(std::fs::read(path).expect("read"), b"downloaded bytes");
+        let waited = browser
+            .wait_for_download(&json!({ "pathContains": "fixture", "count": 1, "timeoutMs": 500 }))
+            .expect("wait");
+        assert_eq!(waited.value["matched"], true);
+        assert_eq!(waited.value["paths"].as_array().map(Vec::len), Some(1));
+        // Bad base64 is recorded in errors instead of inventing a file.
+        browser.handle_download_message(
+            "t1",
+            &json!({
+                "type": "download",
+                "ok": true,
+                "filename": "broken.bin",
+                "url": "http://127.0.0.1/broken",
+                "data": "not base64!!!",
+            }),
+        );
+        let errors = browser.downloads(&json!({})).expect("list").value["errors"].clone();
+        assert_eq!(errors.as_array().map(Vec::len), Some(1));
+        // Download size limit is a structured failure.
+        let too_big = vec![0u8; MAX_DOWNLOAD_BYTES + 1];
+        let too_big_error = browser
+            .save_download_bytes("t1", "big.bin", "http://127.0.0.1/big", "", "click", &too_big, None)
+            .expect_err("too big");
+        assert_eq!(too_big_error.code, "download_too_large");
+        assert_eq!(too_big_error.delivered, "not_delivered");
+        // clear:true returns the current records and resets the log.
+        let cleared = browser.downloads(&json!({ "clear": true })).expect("clear");
+        assert_eq!(cleared.value["count"], 1);
+        let after = browser.downloads(&json!({})).expect("list after");
+        assert_eq!(after.value["count"], 0);
+        let timeout = browser
+            .wait_for_download(&json!({ "timeoutMs": 60, "intervalMs": 10 }))
+            .expect_err("timeout");
+        assert_eq!(timeout.code, "timeout");
+        assert_eq!(timeout.delivered, "not_delivered");
+        assert_eq!(timeout.retry, "safe");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dialog_upload_download_cookie_and_storage_runtime_snippets_exist() {
+        let script = page_runtime("t1", "secret-token", 57121);
+        for needle in [
+            "nativeDialogs",
+            "window.alert = function",
+            "window.confirm = function",
+            "window.prompt = function",
+            "setDialogPolicy",
+            "dialogOneShot",
+            "function recordDialog",
+            "dialogLog",
+            "DataTransfer",
+            "setInputFiles",
+            "dropFiles",
+            "dispatchDropFiles",
+            "wrong_input_type",
+            "MAX_TRANSFER_BYTES",
+            "type: 'download'",
+            "postDownloadError",
+            "fetchDownloadBytes",
+            "filenameFromUrl",
+            "authorization_required",
+            "origin_not_allowed",
+            "document.cookie",
+            "localStorage",
+            "sessionStorage",
+            "storage_unavailable",
+            "base64ToBytes",
+            "bytesToBase64",
+        ] {
+            assert!(script.contains(needle), "runtime is missing {needle}");
+        }
+        // Default policy does not hijack native dialogs.
+        assert!(script.contains("auto: false"));
+    }
+
+    #[test]
+    fn switch_tab_alias_resolves_id_title_url_and_index() {
+        let browser = Browser::new();
+        let make_tab = |id: &str, url: &str, title: &str| Tab {
+            id: id.to_string(),
+            label: format!("anvil-browser-{id}"),
+            token: format!("token-{id}"),
+            webview: None,
+            pending_url: None,
+            last_load: None,
+            url: url.to_string(),
+            title: title.to_string(),
+            placed: None,
+            #[cfg(target_os = "macos")]
+            views: None,
+        };
+        {
+            let mut table = browser.tabs.lock().expect("tabs");
+            table.tabs.push(make_tab("t1", "http://127.0.0.1/a", "Fixture A"));
+            table.tabs.push(make_tab("t2", "http://127.0.0.1/window-target.html", "Anvil Window Target"));
+            table.active = Some("t1".to_string());
+        }
+        assert_eq!(browser.resolve_tab_id(&json!({ "id": "t2" })).unwrap(), "t2");
+        assert_eq!(browser.resolve_tab_id(&json!({ "tabId": "t1" })).unwrap(), "t1");
+        assert_eq!(browser.resolve_tab_id(&json!({ "tab": "t2" })).unwrap(), "t2");
+        assert_eq!(browser.resolve_tab_id(&json!({ "title": "Anvil Window Target" })).unwrap(), "t2");
+        assert_eq!(browser.resolve_tab_id(&json!({ "title": "window target" })).unwrap(), "t2");
+        assert_eq!(browser.resolve_tab_id(&json!({ "url": "window-target.html" })).unwrap(), "t2");
+        assert_eq!(browser.resolve_tab_id(&json!({ "index": 1 })).unwrap(), "t2");
+        let unknown = browser.resolve_tab_id(&json!({ "id": "t9" })).expect_err("missing");
+        assert_eq!(unknown.code, "target_not_found");
+        assert_eq!(unknown.delivered, "not_delivered");
+        assert_eq!(unknown.retry, "safe");
+        let missing = browser.resolve_tab_id(&json!({})).expect_err("selectors");
+        assert_eq!(missing.code, "param_error");
+        assert_eq!(missing.retry, "safe");
+        let payload = browser.tabs_payload();
+        assert_eq!(payload["activeId"], "t1");
+        assert_eq!(payload["active"]["title"], "Fixture A");
+        assert_eq!(payload["tabs"][1]["active"], false);
+        assert_eq!(payload["tabs"][1]["url"], "http://127.0.0.1/window-target.html");
+    }
+
+    #[test]
+    fn cookie_and_storage_require_explicit_authorization() {
+        let browser = Browser::new();
+        for (method, result) in [
+            ("cookies", browser.cookies(&json!({ "action": "list" }))),
+            ("storage", browser.storage(&json!({ "action": "get", "area": "local" }))),
+        ] {
+            let error = result.expect_err("authorization required");
+            assert_eq!(error.code, "authorization_required", "{method}");
+            assert_eq!(error.delivered, "not_delivered");
+            assert_eq!(error.retry, "safe");
+            assert!(error.message.contains("authorize:true"));
+        }
+        // With authorization the guard passes and the missing pane is reported.
+        let no_pane = browser
+            .cookies(&json!({ "authorize": true, "action": "list" }))
+            .expect_err("no pane");
+        assert_eq!(no_pane.code, "browser_closed");
+        let no_pane = browser
+            .storage(&json!({ "authorize": true, "action": "get" }))
+            .expect_err("no pane");
+        assert_eq!(no_pane.code, "browser_closed");
+        assert_eq!(
+            timeout_disposition("cookies", &json!({ "action": "set" })),
+            ("maybe_delivered", "unsafe")
+        );
+        assert_eq!(
+            timeout_disposition("cookies", &json!({ "action": "list" })),
+            ("not_delivered", "safe")
+        );
+        assert_eq!(
+            timeout_disposition("storage", &json!({ "action": "get" })),
+            ("not_delivered", "safe")
+        );
+    }
+
+    #[test]
+    fn p1_method_errors_are_structured_and_new_windows_are_filtered() {
+        let browser = Browser::new();
+        let missing_target = browser
+            .download(&json!({}))
+            .expect_err("download target");
+        assert_eq!(missing_target.code, "param_error");
+        assert_eq!(missing_target.delivered, "not_delivered");
+        assert_eq!(missing_target.retry, "safe");
+        let input_missing = browser
+            .set_input_files(&json!({ "selector": "#upload" }))
+            .expect_err("files");
+        assert_eq!(input_missing.code, "param_error");
+        assert_eq!(input_missing.retry, "safe");
+        assert!(new_window_target(&"https://example.com".parse().expect("url")).is_some());
+        assert!(new_window_target(&"about:blank".parse().expect("url")).is_some());
+        assert!(new_window_target(&"javascript:alert(1)".parse().expect("url")).is_none());
     }
 
     #[test]
