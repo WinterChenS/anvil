@@ -146,6 +146,23 @@ const channelOverview = {
       createdAt: '2026-12-20T09:00:00Z',
       updatedAt: '2026-12-23T10:00:00Z',
     },
+    {
+      id: 'ch_3',
+      kind: 'DINGTALK_BOT',
+      kindName: '钉钉机器人',
+      name: '未连接渠道',
+      agentId: 'agent-3',
+      agentName: '文档助手',
+      enabled: true,
+      status: 'stopped',
+      lastError: null,
+      lastConnectedAt: null,
+      config: {},
+      secretsSet: ['appSecret'],
+      peerCount: 0,
+      createdAt: '2026-12-20T09:00:00Z',
+      updatedAt: '2026-12-23T10:00:00Z',
+    },
   ],
   agents: [],
 }
@@ -367,6 +384,7 @@ describe('IM schedule targets', () => {
       expect(within(channelSelect).getByRole('option', { name: '值班渠道' })).toBeInTheDocument(),
     )
     expect(within(channelSelect).queryByRole('option', { name: '停用渠道' })).toBeNull()
+    expect(within(channelSelect).queryByRole('option', { name: '未连接渠道' })).toBeNull()
 
     await user.click(within(dialog).getByRole('button', { name: '创建任务' }))
     expect(within(dialog).getByRole('alert')).toHaveTextContent('请选择 IM 渠道')
@@ -429,6 +447,168 @@ describe('IM schedule targets', () => {
     expect(
       calls.some((call) => call.command === 'channel_peers' && call.args?.id === 'ch_1'),
     ).toBe(true)
+  })
+
+  it('submits an independent notify target with schedule_save', async () => {
+    const user = userEvent.setup()
+    const calls = installHost(async () => emptyView, {
+      channelsOverview: channelOverview,
+      peers: channelPeers,
+      catalog: catalogSnapshot,
+    })
+    renderSchedules()
+    await waitFor(() => expect(screen.getByTestId('schedule-empty')).toBeInTheDocument())
+    await waitFor(() => expect(calls.some((call) => call.command === 'catalog_snapshot')).toBe(true))
+    await user.click(screen.getByTestId('schedule-new'))
+    const dialog = await screen.findByRole('dialog', { name: '新建定时任务' })
+    await waitFor(() => expect(within(dialog).getByLabelText('执行 Bot')).toHaveValue('agent-1'))
+    await user.type(within(dialog).getByLabelText('任务名称'), '独立通知')
+    await user.type(within(dialog).getByLabelText('执行指令'), '汇总今天')
+
+    // Output stays library while the notify target is independent.
+    expect(within(dialog).getByLabelText('输出位置')).toHaveValue('library')
+    const notifyChannel = within(dialog).getByLabelText('通知渠道')
+    await waitFor(() =>
+      expect(within(notifyChannel).getByRole('option', { name: '值班渠道' })).toBeInTheDocument(),
+    )
+    expect(within(notifyChannel).getByRole('option', { name: '不通知' })).toBeInTheDocument()
+    expect(within(notifyChannel).queryByRole('option', { name: '停用渠道' })).toBeNull()
+    expect(within(notifyChannel).queryByRole('option', { name: '未连接渠道' })).toBeNull()
+
+    await user.selectOptions(notifyChannel, 'ch_1')
+    const notifyPeer = within(dialog).getByLabelText('通知接收人')
+    await waitFor(() =>
+      expect(within(notifyPeer).getByRole('option', { name: '张三' })).toBeInTheDocument(),
+    )
+    await user.selectOptions(notifyPeer, 'staff-1')
+    await user.click(within(dialog).getByRole('button', { name: '创建任务' }))
+    await waitFor(() => expect(calls.some((call) => call.command === 'schedule_save')).toBe(true))
+    const save = calls.find((call) => call.command === 'schedule_save')
+    expect(save?.args?.draft).toMatchObject({
+      name: '独立通知',
+      outputTarget: 'library',
+      channelId: '',
+      channelPeerKey: '',
+      notifyChannelId: 'ch_1',
+      notifyChannelPeerKey: 'staff-1',
+    })
+  })
+
+  it('shows a clear hint when no DingTalk channel is connected', async () => {
+    const user = userEvent.setup()
+    const disconnected = {
+      ...channelOverview,
+      channels: channelOverview.channels.filter((channel) => channel.id !== 'ch_1'),
+    }
+    installHost(async () => emptyView, {
+      channelsOverview: disconnected,
+      peers: channelPeers,
+      catalog: catalogSnapshot,
+    })
+    renderSchedules()
+    await waitFor(() => expect(screen.getByTestId('schedule-empty')).toBeInTheDocument())
+    await user.click(screen.getByTestId('schedule-new'))
+    const dialog = await screen.findByRole('dialog', { name: '新建定时任务' })
+    expect(await within(dialog).findByTestId('schedule-no-connected-channels')).toHaveTextContent(
+      '没有已连接的钉钉渠道，请先在渠道页配置并连接',
+    )
+    await user.selectOptions(within(dialog).getByLabelText('输出位置'), 'im')
+    const channelSelect = within(dialog).getByLabelText('渠道')
+    expect(channelSelect).toHaveTextContent('没有已连接的钉钉渠道，请先在渠道页配置并连接')
+    expect(within(channelSelect).queryByRole('option', { name: '停用渠道' })).toBeNull()
+    expect(within(channelSelect).queryByRole('option', { name: '未连接渠道' })).toBeNull()
+    const notifyChannel = within(dialog).getByLabelText('通知渠道')
+    expect(within(notifyChannel).getAllByRole('option')).toHaveLength(1)
+    expect(within(notifyChannel).getByRole('option', { name: '不通知' })).toBeInTheDocument()
+  })
+
+  it('shows notify channel and recipient names in the schedule detail', async () => {
+    const notifyView: ScheduleView = {
+      ...emptyView,
+      schedules: [
+        {
+          ...view.schedules[0],
+          outputTarget: 'library',
+          notifyChannelId: 'ch_1',
+          notifyChannelPeerKey: 'staff-1',
+        },
+      ],
+      stats: {
+        ...emptyView.stats,
+        total: 1,
+        enabled: 1,
+        nextRunAt: '2026-11-24T01:00:00Z',
+      },
+    }
+    installHost(async () => notifyView, {
+      channelsOverview: channelOverview,
+      peers: channelPeers,
+    })
+    renderSchedules()
+    await waitFor(() => expect(screen.getAllByTestId('schedule-row')).toHaveLength(1))
+    const detail = screen.getByTestId('schedule-detail')
+    await waitFor(() =>
+      expect(within(detail).getByTestId('schedule-notify-channel')).toHaveTextContent('值班渠道'),
+    )
+    expect(within(detail).getByTestId('schedule-notify-channel')).toHaveTextContent('通知渠道')
+    expect(within(detail).getByTestId('schedule-notify-peer')).toHaveTextContent('张三')
+    expect(within(detail).getByTestId('schedule-notify-peer')).toHaveTextContent('通知接收人')
+    expect(within(detail).queryByTestId('schedule-notify-none')).toBeNull()
+  })
+
+  it('keeps an unavailable notify target visible when editing a schedule', async () => {
+    const user = userEvent.setup()
+    const oldTargetView: ScheduleView = {
+      ...emptyView,
+      schedules: [
+        {
+          ...view.schedules[0],
+          outputTarget: 'library',
+          notifyChannelId: 'ch_old',
+          notifyChannelPeerKey: 'staff-old',
+        },
+      ],
+      stats: {
+        ...emptyView.stats,
+        total: 1,
+        enabled: 1,
+        nextRunAt: '2026-11-24T01:00:00Z',
+      },
+    }
+    const overview = {
+      ...channelOverview,
+      channels: [
+        ...channelOverview.channels,
+        {
+          ...channelOverview.channels[1],
+          id: 'ch_old',
+          name: '旧通知渠道',
+        },
+      ],
+    }
+    const calls = installHost(async () => oldTargetView, {
+      channelsOverview: overview,
+      peers: channelPeers,
+    })
+    renderSchedules()
+    await waitFor(() => expect(screen.getAllByTestId('schedule-row')).toHaveLength(1))
+    await user.click(screen.getByRole('button', { name: '编辑配置' }))
+    const dialog = await screen.findByRole('dialog', { name: '编辑定时任务' })
+    const notifyChannel = within(dialog).getByLabelText('通知渠道')
+    await waitFor(() =>
+      expect(within(notifyChannel).getByRole('option', { name: '旧通知渠道' })).toBeInTheDocument(),
+    )
+    expect(notifyChannel).toHaveValue('ch_old')
+    expect(within(dialog).getByLabelText('通知接收人')).toHaveValue('staff-old')
+    expect(within(dialog).getByLabelText('通知接收人')).toHaveTextContent('staff-old')
+
+    await user.click(within(dialog).getByRole('button', { name: '保存修改' }))
+    await waitFor(() => expect(calls.some((call) => call.command === 'schedule_save')).toBe(true))
+    const save = calls.find((call) => call.command === 'schedule_save')
+    expect(save?.args?.draft).toMatchObject({
+      notifyChannelId: 'ch_old',
+      notifyChannelPeerKey: 'staff-old',
+    })
   })
 })
 

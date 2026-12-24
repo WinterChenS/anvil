@@ -44,6 +44,8 @@ CREATE TABLE IF NOT EXISTS schedules (
     output_target        TEXT NOT NULL DEFAULT '',
     channel_id           TEXT NOT NULL DEFAULT '',
     channel_peer_key     TEXT NOT NULL DEFAULT '',
+    notify_channel_id    TEXT NOT NULL DEFAULT '',
+    notify_channel_peer_key TEXT NOT NULL DEFAULT '',
     enabled              INTEGER NOT NULL DEFAULT 1,
     last_run_at          TEXT NOT NULL DEFAULT '',
     last_status          TEXT NOT NULL DEFAULT '',
@@ -82,6 +84,18 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
         connection,
         "schedules",
         "channel_peer_key",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        connection,
+        "schedules",
+        "notify_channel_id",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        connection,
+        "schedules",
+        "notify_channel_peer_key",
         "TEXT NOT NULL DEFAULT ''",
     )?;
     Ok(())
@@ -290,6 +304,10 @@ pub struct ScheduleRecord {
     pub channel_id: String,
     #[serde(default)]
     pub channel_peer_key: String,
+    #[serde(default)]
+    pub notify_channel_id: String,
+    #[serde(default)]
+    pub notify_channel_peer_key: String,
     pub enabled: bool,
     pub last_run_at: String,
     pub last_status: String,
@@ -340,6 +358,10 @@ pub struct ScheduleDraft {
     pub channel_id: String,
     #[serde(default)]
     pub channel_peer_key: String,
+    #[serde(default)]
+    pub notify_channel_id: String,
+    #[serde(default)]
+    pub notify_channel_peer_key: String,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
 }
@@ -396,6 +418,7 @@ pub struct ScheduleTrendPoint {
 
 const COLUMNS: &str = "id, name, cron, time_zone, utc_offset_minutes, agent_id, agent_name, \
      runtime_id, model, prompt, permission, output_target, channel_id, channel_peer_key, \
+     notify_channel_id, notify_channel_peer_key, \
      enabled, last_run_at, last_status, last_duration_ms, next_run_at, consecutive_failures, \
      created_at, updated_at";
 
@@ -415,14 +438,16 @@ fn read_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRecord> {
         output_target: row.get(11)?,
         channel_id: row.get(12)?,
         channel_peer_key: row.get(13)?,
-        enabled: row.get::<_, i64>(14)? != 0,
-        last_run_at: row.get(15)?,
-        last_status: row.get(16)?,
-        last_duration_ms: row.get::<_, i64>(17)?.max(0) as u64,
-        next_run_at: row.get(18)?,
-        consecutive_failures: row.get::<_, i64>(19)?.max(0) as u32,
-        created_at: row.get(20)?,
-        updated_at: row.get(21)?,
+        notify_channel_id: row.get(14)?,
+        notify_channel_peer_key: row.get(15)?,
+        enabled: row.get::<_, i64>(16)? != 0,
+        last_run_at: row.get(17)?,
+        last_status: row.get(18)?,
+        last_duration_ms: row.get::<_, i64>(19)?.max(0) as u64,
+        next_run_at: row.get(20)?,
+        consecutive_failures: row.get::<_, i64>(21)?.max(0) as u32,
+        created_at: row.get(22)?,
+        updated_at: row.get(23)?,
     })
 }
 
@@ -577,6 +602,13 @@ fn validate(draft: &ScheduleDraft) -> Result<Cron> {
             "output_target=im requires channel_id and channel_peer_key".into(),
         ));
     }
+    let notify_channel = !draft.notify_channel_id.trim().is_empty();
+    let notify_peer = !draft.notify_channel_peer_key.trim().is_empty();
+    if notify_channel != notify_peer {
+        return Err(Error::Rejected(
+            "notify_channel_id and notify_channel_peer_key must be set together".into(),
+        ));
+    }
     Cron::parse(&draft.cron)
 }
 
@@ -626,8 +658,9 @@ pub fn save(
         "INSERT INTO schedules (
             id, name, cron, time_zone, utc_offset_minutes, agent_id, agent_name,
             runtime_id, model, prompt, permission, output_target, channel_id,
-            channel_peer_key, enabled, next_run_at, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17)
+            channel_peer_key, notify_channel_id, notify_channel_peer_key,
+            enabled, next_run_at, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?19)
          ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             cron = excluded.cron,
@@ -642,6 +675,8 @@ pub fn save(
             output_target = excluded.output_target,
             channel_id = excluded.channel_id,
             channel_peer_key = excluded.channel_peer_key,
+            notify_channel_id = excluded.notify_channel_id,
+            notify_channel_peer_key = excluded.notify_channel_peer_key,
             enabled = excluded.enabled,
             next_run_at = excluded.next_run_at,
             updated_at = excluded.updated_at",
@@ -660,6 +695,8 @@ pub fn save(
             draft.output_target.trim(),
             draft.channel_id.trim(),
             draft.channel_peer_key.trim(),
+            draft.notify_channel_id.trim(),
+            draft.notify_channel_peer_key.trim(),
             i64::from(enabled),
             next,
             now,
@@ -964,6 +1001,8 @@ mod tests {
             output_target: "library".into(),
             channel_id: String::new(),
             channel_peer_key: String::new(),
+            notify_channel_id: String::new(),
+            notify_channel_peer_key: String::new(),
             enabled: true,
         }
     }
@@ -1212,15 +1251,68 @@ mod tests {
         assert_eq!(rows[0].output_target, "library");
         assert_eq!(rows[0].channel_id, "");
         assert_eq!(rows[0].channel_peer_key, "");
+        assert_eq!(rows[0].notify_channel_id, "");
+        assert_eq!(rows[0].notify_channel_peer_key, "");
 
         let mut update = draft(Some("sch-old"), "0 9 * * *");
         update.name = "旧任务".into();
         update.output_target = "im".into();
         update.channel_id = "ch-1".into();
         update.channel_peer_key = "staff-1".into();
+        update.notify_channel_id = "ch-notify".into();
+        update.notify_channel_peer_key = "peer-notify".into();
         let updated = save(&connection, &update, &target()).expect("update migrated row");
         assert_eq!(updated.channel_id, "ch-1");
         assert_eq!(updated.channel_peer_key, "staff-1");
+        assert_eq!(updated.notify_channel_id, "ch-notify");
+        assert_eq!(updated.notify_channel_peer_key, "peer-notify");
+    }
+
+    #[test]
+    fn notify_target_roundtrips_and_must_be_paired() {
+        let connection = ledger();
+        let mut row = draft(None, "0 9 * * *");
+        row.output_target = "library".into();
+        row.notify_channel_id = " ch-notify ".into();
+        row.notify_channel_peer_key = " staff-9 ".into();
+        let saved = save(&connection, &row, &target()).expect("save notify schedule");
+        assert_eq!(saved.output_target, "library");
+        assert_eq!(saved.channel_id, "");
+        assert_eq!(saved.notify_channel_id, "ch-notify");
+        assert_eq!(saved.notify_channel_peer_key, "staff-9");
+        let wire = serde_json::to_value(&saved).expect("wire");
+        assert_eq!(wire["notifyChannelId"], "ch-notify");
+        assert_eq!(wire["notifyChannelPeerKey"], "staff-9");
+
+        let listed = list(&connection).expect("list");
+        assert_eq!(listed[0].notify_channel_id, "ch-notify");
+        assert_eq!(listed[0].notify_channel_peer_key, "staff-9");
+
+        let mut update = row.clone();
+        update.id = Some(saved.id.clone());
+        update.notify_channel_id = "ch-next".into();
+        update.notify_channel_peer_key = "cid-next".into();
+        let updated = save(&connection, &update, &target()).expect("update notify schedule");
+        assert_eq!(updated.notify_channel_id, "ch-next");
+        assert_eq!(updated.notify_channel_peer_key, "cid-next");
+
+        let mut only_channel = draft(None, "0 9 * * *");
+        only_channel.notify_channel_id = "ch-only".into();
+        let error = save(&connection, &only_channel, &target()).expect_err("missing notify peer");
+        assert_eq!(error.code(), "rejected");
+        assert!(error.to_string().contains("notify_channel"), "{error}");
+
+        let mut only_peer = draft(None, "0 9 * * *");
+        only_peer.notify_channel_peer_key = "peer-only".into();
+        let error = save(&connection, &only_peer, &target()).expect_err("missing notify channel");
+        assert_eq!(error.code(), "rejected");
+        assert!(error.to_string().contains("notify_channel"), "{error}");
+
+        let mut whitespace_peer = draft(None, "0 9 * * *");
+        whitespace_peer.notify_channel_id = "ch-only".into();
+        whitespace_peer.notify_channel_peer_key = "   ".into();
+        let error = save(&connection, &whitespace_peer, &target()).expect_err("blank notify peer");
+        assert_eq!(error.code(), "rejected");
     }
 
     #[test]

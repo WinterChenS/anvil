@@ -134,6 +134,7 @@ export default function SchedulesPage() {
   const [failure, setFailure] = useState('')
   const [busy, setBusy] = useState('')
   const [imTargetNames, setImTargetNames] = useState<Record<string, { channel: string; peer: string }>>({})
+  const [notifyTargetNames, setNotifyTargetNames] = useState<Record<string, { channel: string; peer: string }>>({})
   const trigger = useRef<HTMLElement | null>(null)
 
   const reload = useCallback(async () => {
@@ -168,44 +169,81 @@ export default function SchedulesPage() {
   useEffect(() => {
     if (sample || !host || !view) {
       setImTargetNames({})
+      setNotifyTargetNames({})
       return
     }
-    const rows = view.schedules.filter((row) => isImOutput(row.outputTarget) && row.channelId)
-    if (rows.length === 0) {
+    const targets: Array<{
+      rowId: string
+      kind: 'im' | 'notify'
+      channelId: string
+      peerKey: string
+    }> = []
+    for (const row of view.schedules) {
+      if (isImOutput(row.outputTarget) && row.channelId) {
+        targets.push({
+          rowId: row.id,
+          kind: 'im',
+          channelId: row.channelId,
+          peerKey: row.channelPeerKey ?? '',
+        })
+      }
+      const notifyChannelId = row.notifyChannelId ?? ''
+      if (notifyChannelId) {
+        targets.push({
+          rowId: row.id,
+          kind: 'notify',
+          channelId: notifyChannelId,
+          peerKey: row.notifyChannelPeerKey ?? '',
+        })
+      }
+    }
+    if (targets.length === 0) {
       setImTargetNames({})
+      setNotifyTargetNames({})
       return
     }
     let cancelled = false
     const load = async () => {
-      const names: Record<string, { channel: string; peer: string }> = {}
+      const outputNames: Record<string, { channel: string; peer: string }> = {}
+      const notifyNames: Record<string, { channel: string; peer: string }> = {}
+      const peerCache = new Map<string, Array<{ peerKey: string; peerName: string }>>()
       try {
         const overview = await loadChannels()
         const channels = Array.isArray(overview?.channels) ? overview.channels : []
-        for (const row of rows) {
-          const channelId = row.channelId ?? ''
-          const peerKey = row.channelPeerKey ?? ''
-          const channelName = channels.find((channel) => channel.id === channelId)?.name || channelId
-          let peerName = peerKey
-          if (channelId) {
-            try {
-              const peers = await loadChannelPeers(channelId)
-              const list = Array.isArray(peers) ? peers : []
-              peerName = list.find((peer) => peer.peerKey === peerKey)?.peerName || peerKey
-            } catch {
-              // Fall back to the stored peer key when peers cannot be read.
+        for (const target of targets) {
+          const channelName =
+            channels.find((channel) => channel.id === target.channelId)?.name || target.channelId
+          let peerName = target.peerKey
+          if (target.channelId) {
+            if (!peerCache.has(target.channelId)) {
+              try {
+                const peers = await loadChannelPeers(target.channelId)
+                peerCache.set(target.channelId, Array.isArray(peers) ? peers : [])
+              } catch {
+                // Fall back to the stored peer key when peers cannot be read.
+                peerCache.set(target.channelId, [])
+              }
             }
+            const list = peerCache.get(target.channelId) ?? []
+            peerName = list.find((peer) => peer.peerKey === target.peerKey)?.peerName || target.peerKey
           }
-          names[row.id] = { channel: channelName, peer: peerName }
+          if (target.kind === 'im') {
+            outputNames[target.rowId] = { channel: channelName, peer: peerName }
+          } else {
+            notifyNames[target.rowId] = { channel: channelName, peer: peerName }
+          }
         }
       } catch {
-        for (const row of rows) {
-          names[row.id] = {
-            channel: row.channelId ?? '',
-            peer: row.channelPeerKey ?? '',
-          }
+        for (const target of targets) {
+          const fallback = { channel: target.channelId, peer: target.peerKey }
+          if (target.kind === 'im') outputNames[target.rowId] = fallback
+          else notifyNames[target.rowId] = fallback
         }
       }
-      if (!cancelled) setImTargetNames(names)
+      if (!cancelled) {
+        setImTargetNames(outputNames)
+        setNotifyTargetNames(notifyNames)
+      }
     }
     void load()
     return () => {
@@ -713,6 +751,20 @@ export default function SchedulesPage() {
                             {t('schedules.detail.recipient')}: {imTargetNames[current.record.id]?.peer || current.record.channelPeerKey || '—'}
                           </span>
                         </>
+                      ) : null}
+                      {current.record && (current.record.notifyChannelId || current.record.notifyChannelPeerKey) ? (
+                        <>
+                          <span className="sc-tag" data-testid="schedule-notify-channel">
+                            {t('schedules.detail.notifyChannel')}: {notifyTargetNames[current.record.id]?.channel || current.record.notifyChannelId || '—'}
+                          </span>
+                          <span className="sc-tag" data-testid="schedule-notify-peer">
+                            {t('schedules.detail.notifyRecipient')}: {notifyTargetNames[current.record.id]?.peer || current.record.notifyChannelPeerKey || '—'}
+                          </span>
+                        </>
+                      ) : current.record ? (
+                        <span className="sc-tag" data-testid="schedule-notify-none">
+                          {t('schedules.detail.notifyNone')}
+                        </span>
                       ) : null}
                       {current.record ? null : <span className="sc-tag">{t('schedules.detail.mailNotify')}</span>}
                     </div>

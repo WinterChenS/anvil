@@ -67,9 +67,13 @@ export default function NewScheduleDialog({
   const [permission, setPermission] = useState<(typeof PERMISSIONS)[number]>('medium')
   const [output, setOutput] = useState<(typeof OUTPUTS)[number]>('library')
   const [channels, setChannels] = useState<ChannelRecord[]>([])
+  const [allChannels, setAllChannels] = useState<ChannelRecord[]>([])
   const [channelId, setChannelId] = useState('')
   const [peers, setPeers] = useState<ChannelPeer[]>([])
   const [channelPeerKey, setChannelPeerKey] = useState('')
+  const [notifyChannelId, setNotifyChannelId] = useState('')
+  const [notifyPeers, setNotifyPeers] = useState<ChannelPeer[]>([])
+  const [notifyChannelPeerKey, setNotifyChannelPeerKey] = useState('')
   const [notify, setNotify] = useState(true)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
@@ -92,9 +96,13 @@ export default function NewScheduleDialog({
         : 'library',
     )
     setChannels([])
+    setAllChannels([])
     setChannelId(initial?.outputTarget?.toLowerCase() === 'im' ? initial?.channelId ?? '' : '')
     setPeers([])
     setChannelPeerKey(initial?.outputTarget?.toLowerCase() === 'im' ? initial?.channelPeerKey ?? '' : '')
+    setNotifyChannelId(initial?.notifyChannelId ?? '')
+    setNotifyPeers([])
+    setNotifyChannelPeerKey(initial?.notifyChannelPeerKey ?? '')
     setNotify(true)
     setError('')
     setSaving(false)
@@ -138,30 +146,29 @@ export default function NewScheduleDialog({
   }, [open, onClose])
 
   useEffect(() => {
-    if (!open || sample || output !== 'im') {
+    if (!open || sample) {
       setChannels([])
+      setAllChannels([])
       return
     }
     let cancelled = false
     void loadChannels()
       .then((overview) => {
         if (cancelled) return
-        const enabled = Array.isArray(overview?.channels)
-          ? overview.channels.filter((channel) => channel.enabled)
-          : []
-        setChannels(enabled)
-        setChannelId((current) =>
-          current && enabled.some((channel) => channel.id === current) ? current : '',
-        )
+        const all = Array.isArray(overview?.channels) ? overview.channels : []
+        setAllChannels(all)
+        // Only channels that are enabled and actually connected can be picked.
+        setChannels(all.filter((channel) => channel.enabled === true && channel.status === 'running'))
       })
       .catch(() => {
         if (cancelled) return
+        setAllChannels([])
         setChannels([])
       })
     return () => {
       cancelled = true
     }
-  }, [open, output, sample])
+  }, [open, sample])
 
   useEffect(() => {
     if (!open || sample || output !== 'im' || !channelId) {
@@ -174,9 +181,6 @@ export default function NewScheduleDialog({
         if (cancelled) return
         const list = Array.isArray(rows) ? rows : []
         setPeers(list)
-        setChannelPeerKey((current) =>
-          current && list.some((peer) => peer.peerKey === current) ? current : '',
-        )
       })
       .catch(() => {
         if (cancelled) return
@@ -186,6 +190,30 @@ export default function NewScheduleDialog({
       cancelled = true
     }
   }, [channelId, open, output, sample])
+
+  useEffect(() => {
+    if (!open || sample || !notifyChannelId) {
+      setNotifyPeers([])
+      return
+    }
+    let cancelled = false
+    void loadChannelPeers(notifyChannelId)
+      .then((rows) => {
+        if (cancelled) return
+        const list = Array.isArray(rows) ? rows : []
+        setNotifyPeers(list)
+      })
+      .catch(() => {
+        if (cancelled) return
+        setNotifyPeers([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [notifyChannelId, open, sample])
+
+  const channelLabel = (id: string) =>
+    allChannels.find((channel) => channel.id === id)?.name || id
 
   if (!open) return null
 
@@ -212,6 +240,10 @@ export default function NewScheduleDialog({
         return
       }
     }
+    if (!sample && notifyChannelId && !notifyChannelPeerKey) {
+      setError(t('schedules.validation.notifyPeerRequired'))
+      return
+    }
     if (sample) {
       setError('')
       onClose()
@@ -232,6 +264,8 @@ export default function NewScheduleDialog({
         outputTarget: output,
         channelId: output === 'im' ? channelId : '',
         channelPeerKey: output === 'im' ? channelPeerKey : '',
+        notifyChannelId: notifyChannelId || '',
+        notifyChannelPeerKey: notifyChannelPeerKey || '',
         enabled: initial ? initial.enabled : true,
       })
       setError('')
@@ -326,6 +360,9 @@ export default function NewScheduleDialog({
                       ? t('schedules.form.channelPlaceholder')
                       : t('schedules.form.noChannels')}
                   </option>
+                  {channelId && !channels.some((channel) => channel.id === channelId) ? (
+                    <option value={channelId}>{channelLabel(channelId)}</option>
+                  ) : null}
                   {channels.map((channel) => (
                     <option key={channel.id} value={channel.id}>{channel.name}</option>
                   ))}
@@ -346,6 +383,9 @@ export default function NewScheduleDialog({
                       ? t('schedules.form.recipientPlaceholder')
                       : t('schedules.form.noPeers')}
                   </option>
+                  {channelPeerKey && !peers.some((peer) => peer.peerKey === channelPeerKey) ? (
+                    <option value={channelPeerKey}>{channelPeerKey}</option>
+                  ) : null}
                   {peers.map((peer) => (
                     <option key={peer.peerKey} value={peer.peerKey}>
                       {peer.peerName || peer.peerKey}
@@ -354,6 +394,57 @@ export default function NewScheduleDialog({
                 </select>
               </label>
             </div>
+          ) : null}
+          <div className="sc-form-grid">
+            <label className="sc-field">
+              <span>{t('schedules.form.notifyChannel')}</span>
+              <select
+                value={notifyChannelId}
+                onChange={(event) => {
+                  setNotifyChannelId(event.target.value)
+                  setNotifyChannelPeerKey('')
+                  setError('')
+                }}
+              >
+                <option value="">{t('schedules.form.notifyNone')}</option>
+                {notifyChannelId && !channels.some((channel) => channel.id === notifyChannelId) ? (
+                  <option value={notifyChannelId}>{channelLabel(notifyChannelId)}</option>
+                ) : null}
+                {channels.map((channel) => (
+                  <option key={channel.id} value={channel.id}>{channel.name}</option>
+                ))}
+              </select>
+            </label>
+            <label className="sc-field">
+              <span>{t('schedules.form.notifyRecipient')}</span>
+              <select
+                value={notifyChannelPeerKey}
+                disabled={!notifyChannelId}
+                onChange={(event) => {
+                  setNotifyChannelPeerKey(event.target.value)
+                  setError('')
+                }}
+              >
+                <option value="">
+                  {notifyPeers.length > 0
+                    ? t('schedules.form.recipientPlaceholder')
+                    : t('schedules.form.noPeers')}
+                </option>
+                {notifyChannelPeerKey && !notifyPeers.some((peer) => peer.peerKey === notifyChannelPeerKey) ? (
+                  <option value={notifyChannelPeerKey}>{notifyChannelPeerKey}</option>
+                ) : null}
+                {notifyPeers.map((peer) => (
+                  <option key={peer.peerKey} value={peer.peerKey}>
+                    {peer.peerName || peer.peerKey}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          {channels.length === 0 ? (
+            <small className="sc-form-hint" data-testid="schedule-no-connected-channels">
+              {t('schedules.form.noChannels')}
+            </small>
           ) : null}
           <label className="sc-check">
             <input type="checkbox" checked={notify} onChange={(event) => setNotify(event.target.checked)} />

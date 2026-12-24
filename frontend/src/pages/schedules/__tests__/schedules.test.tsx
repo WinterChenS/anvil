@@ -164,7 +164,7 @@ describe('schedules sample entry', () => {
     await user.selectOptions(within(dialog).getByLabelText('输出位置'), 'im')
     await waitFor(() => expect(within(dialog).getByLabelText('渠道')).toBeInTheDocument())
     expect(within(dialog).getByLabelText('接收人')).toBeInTheDocument()
-    expect(within(dialog).getByLabelText('渠道')).toHaveTextContent('没有已启用的钉钉渠道')
+    expect(within(dialog).getByLabelText('渠道')).toHaveTextContent('没有已连接的钉钉渠道，请先在渠道页配置并连接')
     expect(calls).not.toContain('channels_overview')
     expect(calls).not.toContain('channel_peers')
   })

@@ -21,6 +21,8 @@ export interface ScheduleRecord {
   outputTarget: string
   channelId?: string
   channelPeerKey?: string
+  notifyChannelId?: string
+  notifyChannelPeerKey?: string
   enabled: boolean
   lastRunAt: string
   lastStatus: string
@@ -80,6 +82,8 @@ export interface ScheduleDraft {
   outputTarget: string
   channelId?: string
   channelPeerKey?: string
+  notifyChannelId?: string
+  notifyChannelPeerKey?: string
   enabled: boolean
 }
 

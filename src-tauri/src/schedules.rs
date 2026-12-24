@@ -213,9 +213,17 @@ fn run_one(
             run_id,
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         };
+    let mut deliver = |channel: &str, peer: &str, text: &str| {
+        crate::channels::push::push_text(app, channel, peer, text, &[])
+    };
     let session = match state.open_scheduled(&record.agent_id, &record.id, &record.name) {
         Ok(session) => session,
-        Err(error) => return finish("failed", error, String::new(), String::new()),
+        Err(error) => {
+            let mut state_name = "failed".to_string();
+            let mut reason = error;
+            deliver_outcomes(&mut state_name, &mut reason, record, None, &mut deliver);
+            return finish(&state_name, reason, String::new(), String::new());
+        }
     };
     match state.send(
         &session.id,
@@ -237,20 +245,12 @@ fn run_one(
                         .unwrap_or_else(|| run_status.to_string()),
                 ),
             };
-            apply_im_delivery(
+            deliver_outcomes(
                 &mut state_name,
                 &mut reason,
                 record,
-                &report,
-                |text| {
-                    crate::channels::push::push_text(
-                        app,
-                        &record.channel_id,
-                        &record.channel_peer_key,
-                        text,
-                        &[],
-                    )
-                },
+                Some(&report),
+                &mut deliver,
             );
             finish(
                 &state_name,
@@ -259,40 +259,111 @@ fn run_one(
                 report.run_id.clone(),
             )
         }
-        Err(error) => finish("failed", error, session.id.clone(), String::new()),
+        Err(error) => {
+            let mut state_name = "failed".to_string();
+            let mut reason = error;
+            deliver_outcomes(&mut state_name, &mut reason, record, None, &mut deliver);
+            finish(&state_name, reason, session.id.clone(), String::new())
+        }
     }
 }
 
-/// The text a successful IM-targeted fire delivers: the final assistant reply,
-/// falling back to a short completion notice when the turn produced no text.
-fn im_delivery_text(report: &crate::session::SendReport, record_name: &str) -> String {
+/// The text a successful fire delivers: the final assistant reply, falling
+/// back to a short completion notice when the turn produced no text.
+fn delivery_text(report: Option<&crate::session::SendReport>, record_name: &str) -> String {
     report
-        .message
-        .as_ref()
+        .and_then(|report| report.message.as_ref())
         .map(|message| message.text.trim().to_string())
         .filter(|text| !text.is_empty())
         .unwrap_or_else(|| format!("定时任务「{}」已运行完成", record_name.trim()))
 }
 
-/// After a successful turn, deliver the final text to the configured IM peer.
-/// A delivery failure changes the occurrence to `failed` and keeps the push
-/// error in its reason; every other output target is left untouched.
-fn apply_im_delivery<F>(
+/// The short notice sent when a turn fails or is skipped.
+fn notice_for_outcome(
+    state_name: &str,
+    reason: &str,
+    report: Option<&crate::session::SendReport>,
+    record_name: &str,
+) -> Option<String> {
+    let name = record_name.trim();
+    let detail = reason.trim();
+    match state_name {
+        "success" => Some(delivery_text(report, record_name)),
+        "failed" => Some(if detail.is_empty() {
+            format!("定时任务「{name}」运行失败")
+        } else {
+            format!("定时任务「{name}」运行失败：{detail}")
+        }),
+        "skipped" => Some(if detail.is_empty() {
+            format!("定时任务「{name}」已跳过")
+        } else {
+            format!("定时任务「{name}」已跳过：{detail}")
+        }),
+        _ => None,
+    }
+}
+
+fn append_warning(reason: &mut String, warning: &str) {
+    let base = reason.trim();
+    if base.is_empty() {
+        *reason = warning.to_string();
+    } else {
+        *reason = format!("{base}；{warning}");
+    }
+}
+
+/// Deliver a fire's text to its output IM target and/or its independent notify
+/// target.
+///
+/// A successful `output_target=im` still pushes only on success. An independent
+/// notify target fires on success, failure and skip. A push failure never
+/// changes the occurrence's state; it is appended to `reason` and logged.
+/// When both targets point at the same channel and peer on success, one push
+/// serves both and avoids a duplicate message.
+fn deliver_outcomes<F>(
     state_name: &mut String,
     reason: &mut String,
     record: &schedule::ScheduleRecord,
-    report: &crate::session::SendReport,
-    deliver: F,
+    report: Option<&crate::session::SendReport>,
+    deliver: &mut F,
 ) where
-    F: FnOnce(&str) -> Result<usize, String>,
+    F: FnMut(&str, &str, &str) -> Result<usize, String>,
 {
-    if state_name != "success" || !record.output_target.trim().eq_ignore_ascii_case("im") {
+    let output_im = record.output_target.trim().eq_ignore_ascii_case("im");
+    let notify_channel = record.notify_channel_id.trim();
+    let notify_peer = record.notify_channel_peer_key.trim();
+    let notify_configured = !notify_channel.is_empty() && !notify_peer.is_empty();
+    let same_target = output_im
+        && record.channel_id.trim() == notify_channel
+        && record.channel_peer_key.trim() == notify_peer;
+
+    if output_im && state_name == "success" {
+        let text = delivery_text(report, &record.name);
+        if let Err(error) = deliver(
+            record.channel_id.trim(),
+            record.channel_peer_key.trim(),
+            &text,
+        ) {
+            eprintln!(
+                "anvil: scheduler: {}: 定时任务结果推送失败：{error}",
+                record.name
+            );
+            append_warning(reason, &format!("定时任务结果推送失败：{error}"));
+        }
+    }
+
+    if !notify_configured {
         return;
     }
-    let text = im_delivery_text(report, &record.name);
-    if let Err(error) = deliver(&text) {
-        *state_name = "failed".to_string();
-        *reason = format!("定时任务结果推送失败：{error}");
+    if same_target && state_name == "success" {
+        return;
+    }
+    let Some(text) = notice_for_outcome(state_name, reason, report, &record.name) else {
+        return;
+    };
+    if let Err(error) = deliver(notify_channel, notify_peer, &text) {
+        eprintln!("anvil: scheduler: {}: 通知发送失败：{error}", record.name);
+        append_warning(reason, &format!("通知发送失败：{error}"));
     }
 }
 
@@ -346,7 +417,30 @@ pub fn create_from_bridge(app: &AppHandle, body: Value) -> Value {
     } else {
         (String::new(), String::new())
     };
-    let draft = bridge_draft(&body, agent_id, channel_id, channel_peer_key);
+    let notify_channel = text("notifyChannel");
+    let notify_recipient = text("notifyRecipient");
+    let (notify_channel_id, notify_channel_peer_key) =
+        if notify_channel.is_empty() && notify_recipient.is_empty() {
+            (String::new(), String::new())
+        } else if notify_channel.is_empty() || notify_recipient.is_empty() {
+            return json!({
+                "ok": false,
+                "error": "notifyChannel and notifyRecipient must be provided together",
+            });
+        } else {
+            match resolve_im_target(app, &notify_channel, &notify_recipient) {
+                Ok(pair) => pair,
+                Err(error) => return json!({ "ok": false, "error": error }),
+            }
+        };
+    let draft = bridge_draft(
+        &body,
+        agent_id,
+        channel_id,
+        channel_peer_key,
+        notify_channel_id,
+        notify_channel_peer_key,
+    );
     let target = match resolve_target(&state, &draft.agent_id) {
         Ok(target) => target,
         Err(error) => return json!({ "ok": false, "error": error }),
@@ -369,6 +463,8 @@ fn bridge_draft(
     agent_id: String,
     channel_id: String,
     channel_peer_key: String,
+    notify_channel_id: String,
+    notify_channel_peer_key: String,
 ) -> ScheduleDraft {
     let text = |key: &str| {
         body.get(key)
@@ -400,6 +496,8 @@ fn bridge_draft(
         output_target: text("output"),
         channel_id,
         channel_peer_key,
+        notify_channel_id,
+        notify_channel_peer_key,
         enabled: body.get("enabled").and_then(Value::as_bool).unwrap_or(true),
     }
 }
@@ -528,6 +626,8 @@ mod tests {
             output_target: output_target.into(),
             channel_id: "ch_1".into(),
             channel_peer_key: "staff-1".into(),
+            notify_channel_id: String::new(),
+            notify_channel_peer_key: String::new(),
             enabled: true,
             last_run_at: String::new(),
             last_status: String::new(),
@@ -537,6 +637,16 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:00:00Z".into(),
         }
+    }
+
+    fn with_notify(
+        mut row: schedule::ScheduleRecord,
+        channel: &str,
+        peer: &str,
+    ) -> schedule::ScheduleRecord {
+        row.notify_channel_id = channel.into();
+        row.notify_channel_peer_key = peer.into();
+        row
     }
 
     fn report(status: &str, text: Option<&str>) -> crate::session::SendReport {
@@ -562,20 +672,21 @@ mod tests {
     fn schedule_run_with_im_target_pushes_text_on_success() {
         let mut state_name = "success".to_string();
         let mut reason = String::new();
-        let mut pushed = None;
-        apply_im_delivery(
+        let mut pushes: Vec<(String, String, String)> = Vec::new();
+        deliver_outcomes(
             &mut state_name,
             &mut reason,
             &record("im"),
-            &report("completed", Some("  汇总完成  ")),
-            |text| {
-                pushed = Some(text.to_string());
+            Some(&report("completed", Some("  汇总完成  "))),
+            &mut |channel, peer, text| {
+                pushes.push((channel.into(), peer.into(), text.into()));
                 Ok(1)
             },
         );
         assert_eq!(state_name, "success");
         assert!(reason.is_empty());
-        assert_eq!(pushed.as_deref(), Some("汇总完成"));
+        assert_eq!(pushes.len(), 1);
+        assert_eq!(pushes[0], ("ch_1".into(), "staff-1".into(), "汇总完成".into()));
     }
 
     #[test]
@@ -583,12 +694,12 @@ mod tests {
         let mut state_name = "success".to_string();
         let mut reason = String::new();
         let mut pushed = String::new();
-        apply_im_delivery(
+        deliver_outcomes(
             &mut state_name,
             &mut reason,
             &record("IM"),
-            &report("completed", None),
-            |text| {
+            Some(&report("completed", None)),
+            &mut |_, _, text| {
                 pushed = text.to_string();
                 Ok(1)
             },
@@ -599,17 +710,17 @@ mod tests {
     }
 
     #[test]
-    fn schedule_run_im_push_failure_marks_occurrence_failed() {
+    fn schedule_run_im_push_failure_keeps_occurrence_success() {
         let mut state_name = "success".to_string();
         let mut reason = String::new();
-        apply_im_delivery(
+        deliver_outcomes(
             &mut state_name,
             &mut reason,
             &record("im"),
-            &report("completed", Some("汇总完成")),
-            |_| Err("渠道已停用：值班渠道".to_string()),
+            Some(&report("completed", Some("汇总完成"))),
+            &mut |_, _, _| Err("渠道已停用：值班渠道".to_string()),
         );
-        assert_eq!(state_name, "failed");
+        assert_eq!(state_name, "success");
         assert!(reason.contains("渠道已停用"), "{reason}");
         assert!(reason.contains("推送"), "{reason}");
     }
@@ -620,12 +731,12 @@ mod tests {
             let mut state_name = "success".to_string();
             let mut reason = String::new();
             let mut called = false;
-            apply_im_delivery(
+            deliver_outcomes(
                 &mut state_name,
                 &mut reason,
                 &record(target),
-                &report("completed", Some("汇总完成")),
-                |_| {
+                Some(&report("completed", Some("汇总完成"))),
+                &mut |_, _, _| {
                     called = true;
                     Ok(1)
                 },
@@ -641,12 +752,12 @@ mod tests {
         let mut state_name = "failed".to_string();
         let mut reason = "runtime exited 1".to_string();
         let mut called = false;
-        apply_im_delivery(
+        deliver_outcomes(
             &mut state_name,
             &mut reason,
             &record("im"),
-            &report("failed", None),
-            |_| {
+            Some(&report("failed", None)),
+            &mut |_, _, _| {
                 called = true;
                 Ok(1)
             },
@@ -657,7 +768,162 @@ mod tests {
     }
 
     #[test]
-    fn bridge_draft_carries_im_channel_and_recipient() {
+    fn schedule_notify_target_pushes_final_text_on_success() {
+        let row = with_notify(record("library"), "ch_notify", "peer_notify");
+        let mut state_name = "success".to_string();
+        let mut reason = String::new();
+        let mut pushes: Vec<(String, String, String)> = Vec::new();
+        deliver_outcomes(
+            &mut state_name,
+            &mut reason,
+            &row,
+            Some(&report("completed", Some("  汇总完成  "))),
+            &mut |channel, peer, text| {
+                pushes.push((channel.into(), peer.into(), text.into()));
+                Ok(1)
+            },
+        );
+        assert_eq!(state_name, "success");
+        assert!(reason.is_empty());
+        assert_eq!(
+            pushes,
+            vec![(
+                "ch_notify".to_string(),
+                "peer_notify".to_string(),
+                "汇总完成".to_string()
+            )]
+        );
+
+        // Empty final text still sends a short completion notice.
+        let mut pushed = String::new();
+        deliver_outcomes(
+            &mut state_name,
+            &mut reason,
+            &row,
+            Some(&report("completed", None)),
+            &mut |_, _, text| {
+                pushed = text.to_string();
+                Ok(1)
+            },
+        );
+        assert!(pushed.contains("每日站会纪要"), "{pushed}");
+        assert!(pushed.contains("完成"), "{pushed}");
+    }
+
+    #[test]
+    fn schedule_notify_target_pushes_short_failure_and_skip_notices() {
+        let row = with_notify(record("library"), "ch_notify", "peer_notify");
+
+        let mut state_name = "failed".to_string();
+        let mut reason = "runtime exited 1".to_string();
+        let mut pushed = String::new();
+        deliver_outcomes(
+            &mut state_name,
+            &mut reason,
+            &row,
+            Some(&report("failed", None)),
+            &mut |_, _, text| {
+                pushed = text.to_string();
+                Ok(1)
+            },
+        );
+        assert_eq!(state_name, "failed");
+        assert_eq!(reason, "runtime exited 1");
+        assert!(pushed.contains("每日站会纪要"), "{pushed}");
+        assert!(pushed.contains("运行失败"), "{pushed}");
+        assert!(pushed.contains("runtime exited 1"), "{pushed}");
+
+        let mut state_name = "skipped".to_string();
+        let mut reason = "the run was aborted".to_string();
+        let mut pushed = String::new();
+        deliver_outcomes(
+            &mut state_name,
+            &mut reason,
+            &row,
+            Some(&report("aborted", None)),
+            &mut |_, _, text| {
+                pushed = text.to_string();
+                Ok(1)
+            },
+        );
+        assert_eq!(state_name, "skipped");
+        assert!(pushed.contains("每日站会纪要"), "{pushed}");
+        assert!(pushed.contains("跳过"), "{pushed}");
+    }
+
+    #[test]
+    fn schedule_notify_push_failure_keeps_state_and_appends_warning() {
+        let row = with_notify(record("library"), "ch_notify", "peer_notify");
+        let mut state_name = "success".to_string();
+        let mut reason = "existing note".to_string();
+        deliver_outcomes(
+            &mut state_name,
+            &mut reason,
+            &row,
+            Some(&report("completed", Some("汇总完成"))),
+            &mut |_, _, _| Err("渠道已停用：通知渠道".to_string()),
+        );
+        assert_eq!(state_name, "success");
+        assert!(reason.starts_with("existing note；"), "{reason}");
+        assert!(reason.contains("通知发送失败"), "{reason}");
+        assert!(reason.contains("渠道已停用"), "{reason}");
+
+        let mut state_name = "failed".to_string();
+        let mut reason = "runtime exited 1".to_string();
+        deliver_outcomes(
+            &mut state_name,
+            &mut reason,
+            &row,
+            Some(&report("failed", None)),
+            &mut |_, _, _| Err("network down".to_string()),
+        );
+        assert_eq!(state_name, "failed");
+        assert!(reason.contains("runtime exited 1"), "{reason}");
+        assert!(reason.contains("通知发送失败"), "{reason}");
+    }
+
+    #[test]
+    fn schedule_im_and_notify_same_target_push_only_once() {
+        let row = with_notify(record("im"), "ch_1", "staff-1");
+        let mut state_name = "success".to_string();
+        let mut reason = String::new();
+        let mut pushes = Vec::new();
+        deliver_outcomes(
+            &mut state_name,
+            &mut reason,
+            &row,
+            Some(&report("completed", Some("汇总完成"))),
+            &mut |channel, peer, text| {
+                pushes.push((channel.to_string(), peer.to_string(), text.to_string()));
+                Ok(1)
+            },
+        );
+        assert_eq!(state_name, "success");
+        assert!(reason.is_empty());
+        assert_eq!(pushes.len(), 1, "{pushes:?}");
+
+        // Different notify peer still receives its own copy.
+        let row = with_notify(record("im"), "ch_1", "staff-2");
+        let mut state_name = "success".to_string();
+        let mut reason = String::new();
+        let mut pushes = Vec::new();
+        deliver_outcomes(
+            &mut state_name,
+            &mut reason,
+            &row,
+            Some(&report("completed", Some("汇总完成"))),
+            &mut |channel, peer, text| {
+                pushes.push((channel.to_string(), peer.to_string(), text.to_string()));
+                Ok(1)
+            },
+        );
+        assert_eq!(pushes.len(), 2, "{pushes:?}");
+        assert!(pushes.iter().any(|(_, peer, _)| peer == "staff-1"));
+        assert!(pushes.iter().any(|(_, peer, _)| peer == "staff-2"));
+    }
+
+    #[test]
+    fn bridge_draft_carries_im_and_notify_channel_and_recipient() {
         let body = json!({
             "name": "钉钉汇报",
             "cron": "0 9 * * *",
@@ -668,11 +934,20 @@ mod tests {
             "permission": "high",
             "utcOffsetMinutes": 480
         });
-        let draft = bridge_draft(&body, "agent-1".to_string(), "ch_1".to_string(), "staff-1".to_string());
+        let draft = bridge_draft(
+            &body,
+            "agent-1".to_string(),
+            "ch_1".to_string(),
+            "staff-1".to_string(),
+            "ch_2".to_string(),
+            "staff-2".to_string(),
+        );
         assert_eq!(draft.agent_id, "agent-1");
         assert_eq!(draft.output_target, "im");
         assert_eq!(draft.channel_id, "ch_1");
         assert_eq!(draft.channel_peer_key, "staff-1");
+        assert_eq!(draft.notify_channel_id, "ch_2");
+        assert_eq!(draft.notify_channel_peer_key, "staff-2");
         assert_eq!(draft.permission, "high");
         assert_eq!(draft.utc_offset_minutes, 480);
 
@@ -681,9 +956,13 @@ mod tests {
             "agent-1".to_string(),
             String::new(),
             String::new(),
+            String::new(),
+            String::new(),
         );
         assert_eq!(plain.output_target, "library");
         assert!(plain.channel_id.is_empty());
         assert!(plain.channel_peer_key.is_empty());
+        assert!(plain.notify_channel_id.is_empty());
+        assert!(plain.notify_channel_peer_key.is_empty());
     }
 }
