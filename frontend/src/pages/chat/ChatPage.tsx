@@ -45,6 +45,7 @@ import { browserPaneMode, previewOpensInBrowser } from './browserPane'
 import {
   AgentActivityButton,
   SubAgentDrawer,
+  isRunningStatus,
   mergeSubAgents,
 } from './SubAgents'
 import { THINKING_LABELS, clampThinkingLevel, supportedThinkingLevels } from '../../shell/thinking'
@@ -2748,6 +2749,9 @@ export default function ChatPage() {
       setWorkers([])
       return
     }
+    // The previous conversation's worker rows must not be mistaken for this
+    // session's while the fresh overview read is in flight.
+    setWorkers([])
     let disposed = false
     let unlisten: (() => void) | null = null
     const apply = (rows: unknown) => {
@@ -2785,6 +2789,24 @@ export default function ChatPage() {
       window.clearInterval(timer)
     }
   }, [sample, currentId])
+
+  // Sub-agents and background workers can keep running after the main turn has
+  // ended and the session is idle. Give their conversation the same history-row
+  // spinner through the separate visual activity hint, never through
+  // `runningId` (which gates queued-turn draining).
+  const runningSubAgent = subAgents.some((agent) => isRunningStatus(agent.status))
+  const runningWorker = workers.some((worker) => worker.status === 'running')
+  const setActivityId = history.setActivityId
+  // Leaving this conversation (or the chat page) drops the old id first, so a
+  // spinner cannot stick to the row the reader moved away from.
+  useEffect(() => {
+    if (sample) return
+    return () => setActivityId(null)
+  }, [sample, currentId, setActivityId])
+  useEffect(() => {
+    if (sample) return
+    setActivityId(currentId && (runningSubAgent || runningWorker) ? currentId : null)
+  }, [sample, currentId, runningSubAgent, runningWorker, setActivityId])
 
   const archiveSubAgent = (id: string) => {
     setArchivedAgents((previous) => {
@@ -3676,6 +3698,7 @@ export default function ChatPage() {
                       projects: history.projects,
                       activeId: history.activeId,
                       runningId: history.runningId,
+                      activityId: history.activityId,
                       onOpen: openHistorySession,
                       onNew: () => {
                         history.startNew()

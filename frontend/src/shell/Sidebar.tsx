@@ -117,6 +117,7 @@ export default function Sidebar({
                 projects: history.projects,
                 activeId: history.activeId,
                 runningId: history.runningId,
+                activityId: history.activityId,
                 onOpen: history.open,
                 onNew: () => {
                   // A new conversation is a state of the chat page, so the

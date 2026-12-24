@@ -34,7 +34,11 @@ function row(id: string, title: string) {
   }
 }
 
-function renderPanel(runningId: string | null, runningStatusId: string | null = null) {
+function renderPanel(
+  runningId: string | null,
+  runningStatusId: string | null = null,
+  activityId: string | null = null,
+) {
   const sessions = [row('s-1', '正在写的报告'), row('s-2', '另一段对话')].map((session) =>
     session.id === runningStatusId ? { ...session, status: 'running' as const } : session,
   )
@@ -47,6 +51,7 @@ function renderPanel(runningId: string | null, runningStatusId: string | null = 
           projects: [],
           activeId: 's-1',
           runningId,
+          activityId,
           onOpen: vi.fn(),
           onNew: vi.fn(),
           onRename: vi.fn(),
@@ -117,5 +122,24 @@ describe('history panel running indicator', () => {
     renderPanel(null, 's-2')
     expect(screen.getByTestId('chat-history-running-s-2')).toBeInTheDocument()
     expect(screen.queryByTestId('chat-history-running-s-1')).toBeNull()
+  })
+
+  it('spins an idle row whose activityId has a running sub-agent or worker', () => {
+    // The main turn already ended (status idle, runningId null) but a child
+    // agent or worker is still running in s-2.
+    renderPanel(null, null, 's-2')
+    expect(screen.getByTestId('chat-history-running-s-2')).toBeInTheDocument()
+    expect(screen.queryByTestId('chat-history-running-s-1')).toBeNull()
+  })
+
+  it('does not spin a row whose activityId does not match', () => {
+    renderPanel(null, null, null)
+    expect(screen.queryByTestId(/chat-history-running-/)).toBeNull()
+  })
+
+  it('keeps runningId active alongside the separate activity hint', () => {
+    renderPanel('s-1', null, 's-2')
+    expect(screen.getByTestId('chat-history-running-s-1')).toBeInTheDocument()
+    expect(screen.getByTestId('chat-history-running-s-2')).toBeInTheDocument()
   })
 })

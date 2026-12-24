@@ -67,6 +67,8 @@ export interface LiveHistory {
   activeId: string | null
   /** Session currently generating a reply; its row shows a running spinner. */
   runningId?: string | null
+  /** Session with a running sub-agent or background worker; same spinner. */
+  activityId?: string | null
   onOpen: (id: string) => void
   onNew: () => void
   onRename: (id: string, title: string) => void
@@ -191,9 +193,13 @@ export default function ChatHistoryPanel({
       // The ledger's own status is the source of truth: a run keeps going —
       // and keeps its spinner — while the reader is on another conversation
       // or another page entirely. `runningId` covers the brief moment between
-      // send and the next ledger read, when status has not caught up yet.
+      // send and the next ledger read, when status has not caught up yet, and
+      // `activityId` keeps the row spinning while a child agent or background
+      // worker is still running after the main turn ended.
       state:
-        session.status === 'running' || session.id === live?.runningId
+        session.status === 'running' ||
+        session.id === live?.runningId ||
+        session.id === live?.activityId
           ? 'pending'
           : undefined,
     }))

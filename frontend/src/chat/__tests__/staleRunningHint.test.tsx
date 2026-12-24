@@ -130,6 +130,7 @@ function HistoryProbe() {
         projects: history.projects,
         activeId: history.activeId,
         runningId: history.runningId,
+        activityId: history.activityId,
         onOpen: vi.fn(),
         onNew: vi.fn(),
         onRename: vi.fn(),

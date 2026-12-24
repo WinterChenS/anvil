@@ -55,6 +55,15 @@ export interface ChatHistory {
    */
   runningId: string | null
   setRunningId: (id: string | null) => void
+  /**
+   * The session with a running sub-agent or background worker, or `null`.
+   *
+   * Visual-only: it drives the same history-row spinner as `runningId`, but a
+   * child or worker can outlive its parent turn, so it must not be mistaken for
+   * a running turn by the queue drain (`runningId` still owns that decision).
+   */
+  activityId: string | null
+  setActivityId: (id: string | null) => void
   /** True once the first read finished, so the panel can tell empty from loading. */
   ready: boolean
   error: string | null
@@ -161,6 +170,7 @@ export function ChatHistoryProvider({ children }: { children: ReactNode }) {
   const [projects, setProjects] = useState<ProjectSummary[]>([])
   const [activeId, setActiveId] = useState<string | null>(() => readActive())
   const [runningId, setRunningIdState] = useState<string | null>(null)
+  const [activityId, setActivityId] = useState<string | null>(null)
   const [newSeq, setNewSeq] = useState(0)
   const [switchSeq, setSwitchSeq] = useState(0)
   const [ready, setReady] = useState(false)
@@ -597,6 +607,8 @@ export function ChatHistoryProvider({ children }: { children: ReactNode }) {
       activeId,
       runningId,
       setRunningId,
+      activityId,
+      setActivityId,
       newSeq,
       switchSeq,
       ready,
@@ -630,6 +642,8 @@ export function ChatHistoryProvider({ children }: { children: ReactNode }) {
       projects,
       activeId,
       runningId,
+      activityId,
+      setActivityId,
       newSeq,
       switchSeq,
       ready,
@@ -680,6 +694,8 @@ const EMPTY_HISTORY: ChatHistory = {
   activeId: null,
   runningId: null,
   setRunningId: () => undefined,
+  activityId: null,
+  setActivityId: () => undefined,
   newSeq: 0,
   switchSeq: 0,
   ready: true,

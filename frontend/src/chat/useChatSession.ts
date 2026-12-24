@@ -1595,6 +1595,9 @@ export function useChatSession({
       setEpoch(mine)
       activeRunId.current = null
       setRunningSession(null)
+      // The previous conversation's rail (including its sub-agents) must not
+      // linger while this conversation's rail read is in flight.
+      setRail(null)
       const ownsView = () => mounted.current && viewEpoch.current === mine
       // Paint this conversation immediately from its cache — synchronous, no
       // IPC, no blank frame. A first visit has no cache and shows the previous
