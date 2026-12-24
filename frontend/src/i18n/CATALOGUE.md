@@ -310,6 +310,13 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `chat.composer.mentionFiles` | 文件 | Files |
 | `chat.composer.mentionAgents` | Agent | Agents |
 | `chat.composer.mentionEmpty` | 没有匹配的文件或 Agent | No matching files or agents |
+| `chat.composer.menu.cut` | 剪切 | Cut |
+| `chat.composer.menu.copy` | 复制 | Copy |
+| `chat.composer.menu.paste` | 粘贴 | Paste |
+| `chat.composer.menu.delete` | 删除 | Delete |
+| `chat.composer.menu.selectAll` | 全选 | Select all |
+| `chat.composer.menu.copyFailed` | 复制失败 | Could not copy |
+| `chat.composer.menu.pasteFailed` | 无法读取剪贴板 | Could not read the clipboard |
 | `chat.rail.label` | 会话详情面板 | Chat details panel |
 | `chat.rail.collapse` | 折叠右侧面板 | Collapse details panel |
 | `chat.rail.expand` | 展开右侧面板 | Expand details panel |

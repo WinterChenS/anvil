@@ -41,6 +41,7 @@ import {
 import ChatDialogs, { type ChatDialogKind, type ExportRequest } from './ChatDialogs'
 import { PathActionMenu } from './PathActionMenu'
 import { SelectionMenu } from './SelectionMenu'
+import { TextContextMenu, type TextContextMenuState } from './TextContextMenu'
 import { browserPaneMode, previewOpensInBrowser } from './browserPane'
 import {
   AgentActivityButton,
@@ -4991,6 +4992,7 @@ function Composer({
   })
   const [mentionOpen, setMentionOpen] = useState(false)
   const [attachmentOpen, setAttachmentOpen] = useState(false)
+  const [contextMenu, setContextMenu] = useState<TextContextMenuState | null>(null)
   // One action button serves both jobs. A draft always wins: typing while a
   // turn streams queues the message, and the stop action appears only once the
   // field is empty. That keeps "send" and "stop" from ever competing for the
@@ -5903,6 +5905,25 @@ function Composer({
             onClick={rememberSelection}
             onBlur={rememberSelection}
             onKeyDown={onKeyDown}
+            onContextMenu={(event) => {
+              event.preventDefault()
+              const field = event.currentTarget
+              const value = field.value
+              const start = field.selectionStart ?? value.length
+              const end = field.selectionEnd ?? start
+              const from = Math.min(start, end)
+              const to = Math.max(start, end)
+              setContextMenu({
+                x: event.clientX,
+                y: event.clientY,
+                selectionStart: from,
+                selectionEnd: to,
+                selectedText: value.slice(from, to),
+                value,
+                disabled: field.disabled,
+                readOnly: field.readOnly,
+              })
+            }}
           />
         </div>
         {attachments.length > 0 ? (
@@ -6194,6 +6215,12 @@ function Composer({
           </div>
         </div>
       </form>
+      <TextContextMenu
+        menu={contextMenu}
+        fieldRef={textareaRef}
+        onClose={() => setContextMenu(null)}
+        onNotice={onNotice}
+      />
       <span className="sr-only">{language}</span>
     </div>
   )

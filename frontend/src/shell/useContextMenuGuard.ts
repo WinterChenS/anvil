@@ -10,7 +10,8 @@ import { useEffect } from 'react'
 // The built-in browser pane is a separate child webview with its own document
 // and its own menu, so it is deliberately out of reach here.
 //
-// Cost of this: right-click paste in the composer is gone; Ctrl+V still works.
+// The composer supplies its own editing menu (TextContextMenu) and handles
+// `contextmenu` explicitly; every other surface still has no native menu.
 export function useContextMenuGuard(): void {
   useEffect(() => {
     const swallow = (event: MouseEvent) => {

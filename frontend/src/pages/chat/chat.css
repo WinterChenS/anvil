@@ -727,6 +727,15 @@ button.chat-badge:hover {
   color: var(--fg);
   outline: none;
 }
+.chat-file-menu button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.chat-file-menu button:disabled:hover,
+.chat-file-menu button:disabled:focus-visible {
+  background: transparent;
+  color: var(--fg-2);
+}
 
 /* thinking */
 
