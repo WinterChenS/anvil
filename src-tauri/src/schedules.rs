@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::catalog::CatalogState;
+use crate::channels::peers;
 use crate::channels::push::{resolve_channel, resolve_peer};
 use crate::session::SessionState;
 
@@ -517,8 +518,9 @@ fn resolve_im_target(
     })?;
     let channel = resolve_channel(&channels, channel_selector)?;
     let peers = catalog.with_service(|service| {
-        service
-            .store()
+        let store = service.store();
+        peers::sync_allowlisted_peers(store, &channel)?;
+        store
             .channel_peers(&channel.id)
             .map_err(|error| error.to_wire())
     })?;

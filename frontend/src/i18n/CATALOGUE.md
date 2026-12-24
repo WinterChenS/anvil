@@ -895,7 +895,9 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `schedules.form.noChannels` | 没有已连接的钉钉渠道，请先在渠道页配置并连接 | No connected DingTalk channels. Configure and connect one on the Channels page first. |
 | `schedules.form.recipient` | 接收人 | Recipient |
 | `schedules.form.recipientPlaceholder` | 请选择接收人 | Select a recipient |
-| `schedules.form.noPeers` | 该渠道还没有会话 | No chats in this channel yet |
+| `schedules.form.noPeers` | 该渠道白名单里还没有可选接收人 | No allowlisted recipients in this channel |
+| `schedules.form.peerAllowlistSuffix` | （白名单） | (allowlisted) |
+| `schedules.form.recipientAllowlistHint` | 白名单里的用户和群无需先聊过天，可直接选为接收人。 | Allowlisted users and groups can be recipients without chatting with the bot first. |
 | `schedules.form.notifyChannel` | 通知渠道 | Notify channel |
 | `schedules.form.notifyRecipient` | 通知接收人 | Notify recipient |
 | `schedules.form.notifyNone` | 不通知 | Do not notify |

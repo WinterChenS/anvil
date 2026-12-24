@@ -2052,6 +2052,16 @@ impl Store {
         Ok(())
     }
 
+    /// Remove one peer row. Callers that must keep real conversations guard
+    /// this with an empty `session_id` check.
+    pub fn delete_channel_peer(&self, channel_id: &str, peer_key: &str) -> Result<usize> {
+        let rows = self.connection.execute(
+            "DELETE FROM channel_peers WHERE channel_id = ?1 AND peer_key = ?2",
+            params![channel_id, peer_key],
+        )?;
+        Ok(rows)
+    }
+
     /// Mark a msgId as processed; `false` means it was already seen.
     pub fn mark_channel_event_seen(
         &self,

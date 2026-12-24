@@ -414,6 +414,98 @@ describe('IM schedule targets', () => {
     ).toBe(true)
   })
 
+  it('selects allowlisted placeholder peers without a prior chat', async () => {
+    const user = userEvent.setup()
+    const allowlistPeers = {
+      ch_1: [
+        {
+          peerKey: 'staff-1',
+          peerKind: 'direct',
+          peerName: '张三',
+          sessionId: 'sess-1',
+          lastActiveAt: '2026-12-23T10:05:00Z',
+        },
+        {
+          peerKey: 'staff-2',
+          peerKind: 'direct',
+          peerName: '',
+          sessionId: '',
+          lastActiveAt: '',
+        },
+        {
+          peerKey: 'cid-1',
+          peerKind: 'group',
+          peerName: '研发群',
+          sessionId: '',
+          lastActiveAt: '',
+        },
+      ],
+    }
+    const calls = installHost(async () => emptyView, {
+      channelsOverview: channelOverview,
+      peers: allowlistPeers,
+      catalog: catalogSnapshot,
+    })
+    renderSchedules()
+    await waitFor(() => expect(screen.getByTestId('schedule-empty')).toBeInTheDocument())
+    await waitFor(() => expect(calls.some((call) => call.command === 'catalog_snapshot')).toBe(true))
+    await user.click(screen.getByTestId('schedule-new'))
+    const dialog = await screen.findByRole('dialog', { name: '新建定时任务' })
+    await waitFor(() => expect(within(dialog).getByLabelText('执行 Bot')).toHaveValue('agent-1'))
+    await user.type(within(dialog).getByLabelText('任务名称'), '白名单通知')
+    await user.type(within(dialog).getByLabelText('执行指令'), '汇总今天')
+
+    await user.selectOptions(within(dialog).getByLabelText('输出位置'), 'im')
+    await user.selectOptions(within(dialog).getByLabelText('渠道'), 'ch_1')
+    const recipient = within(dialog).getByLabelText('接收人')
+    await waitFor(() =>
+      expect(within(recipient).getByRole('option', { name: 'staff-2（白名单）' })).toBeInTheDocument(),
+    )
+    expect(within(recipient).getByRole('option', { name: '张三' })).toBeInTheDocument()
+    await user.selectOptions(recipient, 'staff-2')
+
+    const notifyChannel = within(dialog).getByLabelText('通知渠道')
+    await user.selectOptions(notifyChannel, 'ch_1')
+    const notifyPeer = within(dialog).getByLabelText('通知接收人')
+    await waitFor(() =>
+      expect(within(notifyPeer).getByRole('option', { name: '研发群（白名单）' })).toBeInTheDocument(),
+    )
+    await user.selectOptions(notifyPeer, 'cid-1')
+    expect(within(dialog).getByTestId('schedule-allowlist-hint')).toHaveTextContent(
+      '白名单里的用户和群无需先聊过天，可直接选为接收人。',
+    )
+
+    await user.click(within(dialog).getByRole('button', { name: '创建任务' }))
+    await waitFor(() => expect(calls.some((call) => call.command === 'schedule_save')).toBe(true))
+    const save = calls.find((call) => call.command === 'schedule_save')
+    expect(save?.args?.draft).toMatchObject({
+      outputTarget: 'im',
+      channelId: 'ch_1',
+      channelPeerKey: 'staff-2',
+      notifyChannelId: 'ch_1',
+      notifyChannelPeerKey: 'cid-1',
+    })
+  })
+
+  it('shows the updated empty-recipient copy when the allowlist has no peers', async () => {
+    const user = userEvent.setup()
+    const noPeers = { ...channelPeers, ch_1: [] }
+    installHost(async () => emptyView, {
+      channelsOverview: channelOverview,
+      peers: noPeers,
+      catalog: catalogSnapshot,
+    })
+    renderSchedules()
+    await waitFor(() => expect(screen.getByTestId('schedule-empty')).toBeInTheDocument())
+    await user.click(screen.getByTestId('schedule-new'))
+    const dialog = await screen.findByRole('dialog', { name: '新建定时任务' })
+    await user.selectOptions(within(dialog).getByLabelText('通知渠道'), 'ch_1')
+    const notifyPeer = within(dialog).getByLabelText('通知接收人')
+    await waitFor(() =>
+      expect(within(notifyPeer).getByRole('option', { name: '该渠道白名单里还没有可选接收人' })).toBeInTheDocument(),
+    )
+  })
+
   it('shows the IM channel and peer names in the schedule detail', async () => {
     const imView: ScheduleView = {
       ...emptyView,

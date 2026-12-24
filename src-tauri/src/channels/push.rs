@@ -13,6 +13,7 @@ use crate::channels::bridge::{channel_workspace, parse_peer_kind};
 use crate::channels::dingtalk::api::{DingTalkApi, DingTalkConfig};
 use crate::channels::dingtalk::protocol::PeerKind;
 use crate::channels::media::read_media_files;
+use crate::channels::peers;
 use crate::channels::split::{DEFAULT_MAX_CHARS, split_text};
 use crate::session::SessionState;
 
@@ -254,6 +255,7 @@ pub fn list_for_agent(app: &AppHandle) -> Value {
         let mut peers = BTreeMap::new();
         for row in &channels {
             if row.enabled {
+                peers::sync_allowlisted_peers(store, row)?;
                 let rows = store
                     .channel_peers(&row.id)
                     .map_err(|error| error.to_wire())?;
@@ -300,13 +302,14 @@ pub fn push_text(
     if !channel.kind.eq_ignore_ascii_case(KIND_DINGTALK_BOT) {
         return Err(format!("暂不支持该渠道类型：{}", channel.kind));
     }
-    let peers = catalog.with_service(|service| {
-        service
-            .store()
+    let peer_rows = catalog.with_service(|service| {
+        let store = service.store();
+        peers::sync_allowlisted_peers(store, &channel)?;
+        store
             .channel_peers(&channel.id)
             .map_err(|error| error.to_wire())
     })?;
-    let peer = resolve_peer(&peers, peer_selector)?;
+    let peer = resolve_peer(&peer_rows, peer_selector)?;
     let session = app
         .try_state::<SessionState>()
         .ok_or_else(|| "session service is not ready".to_string())?;
@@ -333,6 +336,7 @@ mod tests {
     use serde_json::{Map, Value, json};
 
     use super::*;
+    use crate::channels::peers::sync_allowlisted_peers;
     use crate::channels::split::{DEFAULT_MAX_CHARS, split_text};
 
     fn temp_dir(prefix: &str) -> PathBuf {
@@ -471,6 +475,42 @@ mod tests {
         let error = resolve_peer(&peers, "没有这个人").unwrap_err();
         assert!(error.contains("没有这个会话"), "{error}");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn allowlist_peers_resolve_and_push_without_prior_chat_history() {
+        let root = temp_dir("allowlist");
+        let store = Store::open(&root.join("catalog.sqlite")).expect("store");
+        let mut row = channel("ch_1", "值班渠道", true, STATUS_RUNNING);
+        row.config.insert(
+            "allowedStaffIds".into(),
+            json!("staff-1, staff-2\nstaff-2"),
+        );
+        row.config.insert("allowedGroupIds".into(), json!("cid-1"));
+        store.save_channel(&row).unwrap();
+        sync_allowlisted_peers(&store, &row).unwrap();
+
+        let peers = store.channel_peers("ch_1").unwrap();
+        assert_eq!(peers.len(), 3);
+        assert!(peers.iter().all(|peer| peer.session_id.is_empty()));
+        let direct = resolve_peer(&peers, "staff-2").unwrap();
+        assert_eq!(direct.peer_kind, "direct");
+        let group = resolve_peer(&peers, "cid-1").unwrap();
+        assert_eq!(group.peer_kind, "group");
+
+        let workspace = root.join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        let transport = FakeTransport::default();
+        push_text_with(&transport, &row, &direct, "直接消息", &[], &workspace).unwrap();
+        push_text_with(&transport, &row, &group, "群消息", &[], &workspace).unwrap();
+        assert_eq!(
+            transport.entries(),
+            vec![
+                "text:Direct:staff-2:直接消息".to_string(),
+                "text:Group:cid-1:群消息".to_string(),
+            ]
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

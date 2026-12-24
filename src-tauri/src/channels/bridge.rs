@@ -274,6 +274,36 @@ fn refresh_peer_activity(peer: &ChannelPeerRecord, now: String) -> ChannelPeerRe
     }
 }
 
+/// Build the peer row recorded for a new inbound session. An allowlist
+/// placeholder keeps its original `created_at` and is promoted to the real
+/// session id/name/kind; a first-seen peer starts its `created_at` now.
+fn promoted_peer_record(
+    channel_id: &str,
+    inbound: &InboundMessage,
+    existing: Option<&ChannelPeerRecord>,
+    session_id: String,
+    now: String,
+) -> ChannelPeerRecord {
+    let created_at = existing
+        .map(|peer| peer.created_at.clone())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| now.clone());
+    let peer_name = if inbound.peer_name.trim().is_empty() {
+        inbound.peer_key.clone()
+    } else {
+        inbound.peer_name.trim().to_string()
+    };
+    ChannelPeerRecord {
+        channel_id: channel_id.to_string(),
+        peer_key: inbound.peer_key.clone(),
+        peer_kind: inbound.peer_kind.as_str().to_string(),
+        peer_name,
+        session_id,
+        last_active_at: now,
+        created_at,
+    }
+}
+
 /// Maps a DingTalk peer to a persistent Anvil session.
 pub struct ChannelSessionBridge {
     app: AppHandle,
@@ -339,25 +369,13 @@ impl ChannelSessions for ChannelSessionBridge {
         )?;
         let session_id = summary.id;
         let now = anvil_catalog::clock::now_rfc3339();
-        let created_at = existing
-            .as_ref()
-            .map(|peer| peer.created_at.clone())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| now.clone());
-        let peer_name = if inbound.peer_name.trim().is_empty() {
-            inbound.peer_key.clone()
-        } else {
-            inbound.peer_name.trim().to_string()
-        };
-        let record = ChannelPeerRecord {
-            channel_id: channel.id.clone(),
-            peer_key: inbound.peer_key.clone(),
-            peer_kind: inbound.peer_kind.as_str().to_string(),
-            peer_name,
-            session_id: session_id.clone(),
-            last_active_at: now,
-            created_at,
-        };
+        let record = promoted_peer_record(
+            &channel.id,
+            inbound,
+            existing.as_ref(),
+            session_id.clone(),
+            now,
+        );
         catalog.with_service(|service| {
             service
                 .store()
@@ -657,6 +675,60 @@ mod tests {
             root.join("catalog.sqlite"),
         );
         (state, root)
+    }
+
+    #[test]
+    fn allowlist_placeholder_is_promoted_to_a_real_session_peer() {
+        let placeholder = ChannelPeerRecord {
+            channel_id: "ch_1".to_string(),
+            peer_key: "staff-1".to_string(),
+            peer_kind: "direct".to_string(),
+            peer_name: String::new(),
+            session_id: String::new(),
+            last_active_at: String::new(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        let direct = inbound(PeerKind::Direct, "张三", "staff-1", "", "cid-1");
+        let promoted = promoted_peer_record(
+            "ch_1",
+            &direct,
+            Some(&placeholder),
+            "session-1".to_string(),
+            "2026-02-01T00:00:00Z".to_string(),
+        );
+        assert_eq!(promoted.session_id, "session-1");
+        assert_eq!(promoted.peer_name, "张三");
+        assert_eq!(promoted.peer_kind, "direct");
+        assert_eq!(promoted.last_active_at, "2026-02-01T00:00:00Z");
+        assert_eq!(promoted.created_at, "2026-01-01T00:00:00Z");
+
+        let group = inbound(PeerKind::Group, "张三", "staff-1", "研发群", "cid-9");
+        let placeholder_group = ChannelPeerRecord {
+            peer_key: "cid-9".to_string(),
+            peer_kind: "group".to_string(),
+            ..placeholder.clone()
+        };
+        let promoted_group = promoted_peer_record(
+            "ch_1",
+            &group,
+            Some(&placeholder_group),
+            "session-2".to_string(),
+            "2026-02-01T00:00:00Z".to_string(),
+        );
+        assert_eq!(promoted_group.session_id, "session-2");
+        assert_eq!(promoted_group.peer_name, "研发群");
+        assert_eq!(promoted_group.peer_kind, "group");
+        assert_eq!(promoted_group.created_at, "2026-01-01T00:00:00Z");
+
+        // A first-seen peer starts its created_at at the message time.
+        let fresh = promoted_peer_record(
+            "ch_1",
+            &direct,
+            None,
+            "session-3".to_string(),
+            "2026-02-01T00:00:00Z".to_string(),
+        );
+        assert_eq!(fresh.created_at, "2026-02-01T00:00:00Z");
     }
 
     #[test]

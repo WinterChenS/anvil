@@ -215,6 +215,9 @@ export default function NewScheduleDialog({
   const channelLabel = (id: string) =>
     allChannels.find((channel) => channel.id === id)?.name || id
 
+  const peerLabel = (peer: ChannelPeer) =>
+    `${peer.peerName || peer.peerKey}${peer.sessionId ? '' : t('schedules.form.peerAllowlistSuffix')}`
+
   if (!open) return null
 
   const submit = async () => {
@@ -388,7 +391,7 @@ export default function NewScheduleDialog({
                   ) : null}
                   {peers.map((peer) => (
                     <option key={peer.peerKey} value={peer.peerKey}>
-                      {peer.peerName || peer.peerKey}
+                      {peerLabel(peer)}
                     </option>
                   ))}
                 </select>
@@ -435,12 +438,17 @@ export default function NewScheduleDialog({
                 ) : null}
                 {notifyPeers.map((peer) => (
                   <option key={peer.peerKey} value={peer.peerKey}>
-                    {peer.peerName || peer.peerKey}
+                    {peerLabel(peer)}
                   </option>
                 ))}
               </select>
             </label>
           </div>
+          {(output === 'im' && channelId) || notifyChannelId ? (
+            <small className="sc-form-hint" data-testid="schedule-allowlist-hint">
+              {t('schedules.form.recipientAllowlistHint')}
+            </small>
+          ) : null}
           {channels.length === 0 ? (
             <small className="sc-form-hint" data-testid="schedule-no-connected-channels">
               {t('schedules.form.noChannels')}

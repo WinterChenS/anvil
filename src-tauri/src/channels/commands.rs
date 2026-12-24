@@ -16,6 +16,7 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::catalog::CatalogState;
 use crate::channels::CHANNELS_EVENT;
+use crate::channels::peers;
 use crate::channels::runtime;
 
 /// Everything the channels page renders: available types, stored channels
@@ -188,15 +189,16 @@ fn load_overview(state: &CatalogState) -> Result<ChannelOverview, String> {
         let store = service.store();
         let rows = store.channels().map_err(|error| error.to_wire())?;
         let agents = store.agents().map_err(|error| error.to_wire())?;
-        let mut peers = Vec::new();
+        let mut peer_rows = Vec::new();
         for row in &rows {
-            peers.extend(
+            peers::sync_allowlisted_peers(store, row)?;
+            peer_rows.extend(
                 store
                     .channel_peers(&row.id)
                     .map_err(|error| error.to_wire())?,
             );
         }
-        Ok(build_overview(rows, agents, peers))
+        Ok(build_overview(rows, agents, peer_rows))
     })
 }
 
@@ -279,6 +281,7 @@ pub async fn channel_save(
             updated_at: now.clone(),
         };
         store.save_channel(&row).map_err(|error| error.to_wire())?;
+        peers::sync_allowlisted_peers(store, &row)?;
         Ok((id, draft.enabled))
     })?;
     if enabled {
@@ -344,13 +347,11 @@ pub async fn channel_peers(
 ) -> Result<Vec<ChannelPeerView>, String> {
     state.with_service(|service| {
         let store = service.store();
-        if store
+        let channel = store
             .channel(&id)
             .map_err(|error| error.to_wire())?
-            .is_none()
-        {
-            return Err(format!("没有这个渠道：{id}"));
-        }
+            .ok_or_else(|| format!("没有这个渠道：{id}"))?;
+        peers::sync_allowlisted_peers(store, &channel)?;
         let rows = store.channel_peers(&id).map_err(|error| error.to_wire())?;
         Ok(peer_views(rows))
     })
@@ -473,6 +474,32 @@ mod tests {
             last_active_at: "2026-01-02T00:00:00Z".to_string(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
         }
+    }
+
+    #[test]
+    fn allowlist_placeholders_are_counted_in_overview_peer_count() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "anvil-commands-overview-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = anvil_catalog::Store::open(&root.join("catalog.sqlite")).unwrap();
+        let mut row = channel("ch_1_0", true, STATUS_RUNNING);
+        row.config.insert(
+            "allowedStaffIds".into(),
+            json!("staff-1, staff-2"),
+        );
+        row.config.insert("allowedGroupIds".into(), json!("cid-1"));
+        store.save_channel(&row).unwrap();
+        crate::channels::peers::sync_allowlisted_peers(&store, &row).unwrap();
+        let peer_rows = store.channel_peers("ch_1_0").unwrap();
+        let overview = build_overview(vec![row], vec![agent("agent-1", "值班助手")], peer_rows);
+        assert_eq!(overview.channels[0].peer_count, 3);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
