@@ -109,30 +109,63 @@ export const ANCHOR_SELECTOR = '[data-anchor]'
 export function captureAnchor(node: HTMLElement | null): ScrollAnchor | null {
   if (!node) return null
   const top = node.getBoundingClientRect().top
+  const viewportBottom = top + node.clientHeight
   for (const row of node.querySelectorAll<HTMLElement>(ANCHOR_SELECTOR)) {
     const id = row.dataset.anchor
     if (!id) continue
     const box = row.getBoundingClientRect()
     if (box.bottom - top <= 0) continue
+    // A row that starts entirely below the viewport is not under the reader's
+    // eye. When the viewport is sitting in an unanchored block (a compaction
+    // card, a worker report, the live turn), anchoring on the next message far
+    // below turns any later layout change there into a jump to another region.
+    if (node.clientHeight > 0 && box.top >= viewportBottom) return null
     return { id, offset: box.top - top }
   }
   return null
 }
 
 /**
- * Put `anchor` back under the same relative offset, clamped to the reachable
- * range. Returns `false` when that row is not on screen (another session, a
- * compacted transcript), so the caller can fall back to its own placement.
+ * Scroll position that would put `anchor` back under the same relative offset,
+ * before clamping. `null` when that row is no longer on screen.
+ *
+ * The offset was recorded against the scroll position at capture time, so this
+ * value embeds that old scroll position. Use the difference between this value
+ * and the scroll position where the anchor was captured to measure **how far
+ * the content above the row moved**, then add that delta to the reader's current
+ * scroll position. Writing this absolute value directly while the reader is
+ * scrolling would drag them back to where the anchor was captured.
  */
-export function restoreAnchor(node: HTMLElement | null, anchor: ScrollAnchor | null): boolean {
-  if (!node || !anchor) return false
+export function anchorPosition(node: HTMLElement | null, anchor: ScrollAnchor | null): number | null {
+  if (!node || !anchor) return null
   const row = Array.from(node.querySelectorAll<HTMLElement>(ANCHOR_SELECTOR)).find(
     (candidate) => candidate.dataset.anchor === anchor.id,
   )
-  if (!row) return false
+  if (!row) return null
   const top = node.getBoundingClientRect().top
-  const next = node.scrollTop + (row.getBoundingClientRect().top - top) - anchor.offset
-  node.scrollTop = Math.max(0, Math.min(bottomOffset(node), next))
+  return node.scrollTop + (row.getBoundingClientRect().top - top) - anchor.offset
+}
+
+/** Clamp an anchor position to the scrollable range. */
+export function anchorTarget(node: HTMLElement | null, anchor: ScrollAnchor | null): number | null {
+  const next = anchorPosition(node, anchor)
+  if (next === null) return null
+  return Math.max(0, Math.min(bottomOffset(node as HTMLElement), next))
+}
+
+/**
+ * Put `anchor` back under the same relative offset, clamped to the reachable
+ * range. Returns `false` when that row is not on screen (another session, a
+ * compacted transcript), so the caller can fall back to its own placement.
+ *
+ * Prefer `anchorPosition` when a reader may have scrolled since the anchor was
+ * captured: this absolute restore is only safe for an immediate layout change
+ * the reader could not have scrolled through (e.g. opening the rail).
+ */
+export function restoreAnchor(node: HTMLElement | null, anchor: ScrollAnchor | null): boolean {
+  const target = anchorTarget(node, anchor)
+  if (target === null || !node) return false
+  node.scrollTop = target
   return true
 }
 

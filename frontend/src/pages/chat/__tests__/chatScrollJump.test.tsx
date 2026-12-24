@@ -460,6 +460,89 @@ describe('the transcript stays on the reader while old content lays out', () => 
       })
     }
   })
+
+  it('keeps continuous wheel-up through async scroll events, renders and layout growth without jumping back', async () => {
+    const callbacks: ResizeObserverCallback[] = []
+    const original = globalThis.ResizeObserver
+    class FakeResizeObserver {
+      constructor(callback: ResizeObserverCallback) {
+        callbacks.push(callback)
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    Object.defineProperty(globalThis, 'ResizeObserver', {
+      configurable: true,
+      writable: true,
+      value: FakeResizeObserver,
+    })
+    try {
+      installHost({
+        sessionEvents: () => [],
+        detail: (sessionId) => detail(sessionId, { running: true }),
+      })
+      openAtChat('s-a')
+      await waitFor(() =>
+        expect(screen.getByTestId('chat-composer-form')).toHaveAttribute('data-working', 'true'),
+      )
+      await waitFor(() => expect(layout.scrollTop).toBe(1600))
+
+      const thread = threadOf()
+      // Three wheel notches, with the browser coalescing the async scroll
+      // events instead of delivering one per notch.
+      fireEvent.wheel(thread, { deltaY: -120 })
+      layout.scrollTop = 1380
+      fireEvent.scroll(thread)
+      fireEvent.wheel(thread, { deltaY: -120 })
+      layout.scrollTop = 1200
+      fireEvent.scroll(thread)
+      fireEvent.wheel(thread, { deltaY: -120 })
+      layout.scrollTop = 1000
+      fireEvent.scroll(thread)
+      expect(thread.dataset.follow).toBe('false')
+
+      // Streaming inserts 260px above turn three while the reader is still
+      // scrolling. A React render and repeated observer ticks must not write
+      // scrollTop during that window.
+      layout.rows.set('s-a:m3', 1260)
+      layout.rows.set('s-a:m4', 1760)
+      layout.scrollHeight = 2460
+      fireEvent.click(screen.getByTestId('chat-composer-plus'))
+      for (let i = 0; i < 3; i += 1) {
+        for (const callback of callbacks) callback([], {} as ResizeObserver)
+      }
+      expect(layout.scrollTop).toBe(1000)
+
+      // Continue scrolling up, then grow the layout once more above the new
+      // anchor. The queued layout movement from the previous render must stay
+      // pending exactly once and be measured relative to the new position.
+      fireEvent.wheel(thread, { deltaY: -120 })
+      layout.scrollTop = 800
+      fireEvent.scroll(thread)
+      layout.rows.set('s-a:m2', 550)
+      layout.rows.set('s-a:m3', 1310)
+      layout.rows.set('s-a:m4', 1810)
+      layout.scrollHeight = 2510
+      fireEvent.click(screen.getByTestId('chat-composer-plus'))
+      for (let i = 0; i < 3; i += 1) {
+        for (const callback of callbacks) callback([], {} as ResizeObserver)
+      }
+      expect(layout.scrollTop).toBe(800)
+
+      // Once the reader settles, the deferred compensation applies the layout
+      // delta (260 + 50) once relative to the current scroll position: 1110,
+      // nowhere near the old tail (1600) or the old anchor's absolute target.
+      await waitFor(() => expect(layout.scrollTop).toBe(1110))
+      expect(thread.dataset.follow).toBe('false')
+    } finally {
+      Object.defineProperty(globalThis, 'ResizeObserver', {
+        configurable: true,
+        writable: true,
+        value: original,
+      })
+    }
+  })
 })
 
 describe('composer sends sanitized text', () => {

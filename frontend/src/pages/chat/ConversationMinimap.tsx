@@ -29,6 +29,10 @@ export interface ConversationMinimapProps {
   containerRef: RefObject<HTMLElement | null>
   /** Upper bound for the strip so a very long session stays a rail. */
   maxHeight?: number
+  /** The reader moved the transcript through the rail with the wheel. */
+  onReaderScroll?: (delta: number) => void
+  /** The reader jumped to a turn by clicking its bar. */
+  onReaderJump?: () => void
 }
 
 /** A single round is not worth a navigation rail. */
@@ -54,6 +58,8 @@ export function ConversationMinimap({
   turns,
   containerRef,
   maxHeight = 460,
+  onReaderScroll,
+  onReaderJump,
 }: ConversationMinimapProps) {
   const { t } = useI18n()
   const [active, setActive] = useState(0)
@@ -157,6 +163,7 @@ export function ConversationMinimap({
         event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? scroller.clientHeight || 400 : 1
       const delta = event.deltaY * unit
       if (!Number.isFinite(delta) || delta === 0) return
+      onReaderScroll?.(delta)
       const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
       const next = Math.max(0, Math.min(max, scroller.scrollTop + delta))
       scroller.scrollTop = next
@@ -167,7 +174,7 @@ export function ConversationMinimap({
     }
     rail.addEventListener('wheel', onWheel, { passive: false })
     return () => rail.removeEventListener('wheel', onWheel)
-  }, [containerRef, signature])
+  }, [containerRef, signature, onReaderScroll])
 
   if (count < MIN_TURNS) return null
 
@@ -216,6 +223,7 @@ export function ConversationMinimap({
     const top =
       node.scrollTop + element.getBoundingClientRect().top - node.getBoundingClientRect().top - 18
     const target = Math.max(0, top)
+    onReaderJump?.()
     try {
       if (typeof node.scrollTo === 'function') {
         node.scrollTo({ top: target, behavior: 'smooth' })

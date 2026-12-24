@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
+  anchorPosition,
+  anchorTarget,
   bottomOffset,
   userPinKey,
   captureAnchor,
@@ -136,6 +138,39 @@ describe('reading position anchors', () => {
     expect(node.scrollTop).toBe(0)
     expect(restoreAnchor(node, { id: 'gone', offset: 0 })).toBe(false)
     expect(restoreAnchor(node, null)).toBe(false)
+  })
+
+  it('does not anchor on a row that is entirely below the viewport', () => {
+    // The viewport is in an unanchored gap (compaction card / worker report).
+    // The next message row sits far below; anchoring on it would let a layout
+    // change there move the reader to another region.
+    const node = anchoredScroller(80, [
+      { id: 'm1', top: 0, bottom: 50 }, // above the viewport
+      { id: 'm2', top: 500, bottom: 700 }, // entirely below the 100px viewport
+    ])
+    expect(captureAnchor(node)).toBeNull()
+  })
+
+  it('measures layout movement separately from the reader scroll distance', () => {
+    const anchor = { id: 'm2', offset: -100 }
+    // Same row layout, reader moved 120px down from where the anchor was
+    // captured: the absolute anchor position is still 300, so the layout delta
+    // is zero and must not drag the reader back.
+    const sameLayout = anchoredScroller(420, [
+      { id: 'm1', top: 0, bottom: 200 },
+      { id: 'm2', top: 200, bottom: 400 },
+    ])
+    expect(anchorPosition(sameLayout, anchor)).toBe(300)
+    expect(anchorTarget(sameLayout, anchor)).toBe(300)
+    // Content above the row grew 40px: only that 40px is layout movement.
+    const movedLayout = anchoredScroller(420, [
+      { id: 'm1', top: 0, bottom: 240 },
+      { id: 'm2', top: 240, bottom: 440 },
+    ])
+    const position = anchorPosition(movedLayout, anchor)
+    expect(position).toBe(340)
+    expect(position! - 300).toBe(40)
+    expect(420 + (position! - 300)).toBe(460)
   })
 })
 

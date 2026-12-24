@@ -289,6 +289,25 @@ describe('the right pane keeps the reading position', () => {
     expect(layout.scrollTop).toBe(1020)
   })
 
+  it('does not write the pre-resize position while the reader is still scrolling', async () => {
+    await openConversation('s-a')
+    const thread = threadOf()!
+    layout.scrollTop = 900
+    thread.scrollTop = 900
+    // A wheel notch starts a live scroll gesture whose momentum window is open
+    // when the pane opens and re-wraps the column.
+    fireEvent.wheel(thread, { deltaY: -120 })
+    fireEvent.scroll(thread)
+    expect(thread.dataset.follow).toBe('false')
+
+    fireEvent.click(screen.getByTestId('chat-rail-toggle'))
+    await waitFor(() => expect(screen.getByTestId('chat-layout')).toHaveClass('rail-open'))
+    // The immediate layout effect must not write scrollTop against the active
+    // gesture; the +120px re-wrap movement is applied afterwards as a delta.
+    expect(layout.scrollTop).toBe(900)
+    await waitFor(() => expect(layout.scrollTop).toBe(1020))
+  })
+
   it('applies the pane width once and fades only the pane content', async () => {
     // No width animation: every intermediate column re-wrapped the prose and
     // moved the reader's line. The fade is the only motion left.

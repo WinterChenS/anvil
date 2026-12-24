@@ -90,17 +90,25 @@ import {
   type WorkerInfo,
 } from '../../host/tauri'
 import {
+  anchorPosition,
   bottomOffset,
   captureAnchor,
   isNearBottom,
   isOurScroll,
-  restoreAnchor,
   scrollIntent,
   tailHeightFor,
   topOffsetFor,
   userPinKey,
   type ScrollAnchor,
 } from './threadScroll'
+
+/**
+ * How quiet a reader's scrolling must be before layout compensation may write
+ * `scrollTop`. Wheel, touch, keyboard and scroll events keep this window open,
+ * so kinetic/momentum scrolling and the async scroll event of a gesture never
+ * fight the anchor restore.
+ */
+const READING_SCROLL_QUIET_MS = 220
 import { ExtensionUiCard } from './ExtensionUiCard'
 import { useAutoGrow } from './useAutoGrow'
 import { sanitizeComposerEdit, sanitizeComposerText } from './composerText'
@@ -1497,13 +1505,25 @@ export default function ChatPage() {
   const lastUserIdRef = useRef<string | null>(null)
   const ignoreScrollUntilRef = useRef(0)
   // The row the reader is on while they are away from the tail. It is kept up
-  // to date on every scroll and put back after async content or width changes
-  // so loading a ledger or expanding an image cannot move what they are reading.
+  // to date on every reader scroll and put back after async content or width
+  // changes so loading a ledger or expanding an image cannot move what they are
+  // reading. `readingAnchorBaseRef` is the scroll position at the moment the
+  // anchor was captured; the difference to `anchorPosition(node, anchor)` is
+  // the layout movement above the row, never the reader's own scroll distance.
   const readingAnchorRef = useRef<ScrollAnchor | null>(null)
+  const readingAnchorBaseRef = useRef(0)
+  // Layout movement above the anchor seen while the reader was scrolling. It
+  // is applied to the current scroll position only after the reader settles.
+  const pendingLayoutDeltaRef = useRef(0)
+  const readingRestoreTimerRef = useRef(0)
+  const flushDeferredRestoreRef = useRef<() => void>(() => undefined)
   const lastScrollTopRef = useRef(0)
   // Timestamp of a reader gesture whose scroll event has not arrived yet, so
   // layout restoration does not fight the gesture's own scrolling.
   const lastReaderGestureRef = useRef(0)
+  // Latest reader activity, either an input gesture or a scroll event that is
+  // not our own write. It stays warm for READING_SCROLL_QUIET_MS.
+  const lastReaderActivityRef = useRef(0)
   const scrollbarDragRef = useRef(false)
   const stopPlacement = useCallback(() => {
     placementStopRef.current?.()
@@ -1517,23 +1537,143 @@ export default function ChatPage() {
     lastScrollTopRef.current = value
     node.scrollTop = value
   }, [])
-  const restoreReadingAnchor = useCallback((node: HTMLElement) => {
-    if (followRef.current) return
-    const gesturePending =
-      lastReaderGestureRef.current > 0 &&
-      Date.now() - lastReaderGestureRef.current < 80
-    if (!gesturePending) {
+
+  const clearDeferredRestore = useCallback(() => {
+    if (readingRestoreTimerRef.current) {
+      window.clearTimeout(readingRestoreTimerRef.current)
+      readingRestoreTimerRef.current = 0
+    }
+  }, [])
+
+  /** True while a wheel/touch/keyboard/scrollbar/scroll gesture is still live. */
+  const readerIsActive = useCallback(() => {
+    if (scrollbarDragRef.current) return true
+    if (lastReaderActivityRef.current <= 0) return false
+    return Date.now() - lastReaderActivityRef.current < READING_SCROLL_QUIET_MS
+  }, [])
+
+  /** Record the row currently under the reader's eye and the scroll position. */
+  const rememberReadingAnchor = useCallback((node: HTMLElement | null) => {
+    const anchor = captureAnchor(node)
+    readingAnchorRef.current = anchor
+    readingAnchorBaseRef.current = anchor && node ? node.scrollTop : 0
+    return anchor
+  }, [])
+
+  const resetReadingAnchor = useCallback(() => {
+    readingAnchorRef.current = null
+    readingAnchorBaseRef.current = 0
+    pendingLayoutDeltaRef.current = 0
+    clearDeferredRestore()
+  }, [clearDeferredRestore])
+
+  /**
+   * Apply a measured layout delta to the reader's current scroll position.
+   * Never restores an absolute scroll position captured in the past.
+   */
+  const applyReadingAnchorDelta = useCallback((node: HTMLElement, delta: number) => {
+    if (!Number.isFinite(delta) || Math.abs(delta) <= 0.5) return
+    const before = node.scrollTop
+    const next = Math.max(0, Math.min(bottomOffset(node), before + delta))
+    if (Math.abs(next - before) <= 0.5) return
+    expectedScrollRef.current = next
+    lastScrollTopRef.current = next
+    node.scrollTop = next
+  }, [])
+
+  const scheduleDeferredRestore = useCallback(() => {
+    clearDeferredRestore()
+    const now = Date.now()
+    const last = Math.max(
+      lastReaderActivityRef.current,
+      scrollbarDragRef.current ? now : 0,
+    )
+    const delay = Math.max(16, READING_SCROLL_QUIET_MS - (now - last) + 20)
+    readingRestoreTimerRef.current = window.setTimeout(() => {
+      flushDeferredRestoreRef.current()
+    }, delay)
+  }, [clearDeferredRestore])
+
+  const markReaderActivity = useCallback(
+    (at = Date.now()) => {
+      lastReaderActivityRef.current = at
+      // A reader gesture supersedes any pending write marker: the next scroll
+      // event belongs to the reader even if it lands near the old value.
+      expectedScrollRef.current = null
+      if (Math.abs(pendingLayoutDeltaRef.current) > 0.5) scheduleDeferredRestore()
+    },
+    [scheduleDeferredRestore],
+  )
+
+  const restoreReadingAnchor = useCallback(
+    (node: HTMLElement, force = false) => {
+      if (followRef.current && !force) {
+        resetReadingAnchor()
+        return
+      }
+      const activeReader = readerIsActive()
+      let delta = 0
       const anchor = readingAnchorRef.current
       if (anchor) {
-        const before = node.scrollTop
-        if (restoreAnchor(node, anchor) && Math.abs(node.scrollTop - before) > 0.5) {
-          expectedScrollRef.current = node.scrollTop
-          lastScrollTopRef.current = node.scrollTop
-        }
+        const position = anchorPosition(node, anchor)
+        if (position !== null) delta = position - readingAnchorBaseRef.current
       }
+      if (activeReader) {
+        // While following, a forced restore (the rail resizing the column) has
+        // nothing to compensate: the tail is already pinned.
+        if (force && followRef.current) return
+        // Do not write against an active scroll. Remember the layout movement
+        // measured here and apply it only after the reader settles; refresh the
+        // live anchor so no later render can restore an old absolute position.
+        if (Math.abs(delta) > 0.5) pendingLayoutDeltaRef.current += delta
+        if (Math.abs(pendingLayoutDeltaRef.current) > 0.5) scheduleDeferredRestore()
+        rememberReadingAnchor(node)
+        return
+      }
+      const total = pendingLayoutDeltaRef.current + delta
+      pendingLayoutDeltaRef.current = 0
+      clearDeferredRestore()
+      if (Math.abs(total) > 0.5) applyReadingAnchorDelta(node, total)
+      rememberReadingAnchor(node)
+    },
+    [
+      applyReadingAnchorDelta,
+      clearDeferredRestore,
+      readerIsActive,
+      rememberReadingAnchor,
+      resetReadingAnchor,
+      scheduleDeferredRestore,
+    ],
+  )
+
+  const flushDeferredRestore = useCallback(() => {
+    readingRestoreTimerRef.current = 0
+    const node = threadRef.current
+    if (!node || followRef.current) {
+      resetReadingAnchor()
+      return
     }
-    readingAnchorRef.current = captureAnchor(node)
-  }, [])
+    if (readerIsActive()) {
+      scheduleDeferredRestore()
+      return
+    }
+    let total = pendingLayoutDeltaRef.current
+    const anchor = readingAnchorRef.current
+    if (anchor) {
+      const position = anchorPosition(node, anchor)
+      if (position !== null) total += position - readingAnchorBaseRef.current
+    }
+    pendingLayoutDeltaRef.current = 0
+    if (Math.abs(total) > 0.5) applyReadingAnchorDelta(node, total)
+    rememberReadingAnchor(node)
+  }, [
+    applyReadingAnchorDelta,
+    readerIsActive,
+    rememberReadingAnchor,
+    resetReadingAnchor,
+    scheduleDeferredRestore,
+  ])
+  flushDeferredRestoreRef.current = flushDeferredRestore
   // While a sent message is rising into place the follow effect leaves the
   // scroller alone: a token arriving mid-animation would otherwise snap it to
   // the destination and turn the lift back into a jump.
@@ -1549,9 +1689,14 @@ export default function ChatPage() {
    */
   const railAnchorRef = useRef<ScrollAnchor | null>(null)
   const setRailOpen = useCallback((next: boolean | ((open: boolean) => boolean)) => {
-    const anchor = captureAnchor(threadRef.current)
+    const node = threadRef.current
+    const anchor = captureAnchor(node)
     railAnchorRef.current = anchor
-    if (!followRef.current) readingAnchorRef.current = anchor
+    // Keep any pending layout delta: it is a translation independent of the
+    // row chosen to measure the rail re-wrap. Refreshing the anchor here must
+    // not lose the movement already owed to the reader.
+    readingAnchorRef.current = anchor
+    readingAnchorBaseRef.current = anchor && node ? node.scrollTop : 0
     setRailOpenState(next)
   }, [])
 
@@ -1857,6 +2002,14 @@ export default function ChatPage() {
       showNotice(t('chat.rail.turnMissing'))
       return
     }
+    // A jump is reader navigation: stop following and keep layout restoration
+    // from pulling the page back to the turn that was being read before.
+    const now = Date.now()
+    lastReaderGestureRef.current = now
+    markReaderActivity(now)
+    stopPlacement()
+    followRef.current = false
+    resetReadingAnchor()
     // `scrollIntoView` is absent in the test DOM and in some webviews; the
     // highlight still lands, so a missing scroll must not abort the jump.
     target.scrollIntoView?.({ block: 'center' })
@@ -2106,8 +2259,9 @@ export default function ChatPage() {
     // remembered reading position used to win here, which left recent history
     // users above the answer they opened the row to read.
     followRef.current = true
-    readingAnchorRef.current = null
+    resetReadingAnchor()
     lastReaderGestureRef.current = 0
+    lastReaderActivityRef.current = 0
     scrollbarDragRef.current = false
     const bottom = bottomOffset(node)
     writeOwnScroll(node, bottom)
@@ -2157,20 +2311,18 @@ export default function ChatPage() {
     if (!anchor) return
     railAnchorRef.current = null
     const node = threadRef.current
-    if (!node || !restoreAnchor(node, anchor)) return
-    expectedScrollRef.current = node.scrollTop
-    lastScrollTopRef.current = node.scrollTop
-    readingAnchorRef.current = captureAnchor(node)
-    requestAnimationFrame(() => {
+    if (!node) return
+    // Apply only the layout movement since the pre-click capture, relative to
+    // the current scroll position. During an active scroll this queues the
+    // delta instead of writing a stale absolute position.
+    restoreReadingAnchor(node, true)
+    const frame = requestAnimationFrame(() => {
       const again = threadRef.current
-      if (!again) return
-      if (restoreAnchor(again, anchor)) {
-        expectedScrollRef.current = again.scrollTop
-        lastScrollTopRef.current = again.scrollTop
-        readingAnchorRef.current = captureAnchor(again)
-      }
+      if (!again || followRef.current) return
+      restoreReadingAnchor(again, true)
     })
-  }, [railOpen, sample])
+    return () => cancelAnimationFrame(frame)
+  }, [railOpen, sample, restoreReadingAnchor])
 
   // A new turn re-arms follow only when the reader was already at the tail.
   // Starting a background/queued run while they are reading old history must
@@ -2178,13 +2330,15 @@ export default function ChatPage() {
   useEffect(() => {
     if (!live.running) return
     const node = threadRef.current
-    if (node && isNearBottom(node)) {
+    // A wheel/touch may have started moving the reader without its scroll
+    // event landing yet; never re-arm follow from the stale near-bottom value.
+    if (node && !readerIsActive() && isNearBottom(node)) {
       followRef.current = true
-      readingAnchorRef.current = null
+      resetReadingAnchor()
       stopPlacement()
     }
     ignoreScrollUntilRef.current = Date.now() + 500
-  }, [live.running, stopPlacement])
+  }, [live.running, stopPlacement, resetReadingAnchor, readerIsActive])
 
   // Sending puts the message just written at the top of the column. The answer
   // grows into the space below it, and the follow effect then keeps the tail in
@@ -2200,7 +2354,9 @@ export default function ChatPage() {
     const last = bubbles[bubbles.length - 1]
     if (!last) return
     followRef.current = true
-    readingAnchorRef.current = null
+    resetReadingAnchor()
+    lastReaderGestureRef.current = 0
+    lastReaderActivityRef.current = 0
     stopPlacement()
     skipFollowRef.current = true
     // The scroll event from our own placement can arrive after the next turn
@@ -2255,9 +2411,10 @@ export default function ChatPage() {
   useEffect(
     () => () => {
       if (freshTimer.current) window.clearTimeout(freshTimer.current)
+      clearDeferredRestore()
       stopPlacement()
     },
-    [stopPlacement],
+    [clearDeferredRestore, stopPlacement],
   )
 
   // No dependency list on purpose: a delta, a tool card or a rail update can
@@ -2268,6 +2425,8 @@ export default function ChatPage() {
       skipFollowRef.current = false
       return
     }
+    // Never pin the tail under an active reader gesture or momentum scroll.
+    if (readerIsActive()) return
     if (Date.now() < liftUntilRef.current) return
     const node = threadRef.current
     if (!node) return
@@ -2297,8 +2456,9 @@ export default function ChatPage() {
     // Same reason as focus: a reader holding a selection in the turn loses the
     // words they had marked, because the box scrolls under them.
     if (selectionInActivity(node)) return
+    if (readerIsActive()) return
     stopPlacement()
-    readingAnchorRef.current = null
+    resetReadingAnchor()
     const bottom = bottomOffset(node)
     writeOwnScroll(node, bottom)
     // The final message and its images can lay out one frame later.
@@ -2306,7 +2466,7 @@ export default function ChatPage() {
       const again = threadRef.current
       if (again && followRef.current) writeOwnScroll(again, bottomOffset(again))
     })
-  }, [live.running, sample, writeOwnScroll, stopPlacement])
+  }, [live.running, sample, writeOwnScroll, stopPlacement, resetReadingAnchor, readerIsActive])
 
   // Compaction rewrites the transcript above the reader. The divider that says
   // so lands at the very end, after the answer that was already on screen — the
@@ -2322,7 +2482,7 @@ export default function ChatPage() {
     // to the end merely because the divider arrived.
     if (!followRef.current) return
     stopPlacement()
-    readingAnchorRef.current = null
+    resetReadingAnchor()
     // Bring the divider itself into view rather than computing an offset: the
     // column above it is full of tool cards and images that settle over the
     // next few frames, and any offset measured before they do leaves the note
@@ -2340,7 +2500,7 @@ export default function ChatPage() {
       cancelAnimationFrame(frame)
       window.clearTimeout(timer)
     }
-  }, [compactSettled, lastVisibleId, sample, stopPlacement])
+  }, [compactSettled, lastVisibleId, sample, stopPlacement, resetReadingAnchor])
 
   // While the reader is away from the tail, content that lays out after the
   // commit (ledger events, parts, a collapsed group, an image) must not move
@@ -2352,7 +2512,7 @@ export default function ChatPage() {
     const node = threadRef.current
     if (!node) return
     if (followRef.current) {
-      readingAnchorRef.current = null
+      resetReadingAnchor()
       return
     }
     restoreReadingAnchor(node)
@@ -2366,7 +2526,7 @@ export default function ChatPage() {
     if (!node || typeof ResizeObserver === 'undefined') return
     const check = () => {
       const thread = threadRef.current
-      if (!thread || followRef.current) return
+      if (!thread) return
       restoreReadingAnchor(thread)
     }
     const observer = new ResizeObserver(check)
@@ -2380,6 +2540,7 @@ export default function ChatPage() {
   useEffect(() => {
     const endDrag = () => {
       scrollbarDragRef.current = false
+      if (Math.abs(pendingLayoutDeltaRef.current) > 0.5) scheduleDeferredRestore()
     }
     window.addEventListener('pointerup', endDrag)
     window.addEventListener('pointercancel', endDrag)
@@ -2387,7 +2548,7 @@ export default function ChatPage() {
       window.removeEventListener('pointerup', endDrag)
       window.removeEventListener('pointercancel', endDrag)
     }
-  }, [])
+  }, [scheduleDeferredRestore])
 
   const onThreadScroll = (event: React.UIEvent<HTMLDivElement>) => {
     const node = threadRef.current ?? event.currentTarget
@@ -2401,10 +2562,11 @@ export default function ChatPage() {
     const readerGesture =
       lastReaderGestureRef.current > 0 &&
       now - lastReaderGestureRef.current < 1200
-    // The gesture's scroll has now arrived, so layout restoration can resume
-    // from this new position instead of treating the wheel as still pending.
+    // The gesture's scroll has arrived; the activity timestamp (not this
+    // pre-scroll marker) keeps the restore window open for momentum.
     lastReaderGestureRef.current = 0
     const ours = isOurScroll(node, expectedScrollRef.current)
+    if (!ours) markReaderActivity(now)
     const intent = scrollIntent({
       ours,
       previousTop,
@@ -2418,56 +2580,65 @@ export default function ChatPage() {
     })
     if (intent.ours) {
       expectedScrollRef.current = null
-      if (!followRef.current) readingAnchorRef.current = captureAnchor(node)
+      if (!followRef.current) rememberReadingAnchor(node)
       return
     }
     // A stale expected write must not classify a later reader scroll as ours.
     expectedScrollRef.current = null
-    if (intent.nextFollow === null) return
+    if (intent.nextFollow === null) {
+      if (!followRef.current) rememberReadingAnchor(node)
+      return
+    }
     if (!intent.nextFollow) {
       followRef.current = false
       stopPlacement()
-      readingAnchorRef.current = captureAnchor(node)
+      rememberReadingAnchor(node)
       return
     }
     followRef.current = true
-    readingAnchorRef.current = null
+    resetReadingAnchor()
   }
 
   // A wheel or touch is intent even before the scroll event arrives; on a
   // trackpad the scroll event can lag a whole frame behind the first delta.
   // Any reader gesture also stops the initial placement observer from pinning
-  // the tail after they have taken over scrolling.
+  // the tail after they have taken over scrolling. Do not capture an anchor
+  // here: the browser has not applied this wheel's default scroll yet, so the
+  // position read now is the pre-scroll one. The scroll handler records the
+  // anchor once the movement actually lands.
   const onThreadWheel = (event: React.WheelEvent<HTMLDivElement>) => {
+    if (event.deltaY === 0) return
     const node = event.currentTarget
-    lastReaderGestureRef.current = Date.now()
+    const now = Date.now()
+    lastReaderGestureRef.current = now
+    markReaderActivity(now)
     stopPlacement()
     if (event.deltaY < 0) {
       followRef.current = false
-      readingAnchorRef.current = captureAnchor(node)
-    } else if (event.deltaY > 0 && isNearBottom(node)) {
+    } else if (isNearBottom(node)) {
       followRef.current = true
-      readingAnchorRef.current = null
-    } else if (!followRef.current) {
-      readingAnchorRef.current = captureAnchor(node)
+      resetReadingAnchor()
     }
   }
   const touchAt = useRef<number | null>(null)
   const onThreadTouchStart = (event: React.TouchEvent<HTMLDivElement>) => {
     touchAt.current = event.touches[0]?.clientY ?? null
-    lastReaderGestureRef.current = Date.now()
+    const now = Date.now()
+    lastReaderGestureRef.current = now
+    markReaderActivity(now)
     stopPlacement()
   }
   const onThreadTouchMove = (event: React.TouchEvent<HTMLDivElement>) => {
     const next = event.touches[0]?.clientY
     if (next === undefined || touchAt.current === null) return
-    lastReaderGestureRef.current = Date.now()
+    const now = Date.now()
+    lastReaderGestureRef.current = now
+    markReaderActivity(now)
     if (next > touchAt.current) {
       followRef.current = false
-      readingAnchorRef.current = captureAnchor(event.currentTarget)
     } else if (isNearBottom(event.currentTarget)) {
       followRef.current = true
-      readingAnchorRef.current = null
+      resetReadingAnchor()
     }
     touchAt.current = next
   }
@@ -2475,28 +2646,35 @@ export default function ChatPage() {
     stopPlacement()
     if (event.target === event.currentTarget) {
       // The empty strip of the scroller is its scrollbar/empty area: dragging
-      // it is reader control, not a placement settle.
+      // it is reader control, not a placement settle. Stop following now so a
+      // streaming render cannot pin the tail before the first scroll event.
+      const now = Date.now()
+      lastReaderGestureRef.current = now
+      markReaderActivity(now)
       scrollbarDragRef.current = true
-      lastReaderGestureRef.current = Date.now()
+      followRef.current = false
     }
   }
   const endThreadPointer = () => {
     scrollbarDragRef.current = false
+    if (Math.abs(pendingLayoutDeltaRef.current) > 0.5) scheduleDeferredRestore()
   }
   const onThreadKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement | null
     if (target?.closest?.('input, textarea, select, [contenteditable="true"]')) return
     const key = event.key
     if (key === 'ArrowUp' || key === 'PageUp' || key === 'Home') {
-      const node = event.currentTarget
-      lastReaderGestureRef.current = Date.now()
+      const now = Date.now()
+      lastReaderGestureRef.current = now
+      markReaderActivity(now)
       followRef.current = false
-      readingAnchorRef.current = captureAnchor(node)
       stopPlacement()
       return
     }
     if (key === 'ArrowDown' || key === 'PageDown' || key === 'End') {
-      lastReaderGestureRef.current = Date.now()
+      const now = Date.now()
+      lastReaderGestureRef.current = now
+      markReaderActivity(now)
       stopPlacement()
     }
   }
@@ -2524,10 +2702,42 @@ export default function ChatPage() {
     if (!node) return
     stopPlacement()
     followRef.current = true
-    readingAnchorRef.current = null
+    resetReadingAnchor()
+    lastReaderGestureRef.current = 0
+    lastReaderActivityRef.current = 0
+    scrollbarDragRef.current = false
     writeOwnScroll(node, bottomOffset(node))
     setScrollAway(false)
-  }, [stopPlacement, writeOwnScroll])
+  }, [resetReadingAnchor, stopPlacement, writeOwnScroll])
+  // The minimap writes the transcript's scrollTop directly (it lives outside
+  // the scroller's React subtree). Tell the page before that write so the
+  // reader's gesture is not mistaken for an asynchronous layout change.
+  const onMinimapScroll = useCallback(
+    (delta: number) => {
+      const now = Date.now()
+      lastReaderGestureRef.current = now
+      markReaderActivity(now)
+      stopPlacement()
+      if (delta < 0) {
+        followRef.current = false
+      } else {
+        const node = threadRef.current
+        if (node && isNearBottom(node)) {
+          followRef.current = true
+          resetReadingAnchor()
+        }
+      }
+    },
+    [markReaderActivity, resetReadingAnchor, stopPlacement],
+  )
+  const onMinimapJump = useCallback(() => {
+    const now = Date.now()
+    lastReaderGestureRef.current = now
+    markReaderActivity(now)
+    stopPlacement()
+    followRef.current = false
+    resetReadingAnchor()
+  }, [markReaderActivity, resetReadingAnchor, stopPlacement])
   // The runtime the next turn will run on. pi delegates only through its
   // `subagent` extension, so this is also the condition for the install notice.
   const activeRuntime = liveSession?.runtimeId ?? live.model?.runtimeId ?? ''
@@ -3478,7 +3688,12 @@ export default function ChatPage() {
               </div>
             )}
           </div>
-          <ConversationMinimap turns={minimapTurns} containerRef={threadRef} />
+          <ConversationMinimap
+            turns={minimapTurns}
+            containerRef={threadRef}
+            onReaderScroll={onMinimapScroll}
+            onReaderJump={onMinimapJump}
+          />
           {!sample && !blankPage && scrollAway ? (
             <button
               type="button"
