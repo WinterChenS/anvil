@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Fixture frame</title></head>
+<body style="font:14px system-ui,sans-serif;margin:10px">
+  <button id="frame-btn" type="button">Frame Button</button>
+  <span id="frame-result">frame clicks: 0</span>
+  <script>
+    document.getElementById('frame-btn').addEventListener('click', function () {
+      if (window.parent && typeof window.parent.fixtureRecord === 'function') {
+        window.parent.fixtureRecord('iframe-click');
+      } else if (window.parent) {
+        window.parent.fixtureState.iframeClicks += 1;
+      }
+      var count = (window.parent && window.parent.fixtureState) ? window.parent.fixtureState.iframeClicks : 1;
+      document.getElementById('frame-result').textContent = 'frame clicks: ' + count;
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Anvil Browser Fixture</title>
+  <style>
+    body { font: 15px/1.4 system-ui, sans-serif; margin: 20px; padding-bottom: 900px; }
+    .track { position: relative; width: 320px; height: 36px; margin: 10px 0; border-radius: 8px; background: #e5e8f0; touch-action: none; user-select: none; }
+    .track .thumb { position: absolute; top: 4px; left: 0; width: 28px; height: 28px; border-radius: 6px; background: #3b6ef5; }
+    .row { margin: 12px 0; }
+    #delayed { display: none; padding: 8px; background: #def; }
+    #hover-box, #long-box, #dbl-box { display: inline-block; padding: 10px 14px; margin-right: 8px; border: 1px solid #99a; border-radius: 6px; }
+    iframe { width: 340px; height: 110px; border: 1px solid #ccd; }
+    canvas { border: 1px solid #ccd; display: block; margin-top: 8px; }
+    .spacer { height: 500px; }
+  </style>
+</head>
+<body>
+  <h1>Anvil Browser Fixture</h1>
+
+  <section id="sliders">
+    <h2>Slider divs</h2>
+    <div id="slider-pointer" class="track" role="slider" aria-label="Pointer slider" aria-valuemin="0" aria-valuemax="300" aria-valuenow="0"><div class="thumb"></div></div>
+    <div id="slider-mouse" class="track" role="slider" aria-label="Mouse slider" aria-valuemin="0" aria-valuemax="300" aria-valuenow="0"><div class="thumb"></div></div>
+  </section>
+
+  <section id="frame-section">
+    <h2>Same-origin iframe</h2>
+    <iframe id="inner-frame" name="inner-frame" src="/iframe.html" title="Same origin frame"></iframe>
+  </section>
+
+  <section id="shadow-section">
+    <h2>Shadow DOM</h2>
+    <div id="shadow-host"></div>
+  </section>
+
+  <section id="form-section">
+    <h2>Form and keyboard</h2>
+    <form id="form">
+      <div class="row"><label for="name">Name</label> <input id="name" name="name" placeholder="Your name" autocomplete="off" /></div>
+      <div class="row"><label for="password">Password</label> <input id="password" name="password" type="password" value="fixture-secret-value" /></div>
+      <div class="row"><button id="submit" type="submit">Submit</button> <button id="reveal" type="button">Reveal</button> <span id="form-result"></span></div>
+    </form>
+  </section>
+
+  <section id="interactions">
+    <h2>Interactions</h2>
+    <div id="hover-box">Hover me</div>
+    <div id="dbl-box">Double click me</div>
+    <div id="long-box">Long press me</div>
+    <div id="key-log">keys: </div>
+    <div id="delayed">Delayed content visible</div>
+  </section>
+
+  <section id="media">
+    <h2>File and download placeholders</h2>
+    <input id="upload" type="file" aria-label="Upload file" />
+    <a id="download" href="/download.txt" download="fixture.txt">Download fixture</a>
+  </section>
+
+  <section id="canvas-section">
+    <h2>Canvas</h2>
+    <canvas id="fixture-canvas" width="120" height="60" aria-label="Fixture canvas"></canvas>
+  </section>
+
+  <div class="spacer"></div>
+  <footer>Fixture footer</footer>
+
+  <script src="/fixture.js"></script>
+</body>
+</html>

@@ -95,6 +95,10 @@ windows-sys = { workspace = true, features = [
 # against.
 symphonia = { version = "0.5.4", features = ["aac", "mp3", "isomp4", "flac", "wav", "pcm"] }
 zhconv = "0.4"
+# Browser screenshots: crop, stitch full-page tiles and encode PNG/JPEG. Pure
+# Rust codecs only; both formats and their transitive codecs are in the
+# registry cache used by the locked workspace build.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 # macOS only. A child webview is created with `NSViewMinYMargin`, which makes
 # AppKit move it on its own whenever the window resizes — after the page has
@@ -104,7 +108,10 @@ zhconv = "0.4"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 # `NSUserDefaults` for the macOS app theme (`system_theme::system_dark`).
-objc2-foundation = "0.3"
+objc2-foundation = { version = "0.3", features = ["NSData", "NSString", "NSArray", "NSError"] }
+# Browser screenshot (WKWebView snapshot) and clipboard (NSPasteboard).
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSPasteboard", "NSPasteboardItem", "NSScreen", "NSGraphics"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKWebView", "WKSnapshotConfiguration", "block2"] }
 # The microphone permission prompt is asynchronous: `AVCaptureDevice` answers
 # through a block (`meetings::permission`).
 block2 = "0.6"

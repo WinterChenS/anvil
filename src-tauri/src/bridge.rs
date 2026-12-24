@@ -17,7 +17,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter};
 
-use crate::browser::Browser;
+use crate::browser::{Browser, BrowserError, CallReply};
 
 /// One request, parsed far enough to route it.
 struct Request {
@@ -150,13 +150,52 @@ fn settle_body(browser: &Arc<Browser>, body: &str) {
     browser.settle_value(&value);
 }
 
+fn error_response(code: &str, message: impl Into<String>) -> String {
+    json!({
+        "ok": false,
+        "error": message.into(),
+        "code": code,
+        "disposition": { "delivered": "not_delivered", "retry": "safe" },
+    })
+    .to_string()
+}
+
+fn host(error: String) -> BrowserError {
+    BrowserError::new("host_error", error)
+}
+
+fn outcome_json(result: Result<CallReply, BrowserError>) -> String {
+    match result {
+        Ok(reply) => {
+            let mut value = json!({ "ok": true, "value": reply.value });
+            if let Some(post_state) = reply.post_state {
+                value["post_state"] = post_state;
+            }
+            value.to_string()
+        }
+        Err(error) => {
+            let mut value = json!({
+                "ok": false,
+                "error": error.message,
+                "code": error.code,
+                "disposition": {
+                    "delivered": error.delivered,
+                    "retry": error.retry,
+                },
+            });
+            if let Some(post_state) = error.post_state {
+                value["post_state"] = post_state;
+            }
+            value.to_string()
+        }
+    }
+}
+
 /// A runtime's tool call.
 fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> String {
     let parsed: Value = match serde_json::from_str(body) {
         Ok(value) => value,
-        Err(error) => {
-            return json!({ "ok": false, "error": format!("bad json: {error}") }).to_string();
-        }
+        Err(error) => return error_response("bad_json", format!("bad json: {error}")),
     };
     let method = parsed
         .get("method")
@@ -164,7 +203,7 @@ fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> String {
         .unwrap_or_default()
         .to_string();
     let params = parsed.get("params").cloned().unwrap_or(Value::Null);
-    let result = match method.as_str() {
+    let result: Result<CallReply, BrowserError> = match method.as_str() {
         // Opening the pane is the app's business; navigating a pane that is
         // already open belongs to the page, because only the page can say what
         // it is about to do before it leaves.
@@ -185,18 +224,24 @@ fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> String {
                 Ok(parsed) => {
                     let target = parsed.to_string();
                     if new_tab {
-                        browser.open_new_tab(app, Some(target.clone())).map(|_| {
-                            show_active(app, browser);
-                            json!({
-                                "url": target,
-                                "tabId": browser.active_tab_id(),
+                        browser
+                            .open_new_tab(app, Some(target.clone()))
+                            .map(|_| {
+                                show_active(app, browser);
+                                CallReply::value(json!({
+                                    "url": target,
+                                    "tabId": browser.active_tab_id(),
+                                }))
                             })
-                        })
+                            .map_err(host)
                     } else if let Some(id) = tab_id {
-                        browser.navigate_tab(app, Some(id), &target).map(|()| {
-                            show_pane(app, &target, Some(id));
-                            json!({ "url": target, "tabId": id })
-                        })
+                        browser
+                            .navigate_tab(app, Some(id), &target)
+                            .map(|()| {
+                                show_pane(app, &target, Some(id));
+                                CallReply::value(json!({ "url": target, "tabId": id }))
+                            })
+                            .map_err(host)
                     } else if browser.is_open() {
                         // Fire-and-forget: the page draws the caption and then
                         // leaves, so waiting for an answer would wait for a
@@ -208,30 +253,39 @@ fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> String {
                         let script = format!(
                             "window.__anvilBrowser ? window.__anvilBrowser.run(0, 'navigate', {params}) : (location.href = {literal})"
                         );
-                        browser.run_script(&script).map(|()| {
-                            show_pane(app, &target, browser.active_tab_id().as_deref());
-                            json!({ "url": target })
-                        })
+                        browser
+                            .run_script(&script)
+                            .map(|()| {
+                                show_pane(app, &target, browser.active_tab_id().as_deref());
+                                CallReply::value(json!({ "url": target }))
+                            })
+                            .map_err(host)
                     } else {
-                        browser.open(app, &target).map(|()| {
-                            show_pane(app, &target, browser.active_tab_id().as_deref());
-                            json!({ "url": target })
-                        })
+                        browser
+                            .open(app, &target)
+                            .map(|()| {
+                                show_pane(app, &target, browser.active_tab_id().as_deref());
+                                CallReply::value(json!({ "url": target }))
+                            })
+                            .map_err(host)
                     }
                 }
-                Err(error) => Err(error),
+                Err(error) => Err(BrowserError::new("invalid_url", error)),
             }
         }
-        "tabs" => Ok(browser.tabs_payload()),
+        "tabs" => Ok(CallReply::value(browser.tabs_payload())),
         "newTab" => {
             let url = params
                 .get("url")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            browser.open_new_tab(app, url).map(|state| {
-                show_active(app, browser);
-                state
-            })
+            browser
+                .open_new_tab(app, url)
+                .map(|state| {
+                    show_active(app, browser);
+                    CallReply::value(state)
+                })
+                .map_err(host)
         }
         "selectTab" => {
             match params
@@ -240,11 +294,14 @@ fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> String {
                 .or_else(|| params.get("tab"))
                 .and_then(Value::as_str)
             {
-                Some(id) => browser.select_tab(app, id).map(|state| {
-                    show_active(app, browser);
-                    state
-                }),
-                None => Err("selectTab requires an id".to_string()),
+                Some(id) => browser
+                    .select_tab(app, id)
+                    .map(|state| {
+                        show_active(app, browser);
+                        CallReply::value(state)
+                    })
+                    .map_err(host),
+                None => Err(BrowserError::new("param_error", "selectTab requires an id")),
             }
         }
         "closeTab" => {
@@ -254,25 +311,22 @@ fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> String {
                 .or_else(|| params.get("tab"))
                 .and_then(Value::as_str)
             {
-                Some(id) => browser.close_tab(app, id),
-                None => Err("closeTab requires an id".to_string()),
+                Some(id) => browser.close_tab(app, id).map(CallReply::value).map_err(host),
+                None => Err(BrowserError::new("param_error", "closeTab requires an id")),
             }
         }
-        "close" => browser.close().map(|()| json!(true)),
+        "close" => browser
+            .close()
+            .map(|()| CallReply::value(json!(true)))
+            .map_err(host),
         // The picture of the page: what the DOM cannot say — that the layout
         // broke, that a banner covers the button, that the page is blank.
-        // The caption is drawn first so a page that is being captured shows the
-        // same pointer the reader has been watching all along.
-        "screenshot" => {
-            let target = params.get("path").and_then(Value::as_str);
-            let hint = json!({ "label": "截取页面" });
-            let script = format!(
-                "window.__anvilBrowser && window.__anvilBrowser.run(0, 'hint', {hint})"
-            );
-            let _ = browser.run_script(&script);
-            std::thread::sleep(std::time::Duration::from_millis(90));
-            browser.capture(target)
-        }
+        "screenshot" | "capture" => browser.screenshot(&params),
+        "waitFor" => browser.wait_for(&params),
+        "waitForFunction" => browser.wait_for_function(&params),
+        "evaluate" => browser.evaluate(&params),
+        "boundingBox" => browser.bounding_box(&params),
+        "paste" => browser.paste(&params),
         // Fire and forget: the page that draws the caption is the page that is
         // about to go away, so waiting for an answer would wait for nothing.
         "back" | "forward" | "reload" => {
@@ -287,13 +341,70 @@ fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> String {
             );
             browser
                 .run_script(&script)
-                .map(|()| json!({ "done": method }))
+                .map(|()| CallReply::value(json!({ "done": method })))
+                .map_err(host)
         }
         _ => browser.call(&method, &params),
     };
-    match result {
-        Ok(value) => json!({ "ok": true, "value": value }).to_string(),
-        Err(error) => json!({ "ok": false, "error": error }).to_string(),
+    outcome_json(result)
+}
+
+/// A redacted copy of tool parameters suitable for an audit log. Action
+/// payloads (fill/paste/evaluate bodies and obvious secret keys) are replaced
+/// with a fixed marker so sensitive text never reaches logs or diagnostics.
+pub fn redact_params(method: &str, params: &Value) -> Value {
+    let mut cleaned = params.clone();
+    if let Some(object) = cleaned.as_object_mut() {
+        match method {
+            "fill" => {
+                if object.contains_key("value") {
+                    object.insert("value".to_string(), json!("[redacted]"));
+                }
+            }
+            "paste" => {
+                if object.contains_key("text") {
+                    object.insert("text".to_string(), json!("[redacted]"));
+                }
+            }
+            "evaluate" => {
+                if object.contains_key("expression") {
+                    object.insert("expression".to_string(), json!("[redacted]"));
+                }
+                if object.contains_key("functionBody") {
+                    object.insert("functionBody".to_string(), json!("[redacted]"));
+                }
+            }
+            _ => {}
+        }
+    }
+    redact_value(&mut cleaned);
+    cleaned
+}
+
+fn redact_value(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                let lower = key.to_ascii_lowercase();
+                if lower.contains("password")
+                    || lower.contains("passwd")
+                    || lower.contains("secret")
+                    || lower.contains("token")
+                    || lower == "authorization"
+                    || lower == "cookie"
+                {
+                    *child = json!("[redacted]");
+                } else {
+                    redact_value(child);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_value(item);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -434,24 +545,63 @@ fn write_render(port: &u16) -> Result<(), String> {
 /// The command an agent runs. Kept deliberately small: one JSON reply, one
 /// exit code, no dependencies beyond Node itself.
 const RENDER_CLI: &str = r##"#!/usr/bin/env node
-// Drive Anvil's browser pane.
+// Drive Anvil's browser pane through the loopback /rpc bridge.
 //
-//   node anvil-browser.mjs navigate '{"url":"https://example.com"}'
-//   node anvil-browser.mjs text
-//   node anvil-browser.mjs click '{"text":"Sign in"}'
-//   node anvil-browser.mjs fill '{"selector":"#q","value":"anvil"}'
-//   node anvil-browser.mjs snapshot
-//   node anvil-browser.mjs screenshot '{"path":"shot.png"}'
-//   node anvil-browser.mjs back            (also: forward, reload, scroll, wait)
+// Usage: node anvil-browser.mjs <method> ['<json-params>']
+// Exit codes: 0 success, 1 bridge/method failure, 2 bad arguments.
+// Coordinates are CSS pixels in the page's top-level viewport (device-pixel-ratio
+// is reported by `metrics`/`screenshot`; screenshots return pixel width/height
+// plus cssWidth/cssHeight and dpr).
+//
+// Navigation / tabs (host):
+//   open|navigate      {"url":"https://example.com","newTab":false,"tabId":"t1"}
+//   tabs | newTab {"url"} | selectTab {"id"} | closeTab {"id"} | close
+//   back | forward | reload
+// Page reading:
+//   text | title | url | html {"selector"?} | metrics
+//   snapshot           {"limit":80,"includeBounds":true}  -> refs "@1".. for actions
+//   boundingBox        {"ref"|"selector"|"text"}           -> CSS bbox {x,y,w,h}
+//   evaluate           {"expression"|"functionBody","args"?,"awaitPromise"?,"readOnly"?,"timeoutMs"?}
+// Waiting (host polls; timeout error code "timeout"):
+//   waitFor            {"selector"?,"text"?,"url"?,"condition"?,"state":"visible|hidden|attached|detached","timeoutMs":10000,"intervalMs":100}
+//   waitForFunction    {"expression"|"functionBody","args"?,"timeoutMs":10000,"intervalMs":100} (read-only)
+// Pointer / mouse (all actions accept ref|selector|text or x/y in CSS px):
+//   click              {"ref"|"selector"|"text"|"x","y"}
+//   fill               {"ref"|"selector"|"text","value"}
+//   hover              {"ref"|"selector"|"text"|"x","y"}
+//   dblclick           {"ref"|"selector"|"text"|"x","y"}
+//   longPress          {"ref"|"selector"|"text"|"x","y","durationMs":600}
+//   mouseMove          {"x","y","steps"?,"durationMs"?}
+//   mouseDown          {"x","y","button"?}   mouseUp {"x","y","button"?}
+//   drag               {"fromX","fromY"|"ref"|"fromRef"|"fromSelector","toX","toY","toRef"?,"toSelector"?,"steps":12,"durationMs"?,"holdMs":0,"button":"left","jitter"?}
+// Keyboard / clipboard:
+//   press              {"key","ref"?|"selector"?|"text"?,"modifiers"?:["Meta","Shift","Control","Alt"],"repeat"?}
+//   keyDown|keyUp      {"key","ref"?|"selector"?|"text"?,"modifiers"?,"repeat"?}
+//   paste              {"text","ref"|"selector"?}  (host swaps/restores the system clipboard)
+// Screenshots (CSS px clip; selector scrolled into view):
+//   screenshot         {"path"?,"format"?:"png|jpeg","quality"?,"fullPage"?,"clip"?:{"x","y","w","h"},"selector"?,"snapshotImage"?}
+// Misc:
+//   scroll {"dy"} | wait {"ms"} | menu {"x"?,"y"?,"selector"?} | hint {"label","x"?,"y"?}
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
-const config = JSON.parse(readFileSync(join(homedir(), '.anvil', 'browser.json'), 'utf8'))
+const usage = `usage: anvil-browser <method> [json-params]
+methods: open navigate tabs newTab selectTab closeTab close back forward reload
+         text title url html metrics snapshot boundingBox evaluate waitFor waitForFunction
+         click fill hover dblclick longPress mouseMove mouseDown mouseUp drag
+         press keyDown keyUp paste screenshot scroll wait menu hint`
 const [method, ...rest] = process.argv.slice(2)
-if (!method) {
-  console.error('usage: anvil-browser <method> [json-params]')
-  process.exit(2)
+if (!method || method === '--help' || method === '-h' || method === 'help') {
+  console.error(usage)
+  process.exit(method ? 0 : 2)
+}
+let config
+try {
+  config = JSON.parse(readFileSync(join(homedir(), '.anvil', 'browser.json'), 'utf8'))
+} catch (error) {
+  console.error('the browser bridge is not running (no ~/.anvil/browser.json): ' + error.message)
+  process.exit(1)
 }
 let params = {}
 if (rest.length > 0) {
@@ -766,3 +916,102 @@ try {
   process.exit(1)
 }
 "##;
+
+#[cfg(test)]
+mod bridge_tests {
+    use super::*;
+
+    #[test]
+    fn rpc_responses_keep_value_and_add_post_state() {
+        let ok = outcome_json(Ok(CallReply::new(
+            json!({ "clicked": true }),
+            Some(json!({ "url": "https://example.com/", "title": "Example" })),
+        )));
+        let parsed: Value = serde_json::from_str(&ok).expect("json");
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["value"]["clicked"], true);
+        assert_eq!(parsed["post_state"]["title"], "Example");
+
+        let err = outcome_json(Err(BrowserError::new("stale_ref", "ref is stale")));
+        let parsed: Value = serde_json::from_str(&err).expect("json");
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["error"], "ref is stale");
+        assert_eq!(parsed["code"], "stale_ref");
+        assert_eq!(parsed["disposition"]["delivered"], "not_delivered");
+        assert_eq!(parsed["disposition"]["retry"], "safe");
+
+        let bad = error_response("bad_json", "bad json: nope");
+        let parsed: Value = serde_json::from_str(&bad).expect("json");
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["code"], "bad_json");
+        assert_eq!(parsed["disposition"]["delivered"], "not_delivered");
+    }
+
+    #[test]
+    fn cli_usage_lists_old_and_new_methods() {
+        for method in [
+            "open",
+            "navigate",
+            "tabs",
+            "newTab",
+            "selectTab",
+            "closeTab",
+            "close",
+            "back",
+            "forward",
+            "reload",
+            "text",
+            "title",
+            "url",
+            "html",
+            "metrics",
+            "snapshot",
+            "boundingBox",
+            "evaluate",
+            "waitFor",
+            "waitForFunction",
+            "click",
+            "fill",
+            "hover",
+            "dblclick",
+            "longPress",
+            "mouseMove",
+            "mouseDown",
+            "mouseUp",
+            "drag",
+            "press",
+            "keyDown",
+            "keyUp",
+            "paste",
+            "screenshot",
+            "scroll",
+            "wait",
+            "menu",
+            "hint",
+        ] {
+            assert!(RENDER_CLI.contains(method), "CLI usage is missing {method}");
+        }
+        assert!(RENDER_CLI.contains("CSS pixels"));
+        assert!(RENDER_CLI.contains("process.exit(2)"));
+        assert!(RENDER_CLI.contains("process.exit(data.ok ? 0 : 1)"));
+    }
+
+    #[test]
+    fn audit_redaction_hides_action_text_and_secret_keys() {
+        let fill = redact_params("fill", &json!({"selector": "#pw", "value": "hunter2"}));
+        assert_eq!(fill["value"], "[redacted]");
+        assert_eq!(fill["selector"], "#pw");
+        let paste = redact_params("paste", &json!({"text": "secret clipboard text"}));
+        assert_eq!(paste["text"], "[redacted]");
+        let eval = redact_params(
+            "evaluate",
+            &json!({"expression": "fetch('/x')", "args": {"password": "p", "token": "t"}}),
+        );
+        assert_eq!(eval["expression"], "[redacted]");
+        assert_eq!(eval["args"]["password"], "[redacted]");
+        assert_eq!(eval["args"]["token"], "[redacted]");
+        let raw = redact_params("click", &json!({"selector": "#go"}));
+        assert_eq!(raw["selector"], "#go");
+        assert!(!raw.to_string().contains("hunter2"));
+    }
+}

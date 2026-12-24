@@ -24,9 +24,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tauri::webview::Webview;
 use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager};
 
@@ -394,7 +394,261 @@ pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 pub const SHOW_EVENT: &str = "anvil://browser-show";
 
 /// One page command the runtime understands.
-pub type Reply = Result<Value, String>;
+pub type Reply = Result<CallReply, BrowserError>;
+
+/// A successful reply: the command's value and the page state after it ran.
+///
+/// `value` is the exact shape callers (and the CLI) have always read; an
+/// action also reports `post_state` at the top level so an agent can see the
+/// page it just acted on without a second round trip.
+#[derive(Clone, Debug)]
+pub struct CallReply {
+    pub value: Value,
+    pub post_state: Option<Value>,
+}
+
+impl CallReply {
+    pub fn value(value: Value) -> Self {
+        Self {
+            value,
+            post_state: None,
+        }
+    }
+
+    pub fn new(value: Value, post_state: Option<Value>) -> Self {
+        Self { value, post_state }
+    }
+}
+
+/// A structured failure for RPC/CLI callers.
+///
+/// `delivered` says whether the page may already have received input;
+/// `retry` says whether replaying the command is safe. A validation/target
+/// failure is always `not_delivered`/`safe`; a timeout while dispatching an
+/// action is `maybe_delivered`/`unsafe`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BrowserError {
+    pub code: String,
+    pub message: String,
+    pub delivered: String,
+    pub retry: String,
+    pub post_state: Option<Value>,
+}
+
+impl BrowserError {
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_string(),
+            message: message.into(),
+            delivered: "not_delivered".to_string(),
+            retry: "safe".to_string(),
+            post_state: None,
+        }
+    }
+
+    pub fn maybe_delivered(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_string(),
+            message: message.into(),
+            delivered: "maybe_delivered".to_string(),
+            retry: "unsafe".to_string(),
+            post_state: None,
+        }
+    }
+
+    pub fn with_post_state(mut self, post_state: Option<Value>) -> Self {
+        if post_state.is_some() {
+            self.post_state = post_state;
+        }
+        self
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut value = json!({
+            "code": self.code,
+            "message": self.message,
+            "disposition": {
+                "delivered": self.delivered,
+                "retry": self.retry,
+            },
+        });
+        if let Some(post_state) = &self.post_state {
+            value["post_state"] = post_state.clone();
+        }
+        value
+    }
+
+    pub fn from_page_error(value: &Value) -> Self {
+        let code = value
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("page_error");
+        let message = value
+            .get("message")
+            .or_else(|| value.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("the page failed");
+        let disposition = value.get("disposition");
+        let delivered = disposition
+            .and_then(|d| d.get("delivered"))
+            .and_then(Value::as_str)
+            .unwrap_or("not_delivered");
+        let retry = disposition
+            .and_then(|d| d.get("retry"))
+            .and_then(Value::as_str)
+            .unwrap_or(if delivered == "maybe_delivered" {
+                "unsafe"
+            } else {
+                "safe"
+            });
+        Self {
+            code: code.to_string(),
+            message: message.to_string(),
+            delivered: delivered.to_string(),
+            retry: retry.to_string(),
+            post_state: value.get("post_state").cloned(),
+        }
+    }
+}
+
+/// Methods whose execution can change page state or dispatch input. Used to
+/// decide whether a timeout is safe to retry.
+pub fn is_mutating_method(method: &str) -> bool {
+    matches!(
+        method,
+        "click"
+            | "fill"
+            | "press"
+            | "keyDown"
+            | "keyUp"
+            | "paste"
+            | "mouseMove"
+            | "mouseDown"
+            | "mouseUp"
+            | "drag"
+            | "hover"
+            | "dblclick"
+            | "longPress"
+            | "scroll"
+            | "navigate"
+            | "act"
+            | "menu"
+            | "hint"
+            | "snapshotOverlay"
+    )
+}
+
+/// How long the host waits for a page answer. Defaults to 15 s; an explicit
+/// `timeoutMs` (waitFor up to 60 s) or a long `durationMs` drag widens it with
+/// a small margin so the page's own answer wins over the host timer.
+pub fn timeout_for(method: &str, params: &Value) -> Duration {
+    let mut ms = COMMAND_TIMEOUT.as_millis() as u64;
+    if let Some(timeout) = params
+        .get("timeoutMs")
+        .or_else(|| params.get("timeout_ms"))
+        .and_then(Value::as_u64)
+    {
+        ms = ms.max(timeout.min(120_000).saturating_add(2_500));
+    }
+    let duration = params
+        .get("durationMs")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let hold = params
+        .get("holdMs")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if duration > 0 || hold > 0 {
+        ms = ms.max(
+            duration
+                .saturating_add(hold)
+                .min(120_000)
+                .saturating_add(3_000),
+        );
+    }
+    if method == "screenshot" {
+        ms = ms.max(30_000);
+    }
+    Duration::from_millis(ms.min(130_000))
+}
+
+fn timeout_disposition(method: &str, params: &Value) -> (&'static str, &'static str) {
+    let read_only = params
+        .get("readOnly")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mutating = is_mutating_method(method)
+        || (method == "evaluate" && !read_only);
+    if mutating {
+        ("maybe_delivered", "unsafe")
+    } else {
+        ("not_delivered", "safe")
+    }
+}
+
+/// Whether a `waitFor` URL condition matches. Leading `=` demands an exact
+/// match; otherwise a substring (or equal) match is accepted so both full URLs
+/// and path fragments work.
+pub fn url_matches(current: &str, wanted: &str) -> bool {
+    if let Some(exact) = wanted.strip_prefix('=') {
+        current == exact
+    } else {
+        current == wanted || current.contains(wanted)
+    }
+}
+
+/// JavaScript truthiness for a JSON value returned by `waitForFunction`.
+pub fn json_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64().map(|n| n != 0.0 && !n.is_nan()).unwrap_or(false),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
+fn clamp_css_rect(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    bounds_w: f64,
+    bounds_h: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let x0 = x.max(0.0).min(bounds_w);
+    let y0 = y.max(0.0).min(bounds_h);
+    let x1 = (x + w).max(0.0).min(bounds_w);
+    let y1 = (y + h).max(0.0).min(bounds_h);
+    if x1 - x0 <= 0.0 || y1 - y0 <= 0.0 {
+        return None;
+    }
+    Some((x0, y0, x1 - x0, y1 - y0))
+}
+
+fn px_rect(
+    css: (f64, f64, f64, f64),
+    scale_x: f64,
+    scale_y: f64,
+    img_w: u32,
+    img_h: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let x = (css.0 * scale_x).round().max(0.0) as i64;
+    let y = (css.1 * scale_y).round().max(0.0) as i64;
+    let w = (css.2 * scale_x).round().max(1.0) as i64;
+    let h = (css.3 * scale_y).round().max(1.0) as i64;
+    let x = x.min(img_w as i64);
+    let y = y.min(img_h as i64);
+    let w = w.min(img_w as i64 - x);
+    let h = h.min(img_h as i64 - y);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some((x as u32, y as u32, w as u32, h as u32))
+}
 
 /// Why a page stayed silent, from the three facts the host can check.
 ///
@@ -555,6 +809,35 @@ impl Browser {
             .lock()
             .map(|slot| *slot)
             .map_err(|_| "browser bounds".to_string())
+    }
+
+    fn app_handle(&self) -> Option<AppHandle> {
+        self.app.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    fn current_url_title(&self) -> (Option<String>, Option<String>) {
+        let Some(tab) = self.active_tab() else {
+            return (None, None);
+        };
+        let url = tab
+            .webview
+            .as_ref()
+            .and_then(|webview| webview.url().ok())
+            .map(|url| url.to_string())
+            .or_else(|| (!tab.url.is_empty()).then(|| tab.url.clone()));
+        let title = (!tab.title.is_empty()).then(|| tab.title.clone());
+        (url, title)
+    }
+
+    fn current_post_state(&self) -> Option<Value> {
+        let (url, title) = self.current_url_title();
+        match (url, title) {
+            (None, None) => None,
+            (url, title) => Some(json!({
+                "url": url.unwrap_or_default(),
+                "title": title.unwrap_or_default(),
+            })),
+        }
     }
 
     fn active_tab(&self) -> Option<Tab> {
@@ -1347,19 +1630,31 @@ impl Browser {
 
     /// Run one command in the active page and wait for the page's own answer.
     pub fn call(&self, method: &str, params: &Value) -> Reply {
+        let timeout = timeout_for(method, params);
+        self.call_with_timeout(method, params, timeout)
+    }
+
+    /// Run one command with an explicit host wait bound.
+    pub fn call_with_timeout(&self, method: &str, params: &Value, timeout: Duration) -> Reply {
         // A pause is the host's promise, not the page's: an agent that runs
         // `back` and then `wait` navigates away inside the 380 ms hint window,
         // and a timer owned by the departing document would never report back.
         if method == "wait" {
             let ms = wait_ms(params);
             std::thread::sleep(Duration::from_millis(ms));
-            return Ok(serde_json::json!(ms));
+            return Ok(CallReply::value(json!(ms)));
         }
         let Some(tab) = self.active_tab() else {
-            return Err("the browser pane is not open".to_string());
+            return Err(BrowserError::new(
+                "browser_closed",
+                "the browser pane is not open",
+            ));
         };
         let Some(webview) = tab.webview.clone() else {
-            return Err("the browser pane is not open".to_string());
+            return Err(BrowserError::new(
+                "browser_closed",
+                "the browser pane is not open",
+            ));
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let key = (tab.id.clone(), id);
@@ -1372,7 +1667,7 @@ impl Browser {
                 pending.insert(key.clone(), tx);
             })
         {
-            return Err(error);
+            return Err(BrowserError::new("browser_pending", error));
         }
         let script = format!(
             "window.__anvilBrowser && window.__anvilBrowser.run({id}, {}, {}, {});",
@@ -1385,9 +1680,9 @@ impl Browser {
                 .lock()
                 .map(|mut pending| pending.remove(&key))
                 .ok();
-            return Err(format!("eval: {error}"));
+            return Err(BrowserError::new("eval_failed", format!("eval: {error}")));
         }
-        match rx.recv_timeout(COMMAND_TIMEOUT) {
+        match rx.recv_timeout(timeout) {
             Ok(reply) => reply,
             Err(_) => {
                 self.pending_replies
@@ -1399,9 +1694,16 @@ impl Browser {
                     .map(|url| url.to_string())
                     .unwrap_or_else(|_| "unreadable".to_string());
                 let reason = self.silence(&tab.id, &page);
-                Err(format!(
-                    "the page did not answer `{method}` in time (page: {page}): {reason}"
-                ))
+                let (delivered, retry) = timeout_disposition(method, params);
+                Err(BrowserError {
+                    code: "timeout".to_string(),
+                    message: format!(
+                        "the page did not answer `{method}` in time (page: {page}): {reason}"
+                    ),
+                    delivered: delivered.to_string(),
+                    retry: retry.to_string(),
+                    post_state: self.current_post_state(),
+                })
             }
         }
     }
@@ -1435,11 +1737,33 @@ impl Browser {
             return;
         };
         let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
-        let payload = value.get("value").cloned().unwrap_or(Value::Null);
         let reply = if ok {
-            Ok(payload)
+            let payload = value.get("value").cloned().unwrap_or(Value::Null);
+            let post_state = value.get("post_state").cloned();
+            Ok(CallReply::new(payload, post_state))
+        } else if let Some(error) = value.get("error") {
+            if error.is_object() {
+                let mut failure = BrowserError::from_page_error(error);
+                if failure.post_state.is_none() {
+                    failure.post_state = value.get("post_state").cloned();
+                }
+                Err(failure)
+            } else {
+                let mut failure = BrowserError::new(
+                    "page_error",
+                    error.as_str().unwrap_or("the page failed"),
+                );
+                failure.post_state = value.get("post_state").cloned();
+                Err(failure)
+            }
         } else {
-            Err(payload.as_str().unwrap_or("the page failed").to_string())
+            // Old page runtime shape: `{ok:false, value:"message"}`.
+            let payload = value.get("value").cloned().unwrap_or(Value::Null);
+            let message = payload
+                .as_str()
+                .unwrap_or("the page failed")
+                .to_string();
+            Err(BrowserError::new("page_error", message))
         };
         self.settle_key((tab_id.to_string(), id), reply);
     }
@@ -1487,6 +1811,781 @@ impl Browser {
         self.apply_reply(&tab.id, value);
         Ok(())
     }
+}
+
+
+impl Browser {
+    /// Evaluate an expression/function body in the page and return bounded,
+    /// JSON-serialisable data.
+    pub fn evaluate(&self, params: &Value) -> Reply {
+        if params.get("expression").is_none() && params.get("functionBody").is_none() {
+            return Err(BrowserError::new(
+                "param_error",
+                "evaluate requires expression or functionBody",
+            ));
+        }
+        let mut effective = params.clone();
+        if effective.get("timeoutMs").is_none() {
+            effective["timeoutMs"] = json!(10_000);
+        }
+        self.call("evaluate", &effective)
+    }
+
+    pub fn bounding_box(&self, params: &Value) -> Reply {
+        self.call("boundingBox", params)
+    }
+
+    /// Poll the page from the host until a condition matches or the timeout
+    /// expires. Polling on a worker thread keeps the webview's main thread
+    /// free while the page navigates or settles.
+    pub fn wait_for(&self, params: &Value) -> Reply {
+        let start = Instant::now();
+        let timeout_ms = params
+            .get("timeoutMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(10_000)
+            .clamp(1, 60_000);
+        let interval_ms = params
+            .get("intervalMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(100)
+            .clamp(10, 2_000);
+        let state = params
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("visible")
+            .to_lowercase();
+        if !["visible", "hidden", "attached", "detached"].contains(&state.as_str()) {
+            return Err(BrowserError::new(
+                "param_error",
+                "state must be visible, hidden, attached or detached",
+            ));
+        }
+        let has_selector = params
+            .get("selector")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        let has_text = params
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        let wanted_url = params
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let has_condition = params
+            .get("condition")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if !has_selector && !has_text && wanted_url.is_none() && !has_condition {
+            return Err(BrowserError::new(
+                "param_error",
+                "waitFor requires selector, text, url or condition",
+            ));
+        }
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut last_post_state: Option<Value> = None;
+        let mut last_error: Option<BrowserError> = None;
+        let needs_page = has_selector || has_text || has_condition;
+        loop {
+            if !self.is_open() {
+                return Err(BrowserError::new(
+                    "browser_closed",
+                    "the browser pane is not open",
+                ));
+            }
+            let (current_url, current_title) = self.current_url_title();
+            let mut url_ok = true;
+            if let Some(wanted) = &wanted_url {
+                url_ok = current_url
+                    .as_deref()
+                    .map(|current| url_matches(current, wanted))
+                    .unwrap_or(false);
+            }
+            let mut matched = url_ok;
+            let mut detail = Value::Null;
+            if matched && needs_page {
+                let probe = json!({
+                    "selector": params.get("selector").cloned().unwrap_or(Value::Null),
+                    "text": params.get("text").cloned().unwrap_or(Value::Null),
+                    "state": state,
+                    "condition": params.get("condition").cloned().unwrap_or(Value::Null),
+                    "args": params.get("args").cloned().unwrap_or(Value::Null),
+                });
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let probe_timeout = remaining
+                    .min(Duration::from_millis(900))
+                    .max(Duration::from_millis(150));
+                match self.call_with_timeout("probe", &probe, probe_timeout) {
+                    Ok(reply) => {
+                        last_post_state = reply.post_state.clone();
+                        detail = reply.value.clone();
+                        matched = detail
+                            .get("matched")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                    }
+                    Err(error)
+                        if error.code == "param_error"
+                            || error.code == "readonly_violation" =>
+                    {
+                        return Err(error.with_post_state(
+                            last_post_state.or_else(|| self.current_post_state()),
+                        ));
+                    }
+                    Err(error) if error.code == "browser_closed" => return Err(error),
+                    Err(error) => {
+                        // The page may be navigating/unloading; keep polling.
+                        last_error = Some(error);
+                        matched = false;
+                    }
+                }
+            }
+            if matched {
+                let mut post_state = last_post_state.clone();
+                if post_state.is_none()
+                    && let Ok(reply) =
+                        self.call_with_timeout("metrics", &json!({}), Duration::from_millis(800))
+                {
+                    post_state = reply.post_state;
+                }
+                let post_state = post_state.or_else(|| self.current_post_state());
+                let value = json!({
+                    "matched": true,
+                    "state": state,
+                    "url": current_url,
+                    "title": current_title,
+                    "elapsedMs": start.elapsed().as_millis() as u64,
+                    "detail": detail,
+                });
+                return Ok(CallReply::new(value, post_state));
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            let sleep_for = Duration::from_millis(interval_ms)
+                .min(deadline.saturating_duration_since(Instant::now()));
+            std::thread::sleep(sleep_for);
+        }
+        let mut error = BrowserError::new(
+            "timeout",
+            format!("waitFor timed out after {timeout_ms}ms (state={state})"),
+        );
+        if let Some(last) = last_error {
+            error.message = format!("{}; last page error: {}: {}", error.message, last.code, last.message);
+        }
+        error.post_state = last_post_state.or_else(|| self.current_post_state());
+        Err(error)
+    }
+
+    /// Read-only expression polling until the result is truthy.
+    pub fn wait_for_function(&self, params: &Value) -> Reply {
+        let has_source = params
+            .get("expression")
+            .and_then(Value::as_str)
+            .is_some()
+            || params
+                .get("functionBody")
+                .and_then(Value::as_str)
+                .is_some();
+        if !has_source {
+            return Err(BrowserError::new(
+                "param_error",
+                "waitForFunction requires expression or functionBody",
+            ));
+        }
+        let start = Instant::now();
+        let timeout_ms = params
+            .get("timeoutMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(10_000)
+            .clamp(1, 60_000);
+        let interval_ms = params
+            .get("intervalMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(100)
+            .clamp(10, 2_000);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut last_post_state: Option<Value> = None;
+        let mut last_error: Option<BrowserError> = None;
+        let mut last_value = Value::Null;
+        loop {
+            if !self.is_open() {
+                return Err(BrowserError::new(
+                    "browser_closed",
+                    "the browser pane is not open",
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let probe_timeout = remaining
+                .min(Duration::from_millis(2_500))
+                .max(Duration::from_millis(150));
+            let probe = json!({
+                "expression": params.get("expression").cloned().unwrap_or(Value::Null),
+                "functionBody": params.get("functionBody").cloned().unwrap_or(Value::Null),
+                "args": params.get("args").cloned().unwrap_or(Value::Null),
+                "awaitPromise": params.get("awaitPromise").cloned().unwrap_or(json!(true)),
+                "readOnly": true,
+                "timeoutMs": timeout_ms,
+            });
+            match self.call_with_timeout("evaluate", &probe, probe_timeout) {
+                Ok(reply) => {
+                    last_post_state = reply.post_state.clone();
+                    if json_truthy(&reply.value) {
+                        return Ok(CallReply::new(
+                            json!({
+                                "matched": true,
+                                "value": reply.value,
+                                "elapsedMs": start.elapsed().as_millis() as u64,
+                            }),
+                            reply.post_state,
+                        ));
+                    }
+                    last_value = reply.value;
+                    last_error = None;
+                }
+                Err(error) if error.code == "browser_closed" => return Err(error),
+                Err(error) => {
+                    last_error = Some(error);
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            let sleep_for = Duration::from_millis(interval_ms)
+                .min(deadline.saturating_duration_since(Instant::now()));
+            std::thread::sleep(sleep_for);
+        }
+        let post_state = last_post_state.or_else(|| self.current_post_state());
+        let mut error = if let Some(last) = last_error {
+            BrowserError::new(
+                if last.code == "timeout" {
+                    "timeout"
+                } else {
+                    "expression_error"
+                },
+                format!(
+                    "waitForFunction timed out after {timeout_ms}ms; last error: {}: {}",
+                    last.code, last.message
+                ),
+            )
+        } else {
+            BrowserError::new(
+                "timeout",
+                format!(
+                    "waitForFunction timed out after {timeout_ms}ms; last value was {}",
+                    last_value
+                ),
+            )
+        };
+        error.post_state = post_state;
+        Err(error)
+    }
+
+    /// Put `text` on the system clipboard, paste into the page, and always put
+    /// the user's previous clipboard back.
+    pub fn paste(&self, params: &Value) -> Reply {
+        let Some(text) = params.get("text").and_then(Value::as_str) else {
+            return Err(BrowserError::new("param_error", "paste requires text"));
+        };
+        let text = text.to_string();
+        let app = self.app_handle();
+        let backup = platform::clipboard_backup(app.as_ref())
+            .map_err(|error| BrowserError::new("clipboard_unavailable", error))?;
+        if let Err(error) = platform::clipboard_write_text(app.as_ref(), &text) {
+            let _ = platform::clipboard_restore(app.as_ref(), &backup);
+            return Err(BrowserError::new("clipboard_unavailable", error));
+        }
+        let mut page_params = params.clone();
+        page_params["text"] = Value::String(text);
+        let outcome = self.call("paste", &page_params);
+        let restore = platform::clipboard_restore(app.as_ref(), &backup);
+        match (outcome, restore) {
+            (Ok(reply), Ok(())) => Ok(reply),
+            (Ok(reply), Err(error)) => {
+                let mut failure = BrowserError::new(
+                    "clipboard_restore_failed",
+                    format!("paste ran but restoring the previous clipboard failed: {error}"),
+                );
+                failure.delivered = "maybe_delivered".to_string();
+                failure.retry = "unsafe".to_string();
+                failure.post_state = reply.post_state;
+                Err(failure)
+            }
+            (Err(error), Ok(())) => Err(error),
+            (Err(mut error), Err(restore_error)) => {
+                error.message = format!(
+                    "{}; restoring the previous clipboard also failed: {restore_error}",
+                    error.message
+                );
+                Err(error)
+            }
+        }
+    }
+
+    fn screenshot_page_region(
+        &self,
+        params: &Value,
+        scroll_x: f64,
+        scroll_y: f64,
+        full_w: f64,
+        full_h: f64,
+    ) -> Result<Option<(f64, f64, f64, f64)>, BrowserError> {
+        let has_target = params
+            .get("selector")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+            || params
+                .get("ref")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+        if has_target {
+            let mut bbox_params = json!({});
+            for key in ["selector", "ref", "text"] {
+                if let Some(value) = params.get(key) {
+                    bbox_params[key] = value.clone();
+                }
+            }
+            let reply = self.call_with_timeout(
+                "boundingBox",
+                &bbox_params,
+                Duration::from_secs(3),
+            )?;
+            let x = reply.value.get("x").and_then(Value::as_f64).unwrap_or(0.0) + scroll_x;
+            let y = reply.value.get("y").and_then(Value::as_f64).unwrap_or(0.0) + scroll_y;
+            let w = reply.value.get("w").and_then(Value::as_f64).unwrap_or(0.0);
+            let h = reply.value.get("h").and_then(Value::as_f64).unwrap_or(0.0);
+            let clipped = clamp_css_rect(x, y, w, h, full_w, full_h)
+                .ok_or_else(|| BrowserError::new("screenshot_clip_empty", "selector is outside the page"))?;
+            return Ok(Some(clipped));
+        }
+        if let Some(clip) = params.get("clip").and_then(Value::as_object) {
+            let x = clip.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+            let y = clip.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+            let w = clip
+                .get("w")
+                .or_else(|| clip.get("width"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let h = clip
+                .get("h")
+                .or_else(|| clip.get("height"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let clipped = clamp_css_rect(x, y, w, h, full_w, full_h)
+                .ok_or_else(|| BrowserError::new("param_error", "clip must be {x,y,w,h} with positive size"))?;
+            return Ok(Some(clipped));
+        }
+        Ok(None)
+    }
+
+    /// Cross-platform page screenshot with optional clip, selector cropping,
+    /// full-page stitching and snapshot overlays.
+    pub fn screenshot(&self, params: &Value) -> Reply {
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = params;
+            Err(BrowserError::new(
+                "unsupported_platform",
+                "screenshot is unavailable on this platform: on Linux the browser pane is an iframe with no native view to rasterise (macOS uses WKWebView takeSnapshot, Windows uses WebView2 CapturePreview)",
+            ))
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let Some(tab) = self.active_tab() else {
+                return Err(BrowserError::new(
+                    "browser_closed",
+                    "the browser pane is not open",
+                ));
+            };
+            let Some(webview) = tab.webview.clone() else {
+                return Err(BrowserError::new(
+                    "browser_closed",
+                    "the browser pane is not open",
+                ));
+            };
+            let format = match screenshot_format(params) {
+                Ok(format) => format,
+                Err(error) => return Err(error),
+            };
+            let quality = params
+                .get("quality")
+                .and_then(Value::as_u64)
+                .unwrap_or(80)
+                .clamp(1, 100) as u8;
+            let full_page = params
+                .get("fullPage")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let snapshot_image = params
+                .get("snapshotImage")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let target_path =
+                shot_path_for(params.get("path").and_then(Value::as_str), format);
+            let metrics = match self.call_with_timeout("metrics", &json!({}), Duration::from_secs(5))
+            {
+                Ok(reply) => reply,
+                Err(error) => return Err(error),
+            };
+            let mv = &metrics.value;
+            let viewport_w = mv
+                .get("viewportWidth")
+                .or_else(|| mv.get("width"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let viewport_h = mv
+                .get("viewportHeight")
+                .or_else(|| mv.get("height"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            if viewport_w < 1.0 || viewport_h < 1.0 {
+                return Err(BrowserError::new(
+                    "screenshot_failed",
+                    "the page viewport has no size",
+                ));
+            }
+            let dpr = mv
+                .get("dpr")
+                .or_else(|| mv.get("devicePixelRatio"))
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0);
+            let content_h = mv
+                .get("contentHeight")
+                .and_then(Value::as_f64)
+                .unwrap_or(viewport_h);
+            let scroll_x = mv.get("scrollX").and_then(Value::as_f64).unwrap_or(0.0);
+            let scroll_y = mv.get("scrollY").and_then(Value::as_f64).unwrap_or(0.0);
+
+            let mut overlay_active = false;
+            let outcome = (|| -> Result<(image::RgbaImage, f64, f64, f64), BrowserError> {
+                if snapshot_image {
+                    self.call_with_timeout(
+                        "snapshotOverlay",
+                        &json!({}),
+                        Duration::from_secs(3),
+                    )
+                    .map_err(|error| {
+                        BrowserError::new("screenshot_overlay_failed", error.message)
+                    })?;
+                    overlay_active = true;
+                }
+                let capture_viewport = || -> Result<image::RgbaImage, BrowserError> {
+                    let bytes = platform::capture_png(&webview).map_err(|error| {
+                        BrowserError::new("screenshot_failed", error)
+                    })?;
+                    let image = image::load_from_memory_with_format(
+                        &bytes,
+                        image::ImageFormat::Png,
+                    )
+                    .map_err(|error| {
+                        BrowserError::new(
+                            "screenshot_failed",
+                            format!("captured image could not be decoded: {error}"),
+                        )
+                    })?;
+                    Ok(image.to_rgba8())
+                };
+                if full_page {
+                    let full_w = viewport_w;
+                    let full_h = content_h.max(viewport_h);
+                    if full_h > 16_384.0 || full_w > 4_096.0 {
+                        return Err(BrowserError::new(
+                            "screenshot_too_large",
+                            format!(
+                                "full-page screenshot is too large ({full_w:.0}x{full_h:.0} CSS px; limit 4096x16384)"
+                            ),
+                        ));
+                    }
+                    let capture_result = (|| -> Result<(image::RgbaImage, f64, f64), BrowserError> {
+                        let mut canvas: Option<image::RgbaImage> = None;
+                        let mut scale_x = 1.0;
+                        let mut scale_y = 1.0;
+                        let mut css_w = full_w;
+                        let mut y = 0.0;
+                        let mut guard = 0;
+                        while y < full_h && guard < 256 {
+                            guard += 1;
+                            let scroll_reply = self.call_with_timeout(
+                                "scrollTo",
+                                &json!({ "x": 0.0, "y": y }),
+                                Duration::from_secs(3),
+                            )
+                            .map_err(|error| {
+                                BrowserError::new("screenshot_scroll_failed", error.message)
+                            })?;
+                            let actual_y = scroll_reply
+                                .value
+                                .get("scrollY")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(y);
+                            let inner_w = scroll_reply
+                                .value
+                                .get("innerWidth")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(viewport_w);
+                            let inner_h = scroll_reply
+                                .value
+                                .get("innerHeight")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(viewport_h);
+                            std::thread::sleep(Duration::from_millis(50));
+                            let tile = capture_viewport()?;
+                            if canvas.is_none() {
+                                scale_x = tile.width() as f64 / inner_w.max(1.0);
+                                scale_y = tile.height() as f64 / inner_h.max(1.0);
+                                if !scale_x.is_finite() || scale_x <= 0.0 {
+                                    scale_x = dpr.max(1.0);
+                                }
+                                if !scale_y.is_finite() || scale_y <= 0.0 {
+                                    scale_y = dpr.max(1.0);
+                                }
+                                css_w = full_w;
+                                let pw = (full_w * scale_x).round().max(1.0) as u32;
+                                let ph = (full_h * scale_y).round().max(1.0) as u32;
+                                if pw as u64 * ph as u64 > 40_000_000 {
+                                    return Err(BrowserError::new(
+                                        "screenshot_too_large",
+                                        format!(
+                                            "full-page screenshot pixel budget exceeded ({pw}x{ph})"
+                                        ),
+                                    ));
+                                }
+                                canvas = Some(image::RgbaImage::new(pw, ph));
+                            }
+                            let dst_y = (actual_y * scale_y).round() as i64;
+                            if let Some(buffer) = canvas.as_mut() {
+                                image::imageops::overlay(buffer, &tile, 0, dst_y);
+                            }
+                            if actual_y + inner_h >= full_h - 0.5 {
+                                break;
+                            }
+                            let next = actual_y + inner_h;
+                            if next <= y + 0.5 {
+                                break;
+                            }
+                            y = next;
+                        }
+                        let canvas = canvas.ok_or_else(|| {
+                            BrowserError::new("screenshot_failed", "no page tiles were captured")
+                        })?;
+                        Ok((canvas, css_w, full_h))
+                    })();
+                    let _ = self.call_with_timeout(
+                        "scrollTo",
+                        &json!({ "x": scroll_x, "y": scroll_y }),
+                        Duration::from_secs(3),
+                    );
+                    let (canvas, css_w, css_h) = capture_result?;
+                    let scale_x = canvas.width() as f64 / css_w.max(1.0);
+                    let scale_y = canvas.height() as f64 / css_h.max(1.0);
+                    let region = self.screenshot_page_region(
+                        params, scroll_x, scroll_y, css_w, css_h,
+                    )?;
+                    if let Some((cx, cy, cw, ch)) = region {
+                        let (x, y, w, h) = px_rect(
+                            (cx, cy, cw, ch),
+                            scale_x,
+                            scale_y,
+                            canvas.width(),
+                            canvas.height(),
+                        )
+                        .ok_or_else(|| {
+                            BrowserError::new(
+                                "screenshot_clip_empty",
+                                "clip/selector did not intersect the captured page",
+                            )
+                        })?;
+                        let cropped = image::imageops::crop_imm(&canvas, x, y, w, h).to_image();
+                        return Ok((cropped, w as f64 / scale_x, h as f64 / scale_y, dpr));
+                    }
+                    return Ok((canvas, css_w, css_h, dpr));
+                }
+
+                // Viewport capture: selector scrolls into view first, clip is
+                // in viewport CSS coordinates.
+                let has_selector = params
+                    .get("selector")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                if has_selector {
+                    let mut scroll_params = json!({});
+                    for key in ["selector", "ref", "text"] {
+                        if let Some(value) = params.get(key) {
+                            scroll_params[key] = value.clone();
+                        }
+                    }
+                    let reply = self.call_with_timeout(
+                        "scrollIntoView",
+                        &scroll_params,
+                        Duration::from_secs(5),
+                    )?;
+                    let image = capture_viewport()?;
+                    let sx = image.width() as f64 / viewport_w.max(1.0);
+                    let sy = image.height() as f64 / viewport_h.max(1.0);
+                    let bx = reply.value.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+                    let by = reply.value.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+                    let bw = reply.value.get("w").and_then(Value::as_f64).unwrap_or(0.0);
+                    let bh = reply.value.get("h").and_then(Value::as_f64).unwrap_or(0.0);
+                    let clipped = clamp_css_rect(bx, by, bw, bh, viewport_w, viewport_h)
+                        .ok_or_else(|| {
+                            BrowserError::new(
+                                "screenshot_clip_empty",
+                                "selector is outside the viewport",
+                            )
+                        })?;
+                    let (x, y, w, h) =
+                        px_rect(clipped, sx, sy, image.width(), image.height()).ok_or_else(
+                            || {
+                                BrowserError::new(
+                                    "screenshot_clip_empty",
+                                    "selector did not intersect the captured viewport",
+                                )
+                            },
+                        )?;
+                    let cropped = image::imageops::crop_imm(&image, x, y, w, h).to_image();
+                    return Ok((cropped, w as f64 / sx, h as f64 / sy, dpr));
+                }
+                let image = capture_viewport()?;
+                let sx = image.width() as f64 / viewport_w.max(1.0);
+                let sy = image.height() as f64 / viewport_h.max(1.0);
+                if let Some(clip) = params.get("clip").and_then(Value::as_object) {
+                    let cx = clip.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+                    let cy = clip.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+                    let cw = clip
+                        .get("w")
+                        .or_else(|| clip.get("width"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    let ch = clip
+                        .get("h")
+                        .or_else(|| clip.get("height"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    let clipped = clamp_css_rect(cx, cy, cw, ch, viewport_w, viewport_h)
+                        .ok_or_else(|| {
+                            BrowserError::new(
+                                "param_error",
+                                "clip must be {x,y,w,h} with positive size inside the viewport",
+                            )
+                        })?;
+                    let (x, y, w, h) =
+                        px_rect(clipped, sx, sy, image.width(), image.height()).ok_or_else(
+                            || {
+                                BrowserError::new(
+                                    "screenshot_clip_empty",
+                                    "clip did not intersect the captured viewport",
+                                )
+                            },
+                        )?;
+                    let cropped = image::imageops::crop_imm(&image, x, y, w, h).to_image();
+                    return Ok((cropped, w as f64 / sx, h as f64 / sy, dpr));
+                }
+                Ok((image, viewport_w, viewport_h, dpr))
+            })();
+            if overlay_active {
+                let _ = self.call_with_timeout("clearOverlay", &json!({}), Duration::from_secs(2));
+            }
+            let (image, css_w, css_h, dpr) = outcome?;
+            let (bytes, out_w, out_h) = encode_screenshot(&image, format, quality)?;
+            if let Some(dir) = target_path.parent()
+                && !dir.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(dir).map_err(|error| {
+                    BrowserError::new("screenshot_write_failed", format!("screenshot: {error}"))
+                })?;
+            }
+            std::fs::write(&target_path, &bytes).map_err(|error| {
+                BrowserError::new("screenshot_write_failed", format!("screenshot: {error}"))
+            })?;
+            Ok(CallReply::new(
+                json!({
+                    "path": target_path.display().to_string(),
+                    "bytes": bytes.len(),
+                    "width": out_w,
+                    "height": out_h,
+                    "cssWidth": (css_w * 100.0).round() / 100.0,
+                    "cssHeight": (css_h * 100.0).round() / 100.0,
+                    "dpr": dpr,
+                    "format": format,
+                    "fullPage": full_page,
+                }),
+                Some(metrics.post_state.unwrap_or_else(|| {
+                    json!({
+                        "url": mv.get("url").cloned().unwrap_or(Value::Null),
+                        "title": mv.get("title").cloned().unwrap_or(Value::Null),
+                    })
+                })),
+            ))
+        }
+    }
+}
+
+fn screenshot_format(params: &Value) -> Result<&'static str, BrowserError> {
+    let explicit = params.get("format").and_then(Value::as_str);
+    let from_path = params
+        .get("path")
+        .and_then(Value::as_str)
+        .and_then(|path| std::path::Path::new(path).extension())
+        .and_then(|ext| ext.to_str());
+    let chosen = explicit.or(from_path).unwrap_or("png").to_ascii_lowercase();
+    match chosen.as_str() {
+        "png" => Ok("png"),
+        "jpeg" | "jpg" => Ok("jpeg"),
+        other => Err(BrowserError::new(
+            "param_error",
+            format!("unsupported screenshot format: {other} (use png or jpeg)"),
+        )),
+    }
+}
+
+fn shot_path_for(target: Option<&str>, format: &str) -> std::path::PathBuf {
+    match target.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(raw) => std::path::PathBuf::from(raw),
+        None => {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|gap| gap.as_millis())
+                .unwrap_or(0);
+            let extension = if format == "jpeg" { "jpg" } else { "png" };
+            std::env::temp_dir()
+                .join("anvil-shots")
+                .join(format!("shot-{stamp}.{extension}"))
+        }
+    }
+}
+
+fn encode_screenshot(
+    image: &image::RgbaImage,
+    format: &str,
+    quality: u8,
+) -> Result<(Vec<u8>, u32, u32), BrowserError> {
+    use image::ImageEncoder;
+    let (width, height) = image.dimensions();
+    let mut bytes = Vec::new();
+    if format == "jpeg" {
+        let rgb = image::DynamicImage::ImageRgba8(image.clone()).to_rgb8();
+        let mut cursor = std::io::Cursor::new(&mut bytes);
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, quality);
+        encoder.encode_image(&rgb).map_err(|error| {
+            BrowserError::new("screenshot_encode_failed", format!("jpeg encode: {error}"))
+        })?;
+    } else {
+        let mut cursor = std::io::Cursor::new(&mut bytes);
+        let encoder = image::codecs::png::PngEncoder::new(&mut cursor);
+        encoder
+            .write_image(
+                image.as_raw(),
+                width,
+                height,
+                image::ExtendedColorType::Rgba8,
+            )
+            .map_err(|error| {
+                BrowserError::new("screenshot_encode_failed", format!("png encode: {error}"))
+            })?;
+    }
+    Ok((bytes, width, height))
 }
 
 pub(crate) fn parse_url(url: &str) -> Result<tauri::Url, String> {
@@ -1554,548 +2653,13 @@ fn file_url(path: &str) -> Result<String, String> {
 fn page_runtime(tab_id: &str, token: &str, port: u16) -> String {
     let tab_json = serde_json::to_string(tab_id).unwrap_or_else(|_| "\"\"".to_string());
     let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
-    format!(
-        // `r##` because the page carries CSS colours like `fill="#ffffff"`, and
-        // `"#` would end a single-hash raw string in the middle of the script.
-        r##"
-(function () {{
-  if (window.__anvilBrowser) {{
-    if (window.__anvilBrowser.setPort) window.__anvilBrowser.setPort({port});
-    return;
-  }}
-  var port = {port};
-  var tabId = {tab_json};
-  var token = {token_json};
-  function setPort(value) {{
-    if (typeof value === 'number' && value > 0) port = value;
-  }}
-  function post(payload) {{
-    payload.tab = tabId;
-    payload.token = token;
-    // The app's own IPC channel first. It is a message handler, not a request,
-    // so an `https` page can use it — WebKit blocks a plain-http fetch from an
-    // https document as mixed content, which is why every page action timed out
-    // on macOS while the same page answered on Windows.
-    var text = JSON.stringify(payload);
-    try {{
-      var internals = window.__TAURI_INTERNALS__;
-      if (internals && typeof internals.invoke === 'function') {{
-        // Not awaited: a rejection here must not surface as page noise, and
-        // the loopback below still has its chance.
-        var sent = internals.invoke('browser_page_reply', {{ reply: payload }});
-        if (sent && sent.catch) sent.catch(function () {{}});
-      }}
-    }} catch (error) {{ /* no IPC on this page: fall back */ }}
-    if (location.protocol === 'https:' && location.hostname !== '127.0.0.1' && location.hostname !== 'localhost') {{
-      // WebKit would refuse this as mixed content and log it; nothing to gain.
-      return;
-    }}
-    try {{
-      fetch('http://127.0.0.1:' + port + '/result', {{
-        method: 'POST',
-        headers: {{ 'content-type': 'application/json' }},
-        body: text
-      }});
-    }} catch (error) {{ /* the host is gone; nothing to tell */ }}
-  }}
-  function describe(el) {{
-    if (!el) return '';
-    var tag = (el.tagName || '').toLowerCase();
-    var text = (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ');
-    return tag + (text ? ': ' + text.slice(0, 80) : '');
-  }}
-  function findAll(selector) {{
-    try {{ return Array.from(document.querySelectorAll(selector)); }} catch (error) {{ return []; }}
-  }}
-  function byText(text) {{
-    var wanted = String(text).trim();
-    if (!wanted) return null;
-    var nodes = Array.from(document.querySelectorAll('a,button,input,textarea,select,label,summary,[role="button"],[role="link"],[role="tab"],[contenteditable="true"]'));
-    var hit = nodes.find(function (el) {{ return (el.innerText || el.textContent || '').trim() === wanted; }});
-    if (hit) return hit;
-    hit = nodes.find(function (el) {{ return (el.innerText || el.textContent || '').trim().indexOf(wanted) !== -1; }});
-    if (hit) return hit;
-    return Array.from(document.querySelectorAll('*')).find(function (el) {{
-      return el.children.length === 0 && (el.innerText || el.textContent || '').trim().indexOf(wanted) !== -1;
-    }}) || null;
-  }}
-  function pick(params) {{
-    if (params && params.selector) {{
-      var found = findAll(params.selector);
-      var index = typeof params.index === 'number' ? params.index : 0;
-      return found[index] || null;
-    }}
-    if (params && params.text) return byText(params.text);
-    return null;
-  }}
-  function setValue(el, value) {{
-    var proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype
-      : el instanceof HTMLSelectElement ? HTMLSelectElement.prototype
-      : HTMLInputElement.prototype;
-    var setter = Object.getOwnPropertyDescriptor(proto, 'value');
-    if (setter && setter.set) setter.set.call(el, value); else el.value = value;
-    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-  }}
-  function snapshot(limit) {{
-    var rows = [];
-    var nodes = document.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="link"]');
-    for (var i = 0; i < nodes.length && rows.length < limit; i++) {{
-      var el = nodes[i];
-      var box = el.getBoundingClientRect();
-      if (box.width < 1 || box.height < 1) continue;
-      rows.push({{
-        tag: (el.tagName || '').toLowerCase(),
-        type: el.getAttribute('type') || '',
-        text: (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').trim().slice(0, 100),
-        href: el.getAttribute('href') || '',
-        name: el.getAttribute('name') || ''
-      }});
-    }}
-    return rows;
-  }}
-  var actionRoot = null, actionArrow = null, actionPath = null, actionBubble = null, actionTimer = null;
-  var actionRipple = null, actionPlaced = false;
-  function ensureActionUi() {{
-    if (actionRoot && document.documentElement.contains(actionRoot)) return;
-    actionRoot = document.createElement('div');
-    actionRoot.id = '__anvil_action';
-    actionRoot.setAttribute('data-anvil-ui', '1');
-    actionRoot.style.cssText = 'all:initial;position:fixed;left:0;top:0;z-index:2147483647;pointer-events:none;opacity:0;transition:opacity .12s ease';
-    actionArrow = document.createElement('div');
-    actionArrow.id = '__anvil_arrow';
-    actionArrow.style.cssText = 'all:initial;position:absolute;left:0;top:0;width:22px;height:22px;filter:drop-shadow(0 2px 5px rgba(0,0,0,.35));transition:transform .34s cubic-bezier(.22,.7,.2,1)';
-    // A dark arrow with a light outline: it has to read on a white page and on
-    // a black one, and the outline is what buys that. The drop shadow keeps it
-    // visible over busy photography, where a flat arrow disappears.
-    actionArrow.innerHTML = '<svg width="22" height="22" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M3.4 2.2 L3.4 15.6 L7.6 11.5 L10.6 17.7 L12.9 16.6 L10 10.6 L15.6 10.6 Z" fill="#141416" stroke="#ffffff" stroke-width="1.7" stroke-linejoin="round"/></svg>';
-    actionPath = actionArrow.querySelector('path');
-    // The ripple answers "did it land here?" even when the page reacts slower
-    // than the eye. It is animated through the Web Animations API so no style
-    // sheet (which a page's CSP could block) is needed.
-    actionRipple = document.createElement('div');
-    actionRipple.id = '__anvil_ripple';
-    actionRipple.style.cssText = 'all:initial;position:absolute;left:0;top:0;width:22px;height:22px;border-radius:999px;border:2px solid rgba(59,110,245,.9);opacity:0;pointer-events:none';
-    actionBubble = document.createElement('div');
-    actionBubble.id = '__anvil_bubble';
-    // A capsule, not a card: one short line, read at a glance, then gone.
-    actionBubble.style.cssText = 'all:initial;position:absolute;left:0;top:0;max-width:320px;padding:6px 12px;border-radius:999px;background:rgba(22,22,24,.88);color:#ffffff;font:12.5px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;letter-spacing:.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-shadow:0 0 0 1px rgba(255,255,255,.16),0 4px 16px rgba(0,0,0,.45);transition:transform .34s cubic-bezier(.22,.7,.2,1)';
-    actionRoot.appendChild(actionRipple);
-    actionRoot.appendChild(actionArrow);
-    actionRoot.appendChild(actionBubble);
-    (document.body || document.documentElement).appendChild(actionRoot);
-  }}
-  function rippleAt(x, y) {{
-    if (!actionRipple) return;
-    var from = 'translate(' + Math.round(x - 11) + 'px,' + Math.round(y - 11) + 'px) scale(.35)';
-    var to = 'translate(' + Math.round(x - 11) + 'px,' + Math.round(y - 11) + 'px) scale(2.1)';
-    try {{
-      actionRipple.animate(
-        [{{ transform: from, opacity: .9 }}, {{ transform: to, opacity: 0 }}],
-        {{ duration: 560, easing: 'cubic-bezier(.22,.7,.2,1)' }}
-      );
-    }} catch (error) {{ actionRipple.style.opacity = '0'; }}
-  }}
-  function clip(text, limit) {{
-    var value = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
-    return value.length > limit ? value.slice(0, limit) + '…' : value;
-  }}
-  function shortOf(el) {{
-    var text = el.getAttribute('aria-label') || el.getAttribute('placeholder') || (el.tagName === 'INPUT' ? el.value : '') || el.innerText || '';
-    var clean = String(text).replace(/\s+/g, ' ').trim();
-    if (clean) return clip(clean, 16);
-    var tag = (el.tagName || '').toLowerCase();
-    if (tag === 'input' || tag === 'textarea') return '输入框';
-    if (tag === 'a') return '链接';
-    if (tag === 'button') return '按钮';
-    return tag;
-  }}
-  // Is the surface under this point dark? The cursor has to read on both: a
-  // black arrow with a white rim on a light page, the inverse on a dark one.
-  function underIsDark(x, y) {{
-    var node = document.elementFromPoint(x, y);
-    while (node) {{
-      var bg = '';
-      try {{ bg = getComputedStyle(node).backgroundColor || ''; }} catch (error) {{ bg = ''; }}
-      var parts = /rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?\)/.exec(bg);
-      if (parts) {{
-        var alpha = parts[4] === undefined ? 1 : Number(parts[4]);
-        if (alpha > 0.5) {{
-          var luminance = (0.2126 * Number(parts[1]) + 0.7152 * Number(parts[2]) + 0.0722 * Number(parts[3])) / 255;
-          return luminance < 0.5;
-        }}
-      }}
-      node = node.parentElement;
-    }}
-    return false;
-  }}
-  // Where the agent is acting, said in one short line. It is drawn inside the
-  // page because that is the only layer above the native view: the app's own
-  // DOM sits underneath it.
-  //
-  // `options.hold` is how long the label stays after the action settles, and
-  // `options.ripple` marks the exact point a click landed on.
-  function showAction(x, y, label, options) {{
-    ensureActionUi();
-    options = options || {{}};
-    // The first appearance is a jump, not a glide from the page's corner.
-    if (!actionPlaced) actionArrow.style.transition = 'none';
-    actionBubble.textContent = label;
-    var w = actionBubble.offsetWidth, h = actionBubble.offsetHeight;
-    // Beside the pointer, its middle a little below the tip — the shape the
-    // reference puts on screen.
-    var bx = x + 15, by = y + 9;
-    if (bx + w > window.innerWidth - 8) bx = x - w - 12;
-    if (by + h > window.innerHeight - 8) by = y - h - 8;
-    if (actionPath) {{
-      var dark = underIsDark(x, y);
-      actionPath.setAttribute('fill', dark ? '#ffffff' : '#141416');
-      actionPath.setAttribute('stroke', dark ? '#141416' : '#ffffff');
-    }}
-    actionRoot.style.opacity = '1';
-    actionArrow.style.transform = 'translate(' + Math.round(x) + 'px,' + Math.round(y) + 'px)';
-    actionBubble.style.transform = 'translate(' + Math.round(bx) + 'px,' + Math.round(by) + 'px)';
-    if (!actionPlaced) {{
-      actionPlaced = true;
-      window.requestAnimationFrame(function () {{
-        if (actionArrow) actionArrow.style.transition = 'transform .34s cubic-bezier(.22,.7,.2,1)';
-      }});
-    }}
-    if (options.ripple) rippleAt(x, y);
-    if (actionTimer) clearTimeout(actionTimer);
-    actionTimer = setTimeout(function () {{
-      if (actionRoot) actionRoot.style.opacity = '0';
-    }}, Number(options.hold || 3200));
-  }}
-  // Navigation verbs are said first, then performed: the page that would draw
-  // the label is gone the moment it navigates, so the label has to come first.
-  function actWithHint(verb, label) {{
-    showAction(window.innerWidth / 2, 56, label, {{ hold: 2400 }});
-    window.setTimeout(function () {{
-      try {{
-        if (verb === 'back') history.back();
-        else if (verb === 'forward') history.forward();
-        else if (verb === 'reload') location.reload();
-      }} catch (error) {{ /* a frame that refuses to move */ }}
-    }}, 380);
-  }}
-  // Let the pointer arrive before the page reacts: long enough to read as a
-  // movement, short enough that a run of steps does not feel stuck.
-  function actLater(id, act) {{
-    return setTimeout(function () {{
-      var out;
-      try {{ out = {{ ok: true, value: act() }}; }}
-      catch (error) {{ out = {{ ok: false, value: String((error && error.message) || error) }}; }}
-      post({{ id: id, ok: out.ok, value: out.value }});
-    }}, 200);
-  }}
-
-  // The pane's own context menu. WebView2's native menu would cover the page
-  // with commands that act on a browser the reader cannot see, so every
-  // contextmenu is taken here and only actions this pane can really do are
-  // offered. The menu lives in the page because that is the only layer above
-  // the native view.
-  var contextRoot = null, contextDismiss = null;
-  var CONTEXT_ICONS = {{
-    back: '<path d="M14 5 7 12l7 7" />',
-    forward: '<path d="m10 5 7 7-7 7" />',
-    reload: '<path d="M18 12a6 6 0 1 1-2-4.5M18 4v4h-4" />',
-    open: '<path d="M13 5h6v6M19 5l-9 9M18 13v6H5V6h6" />',
-    link: '<path d="M10 14a4 4 0 0 0 6 .4l2-2a4 4 0 0 0-5.7-5.7L11 8M14 10a4 4 0 0 0-6-.4l-2 2A4 4 0 0 0 11.7 17L13 16" />',
-    copy: '<rect x="8" y="8" width="12" height="12" rx="2" /><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" />',
-    select: '<path d="M4 6h16M4 12h10M4 18h7" />',
-  }};
-  function contextIcon(name) {{
-    return '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
-      (CONTEXT_ICONS[name] || CONTEXT_ICONS.copy) + '</svg>';
-  }}
-  function legacyCopy(text) {{
-    try {{
-      var field = document.createElement('textarea');
-      field.value = text;
-      field.setAttribute('readonly', '');
-      field.style.cssText = 'position:fixed;top:-1000px;opacity:0';
-      document.body.appendChild(field);
-      field.select();
-      var ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
-      field.remove();
-      return ok;
-    }} catch (error) {{ return false; }}
-  }}
-  function contextCopy(text, x, y) {{
-    if (!text) return;
-    try {{
-      if (navigator.clipboard && navigator.clipboard.writeText) {{
-        navigator.clipboard.writeText(text).catch(function () {{ legacyCopy(text); }});
-      }} else legacyCopy(text);
-    }} catch (error) {{ legacyCopy(text); }}
-    if (typeof showAction === 'function') showAction(x, y, '已复制');
-  }}
-  function contextItems(event) {{
-    var node = event.target && event.target.nodeType === 1 ? event.target : document.elementFromPoint(event.clientX, event.clientY);
-    var link = node && node.closest ? node.closest('a[href]') : null;
-    var image = node && node.closest ? node.closest('img[src]') : null;
-    var editable = node && node.closest ? node.closest('input,textarea,[contenteditable="true"]') : null;
-    var selected = String((window.getSelection() || {{}}).toString() || '').trim();
-    var items = [
-      {{ icon: 'back', label: '返回', action: 'back' }},
-      {{ icon: 'forward', label: '前进', action: 'forward' }},
-      {{ icon: 'reload', label: '重新加载', action: 'reload' }},
-    ];
-    if (link) {{
-      items.push({{ divider: true }});
-      items.push({{ icon: 'open', label: '在此面板打开链接', action: 'openLink', href: link.href }});
-      items.push({{ icon: 'link', label: '复制链接地址', action: 'copy', value: link.href }});
-    }}
-    if (image) {{
-      items.push({{ divider: true }});
-      items.push({{ icon: 'open', label: '查看图片', action: 'openLink', href: image.src }});
-      items.push({{ icon: 'link', label: '复制图片地址', action: 'copy', value: image.src }});
-    }}
-    if (selected) {{
-      items.push({{ divider: true }});
-      items.push({{ icon: 'copy', label: '复制选中内容', action: 'copy', value: selected }});
-    }}
-    if (editable) {{
-      items.push({{ divider: true }});
-      items.push({{ icon: 'select', label: '全选', action: 'selectAll', field: editable }});
-    }}
-    items.push({{ divider: true }});
-    items.push({{ icon: 'link', label: '复制页面地址', action: 'copy', value: location.href }});
-    return items;
-  }}
-  function closeContext() {{
-    if (!contextRoot) return;
-    var root = contextRoot;
-    contextRoot = null;
-    if (contextDismiss) {{ document.removeEventListener('pointerdown', contextDismiss, true); contextDismiss = null; }}
-    root.style.opacity = '0';
-    root.style.transform = 'scale(.97)';
-    window.setTimeout(function () {{ root.remove(); }}, 120);
-  }}
-  function openContext(event) {{
-    event.preventDefault();
-    event.stopPropagation();
-    closeContext();
-    var items = contextItems(event);
-    var root = document.createElement('div');
-    root.id = '__anvil_context';
-    root.setAttribute('data-anvil-ui', '1');
-    root.setAttribute('role', 'menu');
-    root.style.cssText = 'all:initial;position:fixed;left:0;top:0;z-index:2147483646;display:block;min-width:172px;max-width:min(280px,90vw);padding:5px;border-radius:12px;background:rgba(24,25,29,.94);border:1px solid rgba(255,255,255,.14);box-shadow:0 12px 34px rgba(0,0,0,.38);color:#f5f6f8;font:12.5px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;opacity:0;transform:scale(.97);transform-origin:top left;transition:opacity .12s ease,transform .12s ease;backdrop-filter:blur(10px)';
-    items.forEach(function (item) {{
-      if (item.divider) {{
-        var line = document.createElement('div');
-        line.style.cssText = 'height:1px;margin:4px 6px;background:rgba(255,255,255,.12)';
-        root.appendChild(line);
-        return;
-      }}
-      var button = document.createElement('button');
-      button.type = 'button';
-      button.setAttribute('role', 'menuitem');
-      button.setAttribute('data-action', item.action);
-      button.setAttribute('data-label', item.label);
-      button.style.cssText = 'all:unset;display:flex;align-items:center;gap:9px;width:100%;box-sizing:border-box;padding:6px 9px;border-radius:8px;color:inherit;cursor:pointer;white-space:nowrap';
-      button.innerHTML = contextIcon(item.icon) + '<span>' + item.label + '</span>';
-      button.addEventListener('mouseenter', function () {{ button.style.background = 'rgba(255,255,255,.12)'; }});
-      button.addEventListener('mouseleave', function () {{ button.style.background = 'transparent'; }});
-      button.addEventListener('click', function (clickEvent) {{
-        clickEvent.preventDefault();
-        clickEvent.stopPropagation();
-        var x = clickEvent.clientX || event.clientX, y = clickEvent.clientY || event.clientY;
-        if (item.action === 'back') history.back();
-        else if (item.action === 'forward') history.forward();
-        else if (item.action === 'reload') location.reload();
-        else if (item.action === 'openLink' && item.href) location.href = item.href;
-        else if (item.action === 'copy') contextCopy(item.value, x, y);
-        else if (item.action === 'selectAll') {{
-          try {{ item.field.focus(); item.field.select(); }} catch (error) {{ /* detached */ }}
-        }}
-        closeContext();
-      }});
-      root.appendChild(button);
-    }});
-    (document.body || document.documentElement).appendChild(root);
-    var box = root.getBoundingClientRect();
-    var x = Math.max(6, Math.min(event.clientX, window.innerWidth - box.width - 6));
-    var y = Math.max(6, Math.min(event.clientY, window.innerHeight - box.height - 6));
-    root.style.transform = 'translate(' + Math.round(x) + 'px,' + Math.round(y) + 'px) scale(.97)';
-    contextRoot = root;
-    window.requestAnimationFrame(function () {{
-      if (contextRoot === root) root.style.transform = 'translate(' + Math.round(x) + 'px,' + Math.round(y) + 'px) scale(1)';
-    }});
-    root.style.opacity = '1';
-    contextDismiss = function (pointer) {{
-      if (!root.contains(pointer.target)) closeContext();
-    }};
-    document.addEventListener('pointerdown', contextDismiss, true);
-  }}
-  document.addEventListener('contextmenu', openContext, true);
-  document.addEventListener('keydown', function (event) {{
-    if (event.key === 'Escape') closeContext();
-  }}, true);
-  window.addEventListener('scroll', closeContext, true);
-  window.addEventListener('resize', closeContext);
-
-  // Keep the host's tab strip and address bar in step with in-page navigation.
-  // A finished load is only half the story: SPAs change history and title
-  // without leaving the document, so hook history and poll as a fallback.
-  var lastReportedState = '';
-  function reportState() {{
-    try {{
-      var next = location.href + '\n' + document.title;
-      if (next === lastReportedState) return;
-      lastReportedState = next;
-      post({{ type: 'state', url: location.href, title: document.title }});
-    }} catch (error) {{}}
-  }}
-  try {{
-    var originalPush = history.pushState;
-    history.pushState = function () {{
-      var result = originalPush.apply(this, arguments);
-      window.setTimeout(reportState, 0);
-      return result;
-    }};
-    var originalReplace = history.replaceState;
-    history.replaceState = function () {{
-      var result = originalReplace.apply(this, arguments);
-      window.setTimeout(reportState, 0);
-      return result;
-    }};
-  }} catch (error) {{}}
-  window.addEventListener('popstate', reportState);
-  window.addEventListener('hashchange', reportState);
-  window.addEventListener('load', reportState);
-  window.setTimeout(reportState, 0);
-  window.setInterval(reportState, 700);
-
-  window.__anvilBrowser = {{
-    setPort: setPort,
-    act: function (verb) {{
-      var labels = {{ back: '返回上一页', forward: '前进一页', reload: '重新加载' }};
-      actWithHint(verb, labels[verb] || '操作');
-    }},
-    run: function (id, method, params, currentPort) {{
-      // Every call carries the port the host is listening on now: a pane can be
-      // rebuilt under a page, and the runtime installed earlier would otherwise
-      // keep posting to a number nothing listens on.
-      setPort(currentPort);
-      var out;
-      try {{
-        out = {{ ok: true, value: null }};
-        params = params || {{}};
-        if (method === 'menu') {{
-          var mx = Number(params.x || 120), my = Number(params.y || 120);
-          if (params.selector) {{
-            var anchor = document.querySelector(params.selector);
-            if (anchor) {{
-              var rect = anchor.getBoundingClientRect();
-              mx = rect.left + rect.width / 2;
-              my = rect.top + rect.height / 2;
-            }}
-          }}
-          openContext({{
-            clientX: mx, clientY: my,
-            target: document.elementFromPoint(mx, my),
-            preventDefault: function () {{}},
-            stopPropagation: function () {{}}
-          }});
-          out.value = {{ items: document.querySelectorAll('#__anvil_context [role="menuitem"]').length }};
-        }} else if (method === 'text') {{
-          out.value = (document.body ? document.body.innerText : '').slice(0, 30000);
-        }} else if (method === 'title') {{
-          out.value = document.title;
-        }} else if (method === 'url') {{
-          out.value = location.href;
-        }} else if (method === 'html') {{
-          var el = params.selector ? document.querySelector(params.selector) : document.documentElement;
-          out.value = el ? el.outerHTML.slice(0, 60000) : '';
-        }} else if (method === 'metrics') {{
-          out.value = {{
-            url: location.href,
-            title: document.title,
-            width: window.innerWidth,
-            height: window.innerHeight,
-            scrollY: Math.round(window.scrollY)
-          }};
-        }} else if (method === 'snapshot') {{
-          out.value = snapshot(params.limit || 80);
-        }} else if (method === 'click') {{
-          // A point is a real instruction too: some targets have no selector
-          // and no text worth matching.
-          var target = null;
-          var cx = typeof params.x === 'number' ? Number(params.x) : null;
-          var cy = typeof params.y === 'number' ? Number(params.y) : null;
-          if (cx !== null && cy !== null) target = document.elementFromPoint(cx, cy);
-          if (!target) target = pick(params);
-          if (!target) throw new Error('nothing matches ' + JSON.stringify(params));
-          target.scrollIntoView({{ block: 'center' }});
-          var box = target.getBoundingClientRect();
-          if (cx === null) {{ cx = box.left + box.width / 2; cy = box.top + box.height / 2; }}
-          showAction(cx, cy, '点击「' + shortOf(target) + '」', {{ ripple: true }});
-          return actLater(id, function () {{ target.click(); return describe(target); }});
-        }} else if (method === 'fill') {{
-          var field = pick(params);
-          if (!field) throw new Error('nothing matches ' + JSON.stringify(params));
-          field.focus();
-          var fieldBox = field.getBoundingClientRect();
-          var text = params.value == null ? '' : String(params.value);
-          showAction(fieldBox.left + fieldBox.width / 2, fieldBox.top + fieldBox.height / 2, '输入「' + clip(text, 20) + '」');
-          return actLater(id, function () {{ setValue(field, text); return describe(field); }});
-        }} else if (method === 'press') {{
-          var key = String(params.key || 'Enter');
-          var keyOn = pick(params) || document.activeElement || document.body;
-          var keyBox = keyOn && keyOn.getBoundingClientRect ? keyOn.getBoundingClientRect() : null;
-          showAction(
-            keyBox ? keyBox.left + keyBox.width / 2 : window.innerWidth / 2,
-            keyBox ? keyBox.top + keyBox.height / 2 : window.innerHeight / 2,
-            '按下 ' + key,
-            {{ ripple: true }}
-          );
-          return actLater(id, function () {{
-            keyOn.dispatchEvent(new KeyboardEvent('keydown', {{ key: key, bubbles: true }}));
-            keyOn.dispatchEvent(new KeyboardEvent('keyup', {{ key: key, bubbles: true }}));
-            return key;
-          }});
-        }} else if (method === 'scroll') {{
-          var dy = Number(params.dy || 600);
-          showAction(window.innerWidth / 2, window.innerHeight / 2, (dy < 0 ? '向上滚动 ' : '向下滚动 ') + Math.abs(dy) + 'px');
-          return actLater(id, function () {{ window.scrollBy(0, dy); return Math.round(window.scrollY); }});
-        }} else if (method === 'wait') {{
-          var ms = Math.min(Number(params.ms || 500), 5000);
-          showAction(window.innerWidth / 2, window.innerHeight / 2, '等待 ' + ms + 'ms', {{ hold: ms + 900 }});
-          return setTimeout(function () {{ post({{ id: id, ok: true, value: ms }}); }}, ms);
-        }} else if (method === 'hint') {{
-          // A label with no action: screenshots and other host-side steps.
-          var hx = typeof params.x === 'number' ? Number(params.x) : window.innerWidth / 2;
-          var hy = typeof params.y === 'number' ? Number(params.y) : window.innerHeight / 2;
-          showAction(hx, hy, String(params.label || '操作'), {{ hold: Number(params.hold || 2200), ripple: !!params.ripple }});
-          out.value = true;
-        }} else if (method === 'navigate') {{
-          var navUrl = String(params.url || '');
-          var shown = navUrl;
-          try {{ shown = new URL(navUrl).host || navUrl; }} catch (error) {{ shown = navUrl; }}
-          showAction(window.innerWidth / 2, 56, '打开 ' + shown, {{ hold: 2400 }});
-          out.value = {{ url: navUrl }};
-          // Reply first, then leave: a navigated page cannot answer.
-          window.setTimeout(function () {{ try {{ location.href = navUrl; }} catch (error) {{}} }}, 380);
-        }} else if (method === 'act') {{
-          var verb = String(params.verb || '');
-          var labels = {{ back: '返回上一页', forward: '前进一页', reload: '重新加载' }};
-          actWithHint(verb, labels[verb] || '操作');
-          out.value = verb;
-        }} else {{
-          throw new Error('unknown method: ' + method);
-        }}
-      }} catch (error) {{
-        out = {{ ok: false, value: String((error && error.message) || error) }};
-      }}
-      post({{ id: id, ok: out.ok, value: out.value }});
-    }}
-  }};
-}})();
-"##
-    )
+    // The runtime lives in its own file so the browser code can be read (and
+    // syntax-checked) as JavaScript; the host substitutes the per-tab identity
+    // and bridge port once per injected script.
+    include_str!("browser_runtime.js")
+        .replace("__ANVIL_PORT__", &port.to_string())
+        .replace("__ANVIL_TAB_ID__", &tab_json)
+        .replace("__ANVIL_TOKEN__", &token_json)
 }
 
 /// Managed handle for the commands.
@@ -2480,6 +3044,7 @@ mod platform {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    use tauri::AppHandle;
     use tauri::webview::Webview;
     use webview2_com::CapturePreviewCompletedHandler;
     use webview2_com::Microsoft::Web::WebView2::Win32 as wv2;
@@ -2562,14 +3127,370 @@ mod platform {
             Ok(bytes)
         }
     }
+
+    pub struct ClipboardBackup {
+        text: Option<String>,
+    }
+
+    fn powershell(script: &str, stdin_text: Option<&str>) -> Result<String, String> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("Windows clipboard needs PowerShell: {error}"))?;
+        if let Some(text) = stdin_text {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(text.as_bytes())
+                    .map_err(|error| format!("Windows clipboard write failed: {error}"))?;
+            }
+        } else {
+            drop(child.stdin.take());
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|error| format!("Windows clipboard helper failed: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "Windows clipboard helper failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    pub fn clipboard_backup(_app: Option<&AppHandle>) -> Result<ClipboardBackup, String> {
+        let text = powershell(
+            "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $t=Get-Clipboard -Raw; if ($null -ne $t) { [Console]::Out.Write($t) }",
+            None,
+        )?;
+        Ok(ClipboardBackup {
+            text: if text.is_empty() { None } else { Some(text) },
+        })
+    }
+
+    pub fn clipboard_write_text(_app: Option<&AppHandle>, text: &str) -> Result<(), String> {
+        powershell(
+            "[Console]::InputEncoding=[Text.UTF8Encoding]::new($false); $t=[Console]::In.ReadToEnd(); Set-Clipboard -Value $t",
+            Some(text),
+        )?;
+        Ok(())
+    }
+
+    pub fn clipboard_restore(
+        app: Option<&AppHandle>,
+        backup: &ClipboardBackup,
+    ) -> Result<(), String> {
+        match &backup.text {
+            Some(text) => clipboard_write_text(app, text),
+            None => {
+                let _ = powershell("Set-Clipboard -Value $null", None);
+                Ok(())
+            }
+        }
+    }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 mod platform {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use block2::RcBlock;
+    use objc2::MainThreadMarker;
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::{
+        NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSPasteboard, NSPasteboardItem,
+        NSPasteboardTypeString,
+    };
+    use objc2_foundation::{NSArray, NSData, NSError, NSString};
+    use objc2_web_kit::{WKSnapshotConfiguration, WKWebView};
+    use tauri::AppHandle;
+    use tauri::webview::Webview;
+
+    /// Ask WKWebView for a snapshot and convert the returned NSImage to PNG.
+    ///
+    /// The snapshot is started on the main thread (inside `with_webview`) and
+    /// the completion block is delivered by the main run loop; the worker then
+    /// waits on the channel, never blocking the UI loop.
+    pub fn capture_png(webview: &Webview<tauri::Wry>) -> Result<Vec<u8>, String> {
+        let (tx, rx) = mpsc::channel::<Result<Vec<u8>, String>>();
+        let sender = tx.clone();
+        webview
+            .with_webview(move |platform| {
+                let result = (|| -> Result<(), String> {
+                    let mtm = MainThreadMarker::new()
+                        .ok_or_else(|| "WKWebView snapshot must start on the main thread".to_string())?;
+                    let pointer = platform.inner() as *const WKWebView;
+                    if pointer.is_null() {
+                        return Err("the browser pane has no WKWebView handle".to_string());
+                    }
+                    // SAFETY: `inner()` is wry's live WKWebView, used only on
+                    // the main thread for the duration of this call.
+                    let view: &WKWebView = unsafe { &*pointer };
+                    // SAFETY: WKSnapshotConfiguration::new only touches AppKit
+                    // state and we hold a MainThreadMarker.
+                    let configuration = unsafe { WKSnapshotConfiguration::new(mtm) };
+                    let block_sender = sender.clone();
+                    let block: RcBlock<dyn Fn(*mut NSImage, *mut NSError)> =
+                        RcBlock::new(move |image, error| {
+                            let _ = block_sender.send(snapshot_bytes(image, error));
+                        });
+                    // SAFETY: live view on the main thread; the completion
+                    // handler is copied by WebKit and invoked later on main.
+                    unsafe {
+                        view.takeSnapshotWithConfiguration_completionHandler(
+                            Some(&configuration),
+                            &block,
+                        );
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    let _ = sender.send(Err(error));
+                }
+            })
+            .map_err(|error| format!("screenshot: {error}"))?;
+        match rx.recv_timeout(Duration::from_secs(20)) {
+            Ok(outcome) => outcome,
+            Err(_) => Err("the page did not produce a screenshot in time".to_string()),
+        }
+    }
+
+    fn snapshot_bytes(image: *mut NSImage, error: *mut NSError) -> Result<Vec<u8>, String> {
+        // SAFETY: WebKit passes borrowed objects valid for the duration of the
+        // completion callback; we copy the bytes before returning.
+        unsafe {
+            if !error.is_null() {
+                let error = &*error;
+                return Err(format!(
+                    "WKWebView snapshot failed: {}",
+                    error.localizedDescription()
+                ));
+            }
+            if image.is_null() {
+                return Err("WKWebView returned no snapshot image".to_string());
+            }
+            let image = &*image;
+            let tiff = image
+                .TIFFRepresentation()
+                .ok_or_else(|| "WKWebView snapshot has no bitmap data".to_string())?;
+            let rep = NSBitmapImageRep::imageRepWithData(&tiff)
+                .ok_or_else(|| "WKWebView snapshot bitmap could not be decoded".to_string())?;
+            let properties = objc2_foundation::NSDictionary::<
+                objc2_app_kit::NSBitmapImageRepPropertyKey,
+                objc2::runtime::AnyObject,
+            >::new();
+            let png = rep
+                .representationUsingType_properties(NSBitmapImageFileType::PNG, &properties)
+                .ok_or_else(|| "WKWebView snapshot could not be encoded as PNG".to_string())?;
+            Ok(png.to_vec())
+        }
+    }
+
+    fn on_main<T: Send + 'static>(
+        app: Option<&AppHandle>,
+        work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        if let Some(app) = app {
+            let (tx, rx) = mpsc::channel();
+            app.run_on_main_thread(move || {
+                let _ = tx.send(work());
+            })
+            .map_err(|error| format!("clipboard main-thread dispatch: {error}"))?;
+            rx.recv_timeout(Duration::from_secs(5))
+                .map_err(|_| "clipboard main-thread call timed out".to_string())?
+        } else {
+            work()
+        }
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub struct ClipboardBackup {
+        items: Vec<Vec<(String, Vec<u8>)>>,
+    }
+
+    fn read_backup() -> Result<ClipboardBackup, String> {
+        let pasteboard = NSPasteboard::generalPasteboard();
+        let mut items = Vec::new();
+        if let Some(list) = pasteboard.pasteboardItems() {
+            for index in 0..list.count() {
+                let item = list.objectAtIndex(index);
+                let types = item.types();
+                let mut pairs = Vec::new();
+                for type_index in 0..types.count() {
+                    let kind = types.objectAtIndex(type_index);
+                    if let Some(data) = item.dataForType(&kind) {
+                        pairs.push((kind.to_string(), data.to_vec()));
+                    }
+                }
+                if !pairs.is_empty() {
+                    items.push(pairs);
+                }
+            }
+        }
+        Ok(ClipboardBackup { items })
+    }
+
+    pub fn clipboard_backup(app: Option<&AppHandle>) -> Result<ClipboardBackup, String> {
+        on_main(app, read_backup)
+    }
+
+    pub fn clipboard_write_text(app: Option<&AppHandle>, text: &str) -> Result<(), String> {
+        let text = text.to_string();
+        on_main(app, move || {
+            let pasteboard = NSPasteboard::generalPasteboard();
+            pasteboard.clearContents();
+            let value = NSString::from_str(&text);
+            // SAFETY: AppKit pasteboard type constant.
+            let kind = unsafe { NSPasteboardTypeString };
+            if !pasteboard.setString_forType(&value, kind) {
+                return Err("NSPasteboard refused to store the clipboard text".to_string());
+            }
+            Ok(())
+        })
+    }
+
+    pub fn clipboard_restore(
+        app: Option<&AppHandle>,
+        backup: &ClipboardBackup,
+    ) -> Result<(), String> {
+        let items = backup.items.clone();
+        on_main(app, move || {
+            let pasteboard = NSPasteboard::generalPasteboard();
+            pasteboard.clearContents();
+            if items.is_empty() {
+                return Ok(());
+            }
+            let mut objects = Vec::new();
+            for pairs in items {
+                let item = NSPasteboardItem::new();
+                for (name, bytes) in pairs {
+                    let kind = NSString::from_str(&name);
+                    let data = NSData::with_bytes(&bytes);
+                    if !item.setData_forType(&data, &kind) {
+                        return Err(format!("NSPasteboard refused to restore type {name}"));
+                    }
+                }
+                objects.push(ProtocolObject::from_retained(item));
+            }
+            let array = NSArray::from_retained_slice(&objects);
+            if !pasteboard.writeObjects(&array) {
+                return Err("NSPasteboard refused to restore the previous items".to_string());
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+mod platform {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    use tauri::AppHandle;
     use tauri::webview::Webview;
 
     pub fn capture_png(_webview: &Webview<tauri::Wry>) -> Result<Vec<u8>, String> {
-        Err("this build cannot capture the browser pane on this platform".to_string())
+        Err("screenshot is unavailable on Linux: the browser pane is embedded as an iframe there and has no native view to rasterise (macOS uses WKWebView snapshot, Windows uses WebView2 CapturePreview)".to_string())
+    }
+
+    fn has_command(name: &str) -> bool {
+        let Some(paths) = std::env::var_os("PATH") else {
+            return false;
+        };
+        std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
+    }
+
+    #[derive(Clone, Copy)]
+    enum Backend {
+        Wl,
+        Xclip,
+        Xsel,
+    }
+
+    fn backend() -> Result<Backend, String> {
+        if has_command("wl-copy") && has_command("wl-paste") {
+            Ok(Backend::Wl)
+        } else if has_command("xclip") {
+            Ok(Backend::Xclip)
+        } else if has_command("xsel") {
+            Ok(Backend::Xsel)
+        } else {
+            Err("Linux clipboard requires wl-clipboard (wl-copy/wl-paste), xclip or xsel".to_string())
+        }
+    }
+
+    fn run(cmd: &str, args: &[&str], input: Option<&str>) -> Result<String, String> {
+        let mut child = Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("{cmd}: {error}"))?;
+        if let Some(text) = input
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|error| format!("{cmd}: {error}"))?;
+        } else {
+            drop(child.stdin.take());
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|error| format!("{cmd}: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "{cmd} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    fn read_text() -> Result<Option<String>, String> {
+        let text = match backend()? {
+            Backend::Wl => run("wl-paste", &["--no-newline"], None)?,
+            Backend::Xclip => run("xclip", &["-selection", "clipboard", "-o"], None)?,
+            Backend::Xsel => run("xsel", &["--clipboard", "--output"], None)?,
+        };
+        Ok(if text.is_empty() { None } else { Some(text) })
+    }
+
+    fn write_text(text: &str) -> Result<(), String> {
+        match backend()? {
+            Backend::Wl => run("wl-copy", &[], Some(text)).map(|_| ()),
+            Backend::Xclip => run("xclip", &["-selection", "clipboard", "-i"], Some(text)).map(|_| ()),
+            Backend::Xsel => run("xsel", &["--clipboard", "--input"], Some(text)).map(|_| ()),
+        }
+    }
+
+    pub struct ClipboardBackup {
+        text: Option<String>,
+    }
+
+    pub fn clipboard_backup(_app: Option<&AppHandle>) -> Result<ClipboardBackup, String> {
+        Ok(ClipboardBackup { text: read_text()? })
+    }
+
+    pub fn clipboard_write_text(_app: Option<&AppHandle>, text: &str) -> Result<(), String> {
+        write_text(text)
+    }
+
+    pub fn clipboard_restore(
+        _app: Option<&AppHandle>,
+        backup: &ClipboardBackup,
+    ) -> Result<(), String> {
+        match &backup.text {
+            Some(text) => write_text(text),
+            None => write_text(""),
+        }
     }
 }
 
@@ -2723,7 +3644,8 @@ mod placement_tests {
         assert_eq!(
             rx.recv_timeout(Duration::from_millis(100))
                 .expect("reply")
-                .expect("ok"),
+                .expect("ok")
+                .value,
             Value::String("ok".to_string())
         );
         // In-page state reports update the tab metadata without touching a
@@ -2793,6 +3715,173 @@ mod placement_tests {
         assert_eq!(
             placement(10.0, 10.0, 1.0, 400.0),
             (-20_000.0, -20_000.0, 1.0, 1.0)
+        );
+    }
+
+    #[test]
+    fn structured_errors_default_to_not_delivered_and_safe() {
+        let error = BrowserError::new("target_not_found", "nothing matches");
+        assert_eq!(error.delivered, "not_delivered");
+        assert_eq!(error.retry, "safe");
+        let value = error.to_json();
+        assert_eq!(value["code"], "target_not_found");
+        assert_eq!(value["disposition"]["delivered"], "not_delivered");
+        assert_eq!(value["disposition"]["retry"], "safe");
+
+        let maybe = BrowserError::maybe_delivered("timeout", "no answer");
+        assert_eq!(maybe.delivered, "maybe_delivered");
+        assert_eq!(maybe.retry, "unsafe");
+
+        let with_state = error.with_post_state(Some(serde_json::json!({
+            "url": "https://example.com/", "title": "Example"
+        })));
+        assert_eq!(with_state.to_json()["post_state"]["title"], "Example");
+    }
+
+    #[test]
+    fn page_errors_keep_their_code_disposition_and_post_state() {
+        let error = BrowserError::from_page_error(&serde_json::json!({
+            "code": "stale_ref",
+            "message": "ref @9 is stale",
+            "disposition": { "delivered": "not_delivered", "retry": "safe" },
+            "post_state": { "url": "https://example.com/", "title": "Example" }
+        }));
+        assert_eq!(error.code, "stale_ref");
+        assert_eq!(error.delivered, "not_delivered");
+        assert_eq!(error.retry, "safe");
+        assert_eq!(error.post_state.expect("post state")["url"], "https://example.com/");
+    }
+
+    #[test]
+    fn timeout_disposition_depends_on_whether_input_may_have_landed() {
+        assert!(is_mutating_method("click"));
+        assert!(is_mutating_method("drag"));
+        assert!(is_mutating_method("paste"));
+        assert!(!is_mutating_method("snapshot"));
+        assert!(!is_mutating_method("metrics"));
+        assert_eq!(
+            timeout_disposition("click", &serde_json::json!({})),
+            ("maybe_delivered", "unsafe")
+        );
+        assert_eq!(
+            timeout_disposition("snapshot", &serde_json::json!({})),
+            ("not_delivered", "safe")
+        );
+        assert_eq!(
+            timeout_disposition("evaluate", &serde_json::json!({"readOnly": true})),
+            ("not_delivered", "safe")
+        );
+        assert_eq!(
+            timeout_disposition("evaluate", &serde_json::json!({})),
+            ("maybe_delivered", "unsafe")
+        );
+    }
+
+    #[test]
+    fn host_wait_time_extends_for_long_timeouts_and_drags() {
+        assert_eq!(
+            timeout_for("click", &serde_json::json!({})),
+            Duration::from_secs(15)
+        );
+        assert!(
+            timeout_for("waitFor", &serde_json::json!({"timeoutMs": 60_000}))
+                >= Duration::from_millis(62_500)
+        );
+        assert!(
+            timeout_for("drag", &serde_json::json!({"durationMs": 4000, "holdMs": 1000}))
+                == Duration::from_secs(15)
+        );
+        assert!(
+            timeout_for("drag", &serde_json::json!({"durationMs": 16_000, "holdMs": 1000}))
+                >= Duration::from_millis(20_000)
+        );
+        assert_eq!(
+            timeout_for("waitForFunction", &serde_json::json!({"timeoutMs": 3000})),
+            Duration::from_secs(15)
+        );
+    }
+
+    #[test]
+    fn wait_helpers_match_urls_and_json_truthiness() {
+        assert!(url_matches("https://example.com/a", "example.com"));
+        assert!(url_matches("https://example.com/a", "https://example.com/a"));
+        assert!(!url_matches("https://example.com/a", "=https://example.com"));
+        assert!(url_matches("https://example.com/a", "=https://example.com/a"));
+        assert!(json_truthy(&serde_json::json!(true)));
+        assert!(json_truthy(&serde_json::json!(1)));
+        assert!(json_truthy(&serde_json::json!([1])));
+        assert!(json_truthy(&serde_json::json!({"a": 1})));
+        assert!(!json_truthy(&serde_json::json!(false)));
+        assert!(!json_truthy(&serde_json::json!(0)));
+        assert!(!json_truthy(&serde_json::json!("")));
+        assert!(!json_truthy(&Value::Null));
+    }
+
+    #[test]
+    fn page_runtime_has_ref_resolution_async_actions_and_redaction() {
+        let script = page_runtime("t1", "secret-token", 57121);
+        // Async run awaits and posts once.
+        assert!(script.contains("function handle(method, params)"));
+        assert!(script.contains("Promise.resolve(result).then"));
+        assert!(script.contains("replySuccess(id, value)"));
+        // Stable ref map and structured target errors.
+        assert!(script.contains("var refMap = new Map()"));
+        assert!(script.contains("function normalizeRef(value)"));
+        assert!(script.contains("function lookupRef(refValue)"));
+        assert!(script.contains("stale_ref"));
+        assert!(script.contains("target_not_found"));
+        assert!(script.contains("function buildSnapshot(limit, includeBounds)"));
+        assert!(script.contains("refMap.clear()"));
+        // Pointer sequence fires both pointer* and mouse* events.
+        assert!(script.contains("firePointer(downEl, 'pointerdown'"));
+        assert!(script.contains("fireMouse(downEl, 'mousedown'"));
+        assert!(script.contains("firePointer(moveEl, 'pointermove'"));
+        assert!(script.contains("fireMouse(moveEl, 'mousemove'"));
+        // Password values are masked in snapshots.
+        assert!(script.contains("function isPasswordField(el)"));
+        assert!(script.contains("'••••'"));
+        // waitFor/evaluate/readOnly surfaces.
+        assert!(script.contains("function probeWait(params)"));
+        assert!(script.contains("function buildEvaluation(params)"));
+        assert!(script.contains("checkReadonlySource(source)"));
+        assert!(script.contains("readonly_violation"));
+        assert!(script.contains("snapshotOverlay"));
+        assert!(script.contains("data-anvil-ui"));
+        // Cross-origin / closed shadow / canvas are reported as unsupported
+        // placeholders rather than fabricated elements.
+        assert!(script.contains("cross-origin-iframe"));
+        assert!(script.contains("canvas-content-not-readable"));
+        assert!(script.contains("closed-shadow-or-empty-custom-element"));
+    }
+
+    #[test]
+    fn screenshot_format_and_css_to_pixel_helpers() {
+        assert_eq!(
+            screenshot_format(&serde_json::json!({})).expect("png"),
+            "png"
+        );
+        assert_eq!(
+            screenshot_format(&serde_json::json!({"path": "shot.JPG"})).expect("jpeg"),
+            "jpeg"
+        );
+        assert_eq!(
+            screenshot_format(&serde_json::json!({"format": "jpeg"})).expect("jpeg"),
+            "jpeg"
+        );
+        assert!(screenshot_format(&serde_json::json!({"format": "webp"})).is_err());
+        let clamped = clamp_css_rect(10.0, 20.0, 200.0, 300.0, 100.0, 150.0).expect("clip");
+        assert_eq!(clamped, (10.0, 20.0, 90.0, 130.0));
+        assert!(clamp_css_rect(200.0, 0.0, 10.0, 10.0, 100.0, 150.0).is_none());
+        // 2x Retina capture: 10,20 50x40 CSS becomes 20,40 100x80 pixels.
+        assert_eq!(
+            px_rect((10.0, 20.0, 50.0, 40.0), 2.0, 2.0, 800, 600),
+            Some((20, 40, 100, 80))
+        );
+        assert!(
+            shot_path_for(None, "jpeg")
+                .extension()
+                .and_then(|e| e.to_str())
+                == Some("jpg")
         );
     }
 
