@@ -60,6 +60,7 @@ export function ConversationMinimap({
   const [hovered, setHovered] = useState<number | null>(null)
   const [pointerY, setPointerY] = useState<number | null>(null)
   const [viewportHeight, setViewportHeight] = useState(0)
+  const navRef = useRef<HTMLElement | null>(null)
   const listRef = useRef<HTMLDivElement | null>(null)
 
   const count = turns.length
@@ -144,13 +145,25 @@ export function ConversationMinimap({
   // A wheel that lands there has to move the conversation: without this the
   // edge is a dead zone, and a long answer reads as "it will not scroll".
   useEffect(() => {
-    const rail = listRef.current
+    const rail = navRef.current
     const scroller = containerRef.current
     if (!rail || !scroller) return
     const onWheel = (event: WheelEvent) => {
       if (event.deltaY === 0) return
-      scroller.scrollTop += event.deltaY
+      // Wheel deltas are not always pixels: Windows mice and some webviews
+      // report lines or pages. Converting keeps one notch proportional to the
+      // content instead of tiny (or jumping many turns at once).
+      const unit =
+        event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? scroller.clientHeight || 400 : 1
+      const delta = event.deltaY * unit
+      if (!Number.isFinite(delta) || delta === 0) return
+      const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+      const next = Math.max(0, Math.min(max, scroller.scrollTop + delta))
+      scroller.scrollTop = next
       event.preventDefault()
+      // A wheel over the rail scrolls the transcript; it must never also be
+      // interpreted as a click on whichever turn happens to sit under it.
+      event.stopPropagation()
     }
     rail.addEventListener('wheel', onWheel, { passive: false })
     return () => rail.removeEventListener('wheel', onWheel)
@@ -224,6 +237,7 @@ export function ConversationMinimap({
       className="chat-minimap"
       aria-label={t('chat.minimap.label')}
       data-testid="chat-minimap"
+      ref={navRef}
       onPointerMove={track}
       onPointerLeave={leave}
     >

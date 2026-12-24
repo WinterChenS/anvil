@@ -131,6 +131,60 @@ describe('conversation minimap geometry', () => {
     expect(new Set(idle).size).toBe(1)
   })
 
+  it('forwards wheel deltas in pixel units without jumping or clicking a turn', async () => {
+    render(<MinimapHarness turns={fiveTurns} />)
+    const rail = await screen.findByTestId('chat-minimap')
+    const track = rail.querySelector('.chat-minimap-track') as HTMLElement
+    const scroller = screen.getByTestId('scroller')
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 400 })
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 2000 })
+    const anchors = screen.getAllByTestId('anchor')
+    const place = () => {
+      anchors.forEach((anchor, index) => {
+        anchor.getBoundingClientRect = () => rect(index * 300 - scroller.scrollTop, 100)
+      })
+    }
+    place()
+    scroller.getBoundingClientRect = () => rect(0, 400)
+    // Start with the third round highlighted by a real transcript scroll.
+    scroller.scrollTop = 620
+    fireEvent.scroll(scroller)
+    const bars = within(rail).getAllByTestId('chat-minimap-turn')
+    await waitFor(() => expect(bars[2]).toHaveAttribute('aria-current', 'true'))
+    // One line of wheel movement is ~16px, not 1px and not a turn click.
+    fireEvent.wheel(track, { deltaY: -1, deltaMode: 1 })
+    expect(scroller.scrollTop).toBe(604)
+    // A page delta is one viewport, clamped to the scrollable range.
+    fireEvent.wheel(track, { deltaY: 1, deltaMode: 2 })
+    expect(scroller.scrollTop).toBe(1004)
+    // The wheel moved the transcript but never selected the oldest round or
+    // clicked the bar under the pointer.
+    expect(bars[2]).toHaveAttribute('aria-current', 'true')
+    expect(bars[0]).not.toHaveAttribute('aria-current', 'true')
+    expect(scroller.scrollTop).toBeGreaterThan(0)
+  })
+
+  it('still jumps to the clicked round after wheel support is added', async () => {
+    render(<MinimapHarness turns={fiveTurns} />)
+    const rail = await screen.findByTestId('chat-minimap')
+    const scroller = screen.getByTestId('scroller')
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 400 })
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 2000 })
+    const anchors = screen.getAllByTestId('anchor')
+    const place = () => {
+      anchors.forEach((anchor, index) => {
+        anchor.getBoundingClientRect = () => rect(index * 300 - scroller.scrollTop, 100)
+      })
+    }
+    place()
+    scroller.getBoundingClientRect = () => rect(0, 400)
+    const bars = within(rail).getAllByTestId('chat-minimap-turn')
+    fireEvent.click(bars[3])
+    expect(bars[3]).toHaveAttribute('aria-current', 'true')
+    // Round 4 starts at 900px; the jump leaves the 18px breathing room.
+    expect(scroller.scrollTop).toBe(882)
+  })
+
   it('follows the transcript scroll and lands on the last round at the bottom', async () => {
     render(<MinimapHarness turns={fiveTurns} />)
     const rail = await screen.findByTestId('chat-minimap')

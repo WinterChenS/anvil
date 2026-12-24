@@ -6,6 +6,7 @@ import {
   type Dispatch,
   type SetStateAction,
 } from 'react'
+import { sanitizeComposerText } from './composerText'
 
 /** A file/dir/skill reference attached to the composer draft. */
 export type Attachment = {
@@ -53,7 +54,7 @@ export function loadDraftMap(): DraftMap {
           )
         : []
       out[key] = {
-        text: typeof entry.text === 'string' ? entry.text : '',
+        text: typeof entry.text === 'string' ? sanitizeComposerText(entry.text) : '',
         attachments,
       }
     }
@@ -150,7 +151,7 @@ export function useComposerDrafts({
   }, [flush])
 
   const activeDraft = drafts[draftKey]
-  const text = activeDraft?.text ?? fallbackText
+  const text = sanitizeComposerText(activeDraft?.text ?? fallbackText)
   const attachments = activeDraft?.attachments ?? fallbackAttachments
 
   const setText = useCallback(
@@ -160,10 +161,11 @@ export function useComposerDrafts({
           text: fallbackText,
           attachments: fallbackAttachments,
         }
-        const next =
+        const next = sanitizeComposerText(
           typeof value === 'function'
             ? (value as (current: string) => string)(current.text)
-            : value
+            : value,
+        )
         return { ...previous, [draftKey]: { ...current, text: next } }
       })
     },

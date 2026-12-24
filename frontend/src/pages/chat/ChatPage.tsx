@@ -94,6 +94,7 @@ import {
   isNearBottom,
   isOurScroll,
   restoreAnchor,
+  scrollIntent,
   tailHeightFor,
   topOffsetFor,
   userPinKey,
@@ -101,6 +102,7 @@ import {
 } from './threadScroll'
 import { ExtensionUiCard } from './ExtensionUiCard'
 import { useAutoGrow } from './useAutoGrow'
+import { sanitizeComposerEdit, sanitizeComposerText } from './composerText'
 import { EMPTY_ATTACHMENTS, useComposerDrafts, type Attachment } from './useComposerDrafts'
 import ChatHistoryPanel from './ChatHistoryPanel'
 import { imageSrc } from '../../chat/image'
@@ -336,6 +338,8 @@ function partsByRun(events: SessionEvent[], shown: Set<string> = new Set()): Rec
  * the answer lands, and it is why a second reasoning burst after a tool call
  * shows up as its own block instead of being folded into the first one.
  */
+const EMPTY_SESSION_EVENTS: SessionEvent[] = []
+
 function useRunDetail(
   sessionId: string | undefined,
   running: boolean,
@@ -347,26 +351,40 @@ function useRunDetail(
   /** How each run's last assistant message ended: `stop`, `length`, `error`… */
   stopReasons: Record<string, string>
 } {
-  const [ledger, setLedger] = useState<SessionEvent[]>([])
+  // The ledger is owned by one session at a time. Keeping the old session's
+  // rows visible while the next read is in flight briefly inserted activity
+  // rows under unrelated messages, changing the column height and pushing the
+  // reader somewhere else. Only a ledger tagged with the current id counts.
+  const [ledgerState, setLedgerState] = useState<{
+    sessionId: string | undefined
+    events: SessionEvent[]
+  }>(() => ({ sessionId: undefined, events: EMPTY_SESSION_EVENTS }))
   useEffect(() => {
     // Read the ledger even while a turn is running. Skipping it meant that
     // coming back to a session mid-turn showed only the turn in flight: the
     // earlier answers lost the reasoning and tool cards they had while the page
     // was open, because nothing was loaded until the run ended.
     if (!sessionId) {
-      setLedger([])
+      setLedgerState({ sessionId: undefined, events: EMPTY_SESSION_EVENTS })
       return
     }
     let cancelled = false
+    setLedgerState((previous) =>
+      previous.sessionId === sessionId
+        ? previous
+        : { sessionId, events: EMPTY_SESSION_EVENTS },
+    )
     void loadSessionEvents(sessionId, 0)
       .then((events) => {
-        if (!cancelled) setLedger(events)
+        if (!cancelled) setLedgerState({ sessionId, events })
       })
       .catch(() => undefined)
     return () => {
       cancelled = true
     }
   }, [sessionId, running])
+  const ledger =
+    ledgerState.sessionId === sessionId ? ledgerState.events : EMPTY_SESSION_EVENTS
 
   const stored = useMemo(() => partsByRun(ledger), [ledger])
   // What the turns above have already shown. The run in flight is left out on
@@ -1471,11 +1489,50 @@ export default function ChatPage() {
   const threadRef = useRef<HTMLDivElement>(null)
   const tailRef = useRef<HTMLDivElement>(null)
   const placementObserverRef = useRef<ResizeObserver | null>(null)
+  const placementStopRef = useRef<(() => void) | null>(null)
   const followRef = useRef(true)
   const expectedScrollRef = useRef<number | null>(null)
   const skipFollowRef = useRef(false)
   const lastUserIdRef = useRef<string | null>(null)
   const ignoreScrollUntilRef = useRef(0)
+  // The row the reader is on while they are away from the tail. It is kept up
+  // to date on every scroll and put back after async content or width changes
+  // so loading a ledger or expanding an image cannot move what they are reading.
+  const readingAnchorRef = useRef<ScrollAnchor | null>(null)
+  const lastScrollTopRef = useRef(0)
+  // Timestamp of a reader gesture whose scroll event has not arrived yet, so
+  // layout restoration does not fight the gesture's own scrolling.
+  const lastReaderGestureRef = useRef(0)
+  const scrollbarDragRef = useRef(false)
+  const stopPlacement = useCallback(() => {
+    placementStopRef.current?.()
+    placementStopRef.current = null
+    placementObserverRef.current?.disconnect()
+    placementObserverRef.current = null
+  }, [])
+  /** Write our own scroll position and remember it as the write we expect. */
+  const writeOwnScroll = useCallback((node: HTMLElement, value: number) => {
+    expectedScrollRef.current = value
+    lastScrollTopRef.current = value
+    node.scrollTop = value
+  }, [])
+  const restoreReadingAnchor = useCallback((node: HTMLElement) => {
+    if (followRef.current) return
+    const gesturePending =
+      lastReaderGestureRef.current > 0 &&
+      Date.now() - lastReaderGestureRef.current < 80
+    if (!gesturePending) {
+      const anchor = readingAnchorRef.current
+      if (anchor) {
+        const before = node.scrollTop
+        if (restoreAnchor(node, anchor) && Math.abs(node.scrollTop - before) > 0.5) {
+          expectedScrollRef.current = node.scrollTop
+          lastScrollTopRef.current = node.scrollTop
+        }
+      }
+    }
+    readingAnchorRef.current = captureAnchor(node)
+  }, [])
   // While a sent message is rising into place the follow effect leaves the
   // scroller alone: a token arriving mid-animation would otherwise snap it to
   // the destination and turn the lift back into a jump.
@@ -1491,7 +1548,9 @@ export default function ChatPage() {
    */
   const railAnchorRef = useRef<ScrollAnchor | null>(null)
   const setRailOpen = useCallback((next: boolean | ((open: boolean) => boolean)) => {
-    railAnchorRef.current = captureAnchor(threadRef.current)
+    const anchor = captureAnchor(threadRef.current)
+    railAnchorRef.current = anchor
+    if (!followRef.current) readingAnchorRef.current = anchor
     setRailOpenState(next)
   }, [])
 
@@ -2026,14 +2085,14 @@ export default function ChatPage() {
     // A fresh selection — including selecting the already-open conversation
     // from the history list — lands on the newest message again.
     placedIdRef.current = null
-    placementObserverRef.current?.disconnect()
-    placementObserverRef.current = null
-  }, [currentId, live.epoch])
+    stopPlacement()
+  }, [currentId, live.epoch, stopPlacement])
 
   useLayoutEffect(() => {
     const node = threadRef.current
     if (!node || sample || !currentId) return
     if (placedIdRef.current === currentId) return
+    stopPlacement()
     placedIdRef.current = currentId
     liftToken.current += 1
     liftUntilRef.current = 0
@@ -2046,36 +2105,46 @@ export default function ChatPage() {
     // remembered reading position used to win here, which left recent history
     // users above the answer they opened the row to read.
     followRef.current = true
+    readingAnchorRef.current = null
+    lastReaderGestureRef.current = 0
+    scrollbarDragRef.current = false
     const bottom = bottomOffset(node)
-    expectedScrollRef.current = bottom
-    node.scrollTop = bottom
+    writeOwnScroll(node, bottom)
     setScrollAway(false)
     // Images, code blocks and fonts can still grow the column after this
     // frame, and a fresh history detail can arrive after a cached preview. Pin
-    // to the real tail on every layout change until the reader scrolls away or
-    // opens another conversation.
+    // to the real tail on every layout change until the reader scrolls away,
+    // touches the thread or opens another conversation.
+    let stopped = false
+    let observer: ResizeObserver | null = null
+    let frame = 0
+    let timer = 0
     const settle = () => {
-      if (placedIdRef.current !== currentId || !followRef.current) return
+      if (stopped || placedIdRef.current !== currentId || !followRef.current) return
       if (Date.now() < liftUntilRef.current) return
       const again = threadRef.current
       if (!again) return
       const next = bottomOffset(again)
       if (Math.abs(again.scrollTop - next) <= 1) return
-      expectedScrollRef.current = next
-      again.scrollTop = next
+      writeOwnScroll(again, next)
     }
-    const frame = requestAnimationFrame(settle)
-    const timer = window.setTimeout(settle, 180)
-    placementObserverRef.current?.disconnect()
+    const stop = () => {
+      if (stopped) return
+      stopped = true
+      if (frame) cancelAnimationFrame(frame)
+      if (timer) window.clearTimeout(timer)
+      observer?.disconnect()
+      if (placementObserverRef.current === observer) placementObserverRef.current = null
+      if (placementStopRef.current === stop) placementStopRef.current = null
+    }
+    frame = requestAnimationFrame(settle)
+    timer = window.setTimeout(settle, 180)
     if (typeof ResizeObserver === 'function') {
-      const observer = new ResizeObserver(settle)
+      observer = new ResizeObserver(settle)
       observer.observe(node.querySelector<HTMLElement>('.chat-thread-inner') ?? node)
       placementObserverRef.current = observer
     }
-    // The frame/timer ids are local: a later render cannot cancel them, but
-    // their guards make them no-ops after a switch or a reader scroll.
-    void frame
-    void timer
+    placementStopRef.current = stop
   })
 
   // The rail changes the transcript's width in one frame; put the row the
@@ -2089,21 +2158,32 @@ export default function ChatPage() {
     const node = threadRef.current
     if (!node || !restoreAnchor(node, anchor)) return
     expectedScrollRef.current = node.scrollTop
+    lastScrollTopRef.current = node.scrollTop
+    readingAnchorRef.current = captureAnchor(node)
     requestAnimationFrame(() => {
       const again = threadRef.current
       if (!again) return
-      if (restoreAnchor(again, anchor)) expectedScrollRef.current = again.scrollTop
+      if (restoreAnchor(again, anchor)) {
+        expectedScrollRef.current = again.scrollTop
+        lastScrollTopRef.current = again.scrollTop
+        readingAnchorRef.current = captureAnchor(again)
+      }
     })
   }, [railOpen, sample])
 
-  // A new turn re-arms the follow, even if the last one ended while the reader
-  // was reading an earlier message.
+  // A new turn re-arms follow only when the reader was already at the tail.
+  // Starting a background/queued run while they are reading old history must
+  // not drag them back to the bottom.
   useEffect(() => {
-    if (live.running) {
+    if (!live.running) return
+    const node = threadRef.current
+    if (node && isNearBottom(node)) {
       followRef.current = true
-      ignoreScrollUntilRef.current = Date.now() + 500
+      readingAnchorRef.current = null
+      stopPlacement()
     }
-  }, [live.running])
+    ignoreScrollUntilRef.current = Date.now() + 500
+  }, [live.running, stopPlacement])
 
   // Sending puts the message just written at the top of the column. The answer
   // grows into the space below it, and the follow effect then keeps the tail in
@@ -2119,6 +2199,8 @@ export default function ChatPage() {
     const last = bubbles[bubbles.length - 1]
     if (!last) return
     followRef.current = true
+    readingAnchorRef.current = null
+    stopPlacement()
     skipFollowRef.current = true
     // The scroll event from our own placement can arrive after the next turn
     // has already re-armed the follow. Ignore reader-intent events briefly.
@@ -2137,7 +2219,7 @@ export default function ChatPage() {
       typeof window.matchMedia === 'function' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches
     if (reduced || typeof window.requestAnimationFrame !== 'function') {
-      node.scrollTop = target
+      writeOwnScroll(node, target)
     } else {
       const from = node.scrollTop
       const started = performance.now()
@@ -2156,6 +2238,7 @@ export default function ChatPage() {
         const eased = 1 - Math.pow(1 - progress, 3)
         const value = from + (next - from) * eased
         expectedScrollRef.current = value
+        lastScrollTopRef.current = value
         thread.scrollTop = value
         if (progress < 1) window.requestAnimationFrame(step)
       }
@@ -2171,10 +2254,9 @@ export default function ChatPage() {
   useEffect(
     () => () => {
       if (freshTimer.current) window.clearTimeout(freshTimer.current)
-      placementObserverRef.current?.disconnect()
-      placementObserverRef.current = null
+      stopPlacement()
     },
-    [],
+    [stopPlacement],
   )
 
   // No dependency list on purpose: a delta, a tool card or a rail update can
@@ -2190,8 +2272,7 @@ export default function ChatPage() {
     if (!node) return
     const bottom = bottomOffset(node)
     if (Math.abs(node.scrollTop - bottom) <= 2) return
-    expectedScrollRef.current = bottom
-    node.scrollTop = bottom
+    writeOwnScroll(node, bottom)
   })
 
   // A turn ending swaps the streaming timeline for the stored message. When
@@ -2215,15 +2296,16 @@ export default function ChatPage() {
     // Same reason as focus: a reader holding a selection in the turn loses the
     // words they had marked, because the box scrolls under them.
     if (selectionInActivity(node)) return
+    stopPlacement()
+    readingAnchorRef.current = null
     const bottom = bottomOffset(node)
-    expectedScrollRef.current = bottom
-    node.scrollTop = bottom
+    writeOwnScroll(node, bottom)
     // The final message and its images can lay out one frame later.
     requestAnimationFrame(() => {
       const again = threadRef.current
-      if (again && followRef.current) again.scrollTop = bottomOffset(again)
+      if (again && followRef.current) writeOwnScroll(again, bottomOffset(again))
     })
-  }, [live.running, sample])
+  }, [live.running, sample, writeOwnScroll, stopPlacement])
 
   // Compaction rewrites the transcript above the reader. The divider that says
   // so lands at the very end, after the answer that was already on screen — the
@@ -2235,7 +2317,11 @@ export default function ChatPage() {
     if (sample || !compactSettled) return
     const node = threadRef.current
     if (!node) return
-    followRef.current = true
+    // The reader scrolled up to history while compaction ran: do not yank them
+    // to the end merely because the divider arrived.
+    if (!followRef.current) return
+    stopPlacement()
+    readingAnchorRef.current = null
     // Bring the divider itself into view rather than computing an offset: the
     // column above it is full of tool cards and images that settle over the
     // next few frames, and any offset measured before they do leaves the note
@@ -2253,40 +2339,165 @@ export default function ChatPage() {
       cancelAnimationFrame(frame)
       window.clearTimeout(timer)
     }
-  }, [compactSettled, lastVisibleId, sample])
+  }, [compactSettled, lastVisibleId, sample, stopPlacement])
 
-  const onThreadScroll = () => {
+  // While the reader is away from the tail, content that lays out after the
+  // commit (ledger events, parts, a collapsed group, an image) must not move
+  // the row under their eye. The previous commit captured that row; restore it
+  // after this commit, then remember the new geometry. Nothing here runs while
+  // following or during a pending wheel/touch gesture.
+  useLayoutEffect(() => {
+    if (sample) return
     const node = threadRef.current
     if (!node) return
-    const nearBottom = isNearBottom(node)
-    setScrollAway(!nearBottom)
-    if (isOurScroll(node, expectedScrollRef.current)) {
-      expectedScrollRef.current = null
+    if (followRef.current) {
+      readingAnchorRef.current = null
       return
     }
-    // A wheel or touch already set reader intent; a delayed scroll event during
-    // the send lift must not overwrite it. Outside that window any real scroll
-    // (including keyboard scrolling) decides whether the tail is followed.
-    if (live.running && Date.now() < ignoreScrollUntilRef.current) return
-    followRef.current = nearBottom
+    restoreReadingAnchor(node)
+  })
+
+  // Same protection for layout that changes without a React render: a late
+  // image/code block loading, a font settling, or the rail widening the column.
+  useEffect(() => {
+    if (sample || !currentId) return
+    const node = threadRef.current
+    if (!node || typeof ResizeObserver === 'undefined') return
+    const check = () => {
+      const thread = threadRef.current
+      if (!thread || followRef.current) return
+      restoreReadingAnchor(thread)
+    }
+    const observer = new ResizeObserver(check)
+    observer.observe(node)
+    const inner = node.querySelector<HTMLElement>('.chat-thread-inner')
+    if (inner) observer.observe(inner)
+    return () => observer.disconnect()
+  }, [sample, currentId, live.status, restoreReadingAnchor])
+
+  // A pointer released outside the transcript still ends a scrollbar drag.
+  useEffect(() => {
+    const endDrag = () => {
+      scrollbarDragRef.current = false
+    }
+    window.addEventListener('pointerup', endDrag)
+    window.addEventListener('pointercancel', endDrag)
+    return () => {
+      window.removeEventListener('pointerup', endDrag)
+      window.removeEventListener('pointercancel', endDrag)
+    }
+  }, [])
+
+  const onThreadScroll = (event: React.UIEvent<HTMLDivElement>) => {
+    const node = threadRef.current ?? event.currentTarget
+    if (!node) return
+    const top = node.scrollTop
+    const previousTop = lastScrollTopRef.current
+    lastScrollTopRef.current = top
+    const nearBottom = isNearBottom(node)
+    setScrollAway(!nearBottom)
+    const now = Date.now()
+    const readerGesture =
+      lastReaderGestureRef.current > 0 &&
+      now - lastReaderGestureRef.current < 1200
+    // The gesture's scroll has now arrived, so layout restoration can resume
+    // from this new position instead of treating the wheel as still pending.
+    lastReaderGestureRef.current = 0
+    const ours = isOurScroll(node, expectedScrollRef.current)
+    const intent = scrollIntent({
+      ours,
+      previousTop,
+      top,
+      nearBottom,
+      follow: followRef.current,
+      duringLift: now < liftUntilRef.current,
+      duringIgnore: now < ignoreScrollUntilRef.current,
+      readerGesture,
+      scrollbarDrag: scrollbarDragRef.current,
+    })
+    if (intent.ours) {
+      expectedScrollRef.current = null
+      if (!followRef.current) readingAnchorRef.current = captureAnchor(node)
+      return
+    }
+    // A stale expected write must not classify a later reader scroll as ours.
+    expectedScrollRef.current = null
+    if (intent.nextFollow === null) return
+    if (!intent.nextFollow) {
+      followRef.current = false
+      stopPlacement()
+      readingAnchorRef.current = captureAnchor(node)
+      return
+    }
+    followRef.current = true
+    readingAnchorRef.current = null
   }
 
-  // A wheel up is intent even before the scroll event arrives; on a trackpad
-  // the scroll event can lag a whole frame behind the first delta.
+  // A wheel or touch is intent even before the scroll event arrives; on a
+  // trackpad the scroll event can lag a whole frame behind the first delta.
+  // Any reader gesture also stops the initial placement observer from pinning
+  // the tail after they have taken over scrolling.
   const onThreadWheel = (event: React.WheelEvent<HTMLDivElement>) => {
-    if (event.deltaY < 0) followRef.current = false
-    else if (isNearBottom(event.currentTarget)) followRef.current = true
+    const node = event.currentTarget
+    lastReaderGestureRef.current = Date.now()
+    stopPlacement()
+    if (event.deltaY < 0) {
+      followRef.current = false
+      readingAnchorRef.current = captureAnchor(node)
+    } else if (event.deltaY > 0 && isNearBottom(node)) {
+      followRef.current = true
+      readingAnchorRef.current = null
+    } else if (!followRef.current) {
+      readingAnchorRef.current = captureAnchor(node)
+    }
   }
   const touchAt = useRef<number | null>(null)
   const onThreadTouchStart = (event: React.TouchEvent<HTMLDivElement>) => {
     touchAt.current = event.touches[0]?.clientY ?? null
+    lastReaderGestureRef.current = Date.now()
+    stopPlacement()
   }
   const onThreadTouchMove = (event: React.TouchEvent<HTMLDivElement>) => {
     const next = event.touches[0]?.clientY
     if (next === undefined || touchAt.current === null) return
-    if (next > touchAt.current) followRef.current = false
-    else if (isNearBottom(event.currentTarget)) followRef.current = true
+    lastReaderGestureRef.current = Date.now()
+    if (next > touchAt.current) {
+      followRef.current = false
+      readingAnchorRef.current = captureAnchor(event.currentTarget)
+    } else if (isNearBottom(event.currentTarget)) {
+      followRef.current = true
+      readingAnchorRef.current = null
+    }
     touchAt.current = next
+  }
+  const onThreadPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    stopPlacement()
+    if (event.target === event.currentTarget) {
+      // The empty strip of the scroller is its scrollbar/empty area: dragging
+      // it is reader control, not a placement settle.
+      scrollbarDragRef.current = true
+      lastReaderGestureRef.current = Date.now()
+    }
+  }
+  const endThreadPointer = () => {
+    scrollbarDragRef.current = false
+  }
+  const onThreadKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const target = event.target as HTMLElement | null
+    if (target?.closest?.('input, textarea, select, [contenteditable="true"]')) return
+    const key = event.key
+    if (key === 'ArrowUp' || key === 'PageUp' || key === 'Home') {
+      const node = event.currentTarget
+      lastReaderGestureRef.current = Date.now()
+      followRef.current = false
+      readingAnchorRef.current = captureAnchor(node)
+      stopPlacement()
+      return
+    }
+    if (key === 'ArrowDown' || key === 'PageDown' || key === 'End') {
+      lastReaderGestureRef.current = Date.now()
+      stopPlacement()
+    }
   }
 
   // A growing composer takes room away from the transcript. A reader who is
@@ -2300,21 +2511,22 @@ export default function ChatPage() {
     const step = () => {
       const node = threadRef.current
       if (!node || !followRef.current) return
-      node.scrollTop = bottomOffset(node)
+      writeOwnScroll(node, bottomOffset(node))
       if (performance.now() < until) requestAnimationFrame(step)
     }
     requestAnimationFrame(step)
-  }, [sample])
+  }, [sample, writeOwnScroll])
 
   /** Return to the live tail and resume following it. */
   const jumpToBottom = useCallback(() => {
     const node = threadRef.current
     if (!node) return
+    stopPlacement()
     followRef.current = true
-    expectedScrollRef.current = bottomOffset(node)
-    node.scrollTop = bottomOffset(node)
+    readingAnchorRef.current = null
+    writeOwnScroll(node, bottomOffset(node))
     setScrollAway(false)
-  }, [])
+  }, [stopPlacement, writeOwnScroll])
   // The runtime the next turn will run on. pi delegates only through its
   // `subagent` extension, so this is also the condition for the install notice.
   const activeRuntime = liveSession?.runtimeId ?? live.model?.runtimeId ?? ''
@@ -2965,6 +3177,10 @@ export default function ChatPage() {
             onWheel={onThreadWheel}
             onTouchStart={onThreadTouchStart}
             onTouchMove={onThreadTouchMove}
+            onPointerDown={onThreadPointerDown}
+            onPointerUp={endThreadPointer}
+            onPointerCancel={endThreadPointer}
+            onKeyDown={onThreadKeyDown}
           >
             {sample ? (
               <div className="chat-thread-inner" data-testid="chat-message-list" aria-label={sampleChat.title}>
@@ -4748,10 +4964,11 @@ function Composer({
 
   const submit = (event?: FormEvent) => {
     event?.preventDefault()
+    const draft = sanitizeComposerText(text)
     // A leading `/` is a command, not a prompt. Commands are intercepted before
     // the turn path so `/compact` triggers the runtime's real compaction (and
     // shows its status card) instead of asking the model to interpret the word.
-    const slash = /^\/([a-zA-Z][\w-]*)(?:\s+([\s\S]*))?$/.exec(text.trim())
+    const slash = /^\/([a-zA-Z][\w-]*)(?:\s+([\s\S]*))?$/.exec(draft.trim())
     if (slash && SLASH_COMMANDS.some((command) => command.name === slash[1].toLowerCase())) {
       if (sample) {
         onNotice(t('chat.notice.send'))
@@ -4783,7 +5000,7 @@ function Composer({
       onNotice(t('chat.notice.send'))
       return
     }
-    if (!live || !text.trim()) return
+    if (!live || !draft.trim()) return
     // A turn that is still streaming, or a context compaction that is still
     // running, does not refuse the message: it goes to the queue above the
     // field, where the reader can send it into the live run, edit it, or
@@ -4791,9 +5008,9 @@ function Composer({
     // compaction finishes, so the message is not lost or thrown at a context
     // that is being rewritten.
     if (live.running || live.compacting) {
-      live.onQueue(text, refs(text))
+      live.onQueue(draft, refs(draft))
     } else {
-      live.onSend(text, refs(text))
+      live.onSend(draft, refs(draft))
     }
     setText('')
     // The chips were the turn's context, and that turn has been handed to the
@@ -5372,10 +5589,44 @@ function Composer({
             onPaste={(event) => {
               // React's clipboard event carries the same clipboardData.
               void pasteImages(event.nativeEvent)
+              if (!enabled) return
+              const clipboard = event.clipboardData
+              if (!clipboard) return
+              // A picture paste is owned by pasteImages (which prevented the
+              // default already); text pasting containing a control character
+              // is cleaned here so it never reaches state or the DOM.
+              const items = Array.from(clipboard.items ?? [])
+              if (items.some((item) => item.kind === 'file')) return
+              const raw = clipboard.getData('text/plain')
+              const clean = sanitizeComposerText(raw)
+              if (!raw || clean === raw) return
+              event.preventDefault()
+              const field = event.currentTarget
+              const start = field.selectionStart ?? text.length
+              const end = field.selectionEnd ?? start
+              const next = `${text.slice(0, start)}${clean}${text.slice(end)}`
+              setText(next)
+              const caret = start + clean.length
+              caretTarget.current = caret
+              selectionRef.current = { start: caret, end: caret }
+              if (sample) {
+                setMentionOpen(next.endsWith('@'))
+              } else {
+                refreshMentions(
+                  next,
+                  slashQuery(next) !== null ? 'slash' : mentionMode === 'skill' ? 'skill' : 'all',
+                )
+              }
             }}
             onChange={(event) => {
               if (!enabled) return
-              const value = event.target.value
+              const raw = event.target.value
+              const edit = sanitizeComposerEdit(
+                raw,
+                event.target.selectionStart,
+                event.target.selectionEnd,
+              )
+              const value = edit.value
               if (!sample) {
                 // A chip must not be renameable: an edit that lands inside
                 // `@name` would silently point the turn at another skill. Put
@@ -5386,6 +5637,14 @@ function Composer({
                   event.target.setSelectionRange(blocked, blocked)
                   return
                 }
+              }
+              if (edit.changed) {
+                // A cleaned control character shifts the caret left by as many
+                // characters as were removed before it. Restore it through the
+                // existing caret target only for cleaned edits; ordinary typing
+                // keeps its native selection without an extra focus call.
+                caretTarget.current = edit.start
+                selectionRef.current = { start: edit.start, end: edit.end }
               }
               setText(value)
               if (sample) {

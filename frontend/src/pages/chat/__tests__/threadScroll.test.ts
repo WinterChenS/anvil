@@ -8,6 +8,7 @@ import {
   isNearBottom,
   isOurScroll,
   restoreAnchor,
+  scrollIntent,
   tailHeightFor,
   topOffsetFor,
 } from '../threadScroll'
@@ -161,5 +162,79 @@ describe('the send-lift key', () => {
         { role: 'user', text: 'new question' },
       ]),
     ).not.toBe(settled)
+  })
+})
+
+describe('reader scroll intent', () => {
+  const base = {
+    ours: false,
+    previousTop: 900,
+    top: 900,
+    nearBottom: false,
+    follow: true,
+    duringLift: false,
+    duringIgnore: false,
+    readerGesture: false,
+    scrollbarDrag: false,
+  }
+
+  it('treats our own scroll writes as ours without changing follow', () => {
+    expect(scrollIntent({ ...base, ours: true, previousTop: 900, top: 500 })).toEqual({
+      ours: true,
+      nextFollow: null,
+    })
+  })
+
+  it('never lets an upward scroll be mistaken for the send lift or ignore tail', () => {
+    // Even inside the early/lift window, a scrollTop decrease is the reader
+    // taking the wheel back: settle/follow must not pull them to the bottom.
+    expect(
+      scrollIntent({
+        ...base,
+        previousTop: 900,
+        top: 760,
+        duringLift: true,
+        duringIgnore: true,
+      }),
+    ).toEqual({ ours: false, nextFollow: false })
+    expect(
+      scrollIntent({
+        ...base,
+        previousTop: 900,
+        top: 880,
+        nearBottom: true,
+        duringLift: true,
+      }).nextFollow,
+    ).toBe(false)
+  })
+
+  it('keeps follow through our downward lift tail but honors a reader gesture', () => {
+    expect(
+      scrollIntent({
+        ...base,
+        previousTop: 900,
+        top: 960,
+        duringLift: true,
+      }),
+    ).toEqual({ ours: false, nextFollow: null })
+    // A wheel/touch began the downward move: it is reader-controlled.
+    expect(
+      scrollIntent({
+        ...base,
+        previousTop: 900,
+        top: 960,
+        duringLift: true,
+        readerGesture: true,
+      }),
+    ).toEqual({ ours: false, nextFollow: false })
+  })
+
+  it('uses the near-bottom state for a scrollbar drag and normal scrolling', () => {
+    expect(
+      scrollIntent({ ...base, previousTop: 900, top: 940, scrollbarDrag: true }).nextFollow,
+    ).toBe(false)
+    expect(
+      scrollIntent({ ...base, previousTop: 900, top: 1900, nearBottom: true }).nextFollow,
+    ).toBe(true)
   })
 })

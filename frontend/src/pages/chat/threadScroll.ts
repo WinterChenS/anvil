@@ -135,3 +135,38 @@ export function restoreAnchor(node: HTMLElement | null, anchor: ScrollAnchor | n
   node.scrollTop = Math.max(0, Math.min(bottomOffset(node), next))
   return true
 }
+
+/**
+ * What a scroll event means for tail-following.
+ *
+ * Our own writes (placement, rail restore, follow, lift) match `expected` and
+ * only consume that marker. Any other scroll is the reader's unless it is the
+ * tail of our lift/placement animation (a downward movement during the short
+ * ignore/lift window, with no reader gesture behind it). An upward movement is
+ * always reader intent — even inside that window — so a slow webview cannot
+ * let settle or follow pull the reader back to the bottom after they scrolled
+ * up. `nextFollow === null` means leave the current follow state untouched.
+ */
+export function scrollIntent(input: {
+  ours: boolean
+  previousTop: number
+  top: number
+  nearBottom: boolean
+  follow: boolean
+  duringLift: boolean
+  duringIgnore: boolean
+  readerGesture: boolean
+  scrollbarDrag: boolean
+}): { ours: boolean; nextFollow: boolean | null } {
+  if (input.ours) return { ours: true, nextFollow: null }
+  if (input.top < input.previousTop - 2) return { ours: false, nextFollow: false }
+  if (input.scrollbarDrag) return { ours: false, nextFollow: input.nearBottom }
+  if (
+    input.follow &&
+    (input.duringLift || input.duringIgnore) &&
+    !input.readerGesture
+  ) {
+    return { ours: false, nextFollow: null }
+  }
+  return { ours: false, nextFollow: input.nearBottom }
+}

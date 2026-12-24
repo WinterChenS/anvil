@@ -4,6 +4,8 @@ import {
   chipEditPosition,
   InlineDraft,
   insertSkill,
+  sanitizeComposerEdit,
+  sanitizeComposerText,
   skillAtCaret,
   skillRanges,
   withoutRange,
@@ -89,5 +91,31 @@ describe('composer inline skills', () => {
     // An unknown token stays plain text.
     const { container: plain } = render(<InlineDraft text="用 @unknown 看下" pathOf={pathOf} />)
     expect(plain.querySelector('.chat-inline-skill')).toBeNull()
+  })
+})
+
+describe('composer control character sanitizing', () => {
+  it('removes C0/C1 controls while keeping newline, tab, Chinese and emoji', () => {
+    const raw = '第一行\u001d\u001d\n第二行\t😀\u0000\u0007\u000b\u000c\u007f\u0085\u009f'
+    expect(sanitizeComposerText(raw)).toBe('第一行\n第二行\t😀')
+    // Ordinary prose and combining characters are untouched.
+    expect(sanitizeComposerText('café 中文 👩‍💻')).toBe('café 中文 👩‍💻')
+  })
+
+  it('carries the caret left by the number of removed characters before it', () => {
+    const raw = 'ab\u001d\u001dcd'
+    expect(sanitizeComposerEdit(raw, 4, 4)).toEqual({
+      value: 'abcd',
+      start: 2,
+      end: 2,
+      changed: true,
+    })
+    // A clean edit keeps its exact selection and is not marked changed.
+    expect(sanitizeComposerEdit('abcd', 1, 3)).toEqual({
+      value: 'abcd',
+      start: 1,
+      end: 3,
+      changed: false,
+    })
   })
 })

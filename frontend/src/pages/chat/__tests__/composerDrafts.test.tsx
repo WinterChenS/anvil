@@ -68,6 +68,25 @@ describe('composer draft buckets', () => {
     expect(result.current.attachments).toEqual([chip])
   })
 
+  it('cleans control characters from typed, programmatic and restored drafts', () => {
+    window.localStorage.setItem(
+      DRAFT_STORE_KEY,
+      JSON.stringify({ 's-a': { text: '旧\u001d\u001d草稿\n保留\t和😀', attachments: [] } }),
+    )
+    const { result } = renderHook(
+      ({ draftKey }) => useComposerDrafts({ draftKey, sample: false }),
+      { initialProps: { draftKey: 's-a' } },
+    )
+    expect(result.current.text).toBe('旧草稿\n保留\t和😀')
+
+    act(() => result.current.setText('新\u001d\u001d草稿'))
+    expect(result.current.text).toBe('新草稿')
+    act(() => {
+      result.current.setText((current) => `${current}\u0007`)
+    })
+    expect(result.current.text).toBe('新草稿')
+  })
+
   it('writes once after the debounce instead of on every keystroke', () => {
     vi.useFakeTimers()
     window.localStorage.clear()
@@ -148,6 +167,31 @@ describe('typing stays inside the composer', () => {
     fireEvent.change(composer, { target: { value: '@' } })
     expect(screen.getByRole('listbox')).toBeInTheDocument()
     expect(minimapState.renders).toBe(baseline)
+  })
+
+  it('removes injected U+001D from the field and keeps the caret beside the edit', async () => {
+    window.localStorage.clear()
+    render(
+      <MemoryRouter initialEntries={['/?sample=chat']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+    const composer = await screen.findByTestId('chat-composer') as HTMLTextAreaElement
+    await waitFor(() => expect(composer).not.toBeDisabled())
+    composer.focus()
+    fireEvent.change(composer, {
+      target: { value: 'ab\u001d\u001dcd', selectionStart: 4, selectionEnd: 4 },
+    })
+    expect(composer.value).toBe('abcd')
+    expect(composer.selectionStart).toBe(2)
+    expect(composer.selectionEnd).toBe(2)
+    expect(composer.value).not.toContain('\u001d')
+
+    // Ordinary typing must not pull focus/selection through the sanitize path.
+    fireEvent.change(composer, {
+      target: { value: 'abcd!', selectionStart: 3, selectionEnd: 3 },
+    })
+    expect(composer.value).toBe('abcd!')
   })
 
   it('clicking a blank part of the composer focuses the field, not the page', async () => {
