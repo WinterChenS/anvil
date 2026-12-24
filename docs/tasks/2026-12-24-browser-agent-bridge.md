@@ -9,6 +9,7 @@
 | 01 | [BROWSER-AGENT-01] | 浏览器面板 Agent 操作第一阶段（P0 全部 + P1/P2 接口预留） | REVIEW | 代码、Rust 单测、夹具/冒烟脚本、设计文档已完成；隔离实例真机验收待协调者执行 |
 | 02 | [BROWSER-02] | 浏览器面板 Agent 能力 P1（弹窗、文件上传/下载、cookies/storage 授权、多 tab/window.open、登录+滑块验收夹具） | REVIEW | 代码、Rust 单测/JS 语法检查、夹具与验收脚本、设计文档已完成；隔离实例真机验收待协调者执行 |
 | 03 | [BROWSER-03] | 浏览器面板 Agent 能力 P2（handOff、审计/策略、隔离 profile、可信/headed 输入）及收尾文档/测试 | REVIEW | 代码、Rust 单测、JS/脚本语法检查、无真实桌面失败语义测试、设计与任务文档已完成；真机桌面（含 macOS Accessibility 可信输入）验收待协调者执行 |
+| 04 | [BROWSER-04] | 修复页面 runtime `handle()` 内 `var setValue` 遮蔽外层 `setValue` helper 导致 `fill` 抛 `setValue is not a function` | REVIEW | 变量改名 `storedValue` + Node 最小 DOM stub 回归脚本 + Rust 静态单测；`node --check`、回归脚本与 `cargo test --locked -p anvil --offline -- browser:: bridge::` 通过；隔离实例真机复验待协调者重跑 |
 
 ## 实现范围
 
@@ -100,6 +101,18 @@
 - `cargo check --locked -p anvil --offline`：exit 0（仅有原有/非阻塞 warning；本任务未引入新 Cargo 依赖，Cargo.lock 未变）。
 - Windows trusted 输入模块用 `windows-sys 0.61`（新增 feature `Win32_UI_Input_KeyboardAndMouse`，已有 `Win32_UI_WindowsAndMessaging`）在 `x86_64-pc-windows-msvc` target 下以临时最小 crate 单独 `cargo check` 通过；整仓 Windows 交叉编译未执行（本机缺 Windows SDK/`assert.h` 导致依赖 ring C 构建失败），Windows 真机验收待协调者。
 - 未执行：真实隔离 Anvil 实例上的 smoke / login-acceptance；真实桌面 trusted 指尖/键盘输入（macOS 需 Accessibility 权限，Windows SendInput 需 Windows 真机）；Linux 编译/运行路径仅按 cfg stub 审查。未使用 mock 或静态 UI 冒充真机验收。
+
+## [BROWSER-04] 修复记录与实际测试结果
+
+- 根因：`src-tauri/src/browser_runtime.js` 的 `handle()` storage `set` 分支声明 `var setValue;`，`var` 函数作用域提升覆盖外层 `function setValue(el, value)`，导致同一 `handle()` 内 `fill` 调用 `setValue(field.el, text)` 时 `setValue` 为 `undefined`。
+- 修复：storage `set` 分支局部变量精确改名 `storedValue`（保留外部 `setValue` helper 语义不变）；扫描 runtime 全部函数作用域，确认无其它内部 `var` 遮蔽外层 helper/顶层绑定（唯一命中即 `var setValue`）。
+- 回归测试：新增 `scripts/browser-runtime-check.mjs`，在轻量 fake DOM（`document`/`window`/`Element`/`HTMLInputElement` 等）中用 Node `vm` 执行注入占位符后的 runtime，调用 `window.__anvilBrowser.run(...)` 实际走通 `fill`（值写入、input/change 事件、focus、回复 `ok:true`）与 `storage set/get`（`storedValue` 序列化/读取正确）；同时在 `src-tauri/src/browser.rs` 增加 `browser_runtime_fill_does_not_shadow_set_value_helper` 静态单测，断言存在 `function setValue(el, value)`、无 `var setValue`、`fill` 调用 `setValue(field.el, text)` 且 storage `set` 使用 `storedValue`。
+- 实际命令与结果：
+  - `node --check src-tauri/src/browser_runtime.js`：exit 0（Node v22.19.0，位于 `~/.nvm/versions/node/v22.19.0/bin/node`）。
+  - `node --check scripts/browser-runtime-check.mjs && node --check scripts/browser-agent-smoke.mjs && node --check scripts/browser-agent-login-acceptance.mjs`：exit 0。
+  - `node scripts/browser-runtime-check.mjs`：exit 0，输出 `{"ok":true,...}`，`fill` 回复 `ok:true`、target `input: Email`、value `filled by runtime check`、events `["input","change"]`，storage `set/get` 通过。
+  - `cargo test --locked -p anvil --offline -- browser:: bridge::`（`CARGO_TARGET_DIR=/Volumes/work/anvil-target`，临时软链主仓库只读 `frontend/dist`/`vendor` 后已清理）：exit 0；49 passed / 0 failed（含新增静态单测）。
+- 未执行：未启动桌面 App/未操作真实用户 Anvil；隔离实例 `scripts/browser-agent-login-acceptance.mjs` 真机复验待协调者重跑。
 
 ## 真实端到端验收（待协调者，隔离实例）
 

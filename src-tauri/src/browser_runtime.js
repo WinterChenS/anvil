@@ -2596,13 +2596,13 @@
           if (params.key == null || String(params.key) === '') fail('param_error', 'storage set requires a non-empty key');
           if (params.value === undefined) fail('param_error', 'storage set requires value');
           var setKey = String(params.key);
-          var setValue;
-          if (typeof params.value === 'string') setValue = params.value;
-          else if (params.value === null) setValue = '';
-          else if (typeof params.value === 'object') setValue = JSON.stringify(params.value);
-          else setValue = String(params.value);
-          store.setItem(setKey, setValue);
-          return { area: storageArea, action: 'set', key: setKey, stored: true, length: setValue.length };
+          var storedValue;
+          if (typeof params.value === 'string') storedValue = params.value;
+          else if (params.value === null) storedValue = '';
+          else if (typeof params.value === 'object') storedValue = JSON.stringify(params.value);
+          else storedValue = String(params.value);
+          store.setItem(setKey, storedValue);
+          return { area: storageArea, action: 'set', key: setKey, stored: true, length: storedValue.length };
         }
         if (storageAction === 'remove') {
           if (params.key == null || String(params.key) === '') fail('param_error', 'storage remove requires a non-empty key');

@@ -7163,6 +7163,21 @@ mod placement_tests {
     }
 
     #[test]
+    fn browser_runtime_fill_does_not_shadow_set_value_helper() {
+        let script = page_runtime("t1", "secret-token", 57121);
+        // The outer fill helper must stay callable; a local `var setValue` in
+        // handle() hoists over it and breaks every fill with
+        // "setValue is not a function" (BROWSER-04).
+        assert!(script.contains("function setValue(el, value)"));
+        assert!(!script.contains("var setValue"));
+        assert!(script.contains("setValue(field.el, text)"));
+        assert!(script.contains("var storedValue;"));
+        assert!(script.contains("store.setItem(setKey, storedValue)"));
+        // scripts/browser-runtime-check.mjs executes the real fill/storage
+        // paths in a minimal Node DOM stub for regression coverage.
+    }
+
+    #[test]
     fn switch_tab_alias_resolves_id_title_url_and_index() {
         let browser = Browser::new();
         let make_tab = |id: &str, url: &str, title: &str| Tab {
