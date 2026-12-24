@@ -115,6 +115,11 @@ fn config_text(request: &HttpRequest, body_file: Option<&str>) -> String {
         // A connector that points at http:// where https:// was meant should
         // follow the redirect rather than fail with a confusing empty body.
         "location".to_string(),
+        // SMTP/IMAP servers such as QQ reject curl's default two-step
+        // AUTH PLAIN (`AUTH PLAIN` then challenge/response with `Login
+        // denied`). An initial response (`AUTH PLAIN <base64>`) is accepted;
+        // HTTP/Notion/DingTalk ignore this option.
+        "sasl-ir".to_string(),
         format!("max-time = {}", request.timeout_secs.max(1)),
         format!("url = {}", quote(&request.url)),
         "write-out = \"\\n%{http_code}\"".to_string(),
@@ -142,12 +147,15 @@ fn config_text(request: &HttpRequest, body_file: Option<&str>) -> String {
         lines.push(format!("mail-rcpt = {}", quote(rcpt)));
     }
     if let Some(path) = body_file {
-        let key = if request.upload {
-            "upload-file"
+        if request.upload {
+            // `--upload-file` in curl's config grammar takes the bare filename;
+            // a leading `@` is parsed literally and curl fails with code 26.
+            lines.push(format!("upload-file = {}", quote(path)));
         } else {
-            "data-binary"
-        };
-        lines.push(format!("{key} = {}", quote(&format!("@{path}"))));
+            // `--data-binary @file` is the curl convention for reading a body
+            // from disk, including inside a config file.
+            lines.push(format!("data-binary = {}", quote(&format!("@{path}"))));
+        }
     }
     lines.join("\n")
 }
@@ -286,6 +294,38 @@ mod tests {
         assert!(text.contains("user = \"me@example.com:p@ss\\\"word\""));
         assert!(text.contains("data-binary = \"@C:/tmp/body.json\""));
         assert!(text.contains("write-out"));
+    }
+
+    #[test]
+    fn config_requests_sasl_initial_response_and_keeps_other_fields() {
+        let request = HttpRequest::new("GET", "imaps://imap.qq.com:993/INBOX")
+            .user("me@qq.com:authorization-code")
+            .request_line("UID SEARCH ALL");
+        let text = config_text(&request, None);
+        assert!(text.lines().any(|line| line.trim() == "sasl-ir"), "{text}");
+        assert!(text.contains("silent"), "{text}");
+        assert!(text.contains("show-error"), "{text}");
+        assert!(text.contains("location"), "{text}");
+        assert!(text.contains("url = \"imaps://imap.qq.com:993/INBOX\""), "{text}");
+        assert!(text.contains("request = \"UID SEARCH ALL\""), "{text}");
+        assert!(text.contains("user = \"me@qq.com:authorization-code\""), "{text}");
+        assert!(text.contains("write-out"), "{text}");
+    }
+
+    #[test]
+    fn smtp_upload_envelope_is_unchanged_by_sasl_ir() {
+        let request = HttpRequest::new("GET", "smtps://smtp.qq.com:465")
+            .user("me@qq.com:authorization-code")
+            .body("Subject: hi\r\n\r\nbody")
+            .upload()
+            .envelope("me@qq.com", vec!["you@example.com".to_string()]);
+        let text = config_text(&request, Some("C:/tmp/mail.eml"));
+        assert!(text.lines().any(|line| line.trim() == "sasl-ir"), "{text}");
+        assert!(text.contains("mail-from = \"me@qq.com\""), "{text}");
+        assert!(text.contains("mail-rcpt = \"you@example.com\""), "{text}");
+        assert!(text.contains("upload-file = \"C:/tmp/mail.eml\""), "{text}");
+        assert!(!text.contains("@C:/tmp/mail.eml"), "{text}");
+        assert!(!text.contains("data-binary"), "{text}");
     }
 
     #[test]

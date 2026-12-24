@@ -124,28 +124,78 @@ fn arg<'a>(params: &'a Value, key: &str) -> &'a str {
     params.get(key).and_then(Value::as_str).unwrap_or("").trim()
 }
 
-/// Last `count` message ids in the mailbox.
-fn recent_uids(settings: &Config, count: u32) -> Result<Vec<String>, String> {
-    let response = http::send(&imap(settings, "UID SEARCH ALL"))?;
-    let line = response
-        .body
-        .lines()
-        .find(|line| line.trim_start().starts_with("* SEARCH"))
-        .unwrap_or("");
-    let mut uids: Vec<String> = line
-        .split_whitespace()
-        .skip(2)
-        .filter(|token| token.chars().all(|c| c.is_ascii_digit()))
-        .map(str::to_string)
-        .collect();
+/// UID-addressed message URL for curl's IMAP URL syntax.
+///
+/// One UID per URL: a `;UID=a:b` range only returns the first message with
+/// curl, and a custom `UID FETCH` request line prints the FETCH envelope
+/// without the literal body. Downloading the URL returns the raw RFC 822 bytes
+/// (headers + body) exactly as the server stores them.
+fn imap_uid_url(settings: &Config, uid: &str) -> String {
+    let scheme = if settings.flag("imapSsl", true) {
+        "imaps"
+    } else {
+        "imap"
+    };
+    format!(
+        "{scheme}://{}:{}/INBOX;UID={uid}",
+        settings.get("imapHost"),
+        settings.number("imapPort", 993)
+    )
+}
+
+fn imap_fetch(settings: &Config, uid: &str) -> HttpRequest {
+    let mut request = HttpRequest::new("GET", imap_uid_url(settings, uid))
+        .user(login(settings))
+        .timeout(45);
+    if !settings.flag("imapSsl", true) {
+        request = request.starttls();
+    }
+    request
+}
+
+fn uid_number(uid: &str) -> u64 {
+    uid.parse::<u64>().unwrap_or(0)
+}
+
+/// Every UID in a `* SEARCH ...` response, sorted ascending numerically.
+fn parse_search_uids(body: &str) -> Vec<String> {
+    let mut uids: Vec<String> = Vec::new();
+    for line in body.lines() {
+        let line = line.trim_end_matches('\r');
+        if !line.trim_start().starts_with("* SEARCH") {
+            continue;
+        }
+        for token in line.split_whitespace().skip(2) {
+            if !token.is_empty()
+                && token.chars().all(|c| c.is_ascii_digit())
+                && !uids.iter().any(|uid| uid == token)
+            {
+                uids.push(token.to_string());
+            }
+        }
+    }
+    uids.sort_by_key(|uid| uid_number(uid));
+    uids
+}
+
+/// Keep the newest `count` UIDs from a SEARCH response, newest first.
+fn latest_uids(body: &str, count: u32) -> Vec<String> {
+    let mut uids = parse_search_uids(body);
     if uids.is_empty() {
-        return Ok(Vec::new());
+        return uids;
     }
     let keep = count.max(1) as usize;
     if uids.len() > keep {
         uids = uids.split_off(uids.len() - keep);
     }
-    Ok(uids)
+    uids.reverse();
+    uids
+}
+
+/// Last `count` message ids in the mailbox, newest first.
+fn recent_uids(settings: &Config, count: u32) -> Result<Vec<String>, String> {
+    let response = http::send(&imap(settings, "UID SEARCH ALL"))?;
+    Ok(latest_uids(&response.body, count))
 }
 
 fn list(settings: &Config, params: &Value) -> Result<Value, String> {
@@ -158,17 +208,19 @@ fn list(settings: &Config, params: &Value) -> Result<Value, String> {
     if uids.is_empty() {
         return Ok(json!({ "count": 0, "messages": [], "text": "收件箱是空的" }));
     }
-    let range = format!("{}:{}", uids[0], uids[uids.len() - 1]);
-    let response = http::send(&imap(
-        settings,
-        &format!("UID FETCH {range} (UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])"),
-    ))?;
-    if response.body.trim().is_empty() {
-        return Err("IMAP 没有返回邮件头".to_string());
+    let mut messages = Vec::with_capacity(uids.len());
+    for uid in &uids {
+        let response = http::send(&imap_fetch(settings, uid))
+            .map_err(|error| format!("读取邮件 uid={uid} 失败：{error}"))?;
+        if response.body.trim().is_empty() {
+            return Err(format!("IMAP 没有返回 uid={uid} 的邮件"));
+        }
+        let (headers, _) = parse_raw_message(&response.body);
+        if headers.is_empty() {
+            return Err(format!("IMAP 没有返回 uid={uid} 的邮件头"));
+        }
+        messages.push(headers_to_row(uid, &headers));
     }
-    let mut messages = parse_headers(&response.body);
-    // The server answers oldest-first; an agent wants the newest mail on top.
-    messages.reverse();
     let text = messages
         .iter()
         .map(|row| {
@@ -184,50 +236,172 @@ fn list(settings: &Config, params: &Value) -> Result<Value, String> {
     Ok(json!({ "count": messages.len(), "messages": messages, "text": text }))
 }
 
-/// Split an IMAP FETCH transcript into `{uid, from, subject, date}` rows.
-fn parse_headers(body: &str) -> Vec<Value> {
-    let mut rows = Vec::new();
-    let mut uid = String::new();
-    let mut headers: Vec<String> = Vec::new();
-    for line in body.lines() {
-        let trimmed = line.trim_end_matches('\r');
-        if trimmed.starts_with("* ") && trimmed.contains("FETCH") {
-            headers.clear();
-            // The UID arrives on this same response line — `* 7 FETCH (UID 101
-            // BODY[HEADER.FIELDS (...)]` — not as a line of its own. Clearing it
-            // and waiting for a standalone `UID` line gave every row an empty
-            // id, so the message could not be addressed afterwards.
-            uid = uid_in_fetch_line(trimmed).unwrap_or_default();
-            continue;
-        }
-        if trimmed.eq_ignore_ascii_case("UID") {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("UID ") {
-            uid = rest.trim().to_string();
-            continue;
-        }
-        // A FETCH body ends with the IMAP close paren. The second half of this
-        // test used to repeat the first one, which made `clippy::eq_op` a hard
-        // error and the comparison pointless.
-        if trimmed == ")" {
-            if !headers.is_empty() {
-                rows.push(headers_to_row(&uid, &headers));
-                headers.clear();
-            }
-            continue;
-        }
-        if trimmed.is_empty() {
-            if !headers.is_empty() {
-                rows.push(headers_to_row(&uid, &headers));
-                headers.clear();
-            }
-            continue;
-        }
-        headers.push(trimmed.to_string());
+fn is_fetch_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("* ") && trimmed.contains("FETCH")
+}
+
+fn is_imap_status_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.starts_with("* OK")
+        || trimmed.starts_with("* NO")
+        || trimmed.starts_with("* BAD")
+        || trimmed.starts_with("* BYE")
+    {
+        return true;
     }
-    if !headers.is_empty() {
-        rows.push(headers_to_row(&uid, &headers));
+    let mut parts = trimmed.split_whitespace();
+    let Some(tag) = parts.next() else {
+        return false;
+    };
+    let Some(status) = parts.next() else {
+        return false;
+    };
+    if !matches!(status, "OK" | "NO" | "BAD") {
+        return false;
+    }
+    tag.len() > 1
+        && tag.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && tag.chars().skip(1).all(|c| c.is_ascii_digit())
+}
+
+fn fetch_line_offsets(body: &str) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    let mut offset = 0usize;
+    for line in body.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\r', '\n']);
+        if is_fetch_line(content) {
+            offsets.push(offset);
+        }
+        offset += line.len();
+    }
+    offsets
+}
+
+fn first_nonempty_line(input: &str) -> &str {
+    input.lines().find(|line| !line.trim().is_empty()).unwrap_or("")
+}
+
+/// The declared literal byte count in `... BODY[] {123}` if present.
+fn literal_size(line: &str) -> Option<usize> {
+    let open = line.rfind('{')?;
+    let close = line[open..].find('}')? + open;
+    let digits = line[open + 1..close].trim_end_matches('+');
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Strip a `* N FETCH (...)` block down to its literal payload.
+fn strip_fetch_block(block: &str) -> String {
+    let Some(newline) = block.find('\n') else {
+        return String::new();
+    };
+    let first_line = block[..newline].trim_end_matches('\r');
+    let after = &block[newline + 1..];
+    if let Some(size) = literal_size(first_line) {
+        if after.len() >= size && after.is_char_boundary(size) {
+            let candidate = &after[..size];
+            let rest = after[size..].trim_start_matches(['\r', '\n']);
+            if rest.is_empty()
+                || rest.starts_with(')')
+                || rest
+                    .lines()
+                    .next()
+                    .is_some_and(|line| is_imap_status_line(line) || is_fetch_line(line))
+            {
+                return candidate.to_string();
+            }
+        }
+    }
+    // Fall back to scanning lines: some test/older transcripts carry a wrong
+    // literal size. Stop at the fetch close paren, next response or tag line.
+    let mut end = after.len();
+    let mut offset = 0usize;
+    for line in after.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\r', '\n']);
+        let trimmed = content.trim();
+        if trimmed == ")"
+            || trimmed.starts_with(") ")
+            || trimmed == "))"
+            || is_fetch_line(content)
+            || is_imap_status_line(trimmed)
+        {
+            end = offset;
+            break;
+        }
+        offset += line.len();
+    }
+    after[..end].to_string()
+}
+
+fn split_header_lines(head: &str) -> Vec<String> {
+    head.split('\n')
+        .map(|line| line.trim_end_matches('\r').to_string())
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+/// Split raw RFC 822 bytes into unfolded header lines and the body slice.
+fn split_raw<'a>(raw: &'a str) -> (Vec<String>, &'a str) {
+    let separator = raw
+        .find("\r\n\r\n")
+        .map(|index| (index, 4))
+        .or_else(|| raw.find("\n\n").map(|index| (index, 2)))
+        .or_else(|| raw.find("\r\r").map(|index| (index, 2)));
+    match separator {
+        Some((index, width)) => {
+            let head = &raw[..index];
+            let body = &raw[index + width..];
+            (split_header_lines(head), body)
+        }
+        None => (split_header_lines(raw), ""),
+    }
+}
+
+/// Parse either a raw RFC 822 message or a transcript containing a FETCH
+/// literal body into `(headers, body)`.
+fn parse_raw_message(input: &str) -> (Vec<String>, String) {
+    let raw = if is_fetch_line(first_nonempty_line(input)) {
+        let start = fetch_line_offsets(input).first().copied().unwrap_or(0);
+        strip_fetch_block(&input[start..])
+    } else {
+        input.to_string()
+    };
+    let (headers, body) = split_raw(&raw);
+    (headers, body.to_string())
+}
+
+#[cfg(test)]
+fn headers_from_raw(input: &str) -> Vec<String> {
+    let (headers, _) = parse_raw_message(input);
+    headers
+}
+
+/// Split an IMAP FETCH transcript into `{uid, from, subject, date}` rows.
+/// Also accepts a raw RFC 822 message (used by tests/helpers without a UID).
+#[cfg(test)]
+fn parse_headers(body: &str) -> Vec<Value> {
+    let starts = fetch_line_offsets(body);
+    if starts.is_empty() {
+        let (headers, _) = parse_raw_message(body);
+        if headers.is_empty() {
+            return Vec::new();
+        }
+        return vec![headers_to_row("", &headers)];
+    }
+    let mut rows = Vec::new();
+    for (index, start) in starts.iter().enumerate() {
+        let end = starts.get(index + 1).copied().unwrap_or(body.len());
+        let block = &body[*start..end];
+        let first_line = block.lines().next().unwrap_or("");
+        let uid = uid_in_fetch_line(first_line).unwrap_or_default();
+        let raw = strip_fetch_block(block);
+        let (headers, _) = split_raw(&raw);
+        if !headers.is_empty() {
+            rows.push(headers_to_row(&uid, &headers));
+        }
     }
     rows
 }
@@ -238,6 +412,7 @@ fn parse_headers(body: &str) -> Vec<Value> {
 /// belongs to the response, so it is read from there. Only a bare number counts:
 /// `UID` also appears inside the requested section (`BODY[HEADER.FIELDS ...]`
 /// stops short of it today, but a future section could name it).
+#[cfg(test)]
 fn uid_in_fetch_line(line: &str) -> Option<String> {
     let mut tokens = line.split(|c: char| c.is_whitespace() || c == '(' || c == ')');
     while let Some(token) = tokens.next() {
@@ -253,45 +428,47 @@ fn uid_in_fetch_line(line: &str) -> Option<String> {
     None
 }
 
-fn headers_to_row(uid: &str, headers: &[String]) -> Value {
-    let mut from = String::new();
-    let mut subject = String::new();
-    let mut date = String::new();
-    let mut last = "";
+/// Unfold one header over all of its continuation lines before decoding.
+fn folded_header(headers: &[String], key: &str) -> Option<String> {
+    let mut value: Option<String> = None;
+    let mut collecting = false;
     for header in headers {
         if header.starts_with(' ') || header.starts_with('\t') {
-            // A folded header continues the previous one.
-            let joined = format!(" {}", header.trim());
-            match last {
-                "from" => from.push_str(&joined),
-                "subject" => subject.push_str(&joined),
-                "date" => date.push_str(&joined),
-                _ => {}
+            if collecting {
+                let part = header.trim();
+                if !part.is_empty() {
+                    if let Some(current) = value.as_mut() {
+                        if !current.is_empty() {
+                            current.push(' ');
+                        }
+                        current.push_str(part);
+                    }
+                }
             }
             continue;
         }
-        let Some((key, value)) = header.split_once(':') else {
+        collecting = false;
+        let Some((name, rest)) = header.split_once(':') else {
             continue;
         };
-        let key = key.trim().to_ascii_lowercase();
-        let value = value.trim();
-        match key.as_str() {
-            "from" => {
-                from = value.to_string();
-                last = "from";
-            }
-            "subject" => {
-                subject = decode_words(value);
-                last = "subject";
-            }
-            "date" => {
-                date = value.to_string();
-                last = "date";
-            }
-            _ => last = "",
+        if name.trim().eq_ignore_ascii_case(key) {
+            value = Some(rest.trim().to_string());
+            collecting = true;
         }
     }
-    json!({ "uid": uid, "from": from, "subject": subject, "date": date })
+    value
+}
+
+fn headers_to_row(uid: &str, headers: &[String]) -> Value {
+    let from = folded_header(headers, "from").unwrap_or_default();
+    let subject = folded_header(headers, "subject").unwrap_or_default();
+    let date = folded_header(headers, "date").unwrap_or_default();
+    json!({
+        "uid": uid,
+        "from": decode_words(from.trim()),
+        "subject": decode_words(subject.trim()),
+        "date": date.trim(),
+    })
 }
 
 fn read(settings: &Config, params: &Value) -> Result<Value, String> {
@@ -299,13 +476,16 @@ fn read(settings: &Config, params: &Value) -> Result<Value, String> {
     if uid.is_empty() || !uid.chars().all(|c| c.is_ascii_digit()) {
         return Err("缺少 uid（可先用 mail_list 找到）".to_string());
     }
-    let response = http::send(&imap(settings, &format!("UID FETCH {uid} (BODY.PEEK[])")))?;
+    let response = http::send(&imap_fetch(settings, uid))?;
     if response.body.trim().is_empty() {
         return Err(format!("没有找到 uid={uid} 的邮件"));
     }
-    let (raw_headers, body) = split_message(&response.body);
-    let row = headers_to_row(&uid, &raw_headers);
-    let text = decode_body(&raw_headers, body);
+    let (raw_headers, body) = parse_raw_message(&response.body);
+    if raw_headers.is_empty() {
+        return Err(format!("没有找到 uid={uid} 的邮件"));
+    }
+    let row = headers_to_row(uid, &raw_headers);
+    let text = decode_body(&raw_headers, &body);
     Ok(json!({
         "uid": uid,
         "from": row["from"],
@@ -323,94 +503,135 @@ fn read(settings: &Config, params: &Value) -> Result<Value, String> {
     }))
 }
 
-/// Keep only the header block and the payload of a FETCH response.
-fn split_message(transcript: &str) -> (Vec<String>, &str) {
-    let start = transcript.find("FETCH").map_or(0, |index| index + 5);
-    let slice = &transcript[start..];
-    let slice = slice.trim_start_matches(|c: char| c == ' ' || c == '(');
-    match slice.find("\r\n\r\n").or_else(|| slice.find("\n\n")) {
-        Some(index) => {
-            let (head, body) = slice.split_at(index);
-            let headers = head
-                .lines()
-                .map(|line| line.trim_end().to_string())
-                .filter(|line| !line.is_empty())
-                .collect();
-            (headers, body.trim_start_matches(['\r', '\n']))
-        }
-        None => (
-            slice
-                .lines()
-                .map(|line| line.trim_end().to_string())
-                .collect(),
-            "",
-        ),
-    }
-}
-
 fn header_value(headers: &[String], key: &str) -> String {
-    let mut value = String::new();
-    let mut found = false;
-    for header in headers {
-        if header.starts_with(' ') || header.starts_with('\t') {
-            if found {
-                value.push(' ');
-                value.push_str(header.trim());
-            }
-            continue;
-        }
-        if let Some((name, rest)) = header.split_once(':') {
-            if name.trim().eq_ignore_ascii_case(key) {
-                value = rest.trim().to_string();
-                found = true;
-            } else if found {
-                break;
-            }
-        }
-    }
-    value
+    folded_header(headers, key).unwrap_or_default()
 }
 
 /// Decode the part of a message a person would read.
 fn decode_body(headers: &[String], body: &str) -> String {
-    let encoding = header_value(headers, "Content-Transfer-Encoding").to_ascii_lowercase();
-    let content_type = header_value(headers, "Content-Type").to_ascii_lowercase();
-    let raw = if content_type.starts_with("multipart/") {
-        // Read the first text/plain part; a full MIME walker is not worth the
-        // code for a connector whose job is "show me this mail".
-        first_text_part(body).unwrap_or_else(|| body.to_string())
-    } else {
-        body.to_string()
-    };
-    let decoded = if encoding.contains("base64") {
-        decode_base64(&raw)
-    } else if encoding.contains("quoted-printable") {
-        decode_quoted_printable(&raw)
-    } else {
-        raw
-    };
+    let (plain, html) = collect_text(headers, body);
+    let decoded = plain.or(html).unwrap_or_default();
     let trimmed = decoded.trim().to_string();
     trimmed.chars().take(20_000).collect()
 }
 
-fn first_text_part(body: &str) -> Option<String> {
-    let marker = "Content-Type: text/plain";
-    let index = body.to_ascii_lowercase().find(&marker.to_ascii_lowercase())?;
-    let part = &body[index..];
-    let start = part.find("\r\n\r\n").or_else(|| part.find("\n\n"))?;
-    let payload = &part[start..];
-    let end = payload
+fn mime_type(content_type: &str) -> String {
+    content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
         .to_ascii_lowercase()
-        .find("--")
-        .filter(|position| *position > 4)
-        .unwrap_or(payload.len());
-    Some(payload[..end].trim_start_matches(['\r', '\n']).to_string())
+}
+
+fn content_type_param(content_type: &str, name: &str) -> Option<String> {
+    for part in content_type.split(';').skip(1) {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case(name) {
+            let value = value.trim().trim_matches('"').trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Find the first text/plain rendering (and an HTML fallback) recursively.
+fn collect_text(headers: &[String], body: &str) -> (Option<String>, Option<String>) {
+    let content_type = header_value(headers, "Content-Type");
+    let mime = mime_type(&content_type);
+    if mime.starts_with("multipart/") {
+        let Some(boundary) = content_type_param(&content_type, "boundary") else {
+            return (None, None);
+        };
+        let mut plain = None;
+        let mut html = None;
+        for part in split_multipart(body, &boundary) {
+            let (part_headers, part_body) = split_raw(part);
+            let (part_plain, part_html) = collect_text(&part_headers, part_body);
+            if plain.is_none() {
+                plain = part_plain;
+            }
+            if html.is_none() {
+                html = part_html;
+            }
+            if plain.is_some() {
+                break;
+            }
+        }
+        return (plain, html);
+    }
+    if !mime.is_empty() && !mime.starts_with("text/") {
+        return (None, None);
+    }
+    let encoding = header_value(headers, "Content-Transfer-Encoding");
+    let decoded = decode_transfer(body, &encoding);
+    if mime == "text/html" {
+        (None, Some(strip_html(&decoded)))
+    } else {
+        (Some(decoded), None)
+    }
+}
+
+fn decode_transfer(raw: &str, encoding: &str) -> String {
+    let encoding = encoding.to_ascii_lowercase();
+    if encoding.contains("base64") {
+        decode_base64(raw)
+    } else if encoding.contains("quoted-printable") {
+        decode_quoted_printable(raw)
+    } else {
+        raw.to_string()
+    }
+}
+
+fn split_multipart<'a>(body: &'a str, boundary: &str) -> Vec<&'a str> {
+    let marker = format!("--{boundary}");
+    let closing = format!("--{boundary}--");
+    let mut parts = Vec::new();
+    let mut current: Option<usize> = None;
+    let mut offset = 0usize;
+    for line in body.split_inclusive('\n') {
+        let content = line
+            .trim_end_matches(['\r', '\n'])
+            .trim_end();
+        if content == closing || content.starts_with(&closing) {
+            if let Some(start) = current.take() {
+                parts.push(trim_part_end(&body[start..offset]));
+            }
+            break;
+        }
+        if content == marker {
+            if let Some(start) = current.take() {
+                parts.push(trim_part_end(&body[start..offset]));
+            }
+            current = Some(offset + line.len());
+        }
+        offset += line.len();
+    }
+    if let Some(start) = current {
+        if start <= body.len() {
+            parts.push(trim_part_end(&body[start..]));
+        }
+    }
+    parts
+}
+
+fn trim_part_end(part: &str) -> &str {
+    part.strip_suffix("\r\n")
+        .or_else(|| part.strip_suffix('\n'))
+        .unwrap_or(part)
 }
 
 fn decode_quoted_printable(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut index = 0;
+    String::from_utf8_lossy(&decode_quoted_printable_bytes(input.as_bytes())).into_owned()
+}
+
+fn decode_quoted_printable_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
     while index < bytes.len() {
         if bytes[index] == b'=' {
             if index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
@@ -422,9 +643,10 @@ fn decode_quoted_printable(input: &str) -> String {
                 continue;
             }
             if index + 2 < bytes.len() {
-                let hex = &input[index + 1..index + 3];
-                if let Ok(value) = u8::from_str_radix(hex, 16) {
-                    out.push(value);
+                if let (Some(high), Some(low)) =
+                    (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+                {
+                    out.push((high << 4) | low);
                     index += 3;
                     continue;
                 }
@@ -433,10 +655,23 @@ fn decode_quoted_printable(input: &str) -> String {
         out.push(bytes[index]);
         index += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn decode_base64(input: &str) -> String {
+    String::from_utf8_lossy(&decode_base64_bytes(input)).into_owned()
+}
+
+fn decode_base64_bytes(input: &str) -> Vec<u8> {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut lookup = [255u8; 256];
     for (index, byte) in TABLE.iter().enumerate() {
@@ -447,7 +682,7 @@ fn decode_base64(input: &str) -> String {
     let mut bits = 0u8;
     for byte in input.bytes() {
         if byte == b'=' {
-            break;
+            continue;
         }
         let value = lookup[byte as usize];
         if value == 255 {
@@ -460,35 +695,131 @@ fn decode_base64(input: &str) -> String {
             out.push((buffer >> bits) as u8);
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
-/// RFC 2047 encoded words (`=?UTF-8?B?...?=`) in a subject line.
+fn decode_encoded_word(input: &str) -> Option<(String, usize)> {
+    let rest = input.strip_prefix("=?")?;
+    let (charset, rest) = rest.split_once('?')?;
+    let (encoding, rest) = rest.split_once('?')?;
+    let (payload, tail) = rest.split_once("?=")?;
+    if charset.trim().is_empty() {
+        return None;
+    }
+    let bytes = match encoding.trim().to_ascii_uppercase().as_str() {
+        "B" => decode_base64_bytes(payload),
+        "Q" => {
+            // In RFC 2047 Q encoding `_` stands for a space.
+            let replaced = payload.replace('_', " ");
+            decode_quoted_printable_bytes(replaced.as_bytes())
+        }
+        _ => return None,
+    };
+    // UTF-8/ASCII (the overwhelmingly common case, including QQ mail) render
+    // directly; other charsets fall back to lossy UTF-8 rather than pretending
+    // to transcode them without a lookup table.
+    let decoded = String::from_utf8_lossy(&bytes).into_owned();
+    let consumed = input.len() - tail.len();
+    Some((decoded, consumed))
+}
+
+/// RFC 2047 encoded words (`=?UTF-8?B?...?=` / `=?UTF-8?Q?...?=`).
 fn decode_words(input: &str) -> String {
     let mut out = String::new();
     let mut rest = input;
     while let Some(start) = rest.find("=?") {
         out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        let Some((charset, tail)) = after.split_once("?") else {
-            out.push_str(&rest[start..]);
-            return out;
-        };
-        let (encoding, tail) = tail.split_once("?").unwrap_or((tail, ""));
-        let (payload, tail) = tail.split_once("?=").unwrap_or((tail, ""));
-        let decoded = match encoding.to_ascii_uppercase().as_str() {
-            "B" => decode_base64(payload),
-            "Q" => decode_quoted_printable(&payload.replace('_', " ")),
-            _ => payload.to_string(),
-        };
-        // Only UTF-8 / ASCII are rendered as-is; other charsets keep their
-        // bytes rather than pretending to transcode them.
-        if charset.eq_ignore_ascii_case("utf-8") || charset.eq_ignore_ascii_case("us-ascii") {
+        let candidate = &rest[start..];
+        if let Some((decoded, consumed)) = decode_encoded_word(candidate) {
             out.push_str(&decoded);
+            let tail = &candidate[consumed..];
+            // RFC 2047: whitespace between adjacent encoded-words is ignored.
+            let trimmed = tail.trim_start_matches([' ', '\t', '\r', '\n']);
+            if trimmed.len() != tail.len() && decode_encoded_word(trimmed).is_some() {
+                rest = trimmed;
+            } else {
+                rest = tail;
+            }
         } else {
-            out.push_str(&decoded);
+            out.push_str("=?");
+            rest = &candidate[2..];
         }
-        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(index) = rest.find('<') {
+        out.push_str(&rest[..index]);
+        let after = &rest[index..];
+        let Some(end) = after.find('>') else {
+            out.push_str(after);
+            rest = "";
+            break;
+        };
+        let tag = after[1..end].trim().to_ascii_lowercase();
+        if tag.starts_with("br")
+            || tag.starts_with("/p")
+            || tag.starts_with("/div")
+            || tag.starts_with("/tr")
+            || tag.starts_with("/li")
+            || tag.starts_with("/h")
+        {
+            out.push('\n');
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    decode_html_entities(&out)
+}
+
+fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(index) = rest.find('&') {
+        out.push_str(&rest[..index]);
+        let after = &rest[index..];
+        let Some(semi) = after.find(';') else {
+            out.push('&');
+            rest = &after[1..];
+            continue;
+        };
+        if semi > 16 {
+            out.push('&');
+            rest = &after[1..];
+            continue;
+        }
+        let entity = &after[1..semi];
+        let replacement = match entity {
+            "nbsp" => Some(" ".to_string()),
+            "amp" => Some("&".to_string()),
+            "lt" => Some("<".to_string()),
+            "gt" => Some(">".to_string()),
+            "quot" => Some("\"".to_string()),
+            "apos" => Some("'".to_string()),
+            _ => {
+                let code = entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                    .or_else(|| {
+                        entity
+                            .strip_prefix('#')
+                            .and_then(|decimal| decimal.parse::<u32>().ok())
+                    });
+                code.and_then(char::from_u32).map(|c| c.to_string())
+            }
+        };
+        if let Some(text) = replacement {
+            out.push_str(&text);
+            rest = &after[semi + 1..];
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
     }
     out.push_str(rest);
     out
@@ -766,4 +1097,603 @@ Date: Sun, 22 Nov 2026 10:00:00 +0800
         assert_eq!(encode_subject("Weekly"), "Weekly");
         assert!(encode_subject("周报").starts_with("=?UTF-8?B?"));
     }
+
+    #[test]
+    fn imap_uid_urls_carry_uid_and_ssl_mode() {
+        let tls = Config::from_pairs(&[
+            ("imapHost", "imap.qq.com"),
+            ("imapPort", "993"),
+            ("imapSsl", "true"),
+            ("username", "me@qq.com"),
+            ("password", "auth-code"),
+        ]);
+        assert_eq!(
+            imap_uid_url(&tls, "42"),
+            "imaps://imap.qq.com:993/INBOX;UID=42"
+        );
+        let request = imap_fetch(&tls, "42");
+        assert_eq!(request.url, "imaps://imap.qq.com:993/INBOX;UID=42");
+        assert_eq!(request.user.as_deref(), Some("me@qq.com:auth-code"));
+        assert!(request.request_line.is_none());
+        assert!(!request.starttls);
+
+        let plain = Config::from_pairs(&[
+            ("imapHost", "imap.qq.com"),
+            ("imapPort", "143"),
+            ("imapSsl", "false"),
+            ("username", "me@qq.com"),
+            ("password", "auth-code"),
+        ]);
+        assert_eq!(
+            imap_uid_url(&plain, "7"),
+            "imap://imap.qq.com:143/INBOX;UID=7"
+        );
+        let request = imap_fetch(&plain, "7");
+        assert_eq!(request.url, "imap://imap.qq.com:143/INBOX;UID=7");
+        assert!(request.request_line.is_none());
+        assert!(request.starttls);
+    }
+
+    #[test]
+    fn search_uids_keep_the_latest_newest_first() {
+        let body = "A003 OK SEARCH completed\r\n* SEARCH 2 10 3 11\r\n";
+        assert_eq!(parse_search_uids(body), vec!["2", "3", "10", "11"]);
+        assert_eq!(latest_uids(body, 3), vec!["11", "10", "3"]);
+        assert_eq!(latest_uids(body, 1), vec!["11"]);
+        assert_eq!(latest_uids(body, 20), vec!["11", "10", "3", "2"]);
+        assert!(latest_uids("* SEARCH\r\n", 5).is_empty());
+    }
+
+    #[test]
+    fn fetch_literal_and_raw_mail_parse_headers_and_chinese_body() {
+        let raw = "From: =?UTF-8?B?5p2O6Zu3?= <ann@example.com>\r\n\
+Subject: =?UTF-8?B?5L2g5aW9?=\r\n\
+Date: Sun, 22 Nov 2026 09:00:00 +0800\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+5L2g5aW9\r\n";
+        let transcript = format!(
+            "* 1 FETCH (UID 42 BODY[] {{{}}}\r\n{})\r\nA001 OK FETCH completed\r\n",
+            raw.len(),
+            raw
+        );
+        let (headers, body) = parse_raw_message(&transcript);
+        let row = headers_to_row("42", &headers);
+        assert_eq!(row["uid"], "42");
+        assert_eq!(row["subject"], "你好");
+        assert_eq!(row["from"], "李雷 <ann@example.com>");
+        assert_eq!(decode_body(&headers, &body), "你好");
+
+        let rows = parse_headers(&transcript);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["uid"], "42");
+        assert_eq!(rows[0]["subject"], "你好");
+
+        let raw_qp = "From: Bob <bob@example.com>\r\n\
+Subject: =?UTF-8?Q?=E4=B8=AD=E6=96=87?=\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+Content-Transfer-Encoding: quoted-printable\r\n\
+\r\n\
+=E4=BD=A0=E5=A5=BD=\r\n=E4=B8=96=E7=95=8C\r\n";
+        let (headers, body) = parse_raw_message(raw_qp);
+        assert_eq!(headers_from_raw(raw_qp), headers);
+        let row = headers_to_row("7", &headers);
+        assert_eq!(row["subject"], "中文");
+        assert_eq!(decode_body(&headers, &body), "你好世界");
+
+        // A raw message fed to parse_headers also yields a row (uid blank).
+        let rows = parse_headers(raw_qp);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["subject"], "中文");
+    }
+
+    #[test]
+    fn multipart_uses_the_plain_part_own_transfer_encoding() {
+        let headers: Vec<String> = [
+            "From: Ann <ann@example.com>",
+            "Subject: =?UTF-8?B?5pyA5paw6YKu5Lu2?=",
+            "Content-Type: multipart/alternative; boundary=\"mix-bound\"",
+            // Deliberately misleading top-level encoding: it must not be
+            // applied to a part that declares its own encoding.
+            "Content-Transfer-Encoding: base64",
+        ]
+        .iter()
+        .map(|line| (*line).to_string())
+        .collect();
+        let body = "--mix-bound\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+Content-Transfer-Encoding: quoted-printable\r\n\
+\r\n\
+<p>Hello <b>HTML</b></p>\r\n\
+--mix-bound\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+5L2g5aW9\r\n\
+--mix-bound--\r\n";
+        assert_eq!(decode_body(&headers, body), "你好");
+
+        // When only HTML exists, strip tags/entities instead of leaking markup.
+        let html_body = "--mix-bound\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+Content-Transfer-Encoding: quoted-printable\r\n\
+\r\n\
+<p>Hello=20&amp;=20world<br>next</p>\r\n\
+--mix-bound--\r\n";
+        let text = decode_body(&headers, html_body);
+        assert!(!text.contains('<'), "{text}");
+        assert!(text.contains("Hello & world"), "{text}");
+        assert!(text.contains("next"), "{text}");
+    }
+
+    #[test]
+    fn folded_rfc2047_subjects_decode_b_and_q_without_residue() {
+        let headers: Vec<String> = [
+            "From: =?UTF-8?B?5p2O6Zu3?= <ann@example.com>",
+            "Subject: =?UTF-8?b?566A5Y2V5LiJ5q2l77yM?=",
+            " =?UTF-8?b?6Ziy6IyD6K+I6aqX77yM5L+d6Zqc5oKo55qE6LSi5Lqn?=",
+            "Date: Sun, 22 Nov 2026 09:00:00 +0800",
+        ]
+        .iter()
+        .map(|line| (*line).to_string())
+        .collect();
+        let row = headers_to_row("9", &headers);
+        assert_eq!(row["subject"], "简单三步，防范诈骗，保障您的财产");
+        assert_eq!(row["from"], "李雷 <ann@example.com>");
+        assert!(!row["subject"].as_str().unwrap().contains("=?"));
+
+        let q_headers: Vec<String> = [
+            "Subject: =?UTF-8?Q?=E7=AE=80=E5=8D=95?=",
+            " =?UTF-8?Q?=E4=B8=89=E6=AD=A5?=",
+        ]
+        .iter()
+        .map(|line| (*line).to_string())
+        .collect();
+        let row = headers_to_row("10", &q_headers);
+        assert_eq!(row["subject"], "简单三步");
+        assert!(!row["subject"].as_str().unwrap().contains("=?"));
+    }
+
+    #[cfg(unix)]
+    use std::io::{BufRead, BufReader, Write};
+    #[cfg(unix)]
+    use std::net::{TcpListener, TcpStream};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(unix)]
+    use std::sync::{Arc, Mutex};
+    #[cfg(unix)]
+    use std::thread;
+    #[cfg(unix)]
+    use std::time::Duration;
+
+    #[cfg(unix)]
+    struct MockServer {
+        port: u16,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    #[cfg(unix)]
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn spawn_mock<F>(handler: F) -> MockServer
+    where
+        F: Fn(TcpStream) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock");
+        let port = listener.local_addr().expect("mock addr").port();
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let handler = Arc::new(handler);
+        let handle = thread::spawn(move || {
+            while !stop_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let handler = handler.clone();
+                        thread::spawn(move || handler(stream));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        MockServer {
+            port,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    #[cfg(unix)]
+    fn mock_imap_messages() -> Vec<(&'static str, String)> {
+        vec![
+            (
+                "10",
+                "From: Old <old@example.com>\r\n\
+Subject: =?UTF-8?B?5pen6YKu5Lu2?=\r\n\
+Date: Sun, 22 Nov 2026 08:00:00 +0800\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+5pen6YKu5Lu2\r\n"
+                    .to_string(),
+            ),
+            (
+                "11",
+                "From: Mid <mid@example.com>\r\n\
+Subject: =?UTF-8?B?5Lit6Ze06YKu5Lu2?=\r\n\
+Date: Sun, 22 Nov 2026 09:00:00 +0800\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+Content-Transfer-Encoding: quoted-printable\r\n\
+\r\n\
+=E4=B8=AD=E9=97=B4\r\n"
+                    .to_string(),
+            ),
+            (
+                "12",
+                "From: =?UTF-8?B?5p2O6Zu3?= <ann@example.com>\r\n\
+Subject: =?UTF-8?b?566A5Y2V5LiJ5q2l77yM?=\r\n\
+\x20=?UTF-8?b?6Ziy6IyD6K+I6aqX77yM5L+d6Zqc5oKo55qE6LSi5Lqn?=\r\n\
+Date: Sun, 22 Nov 2026 10:00:00 +0800\r\n\
+Content-Type: multipart/alternative; boundary=\"reply-bound\"\r\n\
+\r\n\
+--reply-bound\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+6L+Z5piv5pyA5paw6YKu5Lu25q2j5paH\r\n\
+--reply-bound--\r\n"
+                    .to_string(),
+            ),
+        ]
+    }
+
+    #[cfg(unix)]
+    fn spawn_imap_mock() -> MockServer {
+        spawn_mock(|stream| {
+            let cloned = match stream.try_clone() {
+                Ok(value) => value,
+                Err(_) => return,
+            };
+            let mut reader = BufReader::new(cloned);
+            let mut writer = stream;
+            let _ = writer.write_all(b"* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] Mock ready\r\n");
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let mut parts = trimmed.splitn(3, ' ');
+                let tag = parts.next().unwrap_or("A000");
+                let command = parts.next().unwrap_or("").to_ascii_uppercase();
+                let rest = parts.next().unwrap_or("");
+                let reply = match command.as_str() {
+                    "CAPABILITY" => format!(
+                        "* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n{tag} OK CAPABILITY completed\r\n"
+                    ),
+                    "LOGIN" => format!("{tag} OK LOGIN completed\r\n"),
+                    "AUTHENTICATE" => {
+                        let mut args = rest.split_whitespace();
+                        let mechanism = args.next().unwrap_or("").to_ascii_uppercase();
+                        let initial = args.next().unwrap_or("");
+                        let decoded =
+                            String::from_utf8_lossy(&decode_base64_bytes(initial)).into_owned();
+                        if mechanism == "PLAIN" && decoded == "\0mock@qq.com\0auth-code" {
+                            format!("{tag} OK AUTHENTICATE completed\r\n")
+                        } else {
+                            format!("{tag} NO invalid AUTHENTICATE PLAIN\r\n")
+                        }
+                    }
+                    "SELECT" | "EXAMINE" => format!(
+                        "* 3 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 1] Mock\r\n{tag} OK [READ-WRITE] SELECT completed\r\n"
+                    ),
+                    "UID" => {
+                        let mut args = rest.split_whitespace();
+                        let sub = args.next().unwrap_or("").to_ascii_uppercase();
+                        if sub == "SEARCH" {
+                            format!(
+                                "* SEARCH 10 11 12\r\n{tag} OK SEARCH completed\r\n"
+                            )
+                        } else if sub == "FETCH" {
+                            let uid = args.next().unwrap_or("");
+                            let raw = mock_imap_messages()
+                                .into_iter()
+                                .find(|(candidate, _)| *candidate == uid)
+                                .map(|(_, raw)| raw)
+                                .unwrap_or_default();
+                            let mut out = format!(
+                                "* 1 FETCH (UID {uid} BODY[] {{{}}}\r\n",
+                                raw.len()
+                            )
+                            .into_bytes();
+                            out.extend_from_slice(raw.as_bytes());
+                            out.extend_from_slice(b")\r\n");
+                            out.extend_from_slice(
+                                format!("{tag} OK FETCH completed\r\n").as_bytes(),
+                            );
+                            String::from_utf8_lossy(&out).into_owned()
+                        } else {
+                            format!("{tag} OK completed\r\n")
+                        }
+                    }
+                    "LIST" => format!(
+                        "* LIST (\\HasNoChildren) \"/\" INBOX\r\n{tag} OK LIST completed\r\n"
+                    ),
+                    "NOOP" => format!("{tag} OK NOOP completed\r\n"),
+                    "LOGOUT" => {
+                        let _ = writer.write_all(
+                            format!("* BYE\r\n{tag} OK LOGOUT completed\r\n").as_bytes(),
+                        );
+                        break;
+                    }
+                    _ => format!("{tag} OK completed\r\n"),
+                };
+                if writer.write_all(reply.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    #[cfg(unix)]
+    fn spawn_smtp_mock(log: Arc<Mutex<Vec<String>>>) -> MockServer {
+        spawn_mock(move |stream| {
+            let cloned = match stream.try_clone() {
+                Ok(value) => value,
+                Err(_) => return,
+            };
+            let mut reader = BufReader::new(cloned);
+            let mut writer = stream;
+            if writer.write_all(b"220 mock.local ESMTP\r\n").is_err() {
+                return;
+            }
+            let mut line = String::new();
+            let mut in_data = false;
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if in_data {
+                    if trimmed == "." {
+                        in_data = false;
+                        let _ = writer.write_all(b"250 2.0.0 OK queued\r\n");
+                    } else {
+                        log.lock().unwrap().push(format!("DATA:{trimmed}"));
+                    }
+                    continue;
+                }
+                log.lock().unwrap().push(trimmed.to_string());
+                let upper = trimmed.to_ascii_uppercase();
+                let reply = if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                    b"250-mock.local\r\n250-AUTH PLAIN LOGIN\r\n250 OK\r\n".as_slice()
+                        .to_vec()
+                } else if upper.starts_with("AUTH PLAIN ") {
+                    let payload = trimmed
+                        .split_whitespace()
+                        .nth(2)
+                        .unwrap_or("");
+                    let decoded =
+                        String::from_utf8_lossy(&decode_base64_bytes(payload)).into_owned();
+                    if decoded == "\0mock@qq.com\0auth-code" {
+                        b"235 2.7.0 Authentication successful\r\n".to_vec()
+                    } else {
+                        b"535 5.7.8 Authentication credentials invalid\r\n".to_vec()
+                    }
+                } else if upper == "AUTH PLAIN" {
+                    // Without sasl-ir curl tries a two-step AUTH PLAIN challenge
+                    // and QQ replies 535/67 Login denied; mirror that rejection.
+                    b"535 5.7.8 Authentication requires an initial response\r\n".to_vec()
+                } else if upper.starts_with("MAIL FROM:") || upper.starts_with("RCPT TO:") {
+                    b"250 OK\r\n".to_vec()
+                } else if upper == "DATA" {
+                    in_data = true;
+                    b"354 End data with <CR><LF>.<CR><LF>\r\n".to_vec()
+                } else if upper == "NOOP" || upper == "RSET" {
+                    b"250 OK\r\n".to_vec()
+                } else if upper == "QUIT" {
+                    let _ = writer.write_all(b"221 Bye\r\n");
+                    break;
+                } else {
+                    b"250 OK\r\n".to_vec()
+                };
+                if writer.write_all(&reply).is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    #[cfg(unix)]
+    struct CurlEnvGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(unix)]
+    impl CurlEnvGuard {
+        fn set(path: &std::path::Path) -> Self {
+            let previous = std::env::var_os("ANVIL_CURL");
+            unsafe {
+                std::env::set_var("ANVIL_CURL", path);
+            }
+            Self { previous }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for CurlEnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var("ANVIL_CURL", value),
+                    None => std::env::remove_var("ANVIL_CURL"),
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_mock_imap_and_smtp_round_trip_with_sasl_ir() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let real_curl = std::env::var("ANVIL_CURL").unwrap_or_else(|_| "curl".to_string());
+        let available = std::process::Command::new(&real_curl)
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        if !available {
+            eprintln!("skipping mock curl test: curl not available");
+            return;
+        }
+
+        let imap = spawn_imap_mock();
+        let smtp_log = Arc::new(Mutex::new(Vec::new()));
+        let smtp = spawn_smtp_mock(smtp_log.clone());
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let script = std::env::temp_dir().join(format!(
+            "anvil-curl-no-starttls-{}-{stamp}.sh",
+            std::process::id()
+        ));
+        // The product maps `imapSsl=false`/`smtpSsl=false` to STARTTLS
+        // (`ssl-reqd`). The mock speaks plain TCP on localhost, so this wrapper
+        // removes only that one config line and runs the real system curl for
+        // every other option (URL syntax, AUTH PLAIN initial response, etc.).
+        let script_body = "\
+#!/bin/sh
+REAL=\"$(command -v curl)\"
+CONFIG=\"$(mktemp \"${TMPDIR:-/tmp}/anvil-curl-config.XXXXXX\")\" || exit 1
+grep -v '^ssl-reqd$' > \"$CONFIG\"
+\"$REAL\" -q -sS -K - < \"$CONFIG\"
+code=$?
+rm -f \"$CONFIG\"
+exit $code
+";
+        std::fs::write(&script, script_body).expect("write curl wrapper");
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+        let _env = CurlEnvGuard::set(&script);
+
+        let imap_port = imap.port.to_string();
+        let smtp_port = smtp.port.to_string();
+        let config = Config::from_pairs(&[
+            ("email", "mock@qq.com"),
+            ("displayName", "Mock"),
+            ("username", "mock@qq.com"),
+            ("password", "auth-code"),
+            ("imapHost", "127.0.0.1"),
+            ("imapPort", &imap_port),
+            ("imapSsl", "false"),
+            ("smtpHost", "127.0.0.1"),
+            ("smtpPort", &smtp_port),
+            ("smtpSsl", "false"),
+        ]);
+
+        let outcome = probe(&config);
+        assert!(outcome.ok, "{outcome:?}");
+        assert!(
+            outcome.steps.iter().any(|step| step.contains("SMTP 认证成功")),
+            "{outcome:?}"
+        );
+
+        let listed = list(&config, &json!({ "count": 3 })).expect("mail_list");
+        assert_eq!(listed["count"], 3, "{listed}");
+        let messages = listed["messages"].as_array().expect("messages");
+        let uids: Vec<&str> = messages
+            .iter()
+            .map(|row| row["uid"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(uids, vec!["12", "11", "10"]);
+        for row in messages {
+            assert!(!row["from"].as_str().unwrap_or("").is_empty(), "{row}");
+            assert!(!row["subject"].as_str().unwrap_or("").is_empty(), "{row}");
+            assert!(!row["date"].as_str().unwrap_or("").is_empty(), "{row}");
+        }
+        assert_eq!(
+            messages[0]["subject"],
+            "简单三步，防范诈骗，保障您的财产"
+        );
+        assert_eq!(messages[0]["from"], "李雷 <ann@example.com>");
+        assert_eq!(messages[1]["subject"], "中间邮件");
+        assert_eq!(messages[2]["subject"], "旧邮件");
+
+        let opened = read(&config, &json!({ "uid": "12" })).expect("mail_read");
+        assert_eq!(opened["uid"], "12");
+        assert_eq!(opened["subject"], "简单三步，防范诈骗，保障您的财产");
+        assert_eq!(opened["body"], "这是最新邮件正文");
+        assert!(opened["text"].as_str().unwrap().contains("From: 李雷"));
+        assert!(!opened["body"].as_str().unwrap().contains("=?"));
+
+        let sent = send(
+            &config,
+            &json!({
+                "to": "friend@example.com",
+                "subject": "测试发送",
+                "body": "正文内容",
+            }),
+        )
+        .expect("mail_send");
+        assert_eq!(sent["sent"], true);
+        assert_eq!(sent["to"], json!(["friend@example.com"]));
+
+        let smtp_commands = smtp_log.lock().unwrap().clone();
+        assert!(
+            smtp_commands.iter().any(|line| {
+                line.starts_with("AUTH PLAIN ") && line.len() > "AUTH PLAIN ".len()
+            }),
+            "{smtp_commands:?}"
+        );
+        assert!(
+            smtp_commands
+                .iter()
+                .any(|line| line.eq_ignore_ascii_case("MAIL FROM:<mock@qq.com>")),
+            "{smtp_commands:?}"
+        );
+        assert!(
+            smtp_commands
+                .iter()
+                .any(|line| line.eq_ignore_ascii_case("RCPT TO:<friend@example.com>")),
+            "{smtp_commands:?}"
+        );
+        assert!(
+            smtp_commands.iter().any(|line| line.starts_with("DATA:Subject:")),
+            "{smtp_commands:?}"
+        );
+
+        drop(_env);
+        let _ = std::fs::remove_file(&script);
+    }
+
+    #[cfg(unix)]
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 }
