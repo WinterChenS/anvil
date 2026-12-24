@@ -13,7 +13,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'no
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { startFixtureServer } from './browser-fixtures/server.mjs'
+import { startFixtureServerProcess } from './browser-fixtures/server.mjs'
 
 // Local fixture-only credentials (also hard-coded in browser-fixtures/login.js).
 const FIXTURE_ACCOUNT = 'agent@example.test'
@@ -103,7 +103,7 @@ async function main() {
 
   const fixture = options.baseUrl
     ? { url: options.baseUrl, close: async () => {} }
-    : await startFixtureServer(0)
+    : await startFixtureServerProcess(0)
   const loginUrl = new URL('/login.html', fixture.url).toString()
   const steps = []
   const artifacts = []
@@ -172,9 +172,29 @@ async function main() {
       intervalMs: 100,
     })
 
+    call('scroll slider into view', 'evaluate', {
+      expression: "(() => { const el = document.querySelector('#captcha-track'); if (!el) throw new Error('slider track not found'); el.scrollIntoView({ block: 'center', inline: 'center' }); return true; })()",
+      readOnly: true,
+    })
+    call('wait slider in viewport', 'waitForFunction', {
+      expression: "(() => { const el = document.querySelector('#captcha-track'); if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.left >= 0 && r.top >= 0 && r.right <= window.innerWidth && r.bottom <= window.innerHeight; })()",
+      timeoutMs: 5000,
+      intervalMs: 100,
+    })
+    const viewport = call('slider viewport', 'metrics', {}).value
     const thumbBox = call('bounding box slider thumb', 'boundingBox', { selector: '#captcha-thumb' }).value
     const trackBox = call('bounding box slider track', 'boundingBox', { selector: '#captcha-track' }).value
     if (!thumbBox || !trackBox) throw new Error('slider bounding boxes are missing')
+    if (!viewport || !Number.isFinite(Number(viewport.width)) || !Number.isFinite(Number(viewport.height))) {
+      throw new Error('viewport metrics are missing: ' + JSON.stringify(viewport))
+    }
+    for (const [label, box] of [['slider thumb', thumbBox], ['slider track', trackBox]]) {
+      if (!(box.w > 0 && box.h > 0)) throw new Error(label + ' bounding box is invalid: ' + JSON.stringify(box))
+      const epsilon = 0.5
+      if (box.x < -epsilon || box.y < -epsilon || box.x + box.w > viewport.width + epsilon || box.y + box.h > viewport.height + epsilon) {
+        throw new Error(`${label} is not inside viewport after scrollIntoView: box=${JSON.stringify(box)} viewport=${JSON.stringify(viewport)}`)
+      }
+    }
     const dragParams = {
       fromX: thumbBox.x + thumbBox.w / 2,
       fromY: thumbBox.y + thumbBox.h / 2,

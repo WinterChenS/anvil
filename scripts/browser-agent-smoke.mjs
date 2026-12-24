@@ -13,7 +13,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'no
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { startFixtureServer } from './browser-fixtures/server.mjs'
+import { startFixtureServerProcess } from './browser-fixtures/server.mjs'
 
 function parseArgs(argv) {
   const options = {
@@ -88,7 +88,7 @@ async function main() {
 
   const fixture = options.baseUrl
     ? { url: options.baseUrl, close: async () => {} }
-    : await startFixtureServer(0)
+    : await startFixtureServerProcess(0)
   const steps = []
   const screenshots = []
   const state = { fixtureUrl: fixture.url, bridgePort, screenshotDir: options.screenshotDir, p1: {} }
@@ -157,6 +157,29 @@ async function main() {
     return call(name, 'waitForFunction', { expression, timeoutMs, intervalMs: 100 })
   }
 
+  async function scrollTargetIntoView(name, selector) {
+    const selectorLiteral = JSON.stringify(selector)
+    call(`${name} scroll into view`, 'evaluate', {
+      expression: `(() => { const el = document.querySelector(${selectorLiteral}); if (!el) throw new Error('target not found: ' + ${selectorLiteral}); el.scrollIntoView({ block: 'center', inline: 'center' }); return true; })()`,
+      readOnly: true,
+    })
+    const visibilityExpression = `(() => { const el = document.querySelector(${selectorLiteral}); if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.left >= 0 && r.top >= 0 && r.right <= window.innerWidth && r.bottom <= window.innerHeight; })()`
+    await waitForFunction(`${name} in viewport`, visibilityExpression, 5000)
+    const viewport = call(`${name} viewport`, 'metrics', {}).value
+    const box = call(`${name} bounding box`, 'boundingBox', { selector }).value
+    if (!viewport || !Number.isFinite(Number(viewport.width)) || !Number.isFinite(Number(viewport.height))) {
+      throw new Error(`${name}: viewport metrics are missing: ${JSON.stringify(viewport)}`)
+    }
+    if (!box || !(box.w > 0 && box.h > 0)) {
+      throw new Error(`${name}: invalid bounding box for ${selector}: ${JSON.stringify(box)}`)
+    }
+    const epsilon = 0.5
+    if (box.x < -epsilon || box.y < -epsilon || box.x + box.w > viewport.width + epsilon || box.y + box.h > viewport.height + epsilon) {
+      throw new Error(`${name}: target ${selector} is not inside viewport after scrollIntoView: box=${JSON.stringify(box)} viewport=${JSON.stringify(viewport)}`)
+    }
+    return box
+  }
+
   try {
     const fixtureOpened = call('open fixture tab', 'newTab', { url: fixture.url })
     state.fixtureTabId = fixtureOpened.value && fixtureOpened.value.activeId
@@ -195,7 +218,7 @@ async function main() {
     call('press ctrl+shift+a', 'press', { ref: nameInput.ref, key: 'a', modifiers: ['Control', 'Shift'] })
     await waitForFunction('key modifiers recorded', "window.fixtureState.lastKey && window.fixtureState.lastKey.ctrlKey === true && window.fixtureState.lastKey.shiftKey === true")
 
-    const pointerBox = call('bounding box pointer slider', 'boundingBox', { selector: '#slider-pointer' }).value
+    const pointerBox = await scrollTargetIntoView('pointer slider', '#slider-pointer')
     call('drag pointer slider', 'drag', {
       fromX: pointerBox.x + 18,
       fromY: pointerBox.y + pointerBox.h / 2,
@@ -207,7 +230,7 @@ async function main() {
     })
     await waitForFunction('pointer slider moved', 'window.fixtureState.sliderPointer > 50')
 
-    const mouseBox = call('bounding box mouse slider', 'boundingBox', { selector: '#slider-mouse' }).value
+    const mouseBox = await scrollTargetIntoView('mouse slider', '#slider-mouse')
     call('drag mouse slider', 'drag', {
       fromX: mouseBox.x + 18,
       fromY: mouseBox.y + mouseBox.h / 2,
@@ -218,8 +241,11 @@ async function main() {
     })
     await waitForFunction('mouse slider moved', 'window.fixtureState.sliderMouse > 50')
 
+    await scrollTargetIntoView('hover target', '#hover-box')
     call('hover', 'hover', { selector: '#hover-box' })
+    await scrollTargetIntoView('double click target', '#dbl-box')
     call('double click', 'dblclick', { selector: '#dbl-box' })
+    await scrollTargetIntoView('long press target', '#long-box')
     call('long press', 'longPress', { selector: '#long-box', durationMs: 600 })
     await waitForFunction('interactions counted', 'window.fixtureState.hoverEvents >= 1 && window.fixtureState.dblClicks >= 1 && window.fixtureState.longPresses >= 1')
 

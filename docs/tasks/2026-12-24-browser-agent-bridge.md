@@ -10,6 +10,7 @@
 | 02 | [BROWSER-02] | 浏览器面板 Agent 能力 P1（弹窗、文件上传/下载、cookies/storage 授权、多 tab/window.open、登录+滑块验收夹具） | REVIEW | 代码、Rust 单测/JS 语法检查、夹具与验收脚本、设计文档已完成；隔离实例真机验收待协调者执行 |
 | 03 | [BROWSER-03] | 浏览器面板 Agent 能力 P2（handOff、审计/策略、隔离 profile、可信/headed 输入）及收尾文档/测试 | REVIEW | 代码、Rust 单测、JS/脚本语法检查、无真实桌面失败语义测试、设计与任务文档已完成；真机桌面（含 macOS Accessibility 可信输入）验收待协调者执行 |
 | 04 | [BROWSER-04] | 修复页面 runtime `handle()` 内 `var setValue` 遮蔽外层 `setValue` helper 导致 `fill` 抛 `setValue is not a function` | REVIEW | 变量改名 `storedValue` + Node 最小 DOM stub 回归脚本 + Rust 静态单测；`node --check`、回归脚本与 `cargo test --locked -p anvil --offline -- browser:: bridge::` 通过；隔离实例真机复验待协调者重跑 |
+| 05 | [BROWSER-05] | 修复验收脚本真机隔离问题：夹具服务器与同步 CLI 调用同进程导致事件循环阻塞；pointer/mouse slider 及 hover/dblclick/longPress 未先滚动到视口内 | REVIEW | 默认夹具改为独立子进程（`startFixtureServerProcess`，保留 `startFixtureServer`）；slider/交互目标先 `scrollIntoView` 并断言 bbox 在视口内；`node --check`、子进程阻塞取页冒烟、`server.mjs` 直接监听输出 JSON、缺 CLI exit 2 验证通过；真机隔离复验待协调者执行 |
 
 ## 实现范围
 
@@ -113,6 +114,17 @@
   - `node scripts/browser-runtime-check.mjs`：exit 0，输出 `{"ok":true,...}`，`fill` 回复 `ok:true`、target `input: Email`、value `filled by runtime check`、events `["input","change"]`，storage `set/get` 通过。
   - `cargo test --locked -p anvil --offline -- browser:: bridge::`（`CARGO_TARGET_DIR=/Volumes/work/anvil-target`，临时软链主仓库只读 `frontend/dist`/`vendor` 后已清理）：exit 0；49 passed / 0 failed（含新增静态单测）。
 - 未执行：未启动桌面 App/未操作真实用户 Anvil；隔离实例 `scripts/browser-agent-login-acceptance.mjs` 真机复验待协调者重跑。
+
+## [BROWSER-05] 验收脚本修复记录与实际测试结果
+
+- 根因 1：`browser-agent-smoke.mjs` / `browser-agent-login-acceptance.mjs` 默认用 `startFixtureServer(0)` 在当前 Node 进程启动夹具 HTTP 服务器，但后续 `runCli()` 使用 `spawnSync` 同步阻塞事件循环，浏览器请求无法被响应，第一页 loading 直到 `waitForFunction` 超时。改为在 `scripts/browser-fixtures/server.mjs` 导出 `startFixtureServerProcess(port, options)`：用 `spawn(process.execPath, [server.mjs, port], {stdio:['ignore','pipe','pipe']})` 启动独立子进程，读取 stdout 首行 JSON 的 `url/port`，持续 drain stdout/stderr，处理启动超时、子进程提前退出和 spawn error，`close()` 先 SIGTERM 等待退出并在 2s 后 SIGKILL 兜底；传 `--base-url` 时仍不启动子进程，原 `startFixtureServer` 保留。
+- 根因 2：`browser-agent-smoke.mjs` 在点击 iframe/shadow 后页面已滚动，直接用 `boundingBox` 的 viewport 坐标拖 slider；slider 在视口外（y 负）时 pointerdown 落到 documentElement，`fixtureState.sliderPointer` 保持 0。现读取 slider bbox 前用只读 `evaluate` 执行 `scrollIntoView({block:'center', inline:'center'})`，再 `waitForFunction` 确认目标在视口内并断言 `boundingBox` 不越界；pointer/mouse slider 与 hover/dblclick/longPress 目标都走同一滚动+断言流程，仍保留 `sliderPointer > 50` / `sliderMouse > 50` 与 fixture 交互断言。登录验收同样先滚动 `#captcha-track` 并断言 thumb/track 在视口内再拖拽。
+- 实际命令与结果（Node v22.19.0，`/Users/winterchen/.nvm/versions/node/v22.19.0/bin/node`）：
+  - `node --check scripts/browser-fixtures/server.mjs && node --check scripts/browser-agent-smoke.mjs && node --check scripts/browser-agent-login-acceptance.mjs`：exit 0。
+  - 子进程夹具冒烟（`startFixtureServerProcess(0)`，父进程 `spawnSync` 阻塞期间用子进程 fetch `/index.html` 与 `/login.html`）：两页 200，`close()` 后子进程退出，`close()` 可重复调用；原 `startFixtureServer(0)` 进程内仍返回 200：exit 0。
+  - `node scripts/browser-fixtures/server.mjs 61618` 直接运行：首行输出 `{"port":61618,"url":"http://127.0.0.1:61618/"}`，SIGTERM 正常退出（61617 被本机现有进程占用，未触碰该进程）。
+  - `HOME=<临时目录>` 缺 CLI 分别运行两个验收脚本：均快速 exit 2（`anvil-browser CLI not found`），无挂起，未读取/触碰用户真实配置或 `/Applications/Anvil.app`。
+- 限制：未对正在运行的隔离 Anvil 实例执行 smoke/login 真机复验；由协调者按上方隔离实例命令重跑。
 
 ## 真实端到端验收（待协调者，隔离实例）
 
