@@ -12,6 +12,7 @@
 | 04 | [BROWSER-04] | 修复页面 runtime `handle()` 内 `var setValue` 遮蔽外层 `setValue` helper 导致 `fill` 抛 `setValue is not a function` | REVIEW | 变量改名 `storedValue` + Node 最小 DOM stub 回归脚本 + Rust 静态单测；`node --check`、回归脚本与 `cargo test --locked -p anvil --offline -- browser:: bridge::` 通过；隔离实例真机复验待协调者重跑 |
 | 05 | [BROWSER-05] | 修复验收脚本真机隔离问题：夹具服务器与同步 CLI 调用同进程导致事件循环阻塞；pointer/mouse slider 及 hover/dblclick/longPress 未先滚动到视口内 | REVIEW | 默认夹具改为独立子进程（`startFixtureServerProcess`，保留 `startFixtureServer`）；slider/交互目标先 `scrollIntoView` 并断言 bbox 在视口内；`node --check`、子进程阻塞取页冒烟、`server.mjs` 直接监听输出 JSON、缺 CLI exit 2 验证通过；真机隔离复验待协调者执行 |
 | 06 | [BROWSER-06] | 修复同步弹窗策略优先级：`dialog {action, once:true}` 一次性策略必须优先于 `setDialogPolicy {auto:true}` 并在消费后清理 | REVIEW | `currentDialogPolicy()` 改为 one-shot > auto > native + fake DOM 行为回归覆盖 + Rust 静态顺序断言；`node --check`、回归脚本与 `cargo test --locked -p anvil --offline -- browser:: bridge::` 通过；真机 smoke 复验待协调者重跑 |
+| 07 | [BROWSER-07] | 修复浏览器动作审计/响应 `post_state.textSummary`、`page text` 与动作 overlay 泄露页面内 agent UI 文案/密码前缀的问题 | REVIEW | `collectVisibleText` 共享文本 helper 排除 `[data-anvil-ui]`/动作/右键/快照/handoff overlay；密码 `fill` 标签改为 `输入密码`，`shortOf`/`ariaName`/`describe` 对密码框不读 `value`；fake DOM 回归与 Rust 静态单测通过；真机复验待协调者重跑 |
 
 ## 实现范围
 
@@ -138,6 +139,21 @@
   - `node --check src-tauri/src/browser_runtime.js && node --check scripts/browser-runtime-check.mjs && node scripts/browser-runtime-check.mjs`（Node v22.19.0，位于 `~/.nvm/versions/node/v22.19.0/bin/node`）：exit 0；输出 `{"ok":true,...}`，`fill`/`storage` 原有断言与新增 `dialogs:{native:3,auto:3,oneShot:2}` 均通过。
   - `cargo test --locked -p anvil --offline -- browser:: bridge::`（`CARGO_TARGET_DIR=/Volumes/work/anvil-target`，`ORT_STRATEGY=system`、`ORT_LIB_LOCATION`、`CMAKE_PROJECT_INCLUDE` 指向主仓库只读资源，测试期间临时软链 `vendor` 与 `frontend/dist` 后已清理）：exit 0；50 passed / 0 failed（含新增 `browser_runtime_dialog_policy_prefers_one_shot_over_auto`）。
 - 未执行：未启动桌面 App、未操作真实用户 Anvil；隔离实例真机 smoke `one-shot confirm dismissed` 复验待协调者重跑。
+
+## [BROWSER-07] 修复记录与实际测试结果
+
+- 根因 1：`buildPostState()` 的 `textSummary` 使用 `document.body.innerText || textContent`，`text` 方法直接返回 `document.body.innerText`。页面 runtime 把动作提示 `#__anvil_action`、右键菜单 `#__anvil_context`、handoff banner 与 `#__anvil_snapshot_overlay` 作为 `document.body` 子节点挂载，因此刚执行 `click`/`fill` 后会把「点击『…』」「输入『…』」等 agent 自己的 overlay 文案收进响应 `post_state`（并随 bridge 审计 JSONL 落盘）。
+- 根因 2：`fill` 分支对所有目标统一调用 `showAction(..., '输入「' + clip(text, 20) + '」')`；目标为 `<input type="password">` 时会把密码前 20 字直接写进 `#__anvil_bubble`，随后被 `body.innerText` 采集。`shortOf()` 又以 `tagName === 'INPUT' ? el.value : ''` 作为兜底标签，密码框会在 click/dblclick/longPress 标签里泄露 value。
+- 修复：
+  - `src-tauri/src/browser_runtime.js` 新增 `isAnvilUiElement()`（`[data-anvil-ui]` 任意值 + `__anvil_action`/`__anvil_arrow`/`__anvil_ripple`/`__anvil_bubble`/`__anvil_context`/`__anvil_snapshot_overlay`）、`isHiddenForText()` 与共享 `collectVisibleText(root, limit)`：递归遍历文本节点/最小 DOM shim，跳过 `isSkippedTag`（script/style/noscript/template/head 等）和所有 agent UI overlay 子树，正文正常页面文字/中文/延迟显示内容保留并按长度截断（`post_state.textSummary` 400、`text` 30000）。`buildPostState()` 与 `text` 方法共用该 helper；`collectElements()` 同样跳过 overlay，避免 snapshot/按文本查找命中 agent UI。
+  - 密码框处理：`fill` 在 `isPasswordField(field.el)` 时 `showAction` 标签固定为 `输入密码`（不包含 `text` 任何字符）；`shortOf()` 对 password input 不再读取 `el.value`，仅使用安全的 `aria-label`/`placeholder` 文本，缺省返回 `密码框`；`ariaName()`、`describe()` 对 password input 也不读取 value；snapshot 对 password 行 `text` 置空、`name` 只取 placeholder/title/name、`value` 维持 `••••`。审计 redaction 逻辑未改动。
+- 回归测试：
+  - `scripts/browser-runtime-check.mjs` fake DOM 扩展普通页面文本/中文与 `[data-anvil-ui]`/`#__anvil_context`/handoff/`#__anvil_snapshot_overlay` overlay（含密码旧文案），执行 `fill` 密码框并断言：动作 UI/`#__anvil_bubble` 文本为 `输入密码` 且不含测试密码；`post_state.textSummary` 不含测试密码及「输入『/点击『」等 overlay 文案、仍保留普通页面/中文；随后加入延迟显示文本并调用 `text` 方法同样排除 overlay 且保留页面文本；对密码框 `click` 时 `shortOf` 使用安全 placeholder、不含 value；`fill`/`click`/`dialogs` 响应的 `post_state.focused.name` 为 placeholder 且整包 JSON 无密码；`snapshot` 密码行 `value=••••`、`name=placeholder`、`text=''`。
+  - `src-tauri/src/browser.rs` 新增静态单测 `browser_runtime_redacts_password_and_excludes_agent_overlays_from_text`，断言密码 `fill` 标签分支、`shortOf`/`ariaName` 密码 分支 位于 `el.value` 读取之前、`data-anvil-ui`/overlay id 过滤与 `collectVisibleText(body, 400)`/`collectVisibleText(document.body, 30000)` 共享调用存在。
+- 实际命令与结果（macOS arm64，Node v22.19.0 位于 `/Users/winterchen/.nvm/versions/node/v22.19.0/bin/node`）：
+  - `node --check src-tauri/src/browser_runtime.js && node --check scripts/browser-runtime-check.mjs && node scripts/browser-runtime-check.mjs`：exit 0；输出 `{"ok":true,...}`，`fill`/`storage`/`dialogs` 旧断言与新增 redaction 断言全部通过（action overlay 文本脱敏、textSummary/page text 排除 overlay、密码快照 `••••`）。
+  - `cargo test --locked -p anvil --offline -- browser:: bridge::`（`CARGO_TARGET_DIR=/Volumes/work/anvil-target`、`ORT_STRATEGY=system`、`ORT_LIB_LOCATION`/`CMAKE_PROJECT_INCLUDE` 指向主仓库只读资源；测试期间临时软链 `vendor`/`frontend/dist`，命令退出后已清理）：exit 0；51 passed / 0 failed（含新增静态单测）。
+- 未执行：未启动桌面 App、未操作真实用户 Anvil；隔离实例真机 smoke/login 验收复验待协调者执行。
 
 ## 真实端到端验收（待协调者，隔离实例）
 

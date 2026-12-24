@@ -169,12 +169,80 @@
   function describe(el) {
     if (!el) return '';
     var tag = tagOf(el);
+    // Password controls never expose their value in target descriptions.
+    if (isPasswordField(el)) return tag;
     var text = (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ');
     return tag + (text ? ': ' + text.slice(0, 80) : '');
   }
   function isSkippedTag(el) {
     var tag = tagOf(el);
     return tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'template' || tag === 'meta' || tag === 'link' || tag === 'base' || tag === 'head';
+  }
+  function isAnvilUiElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    try {
+      if (el.hasAttribute && el.hasAttribute('data-anvil-ui')) return true;
+    } catch (error) {}
+    var id = '';
+    try { id = el.id || (el.getAttribute && el.getAttribute('id')) || ''; } catch (error) { id = ''; }
+    return id === '__anvil_action' || id === '__anvil_arrow' || id === '__anvil_ripple' ||
+      id === '__anvil_bubble' || id === '__anvil_context' || id === '__anvil_snapshot_overlay';
+  }
+  function isHiddenForText(el) {
+    if (!el || el.nodeType !== 1) return false;
+    try {
+      if (el.hasAttribute && el.hasAttribute('hidden')) return true;
+    } catch (error) {}
+    if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) return true;
+    return false;
+  }
+  // Visible page text used by post_state.textSummary and the `text` method.
+  // Walks text nodes (or minimal DOM shim children/textContent) and skips
+  // scripts/styles plus every agent-owned overlay ([data-anvil-ui] subtrees
+  // and action/context/snapshot roots) so action labels never leak.
+  function collectVisibleText(root, limit) {
+    var max = Math.max(1, Number(limit) || 4000);
+    var parts = [];
+    var total = 0;
+    function push(raw) {
+      if (total >= max) return;
+      var clean = String(raw == null ? '' : raw).replace(/\s+/g, ' ').trim();
+      if (!clean) return;
+      if (clean.length > max - total) clean = clean.slice(0, max - total);
+      if (!clean) return;
+      parts.push(clean);
+      total += clean.length + 1;
+    }
+    function walk(node, depth) {
+      if (!node || total >= max || depth > 80) return;
+      var type = node.nodeType;
+      if (type === 3) {
+        push(node.nodeValue != null ? node.nodeValue : node.textContent);
+        return;
+      }
+      if (type !== 1 && type !== 9 && type !== 11) return;
+      if (type === 1 && (isSkippedTag(node) || isAnvilUiElement(node) || isHiddenForText(node))) return;
+      var hasChildNodes = node.childNodes !== undefined && node.childNodes !== null;
+      if (hasChildNodes) {
+        var childNodes = node.childNodes;
+        if (childNodes.length > 0) {
+          for (var i = 0; i < childNodes.length && total < max; i++) walk(childNodes[i], depth + 1);
+          return;
+        }
+        if (node.children && node.children.length > 0) {
+          for (var j = 0; j < node.children.length && total < max; j++) walk(node.children[j], depth + 1);
+        } else if (type === 1 && node.textContent) {
+          push(node.textContent);
+        }
+        return;
+      }
+      // Minimal DOM shims used in Node vm regressions expose children/textContent but no childNodes.
+      if (type === 1) push(node.innerText != null && node.innerText !== '' ? node.innerText : node.textContent);
+      var kids = node.children || [];
+      for (var k = 0; k < kids.length && total < max; k++) walk(kids[k], depth + 1);
+    }
+    if (root) walk(root, 0);
+    return parts.join(' ').slice(0, max);
   }
   function labelOf(el) {
     var tag = tagOf(el);
@@ -214,7 +282,7 @@
     var unsupported = [];
     function walk(el, doc, win, frames, path, shadowFlag, depth) {
       if (!el || el.nodeType !== 1 || entries.length > 30000 || depth > 40) return;
-      if (isSkippedTag(el)) return;
+      if (isSkippedTag(el) || isAnvilUiElement(el)) return;
       var tag = tagOf(el);
       if (tag === 'html') {
         var kids0 = el.children || [];
@@ -527,6 +595,9 @@
     }
     var tag = tagOf(el);
     if (tag === 'input') {
+      if (isPasswordField(el)) {
+        return clip(el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('name') || '', 160);
+      }
       var type = inputType(el);
       if (type === 'submit' || type === 'button' || type === 'reset') {
         return clip(el.value || el.getAttribute('value') || type, 160);
@@ -622,7 +693,7 @@
         role: roleOf(node),
         name: ariaName(node),
         type: t === 'input' ? inputType(node) : (node.getAttribute('type') || ''),
-        text: clip(textOf(node), 120),
+        text: isPasswordField(node) ? '' : clip(textOf(node), 120),
         value: valueOf(node),
         href: node.getAttribute ? (node.getAttribute('href') || '') : '',
         nameAttr: node.getAttribute ? (node.getAttribute('name') || '') : '',
@@ -995,6 +1066,11 @@
     return false;
   }
   function shortOf(el) {
+    if (isPasswordField(el)) {
+      var safeLabel = el.getAttribute('aria-label') || el.getAttribute('placeholder') || '';
+      var cleanSafe = String(safeLabel).replace(/\s+/g, ' ').trim();
+      return cleanSafe ? clip(cleanSafe, 16) : '密码框';
+    }
     var text = el.getAttribute('aria-label') || el.getAttribute('placeholder') || (el.tagName === 'INPUT' ? el.value : '') || el.innerText || '';
     var clean = String(text).replace(/\s+/g, ' ').trim();
     if (clean) return clip(clean, 16);
@@ -1727,7 +1803,7 @@
   function buildPostState() {
     var body = document.body;
     var summary = '';
-    try { summary = clip((body && (body.innerText || body.textContent)) || '', 400); } catch (error) { summary = ''; }
+    try { summary = collectVisibleText(body, 400); } catch (error) { summary = ''; }
     return {
       url: location.href,
       title: document.title,
@@ -1999,7 +2075,7 @@
       return { items: document.querySelectorAll('#__anvil_context [role="menuitem"]').length };
     }
     if (method === 'text') {
-      return (document.body ? document.body.innerText : '').slice(0, 30000);
+      return collectVisibleText(document.body, 30000);
     }
     if (method === 'title') return document.title;
     if (method === 'url') return location.href;
@@ -2070,7 +2146,8 @@
       try { field.el.focus({ preventScroll: true }); } catch (error) {}
       var fieldBox = topRect(field);
       var text = params.value == null ? '' : String(params.value);
-      showAction(fieldBox.x + fieldBox.w / 2, fieldBox.y + fieldBox.h / 2, '输入「' + clip(text, 20) + '」');
+      var fillLabel = isPasswordField(field.el) ? '输入密码' : '输入「' + clip(text, 20) + '」';
+      showAction(fieldBox.x + fieldBox.w / 2, fieldBox.y + fieldBox.h / 2, fillLabel);
       return sleep(120).then(function () {
         setValue(field.el, text);
         return describe(field.el);

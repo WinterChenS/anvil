@@ -278,6 +278,9 @@ emailInput.setAttribute('id', 'email');
 emailInput.setAttribute('type', 'text');
 emailInput.textContent = 'Email';
 body.appendChild(emailInput);
+const pageTextElement = new FakeElement('p', documentObject);
+pageTextElement.textContent = '普通页面文本 Normal page text 中文内容';
+body.appendChild(pageTextElement);
 documentObject.activeElement = body;
 
 const listeners = Object.create(null);
@@ -416,6 +419,13 @@ function plain(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
+function subtreeText(node) {
+  if (!node) return '';
+  const own = [node.textContent, node.innerText].filter((value) => typeof value === 'string' && value).join(' ');
+  const children = (node.children || []).map(subtreeText).filter(Boolean).join(' ');
+  return [own, children].filter(Boolean).join(' ');
+}
+
 function runAndWait(id, method, params) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -441,6 +451,10 @@ assert.equal(emailInput.value, 'filled by runtime check', 'fill did not set the 
 assert.ok(emailInput._events.includes('input'), 'fill did not dispatch input event');
 assert.ok(emailInput._events.includes('change'), 'fill did not dispatch change event');
 assert.ok(documentObject.activeElement === emailInput, 'fill did not focus the target');
+const fillSummary = String((fillReply.post_state && fillReply.post_state.textSummary) || '');
+assert.ok(fillSummary.includes('普通页面文本'), `fill textSummary dropped page text: ${fillSummary}`);
+assert.ok(fillSummary.includes('中文内容'), `fill textSummary dropped Chinese text: ${fillSummary}`);
+assert.ok(!fillSummary.includes('输入「'), `fill textSummary leaked action overlay label: ${fillSummary}`);
 
 const storageSetReply = await runAndWait(2, 'storage', {
   authorize: true,
@@ -621,6 +635,91 @@ assert.deepEqual(
   [['confirm', 'native']]
 );
 
+// --- BROWSER-07: password/overlay redaction ---
+const testPassword = 'browser-07-test-password-中文';
+const passwordInput = new HTMLInputElement(documentObject);
+passwordInput.setAttribute('id', 'password');
+passwordInput.setAttribute('type', 'password');
+passwordInput.setAttribute('placeholder', '账户密码');
+body.appendChild(passwordInput);
+
+const staleActionOverlay = new FakeElement('div', documentObject);
+staleActionOverlay.setAttribute('data-anvil-ui', '1');
+staleActionOverlay.setAttribute('id', '__anvil_previous_overlay');
+staleActionOverlay.textContent = '输入「' + testPassword + '」 点击「提交」';
+body.appendChild(staleActionOverlay);
+
+const contextOverlay = new FakeElement('div', documentObject);
+contextOverlay.setAttribute('id', '__anvil_context');
+contextOverlay.textContent = '点击「登录」 输入「menu-overlay-only」';
+body.appendChild(contextOverlay);
+
+const handoffOverlay = new FakeElement('div', documentObject);
+handoffOverlay.setAttribute('data-anvil-ui', 'handoff');
+handoffOverlay.textContent = '需要人工处理：overlay handoff text';
+body.appendChild(handoffOverlay);
+
+const snapshotOverlay = new FakeElement('div', documentObject);
+snapshotOverlay.setAttribute('id', '__anvil_snapshot_overlay');
+snapshotOverlay.textContent = '@1 @2 snapshot overlay';
+body.appendChild(snapshotOverlay);
+
+const passwordFillReply = await runAndWait(19, 'fill', { selector: '#password', value: testPassword });
+assert.equal(passwordFillReply.ok, true, `password fill failed: ${JSON.stringify(passwordFillReply.error || passwordFillReply)}`);
+assert.equal(passwordInput.value, testPassword, 'password fill did not set the input value');
+assert.equal(passwordFillReply.value, 'input', `password fill description leaked value: ${passwordFillReply.value}`);
+const actionBubble = documentObject.querySelector('#__anvil_bubble');
+assert.ok(actionBubble, 'action bubble missing after password fill');
+const actionUiText = subtreeText(actionBubble.parentNode);
+assert.ok(actionUiText.includes('输入密码'), `password fill action label was not redacted: ${actionUiText}`);
+assert.ok(!actionUiText.includes(testPassword), `password action UI leaked password: ${actionUiText}`);
+assert.ok(!subtreeText(actionBubble).includes(testPassword), 'action bubble text leaked password');
+assert.ok(!JSON.stringify(passwordFillReply).includes(testPassword), 'fill response leaked password');
+assert.equal(passwordFillReply.post_state.focused.name, '账户密码', 'focused name should be safe placeholder');
+const passwordSummary = String(passwordFillReply.post_state.textSummary || '');
+assert.ok(passwordSummary.includes('普通页面文本'), `password fill textSummary dropped page text: ${passwordSummary}`);
+assert.ok(passwordSummary.includes('Normal page text'), `password fill textSummary dropped English text: ${passwordSummary}`);
+assert.ok(passwordSummary.includes('中文内容'), `password fill textSummary dropped Chinese text: ${passwordSummary}`);
+for (const forbidden of [testPassword, '输入「', '点击「', '需要人工处理：overlay handoff text', '@1 @2 snapshot overlay']) {
+  assert.ok(!passwordSummary.includes(forbidden), `password fill textSummary leaked ${forbidden}: ${passwordSummary}`);
+}
+
+const delayedTextElement = new FakeElement('div', documentObject);
+delayedTextElement.textContent = '延迟显示的页面内容';
+body.appendChild(delayedTextElement);
+const textReply = await runAndWait(20, 'text', {});
+assert.equal(textReply.ok, true, `text failed: ${JSON.stringify(textReply.error || textReply)}`);
+const pageText = String(textReply.value || '');
+assert.ok(pageText.includes('普通页面文本'), `text method dropped page text: ${pageText}`);
+assert.ok(pageText.includes('中文内容'), `text method dropped Chinese text: ${pageText}`);
+assert.ok(pageText.includes('延迟显示的页面内容'), `text method dropped delayed page text: ${pageText}`);
+for (const forbidden of [testPassword, '输入「', '点击「', '需要人工处理：overlay handoff text', '@1 @2 snapshot overlay', 'menu-overlay-only']) {
+  assert.ok(!pageText.includes(forbidden), `text method leaked ${forbidden}: ${pageText}`);
+}
+assert.ok(pageText.length <= 30000, `text method exceeded length limit: ${pageText.length}`);
+
+const passwordClickReply = await runAndWait(21, 'click', { selector: '#password' });
+assert.equal(passwordClickReply.ok, true, `password click failed: ${JSON.stringify(passwordClickReply.error || passwordClickReply)}`);
+const clickBubble = documentObject.querySelector('#__anvil_bubble');
+assert.ok(clickBubble, 'action bubble missing after password click');
+assert.ok(String(clickBubble.textContent).includes('账户密码'), `shortOf password should use safe placeholder: ${clickBubble.textContent}`);
+assert.ok(!String(clickBubble.textContent).includes(testPassword), `shortOf password leaked value: ${clickBubble.textContent}`);
+assert.ok(!JSON.stringify(passwordClickReply).includes(testPassword), 'click response leaked password');
+
+const passwordDialogsReply = await runAndWait(22, 'dialogs', {});
+assert.equal(passwordDialogsReply.ok, true, `dialogs failed: ${JSON.stringify(passwordDialogsReply.error || passwordDialogsReply)}`);
+assert.ok(!JSON.stringify(passwordDialogsReply).includes(testPassword), 'dialogs response leaked password');
+assert.equal(passwordDialogsReply.post_state.focused.name, '账户密码', 'dialogs post_state focused name leaked password');
+
+const passwordSnapshotReply = await runAndWait(23, 'snapshot', {});
+assert.equal(passwordSnapshotReply.ok, true, `snapshot failed: ${JSON.stringify(passwordSnapshotReply.error || passwordSnapshotReply)}`);
+assert.ok(!JSON.stringify(passwordSnapshotReply).includes(testPassword), 'snapshot response leaked password');
+const passwordRow = plain(passwordSnapshotReply.value).find((row) => row.type === 'password');
+assert.ok(passwordRow, 'snapshot missing password input row');
+assert.equal(passwordRow.value, '••••', `snapshot password value not masked: ${passwordRow.value}`);
+assert.equal(passwordRow.name, '账户密码', `snapshot password name leaked value: ${passwordRow.name}`);
+assert.equal(passwordRow.text, '', `snapshot password text should be empty: ${passwordRow.text}`);
+
 const errorReplies = invocations.filter((entry) => entry.reply && entry.reply.id != null && entry.reply.ok === false);
 assert.deepEqual(errorReplies, [], `unexpected runtime errors: ${JSON.stringify(errorReplies)}`);
 
@@ -633,6 +732,13 @@ console.log(
       native: nativeDialogsReply.value.count,
       auto: autoDialogsReply.value.count,
       oneShot: oneShotConsumedReply.value.count,
+    },
+    redaction: {
+      actionLabel: actionBubble.textContent,
+      focusedName: passwordFillReply.post_state.focused.name,
+      textSummaryLength: passwordSummary.length,
+      pageTextLength: pageText.length,
+      passwordSnapshotValue: passwordRow.value,
     },
   })
 );

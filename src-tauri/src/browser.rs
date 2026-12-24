@@ -7202,6 +7202,69 @@ mod placement_tests {
     }
 
     #[test]
+    fn browser_runtime_redacts_password_and_excludes_agent_overlays_from_text() {
+        let script = page_runtime("t1", "secret-token", 57121);
+        assert!(script.contains("function isPasswordField(el)"));
+        // Password fill overlay labels never include the typed characters.
+        assert!(script.contains(
+            "var fillLabel = isPasswordField(field.el) ? '输入密码' : '输入「' + clip(text, 20) + '」';"
+        ));
+        // Password targets never read `el.value` in describe/shortOf/ariaName.
+        assert!(script.contains("if (isPasswordField(el)) return tag;"));
+        let short_start = script
+            .find("function shortOf(el)")
+            .expect("shortOf missing");
+        let short_end = script[short_start..]
+            .find("function actWithHint")
+            .expect("actWithHint missing")
+            + short_start;
+        let short_body = &script[short_start..short_end];
+        let short_guard = short_body
+            .find("if (isPasswordField(el))")
+            .expect("shortOf password guard missing");
+        let short_value = short_body
+            .find("el.value")
+            .expect("shortOf fallback value read missing");
+        assert!(short_guard < short_value, "shortOf must guard password before el.value");
+        assert!(short_body.contains("return cleanSafe ? clip(cleanSafe, 16) : '密码框';"));
+
+        let aria_start = script
+            .find("function ariaName(el)")
+            .expect("ariaName missing");
+        let aria_end = script[aria_start..]
+            .find("function valueOf(el)")
+            .expect("valueOf missing")
+            + aria_start;
+        let aria_body = &script[aria_start..aria_end];
+        let aria_guard = aria_body
+            .find("if (isPasswordField(el))")
+            .expect("ariaName password guard missing");
+        let aria_value = aria_body
+            .find("el.value")
+            .expect("ariaName submit value read missing");
+        assert!(aria_guard < aria_value, "ariaName must guard password before el.value");
+
+        // textSummary and text() share a visible-text helper that skips every
+        // agent-owned overlay subtree via data-anvil-ui or overlay ids.
+        assert!(script.contains("function isAnvilUiElement(el)"));
+        assert!(script.contains("el.hasAttribute('data-anvil-ui')"));
+        assert!(script.contains("if (isSkippedTag(el) || isAnvilUiElement(el)) return;"));
+        assert!(script.contains("function collectVisibleText(root, limit)"));
+        assert!(script.contains("collectVisibleText(body, 400)"));
+        assert!(script.contains("collectVisibleText(document.body, 30000)"));
+        for needle in [
+            "__anvil_action",
+            "__anvil_context",
+            "__anvil_snapshot_overlay",
+            "__anvil_bubble",
+        ] {
+            assert!(script.contains(needle), "runtime is missing overlay id {needle}");
+        }
+        // scripts/browser-runtime-check.mjs exercises password fill/click,
+        // overlay exclusion in post_state/text and snapshot masking in fake DOM.
+    }
+
+    #[test]
     fn switch_tab_alias_resolves_id_title_url_and_index() {
         let browser = Browser::new();
         let make_tab = |id: &str, url: &str, title: &str| Tab {
