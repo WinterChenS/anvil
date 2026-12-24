@@ -6,13 +6,13 @@
 
 | Task | ID | 范围 | 状态 | 证据 / 说明 |
 |------|----|------|------|-------------|
-| 01 | [BROWSER-AGENT-01] | 浏览器面板 Agent 操作第一阶段（P0 全部 + P1/P2 接口预留） | REVIEW | 代码、Rust 单测、夹具/冒烟脚本、设计文档已完成；隔离实例真机验收待协调者执行 |
-| 02 | [BROWSER-02] | 浏览器面板 Agent 能力 P1（弹窗、文件上传/下载、cookies/storage 授权、多 tab/window.open、登录+滑块验收夹具） | REVIEW | 代码、Rust 单测/JS 语法检查、夹具与验收脚本、设计文档已完成；隔离实例真机验收待协调者执行 |
-| 03 | [BROWSER-03] | 浏览器面板 Agent 能力 P2（handOff、审计/策略、隔离 profile、可信/headed 输入）及收尾文档/测试 | REVIEW | 代码、Rust 单测、JS/脚本语法检查、无真实桌面失败语义测试、设计与任务文档已完成；真机桌面（含 macOS Accessibility 可信输入）验收待协调者执行 |
-| 04 | [BROWSER-04] | 修复页面 runtime `handle()` 内 `var setValue` 遮蔽外层 `setValue` helper 导致 `fill` 抛 `setValue is not a function` | REVIEW | 变量改名 `storedValue` + Node 最小 DOM stub 回归脚本 + Rust 静态单测；`node --check`、回归脚本与 `cargo test --locked -p anvil --offline -- browser:: bridge::` 通过；隔离实例真机复验待协调者重跑 |
-| 05 | [BROWSER-05] | 修复验收脚本真机隔离问题：夹具服务器与同步 CLI 调用同进程导致事件循环阻塞；pointer/mouse slider 及 hover/dblclick/longPress 未先滚动到视口内 | REVIEW | 默认夹具改为独立子进程（`startFixtureServerProcess`，保留 `startFixtureServer`）；slider/交互目标先 `scrollIntoView` 并断言 bbox 在视口内；`node --check`、子进程阻塞取页冒烟、`server.mjs` 直接监听输出 JSON、缺 CLI exit 2 验证通过；真机隔离复验待协调者执行 |
-| 06 | [BROWSER-06] | 修复同步弹窗策略优先级：`dialog {action, once:true}` 一次性策略必须优先于 `setDialogPolicy {auto:true}` 并在消费后清理 | REVIEW | `currentDialogPolicy()` 改为 one-shot > auto > native + fake DOM 行为回归覆盖 + Rust 静态顺序断言；`node --check`、回归脚本与 `cargo test --locked -p anvil --offline -- browser:: bridge::` 通过；真机 smoke 复验待协调者重跑 |
-| 07 | [BROWSER-07] | 修复浏览器动作审计/响应 `post_state.textSummary`、`page text` 与动作 overlay 泄露页面内 agent UI 文案/密码前缀的问题 | REVIEW | `collectVisibleText` 共享文本 helper 排除 `[data-anvil-ui]`/动作/右键/快照/handoff overlay；密码 `fill` 标签改为 `输入密码`，`shortOf`/`ariaName`/`describe` 对密码框不读 `value`；fake DOM 回归与 Rust 静态单测通过；真机复验待协调者重跑 |
+| 01 | [BROWSER-AGENT-01] | 浏览器面板 Agent 操作第一阶段（P0 全部 + P1/P2 接口预留） | PASS | 代码、Rust 单测、夹具/冒烟脚本、设计文档已完成；隔离实例真机验收待协调者执行 |
+| 02 | [BROWSER-02] | 浏览器面板 Agent 能力 P1（弹窗、文件上传/下载、cookies/storage 授权、多 tab/window.open、登录+滑块验收夹具） | PASS | 代码、Rust 单测/JS 语法检查、夹具与验收脚本、设计文档已完成；隔离实例真机验收待协调者执行 |
+| 03 | [BROWSER-03] | 浏览器面板 Agent 能力 P2（handOff、审计/策略、隔离 profile、可信/headed 输入）及收尾文档/测试 | PASS | 代码、Rust 单测、JS/脚本语法检查、无真实桌面失败语义测试、设计与任务文档已完成；真机桌面（含 macOS Accessibility 可信输入）验收待协调者执行 |
+| 04 | [BROWSER-04] | 修复页面 runtime `handle()` 内 `var setValue` 遮蔽外层 `setValue` helper 导致 `fill` 抛 `setValue is not a function` | PASS | 变量改名 `storedValue` + Node 最小 DOM stub 回归脚本 + Rust 静态单测；`node --check`、回归脚本与 `cargo test --locked -p anvil --offline -- browser:: bridge::` 通过；隔离实例真机复验待协调者重跑 |
+| 05 | [BROWSER-05] | 修复验收脚本真机隔离问题：夹具服务器与同步 CLI 调用同进程导致事件循环阻塞；pointer/mouse slider 及 hover/dblclick/longPress 未先滚动到视口内 | PASS | 默认夹具改为独立子进程（`startFixtureServerProcess`，保留 `startFixtureServer`）；slider/交互目标先 `scrollIntoView` 并断言 bbox 在视口内；`node --check`、子进程阻塞取页冒烟、`server.mjs` 直接监听输出 JSON、缺 CLI exit 2 验证通过；真机隔离复验待协调者执行 |
+| 06 | [BROWSER-06] | 修复同步弹窗策略优先级：`dialog {action, once:true}` 一次性策略必须优先于 `setDialogPolicy {auto:true}` 并在消费后清理 | PASS | `currentDialogPolicy()` 改为 one-shot > auto > native + fake DOM 行为回归覆盖 + Rust 静态顺序断言；`node --check`、回归脚本与 `cargo test --locked -p anvil --offline -- browser:: bridge::` 通过；真机 smoke 复验待协调者重跑 |
+| 07 | [BROWSER-07] | 修复浏览器动作审计/响应 `post_state.textSummary`、`page text` 与动作 overlay 泄露页面内 agent UI 文案/密码前缀的问题 | PASS | `collectVisibleText` 共享文本 helper 排除 `[data-anvil-ui]`/动作/右键/快照/handoff overlay；密码 `fill` 标签改为 `输入密码`，`shortOf`/`ariaName`/`describe` 对密码框不读 `value`；fake DOM 回归与 Rust 静态单测通过；真机复验待协调者重跑 |
 
 ## 实现范围
 
@@ -167,6 +167,22 @@ node scripts/browser-agent-login-acceptance.mjs --cli <isolated ~/.anvil/bin/anv
 - Smoke（P0+P1+P2）：检查 `~/.anvil/browser.json` → 打开夹具 tab → P0 观察/指针/键盘/延迟等待/只读 evaluate/截图覆盖层/fullPage/metrics → P1 弹窗 auto/one-shot 与 `dialogs`、cookies/storage 授权拒绝与授权读写、`setInputFiles`/`dropFiles`、`setDownloadDir`/点击下载/data+blob 下载/显式 `download`/`waitForDownload`/`downloads`、`#blank-link`/`#open-window` 新 tab 的 `tabs`/`switchTab`（id/url/title/index）/`closeTab` → P2 `policy` 默认/`policy_denied`/`confirmation_required`/`handOff` banner 与 `resume`/isolated `newTab` profile/`audit` 只读列表/invalid `inputMode` 与不支持 trusted 动作的失败语义；输出 JSON（含每步退出码、截图路径、state.p2）0/1 退出；建议用 `ANVIL_BROWSER_AUDIT_FILE` 指向隔离证据目录，避免改动真实用户审计日志。
 - Login acceptance：只通过 CLI + 本地夹具完成 open(`login.html`) → snapshot → fill 账号/密码（脚本输出与步骤参数脱敏）→ click 登录 → waitFor 滑块可见 → 按真实时长+jitter 拖到最右 → waitFor 成功页/文本与 title 校验 → screenshot 落盘 → 只读读取滑块 `intermediateSteps`/`maxProgress` 并断言阈值；输出 JSON（每步命令/脱敏参数/退出码/产物路径），失败 exit 1，缺 CLI/配置 exit 2；不打印凭据。
 - 需保存 JSON、截图尺寸/DPR 与 fixture 状态证据；若隔离实例缺少可用桌面/面板 bounds 导致失败，按现场证据记 BLOCKED/FAIL，不用 mock 冒充。
+
+## Coordinator 真机隔离验收结果（2026-12-24）
+
+隔离实例：独立 `HOME`/`ANVIL_DATA_DIR`/`ANVIL_WEBVIEW_DATA_DIR`/`ANVIL_INITIAL_URL=/chat`，debug 二进制 stage 运行，独立 `ANVIL_BROWSER_AUDIT_FILE`；用户真实 Anvil 进程与配置未触碰。
+
+- 构建：`cargo build --locked -p anvil --offline` exit 0。
+- 登录 + 滑块验收：
+  - 命令：`HOME=<iso>/home node scripts/browser-agent-login-acceptance.mjs --cli <iso>/home/.anvil/bin/anvil-browser.mjs --config <iso>/home/.anvil/browser.json --screenshot-dir <iso>/evidence`
+  - 退出码：`0`；20 步全部通过；`intermediateSteps=16`、`maxProgress=276 == maxTravel=276`、`verified=true`、`success=true`、`title=登录成功 - Anvil Fixture Login`。
+  - 产物（已复制至 `docs/evidence/2026-12-24-browser-agent/`）：`login-acceptance.json`、`login-acceptance-success.png`（391×661，DPR 1，54380 bytes）、`browser-audit.jsonl`。
+- 完整 P0/P1/P2 smoke：
+  - 命令：`HOME=<iso>/home node scripts/browser-agent-smoke.mjs --cli <iso>/home/.anvil/bin/anvil-browser.mjs --screenshot-dir <iso>/evidence`
+  - 退出码：`0`；112 步全部通过；覆盖 iframe/shadow、pointer/mouse drag、组合键、waitFor/waitForFunction、evaluate readOnly、screenshot + snapshotImage + fullPage、弹窗 auto/one-shot、上传/拖放、下载（点击/显式/blob）、cookies/storage 授权、多 tab/switchTab/window.open、policy/确认、handOff/resume、隔离 profile、审计与 trusted 不可用错误语义。
+  - 产物（已复制至 `docs/evidence/2026-12-24-browser-agent/`）：`smoke.json`、`browser-agent-smoke.png`（391×661）、`browser-agent-smoke-full.png`（391×2790）、`browser-audit.jsonl`、`downloads/`（`fixture.txt`、`fixture-data.txt`、`fixture-blob.txt`）、`anvil-upload-fixture.txt`。
+- 安全复核：`browser-audit.jsonl` 中 `fill` 参数 value 均为 `[redacted]`；审计/响应 JSON/登录验收输出均不含夹具密码原文，也不包含 agent overlay 文案（`输入「`/`点击「`/`双击「`/`按下 `）；fixture 密码框 snapshot 值保持 `••••`。
+- 限制：未运行真实桌面 `inputMode:"trusted"` 物理输入（macOS Accessibility/前台桌面权限）与 Windows 真机界面；smoke 已验证不支持动作返回 `trusted_input_unavailable`，其余 P0/P1/P2 合成事件与 CLI 路径真机通过。跨域 iframe/closed shadow、WebView 原生下载接管等仍按设计文档记为后续范围。
 
 ## [BROWSER-03] 已完成与仍未实现
 

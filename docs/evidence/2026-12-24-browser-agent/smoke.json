@@ -1,0 +1,827 @@
+{
+  "ok": true,
+  "cli": "/Volumes/work/projects/my-agent-go/.tmp/browser-agent-accept/home/.anvil/bin/anvil-browser.mjs",
+  "steps": [
+    {
+      "name": "open fixture tab",
+      "method": "newTab",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "fixture ready",
+      "method": "waitForFunction",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "wait for fixture url",
+      "method": "waitFor",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "snapshot",
+      "method": "snapshot",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "click iframe button by ref",
+      "method": "click",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "iframe click counted",
+      "method": "waitForFunction",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "click shadow button by ref",
+      "method": "click",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "shadow click counted",
+      "method": "waitForFunction",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "fill name by ref",
+      "method": "fill",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "press ctrl+shift+a",
+      "method": "press",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "key modifiers recorded",
+      "method": "waitForFunction",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "pointer slider scroll into view",
+      "method": "evaluate",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "pointer slider in viewport",
+      "method": "waitForFunction",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "pointer slider viewport",
+      "method": "metrics",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "pointer slider bounding box",
+      "method": "boundingBox",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "drag pointer slider",
+      "method": "drag",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "pointer slider moved",
+      "method": "waitForFunction",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "mouse slider scroll into view",
+      "method": "evaluate",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "mouse slider in viewport",
+      "method": "waitForFunction",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "mouse slider viewport",
+      "method": "metrics",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "mouse slider bounding box",
+      "method": "boundingBox",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "drag mouse slider",
+      "method": "drag",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "mouse slider moved",
+      "method": "waitForFunction",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "hover target scroll into view",
+      "method": "evaluate",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "hover target in viewport",
+      "method": "waitForFunction",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "hover target viewport",
+      "method": "metrics",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "hover target bounding box",
+      "method": "boundingBox",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "hover",
+      "method": "hover",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "double click target scroll into view",
+      "method": "evaluate",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "double click target in viewport",
+      "method": "waitForFunction",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "double click target viewport",
+      "method": "metrics",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "double click target bounding box",
+      "method": "boundingBox",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "double click",
+      "method": "dblclick",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "long press target scroll into view",
+      "method": "evaluate",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "long press target in viewport",
+      "method": "waitForFunction",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "long press target viewport",
+      "method": "metrics",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "long press target bounding box",
+      "method": "boundingBox",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "long press",
+      "method": "longPress",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "interactions counted",
+      "method": "waitForFunction",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "click reveal",
+      "method": "click",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "waitFor delayed visible",
+      "method": "waitFor",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "set auto dialog policy",
+      "method": "setDialogPolicy",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "trigger alert",
+      "method": "click",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "trigger confirm",
+      "method": "click",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "trigger prompt",
+      "method": "click",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "list dialogs",
+      "method": "dialogs",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "set one-shot dismiss",
+      "method": "dialog",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "trigger one-shot confirm",
+      "method": "click",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "one-shot confirm dismissed",
+      "method": "waitForFunction",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "restore native dialog policy",
+      "method": "setDialogPolicy",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "cookies require authorize",
+      "method": "cookies",
+      "exitCode": 1,
+      "ok": true,
+      "code": "authorization_required",
+      "error": "cookies requires explicit authorization: pass authorize:true"
+    },
+    {
+      "name": "storage require authorize",
+      "method": "storage",
+      "exitCode": 1,
+      "ok": true,
+      "code": "authorization_required",
+      "error": "storage requires explicit authorization: pass authorize:true"
+    },
+    {
+      "name": "set authorized cookie",
+      "method": "cookies",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "list authorized cookies",
+      "method": "cookies",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "clear authorized cookie",
+      "method": "cookies",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "set local storage",
+      "method": "storage",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "get local storage",
+      "method": "storage",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "remove local storage",
+      "method": "storage",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "set session storage",
+      "method": "storage",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "get session storage",
+      "method": "storage",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "clear session storage",
+      "method": "storage",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "set input files",
+      "method": "setInputFiles",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "upload files recorded",
+      "method": "waitForFunction",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "drop files on zone",
+      "method": "dropFiles",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "drop files recorded",
+      "method": "waitForFunction",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "set download dir",
+      "method": "setDownloadDir",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "clear downloads",
+      "method": "downloads",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "click download link",
+      "method": "click",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "wait for click download",
+      "method": "waitForDownload",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "explicit data download",
+      "method": "download",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "click blob download",
+      "method": "click",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "wait for blob download",
+      "method": "waitForDownload",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "list downloads",
+      "method": "downloads",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "tabs before window open",
+      "method": "tabs",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "click blank link",
+      "method": "click",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "switch tab by url",
+      "method": "switchTab",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "verify active window target tab",
+      "method": "tabs",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "wait window target loaded",
+      "method": "waitFor",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "switch tab by title",
+      "method": "switchTab",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "switch back to fixture by id",
+      "method": "switchTab",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "close blank target tab",
+      "method": "closeTab",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "click open window button",
+      "method": "click",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "switch window tab by index",
+      "method": "switchTab",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "wait window.open target loaded",
+      "method": "waitFor",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "switch back to fixture after window.open",
+      "method": "switchTab",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "close window.open tab",
+      "method": "closeTab",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "switch back to fixture before P2",
+      "method": "switchTab",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "read policy",
+      "method": "policy",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "set deny policy",
+      "method": "setPolicy",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "policy denies open",
+      "method": "open",
+      "exitCode": 1,
+      "ok": true,
+      "code": "policy_denied",
+      "error": "URL `http://127.0.0.1:57821/` is not allowed by the browser domain policy (allowedDomains: [\"example.invalid\"])"
+    },
+    {
+      "name": "reset policy after deny",
+      "method": "setPolicy",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "set confirm policy",
+      "method": "setPolicy",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "dangerous evaluate requires confirm",
+      "method": "evaluate",
+      "exitCode": 1,
+      "ok": true,
+      "code": "confirmation_required",
+      "error": "dangerous action `evaluate` requires explicit confirm:true after user confirmation (ask the user or use handOff)"
+    },
+    {
+      "name": "confirmed evaluate allowed",
+      "method": "evaluate",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "reset policy after confirm",
+      "method": "setPolicy",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "handOff to user",
+      "method": "handOff",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "evaluate handoff banner",
+      "method": "evaluate",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "handOff resume",
+      "method": "handOff",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "evaluate handoff banner cleared",
+      "method": "evaluate",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "newTab isolated profile",
+      "method": "newTab",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "switch back to fixture after isolated",
+      "method": "switchTab",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "close isolated tab",
+      "method": "closeTab",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "audit recent entries",
+      "method": "audit",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "trusted unsupported action is refused",
+      "method": "evaluate",
+      "exitCode": 1,
+      "ok": true,
+      "code": "trusted_input_unavailable"
+    },
+    {
+      "name": "invalid inputMode is a param_error",
+      "method": "text",
+      "exitCode": 1,
+      "ok": true,
+      "code": "param_error"
+    },
+    {
+      "name": "evaluate read-only",
+      "method": "evaluate",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "readOnly rejects fetch",
+      "method": "evaluate",
+      "exitCode": 1,
+      "ok": true,
+      "code": "readonly_violation"
+    },
+    {
+      "name": "screenshot snapshotImage",
+      "method": "screenshot",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "overlay removed",
+      "method": "evaluate",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "screenshot fullPage",
+      "method": "screenshot",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "metrics",
+      "method": "metrics",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "fixture state",
+      "method": "evaluate",
+      "exitCode": 0,
+      "ok": true
+    }
+  ],
+  "screenshots": [
+    {
+      "path": "/Volumes/work/projects/my-agent-go/.tmp/browser-agent-accept/evidence/browser-agent-smoke.png",
+      "width": 391,
+      "height": 661,
+      "cssWidth": 391,
+      "cssHeight": 661,
+      "dpr": 1
+    },
+    {
+      "path": "/Volumes/work/projects/my-agent-go/.tmp/browser-agent-accept/evidence/browser-agent-smoke-full.png",
+      "width": 391,
+      "height": 2790,
+      "cssWidth": 391,
+      "cssHeight": 2790,
+      "dpr": 1
+    }
+  ],
+  "state": {
+    "fixtureUrl": "http://127.0.0.1:57821/",
+    "bridgePort": 57718,
+    "screenshotDir": "/Volumes/work/projects/my-agent-go/.tmp/browser-agent-accept/evidence",
+    "p1": {
+      "dialogs": {
+        "count": 3,
+        "confirm": true,
+        "prompt": "fixture-prompt-reply"
+      },
+      "cookies": {
+        "authorizedListed": true
+      },
+      "storage": {
+        "local": true,
+        "session": true
+      },
+      "files": {
+        "uploaded": true,
+        "dropped": true
+      },
+      "downloads": {
+        "click": "/Volumes/work/projects/my-agent-go/.tmp/browser-agent-accept/evidence/downloads/fixture.txt",
+        "explicit": "/Volumes/work/projects/my-agent-go/.tmp/browser-agent-accept/evidence/downloads/fixture-data.txt",
+        "blob": "/Volumes/work/projects/my-agent-go/.tmp/browser-agent-accept/evidence/downloads/fixture-blob.txt",
+        "count": 3
+      },
+      "tabs": {
+        "blank": "t3",
+        "windowOpen": "t4"
+      }
+    },
+    "fixtureTabId": "t2",
+    "snapshotCount": 30,
+    "refs": {
+      "frameButton": "@3",
+      "shadowButton": "@4",
+      "name": "@6"
+    },
+    "p2": {
+      "policyReset": true,
+      "handOff": true,
+      "isolatedTabId": "t5",
+      "auditEntries": 20,
+      "trustedUnsupportedCode": "trusted_input_unavailable"
+    },
+    "evaluate": {
+      "slider": 132,
+      "title": "Anvil Browser Fixture",
+      "url": "http://127.0.0.1:57821/"
+    },
+    "fullPage": {
+      "bytes": 166149,
+      "cssHeight": 2790,
+      "cssWidth": 391,
+      "dpr": 1,
+      "format": "png",
+      "fullPage": true,
+      "height": 2790,
+      "path": "/Volumes/work/projects/my-agent-go/.tmp/browser-agent-accept/evidence/browser-agent-smoke-full.png",
+      "width": 391
+    },
+    "metrics": {
+      "contentHeight": 2790,
+      "contentWidth": 391,
+      "devicePixelRatio": 1,
+      "dpr": 1,
+      "height": 661,
+      "scrollX": 0,
+      "scrollY": 998,
+      "title": "Anvil Browser Fixture",
+      "url": "http://127.0.0.1:57821/",
+      "viewportHeight": 661,
+      "viewportWidth": 391,
+      "width": 391
+    },
+    "fixtureState": {
+      "dblClicks": 1,
+      "delayedVisible": true,
+      "dialogCount": 4,
+      "dialogResults": {
+        "alert": null,
+        "confirm": false,
+        "prompt": "fixture-prompt-reply"
+      },
+      "droppedFiles": [
+        {
+          "name": "anvil-upload-fixture.txt",
+          "size": 29,
+          "type": "text/plain"
+        }
+      ],
+      "formSubmitted": 0,
+      "hoverEvents": 1,
+      "iframeClicks": 1,
+      "keyLogs": 1,
+      "lastForm": null,
+      "lastKey": {
+        "altKey": false,
+        "ctrlKey": true,
+        "key": "a",
+        "metaKey": false,
+        "repeat": false,
+        "shiftKey": true
+      },
+      "longPresses": 2,
+      "revealed": true,
+      "shadowClicks": 1,
+      "sliderMouse": 132,
+      "sliderPointer": 132,
+      "uploadedFiles": [
+        {
+          "name": "anvil-upload-fixture.txt",
+          "size": 29,
+          "type": "text/plain"
+        }
+      ],
+      "windowOpenAttempts": 2
+    }
+  }
+}

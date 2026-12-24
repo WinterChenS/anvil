@@ -1,0 +1,191 @@
+{
+  "ok": true,
+  "cli": "/Volumes/work/projects/my-agent-go/.tmp/browser-agent-accept/home/.anvil/bin/anvil-browser.mjs",
+  "steps": [
+    {
+      "name": "open login fixture tab",
+      "method": "newTab",
+      "command": "anvil-browser newTab {\"url\":\"http://127.0.0.1:57752/login.html\"}",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "wait login ready",
+      "method": "waitForFunction",
+      "command": "anvil-browser waitForFunction {\"expression\":\"document.readyState === 'complete' && !!document.getElementById('login-account') && !!document.getElementById('login-password')\",\"timeoutMs\":15000,\"intervalMs\":100}",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "wait login url",
+      "method": "waitFor",
+      "command": "anvil-browser waitFor {\"url\":\"http://127.0.0.1:57752/login.html\",\"timeoutMs\":10000}",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "snapshot login page",
+      "method": "snapshot",
+      "command": "anvil-browser snapshot {\"limit\":64,\"includeBounds\":false}",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "fill account",
+      "method": "fill",
+      "command": "anvil-browser fill {\"ref\":\"@2\",\"value\":\"[redacted]\"}",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "fill password",
+      "method": "fill",
+      "command": "anvil-browser fill {\"ref\":\"@4\",\"value\":\"[redacted]\"}",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "click login",
+      "method": "click",
+      "command": "anvil-browser click {\"ref\":\"@5\"}",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "wait slider visible",
+      "method": "waitFor",
+      "command": "anvil-browser waitFor {\"selector\":\"#captcha-track\",\"state\":\"visible\",\"timeoutMs\":5000,\"intervalMs\":100}",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "scroll slider into view",
+      "method": "evaluate",
+      "command": "anvil-browser evaluate {\"expression\":\"(() => { const el = document.querySelector('#captcha-track'); if (!el) throw new Error('slider track not found'); el.scrollIntoView({ block: 'center', inline: 'center' }); return true; })()\",\"readOnly\":true}",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "wait slider in viewport",
+      "method": "waitForFunction",
+      "command": "anvil-browser waitForFunction {\"expression\":\"(() => { const el = document.querySelector('#captcha-track'); if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.left >= 0 && r.top >= 0 && r.right <= window.innerWidth && r.bottom <= window.innerHeight; })()\",\"timeoutMs\":5000,\"intervalMs\":100}",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "slider viewport",
+      "method": "metrics",
+      "command": "anvil-browser metrics {}",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "bounding box slider thumb",
+      "method": "boundingBox",
+      "command": "anvil-browser boundingBox {\"selector\":\"#captcha-thumb\"}",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "bounding box slider track",
+      "method": "boundingBox",
+      "command": "anvil-browser boundingBox {\"selector\":\"#captcha-track\"}",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "drag slider to right",
+      "method": "drag",
+      "command": "anvil-browser drag {\"fromX\":91,\"fromY\":463,\"toX\":383,\"toY\":463,\"steps\":18,\"durationMs\":320,\"jitter\":1.2}",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "wait success panel",
+      "method": "waitFor",
+      "command": "anvil-browser waitFor {\"selector\":\"#success-panel\",\"state\":\"visible\",\"timeoutMs\":8000,\"intervalMs\":100}",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "wait success text",
+      "method": "waitFor",
+      "command": "anvil-browser waitFor {\"text\":\"登录成功\",\"state\":\"visible\",\"timeoutMs\":5000,\"intervalMs\":100}",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "read success title",
+      "method": "title",
+      "command": "anvil-browser title {}",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "metrics",
+      "method": "metrics",
+      "command": "anvil-browser metrics {}",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "read fixture state",
+      "method": "evaluate",
+      "command": "anvil-browser evaluate {\"expression\":\"({ success: window.loginFixtureState.success, verified: window.loginFixtureState.verified, wrongCredentials: window.loginFixtureState.wrongCredentials, sliderFailed: window.loginFixtureState.sliderFailed, intermediateSteps: window.loginFixtureState.intermediateSteps, maxProgress: window.loginFixtureState.maxProgress, maxTravel: window.loginFixtureState.maxTravel, moves: window.loginFixtureState.moves, activeKind: window.loginFixtureState.activeKind })\",\"readOnly\":true}",
+      "exitCode": 0,
+      "ok": true
+    },
+    {
+      "name": "screenshot success page",
+      "method": "screenshot",
+      "command": "anvil-browser screenshot {\"path\":\"/Volumes/work/projects/my-agent-go/.tmp/browser-agent-accept/evidence/login-acceptance-success.png\",\"format\":\"png\"}",
+      "exitCode": 0,
+      "ok": true
+    }
+  ],
+  "artifacts": [
+    {
+      "path": "/Volumes/work/projects/my-agent-go/.tmp/browser-agent-accept/evidence/login-acceptance-success.png",
+      "bytes": 54380,
+      "width": 391,
+      "height": 661,
+      "cssWidth": 391,
+      "cssHeight": 661,
+      "dpr": 1
+    }
+  ],
+  "state": {
+    "fixtureUrl": "http://127.0.0.1:57752/",
+    "loginUrl": "http://127.0.0.1:57752/login.html",
+    "bridgePort": 57718,
+    "screenshotDir": "/Volumes/work/projects/my-agent-go/.tmp/browser-agent-accept/evidence",
+    "snapshotCount": 7,
+    "refs": {
+      "account": "@2",
+      "password": "@4",
+      "submit": "@5"
+    },
+    "title": "登录成功 - Anvil Fixture Login",
+    "url": "http://127.0.0.1:57752/login.html?success=1",
+    "login": {
+      "activeKind": "pointer",
+      "intermediateSteps": 16,
+      "maxProgress": 276,
+      "maxTravel": 276,
+      "moves": 19,
+      "sliderFailed": false,
+      "success": true,
+      "verified": true,
+      "wrongCredentials": false
+    },
+    "screenshot": {
+      "path": "/Volumes/work/projects/my-agent-go/.tmp/browser-agent-accept/evidence/login-acceptance-success.png",
+      "bytes": 54380,
+      "width": 391,
+      "height": 661,
+      "cssWidth": 391,
+      "cssHeight": 661,
+      "dpr": 1
+    }
+  }
+}
