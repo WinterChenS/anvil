@@ -1,4 +1,6 @@
-import { cleanup, render, screen } from '@testing-library/react'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { cleanup, render, screen, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LanguageProvider } from '../../../i18n/LanguageProvider'
 import type { LanguageEnvironment } from '../../../i18n/language'
@@ -64,6 +66,43 @@ describe('history panel running indicator', () => {
     renderPanel('s-2')
     expect(screen.getByTestId('chat-history-running-s-2')).toBeInTheDocument()
     expect(screen.queryByTestId('chat-history-running-s-1')).toBeNull()
+  })
+
+  it('puts the pending spinner in the leading branch slot instead of the meta row', () => {
+    renderPanel('s-2')
+    const runningRow = document.getElementById('session-s-2')!
+    const leading = runningRow.querySelector('.chat-history-branch')!
+    const spinner = within(runningRow).getByTestId('chat-history-running-s-2')
+    expect(leading.contains(spinner)).toBe(true)
+    expect(spinner).toHaveAttribute('role', 'status')
+    expect(spinner).toHaveAttribute('aria-label')
+    expect(leading).not.toHaveAttribute('aria-hidden')
+    // The branch glyph is replaced, not shown alongside the spinner.
+    expect(leading.querySelector('svg')).toBeNull()
+    // No duplicate spinner in the meta line.
+    const meta = runningRow.querySelector('.chat-history-meta')!
+    expect(meta.querySelector('.chat-history-spinner')).toBeNull()
+    expect(meta).not.toContainElement(spinner)
+  })
+
+  it('shows the branch glyph and no spinner on an idle row', () => {
+    renderPanel('s-2')
+    const idleRow = document.getElementById('session-s-1')!
+    const leading = idleRow.querySelector('.chat-history-branch')!
+    expect(within(idleRow).queryByTestId(/chat-history-running-/)).toBeNull()
+    expect(leading.querySelector('svg')).not.toBeNull()
+    expect(leading.querySelector('.chat-history-spinner')).toBeNull()
+    expect(leading).toHaveAttribute('aria-hidden', 'true')
+    expect(idleRow.querySelector('.chat-history-meta .chat-history-spinner')).toBeNull()
+  })
+
+  it('styles the spinner in the leading branch slot, not the meta row', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/pages/chat/chat.css'), 'utf8')
+    expect(css).toContain('.chat-history-branch .chat-history-spinner {')
+    expect(css).not.toContain('.chat-history-meta i.chat-history-spinner')
+    expect(css).toMatch(
+      /@media \(prefers-reduced-motion: reduce\) \{[^}]*\.chat-history-branch \.chat-history-spinner/,
+    )
   })
 
   it('shows no spinner when nothing is running', () => {

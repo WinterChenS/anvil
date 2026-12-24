@@ -701,8 +701,20 @@ function SessionRow({
           // text as the button's accessible name.
           title={session.title}
         >
-          <span className="chat-history-branch" aria-hidden="true">
-            <Icon name="branch" size={10} />
+          <span
+            className="chat-history-branch"
+            aria-hidden={session.state === 'pending' ? undefined : true}
+          >
+            {session.state === 'pending' ? (
+              <i
+                className="chat-history-spinner"
+                data-testid={`chat-history-running-${session.id}`}
+                aria-label={t('chat.live.generating')}
+                role="status"
+              />
+            ) : (
+              <Icon name="branch" size={10} />
+            )}
           </span>
           <span className="chat-history-copy">
             <span className="chat-history-title" data-pinned={session.pinned ? 'true' : undefined}>
@@ -714,14 +726,6 @@ function SessionRow({
               {session.title}
             </span>
             <span className="chat-history-meta">
-              {session.state === 'pending' ? (
-                <i
-                  className="chat-history-spinner"
-                  data-testid={`chat-history-running-${session.id}`}
-                  aria-label={t('chat.live.generating')}
-                  role="status"
-                />
-              ) : null}
               {session.archived ? (
                 <span className="chat-history-chip" data-testid="chat-history-archived-chip">
                   {t('chat.history.archivedBadge')}

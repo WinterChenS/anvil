@@ -4391,10 +4391,10 @@ body.is-resizing-rail * {
   background: var(--warn);
 }
 /* A turn in flight: the row spins so it reads as working from any route, not
-   only while the chat page is in front. Sized inside the one-line meta row. */
-.chat-history-meta i.chat-history-spinner {
-  /* border-box keeps the 12px circle exactly 12px: content-box made the
-     border push it past the meta row's baseline and it read as lopsided. */
+   only while the chat page is in front. It replaces the branch glyph at the
+   front of the row, inside the 14x19 icon slot. */
+.chat-history-branch .chat-history-spinner {
+  /* border-box keeps the 12px circle exactly 12px inside the icon slot. */
   box-sizing: border-box;
   display: block;
   width: 12px;
@@ -4413,7 +4413,7 @@ body.is-resizing-rail * {
   to { transform: rotate(360deg); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .chat-history-meta i.chat-history-spinner { animation-duration: 2s; }
+  .chat-history-branch .chat-history-spinner { animation-duration: 2s; }
 }
 
 .chat-history-actions-trigger {
