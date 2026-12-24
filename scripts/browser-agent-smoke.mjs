@@ -335,6 +335,83 @@ async function main() {
     call('close window.open tab', 'closeTab', { id: openedTab.id })
     state.p1.tabs = { blank: blankTab.id, windowOpen: openedTab.id }
 
+    // P2: policy, handOff banner, isolated profile, audit, trusted failure semantics.
+    call('switch back to fixture before P2', 'switchTab', { id: state.fixtureTabId })
+    const policyBefore = call('read policy', 'policy', {}).value
+    if (!policyBefore || policyBefore.allowAll !== true || policyBefore.requireConfirm !== false) {
+      throw new Error('default browser policy is not allow-all/confirm-false: ' + JSON.stringify(policyBefore))
+    }
+    call('set deny policy', 'setPolicy', { allowedDomains: ['example.invalid'] })
+    expectFailure('policy denies open', 'open', { url: fixture.url }, 'policy_denied')
+    call('reset policy after deny', 'setPolicy', {})
+    call('set confirm policy', 'setPolicy', { requireConfirm: true })
+    expectFailure('dangerous evaluate requires confirm', 'evaluate', { expression: '1 + 1' }, 'confirmation_required')
+    call('confirmed evaluate allowed', 'evaluate', { expression: '1 + 1', confirm: true, readOnly: true })
+    call('reset policy after confirm', 'setPolicy', {})
+    const handoffResponse = call('handOff to user', 'handOff', { reason: 'smoke fixture check' })
+    if (!handoffResponse.value || handoffResponse.value.handedOff !== true || handoffResponse.value.reason !== 'smoke fixture check') {
+      throw new Error('handOff did not return handedOff:true with reason: ' + JSON.stringify(handoffResponse.value))
+    }
+    const bannerCheck = call('evaluate handoff banner', 'evaluate', {
+      expression: "(() => { var el = document.querySelector('[data-anvil-ui=\"handoff\"]'); if (!el) return null; return { text: el.textContent, pointerEvents: getComputedStyle(el).pointerEvents }; })()",
+      readOnly: true,
+    }).value
+    if (!bannerCheck || !String(bannerCheck.text).includes('需要人工处理：') || bannerCheck.pointerEvents !== 'none') {
+      throw new Error('handOff banner is missing or blocks pointer events: ' + JSON.stringify(bannerCheck))
+    }
+    const resumed = call('handOff resume', 'handOff', { resume: true })
+    if (!resumed.value || resumed.value.resumed !== true || resumed.value.handedOff !== false) {
+      throw new Error('handOff resume did not clear state: ' + JSON.stringify(resumed.value))
+    }
+    const bannerGone = call('evaluate handoff banner cleared', 'evaluate', {
+      expression: "!!document.querySelector('[data-anvil-ui=\"handoff\"]')",
+      readOnly: true,
+    }).value
+    if (bannerGone !== false) throw new Error('handOff resume left the banner in the DOM')
+
+    const isolatedUrl = new URL('window-target.html', fixture.url).href
+    const isolatedOpen = call('newTab isolated profile', 'newTab', { url: isolatedUrl, profile: 'isolated' })
+    const isolatedTab = isolatedOpen.value && isolatedOpen.value.active
+    if (!isolatedTab || isolatedTab.profile !== 'isolated') {
+      throw new Error('newTab profile:isolated did not report an isolated tab: ' + JSON.stringify(isolatedOpen.value))
+    }
+    call('switch back to fixture after isolated', 'switchTab', { id: state.fixtureTabId })
+    call('close isolated tab', 'closeTab', { id: isolatedTab.id })
+
+    const auditListing = call('audit recent entries', 'audit', { limit: 20 }).value
+    if (!auditListing || !Array.isArray(auditListing.entries) || auditListing.entries.length < 1) {
+      throw new Error('audit did not return recent entries: ' + JSON.stringify(auditListing))
+    }
+    const trustedUnsupported = runCli(options.cli, 'evaluate', { expression: '1 + 1', readOnly: true, inputMode: 'trusted' })
+    steps.push({
+      name: 'trusted unsupported action is refused',
+      method: 'evaluate',
+      exitCode: trustedUnsupported.exitCode,
+      ok: trustedUnsupported.exitCode !== 0 && trustedUnsupported.response && trustedUnsupported.response.code === 'trusted_input_unavailable',
+      code: trustedUnsupported.response && trustedUnsupported.response.code,
+    })
+    if (!(trustedUnsupported.exitCode !== 0 && trustedUnsupported.response && trustedUnsupported.response.code === 'trusted_input_unavailable')) {
+      throw new Error('trusted input on an unsupported action did not fail structured: ' + JSON.stringify(trustedUnsupported.response))
+    }
+    const badMode = runCli(options.cli, 'text', { inputMode: 'not-a-mode' })
+    steps.push({
+      name: 'invalid inputMode is a param_error',
+      method: 'text',
+      exitCode: badMode.exitCode,
+      ok: badMode.exitCode !== 0 && badMode.response && badMode.response.code === 'param_error',
+      code: badMode.response && badMode.response.code,
+    })
+    if (!(badMode.exitCode !== 0 && badMode.response && badMode.response.code === 'param_error')) {
+      throw new Error('invalid inputMode did not return param_error: ' + JSON.stringify(badMode.response))
+    }
+    state.p2 = {
+      policyReset: true,
+      handOff: true,
+      isolatedTabId: isolatedTab.id,
+      auditEntries: auditListing.count,
+      trustedUnsupportedCode: trustedUnsupported.response.code,
+    }
+
     const evaluated = call('evaluate read-only', 'evaluate', {
       expression: '({ title: document.title, slider: window.fixtureState.sliderPointer, url: location.href })',
       readOnly: true,

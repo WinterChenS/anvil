@@ -683,6 +683,390 @@ fn silence_reason(attached: Option<bool>, loaded: Option<&str>, page: &str) -> S
 /// Event telling the window that the pane's browser tab state changed.
 pub const TABS_EVENT: &str = "anvil://browser-tabs";
 
+/// Task-scoped browser profile. `Shared` keeps the normal persistent cookie and
+/// storage jar; `Isolated` builds an incognito child webview whose data is
+/// discarded when the tab closes or the app quits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserProfile {
+    Shared,
+    Isolated,
+}
+
+impl BrowserProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Isolated => "isolated",
+        }
+    }
+
+    /// Whether `WebviewBuilder::incognito` must be enabled for this profile.
+    pub fn incognito(self) -> bool {
+        matches!(self, Self::Isolated)
+    }
+}
+
+/// Primary input mode for pointer/keyboard actions. `Synthetic` is the DOM
+/// event path (`isTrusted === false`); `Trusted` asks the host for platform
+/// native input and never silently falls back to synthetic events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputMode {
+    Synthetic,
+    Trusted,
+}
+
+/// Parse `profile` with aliases `isolated: true` and `taskId` (a task id implies
+/// an isolated profile unless an explicit profile is supplied). Returns `None`
+/// when no profile selector was present, so `open` can preserve its old
+/// behaviour.
+pub fn explicit_profile(params: &Value) -> Result<Option<BrowserProfile>, BrowserError> {
+    let mut chosen: Option<BrowserProfile> = None;
+    if let Some(value) = params.get("profile") {
+        if !value.is_null() {
+            let raw = value.as_str().map(str::trim).ok_or_else(|| {
+                BrowserError::new("param_error", "profile must be \"shared\" or \"isolated\"")
+            })?;
+            let profile = match raw.to_ascii_lowercase().as_str() {
+                "shared" => BrowserProfile::Shared,
+                "isolated" => BrowserProfile::Isolated,
+                _ => {
+                    return Err(BrowserError::new(
+                        "param_error",
+                        "profile must be \"shared\" or \"isolated\"",
+                    ));
+                }
+            };
+            chosen = Some(profile);
+        }
+    }
+    if let Some(value) = params.get("isolated") {
+        if !value.is_null() {
+            let flag = value.as_bool().ok_or_else(|| {
+                BrowserError::new("param_error", "isolated must be a boolean")
+            })?;
+            let profile = if flag {
+                BrowserProfile::Isolated
+            } else {
+                BrowserProfile::Shared
+            };
+            if let Some(existing) = chosen && existing != profile {
+                return Err(BrowserError::new(
+                    "param_error",
+                    "profile and isolated disagree; pass one profile selector",
+                ));
+            }
+            chosen = Some(profile);
+        }
+    }
+    if let Some(value) = params.get("taskId") {
+        if !value.is_null() {
+            let raw = value.as_str().map(str::trim).ok_or_else(|| {
+                BrowserError::new("param_error", "taskId must be a non-empty string")
+            })?;
+            if raw.is_empty() {
+                return Err(BrowserError::new(
+                    "param_error",
+                    "taskId must be a non-empty string",
+                ));
+            }
+            // A task id means task-scoped isolation; an explicit profile wins
+            // only when it was also isolated (shared+taskId is contradictory).
+            match chosen {
+                None => chosen = Some(BrowserProfile::Isolated),
+                Some(BrowserProfile::Isolated) => {}
+                Some(BrowserProfile::Shared) => {
+                    return Err(BrowserError::new(
+                        "param_error",
+                        "taskId requests an isolated profile; it cannot be combined with profile:shared",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(chosen)
+}
+
+pub fn parse_profile(params: &Value) -> Result<BrowserProfile, BrowserError> {
+    Ok(explicit_profile(params)?.unwrap_or(BrowserProfile::Shared))
+}
+
+/// Parse the primary `inputMode` field plus `trusted`/`headed` boolean aliases.
+/// An invalid value is a parameter error; conflicting selectors are refused
+/// rather than resolved silently.
+pub fn requested_input_mode(params: &Value) -> Result<InputMode, BrowserError> {
+    let mut chosen: Option<InputMode> = None;
+    if let Some(value) = params.get("inputMode") {
+        if !value.is_null() {
+            let raw = value.as_str().map(str::trim).ok_or_else(|| {
+                BrowserError::new(
+                    "param_error",
+                    "inputMode must be \"synthetic\" or \"trusted\"",
+                )
+            })?;
+            let mode = match raw.to_ascii_lowercase().as_str() {
+                "synthetic" => InputMode::Synthetic,
+                "trusted" => InputMode::Trusted,
+                _ => {
+                    return Err(BrowserError::new(
+                        "param_error",
+                        "inputMode must be \"synthetic\" or \"trusted\"",
+                    ));
+                }
+            };
+            chosen = Some(mode);
+        }
+    }
+    for alias in ["trusted", "headed"] {
+        if let Some(value) = params.get(alias) {
+            if !value.is_null() {
+                let flag = value.as_bool().ok_or_else(|| {
+                    BrowserError::new("param_error", format!("{alias} must be a boolean"))
+                })?;
+                if flag {
+                    if let Some(InputMode::Synthetic) = chosen {
+                        return Err(BrowserError::new(
+                            "param_error",
+                            format!("{alias}:true conflicts with inputMode:synthetic"),
+                        ));
+                    }
+                    chosen = Some(InputMode::Trusted);
+                }
+            }
+        }
+    }
+    Ok(chosen.unwrap_or(InputMode::Synthetic))
+}
+
+/// Methods the host can dispatch through native platform input.
+pub fn supports_trusted_input(method: &str) -> bool {
+    matches!(
+        method,
+        "click"
+            | "mouseMove"
+            | "mouseDown"
+            | "mouseUp"
+            | "hover"
+            | "dblclick"
+            | "longPress"
+            | "drag"
+            | "scroll"
+            | "press"
+            | "keyDown"
+            | "keyUp"
+    )
+}
+
+/// In-memory browser security policy. Persisted for the life of the process
+/// only (never written to disk); `setPolicy {}` restores the defaults.
+#[derive(Clone, Debug, Default)]
+struct BrowserPolicy {
+    allowed_domains: Vec<String>,
+    require_confirm: bool,
+    audit: bool,
+    audit_file: Option<String>,
+}
+
+impl BrowserPolicy {
+    fn defaults() -> Self {
+        Self {
+            allowed_domains: Vec::new(),
+            require_confirm: false,
+            audit: true,
+            audit_file: None,
+        }
+    }
+}
+
+/// The dangerous action name for policy confirmation, if the call mutates data
+/// or runs non-read-only code.
+pub fn dangerous_action(method: &str, params: &Value) -> Option<&'static str> {
+    match method {
+        "evaluate" => {
+            if params.get("readOnly").and_then(Value::as_bool) == Some(true) {
+                None
+            } else {
+                Some("evaluate")
+            }
+        }
+        "cookies" => match params
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("list")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "set" => Some("cookies.set"),
+            "clear" => Some("cookies.clear"),
+            _ => None,
+        },
+        "storage" => match params
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("get")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "set" => Some("storage.set"),
+            "remove" => Some("storage.remove"),
+            "clear" => Some("storage.clear"),
+            _ => None,
+        },
+        "download" => Some("download"),
+        "setDownloadDir" => Some("setDownloadDir"),
+        "setInputFiles" => Some("setInputFiles"),
+        "dropFiles" => Some("dropFiles"),
+        "paste" => Some("paste"),
+        _ => None,
+    }
+}
+
+/// Host-side policy check for a parsed URL. Patterns are case-insensitive
+/// exact hosts or `*.example.com` suffixes (ports ignored). `about:blank` and
+/// `file:` URLs require an explicit `about:blank` / `about:` / `file:` / `file`
+/// pattern (or `*`). Empty patterns allow every URL (the default).
+pub fn policy_allows_url(patterns: &[String], url: &tauri::Url) -> bool {
+    if patterns.is_empty() {
+        return true;
+    }
+    let cleaned: Vec<String> = patterns
+        .iter()
+        .map(|pattern| pattern.trim().to_ascii_lowercase())
+        .filter(|pattern| !pattern.is_empty())
+        .collect();
+    if cleaned.is_empty() || cleaned.iter().any(|pattern| pattern == "*") {
+        return true;
+    }
+    let scheme = url.scheme().to_ascii_lowercase();
+    match scheme.as_str() {
+        "http" | "https" => {
+            let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+            if host.is_empty() {
+                return false;
+            }
+            cleaned.iter().any(|pattern| {
+                if let Some(suffix) = pattern.strip_prefix("*.") {
+                    let suffix = format!(".{suffix}");
+                    host.ends_with(&suffix) && host.len() > suffix.len()
+                } else {
+                    let host_only = pattern.split(':').next().unwrap_or(pattern);
+                    host_only == host
+                }
+            })
+        }
+        "about" => {
+            let raw = url.as_str().to_ascii_lowercase();
+            cleaned.iter().any(|pattern| {
+                pattern == "about:"
+                    || pattern == &raw
+                    || (raw == "about:blank" && pattern == "about:blank")
+            })
+        }
+        "file" => {
+            let raw = url.as_str().to_ascii_lowercase();
+            cleaned.iter().any(|pattern| {
+                pattern == "file"
+                    || pattern == "file:"
+                    || pattern == "file://"
+                    || pattern == "file://*"
+                    || pattern == &raw
+            })
+        }
+        _ => {
+            let raw = url.as_str().to_ascii_lowercase();
+            cleaned
+                .iter()
+                .any(|pattern| pattern == &format!("{scheme}:") || pattern == &raw)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreenPoint {
+    pub physical_x: f64,
+    pub physical_y: f64,
+    pub logical_x: f64,
+    pub logical_y: f64,
+}
+
+/// Convert a CSS point relative to the pane's top-left corner into global
+/// screen coordinates. `pane` is the reported pane rect `(x, y, w, h)` in CSS
+/// pixels relative to the main webview viewport; `content_origin_physical` is
+/// the main window's inner (client) origin in physical pixels; `scale` is the
+/// window scale factor (Retina/HiDPI). On macOS CGEvent consumes logical
+/// points, while Windows SendInput consumes physical pixels, so both are
+/// returned from the same conversion.
+pub fn pane_css_to_screen(
+    css_x: f64,
+    css_y: f64,
+    pane: (f64, f64, f64, f64),
+    content_origin_physical: (f64, f64),
+    scale: f64,
+) -> ScreenPoint {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let logical_x = content_origin_physical.0 / scale + pane.0 + css_x;
+    let logical_y = content_origin_physical.1 / scale + pane.1 + css_y;
+    let physical_x = content_origin_physical.0 + (pane.0 + css_x) * scale;
+    let physical_y = content_origin_physical.1 + (pane.1 + css_y) * scale;
+    ScreenPoint {
+        physical_x,
+        physical_y,
+        logical_x,
+        logical_y,
+    }
+}
+
+/// Pure precondition check for trusted input, kept separate from the platform
+/// calls so error semantics can be tested without touching the desktop.
+pub fn trusted_input_precondition(
+    platform_supported: bool,
+    permission_ok: bool,
+    pane_open: bool,
+    pane_visible: bool,
+    window_focused: bool,
+) -> Result<(), (&'static str, &'static str)> {
+    if !platform_supported {
+        return Err((
+            "trusted_input_unavailable",
+            "native trusted input is unavailable on this platform (Linux has no implementation); use inputMode:\"synthetic\" or call handOff",
+        ));
+    }
+    if !permission_ok {
+        return Err((
+            "trusted_input_unavailable",
+            "native trusted input permission is missing (macOS Accessibility); grant Anvil Accessibility access, then call handOff",
+        ));
+    }
+    if !pane_open || !pane_visible {
+        return Err((
+            "trusted_input_unavailable",
+            "trusted input needs an open, visible browser pane in the foreground; call handOff and let the user handle it",
+        ));
+    }
+    if !window_focused {
+        return Err((
+            "headed_required",
+            "the main window is not in the foreground; call handOff to bring it forward, then retry or let the user handle it",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default)]
+struct AuditState {
+    entries: Vec<Value>,
+}
+
+#[derive(Clone, Debug)]
+pub enum AuditShotChoice {
+    Default,
+    Path(String),
+}
+
+
 /// A browser with more tabs than this would spawn one native webview process
 /// per page; the cap keeps a stray `target="_blank"` loop from exhausting RAM.
 const MAX_TABS: usize = 12;
@@ -702,6 +1086,8 @@ struct Tab {
     last_load: Option<String>,
     url: String,
     title: String,
+    /// Shared (normal persistent jar) or isolated (incognito child webview).
+    profile: BrowserProfile,
     /// The requested pane rect this tab was last placed at, so repeated reports
     /// of the same rect do not make the page lay itself out again.
     placed: Option<(f64, f64, f64, f64)>,
@@ -1100,6 +1486,14 @@ pub struct Browser {
     app: Mutex<Option<AppHandle>>,
     /// Where intercepted/explicit downloads are written and what finished.
     downloads: Mutex<DownloadState>,
+    /// Domain whitelist / confirmation / audit settings (process memory only).
+    policy: Mutex<BrowserPolicy>,
+    /// Recent redacted audit entries and their JSONL sink.
+    audit: Mutex<AuditState>,
+    /// Active handOff reason keyed by tab id; replayed after navigation.
+    handoff: Mutex<HashMap<String, String>>,
+    /// Last trusted cursor position in pane CSS coordinates.
+    trusted_cursor: Mutex<(f64, f64)>,
 }
 
 fn new_token() -> String {
@@ -1149,6 +1543,10 @@ impl Browser {
             placements: AtomicU64::new(0),
             app: Mutex::new(None),
             downloads: Mutex::new(DownloadState::default()),
+            policy: Mutex::new(BrowserPolicy::defaults()),
+            audit: Mutex::new(AuditState::default()),
+            handoff: Mutex::new(HashMap::new()),
+            trusted_cursor: Mutex::new((0.0, 0.0)),
         }
     }
 
@@ -1265,6 +1663,7 @@ impl Browser {
                     "id": tab.id,
                     "url": tab.url,
                     "title": tab.title,
+                    "profile": tab.profile.as_str(),
                     "active": table.active.as_deref() == Some(tab.id.as_str()),
                 })
             })
@@ -1278,6 +1677,7 @@ impl Browser {
                     "id": tab.id,
                     "url": tab.url,
                     "title": tab.title,
+                    "profile": tab.profile.as_str(),
                     "active": true,
                 })
             });
@@ -1366,6 +1766,1154 @@ impl Browser {
         let app = self.app.lock().ok().and_then(|slot| slot.clone());
         if let Some(app) = app {
             let _ = tauri::Emitter::emit(&app, TABS_EVENT, payload);
+        }
+    }
+
+    fn active_profile(&self) -> Option<BrowserProfile> {
+        self.active_tab().map(|tab| tab.profile)
+    }
+
+    pub fn tab_profile(&self, id: &str) -> Option<BrowserProfile> {
+        self.tab_by_id(id).map(|tab| tab.profile)
+    }
+
+    pub fn active_profile_name(&self) -> Option<&'static str> {
+        self.active_profile().map(BrowserProfile::as_str)
+    }
+
+    fn policy_snapshot(&self) -> BrowserPolicy {
+        self.policy
+            .lock()
+            .map(|policy| policy.clone())
+            .unwrap_or_else(|_| BrowserPolicy::defaults())
+    }
+
+    fn audit_file_for(policy: &BrowserPolicy) -> PathBuf {
+        if let Some(file) = &policy.audit_file {
+            let trimmed = file.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        if let Ok(env) = std::env::var("ANVIL_BROWSER_AUDIT_FILE") {
+            let trimmed = env.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        home_dir()
+            .map(|home| home.join(".anvil").join("browser-audit.jsonl"))
+            .unwrap_or_else(|| std::env::temp_dir().join("anvil-browser-audit.jsonl"))
+    }
+
+    pub fn audit_file_path(&self) -> PathBuf {
+        Self::audit_file_for(&self.policy_snapshot())
+    }
+
+    fn audit_shots_dir(&self) -> PathBuf {
+        let file = self.audit_file_path();
+        let parent = file
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        parent.join("browser-audit-shots")
+    }
+
+    fn audit_shot_path(&self, method: &str, phase: &str, choice: &AuditShotChoice) -> PathBuf {
+        static AUDIT_SHOT_SEQ: AtomicU64 = AtomicU64::new(1);
+        let raw = match choice {
+            AuditShotChoice::Default => {
+                let safe: String = method
+                    .chars()
+                    .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+                    .collect();
+                format!(
+                    "{phase}-{safe}-{}-{}.png",
+                    now_ms(),
+                    AUDIT_SHOT_SEQ.fetch_add(1, Ordering::Relaxed)
+                )
+            }
+            AuditShotChoice::Path(path) => path.clone(),
+        };
+        let path = PathBuf::from(raw);
+        if path.is_absolute() {
+            path
+        } else {
+            self.audit_shots_dir().join(path)
+        }
+    }
+
+    pub fn audit_shot_request(
+        params: &Value,
+    ) -> Result<(Option<AuditShotChoice>, Option<AuditShotChoice>), BrowserError> {
+        let parse_choice = |value: &Value, name: &str| -> Result<Option<AuditShotChoice>, BrowserError> {
+            match value {
+                Value::Null | Value::Bool(false) => Ok(None),
+                Value::Bool(true) => Ok(Some(AuditShotChoice::Default)),
+                Value::String(path) if !path.trim().is_empty() => {
+                    Ok(Some(AuditShotChoice::Path(path.trim().to_string())))
+                }
+                Value::String(_) => Ok(None),
+                _ => Err(BrowserError::new(
+                    "param_error",
+                    format!("{name} must be true, false or a screenshot path string"),
+                )),
+            }
+        };
+        let mut before: Option<AuditShotChoice> = None;
+        let mut after: Option<AuditShotChoice> = None;
+        if let Some(audit) = params.get("audit") {
+            match audit {
+                Value::Null | Value::Bool(_) => {}
+                Value::Object(map) => {
+                    if let Some(value) = map.get("before") {
+                        before = parse_choice(value, "audit.before")?;
+                    }
+                    if let Some(value) = map.get("after") {
+                        after = parse_choice(value, "audit.after")?;
+                    }
+                }
+                _ => {
+                    return Err(BrowserError::new(
+                        "param_error",
+                        "audit must be an object: {before?: true|\"path\", after?: true|\"path\"}",
+                    ));
+                }
+            }
+        }
+        if let Some(value) = params.get("screenshotBefore") {
+            if before.is_none() {
+                before = parse_choice(value, "screenshotBefore")?;
+            }
+        }
+        if let Some(value) = params.get("screenshotAfter") {
+            if after.is_none() {
+                after = parse_choice(value, "screenshotAfter")?;
+            }
+        }
+        Ok((before, after))
+    }
+
+    pub fn take_audit_screenshot(
+        &self,
+        method: &str,
+        phase: &str,
+        choice: &AuditShotChoice,
+    ) -> Result<String, BrowserError> {
+        let path = self.audit_shot_path(method, phase, choice);
+        let path_text = path.to_string_lossy().to_string();
+        let reply = self.screenshot(&json!({ "path": path_text, "format": "png" }))?;
+        Ok(reply
+            .value
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or(path_text))
+    }
+
+    pub fn record_audit(
+        &self,
+        method: &str,
+        params: &Value,
+        result: &Reply,
+        before: Option<&str>,
+        after: Option<&str>,
+        errors: &[String],
+    ) {
+        // Reading/clearing the audit log must not append to itself (and clear
+        // must leave the sink empty).
+        if method == "audit" {
+            return;
+        }
+        let policy = self.policy_snapshot();
+        if !policy.audit {
+            return;
+        }
+        let mut entry = json!({
+            "at": now_ms(),
+            "method": method,
+            "params": crate::bridge::redact_params(method, params),
+        });
+        match result {
+            Ok(reply) => {
+                entry["ok"] = json!(true);
+                if let Some(post_state) = &reply.post_state {
+                    entry["post_state"] = post_state.clone();
+                }
+            }
+            Err(error) => {
+                entry["ok"] = json!(false);
+                entry["code"] = json!(error.code);
+                entry["disposition"] = json!({
+                    "delivered": error.delivered,
+                    "retry": error.retry,
+                });
+                let message: String = error.message.chars().take(1000).collect();
+                entry["error"] = json!(message);
+                if let Some(post_state) = &error.post_state {
+                    entry["post_state"] = post_state.clone();
+                }
+            }
+        }
+        if let Some(path) = before {
+            entry["beforeScreenshot"] = json!(path);
+        }
+        if let Some(path) = after {
+            entry["afterScreenshot"] = json!(path);
+        }
+        if !errors.is_empty() {
+            entry["auditError"] = json!(errors.join("; "));
+        }
+        let line = match serde_json::to_string(&entry) {
+            Ok(line) => line,
+            Err(error) => {
+                eprintln!("browser audit: cannot serialize entry: {error}");
+                return;
+            }
+        };
+        if let Ok(mut state) = self.audit.lock() {
+            state.entries.push(entry);
+            if state.entries.len() > 2000 {
+                let drop_count = state.entries.len() - 2000;
+                state.entries.drain(0..drop_count);
+            }
+        }
+        let path = Self::audit_file_for(&policy);
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            eprintln!(
+                "browser audit: cannot create {}: {error}",
+                parent.display()
+            );
+            return;
+        }
+        let written = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)?;
+            file.write_all(line.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.flush()
+        })();
+        if let Err(error) = written {
+            eprintln!(
+                "browser audit: cannot append {}: {error}",
+                path.display()
+            );
+        }
+    }
+
+    pub fn audit(&self, params: &Value) -> Reply {
+        let clear = match params.get("clear") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return Err(BrowserError::new("param_error", "audit clear must be a boolean"));
+            }
+        };
+        let limit = match params.get("limit") {
+            None | Some(Value::Null) => 50usize,
+            Some(value) => value
+                .as_u64()
+                .filter(|value| *value > 0)
+                .ok_or_else(|| {
+                    BrowserError::new("param_error", "audit limit must be a positive integer")
+                })?
+                .clamp(1, 500) as usize,
+        };
+        let policy = self.policy_snapshot();
+        let path = Self::audit_file_for(&policy);
+        if clear {
+            let removed = self
+                .audit
+                .lock()
+                .map(|mut state| std::mem::take(&mut state.entries))
+                .unwrap_or_default();
+            if path.exists() {
+                if let Err(error) = std::fs::remove_file(&path) {
+                    eprintln!(
+                        "browser audit: cannot clear {}: {error}",
+                        path.display()
+                    );
+                }
+            }
+            return Ok(CallReply::new(
+                json!({
+                    "entries": removed,
+                    "count": removed.len(),
+                    "cleared": true,
+                    "file": path.display().to_string(),
+                    "enabled": policy.audit,
+                }),
+                self.current_post_state(),
+            ));
+        }
+        let entries = {
+            let memory = self
+                .audit
+                .lock()
+                .map(|state| state.entries.clone())
+                .unwrap_or_default();
+            if memory.is_empty() {
+                read_audit_file(&path, limit)
+            } else {
+                let start = memory.len().saturating_sub(limit);
+                memory[start..].to_vec()
+            }
+        };
+        Ok(CallReply::new(
+            json!({
+                "entries": entries,
+                "count": entries.len(),
+                "total": entries.len(),
+                "file": path.display().to_string(),
+                "enabled": policy.audit,
+            }),
+            self.current_post_state(),
+        ))
+    }
+
+    fn policy_value(&self, policy: &BrowserPolicy) -> Value {
+        let path = Self::audit_file_for(policy);
+        json!({
+            "allowedDomains": policy.allowed_domains,
+            "allowAll": policy.allowed_domains.is_empty(),
+            "requireConfirm": policy.require_confirm,
+            "audit": policy.audit,
+            "auditFile": policy.audit_file,
+            "effectiveAuditFile": path.display().to_string(),
+        })
+    }
+
+    pub fn set_policy(&self, params: &Value) -> Reply {
+        let mut policy = BrowserPolicy::defaults();
+        if let Some(object) = params.as_object() {
+            if let Some(value) = object
+                .get("allowedDomains")
+                .or_else(|| object.get("allowed_domains"))
+            {
+                if !value.is_null() {
+                    let list = value.as_array().ok_or_else(|| {
+                        BrowserError::new(
+                            "param_error",
+                            "allowedDomains must be an array of host patterns",
+                        )
+                    })?;
+                    let mut domains = Vec::new();
+                    for item in list {
+                        let raw = item.as_str().map(str::trim).filter(|raw| !raw.is_empty());
+                        let Some(raw) = raw else {
+                            return Err(BrowserError::new(
+                                "param_error",
+                                "each allowedDomains entry must be a non-empty string",
+                            ));
+                        };
+                        if raw.chars().any(char::is_whitespace) {
+                            return Err(BrowserError::new(
+                                "param_error",
+                                format!("invalid domain pattern: {raw}"),
+                            ));
+                        }
+                        domains.push(raw.to_ascii_lowercase());
+                    }
+                    policy.allowed_domains = domains;
+                }
+            }
+            if let Some(value) = object
+                .get("requireConfirm")
+                .or_else(|| object.get("require_confirm"))
+            {
+                if !value.is_null() {
+                    policy.require_confirm = value.as_bool().ok_or_else(|| {
+                        BrowserError::new("param_error", "requireConfirm must be a boolean")
+                    })?;
+                }
+            }
+            if let Some(value) = object.get("audit") {
+                if !value.is_null() {
+                    policy.audit = value.as_bool().ok_or_else(|| {
+                        BrowserError::new("param_error", "audit must be a boolean")
+                    })?;
+                }
+            }
+            if let Some(value) = object.get("auditFile") {
+                match value {
+                    Value::Null => policy.audit_file = None,
+                    Value::String(raw) if raw.trim().is_empty() => policy.audit_file = None,
+                    Value::String(raw) => policy.audit_file = Some(raw.trim().to_string()),
+                    _ => {
+                        return Err(BrowserError::new(
+                            "param_error",
+                            "auditFile must be a path string or null",
+                        ));
+                    }
+                }
+            }
+        } else if !params.is_null() {
+            return Err(BrowserError::new(
+                "param_error",
+                "setPolicy params must be an object",
+            ));
+        }
+        if let Ok(mut slot) = self.policy.lock() {
+            *slot = policy.clone();
+        }
+        Ok(CallReply::new(
+            self.policy_value(&policy),
+            self.current_post_state(),
+        ))
+    }
+
+    pub fn policy_reply(&self) -> Reply {
+        let policy = self.policy_snapshot();
+        Ok(CallReply::new(
+            self.policy_value(&policy),
+            self.current_post_state(),
+        ))
+    }
+
+    pub fn check_confirmation(&self, method: &str, params: &Value) -> Result<(), BrowserError> {
+        if let Some(confirm) = params.get("confirm")
+            && !confirm.is_null()
+            && !confirm.is_boolean()
+        {
+            return Err(BrowserError::new("param_error", "confirm must be a boolean"));
+        }
+        let policy = self.policy_snapshot();
+        if !policy.require_confirm {
+            return Ok(());
+        }
+        let Some(action) = dangerous_action(method, params) else {
+            return Ok(());
+        };
+        if params.get("confirm").and_then(Value::as_bool) == Some(true) {
+            return Ok(());
+        }
+        Err(
+            BrowserError::new(
+                "confirmation_required",
+                format!(
+                    "dangerous action `{action}` requires explicit confirm:true after user confirmation (ask the user or use handOff)"
+                ),
+            )
+            .with_post_state(self.current_post_state()),
+        )
+    }
+
+    pub fn check_url_policy(&self, url: &tauri::Url) -> Result<(), BrowserError> {
+        let policy = self.policy_snapshot();
+        if policy_allows_url(&policy.allowed_domains, url) {
+            return Ok(());
+        }
+        Err(BrowserError::new(
+            "policy_denied",
+            format!(
+                "URL `{}` is not allowed by the browser domain policy (allowedDomains: {:?})",
+                url, policy.allowed_domains
+            ),
+        )
+        .with_post_state(self.current_post_state()))
+    }
+
+    fn handoff_reason(&self, tab_id: &str) -> Option<String> {
+        self.handoff.lock().ok()?.get(tab_id).cloned()
+    }
+
+    /// `handOff {reason?, resume?}`: bring the pane/main window forward and
+    /// show a non-blocking page banner; `resume:true` clears both places.
+    pub fn hand_off(&self, app: Option<&AppHandle>, params: &Value) -> Reply {
+        let resume = match params.get("resume") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return Err(BrowserError::new("param_error", "handOff resume must be a boolean"));
+            }
+        };
+        let reason_opt = match params.get("reason") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) => {
+                let trimmed = raw.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            Some(_) => {
+                return Err(BrowserError::new("param_error", "handOff reason must be a string"));
+            }
+        };
+        if resume {
+            let reply = self.call("handOff", &json!({ "resume": true }))?;
+            if let Some(id) = self.active_tab_id()
+                && let Ok(mut map) = self.handoff.lock()
+            {
+                map.remove(&id);
+            }
+            let post_state = reply.post_state.or_else(|| self.current_post_state());
+            let mut value = reply.value;
+            if let Some(object) = value.as_object_mut() {
+                object.insert("handedOff".to_string(), json!(false));
+                object.insert("active".to_string(), json!(false));
+                object.insert("resumed".to_string(), json!(true));
+                if !object.contains_key("reason") {
+                    object.insert("reason".to_string(), json!(""));
+                }
+                if !object.contains_key("url") {
+                    object.insert(
+                        "url".to_string(),
+                        json!(post_state
+                            .as_ref()
+                            .and_then(|state| state.get("url"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")),
+                    );
+                }
+                if !object.contains_key("title") {
+                    object.insert(
+                        "title".to_string(),
+                        json!(post_state
+                            .as_ref()
+                            .and_then(|state| state.get("title"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")),
+                    );
+                }
+            }
+            return Ok(CallReply::new(value, post_state));
+        }
+        let reason = reason_opt.unwrap_or_else(|| "请人工检查当前页面并完成处理".to_string());
+        let reply = self.call(
+            "handOff",
+            &json!({ "resume": false, "reason": reason }),
+        )?;
+        let tab_id = self.active_tab_id();
+        if let Some(id) = &tab_id
+            && let Ok(mut map) = self.handoff.lock()
+        {
+            map.insert(id.clone(), reason.clone());
+        }
+        let post_state = reply.post_state.clone().or_else(|| self.current_post_state());
+        let mut value = reply.value;
+        if let Some(object) = value.as_object_mut() {
+            object.insert("handedOff".to_string(), json!(true));
+            object.insert("active".to_string(), json!(true));
+            object.insert("resumed".to_string(), json!(false));
+            object.insert("reason".to_string(), json!(reason));
+            if object
+                .get("url")
+                .and_then(Value::as_str)
+                .map(|url| url.is_empty())
+                .unwrap_or(true)
+            {
+                object.insert(
+                    "url".to_string(),
+                    json!(post_state
+                        .as_ref()
+                        .and_then(|state| state.get("url"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")),
+                );
+            }
+            if object
+                .get("title")
+                .and_then(Value::as_str)
+                .map(|title| title.is_empty())
+                .unwrap_or(true)
+            {
+                object.insert(
+                    "title".to_string(),
+                    json!(post_state
+                        .as_ref()
+                        .and_then(|state| state.get("title"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")),
+                );
+            }
+        }
+        if let Some(app) = app {
+            if let Some(window) = app.get_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+            let url = post_state
+                .as_ref()
+                .and_then(|state| state.get("url"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| self.current_url_title().0)
+                .unwrap_or_default();
+            let payload = match tab_id {
+                Some(id) => json!({
+                    "url": url,
+                    "tabId": id,
+                    "handoff": true,
+                    "reason": reason,
+                }),
+                None => json!({
+                    "url": url,
+                    "handoff": true,
+                    "reason": reason,
+                }),
+            };
+            let _ = tauri::Emitter::emit(app, SHOW_EVENT, payload);
+        }
+        Ok(CallReply::new(value, post_state))
+    }
+
+    fn trusted_ready(&self) -> Result<AppHandle, BrowserError> {
+        let platform_supported = platform::trusted_supported();
+        let permission_ok = platform::trusted_permission_ok();
+        let app = self.app_handle();
+        let pane_open = self
+            .active_tab()
+            .map(|tab| tab.webview.is_some())
+            .unwrap_or(false);
+        let (_, _, pane_w, pane_h) = self.bounds_now().unwrap_or((0.0, 0.0, 0.0, 0.0));
+        let pane_visible = pane_w > 1.0 && pane_h > 1.0;
+        let window = app.as_ref().and_then(|handle| handle.get_window("main"));
+        let focused = window
+            .as_ref()
+            .and_then(|window| window.is_focused().ok())
+            .unwrap_or(false);
+        if let Err((code, message)) = trusted_input_precondition(
+            platform_supported,
+            permission_ok,
+            pane_open,
+            pane_visible,
+            focused,
+        ) {
+            return Err(BrowserError::new(code, message)
+                .with_post_state(self.current_post_state()));
+        }
+        app.ok_or_else(|| {
+            BrowserError::new(
+                "trusted_input_unavailable",
+                "the desktop window handle is not attached; call handOff or use inputMode:\"synthetic\"",
+            )
+            .with_post_state(self.current_post_state())
+        })
+    }
+
+    fn trusted_point(&self, app: &AppHandle, css_x: f64, css_y: f64) -> Result<ScreenPoint, BrowserError> {
+        if !css_x.is_finite() || !css_y.is_finite() {
+            return Err(BrowserError::new(
+                "param_error",
+                "trusted input coordinates must be finite numbers",
+            ));
+        }
+        let window = app.get_window("main").ok_or_else(|| {
+            BrowserError::new(
+                "trusted_input_unavailable",
+                "the main window is gone; call handOff and let the user handle it",
+            )
+        })?;
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let origin = window
+            .inner_position()
+            .or_else(|_| window.outer_position())
+            .map_err(|error| {
+                BrowserError::new(
+                    "trusted_input_unavailable",
+                    format!("cannot read the main window position: {error}"),
+                )
+            })?;
+        let pane = self.bounds_now().map_err(|error| BrowserError::new("host_error", error))?;
+        Ok(pane_css_to_screen(
+            css_x,
+            css_y,
+            pane,
+            (origin.x as f64, origin.y as f64),
+            scale,
+        ))
+    }
+
+    fn trusted_center_for(&self, target: &Value) -> Result<(f64, f64), BrowserError> {
+        let _ = self.call("scrollIntoView", target);
+        let reply = self.call("boundingBox", target)?;
+        let x = reply.value.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+        let y = reply.value.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+        let w = reply.value.get("w").and_then(Value::as_f64).unwrap_or(0.0);
+        let h = reply.value.get("h").and_then(Value::as_f64).unwrap_or(0.0);
+        Ok((x + w / 2.0, y + h / 2.0))
+    }
+
+    fn trusted_target_center(
+        &self,
+        params: &Value,
+        method: &str,
+        include_xy: bool,
+    ) -> Result<(f64, f64), BrowserError> {
+        if include_xy
+            && let (Some(x), Some(y)) = (
+                params.get("x").and_then(Value::as_f64),
+                params.get("y").and_then(Value::as_f64),
+            )
+        {
+            return Ok((x, y));
+        }
+        let mut target = json!({});
+        let mut found = false;
+        for key in ["ref", "selector", "text"] {
+            if let Some(value) = params.get(key) {
+                if !value.is_null() {
+                    target[key] = value.clone();
+                    found = true;
+                }
+            }
+        }
+        if !found {
+            return Err(BrowserError::new(
+                "param_error",
+                format!("trusted {method} requires x/y or ref/selector/text"),
+            ));
+        }
+        self.trusted_center_for(&target)
+    }
+
+    fn trusted_modifiers(params: &Value) -> Result<Vec<String>, BrowserError> {
+        match params.get("modifiers") {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::Array(items)) => {
+                let mut modifiers = Vec::new();
+                for item in items {
+                    let raw = item.as_str().ok_or_else(|| {
+                        BrowserError::new(
+                            "param_error",
+                            "modifiers must be an array of key names",
+                        )
+                    })?;
+                    modifiers.push(raw.to_string());
+                }
+                Ok(modifiers)
+            }
+            Some(_) => Err(BrowserError::new(
+                "param_error",
+                "modifiers must be an array of key names",
+            )),
+        }
+    }
+
+    fn trusted_button(params: &Value) -> Result<String, BrowserError> {
+        match params.get("button") {
+            None | Some(Value::Null) => Ok("left".to_string()),
+            Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
+                "left" => Ok("left".to_string()),
+                "middle" | "center" => Ok("middle".to_string()),
+                "right" => Ok("right".to_string()),
+                _ => Err(BrowserError::new(
+                    "param_error",
+                    "button must be left, middle or right",
+                )),
+            },
+            Some(Value::Number(number)) => match number.as_u64() {
+                Some(0) => Ok("left".to_string()),
+                Some(1) => Ok("middle".to_string()),
+                Some(2) => Ok("right".to_string()),
+                _ => Err(BrowserError::new(
+                    "param_error",
+                    "button must be left, middle or right",
+                )),
+            },
+            Some(_) => Err(BrowserError::new(
+                "param_error",
+                "button must be left, middle or right",
+            )),
+        }
+    }
+
+    fn trusted_platform_error(&self, message: String) -> BrowserError {
+        BrowserError::new("trusted_input_unavailable", message)
+            .with_post_state(self.current_post_state())
+    }
+
+    fn set_trusted_cursor(&self, x: f64, y: f64) {
+        if let Ok(mut cursor) = self.trusted_cursor.lock() {
+            *cursor = (x, y);
+        }
+    }
+
+    /// Dispatch a pointer/keyboard action through native platform input.
+    /// Preconditions (platform support, permission, foreground window) are
+    /// checked before any event; failures never fall back to synthetic events.
+    pub fn trusted_input(&self, method: &str, params: &Value) -> Reply {
+        if !supports_trusted_input(method) {
+            return Err(
+                BrowserError::new(
+                    "trusted_input_unavailable",
+                    format!(
+                        "trusted input is not supported for `{method}`; use inputMode:\"synthetic\" or call handOff"
+                    ),
+                )
+                .with_post_state(self.current_post_state()),
+            );
+        }
+        let app = self.trusted_ready()?;
+        let button = Self::trusted_button(params)?;
+        let mut post_state = None;
+        match method {
+            "click" => {
+                let (x, y) = self.trusted_target_center(params, method, true)?;
+                let point = self.trusted_point(&app, x, y)?;
+                platform::trusted_click(&point, &button, 1)
+                    .map_err(|error| self.trusted_platform_error(error))?;
+                self.set_trusted_cursor(x, y);
+                Ok(CallReply::new(
+                    json!({
+                        "inputMode": "trusted",
+                        "trusted": true,
+                        "action": "click",
+                        "x": x, "y": y, "button": button,
+                        "screenX": point.logical_x, "screenY": point.logical_y,
+                        "physicalX": point.physical_x, "physicalY": point.physical_y,
+                    }),
+                    self.current_post_state(),
+                ))
+            }
+            "hover" => {
+                let (x, y) = self.trusted_target_center(params, method, true)?;
+                let point = self.trusted_point(&app, x, y)?;
+                platform::trusted_move(&point)
+                    .map_err(|error| self.trusted_platform_error(error))?;
+                self.set_trusted_cursor(x, y);
+                Ok(CallReply::new(
+                    json!({
+                        "inputMode": "trusted",
+                        "trusted": true,
+                        "action": "hover",
+                        "x": x, "y": y,
+                        "screenX": point.logical_x, "screenY": point.logical_y,
+                        "physicalX": point.physical_x, "physicalY": point.physical_y,
+                    }),
+                    self.current_post_state(),
+                ))
+            }
+            "mouseMove" => {
+                let x = params.get("x").and_then(Value::as_f64).ok_or_else(|| {
+                    BrowserError::new("param_error", "mouseMove requires numeric x and y")
+                })?;
+                let y = params.get("y").and_then(Value::as_f64).ok_or_else(|| {
+                    BrowserError::new("param_error", "mouseMove requires numeric x and y")
+                })?;
+                let steps = params
+                    .get("steps")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+                    .clamp(1, 200);
+                let duration_ms = params
+                    .get("durationMs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let start = self.trusted_cursor.lock().map(|c| *c).unwrap_or((0.0, 0.0));
+                let delay = if steps > 1 && duration_ms > 0 {
+                    Duration::from_millis(duration_ms / steps)
+                } else {
+                    Duration::from_millis(0)
+                };
+                for step in 1..=steps {
+                    let t = step as f64 / steps as f64;
+                    let nx = start.0 + (x - start.0) * t;
+                    let ny = start.1 + (y - start.1) * t;
+                    let point = self.trusted_point(&app, nx, ny)?;
+                    platform::trusted_move(&point)
+                        .map_err(|error| self.trusted_platform_error(error))?;
+                    if !delay.is_zero() && step < steps {
+                        std::thread::sleep(delay);
+                    }
+                }
+                self.set_trusted_cursor(x, y);
+                Ok(CallReply::new(
+                    json!({
+                        "inputMode": "trusted",
+                        "trusted": true,
+                        "x": x, "y": y, "steps": steps,
+                    }),
+                    self.current_post_state(),
+                ))
+            }
+            "mouseDown" | "mouseUp" => {
+                let x = params.get("x").and_then(Value::as_f64).ok_or_else(|| {
+                    BrowserError::new("param_error", format!("{method} requires numeric x and y"))
+                })?;
+                let y = params.get("y").and_then(Value::as_f64).ok_or_else(|| {
+                    BrowserError::new("param_error", format!("{method} requires numeric x and y"))
+                })?;
+                let point = self.trusted_point(&app, x, y)?;
+                platform::trusted_move(&point)
+                    .map_err(|error| self.trusted_platform_error(error))?;
+                platform::trusted_button(&point, &button, method == "mouseDown")
+                    .map_err(|error| self.trusted_platform_error(error))?;
+                self.set_trusted_cursor(x, y);
+                Ok(CallReply::new(
+                    json!({
+                        "inputMode": "trusted",
+                        "trusted": true,
+                        "action": method,
+                        "x": x, "y": y, "button": button,
+                    }),
+                    self.current_post_state(),
+                ))
+            }
+            "dblclick" => {
+                let (x, y) = self.trusted_target_center(params, method, true)?;
+                let point = self.trusted_point(&app, x, y)?;
+                platform::trusted_click(&point, &button, 2)
+                    .map_err(|error| self.trusted_platform_error(error))?;
+                self.set_trusted_cursor(x, y);
+                Ok(CallReply::new(
+                    json!({
+                        "inputMode": "trusted",
+                        "trusted": true,
+                        "action": "dblclick",
+                        "x": x, "y": y, "button": button, "detail": 2,
+                    }),
+                    self.current_post_state(),
+                ))
+            }
+            "longPress" => {
+                let (x, y) = self.trusted_target_center(params, method, true)?;
+                let duration_ms = params
+                    .get("durationMs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(600)
+                    .clamp(50, 10_000);
+                let point = self.trusted_point(&app, x, y)?;
+                platform::trusted_move(&point)
+                    .map_err(|error| self.trusted_platform_error(error))?;
+                platform::trusted_button(&point, &button, true)
+                    .map_err(|error| self.trusted_platform_error(error))?;
+                std::thread::sleep(Duration::from_millis(duration_ms));
+                platform::trusted_button(&point, &button, false)
+                    .map_err(|error| self.trusted_platform_error(error))?;
+                self.set_trusted_cursor(x, y);
+                Ok(CallReply::new(
+                    json!({
+                        "inputMode": "trusted",
+                        "trusted": true,
+                        "action": "longPress",
+                        "x": x, "y": y, "durationMs": duration_ms,
+                    }),
+                    self.current_post_state(),
+                ))
+            }
+            "drag" => {
+                let start = if let (Some(x), Some(y)) = (
+                    params
+                        .get("fromX")
+                        .or_else(|| params.get("x"))
+                        .and_then(Value::as_f64),
+                    params
+                        .get("fromY")
+                        .or_else(|| params.get("y"))
+                        .and_then(Value::as_f64),
+                ) {
+                    (x, y)
+                } else {
+                    let mut target = json!({});
+                    let mut found = false;
+                    if let Some(value) = params
+                        .get("fromRef")
+                        .or_else(|| params.get("ref"))
+                    {
+                        if !value.is_null() {
+                            target["ref"] = value.clone();
+                            found = true;
+                        }
+                    }
+                    if let Some(value) = params
+                        .get("fromSelector")
+                        .or_else(|| params.get("selector"))
+                    {
+                        if !value.is_null() {
+                            target["selector"] = value.clone();
+                            found = true;
+                        }
+                    }
+                    if let Some(value) = params
+                        .get("fromText")
+                        .or_else(|| params.get("text"))
+                    {
+                        if !value.is_null() {
+                            target["text"] = value.clone();
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        return Err(BrowserError::new(
+                            "param_error",
+                            "trusted drag requires fromX/fromY or a ref/selector start",
+                        ));
+                    }
+                    self.trusted_center_for(&target)?
+                };
+                let end = if let (Some(x), Some(y)) = (
+                    params.get("toX").and_then(Value::as_f64),
+                    params.get("toY").and_then(Value::as_f64),
+                ) {
+                    (x, y)
+                } else {
+                    let mut target = json!({});
+                    let mut found = false;
+                    if let Some(value) = params.get("toRef") {
+                        if !value.is_null() {
+                            target["ref"] = value.clone();
+                            found = true;
+                        }
+                    }
+                    if let Some(value) = params.get("toSelector") {
+                        if !value.is_null() {
+                            target["selector"] = value.clone();
+                            found = true;
+                        }
+                    }
+                    if let Some(value) = params.get("toText") {
+                        if !value.is_null() {
+                            target["text"] = value.clone();
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        return Err(BrowserError::new(
+                            "param_error",
+                            "trusted drag requires toX/toY or a toRef/toSelector target",
+                        ));
+                    }
+                    self.trusted_center_for(&target)?
+                };
+                let steps = params
+                    .get("steps")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(12)
+                    .clamp(1, 200);
+                let duration_ms = params
+                    .get("durationMs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let hold_ms = params.get("holdMs").and_then(Value::as_u64).unwrap_or(0);
+                let start_point = self.trusted_point(&app, start.0, start.1)?;
+                platform::trusted_move(&start_point)
+                    .map_err(|error| self.trusted_platform_error(error))?;
+                platform::trusted_button(&start_point, &button, true)
+                    .map_err(|error| self.trusted_platform_error(error))?;
+                if hold_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(hold_ms));
+                }
+                let delay = if duration_ms > 0 {
+                    Duration::from_millis(duration_ms / steps)
+                } else {
+                    Duration::from_millis(0)
+                };
+                let mut last_point = start_point;
+                for step in 1..=steps {
+                    let t = step as f64 / steps as f64;
+                    let nx = start.0 + (end.0 - start.0) * t;
+                    let ny = start.1 + (end.1 - start.1) * t;
+                    last_point = self.trusted_point(&app, nx, ny)?;
+                    platform::trusted_move(&last_point)
+                        .map_err(|error| self.trusted_platform_error(error))?;
+                    if !delay.is_zero() && step < steps {
+                        std::thread::sleep(delay);
+                    }
+                }
+                platform::trusted_button(&last_point, &button, false)
+                    .map_err(|error| self.trusted_platform_error(error))?;
+                self.set_trusted_cursor(end.0, end.1);
+                Ok(CallReply::new(
+                    json!({
+                        "inputMode": "trusted",
+                        "trusted": true,
+                        "action": "drag",
+                        "from": {"x": start.0, "y": start.1},
+                        "to": {"x": end.0, "y": end.1},
+                        "steps": steps,
+                        "durationMs": duration_ms,
+                        "holdMs": hold_ms,
+                    }),
+                    self.current_post_state(),
+                ))
+            }
+            "scroll" => {
+                let dy = params.get("dy").and_then(Value::as_f64).unwrap_or(600.0);
+                let (_, _, w, h) = self
+                    .bounds_now()
+                    .map_err(|error| BrowserError::new("host_error", error))?;
+                let point = self.trusted_point(&app, w / 2.0, h / 2.0)?;
+                platform::trusted_scroll(&point, dy)
+                    .map_err(|error| self.trusted_platform_error(error))?;
+                Ok(CallReply::new(
+                    json!({
+                        "inputMode": "trusted",
+                        "trusted": true,
+                        "action": "scroll",
+                        "dy": dy,
+                    }),
+                    self.current_post_state(),
+                ))
+            }
+            "press" | "keyDown" | "keyUp" => {
+                let key = match method {
+                    "press" => params
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Enter")
+                        .to_string(),
+                    _ => params
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .filter(|key| !key.is_empty())
+                        .ok_or_else(|| {
+                            BrowserError::new("param_error", format!("{method} requires key"))
+                        })?
+                        .to_string(),
+                };
+                let modifiers = Self::trusted_modifiers(params)?;
+                let mut target = json!({});
+                let mut has_target = false;
+                for key_name in ["ref", "selector", "text"] {
+                    if let Some(value) = params.get(key_name) {
+                        if !value.is_null() {
+                            target[key_name] = value.clone();
+                            has_target = true;
+                        }
+                    }
+                }
+                if has_target {
+                    let focus = self.call("focusTarget", &target)?;
+                    post_state = focus.post_state;
+                }
+                match method {
+                    "press" => {
+                        let repeat = match params.get("repeat") {
+                            Some(Value::Bool(true)) => 2,
+                            Some(Value::Bool(_)) | None | Some(Value::Null) => 1,
+                            Some(value) => value
+                                .as_u64()
+                                .filter(|count| *count > 0)
+                                .unwrap_or(1)
+                                .clamp(1, 20),
+                        };
+                        for _ in 0..repeat {
+                            platform::trusted_key_tap(&key, &modifiers)
+                                .map_err(|error| self.trusted_platform_error(error))?;
+                        }
+                    }
+                    "keyDown" => platform::trusted_key(&key, &modifiers, true)
+                        .map_err(|error| self.trusted_platform_error(error))?,
+                    "keyUp" => platform::trusted_key(&key, &modifiers, false)
+                        .map_err(|error| self.trusted_platform_error(error))?,
+                    _ => {}
+                }
+                Ok(CallReply::new(
+                    json!(key),
+                    post_state.or_else(|| self.current_post_state()),
+                ))
+            }
+            _ => Err(BrowserError::new(
+                "trusted_input_unavailable",
+                format!("trusted input is not supported for `{method}`"),
+            )),
         }
     }
 
@@ -1499,6 +3047,7 @@ impl Browser {
             );
         }
         let parsed = parse_url(url)?;
+        self.check_url_policy(&parsed).map_err(|error| error.message)?;
         let target = parsed.to_string();
         let Some(tab) = self.active_tab() else {
             self.new_tab(app, Some(target), true)?;
@@ -1521,6 +3070,7 @@ impl Browser {
             );
         }
         let parsed = parse_url(url)?;
+        self.check_url_policy(&parsed).map_err(|error| error.message)?;
         let target = parsed.to_string();
         let tab = match tab_id {
             Some(id) => self
@@ -1597,6 +3147,17 @@ impl Browser {
         url: Option<String>,
         activate: bool,
     ) -> Result<Value, String> {
+        self.new_tab_with_profile(app, url, activate, BrowserProfile::Shared)
+    }
+
+    /// Create a tab with a shared or isolated cookie/storage profile.
+    pub fn new_tab_with_profile(
+        &self,
+        app: &AppHandle,
+        url: Option<String>,
+        activate: bool,
+        profile: BrowserProfile,
+    ) -> Result<Value, String> {
         if !NATIVE_PANE {
             return Err(
                 "this platform cannot place an embedded webview; open the address with the system browser"
@@ -1605,6 +3166,7 @@ impl Browser {
         }
         let raw = url.unwrap_or_else(|| "about:blank".to_string());
         let parsed = parse_url(&raw)?;
+        self.check_url_policy(&parsed).map_err(|error| error.message)?;
         let target = parsed.to_string();
         let (id, old_active) = {
             let mut table = self
@@ -1635,6 +3197,7 @@ impl Browser {
                 last_load: None,
                 url: target.clone(),
                 title: String::new(),
+                profile,
                 placed: None,
                 #[cfg(target_os = "macos")]
                 views: None,
@@ -1660,6 +3223,16 @@ impl Browser {
     /// Create a new active tab on `url` (or about:blank).
     pub fn open_new_tab(&self, app: &AppHandle, url: Option<String>) -> Result<Value, String> {
         self.new_tab(app, url, true)
+    }
+
+    /// Create a new active tab with an explicit profile.
+    pub fn open_new_tab_with_profile(
+        &self,
+        app: &AppHandle,
+        url: Option<String>,
+        profile: BrowserProfile,
+    ) -> Result<Value, String> {
+        self.new_tab_with_profile(app, url, true, profile)
     }
 
     /// Create the native webview for a tab at the rect the pane last reported.
@@ -1706,6 +3279,7 @@ impl Browser {
         let watcher_new = watcher.clone();
         let tab_id_owned = tab.id.clone();
         let follow_app = app.clone();
+        let follow_profile = tab.profile;
         let label = tab.label.clone();
         let (cx, cy, cw, ch) = if active {
             placement(x, y, w, h)
@@ -1718,6 +3292,7 @@ impl Browser {
                     label,
                     tauri::WebviewUrl::External(parsed),
                 )
+                .incognito(tab.profile.incognito())
                 .initialization_script(&script)
                 // Re-inject the runtime after every finished load: an
                 // initialization script can race the first real document when
@@ -1726,8 +3301,19 @@ impl Browser {
                     if payload.event() == tauri::webview::PageLoadEvent::Finished {
                         if let Some(browser) = watcher_load.as_ref() {
                             browser.note_loaded(&tab_id_owned, payload.url().to_string());
+                            let _ = webview.eval(&boot);
+                            if let Some(reason) = browser.handoff_reason(&tab_id_owned) {
+                                let params = serde_json::to_string(&json!({ "reason": reason }))
+                                    .unwrap_or_else(|_| "{}".to_string());
+                                let script = format!(
+                                    "window.__anvilBrowser && window.__anvilBrowser.run(0, 'handOff', {params}, {});",
+                                    browser.port()
+                                );
+                                let _ = webview.eval(&script);
+                            }
+                        } else {
+                            let _ = webview.eval(&boot);
                         }
-                        let _ = webview.eval(&boot);
                     }
                 })
                 // A real browser opens target="_blank" / window.open in a new
@@ -1740,7 +3326,12 @@ impl Browser {
                         let watcher = watcher_new.clone();
                         std::thread::spawn(move || {
                             if let Some(browser) = watcher.as_ref() {
-                                let _ = browser.new_tab(&app, Some(target), true);
+                                let _ = browser.new_tab_with_profile(
+                                    &app,
+                                    Some(target),
+                                    true,
+                                    follow_profile,
+                                );
                             }
                         });
                     }
@@ -1874,6 +3465,9 @@ impl Browser {
             let _ = webview.close();
         }
         self.clear_replies(&removed.id);
+        if let Ok(mut map) = self.handoff.lock() {
+            map.remove(&removed.id);
+        }
         if was_active
             && let Some(tab) = self.active_tab()
         {
@@ -2006,6 +3600,9 @@ impl Browser {
                 let _ = webview.close();
             }
             self.clear_replies(&tab.id);
+        }
+        if let Ok(mut map) = self.handoff.lock() {
+            map.clear();
         }
         self.emit_tabs();
         Ok(())
@@ -3434,6 +5031,19 @@ impl Browser {
     }
 }
 
+fn read_audit_file(path: &Path, limit: usize) -> Vec<Value> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let entries: Vec<Value> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    let start = entries.len().saturating_sub(limit);
+    entries[start..].to_vec()
+}
+
 fn screenshot_format(params: &Value) -> Result<&'static str, BrowserError> {
     let explicit = params.get("format").and_then(Value::as_str);
     let from_path = params
@@ -4040,6 +5650,225 @@ mod platform {
         }
     }
 
+    use super::ScreenPoint;
+
+    pub fn trusted_supported() -> bool {
+        true
+    }
+
+    pub fn trusted_permission_ok() -> bool {
+        true
+    }
+
+    fn send_mouse(flags: u32, dx: i32, dy: i32, mouse_data: u32) -> Result<(), String> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse as km;
+        let mut input: km::INPUT = unsafe { std::mem::zeroed() };
+        input.r#type = km::INPUT_MOUSE;
+        input.Anonymous.mi = km::MOUSEINPUT {
+            dx,
+            dy,
+            mouseData: mouse_data,
+            dwFlags: flags,
+            time: 0,
+            dwExtraInfo: 0,
+        };
+        let sent = unsafe { km::SendInput(1, &input, std::mem::size_of::<km::INPUT>() as i32) };
+        if sent != 1 {
+            return Err("SendInput failed to inject the mouse event".to_string());
+        }
+        Ok(())
+    }
+
+    fn absolute_xy(point: &ScreenPoint) -> (i32, i32) {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let (vx, vy, vw, vh) = unsafe {
+            (
+                wm::GetSystemMetrics(wm::SM_XVIRTUALSCREEN),
+                wm::GetSystemMetrics(wm::SM_YVIRTUALSCREEN),
+                wm::GetSystemMetrics(wm::SM_CXVIRTUALSCREEN).max(1),
+                wm::GetSystemMetrics(wm::SM_CYVIRTUALSCREEN).max(1),
+            )
+        };
+        let dx = ((point.physical_x - vx as f64) * 65535.0 / (vw - 1).max(1) as f64)
+            .round()
+            .clamp(0.0, 65535.0) as i32;
+        let dy = ((point.physical_y - vy as f64) * 65535.0 / (vh - 1).max(1) as f64)
+            .round()
+            .clamp(0.0, 65535.0) as i32;
+        (dx, dy)
+    }
+
+    fn button_flags(button: &str, down: bool) -> Result<u32, String> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse as km;
+        match (button, down) {
+            ("left", true) => Ok(km::MOUSEEVENTF_LEFTDOWN),
+            ("left", false) => Ok(km::MOUSEEVENTF_LEFTUP),
+            ("right", true) => Ok(km::MOUSEEVENTF_RIGHTDOWN),
+            ("right", false) => Ok(km::MOUSEEVENTF_RIGHTUP),
+            ("middle", true) => Ok(km::MOUSEEVENTF_MIDDLEDOWN),
+            ("middle", false) => Ok(km::MOUSEEVENTF_MIDDLEUP),
+            _ => Err(format!("unsupported mouse button {button}")),
+        }
+    }
+
+    pub fn trusted_move(point: &ScreenPoint) -> Result<(), String> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse as km;
+        let (dx, dy) = absolute_xy(point);
+        send_mouse(
+            km::MOUSEEVENTF_MOVE | km::MOUSEEVENTF_ABSOLUTE | km::MOUSEEVENTF_VIRTUALDESK,
+            dx,
+            dy,
+            0,
+        )
+    }
+
+    pub fn trusted_button(point: &ScreenPoint, button: &str, down: bool) -> Result<(), String> {
+        let flags = button_flags(button, down)?;
+        send_mouse(flags, 0, 0, 0)
+    }
+
+    pub fn trusted_click(point: &ScreenPoint, button: &str, count: u32) -> Result<(), String> {
+        trusted_move(point)?;
+        std::thread::sleep(Duration::from_millis(15));
+        for _ in 0..count.max(1) {
+            trusted_button(point, button, true)?;
+            std::thread::sleep(Duration::from_millis(25));
+            trusted_button(point, button, false)?;
+            std::thread::sleep(Duration::from_millis(45));
+        }
+        Ok(())
+    }
+
+    pub fn trusted_scroll(point: &ScreenPoint, dy: f64) -> Result<(), String> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse as km;
+        trusted_move(point)?;
+        let notches = ((-dy / 100.0) * 120.0).round() as i32;
+        send_mouse(km::MOUSEEVENTF_WHEEL, 0, 0, notches as u32)
+    }
+
+    fn key_code(key: &str) -> Result<u16, String> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse as km;
+        let lower = key.trim().to_ascii_lowercase();
+        let named = match lower.as_str() {
+            "enter" | "return" => Some(km::VK_RETURN),
+            "tab" => Some(km::VK_TAB),
+            "space" | " " => Some(km::VK_SPACE),
+            "backspace" => Some(km::VK_BACK),
+            "delete" | "del" => Some(km::VK_DELETE),
+            "escape" | "esc" => Some(km::VK_ESCAPE),
+            "arrowleft" | "left" => Some(km::VK_LEFT),
+            "arrowup" | "up" => Some(km::VK_UP),
+            "arrowright" | "right" => Some(km::VK_RIGHT),
+            "arrowdown" | "down" => Some(km::VK_DOWN),
+            "home" => Some(km::VK_HOME),
+            "end" => Some(km::VK_END),
+            "pageup" => Some(km::VK_PRIOR),
+            "pagedown" => Some(km::VK_NEXT),
+            "shift" => Some(km::VK_SHIFT),
+            "control" | "ctrl" => Some(km::VK_CONTROL),
+            "alt" | "option" => Some(km::VK_MENU),
+            "meta" | "cmd" | "command" | "super" | "win" => Some(km::VK_LWIN),
+            _ => None,
+        };
+        if let Some(code) = named {
+            return Ok(code);
+        }
+        let ch = key.chars().next().ok_or_else(|| "empty key".to_string())?;
+        if key.chars().count() == 1 {
+            if ch.is_ascii_alphabetic() {
+                return Ok(ch.to_ascii_uppercase() as u16);
+            }
+            if ch.is_ascii_digit() {
+                return Ok(ch as u16);
+            }
+            let punctuation = match ch {
+                ',' => 0xBC,
+                '.' => 0xBE,
+                '/' => 0xBF,
+                ';' => 0xBA,
+                '\'' => 0xDE,
+                '[' => 0xDB,
+                ']' => 0xDD,
+                '\\' => 0xDC,
+                '-' => 0xBD,
+                '=' => 0xBB,
+                '`' => 0xC0,
+                _ => 0,
+            };
+            if punctuation != 0 {
+                return Ok(punctuation);
+            }
+        }
+        Err(format!("unsupported trusted key on Windows: {key}"))
+    }
+
+    fn modifier_codes(modifiers: &[String]) -> Result<Vec<u16>, String> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse as km;
+        let mut codes = Vec::new();
+        for modifier in modifiers {
+            let lower = modifier.trim().to_ascii_lowercase();
+            let code = match lower.as_str() {
+                "shift" => km::VK_SHIFT,
+                "control" | "ctrl" => km::VK_CONTROL,
+                "alt" | "option" => km::VK_MENU,
+                "meta" | "cmd" | "command" | "super" | "win" => km::VK_LWIN,
+                _ => return Err(format!("unsupported modifier: {modifier}")),
+            };
+            codes.push(code);
+        }
+        Ok(codes)
+    }
+
+    fn send_key(code: u16, down: bool) -> Result<(), String> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse as km;
+        let mut input: km::INPUT = unsafe { std::mem::zeroed() };
+        input.r#type = km::INPUT_KEYBOARD;
+        input.Anonymous.ki = km::KEYBDINPUT {
+            wVk: code,
+            wScan: 0,
+            dwFlags: if down { 0 } else { km::KEYEVENTF_KEYUP },
+            time: 0,
+            dwExtraInfo: 0,
+        };
+        let sent = unsafe { km::SendInput(1, &input, std::mem::size_of::<km::INPUT>() as i32) };
+        if sent != 1 {
+            return Err("SendInput failed to inject the key event".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn trusted_key(key: &str, modifiers: &[String], down: bool) -> Result<(), String> {
+        let code = key_code(key)?;
+        let mods = modifier_codes(modifiers)?;
+        if down {
+            for modifier in &mods {
+                send_key(*modifier, true)?;
+            }
+            send_key(code, true)
+        } else {
+            let result = send_key(code, false);
+            for modifier in mods.iter().rev() {
+                let _ = send_key(*modifier, false);
+            }
+            result
+        }
+    }
+
+    pub fn trusted_key_tap(key: &str, modifiers: &[String]) -> Result<(), String> {
+        let code = key_code(key)?;
+        let mods = modifier_codes(modifiers)?;
+        for modifier in &mods {
+            send_key(*modifier, true)?;
+        }
+        send_key(code, true)?;
+        std::thread::sleep(Duration::from_millis(12));
+        let result = send_key(code, false);
+        for modifier in mods.iter().rev() {
+            let _ = send_key(*modifier, false);
+        }
+        result
+    }
+
     pub struct ClipboardBackup {
         text: Option<String>,
     }
@@ -4221,6 +6050,301 @@ mod platform {
         }
     }
 
+    use super::ScreenPoint;
+
+    #[repr(C)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+    type CGEventRef = *mut std::ffi::c_void;
+    type CGEventSourceRef = *mut std::ffi::c_void;
+    type CFTypeRef = *const std::ffi::c_void;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceCreate(state: i32) -> CGEventSourceRef;
+        fn CGEventCreateMouseEvent(
+            source: CGEventSourceRef,
+            mouse_type: u32,
+            mouse_cursor_position: CGPoint,
+            mouse_button: u32,
+        ) -> CGEventRef;
+        fn CGEventCreateKeyboardEvent(
+            source: CGEventSourceRef,
+            virtual_key: u16,
+            key_down: bool,
+        ) -> CGEventRef;
+        fn CGEventCreateScrollWheelEvent2(
+            source: CGEventSourceRef,
+            units: u32,
+            wheel_count: u32,
+            wheel1: i32,
+            wheel2: i32,
+            wheel3: i32,
+        ) -> CGEventRef;
+        fn CGEventSetFlags(event: CGEventRef, flags: u64);
+        fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+        fn CGEventPost(tap: u32, event: CGEventRef);
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(value: CFTypeRef);
+    }
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrusted() -> u8;
+    }
+
+    const HID_EVENT_TAP: u32 = 0;
+    const SOURCE_STATE_HID: i32 = 1;
+    const EVENT_MOUSE_MOVED: u32 = 5;
+    const EVENT_LEFT_DOWN: u32 = 1;
+    const EVENT_LEFT_UP: u32 = 2;
+    const EVENT_RIGHT_DOWN: u32 = 3;
+    const EVENT_RIGHT_UP: u32 = 4;
+    const EVENT_OTHER_DOWN: u32 = 25;
+    const EVENT_OTHER_UP: u32 = 26;
+    const FIELD_CLICK_STATE: u32 = 1;
+    const FLAG_SHIFT: u64 = 0x0002_0000;
+    const FLAG_CONTROL: u64 = 0x0004_0000;
+    const FLAG_ALT: u64 = 0x0008_0000;
+    const FLAG_COMMAND: u64 = 0x0010_0000;
+
+    pub fn trusted_supported() -> bool {
+        true
+    }
+
+    pub fn trusted_permission_ok() -> bool {
+        // SAFETY: ApplicationServices exposes AXIsProcessTrusted as a pure
+        // permission query with no arguments.
+        unsafe { AXIsProcessTrusted() != 0 }
+    }
+
+    fn release(value: *const std::ffi::c_void) {
+        if !value.is_null() {
+            // SAFETY: balanced retain from CoreGraphics create functions.
+            unsafe { CFRelease(value) };
+        }
+    }
+
+    fn post_mouse(
+        event_type: u32,
+        point: &ScreenPoint,
+        button: u32,
+        click_state: Option<i64>,
+    ) -> Result<(), String> {
+        // SAFETY: CoreGraphics event creation with a valid HID source; the
+        // event and source are released after posting.
+        unsafe {
+            let source = CGEventSourceCreate(SOURCE_STATE_HID);
+            if source.is_null() {
+                return Err("CGEventSourceCreate returned null".to_string());
+            }
+            let event = CGEventCreateMouseEvent(
+                source,
+                event_type,
+                CGPoint {
+                    x: point.logical_x,
+                    y: point.logical_y,
+                },
+                button,
+            );
+            if event.is_null() {
+                release(source as *const std::ffi::c_void);
+                return Err("CGEventCreateMouseEvent returned null".to_string());
+            }
+            if let Some(state) = click_state {
+                CGEventSetIntegerValueField(event, FIELD_CLICK_STATE, state);
+            }
+            CGEventPost(HID_EVENT_TAP, event);
+            release(event as *const std::ffi::c_void);
+            release(source as *const std::ffi::c_void);
+        }
+        Ok(())
+    }
+
+    fn button_events(button: &str) -> Result<(u32, u32, u32), String> {
+        match button {
+            "left" => Ok((0, EVENT_LEFT_DOWN, EVENT_LEFT_UP)),
+            "right" => Ok((1, EVENT_RIGHT_DOWN, EVENT_RIGHT_UP)),
+            "middle" | "center" => Ok((2, EVENT_OTHER_DOWN, EVENT_OTHER_UP)),
+            other => Err(format!("unsupported mouse button {other}")),
+        }
+    }
+
+    pub fn trusted_move(point: &ScreenPoint) -> Result<(), String> {
+        post_mouse(EVENT_MOUSE_MOVED, point, 0, None)
+    }
+
+    pub fn trusted_button(point: &ScreenPoint, button: &str, down: bool) -> Result<(), String> {
+        let (code, down_type, up_type) = button_events(button)?;
+        post_mouse(if down { down_type } else { up_type }, point, code, None)
+    }
+
+    pub fn trusted_click(point: &ScreenPoint, button: &str, count: u32) -> Result<(), String> {
+        let (code, down_type, up_type) = button_events(button)?;
+        trusted_move(point)?;
+        std::thread::sleep(Duration::from_millis(15));
+        for index in 1..=count.max(1) {
+            let state = if count > 1 { Some(index as i64) } else { None };
+            post_mouse(down_type, point, code, state)?;
+            std::thread::sleep(Duration::from_millis(25));
+            post_mouse(up_type, point, code, state)?;
+            std::thread::sleep(Duration::from_millis(45));
+        }
+        Ok(())
+    }
+
+    pub fn trusted_scroll(point: &ScreenPoint, dy: f64) -> Result<(), String> {
+        trusted_move(point)?;
+        // SAFETY: scroll event with one wheel axis, pixel units.
+        unsafe {
+            let source = CGEventSourceCreate(SOURCE_STATE_HID);
+            if source.is_null() {
+                return Err("CGEventSourceCreate returned null".to_string());
+            }
+            let event = CGEventCreateScrollWheelEvent2(
+                source,
+                0,
+                1,
+                -(dy.round() as i32),
+                0,
+                0,
+            );
+            if event.is_null() {
+                release(source as *const std::ffi::c_void);
+                return Err("CGEventCreateScrollWheelEvent2 returned null".to_string());
+            }
+            CGEventPost(HID_EVENT_TAP, event);
+            release(event as *const std::ffi::c_void);
+            release(source as *const std::ffi::c_void);
+        }
+        Ok(())
+    }
+
+    fn key_code(key: &str) -> Result<u16, String> {
+        let lower = key.trim().to_ascii_lowercase();
+        let named = match lower.as_str() {
+            "a" => Some(0),
+            "s" => Some(1),
+            "d" => Some(2),
+            "f" => Some(3),
+            "h" => Some(4),
+            "g" => Some(5),
+            "z" => Some(6),
+            "x" => Some(7),
+            "c" => Some(8),
+            "v" => Some(9),
+            "b" => Some(11),
+            "q" => Some(12),
+            "w" => Some(13),
+            "e" => Some(14),
+            "r" => Some(15),
+            "y" => Some(16),
+            "t" => Some(17),
+            "1" => Some(18),
+            "2" => Some(19),
+            "3" => Some(20),
+            "4" => Some(21),
+            "6" => Some(22),
+            "5" => Some(23),
+            "=" => Some(24),
+            "9" => Some(25),
+            "7" => Some(26),
+            "-" => Some(27),
+            "8" => Some(28),
+            "0" => Some(29),
+            "]" => Some(30),
+            "o" => Some(31),
+            "u" => Some(32),
+            "[" => Some(33),
+            "i" => Some(34),
+            "p" => Some(35),
+            "enter" | "return" => Some(36),
+            "l" => Some(37),
+            "j" => Some(38),
+            "'" => Some(39),
+            "k" => Some(40),
+            ";" => Some(41),
+            "\\" => Some(42),
+            "," => Some(43),
+            "/" => Some(44),
+            "n" => Some(45),
+            "m" => Some(46),
+            "." => Some(47),
+            "tab" => Some(48),
+            "space" | " " => Some(49),
+            "`" => Some(50),
+            "backspace" => Some(51),
+            "escape" | "esc" => Some(53),
+            "meta" | "cmd" | "command" | "super" => Some(55),
+            "shift" => Some(56),
+            "alt" | "option" => Some(58),
+            "control" | "ctrl" => Some(59),
+            "delete" | "del" => Some(117),
+            "home" => Some(115),
+            "end" => Some(119),
+            "pageup" => Some(116),
+            "pagedown" => Some(121),
+            "arrowleft" | "left" => Some(123),
+            "arrowright" | "right" => Some(124),
+            "arrowdown" | "down" => Some(125),
+            "arrowup" | "up" => Some(126),
+            _ => None,
+        };
+        named.ok_or_else(|| format!("unsupported trusted key on macOS: {key}"))
+    }
+
+    fn modifier_flags(modifiers: &[String]) -> Result<u64, String> {
+        let mut flags = 0u64;
+        for modifier in modifiers {
+            match modifier.trim().to_ascii_lowercase().as_str() {
+                "shift" => flags |= FLAG_SHIFT,
+                "control" | "ctrl" => flags |= FLAG_CONTROL,
+                "alt" | "option" => flags |= FLAG_ALT,
+                "meta" | "cmd" | "command" | "super" => flags |= FLAG_COMMAND,
+                _ => return Err(format!("unsupported modifier: {modifier}")),
+            }
+        }
+        Ok(flags)
+    }
+
+    fn post_key(key: &str, modifiers: &[String], down: bool) -> Result<(), String> {
+        let code = key_code(key)?;
+        let flags = modifier_flags(modifiers)?;
+        // SAFETY: keyboard event created with a valid HID source and released
+        // after posting.
+        unsafe {
+            let source = CGEventSourceCreate(SOURCE_STATE_HID);
+            if source.is_null() {
+                return Err("CGEventSourceCreate returned null".to_string());
+            }
+            let event = CGEventCreateKeyboardEvent(source, code, down);
+            if event.is_null() {
+                release(source as *const std::ffi::c_void);
+                return Err("CGEventCreateKeyboardEvent returned null".to_string());
+            }
+            if flags != 0 {
+                CGEventSetFlags(event, flags);
+            }
+            CGEventPost(HID_EVENT_TAP, event);
+            release(event as *const std::ffi::c_void);
+            release(source as *const std::ffi::c_void);
+        }
+        Ok(())
+    }
+
+    pub fn trusted_key(key: &str, modifiers: &[String], down: bool) -> Result<(), String> {
+        post_key(key, modifiers, down)
+    }
+
+    pub fn trusted_key_tap(key: &str, modifiers: &[String]) -> Result<(), String> {
+        post_key(key, modifiers, true)?;
+        std::thread::sleep(Duration::from_millis(12));
+        post_key(key, modifiers, false)
+    }
+
     #[derive(Clone, Debug, Default)]
     pub struct ClipboardBackup {
         items: Vec<Vec<(String, Vec<u8>)>>,
@@ -4306,6 +6430,40 @@ mod platform {
 
     use tauri::AppHandle;
     use tauri::webview::Webview;
+
+    use super::ScreenPoint;
+
+    pub fn trusted_supported() -> bool {
+        false
+    }
+
+    pub fn trusted_permission_ok() -> bool {
+        false
+    }
+
+    pub fn trusted_move(_point: &ScreenPoint) -> Result<(), String> {
+        Err("trusted input is unavailable on Linux".to_string())
+    }
+
+    pub fn trusted_button(_point: &ScreenPoint, _button: &str, _down: bool) -> Result<(), String> {
+        Err("trusted input is unavailable on Linux".to_string())
+    }
+
+    pub fn trusted_click(_point: &ScreenPoint, _button: &str, _count: u32) -> Result<(), String> {
+        Err("trusted input is unavailable on Linux".to_string())
+    }
+
+    pub fn trusted_scroll(_point: &ScreenPoint, _dy: f64) -> Result<(), String> {
+        Err("trusted input is unavailable on Linux".to_string())
+    }
+
+    pub fn trusted_key(_key: &str, _modifiers: &[String], _down: bool) -> Result<(), String> {
+        Err("trusted input is unavailable on Linux".to_string())
+    }
+
+    pub fn trusted_key_tap(_key: &str, _modifiers: &[String]) -> Result<(), String> {
+        Err("trusted input is unavailable on Linux".to_string())
+    }
 
     pub fn capture_png(_webview: &Webview<tauri::Wry>) -> Result<Vec<u8>, String> {
         Err("screenshot is unavailable on Linux: the browser pane is embedded as an iframe there and has no native view to rasterise (macOS uses WKWebView snapshot, Windows uses WebView2 CapturePreview)".to_string())
@@ -4512,6 +6670,7 @@ mod placement_tests {
             last_load: None,
             url: "https://example.com/".to_string(),
             title: "Example".to_string(),
+            profile: BrowserProfile::Shared,
             placed: None,
             #[cfg(target_os = "macos")]
             views: None,
@@ -5015,6 +7174,7 @@ mod placement_tests {
             last_load: None,
             url: url.to_string(),
             title: title.to_string(),
+            profile: BrowserProfile::Shared,
             placed: None,
             #[cfg(target_os = "macos")]
             views: None,
@@ -5099,6 +7259,427 @@ mod placement_tests {
         assert!(new_window_target(&"https://example.com".parse().expect("url")).is_some());
         assert!(new_window_target(&"about:blank".parse().expect("url")).is_some());
         assert!(new_window_target(&"javascript:alert(1)".parse().expect("url")).is_none());
+    }
+
+    #[test]
+    fn p2_audit_logs_redacted_jsonl_and_clear_removes_memory_and_file() {
+        let dir = std::env::temp_dir().join(format!("anvil-audit-{}", new_token()));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let audit_file = dir.join("browser-audit.jsonl");
+        let browser = Browser::new();
+        let policy = browser
+            .set_policy(&json!({ "auditFile": audit_file.to_string_lossy() }))
+            .expect("policy");
+        assert_eq!(policy.value["audit"], true);
+        assert_eq!(policy.value["allowAll"], true);
+        assert_eq!(policy.value["effectiveAuditFile"], audit_file.to_string_lossy().as_ref());
+
+        let fill = Ok(CallReply::new(
+            json!({ "filled": true }),
+            Some(json!({ "url": "https://example.com/", "title": "Example" })),
+        ));
+        browser.record_audit(
+            "fill",
+            &json!({
+                "selector": "#pw",
+                "value": "hunter2",
+                "cookie": "sid=secret",
+                "nested": {
+                    "token": "t-secret",
+                    "authorization": "Bearer x",
+                    "data": "base64-bytes",
+                    "upload": "hidden",
+                    "path": "/tmp/upload.txt"
+                }
+            }),
+            &fill,
+            Some("/tmp/before.png"),
+            Some("/tmp/after.png"),
+            &[],
+        );
+        // Recording the audit method itself must not recurse into the sink.
+        browser.record_audit("audit", &json!({}), &fill, None, None, &[]);
+        let lines = std::fs::read_to_string(&audit_file).expect("audit file");
+        let entries: Vec<Value> = lines
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("json line"))
+            .collect();
+        assert_eq!(entries.len(), 1, "before/after screenshots must not add extra entries");
+        let entry = &entries[0];
+        assert_eq!(entry["method"], "fill");
+        assert_eq!(entry["ok"], true);
+        assert_eq!(entry["params"]["selector"], "#pw");
+        assert_eq!(entry["params"]["value"], "[redacted]");
+        assert_eq!(entry["params"]["cookie"], "[redacted]");
+        assert_eq!(entry["params"]["nested"]["token"], "[redacted]");
+        assert_eq!(entry["params"]["nested"]["authorization"], "[redacted]");
+        assert_eq!(entry["params"]["nested"]["data"], "[redacted]");
+        assert_eq!(entry["params"]["nested"]["upload"], "[redacted]");
+        assert_eq!(entry["params"]["nested"]["path"], "/tmp/upload.txt");
+        assert_eq!(entry["beforeScreenshot"], "/tmp/before.png");
+        assert_eq!(entry["afterScreenshot"], "/tmp/after.png");
+        assert_eq!(entry["post_state"]["title"], "Example");
+        assert!(entry["at"].as_u64().is_some());
+        assert!(!lines.contains("hunter2"));
+        assert!(!lines.contains("sid=secret"));
+        assert!(!lines.contains("t-secret"));
+
+        // Error entries carry code, disposition and auditError.
+        let failure = Err(BrowserError::new("policy_denied", "blocked"));
+        browser.record_audit("open", &json!({ "url": "https://evil.test/" }), &failure, None, None, &["after screenshot failed: screenshot_failed: no pane".to_string()]);
+        let listed = browser.audit(&json!({ "limit": 10 })).expect("audit list");
+        assert_eq!(listed.value["count"], 2);
+        assert_eq!(listed.value["entries"][1]["code"], "policy_denied");
+        assert_eq!(listed.value["entries"][1]["disposition"]["retry"], "safe");
+        assert!(listed.value["entries"][1]["auditError"]
+            .as_str()
+            .unwrap_or("")
+            .contains("after screenshot failed"));
+
+        // clear:true clears both the in-memory ring and the file.
+        let cleared = browser.audit(&json!({ "clear": true })).expect("audit clear");
+        assert_eq!(cleared.value["cleared"], true);
+        assert_eq!(cleared.value["count"], 2);
+        assert!(!audit_file.exists());
+        let after = browser.audit(&json!({})).expect("audit after clear");
+        assert_eq!(after.value["count"], 0);
+        // Invalid parameters are structured.
+        assert_eq!(
+            browser.audit(&json!({ "limit": 0 })).expect_err("limit").code,
+            "param_error"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2_policy_domains_confirm_and_defaults() {
+        assert!(policy_allows_url(&[], &"https://example.com/".parse().expect("url")));
+        let patterns = vec![
+            "example.com".to_string(),
+            "*.sub.example.com".to_string(),
+            "about:blank".to_string(),
+            "file:".to_string(),
+        ];
+        assert!(policy_allows_url(&patterns, &"https://EXAMPLE.com:8443/a".parse().expect("url")));
+        assert!(policy_allows_url(&patterns, &"http://example.com/a".parse().expect("url")));
+        assert!(policy_allows_url(&patterns, &"https://a.b.sub.example.com/x".parse().expect("url")));
+        assert!(!policy_allows_url(&patterns, &"https://sub.example.com/x".parse().expect("url")));
+        assert!(!policy_allows_url(&patterns, &"https://evil.example.com/x".parse().expect("url")));
+        assert!(policy_allows_url(&patterns, &"about:blank".parse().expect("url")));
+        assert!(policy_allows_url(&patterns, &"file:///tmp/a.html".parse().expect("url")));
+        assert!(!policy_allows_url(&["example.com".to_string()], &"about:blank".parse().expect("url")));
+        assert!(!policy_allows_url(&["example.com".to_string()], &"file:///tmp/a.html".parse().expect("url")));
+        assert!(!policy_allows_url(&["example.com".to_string()], &"javascript:alert(1)".parse().expect("url")));
+        assert!(policy_allows_url(&["*".to_string()], &"file:///tmp/a.html".parse().expect("url")));
+
+        let browser = Browser::new();
+        let configured = browser
+            .set_policy(&json!({
+                "allowedDomains": ["Example.com", "*.example.org"],
+                "requireConfirm": true,
+                "audit": false,
+                "auditFile": "/tmp/custom-audit.jsonl"
+            }))
+            .expect("set policy");
+        assert_eq!(configured.value["allowedDomains"][0], "example.com");
+        assert_eq!(configured.value["requireConfirm"], true);
+        assert_eq!(configured.value["audit"], false);
+        let read = browser.policy_reply().expect("policy");
+        assert_eq!(read.value["allowedDomains"][1], "*.example.org");
+        let denied = browser
+            .check_url_policy(&"https://blocked.test/".parse().expect("url"))
+            .expect_err("denied");
+        assert_eq!(denied.code, "policy_denied");
+        assert_eq!(denied.delivered, "not_delivered");
+        assert_eq!(denied.retry, "safe");
+        assert!(browser
+            .check_url_policy(&"https://docs.example.org/".parse().expect("url"))
+            .is_ok());
+        // Empty setPolicy restores defaults.
+        let reset = browser.set_policy(&json!({})).expect("reset");
+        assert_eq!(reset.value["allowAll"], true);
+        assert_eq!(reset.value["requireConfirm"], false);
+        assert_eq!(reset.value["audit"], true);
+        assert_eq!(reset.value["auditFile"], Value::Null);
+        assert_eq!(
+            browser
+                .set_policy(&json!({ "allowedDomains": "not-an-array" }))
+                .expect_err("bad domains")
+                .code,
+            "param_error"
+        );
+
+        // Dangerous actions need confirm:true only when requireConfirm is on.
+        browser
+            .set_policy(&json!({ "requireConfirm": true }))
+            .expect("confirm policy");
+        for (method, params) in [
+            ("evaluate", json!({ "expression": "1 + 1" })),
+            ("cookies", json!({ "authorize": true, "action": "set", "name": "a", "value": "b" })),
+            ("cookies", json!({ "authorize": true, "action": "clear" })),
+            ("storage", json!({ "authorize": true, "action": "set", "key": "k", "value": "v" })),
+            ("storage", json!({ "authorize": true, "action": "remove", "key": "k" })),
+            ("storage", json!({ "authorize": true, "action": "clear" })),
+            ("download", json!({ "url": "https://example.com/file" })),
+            ("setDownloadDir", json!({ "dir": "/tmp" })),
+            ("setInputFiles", json!({ "selector": "#file", "files": ["/tmp/a"] })),
+            ("dropFiles", json!({ "selector": "#drop", "files": ["/tmp/a"] })),
+            ("paste", json!({ "text": "secret" })),
+        ] {
+            let blocked = browser
+                .check_confirmation(method, &params)
+                .expect_err("confirm required");
+            assert_eq!(blocked.code, "confirmation_required", "{method}");
+            assert_eq!(blocked.delivered, "not_delivered");
+            assert_eq!(blocked.retry, "safe");
+            assert!(blocked.message.contains("confirm:true"));
+            let mut confirmed = params.clone();
+            confirmed["confirm"] = json!(true);
+            assert!(browser.check_confirmation(method, &confirmed).is_ok(), "{method}");
+        }
+        for (method, params) in [
+            ("evaluate", json!({ "expression": "1 + 1", "readOnly": true })),
+            ("cookies", json!({ "authorize": true, "action": "list" })),
+            ("storage", json!({ "authorize": true, "action": "get" })),
+            ("click", json!({ "selector": "#go" })),
+        ] {
+            assert!(browser.check_confirmation(method, &params).is_ok(), "{method}");
+        }
+        assert_eq!(
+            browser
+                .check_confirmation("paste", &json!({ "text": "x", "confirm": "yes" }))
+                .expect_err("bad confirm")
+                .code,
+            "param_error"
+        );
+    }
+
+    #[test]
+    fn p2_profiles_record_isolated_metadata_and_incognito_flag() {
+        assert_eq!(parse_profile(&json!({})).unwrap(), BrowserProfile::Shared);
+        assert_eq!(
+            parse_profile(&json!({ "profile": "isolated" })).unwrap(),
+            BrowserProfile::Isolated
+        );
+        assert_eq!(
+            parse_profile(&json!({ "isolated": true })).unwrap(),
+            BrowserProfile::Isolated
+        );
+        assert_eq!(
+            parse_profile(&json!({ "taskId": "task-7" })).unwrap(),
+            BrowserProfile::Isolated
+        );
+        assert_eq!(parse_profile(&json!({ "profile": "shared" })).unwrap(), BrowserProfile::Shared);
+        assert_eq!(
+            explicit_profile(&json!({})).expect("missing"),
+            None
+        );
+        assert_eq!(
+            explicit_profile(&json!({ "profile": "isolated", "isolated": false }))
+                .expect_err("conflict")
+                .code,
+            "param_error"
+        );
+        assert_eq!(
+            explicit_profile(&json!({ "profile": "shared", "taskId": "task-1" }))
+                .expect_err("shared+task")
+                .code,
+            "param_error"
+        );
+        assert_eq!(
+            parse_profile(&json!({ "profile": "other" }))
+                .expect_err("bad profile")
+                .code,
+            "param_error"
+        );
+        assert!(!BrowserProfile::Shared.incognito());
+        assert!(BrowserProfile::Isolated.incognito());
+        // The builder path enables incognito exactly for isolated tabs.
+        let incognito_flags: Vec<bool> = [BrowserProfile::Shared, BrowserProfile::Isolated]
+            .into_iter()
+            .map(BrowserProfile::incognito)
+            .collect();
+        assert_eq!(incognito_flags, vec![false, true]);
+
+        let browser = Browser::new();
+        let make_tab = |id: &str, profile: BrowserProfile| Tab {
+            id: id.to_string(),
+            label: format!("anvil-browser-{id}"),
+            token: format!("token-{id}"),
+            webview: None,
+            pending_url: None,
+            last_load: None,
+            url: "about:blank".to_string(),
+            title: String::new(),
+            profile,
+            placed: None,
+            #[cfg(target_os = "macos")]
+            views: None,
+        };
+        {
+            let mut table = browser.tabs.lock().expect("tabs");
+            table.tabs.push(make_tab("t1", BrowserProfile::Shared));
+            table.tabs.push(make_tab("t2", BrowserProfile::Isolated));
+            table.active = Some("t1".to_string());
+        }
+        let payload = browser.tabs_payload();
+        assert_eq!(payload["tabs"][0]["profile"], "shared");
+        assert_eq!(payload["tabs"][1]["profile"], "isolated");
+        assert_eq!(payload["active"]["profile"], "shared");
+        assert_eq!(browser.tab_profile("t2"), Some(BrowserProfile::Isolated));
+        assert_eq!(browser.active_profile(), Some(BrowserProfile::Shared));
+    }
+
+    #[test]
+    fn p2_handoff_parameters_and_runtime_banner() {
+        let browser = Browser::new();
+        let bad_resume = browser
+            .hand_off(None, &json!({ "resume": "yes" }))
+            .expect_err("resume type");
+        assert_eq!(bad_resume.code, "param_error");
+        let bad_reason = browser
+            .hand_off(None, &json!({ "reason": 42 }))
+            .expect_err("reason type");
+        assert_eq!(bad_reason.code, "param_error");
+
+        let script = page_runtime("t1", "secret-token", 57121);
+        for needle in [
+            "method === 'handOff'",
+            "data-anvil-ui",
+            "handoff",
+            "需要人工处理：",
+            "pointer-events:none",
+            "handoffState",
+            "focusTarget",
+        ] {
+            assert!(script.contains(needle), "runtime is missing handoff piece {needle}");
+        }
+        let (before, after) =
+            Browser::audit_shot_request(&json!({ "audit": { "before": true, "after": "/tmp/a.png" } }))
+                .expect("shots");
+        assert!(matches!(before, Some(AuditShotChoice::Default)));
+        assert!(matches!(after, Some(AuditShotChoice::Path(ref path)) if path == "/tmp/a.png"));
+        assert_eq!(
+            Browser::audit_shot_request(&json!({ "audit": { "before": 7 } }))
+                .expect_err("bad shot")
+                .code,
+            "param_error"
+        );
+        // Default audit screenshot directory follows the audit log location.
+        let dir = std::env::temp_dir().join(format!("anvil-shots-{}", new_token()));
+        browser
+            .set_policy(&json!({ "auditFile": dir.join("audit.jsonl").to_string_lossy() }))
+            .expect("policy");
+        let path = browser.audit_shot_path("click", "before", &AuditShotChoice::Default);
+        assert!(path.to_string_lossy().contains("browser-audit-shots"));
+        assert!(path.extension().and_then(|ext| ext.to_str()) == Some("png"));
+    }
+
+    #[test]
+    fn p2_input_mode_and_trusted_input_error_semantics() {
+        assert_eq!(requested_input_mode(&json!({})).unwrap(), InputMode::Synthetic);
+        assert_eq!(
+            requested_input_mode(&json!({ "inputMode": "synthetic" })).unwrap(),
+            InputMode::Synthetic
+        );
+        assert_eq!(
+            requested_input_mode(&json!({ "inputMode": "trusted" })).unwrap(),
+            InputMode::Trusted
+        );
+        assert_eq!(
+            requested_input_mode(&json!({ "trusted": true })).unwrap(),
+            InputMode::Trusted
+        );
+        assert_eq!(
+            requested_input_mode(&json!({ "headed": true })).unwrap(),
+            InputMode::Trusted
+        );
+        assert_eq!(
+            requested_input_mode(&json!({ "inputMode": "other" }))
+                .expect_err("bad mode")
+                .code,
+            "param_error"
+        );
+        assert_eq!(
+            requested_input_mode(&json!({ "trusted": "yes" }))
+                .expect_err("bad alias")
+                .code,
+            "param_error"
+        );
+        assert_eq!(
+            requested_input_mode(&json!({ "inputMode": "synthetic", "trusted": true }))
+                .expect_err("conflict")
+                .code,
+            "param_error"
+        );
+        assert!(supports_trusted_input("click"));
+        assert!(supports_trusted_input("press"));
+        assert!(supports_trusted_input("drag"));
+        assert!(!supports_trusted_input("fill"));
+        assert!(!supports_trusted_input("paste"));
+
+        assert_eq!(
+            trusted_input_precondition(false, true, true, true, true)
+                .expect_err("platform")
+                .0,
+            "trusted_input_unavailable"
+        );
+        assert_eq!(
+            trusted_input_precondition(true, false, true, true, true)
+                .expect_err("permission")
+                .0,
+            "trusted_input_unavailable"
+        );
+        assert_eq!(
+            trusted_input_precondition(true, true, false, true, true)
+                .expect_err("pane")
+                .0,
+            "trusted_input_unavailable"
+        );
+        assert_eq!(
+            trusted_input_precondition(true, true, true, false, true)
+                .expect_err("visible")
+                .0,
+            "trusted_input_unavailable"
+        );
+        assert_eq!(
+            trusted_input_precondition(true, true, true, true, false)
+                .expect_err("focus")
+                .0,
+            "headed_required"
+        );
+        assert!(trusted_input_precondition(true, true, true, true, true).is_ok());
+
+        let browser = Browser::new();
+        // Unsupported action on the trusted path is refused, never downgraded.
+        let unsupported = browser
+            .trusted_input("fill", &json!({ "inputMode": "trusted", "selector": "#a", "value": "x" }))
+            .expect_err("unsupported trusted");
+        assert_eq!(unsupported.code, "trusted_input_unavailable");
+        assert_eq!(unsupported.delivered, "not_delivered");
+        assert_eq!(unsupported.retry, "safe");
+        let unavailable = browser
+            .trusted_input("click", &json!({ "inputMode": "trusted", "x": 1, "y": 2 }))
+            .expect_err("unavailable");
+        assert!(
+            matches!(unavailable.code.as_str(), "trusted_input_unavailable" | "headed_required"),
+            "{}",
+            unavailable.code
+        );
+        assert_eq!(unavailable.delivered, "not_delivered");
+        assert_eq!(unavailable.retry, "safe");
+        assert!(unavailable.message.contains("handOff"));
+
+        // CSS pane -> screen coordinate conversion (physical + logical).
+        let p1 = pane_css_to_screen(10.0, 20.0, (100.0, 50.0, 400.0, 300.0), (2000.0, 1000.0), 2.0);
+        assert_eq!(p1.physical_x, 2220.0);
+        assert_eq!(p1.physical_y, 1140.0);
+        assert_eq!(p1.logical_x, 1110.0);
+        assert_eq!(p1.logical_y, 570.0);
+        let p2 = pane_css_to_screen(5.0, 6.0, (0.0, 0.0, 100.0, 100.0), (300.0, 400.0), 1.0);
+        assert_eq!((p2.physical_x, p2.logical_x), (305.0, 305.0));
+        assert_eq!((p2.physical_y, p2.logical_y), (406.0, 406.0));
     }
 
     #[test]

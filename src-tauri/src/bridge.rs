@@ -203,91 +203,268 @@ fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> String {
         .unwrap_or_default()
         .to_string();
     let params = parsed.get("params").cloned().unwrap_or(Value::Null);
-    let result: Result<CallReply, BrowserError> = match method.as_str() {
-        // Opening the pane is the app's business; navigating a pane that is
-        // already open belongs to the page, because only the page can say what
-        // it is about to do before it leaves.
-        "open" | "navigate" => {
+
+    let preflight: Result<(), BrowserError> = (|| {
+        let input_mode = crate::browser::requested_input_mode(&params)?;
+        crate::browser::Browser::audit_shot_request(&params)?;
+        if let Some(confirm) = params.get("confirm")
+            && !confirm.is_null()
+            && !confirm.is_boolean()
+        {
+            return Err(BrowserError::new("param_error", "confirm must be a boolean"));
+        }
+        browser.check_confirmation(&method, &params)?;
+        if matches!(method.as_str(), "open" | "navigate" | "newTab") {
             let url = params
                 .get("url")
                 .and_then(Value::as_str)
                 .unwrap_or("about:blank");
-            let new_tab = params
-                .get("newTab")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let tab_id = params
-                .get("tabId")
-                .or_else(|| params.get("tab"))
-                .and_then(Value::as_str);
-            match crate::browser::parse_url(url) {
-                Ok(parsed) => {
-                    let target = parsed.to_string();
-                    if new_tab {
-                        browser
-                            .open_new_tab(app, Some(target.clone()))
-                            .map(|_| {
-                                show_active(app, browser);
-                                CallReply::value(json!({
-                                    "url": target,
-                                    "tabId": browser.active_tab_id(),
-                                }))
-                            })
-                            .map_err(host)
-                    } else if let Some(id) = tab_id {
-                        browser
-                            .navigate_tab(app, Some(id), &target)
-                            .map(|()| {
-                                show_pane(app, &target, Some(id));
-                                CallReply::value(json!({ "url": target, "tabId": id }))
-                            })
-                            .map_err(host)
-                    } else if browser.is_open() {
-                        // Fire-and-forget: the page draws the caption and then
-                        // leaves, so waiting for an answer would wait for a
-                        // document that no longer exists.
-                        let params = serde_json::to_string(&json!({ "url": target }))
-                            .unwrap_or_else(|_| "{}".to_string());
-                        let literal = serde_json::to_string(&target)
-                            .unwrap_or_else(|_| "\"about:blank\"".to_string());
-                        let script = format!(
-                            "window.__anvilBrowser ? window.__anvilBrowser.run(0, 'navigate', {params}) : (location.href = {literal})"
-                        );
-                        browser
-                            .run_script(&script)
-                            .map(|()| {
-                                show_pane(app, &target, browser.active_tab_id().as_deref());
-                                CallReply::value(json!({ "url": target }))
-                            })
-                            .map_err(host)
-                    } else {
-                        browser
-                            .open(app, &target)
-                            .map(|()| {
-                                show_pane(app, &target, browser.active_tab_id().as_deref());
-                                CallReply::value(json!({ "url": target }))
-                            })
-                            .map_err(host)
-                    }
+            let parsed_url = crate::browser::parse_url(url)
+                .map_err(|error| BrowserError::new("invalid_url", error))?;
+            browser.check_url_policy(&parsed_url)?;
+        }
+        if input_mode == crate::browser::InputMode::Trusted
+            && !crate::browser::supports_trusted_input(&method)
+        {
+            return Err(BrowserError::new(
+                "trusted_input_unavailable",
+                format!(
+                    "trusted input is not supported for `{method}`; use inputMode:\"synthetic\" or call handOff"
+                ),
+            ));
+        }
+        Ok(())
+    })();
+    let preflight = preflight.map_err(|mut error| {
+        if error.post_state.is_none() {
+            error.post_state = browser.current_post_state();
+        }
+        error
+    });
+
+    let mut before_screenshot: Option<String> = None;
+    let mut after_screenshot: Option<String> = None;
+    let mut audit_errors: Vec<String> = Vec::new();
+    let mut result: Result<CallReply, BrowserError> = match preflight {
+        Err(error) => Err(error),
+        Ok(()) => {
+            let shots =
+                crate::browser::Browser::audit_shot_request(&params).unwrap_or((None, None));
+            if let Some(choice) = &shots.0 {
+                match browser.take_audit_screenshot(&method, "before", choice) {
+                    Ok(path) => before_screenshot = Some(path),
+                    Err(error) => audit_errors.push(format!(
+                        "before screenshot failed: {}: {}",
+                        error.code, error.message
+                    )),
                 }
-                Err(error) => Err(BrowserError::new("invalid_url", error)),
+            }
+            let outcome = execute_dispatch(app, browser, &method, &params);
+            if let Some(choice) = &shots.1 {
+                match browser.take_audit_screenshot(&method, "after", choice) {
+                    Ok(path) => after_screenshot = Some(path),
+                    Err(error) => audit_errors.push(format!(
+                        "after screenshot failed: {}: {}",
+                        error.code, error.message
+                    )),
+                }
+            }
+            outcome
+        }
+    };
+    attach_audit_meta(
+        browser,
+        &mut result,
+        before_screenshot.as_deref(),
+        after_screenshot.as_deref(),
+        &audit_errors,
+    );
+    browser.record_audit(
+        &method,
+        &params,
+        &result,
+        before_screenshot.as_deref(),
+        after_screenshot.as_deref(),
+        &audit_errors,
+    );
+    outcome_json(result)
+}
+
+fn attach_audit_meta(
+    browser: &Arc<Browser>,
+    result: &mut Result<CallReply, BrowserError>,
+    before: Option<&str>,
+    after: Option<&str>,
+    errors: &[String],
+) {
+    if before.is_none() && after.is_none() && errors.is_empty() {
+        return;
+    }
+    let ensure_state = |post_state: Option<Value>| -> Value {
+        let mut state = post_state
+            .or_else(|| browser.current_post_state())
+            .unwrap_or_else(|| json!({}));
+        if !state.is_object() {
+            state = json!({});
+        }
+        state
+    };
+    let apply = |state: &mut Value| {
+        if let Some(object) = state.as_object_mut() {
+            if let Some(path) = before {
+                object.insert("beforeScreenshot".to_string(), json!(path));
+            }
+            if let Some(path) = after {
+                object.insert("afterScreenshot".to_string(), json!(path));
+            }
+            if !errors.is_empty() {
+                object.insert("auditError".to_string(), json!(errors.join("; ")));
             }
         }
+    };
+    match result {
+        Ok(reply) => {
+            let mut state = ensure_state(reply.post_state.clone());
+            apply(&mut state);
+            reply.post_state = Some(state);
+        }
+        Err(error) => {
+            let mut state = ensure_state(error.post_state.clone());
+            apply(&mut state);
+            error.post_state = Some(state);
+        }
+    }
+}
+
+fn dispatch_open_url(
+    app: &AppHandle,
+    browser: &Arc<Browser>,
+    params: &Value,
+) -> Result<CallReply, BrowserError> {
+    let url = params
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("about:blank");
+    let target = match crate::browser::parse_url(url) {
+        Ok(parsed) => parsed.to_string(),
+        Err(error) => {
+            return Err(BrowserError::new("invalid_url", error)
+                .with_post_state(browser.current_post_state()));
+        }
+    };
+    let new_tab = params
+        .get("newTab")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let tab_id = params
+        .get("tabId")
+        .or_else(|| params.get("tab"))
+        .and_then(Value::as_str);
+    let explicit = crate::browser::explicit_profile(params)?;
+    if new_tab {
+        let profile = crate::browser::parse_profile(params)?;
+        return browser
+            .open_new_tab_with_profile(app, Some(target.clone()), profile)
+            .map(|_| {
+                show_active(app, browser);
+                CallReply::value(json!({
+                    "url": target,
+                    "tabId": browser.active_tab_id(),
+                    "profile": profile.as_str(),
+                }))
+            })
+            .map_err(host);
+    }
+    if let Some(profile) = explicit {
+        let target_id = tab_id
+            .map(str::to_string)
+            .or_else(|| browser.active_tab_id());
+        let matching = target_id
+            .as_deref()
+            .and_then(|id| browser.tab_profile(id))
+            == Some(profile);
+        if !matching {
+            return browser
+                .open_new_tab_with_profile(app, Some(target.clone()), profile)
+                .map(|_| {
+                    show_active(app, browser);
+                    CallReply::value(json!({
+                        "url": target,
+                        "tabId": browser.active_tab_id(),
+                        "profile": profile.as_str(),
+                    }))
+                })
+                .map_err(host);
+        }
+    }
+    if let Some(id) = tab_id {
+        browser
+            .navigate_tab(app, Some(id), &target)
+            .map(|()| {
+                show_pane(app, &target, Some(id));
+                CallReply::value(json!({ "url": target, "tabId": id }))
+            })
+            .map_err(host)
+    } else if browser.is_open() {
+        // Fire-and-forget: the page draws the caption and then leaves, so
+        // waiting for an answer would wait for a document that no longer
+        // exists.
+        let params = serde_json::to_string(&json!({ "url": target }))
+            .unwrap_or_else(|_| "{}".to_string());
+        let literal = serde_json::to_string(&target)
+            .unwrap_or_else(|_| "\"about:blank\"".to_string());
+        let script = format!(
+            "window.__anvilBrowser ? window.__anvilBrowser.run(0, 'navigate', {params}) : (location.href = {literal})"
+        );
+        browser
+            .run_script(&script)
+            .map(|()| {
+                show_pane(app, &target, browser.active_tab_id().as_deref());
+                CallReply::value(json!({ "url": target }))
+            })
+            .map_err(host)
+    } else {
+        browser
+            .open(app, &target)
+            .map(|()| {
+                show_pane(app, &target, browser.active_tab_id().as_deref());
+                CallReply::value(json!({ "url": target }))
+            })
+            .map_err(host)
+    }
+}
+
+fn execute_dispatch(
+    app: &AppHandle,
+    browser: &Arc<Browser>,
+    method: &str,
+    params: &Value,
+) -> Result<CallReply, BrowserError> {
+    match method {
+        "handOff" => browser.hand_off(Some(app), params),
+        "setPolicy" => browser.set_policy(params),
+        "policy" => browser.policy_reply(),
+        "audit" => browser.audit(params),
+        // Opening the pane is the app's business; navigating a pane that is
+        // already open belongs to the page, because only the page can say what
+        // it is about to do before it leaves.
+        "open" | "navigate" => dispatch_open_url(app, browser, params),
         "tabs" => Ok(CallReply::value(browser.tabs_payload())),
         "newTab" => {
             let url = params
                 .get("url")
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            let profile = crate::browser::parse_profile(params)?;
             browser
-                .open_new_tab(app, url)
+                .open_new_tab_with_profile(app, url, profile)
                 .map(|state| {
                     show_active(app, browser);
                     CallReply::value(state)
                 })
                 .map_err(host)
         }
-        "selectTab" | "switchTab" => match browser.resolve_tab_id(&params) {
+        "selectTab" | "switchTab" => match browser.resolve_tab_id(params) {
             Ok(id) => browser
                 .select_tab(app, &id)
                 .map(|state| {
@@ -296,7 +473,7 @@ fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> String {
                 })
                 .map_err(host),
             Err(error) => Err(error),
-        }
+        },
         "closeTab" => {
             match params
                 .get("id")
@@ -312,30 +489,30 @@ fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> String {
             .close()
             .map(|()| CallReply::value(json!(true)))
             .map_err(host),
-        "setInputFiles" => browser.set_input_files(&params),
-        "dropFiles" => browser.drop_files(&params),
-        "setDownloadDir" => browser.set_download_dir(&params),
-        "downloads" => browser.downloads(&params),
-        "waitForDownload" => browser.wait_for_download(&params),
-        "download" => browser.download(&params),
-        "cookies" => browser.cookies(&params),
-        "storage" => browser.storage(&params),
-        "setDialogPolicy" | "dialogs" | "dialog" => browser.call(&method, &params),
+        "setInputFiles" => browser.set_input_files(params),
+        "dropFiles" => browser.drop_files(params),
+        "setDownloadDir" => browser.set_download_dir(params),
+        "downloads" => browser.downloads(params),
+        "waitForDownload" => browser.wait_for_download(params),
+        "download" => browser.download(params),
+        "cookies" => browser.cookies(params),
+        "storage" => browser.storage(params),
+        "setDialogPolicy" | "dialogs" | "dialog" => browser.call(method, params),
         // The picture of the page: what the DOM cannot say — that the layout
         // broke, that a banner covers the button, that the page is blank.
-        "screenshot" | "capture" => browser.screenshot(&params),
-        "waitFor" => browser.wait_for(&params),
-        "waitForFunction" => browser.wait_for_function(&params),
-        "evaluate" => browser.evaluate(&params),
-        "boundingBox" => browser.bounding_box(&params),
-        "paste" => browser.paste(&params),
+        "screenshot" | "capture" => browser.screenshot(params),
+        "waitFor" => browser.wait_for(params),
+        "waitForFunction" => browser.wait_for_function(params),
+        "evaluate" => browser.evaluate(params),
+        "boundingBox" => browser.bounding_box(params),
+        "paste" => browser.paste(params),
         // Fire and forget: the page that draws the caption is the page that is
         // about to go away, so waiting for an answer would wait for nothing.
         "back" | "forward" | "reload" => {
             let script = format!(
                 "window.__anvilBrowser ? window.__anvilBrowser.act({verb}) : {fallback}",
-                verb = serde_json::to_string(&method).unwrap_or_else(|_| "\"reload\"".to_string()),
-                fallback = match method.as_str() {
+                verb = serde_json::to_string(method).unwrap_or_else(|_| "\"reload\"".to_string()),
+                fallback = match method {
                     "back" => "history.back()",
                     "forward" => "history.forward()",
                     _ => "location.reload()",
@@ -346,9 +523,15 @@ fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> String {
                 .map(|()| CallReply::value(json!({ "done": method })))
                 .map_err(host)
         }
-        _ => browser.call(&method, &params),
-    };
-    outcome_json(result)
+        _ => {
+            let input_mode = crate::browser::requested_input_mode(params)?;
+            if input_mode == crate::browser::InputMode::Trusted {
+                browser.trusted_input(method, params)
+            } else {
+                browser.call(method, params)
+            }
+        }
+    }
 }
 
 /// A redacted copy of tool parameters suitable for an audit log. Action
@@ -391,6 +574,21 @@ pub fn redact_params(method: &str, params: &Value) -> Value {
                     object.insert("promptText".to_string(), json!("[redacted]"));
                 }
             }
+            "setInputFiles" | "dropFiles" => {
+                // Files carry paths in params; any staged bytes arrive as
+                // `data`/`base64` and are scrubbed by redact_value below.
+                if let Some(files) = object.get_mut("files").and_then(Value::as_array_mut) {
+                    for file in files {
+                        if let Some(entry) = file.as_object_mut() {
+                            for key in ["data", "base64", "content", "upload"] {
+                                if entry.contains_key(key) {
+                                    entry.insert(key.to_string(), json!("[redacted]"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -407,10 +605,13 @@ fn redact_value(value: &mut Value) {
                     || lower.contains("passwd")
                     || lower.contains("secret")
                     || lower.contains("token")
-                    || lower == "authorization"
-                    || lower == "cookie"
+                    || lower.contains("cookie")
+                    || lower.contains("authorization")
+                    || lower.contains("value")
+                    || lower.contains("base64")
+                    || lower.contains("credential")
                     || lower == "data"
-                    || lower == "base64"
+                    || lower == "upload"
                 {
                     *child = json!("[redacted]");
                 } else {
@@ -613,7 +814,26 @@ const RENDER_CLI: &str = r##"#!/usr/bin/env node
 //   cookies            {"authorize":true,"action":"list|set|clear","name"?,"value"?,"path"?,"domain"?,"expires"?,"url"?}
 //   storage            {"authorize":true,"action":"get|set|remove|clear","area"?:"local|session","key"?,"value"?}
 // Screenshots (CSS px clip; selector scrolled into view):
-//   screenshot         {"path"?,"format"?:"png|jpeg","quality"?,"fullPage"?,"clip"?:{"x","y","w","h"},"selector"?,"snapshotImage"?}
+//   screenshot|capture {"path"?,"format"?:"png|jpeg","quality"?,"fullPage"?,"clip"?:{"x","y","w","h"},"selector"?,"snapshotImage"?}
+// Profiles / trusted input (new in P2):
+//   open|navigate|newTab {"profile"?: "shared"|"isolated", "isolated"?: true, "taskId"?}
+//     shared keeps the normal login jar; isolated uses an incognito child webview
+//     (no shared cookies/storage; data is discarded when the tab closes). `taskId`
+//     implies isolated. `tabs` reports each tab's profile.
+//   pointer/keyboard actions accept {"inputMode":"synthetic"|"trusted"} (aliases
+//     "trusted":true / "headed":true); primary field is inputMode. synthetic is
+//     the default DOM path (isTrusted=false). trusted uses native host input
+//     (macOS CGEvent, Windows SendInput; Linux unsupported) and fails structured
+//     with trusted_input_unavailable/headed_required instead of falling back.
+// Hand-off / policy / audit (new in P2):
+//   handOff            {"reason"?,"resume"?:false}  (bring pane forward + page banner; resume:true clears)
+//   setPolicy          {"allowedDomains"?:["example.com","*.example.com"],"requireConfirm"?,"audit"?,"auditFile"?}
+//   policy             -> current policy (empty allowedDomains/{} resets defaults: allow all, confirm false, audit true)
+//   audit              {"limit"?:50,"clear"?:false} -> recent redacted JSONL entries; clear:true clears memory + audit file
+// Per-action audit screenshots: pass {"audit":{"before"?:true|"path","after"?:true|"path"}}
+//   (or top-level screenshotBefore/screenshotAfter); failures do not block the action and are recorded as auditError.
+// Audit log: $ANVIL_BROWSER_AUDIT_FILE or $HOME/.anvil/browser-audit.jsonl (policy auditFile overrides);
+//   params are redacted (fill/paste/evaluate/dialog/cookies/storage values and secret keys never logged).
 // Misc:
 //   scroll {"dy"} | wait {"ms"} | menu {"x"?,"y"?,"selector"?} | hint {"label","x"?,"y"?}
 import { readFileSync } from 'node:fs'
@@ -624,9 +844,14 @@ const usage = `usage: anvil-browser <method> [json-params]
 methods: open navigate tabs newTab selectTab switchTab closeTab close back forward reload
          text title url html metrics snapshot boundingBox evaluate waitFor waitForFunction
          click fill hover dblclick longPress mouseMove mouseDown mouseUp drag
-         press keyDown keyUp paste screenshot scroll wait menu hint
+         press keyDown keyUp paste screenshot capture scroll wait menu hint
          setDialogPolicy dialogs dialog setInputFiles dropFiles
-         setDownloadDir downloads waitForDownload download cookies storage`
+         setDownloadDir downloads waitForDownload download cookies storage
+         handOff setPolicy policy audit
+inputMode: synthetic (default) | trusted; profile: shared (default) | isolated
+audit screenshots: {"audit":{"before":true,"after":"/path/shot.png"}}
+limits: trusted input macOS/Windows only (macOS needs Accessibility; foreground window; no synthetic fallback);
+        Linux trusted input / native screenshot unsupported; audit entries redact secret values`
 const [method, ...rest] = process.argv.slice(2)
 if (!method || method === '--help' || method === '-h' || method === 'help') {
   console.error(usage)
@@ -1021,6 +1246,7 @@ mod bridge_tests {
             "keyUp",
             "paste",
             "screenshot",
+            "capture",
             "scroll",
             "wait",
             "menu",
@@ -1036,12 +1262,23 @@ mod bridge_tests {
             "download",
             "cookies",
             "storage",
+            "handOff",
+            "setPolicy",
+            "policy",
+            "audit",
         ] {
             assert!(RENDER_CLI.contains(method), "CLI usage is missing {method}");
         }
         assert!(RENDER_CLI.contains("CSS pixels"));
         assert!(RENDER_CLI.contains("process.exit(2)"));
         assert!(RENDER_CLI.contains("process.exit(data.ok ? 0 : 1)"));
+        assert!(RENDER_CLI.contains("inputMode"));
+        assert!(RENDER_CLI.contains("trusted"));
+        assert!(RENDER_CLI.contains("profile"));
+        assert!(RENDER_CLI.contains("isolated"));
+        assert!(RENDER_CLI.contains("auditFile"));
+        assert!(RENDER_CLI.contains("allowedDomains"));
+        assert!(RENDER_CLI.contains(r#"audit":{"before""#));
     }
 
     #[test]
@@ -1075,5 +1312,66 @@ mod bridge_tests {
         assert!(!raw.to_string().contains("hunter2"));
         assert!(!cookies.to_string().contains("cookie-secret"));
         assert!(!storage.to_string().contains("storage-secret"));
+    }
+
+    #[test]
+    fn audit_redaction_covers_nested_secrets_upload_data_and_paths() {
+        let params = json!({
+            "selector": "#file",
+            "files": [
+                {
+                    "name": "note.txt",
+                    "mime": "text/plain",
+                    "data": "aGVsbG8=",
+                    "path": "/tmp/note.txt"
+                }
+            ],
+            "nested": {
+                "password": "p",
+                "secret": "s",
+                "token": "t",
+                "cookie": "c",
+                "authorization": "Bearer x",
+                "upload": "u",
+                "base64": "b64",
+                "value": "v",
+                "filePath": "/tmp/keep.txt"
+            },
+            "audit": { "before": true, "after": "/tmp/audit-shot.png" },
+            "confirm": true
+        });
+        let redacted = redact_params("setInputFiles", &params);
+        assert_eq!(redacted["files"][0]["name"], "note.txt");
+        assert_eq!(redacted["files"][0]["data"], "[redacted]");
+        assert_eq!(redacted["files"][0]["path"], "/tmp/note.txt");
+        for key in [
+            "password",
+            "secret",
+            "token",
+            "cookie",
+            "authorization",
+            "upload",
+            "base64",
+            "value",
+        ] {
+            assert_eq!(redacted["nested"][key], "[redacted]", "{key}");
+        }
+        assert_eq!(redacted["nested"]["filePath"], "/tmp/keep.txt");
+        assert_eq!(redacted["audit"]["before"], true);
+        assert_eq!(redacted["audit"]["after"], "/tmp/audit-shot.png");
+        assert_eq!(redacted["confirm"], true);
+        for secret in ["aGVsbG8=", "Bearer x", "keep-secret"] {
+            assert!(!redacted.to_string().contains(secret));
+        }
+        let pasted = redact_params("paste", &json!({"text": "clipboard secret", "selector": "#x"}));
+        assert_eq!(pasted["text"], "[redacted]");
+        assert_eq!(pasted["selector"], "#x");
+        let evaluated = redact_params(
+            "evaluate",
+            &json!({"functionBody": "return 1", "args": {"cookie": "c", "value": "v"}}),
+        );
+        assert_eq!(evaluated["functionBody"], "[redacted]");
+        assert_eq!(evaluated["args"]["cookie"], "[redacted]");
+        assert_eq!(evaluated["args"]["value"], "[redacted]");
     }
 }

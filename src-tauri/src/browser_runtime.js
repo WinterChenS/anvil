@@ -895,6 +895,47 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Human hand-off banner (non-blocking overlay)
+  // ---------------------------------------------------------------------------
+
+  var handoffState = { active: false, reason: '' };
+
+  function handoffLayer() {
+    var existing = document.querySelector('[data-anvil-ui="handoff"]');
+    if (existing) return existing;
+    var layer = document.createElement('div');
+    layer.setAttribute('data-anvil-ui', 'handoff');
+    layer.setAttribute('role', 'status');
+    layer.setAttribute('aria-live', 'polite');
+    layer.style.cssText = 'all:initial;position:fixed;left:0;right:0;top:0;z-index:2147483646;display:flex;align-items:center;justify-content:center;box-sizing:border-box;padding:10px 18px;background:#f59e0b;color:#1f1300;font:600 13px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;letter-spacing:.1px;text-align:center;box-shadow:0 2px 12px rgba(0,0,0,.28);pointer-events:none;cursor:default;user-select:none';
+    (document.body || document.documentElement).appendChild(layer);
+    return layer;
+  }
+
+  function showHandoff(reason) {
+    var text = String(reason == null ? '' : reason).trim() || '请人工检查当前页面并完成处理';
+    handoffState = { active: true, reason: text };
+    try {
+      var layer = handoffLayer();
+      layer.textContent = '需要人工处理：' + text;
+      layer.style.display = 'flex';
+    } catch (error) {}
+    return text;
+  }
+
+  function clearHandoff() {
+    var previous = handoffState.reason || '';
+    handoffState = { active: false, reason: '' };
+    try {
+      var layers = document.querySelectorAll('[data-anvil-ui="handoff"]');
+      for (var i = 0; i < layers.length; i++) {
+        if (layers[i].parentNode) layers[i].parentNode.removeChild(layers[i]);
+      }
+    } catch (error) {}
+    return previous;
+  }
+
+  // ---------------------------------------------------------------------------
   // Legacy action overlay / context menu
   // ---------------------------------------------------------------------------
 
@@ -1909,6 +1950,34 @@
 
   function handle(method, params) {
     params = params || {};
+    if (method === 'handOff') {
+      if (params.resume === true || String(params.resume || '').toLowerCase() === 'true') {
+        var previousReason = clearHandoff();
+        return {
+          handedOff: false,
+          active: false,
+          resumed: true,
+          reason: previousReason,
+          url: location.href,
+          title: document.title
+        };
+      }
+      var appliedReason = showHandoff(params.reason);
+      return {
+        handedOff: true,
+        active: true,
+        resumed: false,
+        reason: appliedReason,
+        url: location.href,
+        title: document.title
+      };
+    }
+    if (method === 'focusTarget') {
+      var focusEntry = resolveTarget(params);
+      try { focusEntry.el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (error) {}
+      focusIfPossible(focusEntry.el);
+      return { focused: describe(focusEntry.el), target: describe(focusEntry.el) };
+    }
     if (method === 'menu') {
       var mx = Number(params.x || 120), my = Number(params.y || 120);
       if (params.selector) {

@@ -1,6 +1,6 @@
 # Anvil 浏览器 Agent 操作桥设计（BROWSER-AGENT-01）
 
-状态：P0 + P1 实现完成（本机 macOS 自动测试与夹具/脚本准备）；真机跨层验收由协调者在隔离实例执行。P2 仍为预留范围。
+状态：P0 + P1 + P2 实现完成（本机 macOS 自动测试与夹具/脚本准备）；真机跨层验收由协调者在隔离实例执行。
 关联任务：`docs/tasks/2026-12-24-browser-agent-bridge.md`。
 
 ## 1. 目标与范围
@@ -11,10 +11,9 @@
 
 **阶段 2（BROWSER-02，P1 已实现）**：`switchTab` 别名与多 tab/window.open 接管、同步弹窗策略与记录、文件上传/拖放、下载拦截/落盘与显式下载、显式授权的 cookies/storage 读写，以及登录+滑块验收夹具。CLI usage 已列出全部已实现方法。
 
-**阶段 3 预留（P2，本次不实现、不写入 CLI usage）**：
-- 跨域 iframe 受控代理、多 tab 串行队列/接管授权（control generation）、网络请求拦截/等待。
-- 可访问性树深度/虚拟滚动、录屏/视频、截图自动裁剪与 OCR、脚本注入隔离世界、长期会话 profile/下载分块管理、审计/域白名单/隔离开关/可信物理输入。
-- 接口预留：bridge 的 `_ => browser.call(&method, &params)` 默认路由 + 页面 runtime `handle()` 分派 + 结构化错误/`post_state`/`disposition`；后续方法只需在前端/页面增加 handler，或在 bridge 增加宿主侧方法，复用同一 `CallReply`/`BrowserError` 外壳。未实现方法不会出现在 CLI usage 中。
+**阶段 3（BROWSER-03，P2 已实现）**：人工接管 `handOff`、动作审计 JSONL 与每步可选前后截图、域名白名单/危险动作确认策略、任务级隔离 profile（`incognito`）、可信/物理/headed 输入开关与错误语义。CLI usage 与本文档已列出全部最终方法。
+
+**仍未实现的后续范围（不在 P2 内）**：跨域 iframe 受控代理、多 tab 串行队列/接管授权（control generation）、网络请求拦截/等待、可访问性树深度/虚拟滚动、录屏/视频、截图自动裁剪与 OCR、脚本注入隔离世界、长期会话 profile/下载分块管理、WebView 原生下载事件接管。
 
 ## 2. 传输与协议
 
@@ -66,7 +65,7 @@
 
 `~/.anvil/bin/anvil-browser.mjs <method> ['<json-params>']`：
 - 成功退出码 `0`；bridge/method 失败 `1`；缺方法/JSON 参数错误 `2`（`--help`/`-h`/`help` 打印 usage 退出 0）。
-- usage 头部列出全部已实现新旧方法、参数及「坐标单位为页面顶层视口 CSS 像素」的说明；没有把阶段 2 未实现方法写进 usage。
+- usage 头部列出全部最终方法（含 P2 的 `handOff`、`setPolicy`/`policy`、`audit`、`profile`、`inputMode`、审计截图参数）及「坐标单位为页面顶层视口 CSS 像素」和限制说明。
 - CLI 原样打印 JSON 响应（保留 `value`）。
 
 ## 3. 目标解析与 ref 生命周期
@@ -79,7 +78,22 @@
 
 `snapshot` 每次调用清空页面内 `refMap` 并从 `@1` 重新编号；映射保存 `{Element, ownerDocument, frame链, shadow/context path}`。动作执行时检查 ref 是否存在且元素及祖先 iframe 仍连接；不存在/已断开/已刷新返回 `code:"stale_ref"`（`not_delivered`/`safe`），无匹配返回 `code:"target_not_found"`。页面导航=新文档=旧 ref 全部失效。iframe 内元素的 bbox 通过累加各层 iframe 的 `getBoundingClientRect()+clientLeft/clientTop` 换算到顶层视口 CSS 坐标（不支持 CSS transform 缩放的 iframe）。closed shadow root 无法从外部访问；跨域 iframe 无法读取 `contentDocument`，均以 `unsupported` 占位提示，不伪造元素。
 
-## 4. API 参数与返回（P0）
+## 4. API 参数与返回（P0/P1/P2）
+
+| 阶段 | 方法 | 关键参数 | 返回 `value` / 说明 |
+|---|---|---|---|
+| P0 观察 | `text` `title` `url` `html` `metrics` `snapshot` `boundingBox` | `selector/ref/text/limit/includeBounds` | 文本/标题/URL/HTML/metrics（含 dpr、视口、内容尺寸）/refs/boundingBox（顶层视口 CSS px） |
+| P0 指针 | `click` `fill` `hover` `dblclick` `longPress` `mouseMove` `mouseDown` `mouseUp` `drag` `scroll` `wait` `menu` `hint` | 目标 `ref/selector/text` 或 `x,y`；`drag` 起终点/步数/时长/抖动；P2 可加 `inputMode`、`audit` | 旧形状保持（click/fill 描述字符串、drag 步数/起终点等）；P2 可信模式返回 `{inputMode:"trusted",action,...,screenX/Y}` |
+| P0 键盘/剪贴板 | `press` `keyDown` `keyUp` `paste` | `key`, `modifiers`, `repeat`；`paste.text` | key 字符串；paste `{inserted,handledByPage,target}`；剪贴板备份-恢复 |
+| P0 等待/求值/截图 | `waitFor` `waitForFunction` `evaluate` `screenshot`/`capture` | 选择器/文本/URL/条件/state；表达式/`readOnly`；path/format/quality/fullPage/clip/selector/snapshotImage | 匹配结果或 `timeout`/`expression_error`；evaluate 受限 JSON；截图元数据（path/bytes/width/height/cssWidth/cssHeight/dpr/format/fullPage） |
+| P1 标签/弹窗 | `open` `navigate` `tabs` `newTab` `selectTab`/`switchTab` `closeTab` `close` `back` `forward` `reload`；`setDialogPolicy` `dialog` `dialogs` | tab id/标题/URL/索引；弹窗 auto/accept/promptText；`action`/`once`/`id` | tabs payload（每个 tab + active，P2 带 profile）；弹窗策略/记录/followup |
+| P1 文件/下载 | `setInputFiles` `dropFiles` `setDownloadDir` `downloads` `waitForDownload` `download` | 绝对文件路径/下载 dir/path/filename/url/目标 | 上传/拖放 `{target,files,count,bytes}`；下载记录/匹配/文件元数据 |
+| P1 授权数据 | `cookies` `storage` | 必须 `authorize:true` + action/name/value/key/area | 当前 origin 列表/写入结果（不回显写值）；拒绝 `authorization_required` |
+| P2 人工接管 | `handOff` | `reason?`, `resume?` | `{handedOff,active,resumed,reason,url,title}` + `post_state`；顶层提示层 `data-anvil-ui="handoff"` |
+| P2 审计/策略 | `setPolicy` `policy` `audit`；任意动作 `audit:{before?,after?}` | allowedDomains/requireConfirm/audit/auditFile；audit limit/clear；截图 `true|path` | 策略快照；审计 `{entries,count,total,file,enabled}`；post_state 带前后截图路径/auditError |
+| P2 隔离/输入 | `newTab`/`open`/`navigate` 的 `profile`；指针/键盘动作 `inputMode` | `profile:"shared"|"isolated"`（别名 `isolated`/`taskId`）；`inputMode:"synthetic"|"trusted"`（别名 `trusted`/`headed`） | tab profile metadata；trusted 宿主原生输入或结构化 `trusted_input_unavailable`/`headed_required` |
+
+
 
 ### 4.1 查询与观察
 
@@ -169,16 +183,88 @@
 - `scripts/browser-agent-login-acceptance.mjs`：只通过 `--cli`（默认 `~/.anvil/bin/anvil-browser.mjs`）和本地夹具服务器执行 `newTab → wait → snapshot → fill 账号/密码（日志脱敏）→ click 登录 → waitFor 滑块可见 → 真实时长+jitter drag 到最右 → waitFor 成功页/文本 → title 校验 → screenshot 落盘 → evaluate 只读读取滑块状态`；参数 `--cli`、`--screenshot-dir`、可选 `--base-url`/`--config`；成功 exit 0，步骤失败 exit 1，缺 CLI/桥配置 exit 2；输出 JSON（每步命令/脱敏参数/退出码/产物路径）。夹具服务器新增 `/login.html`、`/login.js`、`/window-target.html`。
 - `scripts/browser-agent-smoke.mjs` 扩展 P1 覆盖：弹窗策略/记录/one-shot、cookies/storage 未授权拒绝与授权读写、`setInputFiles`/`dropFiles`、`setDownloadDir`/点击下载/data+blob 下载/显式 `download`/`waitForDownload`/`downloads`、`window.open`/`target=_blank` 新 tab 的 `tabs`/`switchTab`（id/url/title/index）/`closeTab`。
 
+### 4.12 人工接管 handOff（P2）
+
+- `handOff {reason?: string, resume?: boolean}`：`resume` 必须为布尔，`reason` 必须为字符串；非法类型返回 `param_error`（`not_delivered`/`safe`）。
+- 非 `resume`（缺省/false）：宿主把主窗口 `show/unminimize/set_focus` 带到前台，并通过既有 `anvil://browser-show` 事件（`{url, tabId, handoff:true, reason}`）让右侧浏览器面板打开并切到当前 tab；同时页面 runtime 在顶层文档插入不可阻塞交互的固定顶部提示层：`data-anvil-ui="handoff"`，`pointer-events:none`，文案「需要人工处理：<reason>」，`role=status`/`aria-live=polite`。缺省 reason 为「请人工检查当前页面并完成处理」。返回 `value` 含 `handedOff:true, active:true, resumed:false, reason, url, title` + `post_state`。
+- 宿主按 tab 记录当前 handoff reason；页面导航/重载后 `on_page_load(Finished)` 重新注入 runtime 时会重放 `handOff`，顶部提示层与状态重新出现；`closeTab`/`close` 清除记录。
+- `handOff {resume:true}`：清除页面提示层与页面/宿主 handoff 状态，返回 `value` 含 `handedOff:false, active:false, resumed:true, reason, url, title` + `post_state`。新 handOff/操作可更新文案与状态；默认提示层不阻断指针/键盘，agent 可 `waitFor`/用户处理后再 `resume` 或继续等待。`handOff` 每次 RPC 都写入审计，但内部重放/截图不递归审计。
+- 限制：提示层只存在于当前顶层页面 runtime（不穿透跨域 iframe）；浏览器面板未打开/页面 runtime 未就绪时 `handOff` 返回既有 `browser_closed`/`timeout` 等结构化错误；不替代真实权限/登录弹窗，关闭提示层不会替用户完成操作。
+
+### 4.13 审计、前后截图与安全策略（P2）
+
+**审计日志**
+
+- 每个 RPC 方法（除 `audit` 自身以免自我放大；`clear:true` 也保持空）在 bridge dispatch 记录一条 JSONL 到审计文件。路径优先级：进程内 `policy.auditFile`（非空）> 环境变量 `ANVIL_BROWSER_AUDIT_FILE`（隔离/测试用）> `$HOME/.anvil/browser-audit.jsonl`（Windows 用 `USERPROFILE`），无 home 时回退系统临时目录。默认追加，不在进程内截断旧文件、不自动轮转（可用 `audit {clear:true}` 或外部日志轮转清理）；内存环形保留最近 2000 条，进程重启后内存为空时 `audit` 可从文件尾部读取。
+- 字段至少：`{at: epoch_ms, method, params: redacted, ok, code?, disposition?:{delivered,retry}, error?, post_state?, beforeScreenshot?, afterScreenshot?, auditError?}`。文件创建/追加/序列化失败只在 stderr 报告，不吞掉原动作结果；内存仍保留。
+- 参数脱敏由 `bridge::redact_params` 统一完成并扩展：`fill.value`、`paste.text`、`evaluate.expression/functionBody`、`dialog.text`、`setDialogPolicy.promptText`、`cookies`/`storage` 的 `value`；递归处理任意对象/数组中 key 含 `password/passwd/secret/token/cookie/authorization/value/base64/credential` 或 key 为 `data`/`upload` 的值；上传/下载的 `files[]` 只保留名称/路径等元数据，`data`/`base64`/`content`/`upload` 一律 `[redacted]`。文件路径可保留，文件内容绝不写日志；`confirm:true` 等布尔确认标志不是敏感数据，可保留。密码框 snapshot 本身固定掩码。
+- `audit {limit?: number=50 (1..500), clear?: boolean}`：返回 `value={entries, count, total, file, enabled}`（最近 `limit` 条，脱敏后）；`clear:true` 返回被清空的 `{entries, count, cleared:true, file, enabled}` 并同时清空内存与删除审计文件（不删审计截图文件；`audit clear` 本身不追加）。`policy.audit:false` 时不再追加后续动作（包括将其关闭的那次 `setPolicy`），但内存/`audit` 查询仍可用。
+
+**每步可选前后截图**
+
+- 动作参数支持 `audit: {before?: true|false|"path", after?: true|false|"path"}`（主形式）；同时接受顶层 `screenshotBefore`/`screenshotAfter` 别名。路径字符串为绝对路径或相对审计截图目录；`true` 写默认目录 `<审计文件父目录>/browser-audit-shots/<phase>-<method>-<epochMs>-<seq>.png`。
+- 宿主在执行动作前/后直接调用既有 `screenshot` 逻辑（viewport PNG）；截图失败不阻断动作，错误写入 `auditError`（审计条目与响应 `post_state` 都可带）。成功路径写入审计条目 `beforeScreenshot`/`afterScreenshot`，并合并进响应 `post_state.beforeScreenshot`/`afterScreenshot`。
+- 防递归：前后截图直接走 `Browser::screenshot`，不再触发 bridge 审计 dispatch；`screenshot` 自身作为顶层 RPC 仍只审计一次。`audit` 参数类型非法在预检阶段返回 `param_error`。
+
+**策略 `setPolicy` / `policy`**
+
+- `setPolicy {allowedDomains?: string[], requireConfirm?: boolean, audit?: boolean, auditFile?: string}`：校验类型（错误 `param_error`）；状态只持久化在 Browser 进程内存（重启恢复默认）。`setPolicy {}`/空数组/缺省恢复默认：`allowedDomains=[]`（allow all）、`requireConfirm=false`、`audit=true`、`auditFile=null`。`policy` 返回 `{allowedDomains, allowAll, requireConfirm, audit, auditFile, effectiveAuditFile}` + `post_state`。
+- 域名白名单规则（大小写不敏感、忽略端口）：精确 host 如 `example.com`；`*.example.com` 匹配任意层子域（`a.example.com`、`a.b.example.com`），不匹配 apex `example.com`；`*` 允许全部。`about:blank` 仅显式 `about:blank`/`about:` 允许；`file:` URL 仅显式 `file`/`file:`/`file://`/`file://*` 或完整 file URL 允许；其它 scheme 需完整 URL/`scheme:` 显式允许。空列表/缺省允许全部（旧默认不变）。对 `open`/`navigate`/`newTab` 的新 URL 在动作前强制检查（`window.open`/`target=_blank` 新 tab 在 `Browser::new_tab` 再次强制），拒绝返回 `code:"policy_denied"`、`not_delivered`/`safe`、已有 `post_state`，且不发生导航/创建 tab。限制：页面内普通链接点击、页面重定向、子资源/网络请求不在此白名单拦截范围内（后续网络拦截任务覆盖）。
+- `requireConfirm:true` 时危险动作必须带顶层 `confirm:true`，否则返回 `code:"confirmation_required"`、`not_delivered`/`safe`，message 提示危险动作名称并建议询问用户/`handOff`。危险动作列表：非只读 `evaluate`（`readOnly:true` 豁免）、`cookies` 的 `set`/`clear`、`storage` 的 `set`/`remove`/`clear`、`download`、`setDownloadDir`、`setInputFiles`、`dropFiles`、`paste`；只读/查询（`evaluate readOnly`、cookies list、storage get 等）豁免。`confirm` 非布尔为 `param_error`。默认 `requireConfirm:false` 保持旧行为。
+
+### 4.14 任务级隔离 profile（P2）
+
+- `newTab`/`open`（以及 `navigate` 的新建分支）接受 `profile?: "shared"|"isolated"`；别名 `isolated?: true/false`、`taskId?: string`（非空 taskId 隐含 isolated，与 `profile:"shared"` 冲突为 `param_error`；互相矛盾的 `profile`/`isolated` 也是 `param_error`）。默认 `shared`。
+- 每个 tab 在内存记录 `profile`，`tabs`/`newTab`/`switchTab` 返回的每个 tab 与顶层 `active` 对象都带 `profile:"shared"|"isolated"`。`shared` 保持现有持久登录态；`isolated` 创建子 webview 时调用 Tauri `WebviewBuilder::incognito(true)`（macOS WKWebView nonPersistent、Windows WebView2 私有模式、Linux 非持久存储），不复用用户 cookie/storage；关闭 tab 或退出时由引擎销毁隔离数据。
+- `open {profile:"isolated", ...}`：若当前 active（或指定 tab）不是 isolated（典型为 shared）或尚无 tab，则新建 isolated tab 并导航，绝不改动 shared tab；若已是 isolated 则在该 tab 导航。默认无 profile 的 `open` 行为不变。`window.open`/`target="_blank"` 新 tab 继承 opener tab 的 profile（隔离 tab 打开的窗口仍隔离）。`newTab {profile:"isolated"}` 直接创建 isolated tab。
+- 限制：隔离为 WebView 引擎的 incognito/nonPersistent 数据分区，不是独立进程/操作系统沙箱；宿主侧的下载目录、审计文件、剪贴板、显式授权 cookies/storage 仍按原语义由宿主控制；不同 WebView 引擎版本对 incognito 的行为以 Tauri 2.12.5/wry 为准。
+
+### 4.15 可信 / 物理 / headed 输入开关（P2）
+
+- 指针/键盘动作主字段 `inputMode: "synthetic"|"trusted"`（同时接受布尔别名 `trusted:true`/`headed:true`；与显式 `inputMode:"synthetic"` 冲突为 `param_error`，非法值 `param_error`）。默认 `synthetic`：完全保持现有 DOM 事件路径（`isTrusted=false`，不冒充可信）。`trusted` 支持的动作为 `click`、`mouseMove`、`mouseDown`、`mouseUp`、`hover`、`dblclick`、`longPress`、`drag`、`scroll`、`press`、`keyDown`、`keyUp`；其它动作（如 `fill`/`paste`）带 `inputMode:"trusted"` 返回 `trusted_input_unavailable`（`not_delivered`/`safe`），绝不静默降级为 synthetic。
+- 坐标换算：浏览器 pane 的 CSS 坐标（顶层视口 CSS 像素）先加 `Browser.bounds`（相对主 webview 视口、逻辑像素），再加主窗口 `inner_position()`（物理像素；失败回退 `outer_position()`）并除以/乘以窗口 `scale_factor()`：`physical = inner_phys + (pane.xy + css.xy) * scale`；`logical = inner_phys / scale + pane.xy + css.xy`。macOS Quartz `CGEvent` 使用 `logical` 点坐标；Windows `SendInput` 使用 `physical` 像素并按虚拟桌面归一化到 0..65535（支持多显示器）。目标通过页面 `boundingBox` 解析中心，先 `scrollIntoView`；键盘目标可先页面 `focusTarget` 聚焦再由宿主发送原生键盘事件。
+- 平台实现：macOS 使用 raw CoreGraphics `CGEventSourceCreate/CGEventCreateMouseEvent/CGEventCreateKeyboardEvent/CGEventCreateScrollWheelEvent2/CGEventPost` 与 `AXIsProcessTrusted()`；Windows 使用 `windows-sys` 的 `SendInput`/`GetSystemMetrics` 及 `MOUSEEVENTF_*`/`KEYEVENTF_*`/`VK_*`；Linux 无实现，返回 `trusted_input_unavailable`。非调用平台保留可编译 stub。
+- 错误语义（均 `not_delivered`/`safe` + 可用 `post_state`，并提示使用 `handOff`）：平台不支持/无权限/浏览器面板未打开或不可见/无法发送事件 -> `code:"trusted_input_unavailable"`（macOS 提示授予 Accessibility 权限）；主窗口不在前台 -> `code:"headed_required"`（提示先 `handOff` 把窗口带到前台）。任何预检失败都在发送任何原生事件前返回；发送失败也返回结构化错误而不是 synthetic 成功。
+- 限制：macOS 键码/Win 虚拟键按 US 键盘布局映射，未实现完整 IME/输入法组合/DK 死键/非 US 布局；`scroll` 以原生滚轮近似像素滚动；浏览器缩放/页面 CSS transform 与窗口移动期间的坐标不重算；Canvas/跨域 iframe 只能按顶层坐标命中；macOS 权限状态变化需重新调用。真机可信输入的桌面验收由协调者在隔离实例执行，自动单测只覆盖参数校验、预检错误码、坐标换算 helper 与默认 synthetic 路径。
+
 ## 5. 安全、授权与错误语义
 
 - 只监听 `127.0.0.1` 随机端口；页面回复必须带当前 tab token，且通过仅授予 `anvil-browser-*` 的能力命令 `browser_page_reply`；`capabilities/browser-pane.json` 仍只含该命令。RPC 只通过本机 CLI/bridge 访问，不暴露给页面。
-- 密码值在 snapshot 中固定掩码，不进入 `post_state.focused/name`；paste/fill/evaluate 文本不写日志，审计使用 `bridge::redact_params`。
+- 密码值在 snapshot 中固定掩码，不进入 `post_state.focused/name`；paste/fill/evaluate/dialog/cookies/storage 文本不写日志，审计统一使用扩展后的 `bridge::redact_params`（含 `data/base64/upload`、文件内容、任意 key 含 password/secret/token/cookie/authorization/value 等），文件路径可保留但不记录内容。
 - 剪贴板操作遵循「备份-写入-恢复」且异常路径恢复；恢复失败会作为错误上报而不是静默成功。
-- 错误码：`param_error`、`invalid_url`、`browser_closed`、`browser_pending`、`eval_failed`、`target_not_found`、`stale_ref`、`not_editable`、`timeout`、`expression_error`、`readonly_violation`、`not_serializable`、`result_too_large`、`unsupported_platform`、`screenshot_failed`、`screenshot_too_large`、`screenshot_clip_empty`、`screenshot_scroll_failed`、`screenshot_encode_failed`、`screenshot_write_failed`、`screenshot_overlay_failed`、`clipboard_unavailable`、`clipboard_restore_failed`、`unknown_method`、`page_error`、`host_error`、`wrong_input_type`、`file_read_failed`、`download_dir_failed`、`download_write_failed`、`download_too_large`、`download_decode_failed`、`download_fetch_failed`、`download_failed`、`authorization_required`、`origin_not_allowed`、`cookie_unavailable`、`storage_unavailable`。所有错误都带 `code` 和 `disposition`；宿主超时/关闭/页面错误尽量带 `post_state`。P1 超时 disposition：`setInputFiles`/`dropFiles`/`setDialogPolicy`/`dialog`，以及 `cookies`/`storage` 的写动作（set/clear/remove）视为 `maybe_delivered`/`unsafe`；只读查询与参数/授权/目标错误为 `not_delivered`/`safe`。
-- 新增授权边界：cookies/storage 必须显式 `authorize:true`；Host 在转发前拦截并在页面 runtime 再次校验；`redact_params` 对 cookie/storage 的 `value`、`dialog.text`、`setDialogPolicy.promptText`、`base64/data` 字段脱敏；上传/下载只传 base64 不写日志，错误不含文件内容。
+- 错误码：`param_error`、`invalid_url`、`browser_closed`、`browser_pending`、`eval_failed`、`target_not_found`、`stale_ref`、`not_editable`、`timeout`、`expression_error`、`readonly_violation`、`not_serializable`、`result_too_large`、`unsupported_platform`、`screenshot_failed`、`screenshot_too_large`、`screenshot_clip_empty`、`screenshot_scroll_failed`、`screenshot_encode_failed`、`screenshot_write_failed`、`screenshot_overlay_failed`、`clipboard_unavailable`、`clipboard_restore_failed`、`unknown_method`、`page_error`、`host_error`、`wrong_input_type`、`file_read_failed`、`download_dir_failed`、`download_write_failed`、`download_too_large`、`download_decode_failed`、`download_fetch_failed`、`download_failed`、`authorization_required`、`origin_not_allowed`、`cookie_unavailable`、`storage_unavailable`、`policy_denied`、`confirmation_required`、`trusted_input_unavailable`、`headed_required`。所有错误都带 `code` 和 `disposition`；宿主超时/关闭/页面错误尽量带 `post_state`。P1 超时 disposition：`setInputFiles`/`dropFiles`/`setDialogPolicy`/`dialog`，以及 `cookies`/`storage` 的写动作（set/clear/remove）视为 `maybe_delivered`/`unsafe`；只读查询与参数/授权/目标错误为 `not_delivered`/`safe`。P2 新增策略/确认/可信输入错误均为 `not_delivered`/`safe`，并尽量带既有 `post_state`；`handOff` timeout/关闭沿用 `timeout`/`browser_closed` 既有语义。
+- 新增授权边界：cookies/storage 必须显式 `authorize:true`；Host 在转发前拦截并在页面 runtime 再次校验；`redact_params` 对 cookie/storage 的 `value`、`dialog.text`、`setDialogPolicy.promptText`、`base64/data/upload` 字段与敏感 key 脱敏；上传/下载只传 base64 不写日志，错误不含文件内容。审计、策略、profile、trusted 的限制见 4.12–4.15。
 
 ## 6. 验证与限制
 
-- Rust 单测覆盖结构化错误/disposition、动态超时、URL/truthiness 纯 helper、页面脚本关键能力与密码脱敏、截图格式/CSS→像素换算、RPC 兼容、CLI usage 完整性、审计脱敏。
-- 验证夹具：`scripts/browser-fixtures/`（滑块 div ×2 分别监听 pointer/mouse、同源 iframe 按钮、open shadow DOM 按钮、表单/键盘/密码、hover/dblclick/longPress、延迟显示、canvas、文件/下载占位，以及 P1 的上传/拖放区、data/blob 下载、弹窗按钮、target=_blank/window.open 入口、`login.html`/`login.js` 与 `window-target.html`）与 `scripts/browser-agent-smoke.mjs`（P0+P1 覆盖，通过真实 `anvil-browser.mjs` CLI 调运行中的 Anvil，检查 `~/.anvil/browser.json`，输出 JSON 和截图路径/退出码；自身不启动/干扰真实 Anvil）、`scripts/browser-agent-login-acceptance.mjs`（登录+滑块验收，输出每步命令/退出码/产物路径，失败 exit 1/缺配置 exit 2）。
-- 已知限制：不支持跨域 iframe 内部 DOM 操作（只给占位/建议坐标/截图），cookies/storage/弹窗/下载均只在当前顶层页面 runtime 和当前 origin 生效，不穿透跨域 iframe；closed shadow root 只在宿主为空自定义元素时给提示占位，纯 div 的 closed shadow 无法检测；不覆盖 CSS transform 缩放的 iframe 坐标；fullPage 只垂直接页且 fixed 元素重复；Linux 无原生截图/浏览器面板本就是 iframe；`readOnly` 为部分护栏而非沙箱；Windows/Linux 剪贴板为文本级恢复（macOS 备份全部 pasteboard items）。P1 限制：同步 `alert/confirm/prompt` 不能等待 host，`dialog {id}` 只能记录 followup 不能改变已返回值；HttpOnly / 未知 path cookies 不在 `document.cookie` 可见范围、无法保证列出/清除；下载拦截仅覆盖 click 捕获与显式 `download`，不接管 WebView 原生下载/未点击请求/CORS 阻断的跨域 fetch，单文件上限 25 MiB 且未分块；上传文件上限 25 MiB/文件、50 MiB/总；dropFiles 默认不补 pointer/mouse 序列。
+- Rust 单测覆盖结构化错误/disposition、动态超时、URL/truthiness 纯 helper、页面脚本关键能力与密码脱敏、截图格式/CSS→像素换算、RPC 兼容、CLI usage 完整性、审计脱敏；P2 新增覆盖：审计 JSONL 写入/脱敏/不递归/clear 清内存与文件、策略域名/确认/默认恢复、profile 参数与 tab metadata/incognito 标志、handOff 参数校验与 runtime banner 片段、审计截图参数/默认目录、inputMode/别名/冲突与可信输入预检错误码、CSS pane→屏幕坐标换算（scale/物理/逻辑）。
+- 验证夹具：`scripts/browser-fixtures/`（滑块 div ×2 分别监听 pointer/mouse、同源 iframe 按钮、open shadow DOM 按钮、表单/键盘/密码、hover/dblclick/longPress、延迟显示、canvas、文件/下载占位，以及 P1 的上传/拖放区、data/blob 下载、弹窗按钮、target=_blank/window.open 入口、`login.html`/`login.js` 与 `window-target.html`）与 `scripts/browser-agent-smoke.mjs`（P0+P1+P2 覆盖：P2 额外检查 `policy` 默认/ `policy_denied`/`confirmation_required`/`handOff` 提示层与 `resume`/isolated `newTab` profile/`audit` 只读列表/invalid `inputMode` 与不支持 trusted 动作的失败语义；通过真实 `anvil-browser.mjs` CLI 调运行中的 Anvil，检查 `~/.anvil/browser.json`，输出 JSON 和截图路径/退出码；自身不启动/干扰真实 Anvil）、`scripts/browser-agent-login-acceptance.mjs`（登录+滑块验收，输出每步命令/退出码/产物路径，失败 exit 1/缺配置 exit 2）。
+- 已知限制：不支持跨域 iframe 内部 DOM 操作（只给占位/建议坐标/截图），cookies/storage/弹窗/下载均只在当前顶层页面 runtime 和当前 origin 生效，不穿透跨域 iframe；closed shadow root 只在宿主为空自定义元素时给提示占位，纯 div 的 closed shadow 无法检测；不覆盖 CSS transform 缩放的 iframe 坐标；fullPage 只垂直接页且 fixed 元素重复；Linux 无原生截图/浏览器面板本就是 iframe；`readOnly` 为部分护栏而非沙箱；Windows/Linux 剪贴板为文本级恢复（macOS 备份全部 pasteboard items）。P1 限制：同步 `alert/confirm/prompt` 不能等待 host，`dialog {id}` 只能记录 followup 不能改变已返回值；HttpOnly / 未知 path cookies 不在 `document.cookie` 可见范围、无法保证列出/清除；下载拦截仅覆盖 click 捕获与显式 `download`，不接管 WebView 原生下载/未点击请求/CORS 阻断的跨域 fetch，单文件上限 25 MiB 且未分块；上传文件上限 25 MiB/文件、50 MiB/总；dropFiles 默认不补 pointer/mouse 序列。P2 限制：审计只记录 RPC 层参数（脱敏后）与动作结果，不记录页面内部事件/网络请求；`audit` 自身不追加；审计文件写失败仅 stderr 提示但内存仍记录；`clear:true` 删除审计文件但不删除历史截图；域名白名单不拦截页面内链接导航/重定向/子资源；隔离 profile 为引擎 incognito 数据分区而非独立进程；macOS 可信输入需要 Accessibility 权限、macOS 键码按 US 布局，Windows 虚拟键未覆盖全部 OEM 键，Linux trusted 输入不可用；可信滚动/键盘/坐标换算未做真机自动验收。
+
+## 7. 验收命令与退出码约定
+
+本地自动化（本机 macOS 验证；临时软链只读前端/供应商资源后必须清理，不触碰主仓库和用户运行中的 Anvil）：
+
+```bash
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/Applications/Anvil.app/Contents/Resources/runtime/pi/node/bin:$PATH"
+node --check src-tauri/src/browser_runtime.js
+node --check scripts/browser-agent-smoke.mjs
+node --check scripts/browser-agent-login-acceptance.mjs
+node --check scripts/browser-fixtures/fixture.js
+node --check scripts/browser-fixtures/login.js
+node --check scripts/browser-fixtures/server.mjs
+cargo test --locked -p anvil --offline -- browser:: bridge::
+cargo check --locked -p anvil --offline
+```
+
+退出码约定：上述 node/cargo 命令 0 表示通过，非 0 为失败；`anvil-browser.mjs` CLI 0 成功、1 bridge/method 失败（响应 `ok:false` 带 `code/disposition/post_state`）、2 缺方法/JSON 参数错误；smoke 脚本 0 全步骤通过、1 步骤失败、2 缺 CLI/桥配置；login acceptance 脚本 0 通过、1 步骤失败、2 缺 CLI/配置。脚本输出 JSON（步骤、退出码、脱敏参数、截图路径），不打印凭据或文件内容。
+
+隔离实例真机验收（由协调者在独立 `HOME`/数据目录/Pi 配置、面板已打开并上报 bounds、`~/.anvil/browser.json` 指向隔离实例端口的实例执行；不要要求真实桌面自动化在无桌面环境通过，也不要用 mock 冒充）：
+
+```bash
+ANVIL_BROWSER_AUDIT_FILE=<isolated-evidence-dir>/browser-audit.jsonl \
+  node scripts/browser-agent-smoke.mjs --cli <isolated ~/.anvil/bin/anvil-browser.mjs> --config <isolated browser.json> --screenshot-dir <isolated-evidence-dir>
+node scripts/browser-agent-login-acceptance.mjs --cli <isolated ~/.anvil/bin/anvil-browser.mjs> --config <isolated browser.json> --screenshot-dir <isolated-evidence-dir>
+```
+
+直接 CLI 调用均通过 `node ~/.anvil/bin/anvil-browser.mjs <method> '<json>'`；P2 可单独验证 `handOff`/`resume`、`policy`/`setPolicy`、`audit {limit}`（避免对真实用户审计日志使用 `clear:true`，测试用 `ANVIL_BROWSER_AUDIT_FILE` 隔离）、`newTab {profile:"isolated"}` 后 `tabs` 检查 profile，以及不支持 trusted 动作/平台上的结构化 `trusted_input_unavailable`；真实 trusted 指针/键盘需要前台桌面与 macOS Accessibility 权限，若隔离实例缺失按证据记 BLOCKED，不静默降级。
