@@ -292,8 +292,21 @@ function fakeSetTimeout(fn, ms) {
   return setTimeout(fn, delay);
 }
 
+const nativeDialogCalls = { alert: [], confirm: [], prompt: [] };
 const windowObject = {
   devicePixelRatio: 1,
+  alert(message) {
+    nativeDialogCalls.alert.push(message);
+    return undefined;
+  },
+  confirm(message) {
+    nativeDialogCalls.confirm.push(message);
+    return false;
+  },
+  prompt(message, defaultValue) {
+    nativeDialogCalls.prompt.push([message, defaultValue]);
+    return 'native-prompt-result';
+  },
   innerWidth: 1024,
   innerHeight: 768,
   scrollX: 0,
@@ -399,6 +412,10 @@ vm.runInContext(runtimeSource, sandbox, { filename: 'browser_runtime.js' });
 assert.ok(windowObject.__anvilBrowser, 'runtime did not install window.__anvilBrowser');
 assert.equal(typeof windowObject.__anvilBrowser.run, 'function', 'runtime run() missing');
 
+function plain(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
 function runAndWait(id, method, params) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -455,6 +472,155 @@ assert.equal(
 assert.equal(storageGetReply.value.found, true);
 assert.equal(storageGetReply.value.value, '{"name":"anvil"}');
 
+// --- BROWSER-06: synchronous dialog policy precedence (one-shot > auto > native) ---
+// Default policy (no auto, no one-shot) keeps native dialogs and logs them.
+assert.equal(windowObject.confirm('native confirm'), false, 'native confirm result changed');
+assert.equal(windowObject.prompt('native prompt', 'native-default'), 'native-prompt-result');
+assert.equal(windowObject.alert('native alert'), undefined);
+assert.deepEqual(
+  nativeDialogCalls,
+  {
+    alert: ['native alert'],
+    confirm: ['native confirm'],
+    prompt: [['native prompt', 'native-default']],
+  },
+  'default policy did not delegate to native dialogs'
+);
+const nativeDialogsReply = await runAndWait(4, 'dialogs', { clear: true });
+assert.equal(nativeDialogsReply.ok, true, `dialogs failed: ${JSON.stringify(nativeDialogsReply.error || nativeDialogsReply)}`);
+assert.deepEqual(
+  plain(nativeDialogsReply.value.dialogs.map((entry) => [entry.type, entry.handled])),
+  [
+    ['confirm', 'native'],
+    ['prompt', 'native'],
+    ['alert', 'native'],
+  ],
+  'default policy did not record native dialogs'
+);
+assert.deepEqual(plain(nativeDialogsReply.value.policy), { auto: false, accept: true, promptText: null });
+assert.equal(nativeDialogsReply.value.oneShot, null);
+
+// Auto policy still answers alerts/confirms/prompts when no one-shot is set.
+const autoPolicyReply = await runAndWait(5, 'setDialogPolicy', {
+  auto: true,
+  accept: true,
+  promptText: 'fixture-prompt-reply',
+});
+assert.equal(autoPolicyReply.ok, true, `setDialogPolicy failed: ${JSON.stringify(autoPolicyReply.error || autoPolicyReply)}`);
+assert.deepEqual(plain(autoPolicyReply.value), {
+  auto: true,
+  accept: true,
+  promptText: 'fixture-prompt-reply',
+  oneShot: null,
+});
+assert.equal(windowObject.alert('auto alert'), undefined);
+assert.equal(windowObject.confirm('auto confirm'), true, 'auto confirm did not return true');
+assert.equal(windowObject.prompt('auto prompt', 'fallback'), 'fixture-prompt-reply');
+assert.equal(nativeDialogCalls.alert.length, 1, 'auto policy called native alert');
+assert.equal(nativeDialogCalls.confirm.length, 1, 'auto policy called native confirm');
+assert.equal(nativeDialogCalls.prompt.length, 1, 'auto policy called native prompt');
+const autoDialogsReply = await runAndWait(6, 'dialogs', { clear: true });
+assert.deepEqual(
+  plain(autoDialogsReply.value.dialogs.map((entry) => [entry.type, entry.response, entry.handled])),
+  [
+    ['alert', null, 'policy'],
+    ['confirm', true, 'policy'],
+    ['prompt', 'fixture-prompt-reply', 'policy'],
+  ]
+);
+assert.deepEqual(plain(autoDialogsReply.value.policy), {
+  auto: true,
+  accept: true,
+  promptText: 'fixture-prompt-reply',
+});
+assert.equal(autoDialogsReply.value.oneShot, null);
+
+// One-shot dismiss overrides an active auto-accept policy once, then is cleared.
+const oneShotReply = await runAndWait(7, 'dialog', { action: 'dismiss', once: true });
+assert.equal(oneShotReply.ok, true);
+assert.deepEqual(plain(oneShotReply.value), { once: true, action: 'dismiss', accept: false, text: null });
+const oneShotStateReply = await runAndWait(8, 'dialogs', {});
+assert.deepEqual(plain(oneShotStateReply.value.oneShot), { accept: false, text: null });
+assert.equal(oneShotStateReply.value.policy.auto, true);
+assert.equal(windowObject.confirm('one-shot confirm'), false, 'one-shot dismiss was ignored under auto policy');
+assert.equal(windowObject.confirm('after one-shot confirm'), true, 'auto policy did not resume after one-shot');
+const oneShotConsumedReply = await runAndWait(9, 'dialogs', { clear: true });
+assert.deepEqual(
+  plain(oneShotConsumedReply.value.dialogs.map((entry) => [entry.message, entry.response, entry.handled])),
+  [
+    ['one-shot confirm', false, 'one_shot'],
+    ['after one-shot confirm', true, 'policy'],
+  ]
+);
+assert.equal(oneShotConsumedReply.value.oneShot, null, 'one-shot was not cleared after use');
+
+// One-shot dismiss affects prompt (null) and alert (undefined) and is consumed each time.
+await runAndWait(10, 'dialog', { action: 'dismiss', once: true });
+assert.equal(windowObject.prompt('one-shot prompt', 'fallback'), null);
+assert.equal(windowObject.prompt('after one-shot prompt', 'fallback'), 'fixture-prompt-reply');
+await runAndWait(11, 'dialog', { action: 'dismiss', once: true });
+assert.equal(windowObject.alert('one-shot alert'), undefined);
+assert.equal(windowObject.alert('after one-shot alert'), undefined);
+const alertConsumedReply = await runAndWait(12, 'dialogs', { clear: true });
+assert.deepEqual(
+  plain(alertConsumedReply.value.dialogs.map((entry) => [entry.type, entry.message, entry.handled])),
+  [
+    ['prompt', 'one-shot prompt', 'one_shot'],
+    ['prompt', 'after one-shot prompt', 'policy'],
+    ['alert', 'one-shot alert', 'one_shot'],
+    ['alert', 'after one-shot alert', 'policy'],
+  ]
+);
+
+// One-shot accept/text overrides an auto-dismiss policy and returns accept semantics.
+const autoDismissReply = await runAndWait(13, 'setDialogPolicy', {
+  auto: true,
+  accept: false,
+  promptText: 'should-not-be-used',
+});
+assert.equal(autoDismissReply.value.accept, false);
+assert.deepEqual(autoDismissReply.value.oneShot, null);
+await runAndWait(14, 'dialog', { action: 'accept', text: 'one-shot-text', once: true });
+assert.equal(windowObject.prompt('one-shot accept prompt', 'fallback'), 'one-shot-text');
+assert.equal(windowObject.confirm('one-shot accept confirm'), false, 'auto dismiss did not resume');
+assert.equal(windowObject.alert('one-shot accept alert'), undefined);
+await runAndWait(15, 'dialog', { action: 'accept', once: true });
+assert.equal(windowObject.confirm('one-shot accept confirm 2'), true);
+const acceptConsumedReply = await runAndWait(16, 'dialogs', { clear: true });
+assert.deepEqual(
+  plain(acceptConsumedReply.value.dialogs.map((entry) => [entry.type, entry.message, entry.response, entry.handled])),
+  [
+    ['prompt', 'one-shot accept prompt', 'one-shot-text', 'one_shot'],
+    ['confirm', 'one-shot accept confirm', false, 'policy'],
+    ['alert', 'one-shot accept alert', null, 'policy'],
+    ['confirm', 'one-shot accept confirm 2', true, 'one_shot'],
+  ]
+);
+assert.equal(acceptConsumedReply.value.oneShot, null);
+
+// Restoring auto:false keeps the existing policy/oneShot response shape.
+const restoreReply = await runAndWait(17, 'setDialogPolicy', { auto: false, accept: true });
+assert.equal(restoreReply.ok, true);
+assert.deepEqual(plain(restoreReply.value), {
+  auto: false,
+  accept: true,
+  promptText: 'should-not-be-used',
+  oneShot: null,
+});
+assert.equal(windowObject.confirm('native after restore'), false);
+assert.equal(nativeDialogCalls.confirm.at(-1), 'native after restore', 'auto:false did not delegate to native');
+const restoredDialogsReply = await runAndWait(18, 'dialogs', { clear: true });
+assert.deepEqual(plain(restoredDialogsReply.value.policy), {
+  auto: false,
+  accept: true,
+  promptText: 'should-not-be-used',
+});
+assert.equal(restoredDialogsReply.value.oneShot, null);
+assert.deepEqual(
+  plain(restoredDialogsReply.value.dialogs.map((entry) => [entry.type, entry.handled])),
+  [['confirm', 'native']]
+);
+
 const errorReplies = invocations.filter((entry) => entry.reply && entry.reply.id != null && entry.reply.ok === false);
 assert.deepEqual(errorReplies, [], `unexpected runtime errors: ${JSON.stringify(errorReplies)}`);
 
@@ -463,5 +629,10 @@ console.log(
     ok: true,
     fill: { ok: fillReply.ok, target: fillReply.value, value: emailInput.value, events: emailInput._events },
     storage: { set: storageSetReply.value, get: storageGetReply.value },
+    dialogs: {
+      native: nativeDialogsReply.value.count,
+      auto: autoDialogsReply.value.count,
+      oneShot: oneShotConsumedReply.value.count,
+    },
   })
 );

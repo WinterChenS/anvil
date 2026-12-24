@@ -11,6 +11,7 @@
 | 03 | [BROWSER-03] | 浏览器面板 Agent 能力 P2（handOff、审计/策略、隔离 profile、可信/headed 输入）及收尾文档/测试 | REVIEW | 代码、Rust 单测、JS/脚本语法检查、无真实桌面失败语义测试、设计与任务文档已完成；真机桌面（含 macOS Accessibility 可信输入）验收待协调者执行 |
 | 04 | [BROWSER-04] | 修复页面 runtime `handle()` 内 `var setValue` 遮蔽外层 `setValue` helper 导致 `fill` 抛 `setValue is not a function` | REVIEW | 变量改名 `storedValue` + Node 最小 DOM stub 回归脚本 + Rust 静态单测；`node --check`、回归脚本与 `cargo test --locked -p anvil --offline -- browser:: bridge::` 通过；隔离实例真机复验待协调者重跑 |
 | 05 | [BROWSER-05] | 修复验收脚本真机隔离问题：夹具服务器与同步 CLI 调用同进程导致事件循环阻塞；pointer/mouse slider 及 hover/dblclick/longPress 未先滚动到视口内 | REVIEW | 默认夹具改为独立子进程（`startFixtureServerProcess`，保留 `startFixtureServer`）；slider/交互目标先 `scrollIntoView` 并断言 bbox 在视口内；`node --check`、子进程阻塞取页冒烟、`server.mjs` 直接监听输出 JSON、缺 CLI exit 2 验证通过；真机隔离复验待协调者执行 |
+| 06 | [BROWSER-06] | 修复同步弹窗策略优先级：`dialog {action, once:true}` 一次性策略必须优先于 `setDialogPolicy {auto:true}` 并在消费后清理 | REVIEW | `currentDialogPolicy()` 改为 one-shot > auto > native + fake DOM 行为回归覆盖 + Rust 静态顺序断言；`node --check`、回归脚本与 `cargo test --locked -p anvil --offline -- browser:: bridge::` 通过；真机 smoke 复验待协调者重跑 |
 
 ## 实现范围
 
@@ -125,6 +126,18 @@
   - `node scripts/browser-fixtures/server.mjs 61618` 直接运行：首行输出 `{"port":61618,"url":"http://127.0.0.1:61618/"}`，SIGTERM 正常退出（61617 被本机现有进程占用，未触碰该进程）。
   - `HOME=<临时目录>` 缺 CLI 分别运行两个验收脚本：均快速 exit 2（`anvil-browser CLI not found`），无挂起，未读取/触碰用户真实配置或 `/Applications/Anvil.app`。
 - 限制：未对正在运行的隔离 Anvil 实例执行 smoke/login 真机复验；由协调者按上方隔离实例命令重跑。
+
+## [BROWSER-06] 修复记录与实际测试结果
+
+- 根因：`src-tauri/src/browser_runtime.js` 的 `currentDialogPolicy()` 原先先判断 `dialogPolicy.auto`，当 auto policy 已开启时直接返回 `policy`，永远不会读取/清理 `dialogOneShot`，导致 `setDialogPolicy {auto:true, accept:true}` 之后的 `dialog {action:'dismiss', once:true}` 被忽略，`confirm` 仍返回 `true`（真机 smoke 的 `one-shot confirm dismissed` 超时失败）。
+- 修复：明确优先级为 **one-shot > auto policy > native**：`currentDialogPolicy()` 先消费并清空 `dialogOneShot`，无 one-shot 时再走 `dialogPolicy.auto`，两者都没有时返回 `null` 调用保存的 native dialog；返回的 `mode` 保持 `one_shot` / `policy`，`setDialogPolicy`/`dialogs` 的 `policy` 与 `oneShot` 返回结构不变。one-shot `dismiss` 对 confirm 返回 `false`、prompt 返回 `null`、alert 返回 `undefined`；one-shot `accept` 对 confirm 返回 `true`、prompt 返回 `text ?? defaultValue`；随后恢复 auto（或 native）规则。
+- 回归测试：
+  - `scripts/browser-runtime-check.mjs` 的 fake DOM/vm 脚本新增 native dialog mock 与行为断言，实际调用 `window.__anvilBrowser.run(...)` 验证：默认 auto:false/无 one-shot 时调用 native 并记录 `handled:'native'`；auto policy 下 alert/confirm/prompt 返回 `undefined`/`true`/`promptText` 且记录 `handled:'policy'`，不调用 native；auto accept 下 one-shot dismiss 先返回 confirm `false`、下一次恢复 `true`，并覆盖 prompt `null`、alert `undefined` 及消费后 `oneShot:null`；auto dismiss 下 one-shot accept/text 先返回 `true`/指定文本、下一次恢复 auto；one-shot 消费后 `dialogs`/`setDialogPolicy` 的 `policy` 与 `oneShot` 形状保持一致；最后 `setDialogPolicy {auto:false}` 恢复 native 调用。
+  - `src-tauri/src/browser.rs` 新增 `browser_runtime_dialog_policy_prefers_one_shot_over_auto` 静态单测，断言 `currentDialogPolicy()` 中 `if (dialogOneShot)` 分支位于 `if (dialogPolicy.auto)` 之前。
+- 实际命令与结果：
+  - `node --check src-tauri/src/browser_runtime.js && node --check scripts/browser-runtime-check.mjs && node scripts/browser-runtime-check.mjs`（Node v22.19.0，位于 `~/.nvm/versions/node/v22.19.0/bin/node`）：exit 0；输出 `{"ok":true,...}`，`fill`/`storage` 原有断言与新增 `dialogs:{native:3,auto:3,oneShot:2}` 均通过。
+  - `cargo test --locked -p anvil --offline -- browser:: bridge::`（`CARGO_TARGET_DIR=/Volumes/work/anvil-target`，`ORT_STRATEGY=system`、`ORT_LIB_LOCATION`、`CMAKE_PROJECT_INCLUDE` 指向主仓库只读资源，测试期间临时软链 `vendor` 与 `frontend/dist` 后已清理）：exit 0；50 passed / 0 failed（含新增 `browser_runtime_dialog_policy_prefers_one_shot_over_auto`）。
+- 未执行：未启动桌面 App、未操作真实用户 Anvil；隔离实例真机 smoke `one-shot confirm dismissed` 复验待协调者重跑。
 
 ## 真实端到端验收（待协调者，隔离实例）
 

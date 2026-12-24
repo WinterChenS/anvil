@@ -43,8 +43,11 @@
   // Synchronous dialog policy (alert/confirm/prompt)
   // ---------------------------------------------------------------------------
   // Page scripts call these synchronously, so the wrapper either answers from
-  // an explicit auto policy/one-shot or calls the saved native method. Default
+  // an explicit one-shot/auto policy or calls the saved native method. Default
   // `auto:false` keeps native behavior and only records what was shown.
+  // Precedence is one-shot > auto policy > native: an explicit
+  // `dialog {action, once:true}` must override an active auto policy for exactly
+  // one dialog, then be consumed before later dialogs fall back to auto/native.
   var nativeDialogs = {
     alert: typeof window.alert === 'function' ? window.alert : null,
     confirm: typeof window.confirm === 'function' ? window.confirm : null,
@@ -69,17 +72,17 @@
     return entry;
   }
   function currentDialogPolicy() {
+    if (dialogOneShot) {
+      var shot = dialogOneShot;
+      dialogOneShot = null;
+      return { accept: shot.accept, text: shot.text, mode: 'one_shot' };
+    }
     if (dialogPolicy.auto) {
       return {
         accept: dialogPolicy.accept !== false,
         text: dialogPolicy.promptText,
         mode: 'policy'
       };
-    }
-    if (dialogOneShot) {
-      var shot = dialogOneShot;
-      dialogOneShot = null;
-      return { accept: shot.accept, text: shot.text, mode: 'one_shot' };
     }
     return null;
   }

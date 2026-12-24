@@ -7178,6 +7178,30 @@ mod placement_tests {
     }
 
     #[test]
+    fn browser_runtime_dialog_policy_prefers_one_shot_over_auto() {
+        let script = page_runtime("t1", "secret-token", 57121);
+        // A one-shot `dialog {action, once:true}` must be consumed before an
+        // active auto policy, otherwise dismiss/accept overrides are ignored
+        // and the one-shot is never cleared (BROWSER-06).
+        let function_start = script
+            .find("function currentDialogPolicy()")
+            .expect("currentDialogPolicy missing");
+        let policy_body = &script[function_start..];
+        let one_shot = policy_body
+            .find("if (dialogOneShot)")
+            .expect("one-shot branch missing");
+        let auto = policy_body
+            .find("if (dialogPolicy.auto)")
+            .expect("auto policy branch missing");
+        assert!(
+            one_shot < auto,
+            "one-shot dialog policy must take precedence over auto policy"
+        );
+        // scripts/browser-runtime-check.mjs executes auto/one-shot/native
+        // precedence paths in a minimal Node DOM stub for regression coverage.
+    }
+
+    #[test]
     fn switch_tab_alias_resolves_id_title_url_and_index() {
         let browser = Browser::new();
         let make_tab = |id: &str, url: &str, title: &str| Tab {
