@@ -400,6 +400,13 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `chat.thread.close` | 关闭 | Close |
 | `chat.dialog.close` | 关闭 | Close |
 | `chat.dialog.cancel` | 取消 | Cancel |
+| `chat.activity.panel.title` | 子 Bot / 后台任务 | Sub-bots / Background tasks |
+| `chat.activity.panel.empty` | 当前没有子 Bot 或运行中的后台任务 | No sub-bots or running background tasks |
+| `chat.activity.panel.close` | 关闭子 Bot / 后台任务面板 | Close the sub-bots / background tasks panel |
+| `chat.activity.badge.subagent` | 子 Bot | Sub-bot |
+| `chat.activity.badge.worker` | 后台任务 | Background task |
+| `chat.activity.badge.sync` | 同步 | Sync |
+| `chat.activity.badge.async` | 异步 | Async |
 | `sample.nav.chat` | 对话 {count} | Chats {count} |
 | `sample.nav.libraryMeta` | {count} 个输出物 | {count} artifacts |
 | `sample.nav.skillsMeta` | {count} 个已安装 | {count} installed |

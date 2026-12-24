@@ -6,7 +6,7 @@ import type { LanguageEnvironment } from '../../../i18n/language'
 import type { RailSubAgent, SessionEvent } from '../../../chat/client'
 import { buildTurnParts, type LiveSubAgent } from '../../../chat/useChatSession'
 import {
-  BackgroundWorkerButton,
+  AgentActivityButton,
   SubAgentButton,
   SubAgentDrawer,
   SubAgentList,
@@ -307,37 +307,152 @@ describe('sub-agent surfaces', () => {
   })
 })
 
-describe('background worker status', () => {
-  it('shows running workers above the composer and opens their task details', () => {
-    const workers = [
-      {
-        id: 'w-1',
-        sessionId: 'pi-1',
-        agent: 'worker',
-        task: 'implement the tabbed browser',
-        model: 'provider/model',
-        status: 'running',
-        startedAt: '2026-12-23T01:00:00Z',
-        elapsedMs: 65_000,
-      },
-    ]
-    render(wrap(<BackgroundWorkerButton workers={workers} />))
-    const trigger = screen.getByTestId('chat-worker-trigger')
-    expect(trigger).toHaveTextContent('后台任务 1 运行中')
-    expect(screen.queryByTestId('chat-worker-popover')).toBeNull()
-    fireEvent.click(trigger)
-    const popover = screen.getByTestId('chat-worker-popover')
-    expect(popover).toHaveTextContent('worker')
-    expect(popover).toHaveTextContent('implement the tabbed browser')
-    expect(popover).toHaveTextContent('provider/model')
-    expect(popover).toHaveTextContent('已运行 1m 5s')
-    fireEvent.click(within(popover).getByLabelText('关闭后台任务面板'))
-    expect(screen.queryByTestId('chat-worker-popover')).toBeNull()
+describe('unified agent activity', () => {
+  const worker = (overrides: Record<string, unknown> = {}) => ({
+    id: 'w-1',
+    sessionId: 'pi-1',
+    agent: 'worker',
+    task: 'implement the tabbed browser',
+    model: 'provider/model',
+    status: 'running',
+    startedAt: '2026-12-23T01:00:00Z',
+    elapsedMs: 65_000,
+    ...overrides,
   })
 
-  it('renders nothing when no worker is running', () => {
-    const { container } = render(wrap(<BackgroundWorkerButton workers={[]} />))
-    expect(container).toBeEmptyDOMElement()
+  it('shows one trigger for both kinds and combines running counts', () => {
+    const agents = [
+      subAgentFromLive({ ...base, id: 'a', status: 'running', name: 'scout', task: 'count files' }),
+      subAgentFromLive({ ...base, id: 'b', status: 'completed', name: 'reviewer' }),
+      subAgentFromLive({ ...base, id: 'c', status: 'failed', name: 'broken' }),
+    ]
+    const workers = [
+      worker(),
+      worker({ id: 'w-done', status: 'completed' }),
+    ]
+    render(
+      wrap(
+        <SubAgentButton
+          agents={agents}
+          workers={workers}
+          open={false}
+          onToggle={() => undefined}
+        />,
+      ),
+    )
+    expect(screen.getAllByTestId('chat-subagent-trigger')).toHaveLength(1)
+    expect(screen.queryByTestId('chat-worker-trigger')).toBeNull()
+    const trigger = screen.getByTestId('chat-subagent-trigger')
+    // One running sub-agent + one running worker; failed only counts sub-agents.
+    expect(trigger).toHaveAttribute('data-running', '2')
+    expect(trigger).toHaveAttribute('data-failed', '1')
+    expect(trigger).toHaveAttribute('title', '子 Bot / 后台任务')
+    expect(trigger).toHaveAttribute('aria-label', '子 Bot / 后台任务')
+    expect(trigger).toHaveTextContent('2 运行中')
+    // Three agents + the running worker.
+    expect(trigger).toHaveTextContent('共 4')
+    expect(screen.getByTestId('chat-subagent-running-icon')).toHaveClass('is-loading')
+  })
+
+  it('lists both kinds in one panel with distinct category tags and worker details', () => {
+    const onOpen = vi.fn()
+    const agents = [
+      subAgentFromLive({ ...base, id: 'a', status: 'running', name: 'scout', task: 'count files' }),
+    ]
+    const workers = [worker(), worker({ id: 'w-done', status: 'completed' })]
+    render(
+      wrap(
+        <AgentActivityButton
+          agents={agents}
+          workers={workers}
+          open
+          onToggle={() => undefined}
+          activeId={null}
+          onOpen={onOpen}
+          onArchive={() => undefined}
+          onArchiveCompleted={() => undefined}
+          onClose={() => undefined}
+        />,
+      ),
+    )
+    const popover = screen.getByTestId('chat-subagent-popover')
+    expect(popover).toHaveAttribute('aria-label', '子 Bot / 后台任务')
+    expect(popover).toHaveTextContent('子 Bot / 后台任务')
+    const subRow = screen.getByTestId('chat-subagent-item').closest('li')
+    expect(subRow).not.toBeNull()
+    expect(within(subRow as HTMLElement).getByTestId('chat-activity-kind')).toHaveTextContent('子 Bot')
+    fireEvent.click(screen.getByTestId('chat-subagent-item'))
+    expect(onOpen).toHaveBeenCalledWith('a')
+
+    const workerRow = screen.getByTestId('chat-worker-item')
+    expect(within(workerRow).getByTestId('chat-activity-kind')).toHaveTextContent('后台任务')
+    expect(within(workerRow).getByTestId('chat-activity-mode')).toHaveTextContent('异步')
+    expect(workerRow).toHaveTextContent('worker')
+    expect(workerRow).toHaveTextContent('implement the tabbed browser')
+    expect(workerRow).toHaveTextContent('provider/model')
+    expect(workerRow).toHaveTextContent('已运行 1m 5s')
+    // Finished workers are not listed as active background tasks.
+    expect(screen.getAllByTestId('chat-worker-item')).toHaveLength(1)
+  })
+
+  it('works with only workers or only sub-agents, and renders nothing with neither', () => {
+    const workerOnly = [worker()]
+    const first = render(
+      wrap(
+        <AgentActivityButton agents={[]} workers={workerOnly} open onToggle={() => undefined} />,
+      ),
+    )
+    const trigger = screen.getByTestId('chat-subagent-trigger')
+    expect(trigger).toHaveAttribute('data-running', '1')
+    expect(trigger).toHaveTextContent('1 运行中')
+    expect(screen.getByTestId('chat-subagent-running-icon')).toBeInTheDocument()
+    expect(screen.getByTestId('chat-worker-item')).toBeInTheDocument()
+    fireEvent.click(screen.getByLabelText('关闭子 Bot / 后台任务面板'))
+    first.unmount()
+
+    const onlyAgent = render(
+      wrap(
+        <AgentActivityButton
+          agents={[subAgentFromLive({ ...base, id: 'solo', status: 'completed' })]}
+          workers={[]}
+          open={false}
+          onToggle={() => undefined}
+        />,
+      ),
+    )
+    expect(screen.getByTestId('chat-subagent-trigger')).toHaveTextContent('子 Bot')
+    onlyAgent.unmount()
+
+    const empty = render(
+      wrap(<AgentActivityButton agents={[]} workers={[]} open={false} onToggle={() => undefined} />),
+    )
+    expect(empty.container).toBeEmptyDOMElement()
+  })
+
+  it('archives only finished sub-agents, never running ones or workers', () => {
+    const onArchiveCompleted = vi.fn()
+    const agents = [
+      subAgentFromLive({ ...base, id: 'running', status: 'running' }),
+      subAgentFromLive({ ...base, id: 'done', status: 'completed' }),
+      subAgentFromLive({ ...base, id: 'failed', status: 'failed' }),
+    ]
+    render(
+      wrap(
+        <SubAgentList
+          agents={agents}
+          workers={[worker()]}
+          activeId={null}
+          onOpen={() => undefined}
+          onArchive={() => undefined}
+          onArchiveCompleted={onArchiveCompleted}
+          onClose={() => undefined}
+        />,
+      ),
+    )
+    const button = screen.getByTestId('chat-subagent-archive-completed')
+    fireEvent.click(button)
+    expect(onArchiveCompleted).toHaveBeenCalledWith(['done', 'failed'])
+    expect(screen.getByTestId('chat-worker-item')).toBeInTheDocument()
   })
 })
 
@@ -382,7 +497,7 @@ describe('sub-agent counts and merging', () => {
     const icon = screen.getByTestId('chat-subagent-running-icon')
     expect(icon).toHaveClass('is-loading')
     expect(icon.querySelector('svg')).not.toBeNull()
-    expect(trigger).toHaveAttribute('title', '子 Bot')
+    expect(trigger).toHaveAttribute('title', '子 Bot / 后台任务')
 
     rerender(
       wrap(

@@ -1308,10 +1308,6 @@ button.chat-badge:hover {
   }
 }
 
-.chat-worker-popover {
-  width: 340px;
-}
-
 .chat-worker-item {
   align-items: flex-start;
   padding: var(--space-3) var(--space-4);
@@ -1319,10 +1315,45 @@ button.chat-badge:hover {
 
 .chat-worker-item .chat-subagent-item-copy {
   flex: 1;
+  min-width: 0;
 }
 
 .chat-worker-item .chat-subagent-dot {
   margin-top: 5px;
+}
+
+.chat-subagent-item-tag {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--fg-2);
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.chat-subagent-item-tag.is-subagent {
+  border-color: color-mix(in oklab, var(--accent) 30%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.chat-subagent-item-tag.is-worker {
+  border-color: color-mix(in oklab, var(--warn) 30%, var(--border));
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.chat-subagent-item-tag.is-mode {
+  border-style: dashed;
+  background: transparent;
+  color: var(--muted);
 }
 
 .chat-subagent-trigger-name {

@@ -131,141 +131,138 @@ function counts(agents: SubAgentView[]): { running: number; failed: number } {
   return { running, failed }
 }
 
-/** The control above the composer: what is delegated, and how it is doing. */
-export function SubAgentButton({
-  agents,
-  open,
-  onToggle,
-}: {
+/** Format a worker's running time the same way the old worker control did. */
+function workerDuration(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000))
+  if (seconds < 60) return `${seconds}s`
+  const minutes = Math.floor(seconds / 60)
+  const rest = seconds % 60
+  if (minutes < 60) return `${minutes}m ${rest}s`
+  const hours = Math.floor(minutes / 60)
+  return `${hours}h ${minutes % 60}m`
+}
+
+export interface AgentActivityButtonProps {
   agents: SubAgentView[]
+  workers?: WorkerInfo[]
   open: boolean
   onToggle: () => void
-}) {
+  /** Optional panel wiring: when the caller passes handlers this control also
+   * owns the popover, so the composer still renders exactly one control. */
+  activeId?: string | null
+  onOpen?: (id: string) => void
+  onArchive?: (id: string) => void
+  onArchiveCompleted?: (ids: string[]) => void
+  onClose?: () => void
+}
+
+/**
+ * The single control above the composer for both sub-agents and background
+ * workers. A background worker is just an async child, so they share one
+ * trigger and one panel; the row badge says which kind a row is.
+ */
+export function AgentActivityButton({
+  agents,
+  workers = [],
+  open,
+  onToggle,
+  activeId = null,
+  onOpen,
+  onArchive,
+  onArchiveCompleted,
+  onClose,
+}: AgentActivityButtonProps) {
   const { t } = useI18n()
-  const { running, failed } = counts(agents)
-  if (agents.length === 0) return null
+  const runningWorkers = workers.filter((worker) => worker.status === 'running')
+  const agentCounts = counts(agents)
+  const running = agentCounts.running + runningWorkers.length
+  const failed = agentCounts.failed
+  const total = agents.length + runningWorkers.length
+  if (total === 0) return null
   return (
-    <button
-      type="button"
-      className={`chat-subagent-trigger${open ? ' is-open' : ''}${failed > 0 ? ' has-failure' : ''}`}
-      data-testid="chat-subagent-trigger"
-      data-running={running}
-      data-failed={failed}
-      aria-expanded={open}
-      aria-haspopup="dialog"
-      title={t('chat.subagent.panel.title')}
-      onClick={onToggle}
-    >
-      {running > 0 ? (
-        <span
-          className="chat-subagent-trigger-icon is-loading"
-          data-testid="chat-subagent-running-icon"
-          aria-hidden="true"
-        >
-          <Icon name="loader" size={12} />
+    <>
+      <button
+        type="button"
+        className={`chat-subagent-trigger${open ? ' is-open' : ''}${failed > 0 ? ' has-failure' : ''}`}
+        data-testid="chat-subagent-trigger"
+        data-running={running}
+        data-failed={failed}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        aria-label={t('chat.activity.panel.title')}
+        title={t('chat.activity.panel.title')}
+        onClick={onToggle}
+      >
+        {running > 0 ? (
+          <span
+            className="chat-subagent-trigger-icon is-loading"
+            data-testid="chat-subagent-running-icon"
+            aria-hidden="true"
+          >
+            <Icon name="loader" size={12} />
+          </span>
+        ) : (
+          <Icon name="layers" size={12} />
+        )}
+        <span className="chat-subagent-trigger-name">
+          {running > 0
+            ? t('chat.subagent.buttonRunning', { count: running })
+            : t('chat.subagent.button')}
         </span>
-      ) : (
-        <Icon name="layers" size={12} />
-      )}
-      <span className="chat-subagent-trigger-name">
-        {running > 0
-          ? t('chat.subagent.buttonRunning', { count: running })
-          : t('chat.subagent.button')}
-      </span>
-      {/* The total only says something when some agents are finished; while
-          everything is running it just repeats the number beside it. */}
-      {agents.length > running + failed ? (
-        <span className="chat-subagent-trigger-total">
-          {t('chat.subagent.buttonTotal', { count: agents.length })}
-        </span>
+        {/* The total only says something when some agents are finished; while
+            everything is running it just repeats the number beside it. */}
+        {total > running + failed ? (
+          <span className="chat-subagent-trigger-total">
+            {t('chat.subagent.buttonTotal', { count: total })}
+          </span>
+        ) : null}
+        {failed > 0 ? (
+          <span className="chat-subagent-trigger-failed" data-testid="chat-subagent-failed">
+            <Icon name="alert" size={10} />
+            {t('chat.subagent.buttonFailed', { count: failed })}
+          </span>
+        ) : null}
+      </button>
+      {open ? (
+        <SubAgentList
+          agents={agents}
+          workers={workers}
+          activeId={activeId}
+          onOpen={onOpen ?? (() => undefined)}
+          onArchive={onArchive ?? (() => undefined)}
+          onArchiveCompleted={onArchiveCompleted ?? (() => undefined)}
+          onClose={onClose ?? onToggle}
+        />
       ) : null}
-      {failed > 0 ? (
-        <span className="chat-subagent-trigger-failed" data-testid="chat-subagent-failed">
-          <Icon name="alert" size={10} />
-          {t('chat.subagent.buttonFailed', { count: failed })}
-        </span>
-      ) : null}
-    </button>
+    </>
   )
 }
 
-/** Background workers currently running: shown beside the sub-agent control. */
+/** Kept as the older spelling for callers and tests that already use it. */
+export function SubAgentButton(props: AgentActivityButtonProps) {
+  return <AgentActivityButton {...props} />
+}
+
+/** Deprecated standalone worker control; it now renders the unified control. */
 export function BackgroundWorkerButton({ workers }: { workers: WorkerInfo[] }) {
-  const { t } = useI18n()
   const [open, setOpen] = useState(false)
-  const running = workers.filter((worker) => worker.status === 'running')
-  if (running.length === 0) return null
-  const duration = (ms: number) => {
-    const seconds = Math.max(0, Math.floor(ms / 1000))
-    if (seconds < 60) return `${seconds}s`
-    const minutes = Math.floor(seconds / 60)
-    const rest = seconds % 60
-    if (minutes < 60) return `${minutes}m ${rest}s`
-    const hours = Math.floor(minutes / 60)
-    return `${hours}h ${minutes % 60}m`
-  }
   return (
-    <div className="chat-subagent-slot chat-worker-slot">
-      <button
-        type="button"
-        className={`chat-subagent-trigger chat-worker-trigger${open ? ' is-open' : ''}`}
-        data-testid="chat-worker-trigger"
-        data-running={running.length}
-        aria-expanded={open}
-        aria-haspopup="dialog"
-        title={t('chat.worker.panel.title')}
-        onClick={() => setOpen((value) => !value)}
-      >
-        <Icon name="layers" size={12} />
-        <span className="chat-subagent-trigger-name">
-          {t('chat.worker.buttonRunning', { count: running.length })}
-        </span>
-      </button>
-      {open ? (
-        <div
-          className="chat-subagent-popover chat-worker-popover"
-          data-testid="chat-worker-popover"
-          role="dialog"
-          aria-label={t('chat.worker.panel.title')}
-        >
-          <div className="chat-subagent-popover-head">
-            <Icon name="layers" size={12} />
-            <b>{t('chat.worker.panel.title')}</b>
-            <button
-              type="button"
-              className="chat-iconbtn"
-              aria-label={t('chat.worker.panel.close')}
-              onClick={() => setOpen(false)}
-            >
-              <Icon name="x" size={12} />
-            </button>
-          </div>
-          <ul className="chat-subagent-list">
-            {running.map((worker) => (
-              <li key={worker.id} className="chat-subagent-item chat-worker-item">
-                <span className="chat-subagent-dot is-live" data-status={worker.status} />
-                <span className="chat-subagent-item-copy">
-                  <span className="chat-subagent-item-name">
-                    {worker.agent || 'worker'}
-                    {worker.model ? <small>{worker.model}</small> : null}
-                  </span>
-                  <span className="chat-subagent-item-task">{worker.task}</span>
-                  <span className="chat-subagent-item-meta">
-                    {t('chat.worker.elapsed', { duration: duration(worker.elapsedMs) })}
-                  </span>
-                </span>
-              </li>
-            ))}
-          </ul>
-        </div>
-      ) : null}
+    <div className="chat-subagent-slot">
+      <AgentActivityButton
+        agents={[]}
+        workers={workers}
+        open={open}
+        onToggle={() => setOpen((value) => !value)}
+        onClose={() => setOpen(false)}
+      />
     </div>
   )
 }
 
-/** The popover: every agent that has not been archived. */
+/** The unified popover: visible sub-agents and running background workers. */
 export function SubAgentList({
   agents,
+  workers = [],
   activeId,
   onOpen,
   onArchive,
@@ -273,6 +270,7 @@ export function SubAgentList({
   onClose,
 }: {
   agents: SubAgentView[]
+  workers?: WorkerInfo[]
   activeId: string | null
   onOpen: (id: string) => void
   onArchive: (id: string) => void
@@ -283,17 +281,26 @@ export function SubAgentList({
   const finishedIds = agents
     .filter((agent) => !isRunningStatus(agent.status))
     .map((agent) => agent.id)
+  const runningAgents = agents.filter((agent) => isRunningStatus(agent.status))
+  const finishedAgents = agents.filter((agent) => !isRunningStatus(agent.status))
+  const runningWorkers = workers.filter((worker) => worker.status === 'running')
+  const hasContent = agents.length > 0 || runningWorkers.length > 0
   return (
     <div
       className="chat-subagent-popover"
       data-testid="chat-subagent-popover"
       role="dialog"
-      aria-label={t('chat.subagent.panel.title')}
+      aria-label={t('chat.activity.panel.title')}
     >
       <div className="chat-subagent-popover-head">
         <Icon name="layers" size={12} />
-        <b>{t('chat.subagent.panel.title')}</b>
-        <button type="button" className="chat-iconbtn" aria-label={t('chat.subagent.panel.close')} onClick={onClose}>
+        <b>{t('chat.activity.panel.title')}</b>
+        <button
+          type="button"
+          className="chat-iconbtn"
+          aria-label={t('chat.activity.panel.close')}
+          onClick={onClose}
+        >
           <Icon name="x" size={12} />
         </button>
       </div>
@@ -310,53 +317,118 @@ export function SubAgentList({
           </button>
         </div>
       ) : null}
-      {agents.length === 0 ? (
-        <p className="chat-subagent-popover-empty">{t('chat.subagent.panel.empty')}</p>
+      {!hasContent ? (
+        <p className="chat-subagent-popover-empty">{t('chat.activity.panel.empty')}</p>
       ) : (
         <ul className="chat-subagent-list">
-          {agents.map((agent) => {
-            const live = isRunningStatus(agent.status)
-            return (
-              <li key={agent.id} className={`chat-subagent-item${agent.id === activeId ? ' is-active' : ''}`}>
-                <button
-                  type="button"
-                  className="chat-subagent-item-main"
-                  data-testid="chat-subagent-item"
-                  data-agent={agent.id}
-                  onClick={() => onOpen(agent.id)}
-                >
-                  <span className={`chat-subagent-dot${live ? ' is-live' : ''}`} data-status={agent.status} />
-                  <span className="chat-subagent-item-copy">
-                    <span className="chat-subagent-item-name">
-                      {agent.name || t('chat.subagent.unnamed')}
-                      {agent.step !== null ? (
-                        <small>{t('chat.subagent.step', { step: agent.step })}</small>
-                      ) : null}
-                    </span>
-                    <span className="chat-subagent-item-task">{agent.task || agent.result || agent.error}</span>
-                    <span className="chat-subagent-item-meta">
-                      {agent.turn > 0
-                        ? `${t('chat.subagent.panel.turn', { turn: agent.turn })} · `
-                        : ''}
-                      {t(`chat.subagent.status.${agent.status}` as MessageKey)}
-                    </span>
+          {runningAgents.map((agent) => (
+            <SubAgentRow
+              key={agent.id}
+              agent={agent}
+              activeId={activeId}
+              onOpen={onOpen}
+              onArchive={onArchive}
+            />
+          ))}
+          {runningWorkers.map((worker) => (
+            <li
+              key={`worker:${worker.id}`}
+              className="chat-subagent-item chat-worker-item"
+              data-testid="chat-worker-item"
+              data-worker={worker.id}
+              data-kind="worker"
+            >
+              <span className="chat-subagent-dot is-live" data-status={worker.status} />
+              <span className="chat-subagent-item-copy">
+                <span className="chat-subagent-item-name">
+                  <span
+                    className="chat-subagent-item-tag is-worker"
+                    data-testid="chat-activity-kind"
+                  >
+                    {t('chat.activity.badge.worker')}
                   </span>
-                </button>
-                <button
-                  type="button"
-                  className="chat-subagent-item-archive"
-                  title={t('chat.subagent.panel.archive')}
-                  aria-label={t('chat.subagent.panel.archive')}
-                  onClick={() => onArchive(agent.id)}
-                >
-                  <Icon name="archive" size={11} />
-                </button>
-              </li>
-            )
-          })}
+                  <span className="chat-subagent-item-tag is-mode" data-testid="chat-activity-mode">
+                    {t('chat.activity.badge.async')}
+                  </span>
+                  {worker.agent || 'worker'}
+                  {worker.model ? <small>{worker.model}</small> : null}
+                </span>
+                <span className="chat-subagent-item-task">{worker.task}</span>
+                <span className="chat-subagent-item-meta">
+                  {t('chat.worker.elapsed', { duration: workerDuration(worker.elapsedMs) })}
+                </span>
+              </span>
+            </li>
+          ))}
+          {finishedAgents.map((agent) => (
+            <SubAgentRow
+              key={agent.id}
+              agent={agent}
+              activeId={activeId}
+              onOpen={onOpen}
+              onArchive={onArchive}
+            />
+          ))}
         </ul>
       )}
     </div>
+  )
+}
+
+function SubAgentRow({
+  agent,
+  activeId,
+  onOpen,
+  onArchive,
+}: {
+  agent: SubAgentView
+  activeId: string | null
+  onOpen: (id: string) => void
+  onArchive: (id: string) => void
+}) {
+  const { t } = useI18n()
+  const live = isRunningStatus(agent.status)
+  return (
+    <li
+      className={`chat-subagent-item${agent.id === activeId ? ' is-active' : ''}`}
+      data-kind="subagent"
+    >
+      <button
+        type="button"
+        className="chat-subagent-item-main"
+        data-testid="chat-subagent-item"
+        data-agent={agent.id}
+        onClick={() => onOpen(agent.id)}
+      >
+        <span className={`chat-subagent-dot${live ? ' is-live' : ''}`} data-status={agent.status} />
+        <span className="chat-subagent-item-copy">
+          <span className="chat-subagent-item-name">
+            <span
+              className="chat-subagent-item-tag is-subagent"
+              data-testid="chat-activity-kind"
+            >
+              {t('chat.activity.badge.subagent')}
+            </span>
+            {agent.name || t('chat.subagent.unnamed')}
+            {agent.step !== null ? <small>{t('chat.subagent.step', { step: agent.step })}</small> : null}
+          </span>
+          <span className="chat-subagent-item-task">{agent.task || agent.result || agent.error}</span>
+          <span className="chat-subagent-item-meta">
+            {agent.turn > 0 ? `${t('chat.subagent.panel.turn', { turn: agent.turn })} · ` : ''}
+            {t(`chat.subagent.status.${agent.status}` as MessageKey)}
+          </span>
+        </span>
+      </button>
+      <button
+        type="button"
+        className="chat-subagent-item-archive"
+        title={t('chat.subagent.panel.archive')}
+        aria-label={t('chat.subagent.panel.archive')}
+        onClick={() => onArchive(agent.id)}
+      >
+        <Icon name="archive" size={11} />
+      </button>
+    </li>
   )
 }
 

@@ -45,10 +45,8 @@ import { PathActionMenu } from './PathActionMenu'
 import { SelectionMenu } from './SelectionMenu'
 import { browserPaneMode, previewOpensInBrowser } from './browserPane'
 import {
-  BackgroundWorkerButton,
-  SubAgentButton,
+  AgentActivityButton,
   SubAgentDrawer,
-  SubAgentList,
   mergeSubAgents,
 } from './SubAgents'
 import { THINKING_LABELS, clampThinkingLevel, supportedThinkingLevels } from '../../shell/thinking'
@@ -3441,26 +3439,19 @@ export default function ChatPage() {
             runtimeId={live.current?.session.runtimeId ?? live.model?.runtimeId ?? ''}
             projectAside={
               sample ? undefined : (
-                <>
-                  <div className="chat-subagent-slot">
-                    <SubAgentButton
-                      agents={visibleAgents}
-                      open={subAgentOpen}
-                      onToggle={() => setSubAgentOpen((open) => !open)}
-                    />
-                    {subAgentOpen ? (
-                      <SubAgentList
-                        agents={visibleAgents}
-                        activeId={subAgentActive}
-                        onOpen={openSubAgent}
-                        onArchive={archiveSubAgent}
-                        onArchiveCompleted={archiveCompletedSubAgents}
-                        onClose={() => setSubAgentOpen(false)}
-                      />
-                    ) : null}
-                  </div>
-                  <BackgroundWorkerButton workers={workers} />
-                </>
+                <div className="chat-subagent-slot">
+                  <AgentActivityButton
+                    agents={visibleAgents}
+                    workers={workers}
+                    open={subAgentOpen}
+                    onToggle={() => setSubAgentOpen((open) => !open)}
+                    activeId={subAgentActive}
+                    onOpen={openSubAgent}
+                    onArchive={archiveSubAgent}
+                    onArchiveCompleted={archiveCompletedSubAgents}
+                    onClose={() => setSubAgentOpen(false)}
+                  />
+                </div>
               )
             }
             queueAside={
