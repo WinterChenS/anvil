@@ -1002,7 +1002,13 @@ const PANE_TOOLS: &str = r##"## 本应用的浏览器（右侧面板）
 
   node ~/.anvil/bin/anvil-schedule.mjs create '{"name":"每日站会纪要","cron":"0 9 * * 1-5","prompt":"汇总今天的会议记录，按项目分组提炼结论、待办与阻塞","agent":"文档助手"}'
 
-cron 为五段式：分 时 日 月 周（例：`0 9 * * 1-5` 工作日 9:00，`30 16 * * *` 每天 16:30）。agent 填当前 Agent 的名字，省略则用默认 Agent。其它子命令：list（看已有任务，创建前先查重）、pause / resume / remove '{"id":"sch-…"}'。
+cron 为五段式：分 时 日 月 周（例：`0 9 * * 1-5` 工作日 9:00，`30 16 * * *` 每天 16:30）。agent 填当前 Agent 的名字，省略则用默认 Agent。
+
+用户要求把定时任务结果推送到钉钉/渠道时，先 `node ~/.anvil/bin/anvil-channel.mjs list` 查渠道 id 和 peerKey，再在 create 里带 `notifyChannelId` / `notifyChannelPeerKey`（每次运行成功、失败、跳过都会通知）；`outputTarget` / `channelId` / `channelPeerKey` 可配置结果推送目标（`outputTarget=im` 时成功才推送）。已有任务可用 update 补推送，只传 `id` 和要改的字段：
+
+  node ~/.anvil/bin/anvil-schedule.mjs update '{"id":"sch-…","notifyChannelId":"ch_…","notifyChannelPeerKey":"…"}'
+
+其它子命令：list（看已有任务，创建前先查重）、pause / resume / remove '{"id":"sch-…"}'。
 
 创建成功后，用一句话告诉用户任务名称与下次执行时间；执行结果会出现在「定时任务」页。
 

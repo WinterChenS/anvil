@@ -78,6 +78,10 @@ fn handle(mut stream: TcpStream, app: &AppHandle, browser: &Arc<Browser>) -> std
             Ok(value) => crate::schedules::create_from_bridge(app, value).to_string(),
             Err(error) => json!({ "ok": false, "error": format!("bad json: {error}") }).to_string(),
         },
+        ("POST", "/schedule/update") => match serde_json::from_str::<Value>(&request.body) {
+            Ok(value) => crate::schedules::update_from_bridge(app, value).to_string(),
+            Err(error) => json!({ "ok": false, "error": format!("bad json: {error}") }).to_string(),
+        },
         ("POST", "/schedule/toggle") => bridge_mutation(app, "toggle", &request.body),
         ("POST", "/schedule/remove") => bridge_mutation(app, "remove", &request.body),
         // Connectors: what the agent may call, and the call itself. The host
@@ -895,9 +899,11 @@ try {
 /// attached here, because the machine running this script is the machine the
 /// schedule fires on.
 const SCHEDULE_CLI: &str = r##"#!/usr/bin/env node
-// Create and inspect Anvil schedules.
+// Create, update and inspect Anvil schedules.
 //
 //   node anvil-schedule.mjs create '{"name":"每日站会纪要","cron":"0 9 * * 1-5","prompt":"汇总今天的会议记录","agent":"文档助手"}'
+//   node anvil-schedule.mjs create '{"name":"每日站会纪要","cron":"0 9 * * 1-5","prompt":"汇总今天的会议记录","agent":"文档助手","notifyChannelId":"ch_...","notifyChannelPeerKey":"staff-..."}'
+//   node anvil-schedule.mjs update '{"id":"sch-...","notifyChannelId":"ch_...","notifyChannelPeerKey":"staff-..."}'
 //   node anvil-schedule.mjs list
 //   node anvil-schedule.mjs pause  '{"id":"sch-..."}'
 //   node anvil-schedule.mjs resume '{"id":"sch-..."}'
@@ -905,6 +911,12 @@ const SCHEDULE_CLI: &str = r##"#!/usr/bin/env node
 //
 // `cron` is the five-field form: minute hour day-of-month month day-of-week.
 // `agent` may be a saved agent's name; omit it to use the default agent.
+// `notifyChannelId`/`notifyChannelPeerKey` push every run result (success,
+// failure, skip) to that channel peer; run `anvil-channel.mjs list` first to
+// find the channel id and peerKey. `outputTarget`/`channelId`/`channelPeerKey`
+// configure the result target (outputTarget=im pushes successful runs).
+// `update` is a partial update: pass `id` plus only the fields to change, so
+// an existing schedule can be given a notify target without touching the rest.
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -926,7 +938,7 @@ if (!port) {
 
 const [action, ...rest] = process.argv.slice(2)
 if (!action) {
-  console.error('usage: anvil-schedule <create|list|pause|resume|remove> [json]')
+  console.error('usage: anvil-schedule <create|update|list|pause|resume|remove> [json]')
   process.exit(2)
 }
 let params = {}
@@ -951,6 +963,7 @@ const body =
 
 const routes = {
   create: ['POST', '/schedule', body],
+  update: ['POST', '/schedule/update', body],
   list: ['GET', '/schedule', null],
   pause: ['POST', '/schedule/toggle', { id: params.id, enabled: false }],
   resume: ['POST', '/schedule/toggle', { id: params.id, enabled: true }],

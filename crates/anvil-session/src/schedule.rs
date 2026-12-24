@@ -1083,6 +1083,31 @@ mod tests {
     }
 
     #[test]
+    fn saves_and_lists_notify_and_channel_targets() {
+        let connection = ledger();
+        let mut row = draft(None, "0 9 * * *");
+        row.output_target = "im".into();
+        row.channel_id = "ch_result".into();
+        row.channel_peer_key = "staff-result".into();
+        row.notify_channel_id = "ch_notify".into();
+        row.notify_channel_peer_key = "staff-notify".into();
+        let saved = save(&connection, &row, &target()).expect("save");
+        assert_eq!(saved.output_target, "im");
+        assert_eq!(saved.channel_id, "ch_result");
+        assert_eq!(saved.channel_peer_key, "staff-result");
+        assert_eq!(saved.notify_channel_id, "ch_notify");
+        assert_eq!(saved.notify_channel_peer_key, "staff-notify");
+
+        let rows = list(&connection).expect("list");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].output_target, "im");
+        assert_eq!(rows[0].channel_id, "ch_result");
+        assert_eq!(rows[0].channel_peer_key, "staff-result");
+        assert_eq!(rows[0].notify_channel_id, "ch_notify");
+        assert_eq!(rows[0].notify_channel_peer_key, "staff-notify");
+    }
+
+    #[test]
     fn a_folder_name_keeps_the_task_name_and_drops_what_a_path_cannot_hold() {
         // The task's own name is the folder, CJK included.
         assert_eq!(directory_name("每日站会纪要"), "每日站会纪要");

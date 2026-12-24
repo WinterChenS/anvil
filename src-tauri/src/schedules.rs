@@ -46,9 +46,15 @@ pub async fn schedule_overview(
 
 #[tauri::command]
 pub async fn schedule_save(
+    app: AppHandle,
     state: State<'_, SessionState>,
-    draft: ScheduleDraft,
+    mut draft: ScheduleDraft,
 ) -> Result<anvil_session::schedule::ScheduleRecord, String> {
+    let catalog = app
+        .try_state::<CatalogState>()
+        .ok_or_else(|| "catalog is not ready".to_string())?;
+    let existing = load_existing(&state, draft.id.as_deref())?;
+    validate_draft_targets(&catalog, &mut draft, existing.as_ref())?;
     let target = resolve_target(&state, &draft.agent_id)?;
     state.with_reader(|store| {
         schedule::save(store.raw(), &draft, &target).map_err(|error| error.to_wire().to_string())
@@ -391,64 +397,10 @@ pub fn create_from_bridge(app: &AppHandle, body: Value) -> Value {
     let Some(state) = app.try_state::<SessionState>() else {
         return json!({ "ok": false, "error": "the session service is not ready" });
     };
-    let text = |key: &str| {
-        body.get(key)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_string()
+    let Some(catalog) = app.try_state::<CatalogState>() else {
+        return json!({ "ok": false, "error": "catalog is not ready" });
     };
-    let agent_id = match resolve_agent(&state, &text("agentId"), &text("agent")) {
-        Ok(id) => id,
-        Err(error) => return json!({ "ok": false, "error": error }),
-    };
-    let output = text("output");
-    let (channel_id, channel_peer_key) = if output.eq_ignore_ascii_case("im") {
-        let channel = text("channel");
-        let recipient = text("recipient");
-        if channel.is_empty() || recipient.is_empty() {
-            // Let the schedule validator report the missing channel/peer.
-            (String::new(), String::new())
-        } else {
-            match resolve_im_target(app, &channel, &recipient) {
-                Ok(pair) => pair,
-                Err(error) => return json!({ "ok": false, "error": error }),
-            }
-        }
-    } else {
-        (String::new(), String::new())
-    };
-    let notify_channel = text("notifyChannel");
-    let notify_recipient = text("notifyRecipient");
-    let (notify_channel_id, notify_channel_peer_key) =
-        if notify_channel.is_empty() && notify_recipient.is_empty() {
-            (String::new(), String::new())
-        } else if notify_channel.is_empty() || notify_recipient.is_empty() {
-            return json!({
-                "ok": false,
-                "error": "notifyChannel and notifyRecipient must be provided together",
-            });
-        } else {
-            match resolve_im_target(app, &notify_channel, &notify_recipient) {
-                Ok(pair) => pair,
-                Err(error) => return json!({ "ok": false, "error": error }),
-            }
-        };
-    let draft = bridge_draft(
-        &body,
-        agent_id,
-        channel_id,
-        channel_peer_key,
-        notify_channel_id,
-        notify_channel_peer_key,
-    );
-    let target = match resolve_target(&state, &draft.agent_id) {
-        Ok(target) => target,
-        Err(error) => return json!({ "ok": false, "error": error }),
-    };
-    match state.with_reader(|store| {
-        schedule::save(store.raw(), &draft, &target).map_err(|error| error.to_wire().to_string())
-    }) {
+    match create_with_state(&state, &catalog, body) {
         Ok(record) => {
             let _ = app.emit(CHANGED_EVENT, json!({ "scheduleId": record.id }));
             json!({ "ok": true, "schedule": record })
@@ -457,66 +409,433 @@ pub fn create_from_bridge(app: &AppHandle, body: Value) -> Value {
     }
 }
 
-/// Build the draft of `POST /schedule` from the parsed body and any IM target
-/// the caller resolved.
-fn bridge_draft(
-    body: &Value,
-    agent_id: String,
-    channel_id: String,
-    channel_peer_key: String,
-    notify_channel_id: String,
-    notify_channel_peer_key: String,
-) -> ScheduleDraft {
-    let text = |key: &str| {
-        body.get(key)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_string()
+/// Body of `POST /schedule/update`: partial update by id.
+pub fn update_from_bridge(app: &AppHandle, body: Value) -> Value {
+    let Some(state) = app.try_state::<SessionState>() else {
+        return json!({ "ok": false, "error": "the session service is not ready" });
     };
-    ScheduleDraft {
-        id: None,
-        name: text("name"),
-        cron: text("cron"),
-        time_zone: text("timeZone"),
-        utc_offset_minutes: body
-            .get("utcOffsetMinutes")
-            .and_then(Value::as_i64)
-            .unwrap_or(0)
-            .clamp(-840, 840),
-        agent_id,
-        prompt: text("prompt"),
-        permission: {
-            let value = text("permission");
-            if value.is_empty() {
-                "medium".to_string()
-            } else {
-                value
+    let Some(catalog) = app.try_state::<CatalogState>() else {
+        return json!({ "ok": false, "error": "catalog is not ready" });
+    };
+    match update_with_state(&state, &catalog, body) {
+        Ok(record) => {
+            let _ = app.emit(CHANGED_EVENT, json!({ "scheduleId": record.id }));
+            json!({ "ok": true, "schedule": record })
+        }
+        Err(error) => json!({ "ok": false, "error": error }),
+    }
+}
+
+/// Create one schedule from a bridge body. Split from the Tauri command so the
+/// parsing, validation and persistence path can be tested without an AppHandle.
+fn create_with_state(
+    state: &SessionState,
+    catalog: &CatalogState,
+    body: Value,
+) -> Result<schedule::ScheduleRecord, String> {
+    let agent_id = resolve_agent(
+        state,
+        &text_field(&body, "agentId").unwrap_or_default(),
+        &text_field(&body, "agent").unwrap_or_default(),
+    )?;
+    let output_target = output_from_body(&body).unwrap_or_default();
+    let channel_pair = target_pair_from_body(
+        &body,
+        "channelId",
+        "channelPeerKey",
+        "channel",
+        "recipient",
+    );
+    let (channel_id, channel_peer_key) = if output_target.eq_ignore_ascii_case("im") {
+        match channel_pair {
+            None => {
+                return Err(
+                    "outputTarget=im requires channelId and channelPeerKey".to_string(),
+                );
             }
-        },
-        output_target: text("output"),
+            Some(pair) => {
+                require_pair_keys(&pair)?;
+                if pair.channel.is_empty() && pair.peer.is_empty() {
+                    return Err(format!(
+                        "outputTarget=im requires {} and {}",
+                        pair.channel_param, pair.peer_param
+                    ));
+                }
+                resolve_pair(catalog, &pair)?
+            }
+        }
+    } else {
+        if let Some(pair) = channel_pair {
+            if !pair.channel.is_empty() || !pair.peer.is_empty() {
+                return Err(format!(
+                    "{} and {} must be empty unless outputTarget=im",
+                    pair.channel_param, pair.peer_param
+                ));
+            }
+        }
+        (String::new(), String::new())
+    };
+    let notify_pair = target_pair_from_body(
+        &body,
+        "notifyChannelId",
+        "notifyChannelPeerKey",
+        "notifyChannel",
+        "notifyRecipient",
+    );
+    let (notify_channel_id, notify_channel_peer_key) = match notify_pair {
+        None => (String::new(), String::new()),
+        Some(pair) => {
+            require_pair_keys(&pair)?;
+            if pair.channel.is_empty() && pair.peer.is_empty() {
+                (String::new(), String::new())
+            } else {
+                resolve_pair(catalog, &pair)?
+            }
+        }
+    };
+    let draft = bridge_draft(
+        &body,
+        agent_id,
+        output_target,
         channel_id,
         channel_peer_key,
         notify_channel_id,
         notify_channel_peer_key,
-        enabled: body.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+    );
+    let target = resolve_target(state, &draft.agent_id)?;
+    state.with_reader(|store| {
+        schedule::save(store.raw(), &draft, &target).map_err(|error| error.to_wire().to_string())
+    })
+}
+
+/// Update one schedule from a bridge body. Only fields present in the body are
+/// changed; unmodified notify/channel fields are preserved without revalidating
+/// them, so a temporarily stopped channel does not block unrelated edits.
+fn update_with_state(
+    state: &SessionState,
+    catalog: &CatalogState,
+    body: Value,
+) -> Result<schedule::ScheduleRecord, String> {
+    let id = text_field(&body, "id").unwrap_or_default();
+    if id.is_empty() {
+        return Err("id is required".to_string());
+    }
+    let existing = load_existing(state, Some(&id))?
+        .ok_or_else(|| format!("schedule {id} does not exist"))?;
+    let mut draft = draft_from_record(&existing);
+
+    if let Some(value) = text_field(&body, "name") {
+        draft.name = value;
+    }
+    if let Some(value) = text_field(&body, "cron") {
+        draft.cron = value;
+    }
+    if let Some(value) = text_field(&body, "timeZone") {
+        draft.time_zone = value;
+    }
+    if let Some(value) = body.get("utcOffsetMinutes").and_then(Value::as_i64) {
+        draft.utc_offset_minutes = value.clamp(-840, 840);
+    }
+    if let Some(value) = text_field(&body, "prompt") {
+        draft.prompt = value;
+    }
+    if let Some(value) = text_field(&body, "permission") {
+        draft.permission = value;
+    }
+    if let Some(value) = body.get("enabled").and_then(Value::as_bool) {
+        draft.enabled = value;
+    }
+    let agent_id = text_field(&body, "agentId").unwrap_or_default();
+    let agent_name = text_field(&body, "agent").unwrap_or_default();
+    if !agent_id.is_empty() || !agent_name.is_empty() {
+        draft.agent_id = resolve_agent(state, &agent_id, &agent_name)?;
+    }
+
+    let output_field = output_from_body(&body);
+    if let Some(value) = output_field.clone() {
+        draft.output_target = value;
+    }
+    let output_is_im = draft.output_target.trim().eq_ignore_ascii_case("im");
+    let output_was_im = existing.output_target.trim().eq_ignore_ascii_case("im");
+    let channel_pair = target_pair_from_body(
+        &body,
+        "channelId",
+        "channelPeerKey",
+        "channel",
+        "recipient",
+    );
+    if output_is_im {
+        if let Some(pair) = channel_pair {
+            require_pair_keys(&pair)?;
+            if pair.channel.is_empty() && pair.peer.is_empty() {
+                return Err(format!(
+                    "outputTarget=im requires {} and {}",
+                    pair.channel_param, pair.peer_param
+                ));
+            }
+            let (channel, peer) = resolve_pair(catalog, &pair)?;
+            draft.channel_id = channel;
+            draft.channel_peer_key = peer;
+        } else if !output_was_im {
+            if draft.channel_id.trim().is_empty() || draft.channel_peer_key.trim().is_empty() {
+                return Err("outputTarget=im requires channelId and channelPeerKey".to_string());
+            }
+            let (channel, peer) = resolve_channel_peer(
+                catalog,
+                draft.channel_id.trim(),
+                draft.channel_peer_key.trim(),
+                "channelId",
+                "channelPeerKey",
+            )?;
+            draft.channel_id = channel;
+            draft.channel_peer_key = peer;
+        }
+    } else if let Some(pair) = channel_pair {
+        if !pair.channel.is_empty() || !pair.peer.is_empty() {
+            return Err(format!(
+                "{} and {} must be empty unless outputTarget=im",
+                pair.channel_param, pair.peer_param
+            ));
+        }
+        draft.channel_id.clear();
+        draft.channel_peer_key.clear();
+    }
+
+    let notify_pair = target_pair_from_body(
+        &body,
+        "notifyChannelId",
+        "notifyChannelPeerKey",
+        "notifyChannel",
+        "notifyRecipient",
+    );
+    if let Some(pair) = notify_pair {
+        require_pair_keys(&pair)?;
+        if pair.channel.is_empty() && pair.peer.is_empty() {
+            draft.notify_channel_id.clear();
+            draft.notify_channel_peer_key.clear();
+        } else {
+            let (channel, peer) = resolve_pair(catalog, &pair)?;
+            draft.notify_channel_id = channel;
+            draft.notify_channel_peer_key = peer;
+        }
+    }
+
+    let target = resolve_target(state, &draft.agent_id)?;
+    state.with_reader(|store| {
+        schedule::save(store.raw(), &draft, &target).map_err(|error| error.to_wire().to_string())
+    })
+}
+
+/// Validate a full draft coming from the UI. Unchanged existing notify/channel
+/// pairs are kept as-is so a stopped channel does not block editing other
+/// fields; newly supplied or changed targets go through the shared resolver.
+fn validate_draft_targets(
+    catalog: &CatalogState,
+    draft: &mut ScheduleDraft,
+    existing: Option<&schedule::ScheduleRecord>,
+) -> Result<(), String> {
+    let output_is_im = draft.output_target.trim().eq_ignore_ascii_case("im");
+    if output_is_im {
+        let channel = draft.channel_id.trim().to_string();
+        let peer = draft.channel_peer_key.trim().to_string();
+        if channel.is_empty() && peer.is_empty() {
+            return Err("outputTarget=im requires channelId and channelPeerKey".to_string());
+        }
+        if channel.is_empty() {
+            return Err("channelId is required".to_string());
+        }
+        if peer.is_empty() {
+            return Err("channelPeerKey is required".to_string());
+        }
+        let unchanged = existing.is_some_and(|row| {
+            row.output_target.trim().eq_ignore_ascii_case("im")
+                && row.channel_id.trim() == channel
+                && row.channel_peer_key.trim() == peer
+        });
+        if unchanged {
+            draft.channel_id = channel;
+            draft.channel_peer_key = peer;
+        } else {
+            let (resolved_channel, resolved_peer) =
+                resolve_channel_peer(catalog, &channel, &peer, "channelId", "channelPeerKey")?;
+            draft.channel_id = resolved_channel;
+            draft.channel_peer_key = resolved_peer;
+        }
+    } else if !draft.channel_id.trim().is_empty() || !draft.channel_peer_key.trim().is_empty() {
+        return Err("channelId and channelPeerKey must be empty unless outputTarget=im".to_string());
+    } else {
+        draft.channel_id.clear();
+        draft.channel_peer_key.clear();
+    }
+
+    let notify_channel = draft.notify_channel_id.trim().to_string();
+    let notify_peer = draft.notify_channel_peer_key.trim().to_string();
+    if notify_channel.is_empty() && notify_peer.is_empty() {
+        draft.notify_channel_id.clear();
+        draft.notify_channel_peer_key.clear();
+    } else if notify_channel.is_empty() {
+        return Err("notifyChannelId is required".to_string());
+    } else if notify_peer.is_empty() {
+        return Err("notifyChannelPeerKey is required".to_string());
+    } else {
+        let unchanged = existing.is_some_and(|row| {
+            row.notify_channel_id.trim() == notify_channel
+                && row.notify_channel_peer_key.trim() == notify_peer
+        });
+        if unchanged {
+            draft.notify_channel_id = notify_channel;
+            draft.notify_channel_peer_key = notify_peer;
+        } else {
+            let (resolved_channel, resolved_peer) = resolve_channel_peer(
+                catalog,
+                &notify_channel,
+                &notify_peer,
+                "notifyChannelId",
+                "notifyChannelPeerKey",
+            )?;
+            draft.notify_channel_id = resolved_channel;
+            draft.notify_channel_peer_key = resolved_peer;
+        }
+    }
+    Ok(())
+}
+
+fn load_existing(
+    state: &SessionState,
+    id: Option<&str>,
+) -> Result<Option<schedule::ScheduleRecord>, String> {
+    let Some(id) = id.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    state.with_reader(|store| {
+        schedule::list(store.raw())
+            .map_err(|error| error.to_wire().to_string())
+            .map(|rows| rows.into_iter().find(|row| row.id == id))
+    })
+}
+
+fn draft_from_record(record: &schedule::ScheduleRecord) -> ScheduleDraft {
+    ScheduleDraft {
+        id: Some(record.id.clone()),
+        name: record.name.clone(),
+        cron: record.cron.clone(),
+        time_zone: record.time_zone.clone(),
+        utc_offset_minutes: record.utc_offset_minutes,
+        agent_id: record.agent_id.clone(),
+        prompt: record.prompt.clone(),
+        permission: record.permission.clone(),
+        output_target: record.output_target.clone(),
+        channel_id: record.channel_id.clone(),
+        channel_peer_key: record.channel_peer_key.clone(),
+        notify_channel_id: record.notify_channel_id.clone(),
+        notify_channel_peer_key: record.notify_channel_peer_key.clone(),
+        enabled: record.enabled,
     }
 }
 
-/// Resolve the `channel`/`recipient` selectors of a bridge schedule create to
-/// the stored channel id and peer key, reusing the push command's rules.
-fn resolve_im_target(
-    app: &AppHandle,
-    channel_selector: &str,
-    recipient_selector: &str,
+/// A trimmed string field from a bridge body, or `None` when the key is absent.
+fn text_field(body: &Value, key: &str) -> Option<String> {
+    body.get(key)
+        .map(|value| value.as_str().unwrap_or_default().trim().to_string())
+}
+
+/// `outputTarget` wins when present; `output` remains the compatible alias.
+fn output_from_body(body: &Value) -> Option<String> {
+    if let Some(value) = text_field(body, "outputTarget") {
+        Some(value)
+    } else {
+        text_field(body, "output")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TargetPair {
+    channel: String,
+    peer: String,
+    channel_present: bool,
+    peer_present: bool,
+    channel_param: &'static str,
+    peer_param: &'static str,
+}
+
+/// Extract a channel/peer pair from direct fields when any direct key is
+/// present, otherwise from the compatible selector aliases.
+fn target_pair_from_body(
+    body: &Value,
+    direct_channel: &'static str,
+    direct_peer: &'static str,
+    selector_channel: &'static str,
+    selector_peer: &'static str,
+) -> Option<TargetPair> {
+    let direct_present = body.get(direct_channel).is_some() || body.get(direct_peer).is_some();
+    if direct_present {
+        return Some(TargetPair {
+            channel: text_field(body, direct_channel).unwrap_or_default(),
+            peer: text_field(body, direct_peer).unwrap_or_default(),
+            channel_present: body.get(direct_channel).is_some(),
+            peer_present: body.get(direct_peer).is_some(),
+            channel_param: direct_channel,
+            peer_param: direct_peer,
+        });
+    }
+    let selector_present =
+        body.get(selector_channel).is_some() || body.get(selector_peer).is_some();
+    if selector_present {
+        return Some(TargetPair {
+            channel: text_field(body, selector_channel).unwrap_or_default(),
+            peer: text_field(body, selector_peer).unwrap_or_default(),
+            channel_present: body.get(selector_channel).is_some(),
+            peer_present: body.get(selector_peer).is_some(),
+            channel_param: selector_channel,
+            peer_param: selector_peer,
+        });
+    }
+    None
+}
+
+fn require_pair_keys(pair: &TargetPair) -> Result<(), String> {
+    if !pair.channel_present {
+        return Err(format!("{} is required", pair.channel_param));
+    }
+    if !pair.peer_present {
+        return Err(format!("{} is required", pair.peer_param));
+    }
+    Ok(())
+}
+
+fn resolve_pair(
+    catalog: &CatalogState,
+    pair: &TargetPair,
 ) -> Result<(String, String), String> {
-    let catalog = app
-        .try_state::<CatalogState>()
-        .ok_or_else(|| "catalog is not ready".to_string())?;
+    require_pair_keys(pair)?;
+    if pair.channel.is_empty() {
+        return Err(format!("{} is required", pair.channel_param));
+    }
+    if pair.peer.is_empty() {
+        return Err(format!("{} is required", pair.peer_param));
+    }
+    resolve_channel_peer(
+        catalog,
+        &pair.channel,
+        &pair.peer,
+        pair.channel_param,
+        pair.peer_param,
+    )
+}
+
+/// Resolve a channel/peer pair through the same rules as `channel/send`.
+fn resolve_channel_peer(
+    catalog: &CatalogState,
+    channel_selector: &str,
+    peer_selector: &str,
+    channel_param: &str,
+    peer_param: &str,
+) -> Result<(String, String), String> {
     let channels = catalog.with_service(|service| {
         service.store().channels().map_err(|error| error.to_wire())
     })?;
-    let channel = resolve_channel(&channels, channel_selector)?;
+    let channel = resolve_channel(&channels, channel_selector)
+        .map_err(|error| format!("{channel_param}: {error}"))?;
     let peers = catalog.with_service(|service| {
         let store = service.store();
         peers::sync_allowlisted_peers(store, &channel)?;
@@ -524,8 +843,49 @@ fn resolve_im_target(
             .channel_peers(&channel.id)
             .map_err(|error| error.to_wire())
     })?;
-    let peer = resolve_peer(&peers, recipient_selector)?;
+    let peer = resolve_peer(&peers, peer_selector)
+        .map_err(|error| format!("{peer_param}: {error}"))?;
     Ok((channel.id, peer.peer_key))
+}
+
+/// Build the draft of `POST /schedule` from the parsed body and any IM target
+/// the caller resolved.
+fn bridge_draft(
+    body: &Value,
+    agent_id: String,
+    output_target: String,
+    channel_id: String,
+    channel_peer_key: String,
+    notify_channel_id: String,
+    notify_channel_peer_key: String,
+) -> ScheduleDraft {
+    ScheduleDraft {
+        id: None,
+        name: text_field(body, "name").unwrap_or_default(),
+        cron: text_field(body, "cron").unwrap_or_default(),
+        time_zone: text_field(body, "timeZone").unwrap_or_default(),
+        utc_offset_minutes: body
+            .get("utcOffsetMinutes")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .clamp(-840, 840),
+        agent_id,
+        prompt: text_field(body, "prompt").unwrap_or_default(),
+        permission: {
+            let value = text_field(body, "permission").unwrap_or_default();
+            if value.is_empty() {
+                "medium".to_string()
+            } else {
+                value
+            }
+        },
+        output_target,
+        channel_id,
+        channel_peer_key,
+        notify_channel_id,
+        notify_channel_peer_key,
+        enabled: body.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+    }
 }
 
 /// Body of `GET /schedule`: the rows, so an agent can check before adding one.
@@ -939,6 +1299,7 @@ mod tests {
         let draft = bridge_draft(
             &body,
             "agent-1".to_string(),
+            "im".to_string(),
             "ch_1".to_string(),
             "staff-1".to_string(),
             "ch_2".to_string(),
@@ -956,6 +1317,7 @@ mod tests {
         let plain = bridge_draft(
             &json!({"name": "每日", "cron": "0 9 * * *", "prompt": "汇总", "output": "library"}),
             "agent-1".to_string(),
+            "library".to_string(),
             String::new(),
             String::new(),
             String::new(),
@@ -967,4 +1329,513 @@ mod tests {
         assert!(plain.notify_channel_id.is_empty());
         assert!(plain.notify_channel_peer_key.is_empty());
     }
+    fn temp_env(prefix: &str) -> (SessionState, CatalogState, std::path::PathBuf) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "anvil-schedules-{prefix}-{}-{nanos}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let catalog_db = root.join("catalog.sqlite");
+        let mut store = anvil_catalog::Store::open(&catalog_db).unwrap();
+        let model = anvil_catalog::model::ModelRecord {
+            runtime_id: "pi".into(),
+            model_id: "model-1".into(),
+            display_name: "model-1".into(),
+            origin: "discovered".into(),
+            protocol: Some("openai".into()),
+            endpoint: None,
+            verified: false,
+            verified_at: None,
+            is_default: false,
+            enabled: true,
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            has_credential: false,
+            context_window: None,
+            max_tokens: None,
+            thinking_levels: Vec::new(),
+        };
+        store
+            .replace_models("pi", &[model], "2026-01-01T00:00:00Z")
+            .unwrap();
+        let mut agent = anvil_catalog::model::AgentDraft::default();
+        agent.id = Some("agent-1".into());
+        agent.name = "文档助手".into();
+        agent.slug = "agent-1".into();
+        agent.runtime_id = "pi".into();
+        agent.model_id = "model-1".into();
+        agent.permission = "medium".into();
+        agent.enabled = true;
+        store
+            .save_agent(&agent, "2026-01-01T00:00:00Z")
+            .unwrap();
+        let state = SessionState::new(
+            root.join("sessions.sqlite"),
+            root.join("state"),
+            catalog_db.clone(),
+        );
+        let catalog = CatalogState::new(catalog_db, root.join("home"));
+        (state, catalog, root)
+    }
+
+    fn test_channel(
+        id: &str,
+        name: &str,
+        enabled: bool,
+        status: &str,
+        kind: &str,
+    ) -> anvil_catalog::channel::ChannelRecord {
+        let mut config = serde_json::Map::new();
+        config.insert("appKey".into(), json!("ding-app-key"));
+        config.insert("appSecret".into(), json!("top-secret-value"));
+        config.insert("robotCode".into(), json!("robot-code"));
+        config.insert("allowedStaffIds".into(), json!("staff-1"));
+        config.insert("allowedGroupIds".into(), json!(""));
+        config.insert("permission".into(), json!("readonly"));
+        anvil_catalog::channel::ChannelRecord {
+            id: id.into(),
+            kind: kind.into(),
+            name: name.into(),
+            agent_id: "agent-1".into(),
+            config,
+            enabled,
+            status: status.into(),
+            last_error: None,
+            last_connected_at: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    fn save_channel(catalog: &CatalogState, row: &anvil_catalog::channel::ChannelRecord) {
+        catalog
+            .with_service(|service| {
+                service
+                    .store()
+                    .save_channel(row)
+                    .map_err(|error| error.to_wire())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn shared_channel_validation_rejects_missing_disabled_stopped_kind_and_peer() {
+        let (_state, catalog, root) = temp_env("validate");
+        save_channel(
+            &catalog,
+            &test_channel("ch_1", "值班渠道", true, "running", "DINGTALK_BOT"),
+        );
+        save_channel(
+            &catalog,
+            &test_channel("ch_2", "停用渠道", false, "stopped", "DINGTALK_BOT"),
+        );
+        save_channel(
+            &catalog,
+            &test_channel("ch_3", "未启动渠道", true, "stopped", "DINGTALK_BOT"),
+        );
+        save_channel(
+            &catalog,
+            &test_channel("ch_4", "未知渠道", true, "running", "OTHER_KIND"),
+        );
+
+        let missing = resolve_channel_peer(
+            &catalog,
+            "不存在",
+            "staff-1",
+            "notifyChannelId",
+            "notifyChannelPeerKey",
+        )
+        .unwrap_err();
+        assert!(missing.contains("notifyChannelId"), "{missing}");
+        assert!(missing.contains("找不到渠道"), "{missing}");
+
+        let disabled = resolve_channel_peer(
+            &catalog,
+            "停用渠道",
+            "staff-1",
+            "notifyChannelId",
+            "notifyChannelPeerKey",
+        )
+        .unwrap_err();
+        assert!(disabled.contains("notifyChannelId"), "{disabled}");
+        assert!(disabled.contains("停用"), "{disabled}");
+
+        let stopped = resolve_channel_peer(
+            &catalog,
+            "未启动渠道",
+            "staff-1",
+            "notifyChannelId",
+            "notifyChannelPeerKey",
+        )
+        .unwrap_err();
+        assert!(stopped.contains("notifyChannelId"), "{stopped}");
+        assert!(stopped.contains("未运行"), "{stopped}");
+        assert!(stopped.contains("stopped"), "{stopped}");
+
+        let kind = resolve_channel_peer(
+            &catalog,
+            "未知渠道",
+            "staff-1",
+            "notifyChannelId",
+            "notifyChannelPeerKey",
+        )
+        .unwrap_err();
+        assert!(kind.contains("notifyChannelId"), "{kind}");
+        assert!(kind.contains("暂不支持"), "{kind}");
+
+        let peer = resolve_channel_peer(
+            &catalog,
+            "值班渠道",
+            "nobody",
+            "notifyChannelId",
+            "notifyChannelPeerKey",
+        )
+        .unwrap_err();
+        assert!(peer.contains("notifyChannelPeerKey"), "{peer}");
+        assert!(peer.contains("没有这个会话"), "{peer}");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn create_with_notify_round_trips_through_list_and_rejects_bad_peer() {
+        let (state, catalog, root) = temp_env("create");
+        save_channel(
+            &catalog,
+            &test_channel("ch_1", "值班渠道", true, "running", "DINGTALK_BOT"),
+        );
+        let body = json!({
+            "name": "钉钉汇报",
+            "cron": "0 9 * * *",
+            "prompt": "汇总今天",
+            "agentId": "agent-1",
+            "outputTarget": "im",
+            "channelId": "ch_1",
+            "channelPeerKey": "staff-1",
+            "notifyChannelId": "ch_1",
+            "notifyChannelPeerKey": "staff-1",
+            "permission": "high",
+            "utcOffsetMinutes": 480,
+            "timeZone": "Asia/Shanghai"
+        });
+        let created = create_with_state(&state, &catalog, body).expect("create");
+        assert_eq!(created.output_target, "im");
+        assert_eq!(created.channel_id, "ch_1");
+        assert_eq!(created.channel_peer_key, "staff-1");
+        assert_eq!(created.notify_channel_id, "ch_1");
+        assert_eq!(created.notify_channel_peer_key, "staff-1");
+        assert_eq!(created.permission, "high");
+        assert_eq!(created.utc_offset_minutes, 480);
+        assert_eq!(created.time_zone, "Asia/Shanghai");
+
+        let rows = state
+            .with_reader(|store| {
+                schedule::list(store.raw()).map_err(|error| error.to_wire().to_string())
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, created.id);
+        assert_eq!(rows[0].output_target, "im");
+        assert_eq!(rows[0].channel_id, "ch_1");
+        assert_eq!(rows[0].channel_peer_key, "staff-1");
+        assert_eq!(rows[0].notify_channel_id, "ch_1");
+        assert_eq!(rows[0].notify_channel_peer_key, "staff-1");
+
+        let bad = json!({
+            "name": "坏通知",
+            "cron": "0 9 * * *",
+            "prompt": "汇总",
+            "agentId": "agent-1",
+            "notifyChannelId": "ch_1",
+            "notifyChannelPeerKey": "nobody"
+        });
+        let error = create_with_state(&state, &catalog, bad).unwrap_err();
+        assert!(error.contains("notifyChannelPeerKey"), "{error}");
+        assert!(error.contains("没有这个会话"), "{error}");
+        let rows = state
+            .with_reader(|store| {
+                schedule::list(store.raw()).map_err(|error| error.to_wire().to_string())
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 1, "rejected create must not persist");
+
+        let bad_output = json!({
+            "name": "非 IM 带渠道",
+            "cron": "0 9 * * *",
+            "prompt": "汇总",
+            "agentId": "agent-1",
+            "outputTarget": "library",
+            "channelId": "ch_1",
+            "channelPeerKey": "staff-1"
+        });
+        let error = create_with_state(&state, &catalog, bad_output).unwrap_err();
+        assert!(error.contains("channelId"), "{error}");
+
+        let alias = json!({
+            "name": "别名通知",
+            "cron": "0 9 * * *",
+            "prompt": "汇总",
+            "agentId": "agent-1",
+            "notifyChannel": "值班渠道",
+            "notifyRecipient": "staff-1"
+        });
+        let aliased = create_with_state(&state, &catalog, alias).expect("alias create");
+        assert_eq!(aliased.notify_channel_id, "ch_1");
+        assert_eq!(aliased.notify_channel_peer_key, "staff-1");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn partial_update_preserves_fields_and_updates_or_clears_notify() {
+        let (state, catalog, root) = temp_env("update");
+        save_channel(
+            &catalog,
+            &test_channel("ch_1", "值班渠道", true, "running", "DINGTALK_BOT"),
+        );
+        let created = create_with_state(
+            &state,
+            &catalog,
+            json!({
+                "name": "原任务",
+                "cron": "0 9 * * *",
+                "prompt": "原提示",
+                "agentId": "agent-1",
+                "outputTarget": "library",
+                "permission": "medium",
+                "utcOffsetMinutes": 480,
+                "timeZone": "Asia/Shanghai"
+            }),
+        )
+        .unwrap();
+        let updated = update_with_state(
+            &state,
+            &catalog,
+            json!({
+                "id": created.id,
+                "notifyChannelId": "ch_1",
+                "notifyChannelPeerKey": "staff-1"
+            }),
+        )
+        .unwrap();
+        assert_eq!(updated.name, "原任务");
+        assert_eq!(updated.cron, "0 9 * * *");
+        assert_eq!(updated.prompt, "原提示");
+        assert_eq!(updated.agent_id, "agent-1");
+        assert_eq!(updated.output_target, "library");
+        assert_eq!(updated.notify_channel_id, "ch_1");
+        assert_eq!(updated.notify_channel_peer_key, "staff-1");
+
+        let renamed = update_with_state(
+            &state,
+            &catalog,
+            json!({
+                "id": created.id,
+                "name": "新名字",
+                "cron": "30 8 * * 1-5"
+            }),
+        )
+        .unwrap();
+        assert_eq!(renamed.name, "新名字");
+        assert_eq!(renamed.cron, "30 8 * * 1-5");
+        assert_eq!(renamed.notify_channel_id, "ch_1");
+        assert_eq!(renamed.notify_channel_peer_key, "staff-1");
+
+        let im = update_with_state(
+            &state,
+            &catalog,
+            json!({
+                "id": created.id,
+                "outputTarget": "im",
+                "channelId": "值班渠道",
+                "channelPeerKey": "staff-1"
+            }),
+        )
+        .unwrap();
+        assert_eq!(im.output_target, "im");
+        assert_eq!(im.channel_id, "ch_1");
+        assert_eq!(im.channel_peer_key, "staff-1");
+        assert_eq!(im.notify_channel_id, "ch_1");
+
+        let error = update_with_state(
+            &state,
+            &catalog,
+            json!({
+                "id": created.id,
+                "outputTarget": "library",
+                "channelId": "ch_1",
+                "channelPeerKey": "staff-1"
+            }),
+        )
+        .unwrap_err();
+        assert!(error.contains("channelId"), "{error}");
+
+        let cleared_channel = update_with_state(
+            &state,
+            &catalog,
+            json!({
+                "id": created.id,
+                "outputTarget": "library",
+                "channelId": "",
+                "channelPeerKey": ""
+            }),
+        )
+        .unwrap();
+        assert_eq!(cleared_channel.output_target, "library");
+        assert!(cleared_channel.channel_id.is_empty());
+        assert!(cleared_channel.channel_peer_key.is_empty());
+
+        let mut disabled = test_channel("ch_1", "值班渠道", false, "stopped", "DINGTALK_BOT");
+        disabled.updated_at = "2026-01-02T00:00:00Z".into();
+        save_channel(&catalog, &disabled);
+        let still = update_with_state(
+            &state,
+            &catalog,
+            json!({
+                "id": created.id,
+                "prompt": "改提示"
+            }),
+        )
+        .unwrap();
+        assert_eq!(still.prompt, "改提示");
+        assert_eq!(still.notify_channel_id, "ch_1");
+        assert_eq!(still.notify_channel_peer_key, "staff-1");
+
+        let error = update_with_state(
+            &state,
+            &catalog,
+            json!({
+                "id": created.id,
+                "notifyChannelId": "ch_1",
+                "notifyChannelPeerKey": "staff-1"
+            }),
+        )
+        .unwrap_err();
+        assert!(error.contains("notifyChannelId"), "{error}");
+        assert!(error.contains("停用"), "{error}");
+
+        let cleared = update_with_state(
+            &state,
+            &catalog,
+            json!({
+                "id": created.id,
+                "notifyChannelId": "",
+                "notifyChannelPeerKey": ""
+            }),
+        )
+        .unwrap();
+        assert!(cleared.notify_channel_id.is_empty());
+        assert!(cleared.notify_channel_peer_key.is_empty());
+
+        let missing_id = update_with_state(&state, &catalog, json!({"name": "x"})).unwrap_err();
+        assert!(missing_id.contains("id"), "{missing_id}");
+        let unknown = update_with_state(
+            &state,
+            &catalog,
+            json!({"id": "sch-missing", "name": "x"}),
+        )
+        .unwrap_err();
+        assert!(unknown.contains("sch-missing"), "{unknown}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ui_draft_validation_rejects_half_states_and_allows_empty_clears() {
+        let (_state, catalog, root) = temp_env("draft");
+        save_channel(
+            &catalog,
+            &test_channel("ch_1", "值班渠道", true, "running", "DINGTALK_BOT"),
+        );
+
+        let draft = ScheduleDraft {
+            name: "任务".into(),
+            cron: "0 9 * * *".into(),
+            agent_id: "agent-1".into(),
+            prompt: "提示".into(),
+            output_target: "library".into(),
+            ..ScheduleDraft::default()
+        };
+        let mut empty = draft.clone();
+        validate_draft_targets(&catalog, &mut empty, None).expect("empty targets pass");
+
+        let mut half_notify = draft.clone();
+        half_notify.notify_channel_id = "ch_1".into();
+        let error = validate_draft_targets(&catalog, &mut half_notify, None).unwrap_err();
+        assert!(error.contains("notifyChannelPeerKey"), "{error}");
+
+        let mut bad_peer = draft.clone();
+        bad_peer.notify_channel_id = "ch_1".into();
+        bad_peer.notify_channel_peer_key = "nobody".into();
+        let error = validate_draft_targets(&catalog, &mut bad_peer, None).unwrap_err();
+        assert!(error.contains("notifyChannelPeerKey"), "{error}");
+        assert!(error.contains("没有这个会话"), "{error}");
+
+        let mut channel_without_im = draft.clone();
+        channel_without_im.channel_id = "ch_1".into();
+        channel_without_im.channel_peer_key = "staff-1".into();
+        let error = validate_draft_targets(&catalog, &mut channel_without_im, None).unwrap_err();
+        assert!(error.contains("channelId"), "{error}");
+
+        let mut im_missing = draft.clone();
+        im_missing.output_target = "im".into();
+        let error = validate_draft_targets(&catalog, &mut im_missing, None).unwrap_err();
+        assert!(error.contains("channelId"), "{error}");
+
+        let mut valid = draft.clone();
+        valid.output_target = "im".into();
+        valid.channel_id = "值班渠道".into();
+        valid.channel_peer_key = "staff-1".into();
+        valid.notify_channel_id = "值班渠道".into();
+        valid.notify_channel_peer_key = "staff-1".into();
+        validate_draft_targets(&catalog, &mut valid, None).expect("valid targets pass");
+        assert_eq!(valid.channel_id, "ch_1");
+        assert_eq!(valid.channel_peer_key, "staff-1");
+        assert_eq!(valid.notify_channel_id, "ch_1");
+        assert_eq!(valid.notify_channel_peer_key, "staff-1");
+
+        let mut stopped = test_channel("ch_1", "值班渠道", false, "stopped", "DINGTALK_BOT");
+        stopped.updated_at = "2026-01-02T00:00:00Z".into();
+        save_channel(&catalog, &stopped);
+        let existing = schedule::ScheduleRecord {
+            id: "sch-1".into(),
+            name: "任务".into(),
+            cron: "0 9 * * *".into(),
+            time_zone: String::new(),
+            utc_offset_minutes: 0,
+            agent_id: "agent-1".into(),
+            agent_name: "文档助手".into(),
+            runtime_id: "pi".into(),
+            model: "model-1".into(),
+            prompt: "提示".into(),
+            permission: "medium".into(),
+            output_target: "library".into(),
+            channel_id: String::new(),
+            channel_peer_key: String::new(),
+            notify_channel_id: "ch_1".into(),
+            notify_channel_peer_key: "staff-1".into(),
+            enabled: true,
+            last_run_at: String::new(),
+            last_status: String::new(),
+            last_duration_ms: 0,
+            next_run_at: String::new(),
+            consecutive_failures: 0,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        };
+        let mut unchanged = draft.clone();
+        unchanged.id = Some("sch-1".into());
+        unchanged.notify_channel_id = "ch_1".into();
+        unchanged.notify_channel_peer_key = "staff-1".into();
+        validate_draft_targets(&catalog, &mut unchanged, Some(&existing))
+            .expect("unchanged old pair kept");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
 }

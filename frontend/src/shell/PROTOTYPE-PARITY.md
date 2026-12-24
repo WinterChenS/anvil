@@ -389,7 +389,11 @@ entry; they must not be reintroduced outside isolated sample fixtures.
 - An agent can create one from a sentence: every session is told about
   `node ~/.anvil/bin/anvil-schedule.mjs create '{...}'`, which posts to the same
   loopback bridge and the same validation. `list` / `pause` / `resume` /
-  `remove` are available too, so the model can check before adding.
+  `remove` are available too, so the model can check before adding. Create and
+  `update` accept `notifyChannelId` / `notifyChannelPeerKey` (and
+  `outputTarget` / `channelId` / `channelPeerKey`) through the same channel/peer
+  validation as `channel/send`, so an agent can add a DingTalk push target to a
+  new or existing schedule.
 - Sample entry (`/?sample=schedules`) keeps the six prototype tasks, their run
   history and the paused/partial badges.
 

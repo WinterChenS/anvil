@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use anvil_catalog::channel::{ChannelPeerRecord, ChannelRecord, KIND_DINGTALK_BOT};
+use anvil_catalog::channel::{
+    ChannelPeerRecord, ChannelRecord, KIND_DINGTALK_BOT, STATUS_RUNNING,
+};
 use serde_json::{Value, json};
 use tauri::{AppHandle, Manager};
 
@@ -36,7 +38,8 @@ fn matches_channel(row: &ChannelRecord, needle: &str) -> bool {
 }
 
 /// Resolve a channel selector (id or name, trimmed, case-insensitive) among
-/// enabled channels. Ambiguous, missing and disabled channels are errors.
+/// enabled, running channels of a supported kind. Ambiguous, missing, disabled,
+/// stopped and unsupported channels are errors.
 pub fn resolve_channel(
     channels: &[ChannelRecord],
     selector: &str,
@@ -45,18 +48,31 @@ pub fn resolve_channel(
     if needle.is_empty() {
         return Err("请指定渠道".to_string());
     }
-    let enabled: Vec<&ChannelRecord> = channels
+    let matching: Vec<&ChannelRecord> = channels
         .iter()
-        .filter(|row| row.enabled && matches_channel(row, needle))
+        .filter(|row| matches_channel(row, needle))
+        .collect();
+    let enabled: Vec<&ChannelRecord> = matching
+        .iter()
+        .copied()
+        .filter(|row| row.enabled)
         .collect();
     match enabled.len() {
-        1 => Ok(enabled[0].clone()),
+        1 => {
+            let channel = enabled[0].clone();
+            if !channel.status.trim().eq_ignore_ascii_case(STATUS_RUNNING) {
+                let status = channel.status.trim();
+                let status = if status.is_empty() { "未知" } else { status };
+                return Err(format!("渠道未运行：{status}（{needle}）"));
+            }
+            if !channel.kind.eq_ignore_ascii_case(KIND_DINGTALK_BOT) {
+                return Err(format!("暂不支持该渠道类型：{}", channel.kind));
+            }
+            Ok(channel)
+        }
         count if count > 1 => Err(format!("渠道不唯一：{needle}")),
         _ => {
-            if channels
-                .iter()
-                .any(|row| !row.enabled && matches_channel(row, needle))
-            {
+            if matching.iter().any(|row| !row.enabled) {
                 Err(format!("渠道已停用：{needle}"))
             } else {
                 Err(format!("找不到渠道：{needle}"))
@@ -299,9 +315,6 @@ pub fn push_text(
         service.store().channels().map_err(|error| error.to_wire())
     })?;
     let channel = resolve_channel(&channels, channel_selector)?;
-    if !channel.kind.eq_ignore_ascii_case(KIND_DINGTALK_BOT) {
-        return Err(format!("暂不支持该渠道类型：{}", channel.kind));
-    }
     let peer_rows = catalog.with_service(|service| {
         let store = service.store();
         peers::sync_allowlisted_peers(store, &channel)?;
@@ -460,6 +473,21 @@ mod tests {
         assert!(!disabled_error.contains("top-secret-value"));
         let missing_error = resolve_channel(&rows, "不存在").unwrap_err();
         assert!(missing_error.contains("找不到"), "{missing_error}");
+
+        // Enabled but not running is refused with the status in the message.
+        let stopped = channel("ch_4", "未启动渠道", true, STATUS_STOPPED);
+        let stopped_error = resolve_channel(&[stopped.clone()], "未启动渠道").unwrap_err();
+        assert!(stopped_error.contains("未运行"), "{stopped_error}");
+        assert!(stopped_error.contains(STATUS_STOPPED), "{stopped_error}");
+
+        // Unsupported channel kinds are refused by the shared resolver.
+        let mut unsupported = active.clone();
+        unsupported.id = "ch_5".into();
+        unsupported.name = "未知渠道".into();
+        unsupported.kind = "OTHER_KIND".into();
+        let kind_error = resolve_channel(&[unsupported], "未知渠道").unwrap_err();
+        assert!(kind_error.contains("暂不支持"), "{kind_error}");
+        assert!(kind_error.contains("OTHER_KIND"), "{kind_error}");
 
         let mut duplicate = active.clone();
         duplicate.id = "ch_3".into();
