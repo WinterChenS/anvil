@@ -257,20 +257,65 @@ jobs:
       # The one thing a user never sees is the manifest, so a manifest that
       # silently lacks a platform would surface as "updates do not work on my
       # machine" weeks later. Refuse to publish that.
-      - name: Check the updater manifest covers every platform
+      #
+      # tauri-action writes api.github.com/repos/.../releases/assets/<id> into
+      # latest.json. That endpoint is limited to 60 unauthenticated requests per
+      # hour per IP, so users get `403 Forbidden` from the in-app updater. Rewrite
+      # every platform URL to the public browser download URL for the same asset
+      # (github.com/<owner>/<repo>/releases/download/<tag>/<asset>), which
+      # redirects to the release CDN and does not consume the API quota.
+      - name: Check and fix the updater manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --pattern latest.json --output latest.json --clobber
+          gh api "repos/${REPO}/releases/tags/${TAG}" > release.json
+          bash scripts/fix-updater-manifest.sh latest.json release.json "$TAG" "$REPO" fixed-manifest/latest.json
+          cat fixed-manifest/latest.json
+          jq empty fixed-manifest/latest.json
+          for key in windows-x86_64 linux-x86_64 darwin-aarch64 darwin-x86_64; do
+            if ! jq -e --arg k "$key" '.platforms | has($k)' fixed-manifest/latest.json > /dev/null; then
+              echo "::error::latest.json is missing $key; in-app updates would skip that platform"
+              exit 1
+            fi
+          done
+          if jq -e --arg tag "$TAG" '
+            .platforms | to_entries | any(
+              (.value.url | startswith("https://github.com/") | not) or
+              (.value.url | contains("/releases/download/\($tag)/") | not) or
+              (.value.url | contains("api.github.com"))
+            )' fixed-manifest/latest.json > /dev/null; then
+            echo "::error::latest.json still has a non-stable or API asset URL"
+            exit 1
+          fi
+          if jq -e --slurpfile rel release.json '
+            ($rel[0].assets | map(.name)) as $names |
+            ($rel[0].assets | map(.browser_download_url)) as $browser_urls |
+            .platforms | to_entries | any(
+              .value.url as $url |
+              (($browser_urls | index($url)) == null) and
+              (($url | sub("^https://github\\.com/[^/]+/[^/]+/releases/download/[^/]+/"; "")) as $asset |
+                ($names | index($asset)) == null)
+            )' fixed-manifest/latest.json > /dev/null; then
+            echo "::error::latest.json references an asset that is not in release $TAG"
+            exit 1
+          fi
+
+      # Replace the manifest the action uploaded before the draft becomes
+      # visible. Upload from a directory so the asset name stays latest.json.
+      - name: Replace latest.json with stable download URLs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          gh release download "$TAG" --pattern latest.json --output latest.json --clobber
-          cat latest.json
-          for key in windows-x86_64 linux-x86_64 darwin-aarch64 darwin-x86_64; do
-            if ! jq -e --arg k "$key" '.platforms | has($k)' latest.json > /dev/null; then
-              echo "::error::latest.json is missing $key; in-app updates would skip that platform"
-              exit 1
-            fi
-          done
+          if jq -e '.assets | map(.name) | index("latest.json") != null' release.json > /dev/null; then
+            gh release delete-asset "$TAG" latest.json --yes
+          fi
+          gh release upload "$TAG" fixed-manifest/latest.json --clobber
 
       - name: Publish the draft
         env:
