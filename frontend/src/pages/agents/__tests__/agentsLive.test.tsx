@@ -181,6 +181,25 @@ describe('agents live page — prototype parity and real persona', () => {
     expect(tabs).toEqual(['基础配置', '指令与工具', '子 Bot 0', '权限边界', '运行记录'])
   })
 
+  it('offers the five animal avatars with their localized names', async () => {
+    renderPage()
+    await screen.findByTestId('agents-live-list')
+    await userEvent.click(screen.getByTestId('agents-live-row-default'))
+    const picker = within(screen.getByTestId('agent-field-avatar'))
+    const options = picker.getAllByRole('button')
+    expect(options).toHaveLength(5)
+    expect(options.map((button) => button.getAttribute('aria-label'))).toEqual(['蝙蝠', '鳄鱼', '兔子', '小熊猫', '鲸鱼'])
+    expect(options.map((button) => button.querySelector('img')?.getAttribute('src'))).toEqual([
+      '/avatars/bot-1.png',
+      '/avatars/bot-2.png',
+      '/avatars/bot-3.png',
+      '/avatars/bot-4.png',
+      '/avatars/bot-5.png',
+    ])
+    await userEvent.click(options[3])
+    expect(options[3]).toHaveAttribute('aria-pressed', 'true')
+  })
+
   it('does not show a selected sub agent as its own child or let it edit the parent policy', async () => {
     const sub = agent('agent-sub', '侦察员', {
       groupKind: 'sub',

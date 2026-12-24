@@ -490,7 +490,7 @@ pub struct AgentRecord {
     pub id: String,
     pub name: String,
     /// Built-in avatar id shown beside this agent's name: `anvil` for the
-    /// product, `bot-1`…`bot-6` for the bundled bot portraits. Empty falls back
+    /// product, `bot-1`…`bot-5` for the bundled animal portraits. Empty falls back
     /// to the first letter of the name for old rows.
     #[serde(default)]
     pub avatar: String,

@@ -214,6 +214,6 @@ describe('who answers the turn', () => {
     installHost({ agentId: 'default', defaultName: 'bot', defaultAvatar: 'bot-2' })
     await mountAndAnswer()
     expect(screen.getByTestId('chat-speaker-name')).toHaveTextContent('bot')
-    expect(screen.getByTestId('chat-speaker-avatar')).toHaveAttribute('src', '/avatars/bot-2.svg')
+    expect(screen.getByTestId('chat-speaker-avatar')).toHaveAttribute('src', '/avatars/bot-2.png')
   })
 })

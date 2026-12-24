@@ -566,9 +566,9 @@ button.chat-badge:hover {
 .chat-agent-badge {
   display: grid;
   place-items: center;
-  /* A portrait needs room to be a face: at 22px the six bot avatars all read
-     as coloured noise, which is why the header grew. The letter fallback keeps
-     the same optical size because its font scales with the tile. */
+  /* A portrait needs room to be a face: at 22px the five animal avatars all
+     read as coloured noise, which is why the header grew. The letter fallback
+     keeps the same optical size because its font scales with the tile. */
   width: 30px;
   height: 30px;
   flex: none;
