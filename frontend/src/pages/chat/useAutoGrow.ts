@@ -47,14 +47,25 @@ export function useAutoGrow(
   // closure per render does not re-measure the box.
   const grow = useRef(onGrow)
   grow.current = onGrow
+  // Style bounds only change with the window/stylesheet, so a keystroke does not
+  // need another `getComputedStyle` read on top of the sizer measurement.
+  const bounds = useRef<{ min: number; max: number } | null>(null)
+  // The last reported height, so an unchanged single line does not start the
+  // page's follow-scroll animation loop on every keystroke.
+  const lastHeight = useRef<number | null>(null)
 
   const measure = useCallback(() => {
     const field = fieldRef.current
     const sizer = sizerRef.current
     if (!field || !sizer) return
-    const style = window.getComputedStyle(field)
-    const min = readHeightBound(style.minHeight) ?? COMPOSER_MIN_HEIGHT
-    const max = readHeightBound(style.maxHeight) ?? COMPOSER_MAX_HEIGHT
+    if (!bounds.current) {
+      const style = window.getComputedStyle(field)
+      bounds.current = {
+        min: readHeightBound(style.minHeight) ?? COMPOSER_MIN_HEIGHT,
+        max: readHeightBound(style.maxHeight) ?? COMPOSER_MAX_HEIGHT,
+      }
+    }
+    const { min, max } = bounds.current
     const content = sizer.offsetHeight
     const height = clampComposerHeight(content, min, max)
     if (field.style.height !== `${height}px`) field.style.height = `${height}px`
@@ -64,7 +75,10 @@ export function useAutoGrow(
     // Animating the first measurement would open the page with the box growing
     // from its CSS height; the transition only arms once a real height is set.
     field.dataset.grown = 'true'
-    grow.current?.(height)
+    if (lastHeight.current !== height) {
+      lastHeight.current = height
+      grow.current?.(height)
+    }
   }, [fieldRef, sizerRef])
 
   useLayoutEffect(() => {
@@ -72,12 +86,24 @@ export function useAutoGrow(
   }, [measure, value])
 
   // A wider or narrower pane re-wraps the draft without changing it, which no
-  // effect keyed on the text would notice.
+  // effect keyed on the text would notice. The responsive height cap can move
+  // with the window too, so both invalidate the cached style bounds.
+  useEffect(() => {
+    const invalidate = () => {
+      bounds.current = null
+    }
+    window.addEventListener('resize', invalidate)
+    return () => window.removeEventListener('resize', invalidate)
+  }, [])
+
   useEffect(() => {
     if (typeof ResizeObserver !== 'function') return
     const field = fieldRef.current
     if (!field) return
-    const observer = new ResizeObserver(() => measure())
+    const observer = new ResizeObserver(() => {
+      bounds.current = null
+      measure()
+    })
     observer.observe(field)
     return () => observer.disconnect()
   }, [fieldRef, measure])

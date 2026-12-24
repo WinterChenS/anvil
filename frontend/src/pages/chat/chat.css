@@ -2825,6 +2825,7 @@ button.chat-badge:hover {
      30vh keeps it from swallowing a short window. */
   min-height: calc(1.65em * 2 + var(--space-6) + var(--space-2));
   max-height: min(30vh, 240px);
+  overflow-x: hidden;
   overflow-y: hidden;
   padding: var(--space-6) var(--space-7) var(--space-2);
   resize: none;
@@ -2845,6 +2846,7 @@ button.chat-badge:hover {
 /* The draft no longer fits: it scrolls, and the thumb says so. */
 .chat-composer textarea[data-overflow='true'] {
   overflow-y: auto;
+  scrollbar-gutter: stable;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -5941,17 +5943,21 @@ body.is-resizing-rail * {
 
 .chat-composer-field {
   position: relative;
+  outline: none;
 }
 
 .chat-composer-mirror {
   position: absolute;
   inset: 0;
-  /* `scrollbar-gutter: stable` on the field always reserves 10px (the global
-     scrollbar width), so the mirror pads it back to stay aligned. */
-  padding: var(--space-6) calc(var(--space-7) + 10px) var(--space-2) var(--space-7);
+  /* No permanent scrollbar gutter: an empty field used to reserve a 10px strip
+     on the right, which could paint as a rectangular track/gutter artifact
+     when the caret moved. Only an overflowing field reserves the gutter, and
+     the two painted layers then pad it back (see below). */
+  padding: var(--space-6) var(--space-7) var(--space-2) var(--space-7);
   overflow: hidden;
   pointer-events: none;
   box-sizing: border-box;
+  outline: none;
   color: transparent;
   font-family: inherit;
   font-size: var(--text-md-plus);
@@ -5969,8 +5975,9 @@ body.is-resizing-rail * {
   top: 0;
   left: 0;
   width: 100%;
-  padding: var(--space-6) calc(var(--space-7) + 10px) var(--space-2) var(--space-7);
+  padding: var(--space-6) var(--space-7) var(--space-2) var(--space-7);
   box-sizing: border-box;
+  outline: none;
   visibility: hidden;
   pointer-events: none;
   font-family: inherit;
@@ -5979,6 +5986,14 @@ body.is-resizing-rail * {
   white-space: pre-wrap;
   overflow-wrap: break-word;
   word-break: normal;
+}
+
+/* When the draft outgrows the cap, the textarea shows a 10px classic scrollbar
+   gutter. Give the mirror and sizer the same inline-end padding so the painted
+   blocks stay under their characters. */
+.chat-composer-field:has(textarea[data-overflow='true']) .chat-composer-mirror,
+.chat-composer-field:has(textarea[data-overflow='true']) .chat-composer-sizer {
+  padding-right: calc(var(--space-7) + 10px);
 }
 
 .chat-inline-skill {
@@ -6000,7 +6015,17 @@ body.is-resizing-rail * {
   z-index: 1;
   /* The UA monospace default would wrap differently from the mirror. */
   font-family: inherit;
-  scrollbar-gutter: stable;
+}
+
+/* Every composer layer is chrome inside the single focus ring the form draws:
+   the native textarea outline (and the global :focus-visible ring) must never
+   paint a second rectangle inside the blank field when arrow keys move the
+   caret. */
+.chat-composer textarea:focus,
+.chat-composer textarea:focus-visible,
+.chat-composer-mirror:focus-visible,
+.chat-composer-sizer:focus-visible {
+  outline: none;
 }
 
 /* ---------- file preview ---------- */

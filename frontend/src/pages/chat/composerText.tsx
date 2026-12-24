@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { memo, useMemo, type ReactNode } from 'react'
 
 /**
  * A skill the composer draft mentions inline. The draft keeps it as plain
@@ -14,8 +14,31 @@ export type SkillRange = {
   end: number
 }
 
+const RANGE_CACHE_LIMIT = 8
+/**
+ * The same draft is scanned by the mirror, the sizer, the edit guard and the
+ * Backspace handler. Keyed by the path resolver (stable for a skill catalog),
+ * caching the last few texts keeps those callers from re-running the regex on
+ * every keystroke and lets the two painted layers share one scan.
+ */
+const rangeCache = new WeakMap<
+  (name: string) => string | undefined,
+  Map<string, SkillRange[]>
+>()
+
 /** Every `@name` that resolves to a real skill, with its character span. */
 export function skillRanges(text: string, pathOf: (name: string) => string | undefined): SkillRange[] {
+  let cache = rangeCache.get(pathOf)
+  if (!cache) {
+    cache = new Map()
+    rangeCache.set(pathOf, cache)
+  }
+  const cached = cache.get(text)
+  if (cached) {
+    cache.delete(text)
+    cache.set(text, cached)
+    return cached
+  }
   const ranges: SkillRange[] = []
   // Punctuation ends a name: `@code-review,` still points at the skill.
   const pattern = /(^|\s)@([^\s@，。；：！？、,.;:!?]+)/g
@@ -29,75 +52,94 @@ export function skillRanges(text: string, pathOf: (name: string) => string | und
     }
     match = pattern.exec(text)
   }
+  cache.set(text, ranges)
+  if (cache.size > RANGE_CACHE_LIMIT) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
   return ranges
 }
+
+const EMPTY_ALIASES: string[] = []
 
 /**
  * The mirror layer paints only the skill blocks: its own text is transparent
  * and the real characters stay in the textarea above. Because the block adds
  * no padding, border or margin, both layers wrap at exactly the same place.
+ *
+ * Memoised because the composer renders it twice (mirror + sizer) and local
+ * composer state (the picker rows, attachment drawer) re-renders without the
+ * draft changing. When both layers do update for a new text they share the
+ * cached skill scan.
  */
-export function InlineDraft({
+export const InlineDraft = memo(function InlineDraft({
   text,
   pathOf,
-  attachmentAliases = [],
+  attachmentAliases = EMPTY_ALIASES,
+  ranges,
 }: {
   text: string
   pathOf: (name: string) => string | undefined
   /** Display tokens (`[图片1]`, `[文件1]`) painted like the skill chips. */
   attachmentAliases?: string[]
+  /** Pre-computed skill spans, shared by the mirror and sizer layers. */
+  ranges?: SkillRange[]
 }) {
-  if (!text) return <span>{'\u200b'}</span>
-  type Block =
-    | { kind: 'skill'; start: number; end: number; label: string }
-    | { kind: 'attachment'; start: number; end: number; label: string }
-  const blocks: Block[] = skillRanges(text, pathOf).map((range) => ({
-    kind: 'skill' as const,
-    start: range.start,
-    end: range.end,
-    label: range.name,
-  }))
-  for (const alias of attachmentAliases) {
-    if (!alias) continue
-    let at = text.indexOf(alias)
-    while (at >= 0) {
-      blocks.push({ kind: 'attachment', start: at, end: at + alias.length, label: alias })
-      at = text.indexOf(alias, at + alias.length)
+  const content = useMemo(() => {
+    if (!text) return null
+    type Block =
+      | { kind: 'skill'; start: number; end: number; label: string }
+      | { kind: 'attachment'; start: number; end: number; label: string }
+    const blocks: Block[] = (ranges ?? skillRanges(text, pathOf)).map((range) => ({
+      kind: 'skill' as const,
+      start: range.start,
+      end: range.end,
+      label: range.name,
+    }))
+    for (const alias of attachmentAliases) {
+      if (!alias) continue
+      let at = text.indexOf(alias)
+      while (at >= 0) {
+        blocks.push({ kind: 'attachment', start: at, end: at + alias.length, label: alias })
+        at = text.indexOf(alias, at + alias.length)
+      }
     }
-  }
-  blocks.sort((left, right) => left.start - right.start)
-  const nodes: ReactNode[] = []
-  let cursor = 0
-  for (const block of blocks) {
-    if (block.start < cursor) continue
-    if (block.start > cursor) nodes.push(text.slice(cursor, block.start))
-    nodes.push(
-      block.kind === 'skill' ? (
-        <span
-          key={`skill-${block.label}-${block.start}`}
-          className="chat-inline-skill"
-          data-skill={block.label}
-        >
-          {text.slice(block.start, block.end)}
-        </span>
-      ) : (
-        <span
-          key={`attachment-${block.label}-${block.start}`}
-          className="chat-inline-attachment"
-          data-attachment={block.label}
-        >
-          {text.slice(block.start, block.end)}
-        </span>
-      ),
-    )
-    cursor = block.end
-  }
-  if (cursor < text.length) nodes.push(text.slice(cursor))
-  // A trailing zero-width space keeps the last line's height when the draft
-  // ends with a newline, exactly like the textarea does.
-  nodes.push('\u200b')
-  return <>{nodes}</>
-}
+    blocks.sort((left, right) => left.start - right.start)
+    const nodes: ReactNode[] = []
+    let cursor = 0
+    for (const block of blocks) {
+      if (block.start < cursor) continue
+      if (block.start > cursor) nodes.push(text.slice(cursor, block.start))
+      nodes.push(
+        block.kind === 'skill' ? (
+          <span
+            key={`skill-${block.label}-${block.start}`}
+            className="chat-inline-skill"
+            data-skill={block.label}
+          >
+            {text.slice(block.start, block.end)}
+          </span>
+        ) : (
+          <span
+            key={`attachment-${block.label}-${block.start}`}
+            className="chat-inline-attachment"
+            data-attachment={block.label}
+          >
+            {text.slice(block.start, block.end)}
+          </span>
+        ),
+      )
+      cursor = block.end
+    }
+    if (cursor < text.length) nodes.push(text.slice(cursor))
+    // A trailing zero-width space keeps the last line's height when the draft
+    // ends with a newline, exactly like the textarea does.
+    nodes.push('\u200b')
+    return <>{nodes}</>
+  }, [text, pathOf, attachmentAliases, ranges])
+  if (!text) return <span>{'\u200b'}</span>
+  return content
+})
 
 /**
  * Replace the token that opened the picker (`@query` or `/query`) with the

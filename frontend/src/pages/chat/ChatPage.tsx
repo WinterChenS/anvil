@@ -6,11 +6,9 @@ import {
   useMemo,
   useRef,
   useState,
-  type Dispatch,
   type FormEvent,
   type KeyboardEvent,
   type ReactNode,
-  type SetStateAction,
 } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import {
@@ -103,6 +101,7 @@ import {
 } from './threadScroll'
 import { ExtensionUiCard } from './ExtensionUiCard'
 import { useAutoGrow } from './useAutoGrow'
+import { EMPTY_ATTACHMENTS, useComposerDrafts, type Attachment } from './useComposerDrafts'
 import ChatHistoryPanel from './ChatHistoryPanel'
 import { imageSrc } from '../../chat/image'
 import { useWorkspace } from '../../workspace/WorkspaceProvider'
@@ -155,58 +154,6 @@ import {
   removeAttachmentToken,
 } from './attachmentTokens'
 import './chat.css'
-
-type Attachment = {
-  id: string
-  name: string
-  kind: 'file' | 'dir' | 'skill'
-  /** Absolute path the host resolves; absent for sample rows. */
-  path?: string
-  size?: string
-  /** Display token in the draft (`[图片1]`, `[文件1]`); the agent gets the real path. */
-  alias?: string
-}
-
-type Draft = { text: string; attachments: Attachment[] }
-type DraftMap = Record<string, Draft>
-
-const DRAFT_STORE_KEY = 'anvil.chat.drafts'
-
-/** Drafts belong to their conversation, not to the composer widget. */
-function loadDraftMap(): DraftMap {
-  try {
-    const raw = window.localStorage.getItem(DRAFT_STORE_KEY)
-    if (!raw) return {}
-    const parsed = JSON.parse(raw) as unknown
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
-    const out: DraftMap = {}
-    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!value || typeof value !== 'object') continue
-      const entry = value as { text?: unknown; attachments?: unknown }
-      const attachments = Array.isArray(entry.attachments)
-        ? entry.attachments.filter(
-            (item): item is Attachment =>
-              Boolean(item) &&
-              typeof item === 'object' &&
-              typeof (item as Attachment).id === 'string' &&
-              typeof (item as Attachment).name === 'string' &&
-              ((item as Attachment).kind === 'file' ||
-                (item as Attachment).kind === 'dir' ||
-                (item as Attachment).kind === 'skill'),
-          )
-        : []
-      out[key] = {
-        text: typeof entry.text === 'string' ? entry.text : '',
-        attachments,
-      }
-    }
-    return out
-  } catch {
-    return {}
-  }
-}
-
-
 
 /** One row of the `@` picker: a project file, an installed skill, or a
  *  command the page itself runs. */
@@ -1105,52 +1052,9 @@ export default function ChatPage() {
   // Drafts follow the conversation: text and attachments typed here stay with
   // the session they were typed in, instead of sliding into whichever history
   // row is opened next. The blank page gets its own bucket until the first send
-  // creates a real session id.
+  // creates a real session id. The map itself lives inside `Composer` so a
+  // keystroke never re-renders this transcript/header/rail tree.
   const draftKey = sample ? '__sample__' : currentId ?? '__new__'
-  const [drafts, setDrafts] = useState<DraftMap>(() => (sample ? {} : loadDraftMap()))
-  const activeDraft = drafts[draftKey]
-  const draftText = activeDraft?.text ?? (sample ? sampleChat.composerDraft : '')
-  const attachments = activeDraft?.attachments ?? (sample ? sampleChat.attachments : [])
-  const setDraftText = useCallback(
-    (value: SetStateAction<string>) => {
-      setDrafts((previous) => {
-        const current = previous[draftKey] ?? {
-          text: sample ? sampleChat.composerDraft : '',
-          attachments: sample ? sampleChat.attachments : [],
-        }
-        const next =
-          typeof value === 'function'
-            ? (value as (current: string) => string)(current.text)
-            : value
-        return { ...previous, [draftKey]: { ...current, text: next } }
-      })
-    },
-    [draftKey, sample],
-  )
-  const setAttachments = useCallback(
-    (value: SetStateAction<Attachment[]>) => {
-      setDrafts((previous) => {
-        const current = previous[draftKey] ?? {
-          text: sample ? sampleChat.composerDraft : '',
-          attachments: sample ? sampleChat.attachments : [],
-        }
-        const next =
-          typeof value === 'function'
-            ? (value as (current: Attachment[]) => Attachment[])(current.attachments)
-            : value
-        return { ...previous, [draftKey]: { ...current, attachments: next } }
-      })
-    },
-    [draftKey, sample],
-  )
-  useEffect(() => {
-    if (sample) return
-    try {
-      window.localStorage.setItem(DRAFT_STORE_KEY, JSON.stringify(drafts))
-    } catch {
-      // Best effort: a full or disabled storage must not break typing.
-    }
-  }, [drafts, sample])
   // A model rejects the levels it did not declare, and `--thinking xhigh` on a
   // model that caps at `high` is a failed turn, not an experiment. The choice is
   // clamped in the state, not just in the menu, so the level the picker shows
@@ -1614,8 +1518,6 @@ export default function ChatPage() {
   const [toast, setToast] = useState('')
   /** The reader is above the live tail, so the jump-back button is visible. */
   const [scrollAway, setScrollAway] = useState(false)
-  const [mentionOpen, setMentionOpen] = useState(false)
-  const [attachmentOpen, setAttachmentOpen] = useState(false)
   // Sub-agents: the composer-row control counts them, the floating panel shows
   // one. Archived ids are per conversation and only hide rows — nothing about
   // the ledger changes.
@@ -3406,14 +3308,7 @@ export default function ChatPage() {
             language={language}
             pickedAgent={pickedAgent}
             setPickedAgent={setPickedAgent}
-            text={draftText}
-            setText={setDraftText}
-            attachments={attachments}
-            setAttachments={setAttachments}
-            mentionOpen={mentionOpen}
-            setMentionOpen={setMentionOpen}
-            attachmentOpen={attachmentOpen}
-            setAttachmentOpen={setAttachmentOpen}
+            draftKey={draftKey}
             permission={permission}
             setPermission={setPermission}
             onTrust={() => {
@@ -4539,14 +4434,7 @@ function Composer({
   language,
   pickedAgent,
   setPickedAgent,
-  text,
-  setText,
-  attachments,
-  setAttachments,
-  mentionOpen,
-  setMentionOpen,
-  attachmentOpen,
-  setAttachmentOpen,
+  draftKey,
   permission,
   setPermission,
   onTrust,
@@ -4578,14 +4466,8 @@ function Composer({
   language: string
   pickedAgent: string
   setPickedAgent: (id: string) => void
-  text: string
-  setText: Dispatch<SetStateAction<string>>
-  attachments: Attachment[]
-  setAttachments: Dispatch<SetStateAction<Attachment[]>>
-  mentionOpen: boolean
-  setMentionOpen: (open: boolean) => void
-  attachmentOpen: boolean
-  setAttachmentOpen: (open: boolean) => void
+  /** Which conversation's draft/attachment bucket the composer is editing. */
+  draftKey: string
   /** Trust level the next turn runs with; see `PermissionMode`. */
   permission: PermissionMode
   setPermission: (next: PermissionMode) => void
@@ -4644,6 +4526,17 @@ function Composer({
   // Enter or Ctrl/Cmd+Enter sends — the reader picks in settings. Read here, in
   // the composer, so the setting takes effect in an already-open conversation.
   const [sendShortcut] = useSendShortcut()
+  // Drafts and the picker drawers are composer state, not page state: typing a
+  // character or opening the + menu must not re-render the transcript, header,
+  // rail and minimap around it.
+  const { text, attachments, setText, setAttachments } = useComposerDrafts({
+    draftKey,
+    sample,
+    fallbackText: sample ? sampleChat.composerDraft : '',
+    fallbackAttachments: sample ? sampleChat.attachments : EMPTY_ATTACHMENTS,
+  })
+  const [mentionOpen, setMentionOpen] = useState(false)
+  const [attachmentOpen, setAttachmentOpen] = useState(false)
   // One action button serves both jobs. A draft always wins: typing while a
   // turn streams queues the message, and the stop action appears only once the
   // field is empty. That keeps "send" and "stop" from ever competing for the
@@ -4726,6 +4619,13 @@ function Composer({
     return map
   }, [skills, runtimeId])
   const pathOf = useCallback((name: string) => skillPaths.get(name), [skillPaths])
+  const shown = enabled ? text : ''
+  // One scan of the draft per keystroke; the mirror and sizer share the result.
+  const draftRanges = useMemo(() => skillRanges(shown, pathOf), [shown, pathOf])
+  const attachmentAliases = useMemo(
+    () => attachments.map((attachment) => attachment.alias).filter((alias): alias is string => Boolean(alias)),
+    [attachments],
+  )
 
   // A queued message handed back for editing lands in the field, caret at the
   // end, ready to be re-sent. Keyed by the handoff id so re-renders do not keep
@@ -5241,7 +5141,7 @@ function Composer({
       if (field && field.selectionStart === field.selectionEnd) {
         const hit = skillAtCaret(
           text,
-          skillRanges(text, pathOf),
+          draftRanges,
           field.selectionStart,
           event.key === 'Backspace' ? 'back' : 'forward',
         )
@@ -5262,10 +5162,6 @@ function Composer({
   }
 
 
-  const shown = enabled ? text : ''
-  const attachmentAliases = attachments
-    .map((attachment) => attachment.alias)
-    .filter((alias): alias is string => Boolean(alias))
   // Two lines to start, then the box follows the draft up to the cap the
   // stylesheet sets. Heights are pixels so the transition can animate them.
   useAutoGrow(textareaRef, sizerRef, shown, onGrow)
@@ -5416,18 +5312,47 @@ function Composer({
         data-working={live?.running ? 'true' : 'false'}
         onSubmit={submit}
         aria-label={t('chat.composer.placeholder')}
+        onMouseDown={(event) => {
+          // Blank strips inside the card (between the chips and the toolbar,
+          // beside the field) are not controls. Clicking them used to focus the
+          // page itself, so the next arrow key raised the page focus outline
+          // instead of moving the caret. Put focus in the field instead.
+          if (event.button !== 0 || !enabled) return
+          const target = event.target as HTMLElement | null
+          if (!target) return
+          if (target.closest('button, a, input, select, textarea, [role="option"], [role="menuitem"]')) {
+            return
+          }
+          event.preventDefault()
+          const field = textareaRef.current
+          if (!field) return
+          field.focus()
+          const end = field.value.length
+          field.setSelectionRange(end, end)
+          selectionRef.current = { start: end, end }
+        }}
       >
         <div className="chat-composer-field">
           {/* Paints the skill blocks behind the real characters. The textarea
               above keeps every native editing behaviour (caret, selection, IME)
               and the block adds no padding, so both layers wrap identically. */}
           <div className="chat-composer-mirror" aria-hidden="true" ref={mirrorRef}>
-            <InlineDraft text={shown} pathOf={pathOf} attachmentAliases={attachmentAliases} />
+            <InlineDraft
+              text={shown}
+              pathOf={pathOf}
+              attachmentAliases={attachmentAliases}
+              ranges={draftRanges}
+            />
           </div>
           {/* The same draft, laid out at the field's width, only to be measured:
               the field's own `scrollHeight` could never report a shrink. */}
           <div className="chat-composer-sizer" aria-hidden="true" ref={sizerRef}>
-            <InlineDraft text={shown} pathOf={pathOf} attachmentAliases={attachmentAliases} />
+            <InlineDraft
+              text={shown}
+              pathOf={pathOf}
+              attachmentAliases={attachmentAliases}
+              ranges={draftRanges}
+            />
           </div>
           <textarea
             ref={textareaRef}
@@ -5455,7 +5380,7 @@ function Composer({
                 // A chip must not be renameable: an edit that lands inside
                 // `@name` would silently point the turn at another skill. Put
                 // the untouched draft back and park the caret on the block.
-                const blocked = chipEditPosition(text, value, skillRanges(text, pathOf))
+                const blocked = chipEditPosition(text, value, draftRanges)
                 if (blocked !== null) {
                   event.target.value = text
                   event.target.setSelectionRange(blocked, blocked)

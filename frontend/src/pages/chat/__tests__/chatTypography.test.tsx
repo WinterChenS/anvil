@@ -434,13 +434,29 @@ describe('composer field layers', () => {
     expect(mirror.get('line-height')).toBe(sizer.get('line-height'))
   })
 
-  it('pads the mirror past the reserved scrollbar gutter only', () => {
+  it('keeps the resting mirror and sizer padding identical to the textarea', () => {
     for (const style of [mirror, sizer]) {
       expect(style.get('padding-top')).toBe(textarea.get('padding-top'))
       expect(style.get('padding-bottom')).toBe(textarea.get('padding-bottom'))
       expect(style.get('padding-left')).toBe(textarea.get('padding-left'))
-      expect(px(style.get('padding-right'))).toBe(px(textarea.get('padding-right')) + 10)
+      // No permanent scrollbar gutter in the resting field: the old +10px
+      // reservation painted a rectangular strip beside the caret.
+      expect(px(style.get('padding-right'))).toBe(px(textarea.get('padding-right')))
     }
+    expect(textarea.get('scrollbar-gutter')).toBeUndefined()
+  })
+
+  it('never paints a native focus outline inside the composer field', () => {
+    const focusedTextarea = rules.find(
+      (entry) =>
+        entry.selector === '.chat-composer textarea:focus-visible' ||
+        entry.selector.includes('.chat-composer textarea:focus-visible'),
+    )
+    expect(focusedTextarea, 'no explicit textarea :focus-visible outline reset').toBeDefined()
+    expect(focusedTextarea!.declarations.find((entry) => entry.prop === 'outline')?.value).toBe('none')
+    // The fields only scroll vertically when overflowing; a horizontal
+    // scrollbar track must not appear beside arrow-key caret movement.
+    expect(textarea.get('overflow-x')).toBe('hidden')
   })
 })
 
