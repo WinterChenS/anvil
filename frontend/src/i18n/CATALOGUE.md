@@ -941,3 +941,62 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `settings.obs.skeletonAria` | 正在加载观测数据 | Loading observability data |
 | `settings.obs.showMore` | 显示更多 | Show more |
 | `settings.obs.showingCount` | 已显示 {shown} / {total} 条 | Showing {shown} of {total} |
+| `memory.title` | 记忆 | Memory |
+| `memory.sub` | 长期记忆每轮都会带给 Bot；会话记忆只是一次对话留下的结论，不会自动注入。 | Long-term memory rides along on every turn; session memory is a per-conversation record and is never injected on its own. |
+| `memory.loading` | 正在读取记忆… | Reading memory… |
+| `memory.skeletonAria` | 正在加载记忆 | Loading memory |
+| `memory.error.title` | 记忆读取失败 | Could not load memory |
+| `memory.retry` | 重试 | Retry |
+| `memory.stats.user` | 长期记忆 | Long-term |
+| `memory.stats.session` | 会话记忆 | Session |
+| `memory.stats.enabled` | 生效中 | Active |
+| `memory.switch.inject` | 把长期记忆带进每一轮 | Carry long-term memory into every turn |
+| `memory.switch.injectSub` | 关掉之后，下面这些记忆仍然保留，但不会再进入提示词。 | Turning this off keeps the rows below, but stops them reaching the prompt. |
+| `memory.switch.record` | 自动记录会话结论 | Record a conclusion per conversation |
+| `memory.switch.recordSub` | 每次对话结束时，把 Bot 最后那段回答存成一条会话记忆（你自己改过的那条不会被覆盖）。 | When a conversation ends, its last answer is stored as one session memory. A row you edited is never overwritten. |
+| `memory.list.title` | 记忆清单 | Memories |
+| `memory.compose.title` | 新增一条长期记忆 | Add a long-term memory |
+| `memory.search` | 搜索记忆… | Search memories… |
+| `memory.clear` | 清空 | Clear |
+| `memory.clearConfirm` | 确认清空 | Confirm clear |
+| `memory.countHint` | 共 {enabled} 条在生效 | {enabled} active |
+| `memory.tab.user` | 长期记忆 {count} | Long-term {count} |
+| `memory.tab.session` | 会话记忆 {count} | Session {count} |
+| `memory.placeholder` | 一句话写清楚要 Bot 长期记住的事，例如：回答先给结论，不要寒暄 | One line the bot should keep, e.g. lead with the conclusion, skip the pleasantries |
+| `memory.kindLabel` | 类型 | Kind |
+| `memory.pin` | 置顶 | Pin |
+| `memory.pinned` | 置顶 | Pinned |
+| `memory.disabled` | 已停用 | Disabled |
+| `memory.save` | 保存 | Save |
+| `memory.charCount` | {count}/{max} 字 | {count}/{max} chars |
+| `memory.shortcutHint` | Ctrl/⌘ + Enter 保存 | Ctrl/⌘ + Enter to save |
+| `memory.cancel` | 取消 | Cancel |
+| `memory.edit` | 编辑 | Edit |
+| `memory.edit.title` | 编辑这条记忆 | Edit this memory |
+| `memory.edit.sub` | 可同时修改内容、类型和置顶状态。 | Change the text, kind and pin together. |
+| `memory.edit.textLabel` | 记忆内容 | Memory text |
+| `memory.delete` | 删除 | Delete |
+| `memory.enable` | 启用 | Enable |
+| `memory.disable` | 停用 | Disable |
+| `memory.promote` | 提升为长期记忆 | Promote to long-term |
+| `memory.hint.user` | 这里显示的就是会进入提示词的内容：停用或删除后立刻不再出现。也可以在对话里说「记住……」让 Bot 写进来。 | This is exactly what the prompt carries: disable or delete a row and it stops immediately. You can also say “remember…” in a conversation and the bot writes it here. |
+| `memory.hint.session` | 每次对话结束时自动留下一条结论，供你回看；只有点「提升为长期记忆」之后，它才会进入之后的每一轮。 | One conclusion is left behind per conversation. It only reaches future turns after you promote it. |
+| `memory.path` | 存放在 {path} | Stored in {path} |
+| `memory.empty.user` | 还没有长期记忆。 | No long-term memory yet. |
+| `memory.empty.userGuide` | 在上方写一条，或直接在对话里说「记住……」。 | Write one above, or say “remember…” in a conversation. |
+| `memory.empty.session` | 还没有会话结论：完成一轮对话后这里会出现一条。 | No conclusions yet: one appears after a turn finishes. |
+| `memory.empty.sessionGuide` | 完成一轮对话后这里会自动留下结论；开启「自动记录会话结论」可保持记录。 | One appears after a turn finishes; keep “Record a conclusion per conversation” on to collect them. |
+| `memory.kind.preference` | 偏好 | Preference |
+| `memory.kind.fact` | 事实 | Fact |
+| `memory.kind.constraint` | 约束 | Constraint |
+| `memory.kind.workflow` | 习惯 | Workflow |
+| `memory.kind.conclusion` | 结论 | Conclusion |
+| `memory.source.manual` | 手动添加 | Added by hand |
+| `memory.source.agent` | 对话中记下 | Said in conversation |
+| `memory.source.session` | 会话自动记录 | Recorded from a conversation |
+| `memory.notice.saved` | 已保存。下一轮对话生效。 | Saved. It applies from the next turn. |
+| `memory.notice.updated` | 已更新。 | Updated. |
+| `memory.notice.deleted` | 已删除。 | Deleted. |
+| `memory.notice.cleared` | 已清空这个分类。 | Cleared this list. |
+| `memory.notice.promoted` | 已提升为长期记忆，原会话记录已移除。 | Promoted to long-term memory; the session record is gone. |
+| `memory.notice.switched` | 已切换。 | Switched. |
