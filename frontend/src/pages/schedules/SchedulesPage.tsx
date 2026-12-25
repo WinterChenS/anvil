@@ -7,6 +7,7 @@ import { useCatalog } from '../../catalog/useCatalog'
 import { listenHost } from '../../host/tauri'
 import { loadChannelPeers, loadChannels } from '../channels/client'
 import NewScheduleDialog from './NewScheduleDialog'
+import ScheduleTrendChart from './ScheduleTrendChart'
 import { sampleScheduleStats, sampleSchedules, sampleTrend, useSchedulesSample, type RunLabel, type ScheduleState } from './sampleData'
 import {
   SCHEDULE_EVENT,
@@ -510,10 +511,9 @@ export default function SchedulesPage() {
     ? sampleTrend
     : (view?.trend ?? []).map((point) => ({
         label: point.date.slice(5).replace('-', '/'),
-        planned: point.runs,
-        manual: 0,
+        runs: point.runs,
+        failed: point.failed,
       }))
-  const trendMax = Math.max(1, ...trend.map((column) => column.planned))
 
   return (
     <section className="sc-page" data-testid="schedules-page" data-sample={sample ? 'true' : 'false'}>
@@ -836,37 +836,7 @@ export default function SchedulesPage() {
             )}
           </section>
 
-          <section className="sc-panel" data-testid="schedule-trend">
-            <div className="sc-panel-head">
-              <h2>{t('schedules.trend.title')}</h2>
-              <span>{t('schedules.trend.unit')}</span>
-            </div>
-            {trend.length > 0 && trendMax > 0 && trend.some((column) => column.planned > 0) ? (
-              <div className="sc-trend">
-                <div className="sc-chart" role="img" aria-label={t('schedules.trend.aria')}>
-                  {trend.map((column) => (
-                    <div key={column.label} className="sc-chart-col">
-                      <b className="sc-seg-in" style={{ height: `${Math.max(6, Math.round((column.planned / trendMax) * 100))}%` }} />
-                    </div>
-                  ))}
-                </div>
-                <div className="sc-axis">
-                  {trend.map((column, index) => (
-                    <span key={column.label}>
-                      {index === trend.length - 1 && !sample ? t('schedules.trend.today') : column.label}
-                    </span>
-                  ))}
-                </div>
-                <div className="sc-hairline" />
-                <div className="sc-legend">
-                  <span><i className="sc-legend-in" />{t('schedules.trend.planned')}</span>
-                  <span><i className="sc-legend-out" />{t('schedules.trend.manual')}</span>
-                </div>
-              </div>
-            ) : (
-              <div className="sc-empty">{t('schedules.trend.empty')}</div>
-            )}
-          </section>
+          <ScheduleTrendChart points={trend} />
         </div>
       </div>
 

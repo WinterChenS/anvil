@@ -922,6 +922,19 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `schedules.form.cronHintInvalid` | {prefix} · cron 表达式无效 | {prefix} · invalid cron expression |
 | `schedules.form.cronHintNoMatch` | {prefix} · 没有匹配的运行时间 | {prefix} · no matching run time |
 | `schedules.form.cronHintPaused` | {prefix} · 已暂停 | {prefix} · paused |
+| `schedules.trend.title` | 近 7 日运行 | Runs in the last 7 days |
+| `schedules.trend.unit` | 次 / 日 | runs / day |
+| `schedules.trend.aria` | 近 7 日共运行 {runs} 次，成功 {success} 次，失败 {failed} 次 | Runs over the last 7 days: {runs} total, {success} succeeded, {failed} failed |
+| `schedules.trend.today` | 今天 | Today |
+| `schedules.trend.empty` | 尚无运行记录。 | No runs recorded yet. |
+| `schedules.trend.success` | 成功 | Succeeded |
+| `schedules.trend.failed` | 失败 | Failed |
+| `schedules.trend.totalRuns` | {count} 次运行 | {count} runs |
+| `schedules.trend.failedCount` | 失败 {count} 次 | {count} failed |
+| `schedules.trend.tooltipSuccess` | 成功 {count} 次 | {count} succeeded |
+| `schedules.trend.tooltipFailed` | 失败 {count} 次 | {count} failed |
+| `schedules.trend.pointAria` | {date}：运行 {runs} 次，成功 {success} 次，失败 {failed} 次 | {date}: {runs} runs, {success} succeeded, {failed} failed |
+| `schedules.trend.skippedNote` | 跳过的运行不计入。 | Skipped runs are not counted. |
 | `schedules.form.output.im` | IM 渠道 | IM channel |
 | `schedules.form.channel` | 渠道 | Channel |
 | `schedules.form.channelPlaceholder` | 请选择已连接的渠道 | Select a connected channel |

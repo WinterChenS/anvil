@@ -181,13 +181,13 @@ export const sampleSchedules: ScheduleTask[] = [
 
 /** 7-day run counts, in the prototype's order (11/02 → today). */
 export const sampleTrend = [
-  { label: '11/02', planned: 30, manual: 0 },
-  { label: '11/03', planned: 40, manual: 0 },
-  { label: '11/04', planned: 20, manual: 0 },
-  { label: '11/05', planned: 50, manual: 0 },
-  { label: '11/06', planned: 40, manual: 0 },
-  { label: '11/07', planned: 30, manual: 0 },
-  { label: 'schedules.trend.today', planned: 15, manual: 0 },
+  { label: '11/02', runs: 30, failed: 0 },
+  { label: '11/03', runs: 40, failed: 2 },
+  { label: '11/04', runs: 20, failed: 1 },
+  { label: '11/05', runs: 50, failed: 0 },
+  { label: '11/06', runs: 40, failed: 3 },
+  { label: '11/07', runs: 30, failed: 0 },
+  { label: '11/08', runs: 15, failed: 1 },
 ]
 
 export const scheduleAgents = ['文档助手', '安全审计', '研究员', '数据分析师', '系统任务']
