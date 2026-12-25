@@ -1,0 +1,60 @@
+{
+  "bootId": "boot-fixture-0001",
+  "chainStepCount": 1,
+  "completionOwnerId": "session-fixture-parent-0001",
+  "completionOwnerProcess": {
+    "bootId": "boot-fixture-0001",
+    "pid": 42001
+  },
+  "currentStep": 0,
+  "lastUpdate": 1790000001000,
+  "lifecycleArtifactVersion": 3,
+  "mode": "single",
+  "pid": 42001,
+  "processTerminal": {
+    "version": 1,
+    "runId": "00000000-0000-4000-8000-000000000001",
+    "runnerProcessInstanceId": "instance-fixture-0001",
+    "state": "unknown",
+    "reason": "writer-close-unverified",
+    "instances": [
+      {
+        "kind": "runner",
+        "processInstanceId": "instance-fixture-0001",
+        "closeObservedAt": 1790000000000,
+        "exitCode": null,
+        "signal": "SIGTERM"
+      }
+    ]
+  },
+  "runId": "00000000-0000-4000-8000-000000000001",
+  "sessionId": "session-fixture-parent-0001",
+  "startedAt": 1790000000000,
+  "state": "running",
+  "steps": [
+    {
+      "agent": "scout",
+      "contextLimit": 128000,
+      "label": "fixture-child",
+      "model": "fixture/deterministic-1:low",
+      "processTerminal": {
+        "version": 1,
+        "runId": "00000000-0000-4000-8000-000000000001",
+        "runnerProcessInstanceId": "instance-fixture-0001",
+        "state": "unknown",
+        "reason": "writer-close-unverified",
+        "instances": [
+          {
+            "kind": "runner",
+            "processInstanceId": "instance-fixture-0001",
+            "closeObservedAt": 1790000000000,
+            "exitCode": null,
+            "signal": "SIGTERM"
+          }
+        ]
+      },
+      "status": "pending"
+    }
+  ],
+  "toolCallId": "call_fixture_1"
+}

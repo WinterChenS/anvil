@@ -1,0 +1,33 @@
+{
+  "eventShape": {
+    "type": "message_start|message_end",
+    "message": {
+      "role": "custom",
+      "customType": "subagent-notify",
+      "content": "<string; real text omitted>",
+      "details": {
+        "runs": [
+          "{...}"
+        ]
+      }
+    }
+  },
+  "message": {
+    "role": "custom",
+    "customType": "subagent-notify",
+    "content": "<synthetic fixture notification text; real text intentionally omitted>",
+    "details": {
+      "runs": [
+        {
+          "agent": "scout",
+          "asyncDir": "<state>/tmp/pi-subagents-uid-<uid>/async-subagent-runs/00000000-0000-4000-8000-000000000001",
+          "durationMs": 3106,
+          "runId": "00000000-0000-4000-8000-000000000001",
+          "sessionLabel": "session",
+          "sessionValue": "session-fixture-parent-0001",
+          "status": "completed"
+        }
+      ]
+    }
+  }
+}

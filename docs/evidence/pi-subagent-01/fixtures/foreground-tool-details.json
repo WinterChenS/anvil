@@ -1,0 +1,153 @@
+{
+  "detailsKeys": [
+    "artifacts",
+    "context",
+    "mission",
+    "missionId",
+    "missionPath",
+    "mode",
+    "results",
+    "runFanoutBudget",
+    "runId",
+    "timeoutMs",
+    "totalChildUsage",
+    "totalCost"
+  ],
+  "observedResultKeys": [
+    "acceptance",
+    "agent",
+    "artifactPaths",
+    "context",
+    "exitCode",
+    "finalOutput",
+    "index",
+    "launchContractDigest",
+    "launchResolvedExtensions",
+    "model",
+    "outputMode",
+    "outputReference",
+    "outputState",
+    "progressSummary",
+    "savedOutputPath",
+    "sessionFile",
+    "sessionName",
+    "task",
+    "thinking",
+    "toolCalls",
+    "transcriptPath",
+    "usage"
+  ],
+  "details": {
+    "artifacts": {
+      "dir": "<state>/tmp/pi-subagents-uid-<uid>/artifacts",
+      "files": [
+        {
+          "inputPath": "<artifacts>/input.md",
+          "jsonlPath": "<artifacts>/transcript.jsonl",
+          "metadataPath": "<artifacts>/meta.json",
+          "outputPath": "<artifacts>/output.md",
+          "transcriptPath": "<artifacts>/transcript.jsonl"
+        }
+      ]
+    },
+    "context": "fresh",
+    "mission": {
+      "id": "mission-fixture-0001",
+      "status": "completed",
+      "title": "<synthetic mission title>",
+      "summary": "<synthetic mission summary>",
+      "objective": "<omitted>",
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "updatedAt": "2026-01-01T00:00:01.000Z",
+      "schemaVersion": 1,
+      "cwd": "<workspace>",
+      "ownerSessionId": "session-fixture-parent-0001",
+      "acceptance": {
+        "status": "attested"
+      },
+      "artifacts": [],
+      "decisions": [],
+      "receipts": [],
+      "runs": [],
+      "workflowChildren": []
+    },
+    "missionId": "mission-fixture-0001",
+    "missionPath": "<state>/agent/missions/projects/<project-hash>/mission-fixture-0001.json",
+    "mode": "single",
+    "results": [
+      {
+        "acceptance": {
+          "status": "attested"
+        },
+        "agent": "scout",
+        "artifactPaths": {
+          "inputPath": "<artifacts>/input.md",
+          "jsonlPath": "<artifacts>/transcript.jsonl",
+          "metadataPath": "<artifacts>/meta.json",
+          "outputPath": "<artifacts>/output.md",
+          "transcriptPath": "<artifacts>/transcript.jsonl"
+        },
+        "context": "fresh",
+        "exitCode": 0,
+        "index": 0,
+        "launchContractDigest": "sha256:fixture-launch-contract",
+        "launchResolvedExtensions": {
+          "version": 1,
+          "source": "launch-resolved",
+          "disableAmbientExtensions": true,
+          "runtime": [
+            "sha256:fixture000000000000"
+          ],
+          "configured": [],
+          "required": [],
+          "effective": [
+            "sha256:fixture000000000000"
+          ],
+          "omitted": {
+            "runtime": 0,
+            "configured": 0,
+            "required": 0,
+            "effective": 0
+          }
+        },
+        "model": "fixture/deterministic-1:low",
+        "outputMode": "inline",
+        "outputState": "present",
+        "savedOutputPath": "<artifacts>/outputs/<run>/context.md",
+        "sessionFile": "<state>/tmp/pi-subagent-session-xxxxxx/00000000-0000-4000-8000-000000000001/run-0/session.jsonl",
+        "sessionName": "fixture-child",
+        "thinking": "low",
+        "toolCalls": [],
+        "transcriptPath": "<artifacts>/transcript.jsonl",
+        "usage": {
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "cost": 0,
+          "input": 10,
+          "output": 5,
+          "turns": 1
+        }
+      }
+    ],
+    "runFanoutBudget": {
+      "limit": 64,
+      "remaining": 63,
+      "used": 1
+    },
+    "runId": "00000000-0000-4000-8000-000000000001",
+    "timeoutMs": 90000,
+    "totalChildUsage": {
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "cost": 0,
+      "input": 10,
+      "output": 5,
+      "turns": 1
+    },
+    "totalCost": {
+      "costUsd": 0,
+      "inputTokens": 10,
+      "outputTokens": 5
+    }
+  }
+}

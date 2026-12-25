@@ -1,0 +1,153 @@
+{
+  "scenario": "load-cases",
+  "results": [
+    {
+      "case": "legacy-only",
+      "config": {},
+      "exit": {
+        "code": 0,
+        "signal": null
+      },
+      "get_state_success": true,
+      "extensionCommandCount": 2,
+      "stderrMatch": []
+    },
+    {
+      "case": "duplicate-both-extensions",
+      "config": {
+        "autoResume": false
+      },
+      "exit": {
+        "code": 1,
+        "signal": null
+      },
+      "get_state_success": false,
+      "extensionCommandCount": null,
+      "stderrMatch": [
+        "Error: Failed to load extension \"<run>/scenarios/load-cases/duplicate-both-extensions/agent/extensions/pi-subagents/bundle/index.js\": Tool \"subagent\" conflicts with <run>/scenarios/load-cases/duplicate-both-extensions/agent/extensions/legacy-subagent/index.ts"
+      ]
+    },
+    {
+      "case": "removed-toolActivation-config",
+      "config": {
+        "toolActivation": "eager"
+      },
+      "exit": {
+        "code": 1,
+        "signal": null
+      },
+      "get_state_success": false,
+      "extensionCommandCount": null,
+      "stderrMatch": [
+        "Error: Failed to load extension \"<run>/scenarios/load-cases/removed-toolActivation-config/agent/extensions/pi-subagents/bundle/index.js\": Failed to load extension: config.toolActivation was removed: the core subagent tools are always declared and the rare ones load through tool search. Delete the key."
+      ]
+    },
+    {
+      "case": "invalid-disabled-feature",
+      "config": {
+        "disabledFeatures": [
+          "not-a-real-feature"
+        ]
+      },
+      "exit": {
+        "code": 1,
+        "signal": null
+      },
+      "get_state_success": false,
+      "extensionCommandCount": null,
+      "stderrMatch": [
+        "Error: Failed to load extension \"<run>/scenarios/load-cases/invalid-disabled-feature/agent/extensions/pi-subagents/bundle/index.js\": Failed to load extension: config.disabledFeatures entry \"not-a-real-feature\" is not one of: agent-management, watchdog, panes, missions, lane-management, spawn-budget-grants, preflight, lane-metadata, gates, usage-budgets, tool-budgets, control-overrides, extension-bindings, external-machines, session-sharing, workflow-scripts"
+      ]
+    },
+    {
+      "case": "autoResume-false-accepted",
+      "config": {
+        "autoResume": false
+      },
+      "exit": {
+        "code": 0,
+        "signal": null
+      },
+      "get_state_success": true,
+      "extensionCommandCount": 21,
+      "stderrMatch": []
+    },
+    {
+      "case": "autoResume-nonboolean-rejected",
+      "config": {
+        "autoResume": "no"
+      },
+      "exit": {
+        "code": 0,
+        "signal": null
+      },
+      "get_state_success": true,
+      "extensionCommandCount": 21,
+      "stderrMatch": [
+        "Failed to load subagent config from '<run>/scenarios/load-cases/autoResume-nonboolean-rejected/agent/extensions/subagent/config.json': Error: config.autoResume must be a boolean",
+        "    at validateConfig (<run>/scenarios/load-cases/autoResume-nonboolean-rejected/agent/extensions/pi-subagents/bundle/chunk-QJVP7IM5.js:802:11906)",
+        "    at readConfigForUpdate (<run>/scenarios/load-cases/autoResume-nonboolean-rejected/agent/extensions/pi-subagents/bundle/chunk-QJVP7IM5.js:802:13450)",
+        "    at loadConfig (<run>/scenarios/load-cases/autoResume-nonboolean-rejected/agent/extensions/pi-subagents/bundle/chunk-QJVP7IM5.js:802:13661)"
+      ],
+      "note": "warning logged; loader continued with default config (autoResume not in FAIL_CLOSED_CONFIG_KEYS, effective default true)"
+    },
+    {
+      "case": "default-config-no-file",
+      "config": null,
+      "exit": {
+        "code": 0,
+        "signal": null
+      },
+      "get_state_success": true,
+      "extensionCommandCount": 21,
+      "stderrMatch": []
+    }
+  ],
+  "documented": {
+    "autoResumeDefault": true,
+    "autoResumeScope": "session reopen/reload auto-resumes interrupted top-level async workflows within 24h when ctx.hasUI; one-shot pi -p does not wait/auto-resume",
+    "autoResumeOverride": {
+      "key": "autoResume",
+      "value": false,
+      "effect": "resume only by hand"
+    },
+    "failClosedKeys": [
+      "worktreeProvider",
+      "worktreeBranchPrefix",
+      "modelResponseAliases",
+      "modelExclusions",
+      "checkpointBeforeDeadlineMs",
+      "disabledFeatures",
+      "scheduledRuns",
+      "authorityPolicy",
+      "permissions",
+      "toolBudget",
+      "runnerLaunchers",
+      "globalConcurrencyLimit"
+    ],
+    "removedSettings": [
+      "toolActivation",
+      "toolDescriptionMode",
+      "waitTool"
+    ],
+    "dangerousFeatureGroups": [
+      "agent-management",
+      "watchdog",
+      "panes",
+      "missions",
+      "lane-management",
+      "spawn-budget-grants",
+      "preflight",
+      "lane-metadata",
+      "gates",
+      "usage-budgets",
+      "tool-budgets",
+      "control-overrides",
+      "extension-bindings",
+      "external-machines",
+      "session-sharing",
+      "workflow-scripts"
+    ],
+    "behavioralAutoResumeTest": "NOT_RUN in PI-SUBAGENT-01; deferred to PI-SUBAGENT-04 with persisted-session reopen test"
+  }
+}

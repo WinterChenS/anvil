@@ -1,0 +1,1160 @@
+{
+  "schema": 1,
+  "task": "PI-SUBAGENT-01",
+  "generatedAt": "2026-12-25T16:23:56.671Z",
+  "platform": {
+    "os": "macOS (Darwin 24.4.0 arm64)",
+    "windows": "NOT_RUN",
+    "linux": "NOT_RUN"
+  },
+  "runtime": {
+    "node": "24.16.0 (sha256 39189dab... from official nodejs.org archive)",
+    "pi": "1.11.0 (staged temp copy built from official tarball + official-registry closure; repo src-tauri/runtime-pi input)",
+    "extension": "pi-subagents 0.91.0 (official tarball + runtime dependency closure)",
+    "stagedFrom": "official registry.npmjs.org only",
+    "externalPiUsed": false,
+    "userPiRead": false
+  },
+  "supplyArtifactDir": "/Volumes/work/anvil-wt/artifacts/pi-subagent-01",
+  "commandsRun": [
+    {
+      "command": "curl registry.npmjs.org metadata+tarballs for pi-coding-agent 1.11.0 / pi-subagents 0.91.0 / 1.8.0 / 0.90.0; openssl/shasum integrity check",
+      "exitCode": 0,
+      "summary": "all sha512 integrity and sha256 verified; Node 24.16.0 archive hash matched pinned hash"
+    },
+    {
+      "command": "npm install --package-lock-only + npm ci --ignore-scripts in isolated artifact supply trees (Pi 1.11.0, pi-subagents 0.91.0, Pi 1.8.0)",
+      "exitCode": 0,
+      "summary": "121 / 7 / 121 packages; registry.npmjs.org only"
+    },
+    {
+      "command": "npm ci --offline ... in fresh temp trees",
+      "exitCode": 0,
+      "summary": "offline reinstall succeeded for all three closures"
+    },
+    {
+      "command": "node scripts/pi-subagent-01/run-load-smoke.mjs",
+      "exitCode": 0,
+      "summary": "Pi copy-only exit 1 Cannot find module yaml; full-closure Pi exit 0 get_state/get_commands success"
+    },
+    {
+      "command": "node scripts/pi-subagent-01/run-load-cases.mjs",
+      "exitCode": 0,
+      "summary": "legacy-only exit0; duplicate exit1 Tool subagent conflicts; removed toolActivation exit1; invalid disabledFeatures exit1; autoResume false exit0; autoResume nonboolean exit0 with warning; default exit0"
+    },
+    {
+      "command": "node scripts/pi-subagent-01/run-sync.mjs",
+      "exitCode": 0,
+      "summary": "foreground single child completed (fixture model), Pi exit 0"
+    },
+    {
+      "command": "node scripts/pi-subagent-01/run-async-live.mjs",
+      "exitCode": 0,
+      "summary": "detached runner spawned, child completed, notify delivered, second turn settled, Pi exit 0, 0 processes left"
+    },
+    {
+      "command": "node scripts/pi-subagent-01/run-async-exit.mjs",
+      "exitCode": 0,
+      "summary": "parent exited on stdin close before child terminal; runner reparented to pid 1 and completed; result file retained; proof pending; Pi exit 0"
+    },
+    {
+      "command": "node scripts/pi-subagent-01/run-async-stop.mjs",
+      "exitCode": 0,
+      "summary": "identity-verified SIGTERM to own runner; guards refused mismatched start time/foreign token/parent; runner dead in 161ms; 0 processes left"
+    },
+    {
+      "command": "node scripts/pi-subagent-01/run-path-spaces.mjs",
+      "exitCode": 0,
+      "summary": "runtime/extension/agent/workspace/tmp paths with spaces; async child completed; Pi exit 0; 0 processes left"
+    },
+    {
+      "command": "node scripts/pi-subagent-01/run-surface.mjs",
+      "exitCode": 0,
+      "summary": "default vs hardened tools/commands; omitted async defaulted to background"
+    },
+    {
+      "command": "node scripts/pi-subagent-01/run-version-compare.mjs",
+      "exitCode": 0,
+      "summary": "Pi 1.8.0 and 1.11.0 temp staging version/get_state/get_commands comparison; both exit 0"
+    },
+    {
+      "command": "node scripts/pi-subagent-01/run-real.mjs (REAL_MODE=sync REAL_ALIAS=0)",
+      "exitCode": 0,
+      "summary": "real magpie model called subagent once; foreground child exitCode 0; Pi exit 0"
+    },
+    {
+      "command": "node scripts/pi-subagent-01/run-real.mjs (REAL_MODE=async REAL_ALIAS=0)",
+      "exitCode": 0,
+      "summary": "real magpie async child completed; notification delivered; second turn settled; Pi exit 0"
+    },
+    {
+      "command": "node scripts/pi-subagent-01/run-real-exit.mjs",
+      "exitCode": 0,
+      "summary": "real magpie async child; parent exit before child terminal; runner reparented and completed; result retained; proof pending"
+    },
+    {
+      "command": "ps token scan for <run> processes after all probes",
+      "exitCode": 0,
+      "summary": "0 remaining processes"
+    }
+  ],
+  "load": {
+    "copyOnly": {
+      "piExitCode": 1,
+      "moduleResolutionErrors": [
+        "Cannot find module 'yaml'"
+      ],
+      "stderrMatch": [
+        "Error: Failed to load extension \"<run>/scenarios/load-smoke/copy-only/agent/extensions/pi-subagents/bundle/index.js\": Failed to load extension: Cannot find module 'yaml'"
+      ]
+    },
+    "fullClosure": {
+      "piExitCode": 0,
+      "get_state_success": true,
+      "commandCount": 21,
+      "commands": [
+        "llama",
+        "mcp",
+        "prompt-workflow",
+        "run",
+        "subagent-cost",
+        "subagents",
+        "subagents-check-profile",
+        "subagents-detach",
+        "subagents-doctor",
+        "subagents-fleet",
+        "subagents-generate-profiles",
+        "subagents-guide",
+        "subagents-inspect-rpc",
+        "subagents-load-profile",
+        "subagents-models",
+        "subagents-profiles",
+        "subagents-refine",
+        "subagents-refresh-provider-models",
+        "subagents-steer",
+        "subagents-stop",
+        "subagents-watchdog"
+      ],
+      "extensionUiRequests": [
+        {
+          "method": "setWidget",
+          "widgetKey": "subagent-async"
+        }
+      ]
+    }
+  },
+  "configCases": [
+    {
+      "case": "legacy-only",
+      "exit": 0,
+      "get_state_success": true,
+      "extensionCommandCount": 2,
+      "stderrMatch": []
+    },
+    {
+      "case": "duplicate-both-extensions",
+      "exit": 1,
+      "get_state_success": false,
+      "extensionCommandCount": null,
+      "stderrMatch": [
+        "Error: Failed to load extension \"<run>/scenarios/load-cases/duplicate-both-extensions/agent/extensions/pi-subagents/bundle/index.js\": Tool \"subagent\" conflicts with <run>/scenarios/load-cases/duplicate-both-extensions/agent/extensions/legacy-subagent/index.ts"
+      ]
+    },
+    {
+      "case": "removed-toolActivation-config",
+      "exit": 1,
+      "get_state_success": false,
+      "extensionCommandCount": null,
+      "stderrMatch": [
+        "Error: Failed to load extension \"<run>/scenarios/load-cases/removed-toolActivation-config/agent/extensions/pi-subagents/bundle/index.js\": Failed to load extension: config.toolActivation was removed: the core subagent tools are always declared and the rare ones load through tool search. Delete the key."
+      ]
+    },
+    {
+      "case": "invalid-disabled-feature",
+      "exit": 1,
+      "get_state_success": false,
+      "extensionCommandCount": null,
+      "stderrMatch": [
+        "Error: Failed to load extension \"<run>/scenarios/load-cases/invalid-disabled-feature/agent/extensions/pi-subagents/bundle/index.js\": Failed to load extension: config.disabledFeatures entry \"not-a-real-feature\" is not one of: agent-management, watchdog, panes, missions, lane-management, spawn-budget-grants, preflight, lane-metadata, gates, usage-budgets, tool-budgets, control-overrides, extension-bindings, external-machines, session-sharing, workflow-scripts"
+      ]
+    },
+    {
+      "case": "autoResume-false-accepted",
+      "exit": 0,
+      "get_state_success": true,
+      "extensionCommandCount": 21,
+      "stderrMatch": []
+    },
+    {
+      "case": "autoResume-nonboolean-rejected",
+      "exit": 0,
+      "get_state_success": true,
+      "extensionCommandCount": 21,
+      "stderrMatch": [
+        "Failed to load subagent config from '<run>/scenarios/load-cases/autoResume-nonboolean-rejected/agent/extensions/subagent/config.json': Error: config.autoResume must be a boolean",
+        "    at validateConfig (<run>/scenarios/load-cases/autoResume-nonboolean-rejected/agent/extensions/pi-subagents/bundle/chunk-QJVP7IM5.js:802:11906)",
+        "    at readConfigForUpdate (<run>/scenarios/load-cases/autoResume-nonboolean-rejected/agent/extensions/pi-subagents/bundle/chunk-QJVP7IM5.js:802:13450)",
+        "    at loadConfig (<run>/scenarios/load-cases/autoResume-nonboolean-rejected/agent/extensions/pi-subagents/bundle/chunk-QJVP7IM5.js:802:13661)"
+      ]
+    },
+    {
+      "case": "default-config-no-file",
+      "exit": 0,
+      "get_state_success": true,
+      "extensionCommandCount": 21,
+      "stderrMatch": []
+    }
+  ],
+  "duplicateRegistration": {
+    "piExitCode": 1,
+    "stderrMatch": [
+      "Error: Failed to load extension \"<run>/scenarios/load-cases/duplicate-both-extensions/agent/extensions/pi-subagents/bundle/index.js\": Tool \"subagent\" conflicts with <run>/scenarios/load-cases/duplicate-both-extensions/agent/extensions/legacy-subagent/index.ts"
+    ]
+  },
+  "surface": {
+    "defaultParentToolNames": [
+      "read",
+      "bash",
+      "edit",
+      "write",
+      "subagent",
+      "subagent_agents",
+      "subagent_status",
+      "subagent_steer",
+      "subagent_resume",
+      "subagent_stop",
+      "subagent_wait",
+      "subagent_reply",
+      "subagent_workflow",
+      "contact_supervisor",
+      "tool_search"
+    ],
+    "subagentPropertyNames": [
+      "agent",
+      "async",
+      "context",
+      "cwd",
+      "label",
+      "model",
+      "options",
+      "output",
+      "task",
+      "tasks",
+      "timeoutMs",
+      "worktree"
+    ],
+    "hardenedParentToolNames": [
+      "read",
+      "bash",
+      "edit",
+      "write",
+      "subagent",
+      "subagent_agents",
+      "subagent_status",
+      "subagent_steer",
+      "subagent_resume",
+      "subagent_stop",
+      "subagent_wait",
+      "subagent_reply",
+      "contact_supervisor",
+      "tool_search"
+    ],
+    "childToolNames": [
+      "read",
+      "grep",
+      "find",
+      "ls",
+      "bash",
+      "write",
+      "contact_supervisor"
+    ],
+    "omittedAsync": {
+      "atMs": 1555,
+      "detailsKeys": [
+        "asyncDir",
+        "asyncId",
+        "context",
+        "deadlineAt",
+        "launchContractDigest",
+        "launchResolvedExtensions",
+        "mission",
+        "missionId",
+        "missionPath",
+        "mode",
+        "results",
+        "runFanoutBudget",
+        "runId",
+        "timeoutMs",
+        "toolCallId"
+      ],
+      "hasAsyncDir": true,
+      "runIdPresent": true
+    },
+    "hardenedExtensionCommands": [
+      "llama",
+      "mcp",
+      "prompt-workflow",
+      "run",
+      "subagent-cost",
+      "subagents",
+      "subagents-check-profile",
+      "subagents-detach",
+      "subagents-doctor",
+      "subagents-fleet",
+      "subagents-generate-profiles",
+      "subagents-guide",
+      "subagents-inspect-rpc",
+      "subagents-load-profile",
+      "subagents-models",
+      "subagents-profiles",
+      "subagents-refine",
+      "subagents-refresh-provider-models",
+      "subagents-steer",
+      "subagents-stop",
+      "subagents-watchdog"
+    ]
+  },
+  "fixtureSync": {
+    "durationMs": 2385,
+    "piExit": {
+      "code": 0,
+      "signal": null
+    },
+    "events": [
+      "extension_ui_request",
+      "response",
+      "response",
+      "agent_start",
+      "turn_start",
+      "message_start",
+      "message_end",
+      "message_start",
+      "message_end",
+      "message_start",
+      "message_end",
+      "tool_execution_start",
+      "tool_execution_update",
+      "tool_execution_update",
+      "tool_execution_update",
+      "tool_execution_update",
+      "tool_execution_update",
+      "entry_appended",
+      "extension_ui_request",
+      "tool_execution_end",
+      "message_start",
+      "message_end",
+      "turn_end",
+      "turn_start",
+      "message_start",
+      "message_end",
+      "turn_end",
+      "agent_end",
+      "agent_settled",
+      "extension_ui_request"
+    ],
+    "toolDetailsKeys": [
+      [
+        "artifacts",
+        "context",
+        "mission",
+        "missionId",
+        "missionPath",
+        "mode",
+        "results",
+        "runFanoutBudget",
+        "runId",
+        "timeoutMs",
+        "totalChildUsage",
+        "totalCost"
+      ]
+    ],
+    "processesLeft": 2
+  },
+  "fixtureAsyncLive": {
+    "timing": {
+      "promptResponseMs": 1050,
+      "firstSettleMs": 1623,
+      "asyncDirSeenMs": 1652,
+      "notifyEventMs": 6823,
+      "secondSettleMs": 6824,
+      "parentExitMs": 8129
+    },
+    "runId": "3a743009-c9e0-4b78-a22e-dbf7485a6f85",
+    "asyncDirRel": "<run>/scenarios/async-fixture-live/tmp/pi-subagents-uid-501/async-subagent-runs/3a743009-c9e0-4b78-a22e-dbf7485a6f85",
+    "runnerProcess": {
+      "pid": 39877,
+      "ppid": 39863,
+      "pgid": 39877,
+      "lstart": "Sat Dec 26 00:00:05 2026",
+      "command": "<run>/runtime/node/bin/node --import file://<run>/scenarios/async-fixture-live/agent/extensions/pi-subagents/runner-peer-preload.mjs <run>/scenarios/async-fixture-live/agent/extensions/pi-subagents/src/runs/background/subagent-runner-bootstrap.js <run>/scenarios/async-fixture-live/tmp/pi-subagents-uid-501/async-cfg-3a743009-c9e0-4b78-a22e-dbf7485a6f85.json"
+    },
+    "statusPidMatchesRunner": true,
+    "runnerIsParentChild": true,
+    "statusEarly": {
+      "state": "running",
+      "pid": 39877,
+      "processTerminal": {
+        "keys": [
+          "runId",
+          "runnerProcessInstanceId",
+          "state",
+          "version"
+        ],
+        "version": 1,
+        "runId": "3a743009-c9e0-4b78-a22e-dbf7485a6f85",
+        "state": "pending"
+      },
+      "steps": [
+        {
+          "keys": [
+            "agent",
+            "contextLimit",
+            "label",
+            "model",
+            "status"
+          ],
+          "agent": "scout",
+          "status": "pending",
+          "model": "fixture/deterministic-1:low"
+        }
+      ]
+    },
+    "statusFinal": {
+      "state": "complete",
+      "resolvedModel": {
+        "model": "string",
+        "provider": "string"
+      },
+      "thinking": "off",
+      "model": "fixture/deterministic-1",
+      "exitCode": 0,
+      "processTerminal": {
+        "keys": [
+          "instances",
+          "observedAt",
+          "resumeDisposition",
+          "runId",
+          "runnerProcessInstanceId",
+          "state",
+          "version"
+        ],
+        "version": 1,
+        "runId": "3a743009-c9e0-4b78-a22e-dbf7485a6f85",
+        "state": "observed",
+        "observedAt": 1798214409117
+      }
+    },
+    "runnerExitMs": 5061,
+    "notify": {
+      "event": "message_start",
+      "customType": "subagent-notify",
+      "runs": [
+        {
+          "agent": "scout",
+          "status": "completed",
+          "durationMs": 3106,
+          "runIdPresent": true,
+          "asyncDirPresent": true
+        }
+      ]
+    },
+    "resultFileSeenDuringRun": true,
+    "resultFilePresentAfter": false,
+    "replayFilePresent": true,
+    "archiveSummary": {
+      "keys": [
+        "createdAt",
+        "entries",
+        "runId",
+        "version"
+      ],
+      "version": 1,
+      "runId": "3a743009-c9e0-4b78-a22e-dbf7485a6f85",
+      "entriesCount": 1
+    },
+    "eventsFileTypes": {
+      "subagent.run.started": 1,
+      "subagent.step.started": 1,
+      "session_info_changed": 1,
+      "agent_start": 1,
+      "turn_start": 1,
+      "message_start": 3,
+      "message_end": 3,
+      "turn_end": 1,
+      "agent_end": 1,
+      "agent_settled": 1,
+      "subagent.step.completed": 1,
+      "subagent.run.completed": 1,
+      "subagent.run.process_terminal": 1
+    },
+    "procsAfterClose": 0
+  },
+  "fixtureAsyncParentExit": {
+    "parentPid": 40202,
+    "runnerPid": 40215,
+    "timing": {
+      "promptResponseMs": 1029,
+      "firstSettleMs": 1614,
+      "stdinCloseStartMs": 1642,
+      "parentExitMs": 1694,
+      "childTerminalMs": 6105,
+      "runnerExitMs": 6160
+    },
+    "parentExitedOnStdinClose": true,
+    "parentExit": {
+      "code": 0,
+      "signal": null
+    },
+    "parentExitedBeforeChildTerminal": true,
+    "processBeforeParentExit": {
+      "pid": 40215,
+      "ppid": 40202,
+      "pgid": 40215,
+      "lstart": "Sat Dec 26 00:01:15 2026",
+      "command": "<run>/runtime/node/bin/node --import file://<run>/scenarios/async-fixture-exit/agent/extensions/pi-subagents/runner-peer-preload.mjs <run>/scenarios/async-fixture-exit/agent/extensions/pi-subagents/src/runs/background/subagent-runner-bootstrap.js <run>/scenarios/async-fixture-exit/tmp/pi-subagents-uid-501/async-cfg-cbb85562-1b9c-4c75-9b55-0146533d1ef9.json"
+    },
+    "processAfterParentExit": {
+      "pid": 40215,
+      "ppid": 1,
+      "pgid": 40215,
+      "lstart": "Sat Dec 26 00:01:15 2026",
+      "command": "<run>/runtime/node/bin/node --import file://<run>/scenarios/async-fixture-exit/agent/extensions/pi-subagents/runner-peer-preload.mjs <run>/scenarios/async-fixture-exit/agent/extensions/pi-subagents/src/runs/background/subagent-runner-bootstrap.js <run>/scenarios/async-fixture-exit/tmp/pi-subagents-uid-501/async-cfg-cbb85562-1b9c-4c75-9b55-0146533d1ef9.json"
+    },
+    "statusFinal": {
+      "state": "complete",
+      "exitCode": 0,
+      "resolvedModel": {
+        "model": "string",
+        "provider": "string"
+      },
+      "processTerminal": {
+        "keys": [
+          "runId",
+          "runnerProcessInstanceId",
+          "state",
+          "version"
+        ],
+        "version": 1,
+        "runId": "cbb85562-1b9c-4c75-9b55-0146533d1ef9",
+        "state": "pending"
+      }
+    },
+    "processTerminalFile": {
+      "keys": [
+        "runId",
+        "runnerProcessInstanceId",
+        "state",
+        "version"
+      ],
+      "version": 1,
+      "runId": "cbb85562-1b9c-4c75-9b55-0146533d1ef9",
+      "state": "pending"
+    },
+    "resultFilePresentAfterExit": true,
+    "replayFilePresentAfterExit": false,
+    "eventsTypes": {
+      "subagent.run.started": 1,
+      "subagent.step.started": 1,
+      "session_info_changed": 1,
+      "agent_start": 1,
+      "turn_start": 1,
+      "message_start": 3,
+      "message_end": 3,
+      "turn_end": 1,
+      "agent_end": 1,
+      "agent_settled": 1,
+      "subagent.step.completed": 1,
+      "subagent.run.completed": 1
+    },
+    "recordsAfterFirstSettle": [
+      "extension_ui_request",
+      "extension_ui_request"
+    ],
+    "procsAfterRunnerExit": 0
+  },
+  "fixtureSafeTerminate": {
+    "parentPid": 40341,
+    "runnerIdentity": {
+      "pid": 40376,
+      "ppid": 40341,
+      "pgid": 40376,
+      "lstart": "Sat Dec 26 00:02:05 2026",
+      "command": "<run>/runtime/node/bin/node --import file://<run>/scenarios/async-fixture-stop/agent/extensions/pi-subagents/runner-peer-preload.mjs <run>/scenarios/async-fixture-stop/agent/extensions/pi-subagents/src/runs/background/subagent-runner-bootstrap.js <run>/scenarios/async-fixture-stop/tmp/pi-subagents-uid-501/async-cfg-cea8af25-adde-4a7a-b231-18b25dbf506b.json"
+    },
+    "runnerOwnershipTokenPresent": true,
+    "statusPidMatchesPs": true,
+    "guards": {
+      "startTimeMismatch": {
+        "ok": false,
+        "reason": "start-time-mismatch",
+        "actualLstart": "Sat Dec 26 00:02:05 2026"
+      },
+      "foreignToken": {
+        "ok": false,
+        "reason": "command-token-mismatch"
+      },
+      "parentNotRunner": {
+        "ok": false,
+        "reason": "command-token-mismatch"
+      }
+    },
+    "verifiedBeforeSignal": true,
+    "sigtermToDeathMs": 161,
+    "parentStillAliveAfterRunnerKilled": true,
+    "statusAfterKill": {
+      "state": "running",
+      "processTerminal": {
+        "keys": [
+          "instances",
+          "reason",
+          "runId",
+          "runnerProcessInstanceId",
+          "state",
+          "version"
+        ],
+        "version": 1,
+        "runId": "cea8af25-adde-4a7a-b231-18b25dbf506b",
+        "state": "unknown",
+        "reason": "writer-close-unverified"
+      },
+      "pid": 40376
+    },
+    "processTerminalFile": {
+      "keys": [
+        "instances",
+        "reason",
+        "runId",
+        "runnerProcessInstanceId",
+        "state",
+        "version"
+      ],
+      "version": 1,
+      "runId": "cea8af25-adde-4a7a-b231-18b25dbf506b",
+      "state": "unknown",
+      "reason": "writer-close-unverified"
+    },
+    "parentExit": {
+      "code": 0,
+      "signal": null
+    },
+    "procsLeft": 0
+  },
+  "pathSpaces": {
+    "stagedPaths": {
+      "node": "<run>/runtime with spaces/node/bin/node",
+      "cli": "<run>/runtime with spaces/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+      "workspace": "<run>/workspace with spaces",
+      "agentDir": "<run>/scenarios/path with spaces/agent with spaces",
+      "tmpdir": "<run>/scenarios/path with spaces/tmp dir with spaces"
+    },
+    "runnerProcess": {
+      "pid": 41553,
+      "ppid": 41537,
+      "pgid": 41553,
+      "lstart": "Sat Dec 26 00:04:10 2026",
+      "command": "<run>/runtime with spaces/node/bin/node --import file://<run>/scenarios/path%20with%20spaces/agent%20with%20spaces/extensions/pi-subagents/runner-peer-preload.mjs <run>/scenarios/path with spaces/agent with spaces/extensions/pi-subagents/src/runs/background/subagent-runner-bootstrap.js <run>/scenarios/path with spaces/tmp dir with spaces/pi-subagents-uid-501/async-cfg-c6366629-6e49-4d85-9325-f662f9d7dd8b.json"
+    },
+    "asyncDirFound": true,
+    "statusFinalState": "complete",
+    "notifyRunStatus": "completed",
+    "fixtureRequests": [
+      {
+        "seq": 1,
+        "kind": "parent",
+        "outcome": "tool_call:subagent",
+        "model": "deterministic-1"
+      },
+      {
+        "seq": 2,
+        "kind": "parent",
+        "outcome": "text",
+        "model": "deterministic-1"
+      },
+      {
+        "seq": 3,
+        "kind": "child",
+        "outcome": "text",
+        "model": "deterministic-1"
+      },
+      {
+        "seq": 4,
+        "kind": "parent",
+        "outcome": "text",
+        "model": "deterministic-1"
+      }
+    ],
+    "elapsedMs": 8031,
+    "exit": {
+      "code": 0,
+      "signal": null
+    },
+    "procsLeft": 0,
+    "stderr": []
+  },
+  "realModel": {
+    "endpoint": "http://127.0.0.1:3425/v1 (local magpie; no user credentials; literal dummy apiKey in temp models.json)",
+    "upstreamProbe": {
+      "modelsHttp": 200,
+      "chatCompletionsHttp": 200,
+      "streamHttp": 200,
+      "responseModelField": "group/auto-deepseek-v4-1-flash",
+      "requestedModelId": "auto/deepseek-v4.1-flash",
+      "note": "upstream response model id differs from requested id; Pi status resolvedModel reported requested model id magpie/auto/deepseek-v4.1-flash"
+    },
+    "sync": {
+      "timing": {
+        "getStateMs": 1085,
+        "promptResponseMs": 1088,
+        "firstSettleMs": 47805
+      },
+      "getStateModel": {
+        "provider": "magpie",
+        "id": "auto/deepseek-v4.1-flash",
+        "api": "openai-completions",
+        "reasoning": true
+      },
+      "promptResponse": {
+        "success": true,
+        "disposition": "started"
+      },
+      "parentToolCallArgs": {
+        "keys": [
+          "agent",
+          "async",
+          "label",
+          "task",
+          "timeoutMs"
+        ],
+        "agent": "scout",
+        "async": false,
+        "label": "real sync probe",
+        "timeoutMs": 90000,
+        "taskLength": 51
+      },
+      "toolEndAtMs": 32115,
+      "toolIsError": false,
+      "resultItem": {
+        "agent": "scout",
+        "exitCode": 0,
+        "model": "magpie/auto/deepseek-v4.1-flash:low",
+        "thinking": "low",
+        "resolvedModelPresent": false,
+        "acceptanceStatus": "string"
+      },
+      "meta": {
+        "model": "magpie/auto/deepseek-v4.1-flash:low",
+        "exitCode": 0,
+        "durationMs": 20104,
+        "usage": {
+          "input": 3275,
+          "output": 843,
+          "cacheRead": 2560,
+          "cacheWrite": 0,
+          "turns": 2
+        },
+        "launchResolvedExtensions": {
+          "disableAmbientExtensions": true
+        }
+      },
+      "exit": {
+        "code": 0,
+        "signal": null
+      },
+      "observedProcesses": [
+        {
+          "pid": 41732,
+          "ppid": 41730,
+          "pgid": 41718,
+          "lstart": "Sat Dec 26 00:06:16 2026",
+          "kind": "parent"
+        }
+      ],
+      "procsLeft": 0
+    },
+    "async": {
+      "timing": {
+        "getStateMs": 1059,
+        "promptResponseMs": 1062,
+        "firstSettleMs": 9469,
+        "notifyMs": 16215,
+        "secondSettleMs": 20113
+      },
+      "getStateModel": {
+        "provider": "magpie",
+        "id": "auto/deepseek-v4.1-flash",
+        "api": "openai-completions",
+        "reasoning": true
+      },
+      "promptResponse": {
+        "success": true,
+        "disposition": "started"
+      },
+      "parentToolCallArgs": {
+        "keys": [
+          "agent",
+          "async",
+          "label",
+          "task",
+          "timeoutMs"
+        ],
+        "agent": "scout",
+        "async": true,
+        "label": "real async probe",
+        "timeoutMs": 90000,
+        "taskLength": 51
+      },
+      "runId": "78e2e438-418d-4383-8a6f-71a51d105640",
+      "runnerProcess": {
+        "pid": 43978,
+        "ppid": 43723,
+        "pgid": 43978,
+        "lstart": "Sat Dec 26 00:07:41 2026",
+        "command": "<run>/runtime/node/bin/node --import file://<run>/scenarios/real-async/agent/extensions/pi-subagents/runner-peer-preload.mjs <run>/scenarios/real-async/agent/extensions/pi-subagents/src/runs/background/subagent-runner-bootstrap.js <run>/scenarios/real-async/tmp/pi-subagents-uid-501/async-cfg-78e2e438-418d-4383-8a6f-71a51d105640.json"
+      },
+      "parentProcess": {
+        "pid": 43723,
+        "ppid": 43721,
+        "pgid": 43709,
+        "lstart": "Sat Dec 26 00:07:35 2026",
+        "command": "<run>/runtime/node/bin/node <run>/runtime/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js --mode rpc --no-session"
+      },
+      "statusFinal": {
+        "state": "complete",
+        "model": "magpie/auto/deepseek-v4.1-flash",
+        "resolvedModel": {
+          "model": "string",
+          "provider": "string"
+        },
+        "thinking": "low",
+        "exitCode": 0,
+        "durationMs": 8564,
+        "processTerminal": {
+          "keys": [
+            "instances",
+            "observedAt",
+            "resumeDisposition",
+            "runId",
+            "runnerProcessInstanceId",
+            "state",
+            "version"
+          ],
+          "version": 1,
+          "runId": "78e2e438-418d-4383-8a6f-71a51d105640",
+          "state": "observed",
+          "observedAt": 1798214870322
+        }
+      },
+      "notify": [
+        {
+          "agent": "scout",
+          "status": "completed",
+          "durationMs": 8567,
+          "runIdPresent": true
+        }
+      ],
+      "meta": {
+        "model": "magpie/auto/deepseek-v4.1-flash:low",
+        "exitCode": 0,
+        "durationMs": 8567,
+        "usage": {
+          "input": 2632,
+          "output": 257,
+          "turns": 1
+        },
+        "acceptanceStatus": "rejected",
+        "acceptanceReason": "Structured acceptance report not found.",
+        "launchResolvedExtensions": {
+          "disableAmbientExtensions": false
+        }
+      },
+      "eventsTypes": {
+        "subagent.run.started": 1,
+        "subagent.step.started": 1,
+        "session_info_changed": 1,
+        "agent_start": 1,
+        "turn_start": 1,
+        "message_start": 3,
+        "message_end": 3,
+        "turn_end": 1,
+        "agent_end": 1,
+        "agent_settled": 1,
+        "subagent.step.completed": 1,
+        "subagent.run.completed": 1,
+        "subagent.run.process_terminal": 1
+      },
+      "exit": {
+        "code": 0,
+        "signal": null
+      },
+      "procsLeft": 0
+    },
+    "asyncParentExit": {
+      "parentPid": 44660,
+      "runnerPid": 44679,
+      "timing": {
+        "promptResponseMs": 1040,
+        "firstSettleMs": 8127,
+        "stdinCloseStartMs": 8177,
+        "parentExitMs": 8229,
+        "childTerminalMs": 15912,
+        "runnerExitMs": 15961
+      },
+      "parentExitedOnStdinClose": true,
+      "parentExit": {
+        "code": 0,
+        "signal": null
+      },
+      "parentExitedBeforeChildTerminal": true,
+      "processBeforeParentExit": {
+        "pid": 44679,
+        "ppid": 44660,
+        "pgid": 44679,
+        "lstart": "Sat Dec 26 00:09:13 2026",
+        "command": "<run>/runtime/node/bin/node --import file://<run>/scenarios/real-async-exit/agent/extensions/pi-subagents/runner-peer-preload.mjs <run>/scenarios/real-async-exit/agent/extensions/pi-subagents/src/runs/background/subagent-runner-bootstrap.js <run>/scenarios/real-async-exit/tmp/pi-subagents-uid-501/async-cfg-14e6814c-68d1-4924-be95-604174eae815.json"
+      },
+      "processAfterParentExit": {
+        "pid": 44679,
+        "ppid": 1,
+        "pgid": 44679,
+        "lstart": "Sat Dec 26 00:09:13 2026",
+        "command": "<run>/runtime/node/bin/node --import file://<run>/scenarios/real-async-exit/agent/extensions/pi-subagents/runner-peer-preload.mjs <run>/scenarios/real-async-exit/agent/extensions/pi-subagents/src/runs/background/subagent-runner-bootstrap.js <run>/scenarios/real-async-exit/tmp/pi-subagents-uid-501/async-cfg-14e6814c-68d1-4924-be95-604174eae815.json"
+      },
+      "statusFinal": {
+        "state": "complete",
+        "exitCode": 0,
+        "model": "magpie/auto/deepseek-v4.1-flash",
+        "resolvedModel": {
+          "model": "string",
+          "provider": "string"
+        },
+        "processTerminal": {
+          "keys": [
+            "runId",
+            "runnerProcessInstanceId",
+            "state",
+            "version"
+          ],
+          "version": 1,
+          "runId": "14e6814c-68d1-4924-be95-604174eae815",
+          "state": "pending"
+        }
+      },
+      "processTerminalFile": {
+        "keys": [
+          "runId",
+          "runnerProcessInstanceId",
+          "state",
+          "version"
+        ],
+        "version": 1,
+        "runId": "14e6814c-68d1-4924-be95-604174eae815",
+        "state": "pending"
+      },
+      "resultFilePresentAfterExit": true,
+      "replayFilePresentAfterExit": false,
+      "eventsTypes": {
+        "subagent.run.started": 1,
+        "subagent.step.started": 1,
+        "session_info_changed": 1,
+        "agent_start": 1,
+        "turn_start": 1,
+        "message_start": 3,
+        "message_end": 3,
+        "turn_end": 1,
+        "agent_end": 1,
+        "agent_settled": 1,
+        "subagent.step.completed": 1,
+        "subagent.run.completed": 1
+      },
+      "procsLeft": 0
+    },
+    "caveats": [
+      "real sync foreground result item has no resolvedModel field; async status step has resolvedModel from child runtime reporting (equals requested model id), while raw magpie HTTP response reported group/auto-deepseek-v4-1-flash; do not treat resolvedModel as independent upstream proof without alias/report source",
+      "async acceptance auto-inferred attested; child report missing -> acceptance status rejected but run state complete/exitCode 0 and notification status completed",
+      "async background launchResolvedExtensions.disableAmbientExtensions=false (foreground true): background runner loads ambient extensions unless denied"
+    ]
+  },
+  "versionCompare": {
+    "pi180": {
+      "version": "1.8.0",
+      "get_state_shape": {
+        "autoCompactionEnabled": "boolean",
+        "followUpMode": "string",
+        "isCompacting": "boolean",
+        "isStreaming": "boolean",
+        "messageCount": "number",
+        "model": {
+          "api": "string",
+          "baseUrl": "string",
+          "contextWindow": "number",
+          "cost": "object",
+          "id": "string",
+          "input": {
+            "type": "array",
+            "len": 0,
+            "item": null
+          },
+          "maxTokens": "number",
+          "name": "string",
+          "provider": "string",
+          "reasoning": "boolean"
+        },
+        "pendingMessageCount": "number",
+        "sessionId": "string",
+        "steeringMode": "string",
+        "thinkingLevel": "string"
+      },
+      "get_commands": {
+        "success": true,
+        "count": 2,
+        "commands": [
+          {
+            "name": "llama",
+            "source": "extension",
+            "scope": "temporary",
+            "origin": "top-level"
+          },
+          {
+            "name": "mcp",
+            "source": "extension",
+            "scope": "temporary",
+            "origin": "top-level"
+          }
+        ]
+      }
+    },
+    "pi1110": {
+      "version": "1.11.0",
+      "get_state_shape": {
+        "autoCompactionEnabled": "boolean",
+        "followUpMode": "string",
+        "isCompacting": "boolean",
+        "isStreaming": "boolean",
+        "messageCount": "number",
+        "model": {
+          "api": "string",
+          "baseUrl": "string",
+          "contextWindow": "number",
+          "cost": "object",
+          "id": "string",
+          "input": {
+            "type": "array",
+            "len": 0,
+            "item": null
+          },
+          "maxTokens": "number",
+          "name": "string",
+          "provider": "string",
+          "reasoning": "boolean"
+        },
+        "pendingMessageCount": "number",
+        "sessionId": "string",
+        "steeringMode": "string",
+        "thinkingLevel": "string"
+      },
+      "get_commands": {
+        "success": true,
+        "count": 2,
+        "commands": [
+          {
+            "name": "llama",
+            "source": "extension",
+            "scope": "temporary",
+            "origin": "top-level"
+          },
+          {
+            "name": "mcp",
+            "source": "extension",
+            "scope": "temporary",
+            "origin": "top-level"
+          }
+        ]
+      }
+    },
+    "packageDiff": {
+      "fileCount_1_8_0": 1345,
+      "fileCount_1_11_0": 1363,
+      "distChangedEntries": 756,
+      "subagentExampleIdentical": true,
+      "schemasChanged": [
+        "models.schema.json",
+        "settings.schema.json"
+      ],
+      "docsChanged": 12,
+      "rpcAndJsonDocsIdentical": true,
+      "manifestPathsPresent": true,
+      "nestedVersions_1_11_0": {
+        "pi-agent-core": "1.11.0",
+        "pi-ai": "1.11.0",
+        "pi-codemode": "1.11.0",
+        "pi-mcp": "1.11.0",
+        "pi-schema": "1.11.0",
+        "pi-telemetry": "1.11.0",
+        "pi-tui": "1.11.0"
+      }
+    }
+  },
+  "artifactLocationsObserved": {
+    "tmpRoot": "<TMPDIR>/pi-subagents-uid-<uid>",
+    "asyncRuns": "<TMPDIR>/pi-subagents-uid-<uid>/async-subagent-runs/<runId>/{status.json,events.jsonl,output-0.log,subagent-log-<runId>.md,mission.json,process-terminal*.json,runner.stdout.log,runner.stderr.log,control/...}",
+    "asyncResults": "<TMPDIR>/pi-subagents-uid-<uid>/async-subagent-results/{<runId>.json,completion-replay/<runId>.json,output-archives/<runId>.json,result-index/...,result-pending/...}",
+    "foregroundArtifacts": "<TMPDIR>/pi-subagents-uid-<uid>/artifacts/{<runId>_<agent>_<index>_{input.md,output.md,transcript.jsonl,meta.json},outputs/<runId>/...}",
+    "childSessionDir": "<TMPDIR>/pi-subagent-session-<random>/<runId>/run-0/session.jsonl",
+    "agentDirWrites": "<PI_CODING_AGENT_DIR>/missions/{index,projects/<cwd-hash>/...}, pi-subagents/last-seen-version.json, models-store.json (temp agent dir only)",
+    "workspaceWrites": "none observed for fixture single runs; mission artifacts created under agent dir not workspace"
+  },
+  "configFindings": {
+    "autoResume": {
+      "documentedDefault": true,
+      "codeCheck": "config.autoResume !== false",
+      "overrideFalseAccepted": true,
+      "nonBooleanBehavior": "warning logged; loader continued with default {} (effective autoResume true); autoResume is not in FAIL_CLOSED_CONFIG_KEYS",
+      "behavioralReopenTest": "NOT_RUN (deferred to PI-SUBAGENT-04)"
+    },
+    "disabledFeatures": {
+      "validNames": [
+        "agent-management",
+        "watchdog",
+        "panes",
+        "missions",
+        "lane-management",
+        "spawn-budget-grants",
+        "preflight",
+        "lane-metadata",
+        "gates",
+        "usage-budgets",
+        "tool-budgets",
+        "control-overrides",
+        "extension-bindings",
+        "external-machines",
+        "session-sharing",
+        "workflow-scripts"
+      ],
+      "unknownRejectedAtLoad": true,
+      "toolEffect": "removes feature tools (e.g. subagent_workflow); subagent schema fields unchanged",
+      "missionsCaveat": "disabledFeatures includes missions but foreground/async runs still auto-created mission artifacts (agent/missions and run mission.json); missions auto-attach remains configured until explicitly disabled"
+    },
+    "removed091Keys": [
+      "toolActivation",
+      "toolDescriptionMode",
+      "waitTool"
+    ],
+    "asyncDefault": {
+      "omittedAsyncObservedBackground": true,
+      "receiptKeys": [
+        "asyncDir",
+        "asyncId",
+        "deadlineAt",
+        "..."
+      ]
+    }
+  },
+  "limitations": [
+    "Windows 10 22H2/19045 and Linux NOT_RUN (macOS arm64 only).",
+    "Notification batching observed ~1.5-2s after child terminal in both fixture and magpie async runs; exact completionBatch default not separately measured.",
+    "autoResume reopen behavior NOT_RUN in 01.",
+    "No authorization/permission ceiling hardening (denyExtensions/tool allowlists/capability ceiling) was enabled in 01 probe; observed background disableAmbientExtensions=false by default.",
+    "PID reuse risk: status.json PID is not sufficient for safe cleanup; verified stop required start-time + command token + process-table match; stale status after SIGTERM remains state=running with unknown proof and must be reconciled by host (04)."
+  ],
+  "status": "PASS (macOS arm64 probes; Windows/Linux NOT_RUN; no production code changed)"
+}

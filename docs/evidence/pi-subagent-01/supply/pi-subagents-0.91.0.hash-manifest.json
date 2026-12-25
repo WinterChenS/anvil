@@ -1,0 +1,111 @@
+{
+  "schema": 1,
+  "generatedAt": "2026-12-25T15:44:58.578Z",
+  "note": "pi-subagents 0.91.0 official registry.npmjs.org runtime dependency closure (host peers excluded)",
+  "lockfile": "package-lock.json",
+  "lockfileVersion": 3,
+  "packageCount": 7,
+  "totalTarballBytes": 4823100,
+  "missing": [],
+  "packages": [
+    {
+      "name": "@js-temporal/polyfill",
+      "version": "0.5.1",
+      "tarball": "https://registry.npmjs.org/@js-temporal/polyfill/-/polyfill-0.5.1.tgz",
+      "integrity": "sha512-hloP58zRVCRSpgDxmqCWJNlizAlUgJFqG2ypq79DCvyv9tHjRYMDOcPFjzfl/A1/YxDvRCZz8wvZvmapQnKwFQ==",
+      "sha256": "c99a4da5678a55a33dfd30c977852dfac9bbe7b8bac73999f1858c167be6b3e3",
+      "sizeBytes": 723054,
+      "license": "ISC",
+      "dev": false,
+      "optional": false,
+      "peer": false,
+      "engines": {
+        "node": ">=12"
+      }
+    },
+    {
+      "name": "acorn",
+      "version": "8.18.0",
+      "tarball": "https://registry.npmjs.org/acorn/-/acorn-8.18.0.tgz",
+      "integrity": "sha512-lGq+9yr1/GuAWaVYIHRjvvySG5/4VfKIvC8EWxStPdcDh/Ka7FG3twP6v4d5BkravUilhIAsG4Qj83t02LWUPQ==",
+      "sha256": "0ad4c0f28f9bc5bb6f3eb879b4fd38265def6d7e1e5d61f96f78ee6a8a7be94a",
+      "sizeBytes": 133521,
+      "license": "MIT",
+      "dev": false,
+      "optional": false,
+      "peer": false,
+      "engines": {
+        "node": ">=0.4.0"
+      }
+    },
+    {
+      "name": "jiti",
+      "version": "2.7.0",
+      "tarball": "https://registry.npmjs.org/jiti/-/jiti-2.7.0.tgz",
+      "integrity": "sha512-AC/7JofJvZGrrneWNaEnJeOLUx+JlGt7tNa0wZiRPT4MY1wmfKjt2+6O2p2uz2+skll8OZZmJMNqeke7kKbNgQ==",
+      "sha256": "8dd0d365fb49c0e7cc42d6a00df6fb2da9056fc24492094346fc34ecdbcf28ca",
+      "sizeBytes": 427320,
+      "license": "MIT",
+      "dev": false,
+      "optional": false,
+      "peer": false,
+      "engines": null
+    },
+    {
+      "name": "jsbi",
+      "version": "4.3.2",
+      "tarball": "https://registry.npmjs.org/jsbi/-/jsbi-4.3.2.tgz",
+      "integrity": "sha512-9fqMSQbhJykSeii05nxKl4m6Eqn2P6rOlYiS+C5Dr/HPIU/7yZxu5qzbs40tgaFORiw2Amd0mirjxatXYMkIew==",
+      "sha256": "131d13488f0f400a0770eaca495749cddef34d315f7aeb248fc501f7538b378e",
+      "sizeBytes": 127038,
+      "license": "Apache-2.0",
+      "dev": false,
+      "optional": false,
+      "peer": false,
+      "engines": null
+    },
+    {
+      "name": "pi-subagents",
+      "version": "0.91.0",
+      "tarball": "https://registry.npmjs.org/pi-subagents/-/pi-subagents-0.91.0.tgz",
+      "integrity": "sha512-dLDCSAYWqO9kRz92hA1JFnj7cBA32PDg0Q9TrHSkrx7h/qT3aceG0bNQIMWm6oBSd8Ao7x/Oz1VKyBOzraw9wg==",
+      "sha256": "39b040b6ddcf3eb1ac12ac7658cf693bc75925f9bdae565c399e730504d4cffa",
+      "sizeBytes": 2753064,
+      "license": "MIT",
+      "dev": false,
+      "optional": false,
+      "peer": false,
+      "engines": null
+    },
+    {
+      "name": "undici",
+      "version": "8.12.4",
+      "tarball": "https://registry.npmjs.org/undici/-/undici-8.12.4.tgz",
+      "integrity": "sha512-8Mx+uNKKER2bA4AdtedkqRbwUCIJFr2nJckXRe5yrDqzePqwLP7VNcctN8/XdmDSbF7mS+jJKIszlL+vbam1VA==",
+      "sha256": "26058cdb2174623666e823e6b44ccfef8d5c1955107f979b8083904b61a0ce6e",
+      "sizeBytes": 547266,
+      "license": "MIT",
+      "dev": false,
+      "optional": false,
+      "peer": false,
+      "engines": {
+        "node": ">=22.19.0"
+      }
+    },
+    {
+      "name": "yaml",
+      "version": "2.8.3",
+      "tarball": "https://registry.npmjs.org/yaml/-/yaml-2.8.3.tgz",
+      "integrity": "sha512-AvbaCLOO2Otw/lW5bmh9d/WEdcDFdQp2Z2ZUH3pX9U2ihyUY0nvLv7J6TrWowklRGPYbB/IuIMfYgxaCPg5Bpg==",
+      "sha256": "9539805d7447def2bed5c5b4acacc283362c5e80abc5d93472b2f35f0cbf85ad",
+      "sizeBytes": 111837,
+      "license": "ISC",
+      "dev": false,
+      "optional": false,
+      "peer": false,
+      "engines": {
+        "node": ">= 14.6"
+      }
+    }
+  ]
+}

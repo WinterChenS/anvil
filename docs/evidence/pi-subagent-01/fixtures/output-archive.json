@@ -1,0 +1,13 @@
+{
+  "createdAt": 1790000003106,
+  "entries": [
+    {
+      "agent": "scout",
+      "path": "<artifacts>/outputs/<run>/context.md",
+      "resultIndex": 0,
+      "source": "saved-output"
+    }
+  ],
+  "runId": "00000000-0000-4000-8000-000000000001",
+  "version": 1
+}

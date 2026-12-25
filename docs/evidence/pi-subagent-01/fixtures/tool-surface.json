@@ -1,0 +1,135 @@
+{
+  "versions": {
+    "pi": "1.11.0",
+    "extension": "pi-subagents 0.91.0",
+    "node": "24.16.0"
+  },
+  "uiWidgetRequest": {
+    "method": "setWidget",
+    "widgetKey": "subagent-async"
+  },
+  "defaultConfig": {
+    "parentToolNames": [
+      "bash",
+      "contact_supervisor",
+      "edit",
+      "read",
+      "subagent",
+      "subagent_agents",
+      "subagent_reply",
+      "subagent_resume",
+      "subagent_status",
+      "subagent_steer",
+      "subagent_stop",
+      "subagent_wait",
+      "subagent_workflow",
+      "tool_search",
+      "write"
+    ],
+    "subagentSchema": {
+      "topLevelPropertyNames": [
+        "agent",
+        "async",
+        "context",
+        "cwd",
+        "label",
+        "model",
+        "options",
+        "output",
+        "task",
+        "tasks",
+        "timeoutMs",
+        "worktree"
+      ],
+      "requiredCount": null,
+      "descriptionLength": null
+    },
+    "childToolNames": [
+      "bash",
+      "contact_supervisor",
+      "find",
+      "grep",
+      "ls",
+      "read",
+      "write"
+    ],
+    "extensionCommands": [
+      "llama",
+      "mcp",
+      "prompt-workflow",
+      "run",
+      "subagent-cost",
+      "subagents",
+      "subagents-check-profile",
+      "subagents-detach",
+      "subagents-doctor",
+      "subagents-fleet",
+      "subagents-generate-profiles",
+      "subagents-guide",
+      "subagents-inspect-rpc",
+      "subagents-load-profile",
+      "subagents-models",
+      "subagents-profiles",
+      "subagents-refine",
+      "subagents-refresh-provider-models",
+      "subagents-steer",
+      "subagents-stop",
+      "subagents-watchdog"
+    ]
+  },
+  "hardenedConfig": {
+    "configKeys": [
+      "autoResume",
+      "disabledFeatures"
+    ],
+    "disabledFeatures": [
+      "agent-management",
+      "watchdog",
+      "panes",
+      "missions",
+      "lane-management",
+      "spawn-budget-grants",
+      "preflight",
+      "lane-metadata",
+      "gates",
+      "usage-budgets",
+      "tool-budgets",
+      "control-overrides",
+      "extension-bindings",
+      "external-machines",
+      "session-sharing",
+      "workflow-scripts"
+    ],
+    "parentToolNames": [
+      "bash",
+      "contact_supervisor",
+      "edit",
+      "read",
+      "subagent",
+      "subagent_agents",
+      "subagent_reply",
+      "subagent_resume",
+      "subagent_status",
+      "subagent_steer",
+      "subagent_stop",
+      "subagent_wait",
+      "tool_search",
+      "write"
+    ],
+    "removedVsDefault": [
+      "subagent_workflow"
+    ],
+    "extensionCommandsSameAsDefault": true
+  },
+  "omittedAsyncDefault": {
+    "observedBackground": true,
+    "receiptHasAsyncDir": true,
+    "receiptHasAsyncId": true,
+    "runnerSpawned": true
+  },
+  "notes": [
+    "Config.toolActivation/toolDescriptionMode/waitTool are removed in 0.91.0 and fail config loading.",
+    "0.91.0 declares nine subagent tools plus contact_supervisor; rare tools load through tool_search.",
+    "DisabledFeatures removes tools (not fields); subagent schema keeps the same 12 top-level fields in both configs."
+  ]
+}

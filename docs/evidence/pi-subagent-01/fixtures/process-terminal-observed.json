@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "runId": "00000000-0000-4000-8000-000000000001",
+  "runnerProcessInstanceId": "instance-fixture-0001",
+  "state": "observed",
+  "observedAt": 1790000000000,
+  "instances": [
+    {
+      "kind": "runner",
+      "processInstanceId": "instance-fixture-0001",
+      "closeObservedAt": 1790000000000,
+      "exitCode": 0,
+      "signal": null
+    }
+  ],
+  "resumeDisposition": "resumable"
+}

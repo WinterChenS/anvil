@@ -1,0 +1,128 @@
+{
+  "artifactsDir": "<state>/tmp/pi-subagents-uid-<uid>/artifacts",
+  "bootId": "boot-fixture-0001",
+  "chainStepCount": 1,
+  "completionOwnerId": "session-fixture-parent-0001",
+  "completionOwnerProcess": {
+    "bootId": "boot-fixture-0001",
+    "pid": 42001
+  },
+  "currentStep": 0,
+  "cwd": "<workspace>",
+  "deadlineAt": 1790000090000,
+  "lastActivityAt": 1790000003106,
+  "lastUpdate": 1790000003106,
+  "launchContractDigest": "sha256:fixture-launch-contract",
+  "launchResolvedExtensions": {
+    "version": 1,
+    "source": "launch-resolved",
+    "disableAmbientExtensions": false,
+    "runtime": [
+      "sha256:fixture000000000000"
+    ],
+    "configured": [],
+    "required": [],
+    "effective": [
+      "sha256:fixture000000000000"
+    ],
+    "omitted": {
+      "runtime": 0,
+      "configured": 0,
+      "required": 0,
+      "effective": 0
+    }
+  },
+  "lifecycleArtifactVersion": 3,
+  "mode": "single",
+  "outputFile": "<state>/tmp/pi-subagents-uid-<uid>/async-subagent-runs/00000000-0000-4000-8000-000000000001/output-0.log",
+  "outputs": {},
+  "parallelGroups": [],
+  "pid": 42001,
+  "runFanoutBudget": {
+    "limit": 64,
+    "remaining": 63,
+    "used": 1
+  },
+  "runId": "00000000-0000-4000-8000-000000000001",
+  "sessionDir": "<state>/tmp/pi-subagents-uid-<uid>/pi-subagent-session-xxxxxx",
+  "sessionFile": "<state>/tmp/pi-subagent-session-xxxxxx/00000000-0000-4000-8000-000000000001/run-0/session.jsonl",
+  "sessionId": "session-fixture-parent-0001",
+  "startedAt": 1790000000000,
+  "state": "complete",
+  "steering": {},
+  "timeoutMs": 90000,
+  "toolCallId": "call_fixture_1",
+  "totalCost": {
+    "inputTokens": 2632,
+    "outputTokens": 257,
+    "costUsd": 0
+  },
+  "totalTokens": {
+    "input": 2632,
+    "output": 257,
+    "total": 2889,
+    "window": 2632,
+    "windowPeak": 2632
+  },
+  "turnCount": 1,
+  "endedAt": 1790000003106,
+  "steps": [
+    {
+      "agent": "scout",
+      "context": "fresh",
+      "contextLimit": 128000,
+      "durationMs": 3106,
+      "endedAt": 1790000003106,
+      "exitCode": 0,
+      "label": "fixture-child",
+      "launchContractDigest": "sha256:fixture-launch-contract",
+      "launchModel": "fixture/deterministic-1:low",
+      "launchThinking": "low",
+      "launchResolvedExtensions": {
+        "version": 1,
+        "source": "launch-resolved",
+        "disableAmbientExtensions": false,
+        "runtime": [
+          "sha256:fixture000000000000"
+        ],
+        "configured": [],
+        "required": [],
+        "effective": [
+          "sha256:fixture000000000000"
+        ],
+        "omitted": {
+          "runtime": 0,
+          "configured": 0,
+          "required": 0,
+          "effective": 0
+        }
+      },
+      "model": "fixture/deterministic-1",
+      "thinking": "low",
+      "resolvedModel": {
+        "provider": "fixture",
+        "model": "deterministic-1"
+      },
+      "status": "complete",
+      "turnCount": 1,
+      "startedAt": 1790000000000,
+      "sessionFile": "<state>/tmp/pi-subagent-session-xxxxxx/00000000-0000-4000-8000-000000000001/run-0/session.jsonl",
+      "processTerminal": {
+        "version": 1,
+        "runId": "00000000-0000-4000-8000-000000000001",
+        "runnerProcessInstanceId": "instance-fixture-0001",
+        "state": "pending"
+      },
+      "description": "<synthetic fixture description>",
+      "recentOutput": "<omitted>",
+      "recentTools": [],
+      "skills": []
+    }
+  ],
+  "processTerminal": {
+    "version": 1,
+    "runId": "00000000-0000-4000-8000-000000000001",
+    "runnerProcessInstanceId": "instance-fixture-0001",
+    "state": "pending"
+  }
+}

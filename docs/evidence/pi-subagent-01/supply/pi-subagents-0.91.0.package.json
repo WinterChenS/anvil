@@ -1,0 +1,10 @@
+{
+  "name": "anvil-pi-subagents-01-supply",
+  "version": "0.0.0",
+  "private": true,
+  "description": "PI-SUBAGENT-01 official-registry dependency closure for pi-subagents 0.91.0 (host peers excluded)",
+  "license": "MIT",
+  "dependencies": {
+    "pi-subagents": "0.91.0"
+  }
+}

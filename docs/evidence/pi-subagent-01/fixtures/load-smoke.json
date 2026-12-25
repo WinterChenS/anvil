@@ -1,0 +1,210 @@
+{
+  "scenario": "load-smoke",
+  "node": "v24.16.0",
+  "cases": [
+    {
+      "mode": "copy-only",
+      "node": "v24.16.0",
+      "piVersion": "1.11.0",
+      "extensionVersion": "0.91.0",
+      "error": "timeout waiting for response get_state",
+      "exit": {
+        "code": 1,
+        "signal": null
+      },
+      "moduleResolutionErrors": [
+        "Cannot find module 'yaml'"
+      ],
+      "stderrMatch": [
+        "Error: Failed to load extension \"<run>/scenarios/load-smoke/copy-only/agent/extensions/pi-subagents/bundle/index.js\": Failed to load extension: Cannot find module 'yaml'"
+      ]
+    },
+    {
+      "mode": "full-closure",
+      "node": "v24.16.0",
+      "piVersion": "1.11.0",
+      "extensionVersion": "0.91.0",
+      "get_state": {
+        "success": true,
+        "dataShape": {
+          "autoCompactionEnabled": "boolean",
+          "followUpMode": "string",
+          "isCompacting": "boolean",
+          "isStreaming": "boolean",
+          "messageCount": "number",
+          "model": {
+            "api": "string",
+            "baseUrl": "string",
+            "contextWindow": "number",
+            "cost": "object",
+            "id": "string",
+            "input": {
+              "type": "array",
+              "len": 0,
+              "item": null
+            },
+            "maxTokens": "number",
+            "name": "string",
+            "provider": "string",
+            "reasoning": "boolean"
+          },
+          "pendingMessageCount": "number",
+          "sessionId": "string",
+          "steeringMode": "string",
+          "thinkingLevel": "string"
+        },
+        "safe": {
+          "thinkingLevel": "off",
+          "isStreaming": false,
+          "messageCount": 0,
+          "modelPresent": true,
+          "sessionFilePresent": false
+        }
+      },
+      "get_commands": {
+        "success": true,
+        "count": 21,
+        "commands": [
+          {
+            "name": "llama",
+            "source": "extension",
+            "origin": "top-level",
+            "scope": "temporary"
+          },
+          {
+            "name": "mcp",
+            "source": "extension",
+            "origin": "top-level",
+            "scope": "temporary"
+          },
+          {
+            "name": "prompt-workflow",
+            "source": "extension",
+            "origin": "top-level",
+            "scope": "user"
+          },
+          {
+            "name": "run",
+            "source": "extension",
+            "origin": "top-level",
+            "scope": "user"
+          },
+          {
+            "name": "subagent-cost",
+            "source": "extension",
+            "origin": "top-level",
+            "scope": "user"
+          },
+          {
+            "name": "subagents",
+            "source": "extension",
+            "origin": "top-level",
+            "scope": "user"
+          },
+          {
+            "name": "subagents-check-profile",
+            "source": "extension",
+            "origin": "top-level",
+            "scope": "user"
+          },
+          {
+            "name": "subagents-detach",
+            "source": "extension",
+            "origin": "top-level",
+            "scope": "user"
+          },
+          {
+            "name": "subagents-doctor",
+            "source": "extension",
+            "origin": "top-level",
+            "scope": "user"
+          },
+          {
+            "name": "subagents-fleet",
+            "source": "extension",
+            "origin": "top-level",
+            "scope": "user"
+          },
+          {
+            "name": "subagents-generate-profiles",
+            "source": "extension",
+            "origin": "top-level",
+            "scope": "user"
+          },
+          {
+            "name": "subagents-guide",
+            "source": "extension",
+            "origin": "top-level",
+            "scope": "user"
+          },
+          {
+            "name": "subagents-inspect-rpc",
+            "source": "extension",
+            "origin": "top-level",
+            "scope": "user"
+          },
+          {
+            "name": "subagents-load-profile",
+            "source": "extension",
+            "origin": "top-level",
+            "scope": "user"
+          },
+          {
+            "name": "subagents-models",
+            "source": "extension",
+            "origin": "top-level",
+            "scope": "user"
+          },
+          {
+            "name": "subagents-profiles",
+            "source": "extension",
+            "origin": "top-level",
+            "scope": "user"
+          },
+          {
+            "name": "subagents-refine",
+            "source": "extension",
+            "origin": "top-level",
+            "scope": "user"
+          },
+          {
+            "name": "subagents-refresh-provider-models",
+            "source": "extension",
+            "origin": "top-level",
+            "scope": "user"
+          },
+          {
+            "name": "subagents-steer",
+            "source": "extension",
+            "origin": "top-level",
+            "scope": "user"
+          },
+          {
+            "name": "subagents-stop",
+            "source": "extension",
+            "origin": "top-level",
+            "scope": "user"
+          },
+          {
+            "name": "subagents-watchdog",
+            "source": "extension",
+            "origin": "top-level",
+            "scope": "user"
+          }
+        ]
+      },
+      "extensionUiRequests": [
+        {
+          "method": "setWidget",
+          "widgetKey": "subagent-async"
+        }
+      ],
+      "exit": {
+        "code": 0,
+        "signal": null
+      },
+      "moduleResolutionErrors": [],
+      "stderrMatch": []
+    }
+  ]
+}

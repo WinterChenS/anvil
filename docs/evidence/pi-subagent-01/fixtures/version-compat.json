@@ -1,0 +1,142 @@
+{
+  "node": "24.16.0",
+  "enginesPi": {
+    "1.8.0": "node >=22.19.0",
+    "1.11.0": "node >=22.19.0"
+  },
+  "baseline": {
+    "packageJsonVersion": "1.8.0",
+    "nestedVersions": {
+      "pi-agent-core": "1.8.0",
+      "pi-ai": "1.8.0",
+      "pi-codemode": "1.8.0",
+      "pi-mcp": "1.8.0",
+      "pi-schema": "1.8.0",
+      "pi-telemetry": "1.8.0",
+      "pi-tui": "1.8.0"
+    },
+    "cliVersionStdout": "1.8.0",
+    "get_commands_count": 2,
+    "get_commands": [
+      {
+        "name": "llama",
+        "source": "extension",
+        "scope": "temporary",
+        "origin": "top-level"
+      },
+      {
+        "name": "mcp",
+        "source": "extension",
+        "scope": "temporary",
+        "origin": "top-level"
+      }
+    ],
+    "packagePaths": {
+      "distBundleCli": true,
+      "examplesSubagent": true,
+      "piAiProvidersAll": true,
+      "piMcpIndex": true,
+      "typebox": true
+    }
+  },
+  "upgraded": {
+    "packageJsonVersion": "1.11.0",
+    "nestedVersions": {
+      "pi-agent-core": "1.11.0",
+      "pi-ai": "1.11.0",
+      "pi-codemode": "1.11.0",
+      "pi-mcp": "1.11.0",
+      "pi-schema": "1.11.0",
+      "pi-telemetry": "1.11.0",
+      "pi-tui": "1.11.0"
+    },
+    "cliVersionStdout": "1.11.0",
+    "get_commands_count": 2,
+    "get_commands": [
+      {
+        "name": "llama",
+        "source": "extension",
+        "scope": "temporary",
+        "origin": "top-level"
+      },
+      {
+        "name": "mcp",
+        "source": "extension",
+        "scope": "temporary",
+        "origin": "top-level"
+      }
+    ],
+    "packagePaths": {
+      "distBundleCli": true,
+      "examplesSubagent": true,
+      "piAiProvidersAll": true,
+      "piMcpIndex": true,
+      "typebox": true
+    }
+  },
+  "get_state_shape_identical": true,
+  "packageComparison": {
+    "fileCount_1_8_0": 1345,
+    "fileCount_1_11_0": 1363,
+    "examples_subagent_identical": true,
+    "subagent_index_sha256_1_8_0": "530aeb84f0d5de60716c50b267bbe53a3b28824fab9534964f339b19b74ecfa0",
+    "subagent_index_sha256_1_11_0": "530aeb84f0d5de60716c50b267bbe53a3b28824fab9534964f339b19b74ecfa0",
+    "subagent_agents_sha256_both": "cc85ecd33b89aa575bea3d2a9a9da7654a6305da4de02e5041aa5342a1de29b4",
+    "docs_rpc_commands_sha256_both": "a9b930a96292138e3f06dc9d1346294814eb481b83d77ac705e5047ff7abc2b9",
+    "docs_json_sha256_both": "f103191816fdcf3627dfc98b89acad8a28eee737697130ddaeb2581131213543",
+    "schemas_list_same": true,
+    "schemas_changed": [
+      "models.schema.json",
+      "settings.schema.json"
+    ],
+    "docs_changed": [
+      "codemode.md",
+      "custom-provider.md",
+      "extensions.md",
+      "llama-cpp.md",
+      "mcp.md",
+      "models-configuration.md",
+      "models.md",
+      "providers.md",
+      "sdk.md",
+      "settings.md",
+      "subscriptions.md",
+      "usage.md"
+    ],
+    "dist_changed_entries": 756,
+    "manifestExpectedPathsAllPresent_1_11_0": {
+      "cli": "dist/bundle/cli.js",
+      "piAi": "@earendil-works/pi-ai/dist/providers/all.js",
+      "piMcp": "@earendil-works/pi-mcp/dist/index.js",
+      "subagentExample": "examples/extensions/subagent/index.ts",
+      "typebox": "typebox/build/index.mjs"
+    },
+    "nestedPackageExportChanges": {
+      "pi-codemode": {
+        "added": [
+          "./names",
+          "./discovery"
+        ],
+        "removed": []
+      },
+      "others": "exports identical (pi-agent-core, pi-ai, pi-mcp, pi-schema, pi-telemetry, pi-tui)"
+    },
+    "apiDocChanges": {
+      "extensions.md": [
+        "getAllTools includes outputSchema",
+        "new pi.registerPendingNamespace(namespace, ready) / pi.getPendingNamespaces()",
+        "ToolDefinition.directCallError(name, loadout)",
+        "removed note that built-in tools strip leading @; file tools try as-written path spellings"
+      ],
+      "CHANGELOG_breaking_1_9_to_1_11": [
+        "codemode reachesTools returns no tools; late-registered tools use pi.registerPendingNamespace() instead"
+      ]
+    },
+    "packageJsonDependencyChanges": {
+      "minimatch": "11.0.9 -> 11.0.13",
+      "@earendil-works/*": "1.8.0 -> 1.11.0",
+      "others": "same versions"
+    },
+    "adapterImpact": "Existing installer/adapters paths (dist/bundle/cli.js, pi-ai/dist/providers/all.js, pi-mcp/dist/index.js, examples/extensions/subagent) remain valid; RPC get_state/get_commands shape identical. Extension API/docs changes and new schemas require review before enabling newer extension features; pi-subagents 0.91.0 itself changes tool surface/config."
+  }
+}

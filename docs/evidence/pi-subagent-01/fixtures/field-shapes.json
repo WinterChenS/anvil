@@ -1,0 +1,486 @@
+{
+  "schema": 1,
+  "note": "Type/field shapes extracted from actual Pi 1.11.0 + pi-subagents 0.91.0 outputs; string values are type names, not content.",
+  "statusRunningKilledStale": {
+    "bootId": "string",
+    "chainStepCount": "number",
+    "completionOwnerId": "string",
+    "completionOwnerProcess": {
+      "bootId": "string",
+      "pid": "number"
+    },
+    "currentStep": "number",
+    "lastUpdate": "number",
+    "lifecycleArtifactVersion": "number",
+    "mode": "string",
+    "pid": "number",
+    "processTerminal": {
+      "instances": {
+        "type": "array",
+        "len": 1,
+        "item": "object"
+      },
+      "reason": "string",
+      "runId": "string",
+      "runnerProcessInstanceId": "string",
+      "state": "string",
+      "version": "number"
+    },
+    "runId": "string",
+    "sessionId": "string",
+    "startedAt": "number",
+    "state": "string",
+    "steps": {
+      "type": "array",
+      "len": 1,
+      "item": {
+        "agent": "string",
+        "contextLimit": "number",
+        "label": "string",
+        "model": "string",
+        "processTerminal": "object",
+        "status": "string"
+      }
+    },
+    "toolCallId": "string"
+  },
+  "statusCompleteParentExit": {
+    "artifactsDir": "string",
+    "bootId": "string",
+    "chainStepCount": "number",
+    "completionOwnerId": "string",
+    "completionOwnerProcess": {
+      "bootId": "string",
+      "pid": "number"
+    },
+    "currentStep": "number",
+    "cwd": "string",
+    "deadlineAt": "number",
+    "endedAt": "number",
+    "lastActivityAt": "number",
+    "lastUpdate": "number",
+    "launchContractDigest": "string",
+    "launchResolvedExtensions": {
+      "configured": {
+        "type": "array",
+        "len": 0,
+        "item": null
+      },
+      "disableAmbientExtensions": "boolean",
+      "effective": {
+        "type": "array",
+        "len": 1,
+        "item": "string"
+      },
+      "omitted": {
+        "configured": "number",
+        "effective": "number",
+        "required": "number",
+        "runtime": "number"
+      },
+      "required": {
+        "type": "array",
+        "len": 0,
+        "item": null
+      },
+      "runtime": {
+        "type": "array",
+        "len": 1,
+        "item": "string"
+      },
+      "source": "string",
+      "version": "number"
+    },
+    "lifecycleArtifactVersion": "number",
+    "mode": "string",
+    "outputFile": "string",
+    "outputs": {},
+    "parallelGroups": {
+      "type": "array",
+      "len": 0,
+      "item": null
+    },
+    "pid": "number",
+    "processTerminal": {
+      "runId": "string",
+      "runnerProcessInstanceId": "string",
+      "state": "string",
+      "version": "number"
+    },
+    "runFanoutBudget": {
+      "limit": "number",
+      "remaining": "number",
+      "used": "number"
+    },
+    "runId": "string",
+    "sessionDir": "string",
+    "sessionFile": "string",
+    "sessionId": "string",
+    "startedAt": "number",
+    "state": "string",
+    "steering": {
+      "delivered": "number",
+      "failed": "number",
+      "pending": "number",
+      "recent": {
+        "type": "array",
+        "len": 0,
+        "item": null
+      },
+      "recovered": "number",
+      "requested": "number",
+      "scheduled": "number"
+    },
+    "steps": {
+      "type": "array",
+      "len": 1,
+      "item": {
+        "acceptance": "object",
+        "agent": "string",
+        "context": "string",
+        "contextLimit": "number",
+        "description": "string",
+        "durationMs": "number",
+        "endedAt": "number",
+        "exitCode": "number",
+        "label": "string",
+        "lastActivityAt": "number",
+        "launchContractDigest": "string",
+        "launchModel": "string",
+        "launchResolvedExtensions": "object",
+        "launchThinking": "string",
+        "model": "string",
+        "processTerminal": "object",
+        "recentOutput": {
+          "type": "array",
+          "len": 1,
+          "item": null
+        },
+        "recentTools": {
+          "type": "array",
+          "len": 0,
+          "item": null
+        },
+        "resolvedModel": "object",
+        "sessionFile": "string",
+        "sessionName": "string",
+        "skills": {
+          "type": "array",
+          "len": 0,
+          "item": null
+        },
+        "startedAt": "number",
+        "status": "string",
+        "thinking": "string",
+        "tokens": "object",
+        "totalCost": "object",
+        "transcriptPath": "string",
+        "turnCount": "number"
+      }
+    },
+    "timeoutMs": "number",
+    "toolCallId": "string",
+    "totalCost": {
+      "costUsd": "number",
+      "inputTokens": "number",
+      "outputTokens": "number"
+    },
+    "totalTokens": {
+      "input": "number",
+      "output": "number",
+      "total": "number",
+      "window": "number",
+      "windowPeak": "number"
+    },
+    "turnCount": "number"
+  },
+  "statusCompleteLiveParent": {
+    "artifactsDir": "string",
+    "bootId": "string",
+    "chainStepCount": "number",
+    "completionOwnerId": "string",
+    "completionOwnerProcess": {
+      "bootId": "string",
+      "pid": "number"
+    },
+    "currentStep": "number",
+    "cwd": "string",
+    "deadlineAt": "number",
+    "endedAt": "number",
+    "lastActivityAt": "number",
+    "lastUpdate": "number",
+    "launchContractDigest": "string",
+    "launchResolvedExtensions": {
+      "configured": {
+        "type": "array",
+        "len": 0,
+        "item": null
+      },
+      "disableAmbientExtensions": "boolean",
+      "effective": {
+        "type": "array",
+        "len": 1,
+        "item": "string"
+      },
+      "omitted": {
+        "configured": "number",
+        "effective": "number",
+        "required": "number",
+        "runtime": "number"
+      },
+      "required": {
+        "type": "array",
+        "len": 0,
+        "item": null
+      },
+      "runtime": {
+        "type": "array",
+        "len": 1,
+        "item": "string"
+      },
+      "source": "string",
+      "version": "number"
+    },
+    "lifecycleArtifactVersion": "number",
+    "mode": "string",
+    "outputFile": "string",
+    "outputs": {},
+    "parallelGroups": {
+      "type": "array",
+      "len": 0,
+      "item": null
+    },
+    "pid": "number",
+    "processTerminal": {
+      "instances": {
+        "type": "array",
+        "len": 1,
+        "item": "object"
+      },
+      "observedAt": "number",
+      "resumeDisposition": "string",
+      "runId": "string",
+      "runnerProcessInstanceId": "string",
+      "state": "string",
+      "version": "number"
+    },
+    "runFanoutBudget": {
+      "limit": "number",
+      "remaining": "number",
+      "used": "number"
+    },
+    "runId": "string",
+    "sessionDir": "string",
+    "sessionFile": "string",
+    "sessionId": "string",
+    "startedAt": "number",
+    "state": "string",
+    "steering": {
+      "delivered": "number",
+      "failed": "number",
+      "pending": "number",
+      "recent": {
+        "type": "array",
+        "len": 0,
+        "item": null
+      },
+      "recovered": "number",
+      "requested": "number",
+      "scheduled": "number"
+    },
+    "steps": {
+      "type": "array",
+      "len": 1,
+      "item": {
+        "acceptance": "object",
+        "agent": "string",
+        "context": "string",
+        "contextLimit": "number",
+        "description": "string",
+        "durationMs": "number",
+        "endedAt": "number",
+        "exitCode": "number",
+        "label": "string",
+        "lastActivityAt": "number",
+        "launchContractDigest": "string",
+        "launchModel": "string",
+        "launchResolvedExtensions": "object",
+        "launchThinking": "string",
+        "model": "string",
+        "processTerminal": "object",
+        "recentOutput": {
+          "type": "array",
+          "len": 1,
+          "item": null
+        },
+        "recentTools": {
+          "type": "array",
+          "len": 0,
+          "item": null
+        },
+        "resolvedModel": "object",
+        "sessionFile": "string",
+        "sessionName": "string",
+        "skills": {
+          "type": "array",
+          "len": 0,
+          "item": null
+        },
+        "startedAt": "number",
+        "status": "string",
+        "thinking": "string",
+        "tokens": "object",
+        "totalCost": "object",
+        "transcriptPath": "string",
+        "turnCount": "number"
+      }
+    },
+    "timeoutMs": "number",
+    "toolCallId": "string",
+    "totalCost": {
+      "costUsd": "number",
+      "inputTokens": "number",
+      "outputTokens": "number"
+    },
+    "totalTokens": {
+      "input": "number",
+      "output": "number",
+      "total": "number",
+      "window": "number",
+      "windowPeak": "number"
+    },
+    "turnCount": "number"
+  },
+  "asyncResultFile": {
+    "agent": "string",
+    "artifactsDir": "string",
+    "asyncDir": "string",
+    "completionOwnerId": "string",
+    "completionOwnerProcess": {
+      "bootId": "string",
+      "pid": "number"
+    },
+    "cwd": "string",
+    "deadlineAt": "number",
+    "durationMs": "number",
+    "exitCode": "number",
+    "id": "string",
+    "intercomTarget": "string",
+    "launchContractDigest": "string",
+    "launchResolvedExtensions": {
+      "configured": {
+        "type": "array",
+        "len": 0,
+        "item": null
+      },
+      "disableAmbientExtensions": "boolean",
+      "effective": {
+        "type": "array",
+        "len": 1,
+        "item": "string"
+      },
+      "omitted": {
+        "configured": "number",
+        "effective": "number",
+        "required": "number",
+        "runtime": "number"
+      },
+      "required": {
+        "type": "array",
+        "len": 0,
+        "item": null
+      },
+      "runtime": {
+        "type": "array",
+        "len": 1,
+        "item": "string"
+      },
+      "source": "string",
+      "version": "number"
+    },
+    "lifecycleArtifactVersion": "number",
+    "mode": "string",
+    "outputs": {},
+    "results": {
+      "type": "array",
+      "len": 1,
+      "item": {
+        "acceptance": "object",
+        "agent": "string",
+        "artifactPaths": "object",
+        "context": "string",
+        "intercomTarget": "string",
+        "launchContractDigest": "string",
+        "launchResolvedExtensions": "object",
+        "model": "string",
+        "output": "string",
+        "outputState": "string",
+        "savedOutputPath": "string",
+        "sessionFile": "string",
+        "sessionName": "string",
+        "success": "boolean",
+        "thinking": "string",
+        "totalCost": "object",
+        "transcriptPath": "string",
+        "usage": "object"
+      }
+    },
+    "sessionFile": "string",
+    "sessionId": "string",
+    "state": "string",
+    "success": "boolean",
+    "summary": "string",
+    "timeoutMs": "number",
+    "timestamp": "number",
+    "toolCallId": "string",
+    "totalCost": {
+      "costUsd": "number",
+      "inputTokens": "number",
+      "outputTokens": "number"
+    },
+    "totalTokens": {
+      "input": "number",
+      "output": "number",
+      "total": "number",
+      "window": "number",
+      "windowPeak": "number"
+    },
+    "truncated": "boolean"
+  },
+  "completionReplay": {
+    "archivePath": "string",
+    "completedAt": "number",
+    "completion": {
+      "agent": "string",
+      "archivePath": "string",
+      "mode": "string",
+      "results": {
+        "type": "array",
+        "len": 1,
+        "item": "object"
+      },
+      "runId": "string",
+      "state": "string",
+      "success": "boolean"
+    },
+    "expiresAt": "number",
+    "runId": "string",
+    "sessionId": "string",
+    "version": "number"
+  },
+  "outputArchive": {
+    "createdAt": "number",
+    "entries": {
+      "type": "array",
+      "len": 1,
+      "item": {
+        "agent": "string",
+        "path": "string",
+        "resultIndex": "number",
+        "source": "string"
+      }
+    },
+    "runId": "string",
+    "version": "number"
+  }
+}

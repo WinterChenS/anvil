@@ -1,0 +1,13 @@
+{
+  "name": "anvil-runtime-pi",
+  "version": "0.0.0",
+  "private": true,
+  "description": "PI-SUBAGENT-01 official-registry probe input for Pi 1.11.0",
+  "license": "MIT",
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.11.0"
+  },
+  "engines": {
+    "node": "24.16.0"
+  }
+}

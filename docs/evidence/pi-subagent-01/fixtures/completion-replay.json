@@ -1,0 +1,35 @@
+{
+  "archivePath": "<state>/tmp/pi-subagents-uid-<uid>/async-subagent-results/output-archives/00000000-0000-4000-8000-000000000001.json",
+  "completedAt": 1790000003106,
+  "completion": {
+    "agent": "scout",
+    "archivePath": "<state>/tmp/pi-subagents-uid-<uid>/async-subagent-results/output-archives/00000000-0000-4000-8000-000000000001.json",
+    "mode": "single",
+    "results": [
+      {
+        "agent": "scout",
+        "artifactPaths": {
+          "inputPath": "<artifacts>/input.md",
+          "jsonlPath": "<artifacts>/transcript.jsonl",
+          "metadataPath": "<artifacts>/meta.json",
+          "outputPath": "<artifacts>/output.md",
+          "transcriptPath": "<artifacts>/transcript.jsonl"
+        },
+        "context": "fresh",
+        "model": "fixture/deterministic-1:low",
+        "output": "<omitted>",
+        "outputState": "present",
+        "savedOutputPath": "<artifacts>/outputs/<run>/context.md",
+        "success": true,
+        "thinking": "low"
+      }
+    ],
+    "runId": "00000000-0000-4000-8000-000000000001",
+    "state": "complete",
+    "success": true
+  },
+  "expiresAt": 1790000603106,
+  "runId": "00000000-0000-4000-8000-000000000001",
+  "sessionId": "session-fixture-parent-0001",
+  "version": 1
+}
