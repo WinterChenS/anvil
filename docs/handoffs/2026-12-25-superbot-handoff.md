@@ -10,11 +10,11 @@
 - 超级 Bot 隔离工作树 `/Volumes/work/anvil-wt/superbot-isolated`，分支 `feature/superbot-isolated`。停工现场有 15 个未提交源码文件，见 §3。先读文档再打开源码。
 - 原有对话修复工作树 `/Volumes/work/anvil-wt/chat-stability-20261225`，分支 `fix/chat-stability-20261225`。只有计划和调查，没有实现缺陷修复。
 - 文档可在两个隔离分支各自的 `docs` 中找到，文档已分别提交：
-  - [超级 Bot 设计](docs/superpowers/specs/2026-12-25-superbot-design.md)
-  - [超级 Bot 总计划](docs/superpowers/plans/2026-12-25-superbot.md)
-  - [浏览器增强计划](docs/superpowers/plans/2026-12-25-superbot-browser.md)
-  - [宿主 IPC 和动作草案](docs/superpowers/specs/2026-12-25-superbot-ipc.md)
-  - [原有对话修复计划](docs/superpowers/plans/2026-12-25-chat-stability.md)
+  - [超级 Bot 设计](../superpowers/specs/2026-12-25-superbot-design.md)
+  - [超级 Bot 总计划](../superpowers/plans/2026-12-25-superbot.md)
+  - [浏览器增强计划](../superpowers/plans/2026-12-25-superbot-browser.md)
+  - [宿主 IPC 和动作草案](../superpowers/specs/2026-12-25-superbot-ipc.md)
+  - [原有对话修复计划](../superpowers/plans/2026-12-25-chat-stability.md)
 - 独立归档目录 `/Volumes/work/anvil-wt/handoff-20261225`，保留交接正文副本、源码补丁、哈希、QA 用例、调查导出。可以用文件工具复制到其他工作树。
 
 ## 2. 停工记录和现有证据
@@ -98,7 +98,7 @@
 
 **子代理模型来源。** 需要逐层比较：角色配置/调用参数、父模型继承、实际运行 Pi 子进程元数据、完成后报告、界面显示。保持同步与后台两个入口、不重复派发；模型不可用须可解释且不可静默回退。要检查模型与思考等级的类型，精确处理提供商/模型名及中文/英文展示。以上是任务，不是现有能力。
 
-实施顺序在 [chat-stability plan](docs/superpowers/plans/2026-12-25-chat-stability.md)：上下文刷新先失败验证→最小修复→回归；再核对子代理与后台模式和模型链路。新增功能开发与这两项缺陷修复应各自隔离分支，不把未完成超级 Bot 混进验证。恢复工作应先审查这些历史计划，不继承旧任务自动重试状态。
+实施顺序在 [chat-stability plan](../superpowers/plans/2026-12-25-chat-stability.md)：上下文刷新先失败验证→最小修复→回归；再核对子代理与后台模式和模型链路。新增功能开发与这两项缺陷修复应各自隔离分支，不把未完成超级 Bot 混进验证。恢复工作应先审查这些历史计划，不继承旧任务自动重试状态。
 
 ## 7. QA 和真实验收边界
 
