@@ -136,11 +136,34 @@ export function captureAnchor(node: HTMLElement | null): ScrollAnchor | null {
  * scroll position. Writing this absolute value directly while the reader is
  * scrolling would drag them back to where the anchor was captured.
  */
+function attrValue(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+}
+
+/** One row by its anchor id: a direct lookup when the DOM supports it, with
+ *  the old full-list scan kept for test doubles that only implement
+ *  `querySelectorAll`. Called on every late image/layout tick, so scanning a
+ *  thousand-message subtree for one row is exactly what this avoids. */
+export function findAnchorRow(node: HTMLElement, id: string): HTMLElement | null {
+  if (typeof node.querySelector === 'function') {
+    return node.querySelector<HTMLElement>(`[data-anchor="${attrValue(id)}"]`)
+  }
+  for (const row of node.querySelectorAll<HTMLElement>(ANCHOR_SELECTOR)) {
+    if (row.dataset.anchor === id) return row
+  }
+  return null
+}
+
+/** The row's distance below the scroller's top edge, or null when gone. */
+export function anchorOffsetFor(node: HTMLElement, id: string): number | null {
+  const row = findAnchorRow(node, id)
+  if (!row) return null
+  return row.getBoundingClientRect().top - node.getBoundingClientRect().top
+}
+
 export function anchorPosition(node: HTMLElement | null, anchor: ScrollAnchor | null): number | null {
   if (!node || !anchor) return null
-  const row = Array.from(node.querySelectorAll<HTMLElement>(ANCHOR_SELECTOR)).find(
-    (candidate) => candidate.dataset.anchor === anchor.id,
-  )
+  const row = findAnchorRow(node, anchor.id)
   if (!row) return null
   const top = node.getBoundingClientRect().top
   return node.scrollTop + (row.getBoundingClientRect().top - top) - anchor.offset

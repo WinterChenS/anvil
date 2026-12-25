@@ -1,6 +1,9 @@
 import {
   Fragment,
+  createContext,
+  memo,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -93,6 +96,7 @@ import {
   type WorkerInfo,
 } from '../../host/tauri'
 import {
+  anchorOffsetFor,
   anchorPosition,
   bottomOffset,
   captureAnchor,
@@ -352,6 +356,39 @@ function partsByRun(events: SessionEvent[], shown: Set<string> = new Set()): Rec
  * shows up as its own block instead of being folded into the first one.
  */
 const EMPTY_SESSION_EVENTS: SessionEvent[] = []
+const EMPTY_MESSAGES: SessionMessage[] = []
+const EMPTY_RUN_IDS: Set<string> = new Set()
+const EMPTY_SKILLS: CatalogSkill[] = []
+const NOOP = () => undefined
+
+function sameMapEntries<T>(left: Record<string, T>, right: Record<string, T>): boolean {
+  const leftKeys = Object.keys(left)
+  const rightKeys = Object.keys(right)
+  if (leftKeys.length !== rightKeys.length) return false
+  for (const key of leftKeys) {
+    if (left[key] !== right[key]) return false
+  }
+  return true
+}
+
+function usageByRun(events: SessionEvent[]): Record<string, TurnUsage> {
+  const result: Record<string, TurnUsage> = {}
+  for (const [run, runEvents] of Object.entries(groupByRun(events))) {
+    const total = turnUsage(runEvents)
+    if (total) result[run] = total
+  }
+  return result
+}
+
+function stopReasonsByRun(events: SessionEvent[]): Record<string, string> {
+  const result: Record<string, string> = {}
+  for (const event of events) {
+    if (event.kind !== 'message_completed') continue
+    const reason = event.payload.stopReason
+    if (typeof reason === 'string' && reason !== '') result[event.runId] = reason
+  }
+  return result
+}
 
 function useRunDetail(
   sessionId: string | undefined,
@@ -359,6 +396,10 @@ function useRunDetail(
   turnEvents: SessionEvent[],
 ): {
   parts: Record<string, TurnPart[]>
+  /** Ledger-only parts, stable while only the live poll changes. */
+  storedParts: Record<string, TurnPart[]>
+  /** Live-poll parts for the in-flight run(s), rebuilt only with the poll. */
+  liveRunParts: Record<string, TurnPart[]>
   usage: Record<string, TurnUsage>
   shownNotices: Set<string>
   /** How each run's last assistant message ended: `stop`, `length`, `error`… */
@@ -399,63 +440,64 @@ function useRunDetail(
   const ledger =
     ledgerState.sessionId === sessionId ? ledgerState.events : EMPTY_SESSION_EVENTS
 
-  const stored = useMemo(() => partsByRun(ledger), [ledger])
+  // ---- historical (ledger) derivations -----------------------------------
+  // Only the ledger changes these. A streaming poll appending one event must
+  // not walk a thousand-row ledger again.
+  const storedParts = useMemo(() => partsByRun(ledger), [ledger])
+  const storedUsage = useMemo(() => usageByRun(ledger), [ledger])
+  const storedStopReasons = useMemo(() => stopReasonsByRun(ledger), [ledger])
+  // The in-flight run is identified by the first live row. Its id is stable
+  // while tokens stream, so the notice scan above is not repeated every tick.
+  const inFlightRunId = useMemo(() => turnEvents[0]?.runId ?? '', [turnEvents])
   // What the turns above have already shown. The run in flight is left out on
   // purpose: its own notice must print while it streams, not only once it
   // settles. Skipping it here also keeps the live turn from printing a line the
   // settled transcript already carries.
   const shownNotices = useMemo(() => {
-    const inFlight = turnEvents[0]?.runId
     return printedNotices(
-      inFlight ? ledger.filter((event) => event.runId !== inFlight) : ledger,
+      inFlightRunId ? ledger.filter((event) => event.runId !== inFlightRunId) : ledger,
     )
-  }, [ledger, turnEvents])
-  const live = useMemo(
+  }, [ledger, inFlightRunId])
+
+  // ---- live (poll) derivations -------------------------------------------
+  const liveRunParts = useMemo(
     () => partsByRun(turnEvents, new Set(shownNotices)),
     [turnEvents, shownNotices],
   )
+  const liveUsage = useMemo(() => usageByRun(turnEvents), [turnEvents])
+  const liveStopReasons = useMemo(() => stopReasonsByRun(turnEvents), [turnEvents])
+
+  // Merge without cloning historical run arrays: memoized transcript rows
+  // compare their `parts` prop by reference.
   const parts = useMemo(() => {
-    const merged: Record<string, TurnPart[]> = { ...stored }
-    for (const [run, runParts] of Object.entries(live)) {
+    if (Object.keys(liveRunParts).length === 0) return storedParts
+    const merged: Record<string, TurnPart[]> = { ...storedParts }
+    for (const [run, runParts] of Object.entries(liveRunParts)) {
       // A live prefix must never replace a fuller ledger snapshot. Ties go to
       // the live copy, which carries the tool results the reload may not have
       // stored yet.
       if (runParts.length >= (merged[run]?.length ?? 0)) merged[run] = runParts
     }
     return merged
-  }, [stored, live])
+  }, [storedParts, liveRunParts])
 
   // Per-turn tokens. The ledger is authoritative once the turn is written; the
   // run in flight is summed from the events polled so far, so the number grows
   // while the runtime works instead of appearing only at the end.
   const usage = useMemo(() => {
-    const result: Record<string, TurnUsage> = {}
-    for (const [run, runEvents] of Object.entries(groupByRun(ledger))) {
-      const total = turnUsage(runEvents)
-      if (total) result[run] = total
-    }
-    // The live poll is fresher than the ledger read for the run in flight.
-    for (const [run, runEvents] of Object.entries(groupByRun(turnEvents))) {
-      const total = turnUsage(runEvents)
-      if (total) result[run] = total
-    }
-    return result
-  }, [ledger, turnEvents])
+    if (Object.keys(liveUsage).length === 0) return storedUsage
+    return { ...storedUsage, ...liveUsage }
+  }, [storedUsage, liveUsage])
 
   // Why each run's last message ended. `length` is the one worth telling the
   // reader about: the model's output was cut off, so an answer may be missing
   // or half-written, and nothing else in the transcript says so.
   const stopReasons = useMemo(() => {
-    const result: Record<string, string> = {}
-    for (const event of [...ledger, ...turnEvents]) {
-      if (event.kind !== 'message_completed') continue
-      const reason = event.payload.stopReason
-      if (typeof reason === 'string' && reason !== '') result[event.runId] = reason
-    }
-    return result
-  }, [ledger, turnEvents])
+    if (Object.keys(liveStopReasons).length === 0) return storedStopReasons
+    return { ...storedStopReasons, ...liveStopReasons }
+  }, [storedStopReasons, liveStopReasons])
 
-  return { parts, usage, shownNotices, stopReasons }
+  return { parts, storedParts, liveRunParts, usage, shownNotices, stopReasons }
 }
 
 /**
@@ -643,7 +685,7 @@ export function restoreActivityFocus(
  * The rows render the same parts; nothing here reorders, copies or drops one,
  * so folding a row cannot change what the turn contains.
  */
-export function TurnPartsList({
+export const TurnPartsList = memo(function TurnPartsList({
   parts,
   live = false,
   phase,
@@ -803,7 +845,7 @@ export function TurnPartsList({
         <Markdown
           text={part.text}
           sources={sources}
-          onCite={onCite ?? (() => undefined)}
+          onCite={onCite ?? NOOP}
           onOpenPath={onOpenPath}
           onPathError={onPathError}
         />
@@ -966,7 +1008,7 @@ export function TurnPartsList({
       {activeThinkingRow}
     </div>
   )
-}
+})
 
 export function applyArchiveCompletedSubAgents(options: {
   archived: string[]
@@ -1398,17 +1440,17 @@ export default function ChatPage() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [sample, railOpen, railTab, newBrowserTab, closeBrowserTab, commitBrowserTabs])
 
-  const closePreview = () => {
+  const closePreview = useCallback(() => {
     setPreview(null)
     setRailTab('artifacts')
-  }
+  }, [])
 
   /** Read a file in the preview pane. `origin` says how to resolve its path. */
-  const showPreview = (path: string, origin: 'session' | 'path' = 'session') => {
+  const showPreview = useCallback((path: string, origin: 'session' | 'path' = 'session') => {
     setPreview({ path, origin })
     setRailOpen(true)
     setRailTab('file')
-  }
+  }, [])
 
   /**
    * Open a written file in the pane that can actually show it.
@@ -1423,7 +1465,7 @@ export default function ChatPage() {
    * `origin` is `path` for a file the answer named: that path is absolute and may
    * be outside the project, so the preview pane reads it without a session.
    */
-  const openPreview = (path: string, origin: 'session' | 'path' = 'session') => {
+  const openPreview = useCallback((path: string, origin: 'session' | 'path' = 'session') => {
     if (!previewOpensInBrowser(path)) {
       showPreview(path, origin)
       return
@@ -1458,10 +1500,10 @@ export default function ChatPage() {
         showPreview(path, origin)
         noticeRef.current?.(cause instanceof Error ? cause.message : String(cause))
       })
-  }
+  }, [showPreview, applyBrowserTabs, commitBrowserTabs])
 
   /** The same, for a path chip in an answer: resolved as it was written. */
-  const openPathLink = (path: string) => openPreview(path, 'path')
+  const openPathLink = useCallback((path: string) => openPreview(path, 'path'), [openPreview])
 
   const onThreadContextMenu = (event: React.MouseEvent<HTMLDivElement>) => {
     const target = event.target as Element | null
@@ -1553,6 +1595,21 @@ export default function ChatPage() {
     return anchor
   }, [])
 
+  /** Refresh the same anchor row after layout moved, without rescanning all rows. */
+  const refreshReadingAnchor = useCallback(
+    (node: HTMLElement) => {
+      const anchor = readingAnchorRef.current
+      if (!anchor) return rememberReadingAnchor(node)
+      const offset = anchorOffsetFor(node, anchor.id)
+      if (offset === null) return rememberReadingAnchor(node)
+      const next = { id: anchor.id, offset }
+      readingAnchorRef.current = next
+      readingAnchorBaseRef.current = node.scrollTop
+      return next
+    },
+    [rememberReadingAnchor],
+  )
+
   const resetReadingAnchor = useCallback(() => {
     readingAnchorRef.current = null
     readingAnchorBaseRef.current = 0
@@ -1620,20 +1677,20 @@ export default function ChatPage() {
         // live anchor so no later render can restore an old absolute position.
         if (Math.abs(delta) > 0.5) pendingLayoutDeltaRef.current += delta
         if (Math.abs(pendingLayoutDeltaRef.current) > 0.5) scheduleDeferredRestore()
-        rememberReadingAnchor(node)
+        refreshReadingAnchor(node)
         return
       }
       const total = pendingLayoutDeltaRef.current + delta
       pendingLayoutDeltaRef.current = 0
       clearDeferredRestore()
       if (Math.abs(total) > 0.5) applyReadingAnchorDelta(node, total)
-      rememberReadingAnchor(node)
+      refreshReadingAnchor(node)
     },
     [
       applyReadingAnchorDelta,
       clearDeferredRestore,
       readerIsActive,
-      rememberReadingAnchor,
+      refreshReadingAnchor,
       resetReadingAnchor,
       scheduleDeferredRestore,
     ],
@@ -1658,11 +1715,11 @@ export default function ChatPage() {
     }
     pendingLayoutDeltaRef.current = 0
     if (Math.abs(total) > 0.5) applyReadingAnchorDelta(node, total)
-    rememberReadingAnchor(node)
+    refreshReadingAnchor(node)
   }, [
     applyReadingAnchorDelta,
     readerIsActive,
-    rememberReadingAnchor,
+    refreshReadingAnchor,
     resetReadingAnchor,
     scheduleDeferredRestore,
   ])
@@ -1918,7 +1975,7 @@ export default function ChatPage() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [historyOpen])
 
-  const showNotice = (message: string) => setNotice(message)
+  const showNotice = useCallback((message: string) => setNotice(message), [])
   const showToast = useCallback((message: string, path?: string) => {
     setToast(path ? { message, path } : { message })
     window.setTimeout(
@@ -1997,7 +2054,7 @@ export default function ChatPage() {
   // other hand, already read the stored row — so a click there used to answer
   // "找不到该轮对话" about a turn the reader was watching. Hence the fallback by
   // turn index, which the row prints anyway.
-  const jumpToTurn = (runId: string, turn?: number) => {
+  const jumpToTurn = useCallback((runId: string, turn?: number) => {
     const thread = document.querySelector('[data-testid="chat-thread"]')
     const rows = thread
       ? Array.from(thread.querySelectorAll<HTMLElement>('[data-run]'))
@@ -2035,7 +2092,7 @@ export default function ChatPage() {
     }
     setFocusedRun(run)
     window.setTimeout(() => setFocusedRun((current) => (current === run ? null : current)), 2400)
-  }
+  }, [showNotice, markReaderActivity, stopPlacement, resetReadingAnchor, t])
 
   // A `[n]` marker is a real link to the sources pane: the number in the text
   // and the number in the rail are the same number, from the same read.
@@ -2051,7 +2108,7 @@ export default function ChatPage() {
     (request: UiRequest, answer: UiAnswer) => {
       void live.answerUi(request, answer)
     },
-    [live],
+    [live.answerUi],
   )
 
   // One export, with the overwrite confirm the store requires: the host refuses
@@ -2137,8 +2194,12 @@ export default function ChatPage() {
   // A steer is stored as a user message *and* as an event of the running turn.
   // The event is what the transcript renders (it sits between the steps it
   // interrupted); printing the message as well would show it twice.
-  const liveMessages = (live.current?.messages ?? []).filter(
-    (message) => !(message.meta as { steer?: boolean } | undefined)?.steer,
+  const liveMessages = useMemo(
+    () =>
+      (live.current?.messages ?? EMPTY_MESSAGES).filter(
+        (message) => !(message.meta as { steer?: boolean } | undefined)?.steer,
+      ),
+    [live.current?.messages],
   )
   // The stored ledger and the streaming timeline are two different render
   // paths. When a turn ends the host writes its assistant message before the
@@ -2147,12 +2208,21 @@ export default function ChatPage() {
   // running run exclusively in the streaming bubble, exactly like a steer.
   // A steer may add a second run to the same stream, so every run id in the
   // live events counts as "being streamed".
-  const streamingRunIds = live.running
-    ? new Set(live.turnEvents.map((event) => event.runId).filter((id): id is string => Boolean(id)))
-    : new Set<string>()
-  const visibleMessages = liveMessages.filter(
-    (message) =>
-      !(message.role === 'assistant' && message.runId && streamingRunIds.has(message.runId)),
+  const streamingRunIds = useMemo(() => {
+    if (!live.running) return EMPTY_RUN_IDS
+    return new Set(
+      live.turnEvents
+        .map((event) => event.runId)
+        .filter((id): id is string => Boolean(id)),
+    )
+  }, [live.running, live.turnEvents])
+  const visibleMessages = useMemo(
+    () =>
+      liveMessages.filter(
+        (message) =>
+          !(message.role === 'assistant' && message.runId && streamingRunIds.has(message.runId)),
+      ),
+    [liveMessages, streamingRunIds],
   )
 
   // The rail mirrors the transcript the page draws: one bar per round, in
@@ -2199,12 +2269,147 @@ export default function ChatPage() {
       ?.compaction,
   )
 
-  const lastUser = [...visibleMessages].reverse().find((message) => message.role === 'user')
+  const lastUser = useMemo(() => {
+    for (let index = visibleMessages.length - 1; index >= 0; index -= 1) {
+      if (visibleMessages[index].role === 'user') return visibleMessages[index]
+    }
+    return undefined
+  }, [visibleMessages])
   // Keyed by the user turn count and its words, not the row id or total
   // message count: the optimistic id is replaced and a finished turn appends an
   // assistant row, and neither of those is a new send. Keying on those made
   // completion re-run the send-lift animation and jump the page upward.
-  const lastUserKey = userPinKey(visibleMessages)
+  const lastUserKey = useMemo(() => userPinKey(visibleMessages), [visibleMessages])
+
+  const {
+    storedParts,
+    liveRunParts,
+    usage: usageByRun,
+    shownNotices,
+    stopReasons,
+  } = useRunDetail(liveSession?.id, live.running, live.turnEvents)
+  /**
+   * Each stored run's status, so a settled turn can be told from a lost one.
+   *
+   * The ledger on screen is the only source: a message whose run is missing
+   * here, or whose row carries no trusted end state, stays `unverified` in the
+   * row component, which then draws the original cards instead of guessing.
+   */
+  const runStatus = useMemo(() => {
+    const map = new Map<string, RunStatus>()
+    for (const run of live.current?.runs ?? []) map.set(run.id, run.status)
+    return map
+  }, [live.current?.runs])
+  // The stored answer for each run, read once per detail update instead of
+  // rescanning every message on every streamed token.
+  const answersByRun = useMemo(() => {
+    const map: Record<string, string> = {}
+    for (const message of liveMessages) {
+      if (message.role !== 'assistant' || !message.runId || message.text.trim() === '') continue
+      map[message.runId] = message.text
+    }
+    return map
+  }, [liveMessages])
+  // A settled turn's stored message is the full answer; the deltas are usually
+  // the same text. Folding them here keeps the timeline blocks in order without
+  // printing the answer twice. Historical runs keep their array references.
+  const storedPartsWithAnswer = useMemo(() => {
+    const merged: Record<string, TurnPart[]> = {}
+    for (const [runId, parts] of Object.entries(storedParts)) {
+      const text = answersByRun[runId]
+      merged[runId] = text !== undefined ? withStoredAnswer(parts, text) : parts
+    }
+    return merged
+  }, [storedParts, answersByRun])
+  // Only visible, non-streaming runs are read by the transcript. A live run's
+  // changing parts are therefore not mapped over historical rows at all.
+  const referencedRunIds = useMemo(() => {
+    const seen = new Set<string>()
+    const ids: string[] = []
+    for (const message of liveMessages) {
+      const runId = message.runId
+      if (!runId || streamingRunIds.has(runId) || seen.has(runId)) continue
+      seen.add(runId)
+      ids.push(runId)
+    }
+    return ids
+  }, [liveMessages, streamingRunIds])
+  const partsWithAnswerRef = useRef<Record<string, TurnPart[]> | null>(null)
+  const partsWithAnswer = useMemo(() => {
+    const overlaid: Record<string, TurnPart[]> = {}
+    let hasOverlay = false
+    for (const runId of referencedRunIds) {
+      const live = liveRunParts[runId]
+      const stored = storedParts[runId]
+      if (!live || live.length < (stored?.length ?? 0)) continue
+      const text = answersByRun[runId]
+      const next = text !== undefined ? withStoredAnswer(live, text) : live
+      if (next !== storedPartsWithAnswer[runId]) {
+        overlaid[runId] = next
+        hasOverlay = true
+      }
+    }
+    if (!hasOverlay) {
+      partsWithAnswerRef.current = storedPartsWithAnswer
+      return storedPartsWithAnswer
+    }
+    const merged = { ...storedPartsWithAnswer, ...overlaid }
+    const previous = partsWithAnswerRef.current
+    if (previous && previous !== merged && sameMapEntries(previous, merged)) {
+      return previous
+    }
+    partsWithAnswerRef.current = merged
+    return merged
+  }, [referencedRunIds, liveRunParts, storedParts, storedPartsWithAnswer, answersByRun])
+
+  /**
+   * The transcript, including the rows that have no message of their own.
+   *
+   * The host writes an assistant message only when the turn produced text, so a
+   * turn that was interrupted — or stopped before its first word — has none.
+   * Its thinking and tool cards are still in the ledger, but the list below only
+   * ever drew a run's parts under an assistant bubble, so an interrupted turn
+   * lost everything it had already shown. Those parts get the row they belong
+   * to, right after the question that started them.
+   */
+  const transcript = useMemo(() => {
+    const answered = new Set(
+      visibleMessages
+        .filter((message) => message.role === 'assistant' && message.runId)
+        .map((message) => message.runId as string),
+    )
+    const rows: SessionMessage[] = []
+    for (const message of visibleMessages) {
+      rows.push(message)
+      const runId = message.runId
+      if (
+        message.role !== 'user' ||
+        !runId ||
+        answered.has(runId) ||
+        // A turn still streaming is drawn by the live bubble; a second copy
+        // here would show the same cards twice.
+        streamingRunIds.has(runId) ||
+        (partsWithAnswer[runId]?.length ?? 0) === 0
+      ) {
+        continue
+      }
+      rows.push({
+        id: `${runId}:parts`,
+        sessionId: message.sessionId,
+        runId,
+        role: 'assistant',
+        text: '',
+        // The list is already in ledger order; the number only has to sort
+        // between this question and whatever was said next.
+        seq: message.seq + 0.5,
+        createdAt: message.createdAt,
+        // No answer was written for this turn: the row exists for the cards,
+        // and the transcript says why it stops there.
+        meta: { noAnswer: true },
+      })
+    }
+    return rows
+  }, [visibleMessages, partsWithAnswer, streamingRunIds])
 
   // Keep an empty tail at the end of the column whose height is exactly the
   // room the newest question needs to reach the top of the viewport. With that
@@ -2213,6 +2418,7 @@ export default function ChatPage() {
   // and the older messages stay above, one scroll away. Measured and written
   // directly on the node: sizing it through state would re-render and loop.
   // Declared before the scroll effects below so they see the updated height.
+  const lastUserNodeRef = useRef<{ key: string; node: HTMLElement } | null>(null)
   useLayoutEffect(() => {
     const tail = tailRef.current
     if (!tail) return
@@ -2222,8 +2428,16 @@ export default function ChatPage() {
     }
     const node = threadRef.current
     if (!node) return
-    const bubbles = node.querySelectorAll<HTMLElement>('[data-testid="chat-message-user"]')
-    const last = bubbles[bubbles.length - 1]
+    const cacheKey = `${currentId ?? ''}:${lastUser?.id ?? ''}:${lastUserKey}`
+    let last =
+      lastUserNodeRef.current?.key === cacheKey && lastUserNodeRef.current.node.isConnected
+        ? lastUserNodeRef.current.node
+        : null
+    if (!last) {
+      const bubbles = node.querySelectorAll<HTMLElement>('[data-testid="chat-message-user"]')
+      last = bubbles[bubbles.length - 1] ?? null
+      lastUserNodeRef.current = last ? { key: cacheKey, node: last } : null
+    }
     if (!last) {
       tail.style.height = '0px'
       return
@@ -2235,7 +2449,21 @@ export default function ChatPage() {
       node.scrollTop + last.getBoundingClientRect().top - node.getBoundingClientRect().top
     const height = tailHeightFor(targetTop, node.scrollHeight, node.clientHeight, tail.offsetHeight)
     if (Math.abs(tail.offsetHeight - height) > 1) tail.style.height = `${height}px`
-  })
+  }, [
+    sample,
+    currentId,
+    lastUser?.id,
+    lastUserKey,
+    transcript,
+    partsWithAnswer,
+    live.turnEvents,
+    live.running,
+    compactingContext,
+    showTimeline,
+    showUsage,
+    railOpen,
+    railWidth,
+  ])
 
   // Opening a thread lands on its newest message. This is a placement, not a
   // preference: the reader can scroll up immediately afterwards and keep that
@@ -2311,7 +2539,7 @@ export default function ChatPage() {
       placementObserverRef.current = observer
     }
     placementStopRef.current = stop
-  })
+  }, [currentId, live.epoch, sample, transcript, stopPlacement, resetReadingAnchor, writeOwnScroll, lastUserKey])
 
   // The rail changes the transcript's width in one frame; put the row the
   // reader was on back under the same offset in the next one. Without this the
@@ -2428,8 +2656,9 @@ export default function ChatPage() {
     [clearDeferredRestore, stopPlacement],
   )
 
-  // No dependency list on purpose: a delta, a tool card or a rail update can
-  // each change the height. Only a running turn we are still following moves.
+  // A delta, a tool card or a rail update can each change the height. Only a
+  // running turn we are still following moves, and unrelated page renders
+  // (selection menu, focus ring, disclosure toggles) do not re-measure.
   useLayoutEffect(() => {
     if (sample || !live.running || !followRef.current) return
     if (skipFollowRef.current) {
@@ -2444,7 +2673,19 @@ export default function ChatPage() {
     const bottom = bottomOffset(node)
     if (Math.abs(node.scrollTop - bottom) <= 2) return
     writeOwnScroll(node, bottom)
-  })
+  }, [
+    sample,
+    live.running,
+    live.turnEvents,
+    transcript,
+    partsWithAnswer,
+    railOpen,
+    railWidth,
+    showTimeline,
+    showUsage,
+    readerIsActive,
+    writeOwnScroll,
+  ])
 
   // A turn ending swaps the streaming timeline for the stored message. When
   // the replacement is shorter — always the case after a stop, where the
@@ -2527,7 +2768,21 @@ export default function ChatPage() {
       return
     }
     restoreReadingAnchor(node)
-  })
+  }, [
+    sample,
+    currentId,
+    transcript,
+    partsWithAnswer,
+    live.running,
+    railOpen,
+    railWidth,
+    liveDisclosure,
+    compactingContext,
+    showUsage,
+    showTimeline,
+    restoreReadingAnchor,
+    resetReadingAnchor,
+  ])
 
   // Same protection for layout that changes without a React render: a late
   // image/code block loading, a font settling, or the rail widening the column.
@@ -2789,36 +3044,6 @@ export default function ChatPage() {
       })
       .finally(() => setSubagentBusy(false))
   }
-  const { parts: partsForRun, usage: usageByRun, shownNotices, stopReasons } = useRunDetail(
-    liveSession?.id,
-    live.running,
-    live.turnEvents,
-  )
-  /**
-   * Each stored run's status, so a settled turn can be told from a lost one.
-   *
-   * The ledger on screen is the only source: a message whose run is missing
-   * here, or whose row carries no trusted end state, stays `unverified` in the
-   * row component, which then draws the original cards instead of guessing.
-   */
-  const runStatus = useMemo(() => {
-    const map = new Map<string, RunStatus>()
-    for (const run of live.current?.runs ?? []) map.set(run.id, run.status)
-    return map
-  }, [live.current?.runs])
-  // A settled turn's stored message is the full answer; the deltas are usually
-  // the same text. Folding them here keeps the timeline blocks in order without
-  // printing the answer twice.
-  const partsWithAnswer = useMemo(() => {
-    const merged: Record<string, TurnPart[]> = { ...partsForRun }
-    for (const message of liveMessages) {
-      if (message.role !== 'assistant' || !message.runId) continue
-      const parts = merged[message.runId]
-      if (parts) merged[message.runId] = withStoredAnswer(parts, message.text)
-    }
-    return merged
-  }, [partsForRun, liveMessages])
-
   /**
    * The run whose process rows last held the keyboard's focus.
    *
@@ -2861,54 +3086,6 @@ export default function ChatPage() {
     restoreActivityFocus(thread, remembered.run, remembered.key, remembered.step)
   }, [live.running, partsWithAnswer, sample])
 
-  /**
-   * The transcript, including the rows that have no message of their own.
-   *
-   * The host writes an assistant message only when the turn produced text, so a
-   * turn that was interrupted — or stopped before its first word — has none.
-   * Its thinking and tool cards are still in the ledger, but the list below only
-   * ever drew a run's parts under an assistant bubble, so an interrupted turn
-   * lost everything it had already shown. Those parts get the row they belong
-   * to, right after the question that started them.
-   */
-  const transcript = useMemo(() => {
-    const answered = new Set(
-      visibleMessages
-        .filter((message) => message.role === 'assistant' && message.runId)
-        .map((message) => message.runId as string),
-    )
-    const rows: SessionMessage[] = []
-    for (const message of visibleMessages) {
-      rows.push(message)
-      const runId = message.runId
-      if (
-        message.role !== 'user' ||
-        !runId ||
-        answered.has(runId) ||
-        // A turn still streaming is drawn by the live bubble; a second copy
-        // here would show the same cards twice.
-        streamingRunIds.has(runId) ||
-        (partsWithAnswer[runId]?.length ?? 0) === 0
-      ) {
-        continue
-      }
-      rows.push({
-        id: `${runId}:parts`,
-        sessionId: message.sessionId,
-        runId,
-        role: 'assistant',
-        text: '',
-        // The list is already in ledger order; the number only has to sort
-        // between this question and whatever was said next.
-        seq: message.seq + 0.5,
-        createdAt: message.createdAt,
-        // No answer was written for this turn: the row exists for the cards,
-        // and the transcript says why it stops there.
-        meta: { noAnswer: true },
-      })
-    }
-    return rows
-  }, [visibleMessages, partsWithAnswer, streamingRunIds])
   // The turn in flight: its events are already only this turn's, so one flat
   // pass gives the thinking/tool stack the transcript should show. Notices the
   // settled turns above already printed are skipped here too.
@@ -3073,7 +3250,7 @@ export default function ChatPage() {
     else if (currentId) history.dropQueued(currentId, id)
   }
 
-  const enqueue = (text: string, context: ContextRef[]) => {
+  const enqueue = useCallback((text: string, context: ContextRef[]) => {
     const prompt = text.trim()
     if (!prompt) return
     const item: QueuedTurn = {
@@ -3089,7 +3266,7 @@ export default function ChatPage() {
     // A compaction queue is silent: the message stays above the field, and
     // the transcript's compaction card already says what is happening.
     if (!compactingContext) showNotice(t('chat.queue.queued'))
-  }
+  }, [sample, currentId, permission, thinking, compactingContext, history.enqueueQueued, showNotice, t])
 
   const steerQueued = (id: string) => {
     const item = queue.find((entry) => entry.id === id)
@@ -3141,7 +3318,7 @@ export default function ChatPage() {
     setSubAgentOpen(false)
   }, [currentId])
 
-  const sendLive = (text: string, context: ContextRef[]) => {
+  const sendLive = useCallback((text: string, context: ContextRef[]) => {
     // `send` resolves with the failure message (when there is one) instead of
     // rejecting, so a failed turn never becomes an unhandled rejection.
     void live.send(text, context).then((failure) => {
@@ -3150,13 +3327,13 @@ export default function ChatPage() {
       // it re-reads, and a list that lags a send looks like lost history.
       void history.refresh()
     })
-  }
+  }, [live.send, history.refresh, t])
 
-  const stopLive = () => {
+  const stopLive = useCallback(() => {
     void live.abort().then((stopped) => {
       setNotice(stopped ? t('chat.live.stopped') : t('chat.live.nothingRunning'))
     })
-  }
+  }, [live.abort, t])
 
   const openHistorySession = (id: string) => {
     history.open(id)
@@ -3166,7 +3343,7 @@ export default function ChatPage() {
   // The picker now retargets the open conversation: the next turn is spawned
   // with the new model, but the transcript, id and native session stay put.
   // A running turn is left alone — its model was decided when it started.
-  const chooseModel = (choice: ModelChoice) => {
+  const chooseModel = useCallback((choice: ModelChoice) => {
     const session = live.current?.session
     live.chooseModel(choice)
     if (!session || live.running || choice.runtimeId !== session.runtimeId) return
@@ -3182,15 +3359,15 @@ export default function ChatPage() {
           }),
         ),
       )
-  }
+  }, [live.current?.session, live.running, live.chooseModel, live.refresh, showToast, t])
 
   // The chip's remove button belongs to the blank page, where the workspace is
   // still a pending choice: dropping it only forgets that choice. A
   // conversation's grouping is changed from its row in the history panel.
-  const detachProject = () => {
+  const detachProject = useCallback(() => {
     workspace.detach()
     showToast(t('chat.composer.project.detached'))
-  }
+  }, [workspace.detach, showToast, t])
 
   const renameHistorySession = (id: string, title: string) => {
     void history.rename(id, title)
@@ -3227,7 +3404,7 @@ export default function ChatPage() {
   // The context ring compacts the *open* session, not a history row. It is
   // offered only when pi is idle and there is a ledger to compress; while a
   // turn runs the ring stays a read-only gauge.
-  const compactLiveContext = (instructions?: string) => {
+  const compactLiveContext = useCallback((instructions?: string) => {
     if (!liveSession || compactingContext) return
     if (live.running) {
       showToast(t('chat.compact.busy'))
@@ -3259,22 +3436,88 @@ export default function ChatPage() {
         history.setCompacting(liveSession.id, false)
         setCompactingContext(false)
       })
-  }
+  }, [
+    liveSession,
+    compactingContext,
+    live.running,
+    live.compact,
+    history.setCompacting,
+    showToast,
+    refreshHistory,
+    live.refreshContext,
+    t,
+  ])
 
-  const openDialog = (kind: ChatDialogKind, trigger?: HTMLElement | null) => {
+  const openDialog = useCallback((kind: ChatDialogKind, trigger?: HTMLElement | null) => {
     dialogTrigger.current = trigger ?? null
     setDialog(kind)
-  }
-  const closeDialog = () => {
+  }, [])
+  const closeDialog = useCallback(() => {
     setDialog(null)
     const trigger = dialogTrigger.current
     window.setTimeout(() => trigger?.focus(), 0)
-  }
+  }, [])
 
-  const openRail = (tab: RailTab) => {
+  const openRail = useCallback((tab: RailTab) => {
     setRailTab(tab)
     setRailOpen(true)
-  }
+  }, [])
+
+  const composerLive = useMemo<LiveComposer | null>(() => {
+    if (!liveReady) return null
+    return {
+      models: live.models,
+      model: live.model,
+      agents: live.agents,
+      onModel: chooseModel,
+      onSend: sendLive,
+      onQueue: enqueue,
+      onStop: stopLive,
+      onSync: live.syncModels,
+      syncing: live.syncing,
+      running: live.running,
+      compacting: compactingContext,
+    }
+  }, [
+    liveReady,
+    live.models,
+    live.model,
+    live.agents,
+    chooseModel,
+    sendLive,
+    enqueue,
+    stopLive,
+    live.syncModels,
+    live.syncing,
+    live.running,
+    compactingContext,
+  ])
+  const composerSkills = catalog.snapshot?.skills ?? EMPTY_SKILLS
+  const onComposerTrust = useCallback(() => {
+    // Focus goes back to the permission select, not to whatever was last
+    // clicked: the dialog is reachable from that control only.
+    dialogTrigger.current = document.querySelector<HTMLElement>(
+      '[data-testid="chat-permission-select"]',
+    )
+    setDialog('trust')
+  }, [])
+  const onComposerProject = useCallback(
+    (trigger: HTMLElement) => openDialog('project', trigger),
+    [openDialog],
+  )
+  const onComposerHandoffDone = useCallback(() => setHandoff(null), [])
+  const onComposerAutoSend = useCallback(
+    (
+      text: string,
+      attachment: { id: string; name: string; kind: 'file'; path: string },
+    ) => sendLive(text, [attachment]),
+    [sendLive],
+  )
+  const onComposerNewSession = useCallback(() => {
+    history.startNew()
+    live.startNew()
+  }, [history.startNew, live.startNew])
+  const onComposerExport = useCallback(() => openDialog('export'), [openDialog])
 
   return (
     <section className="chat-page" data-testid="chat-page" data-sample={sample ? 'true' : 'false'}>
@@ -3505,179 +3748,33 @@ export default function ChatPage() {
               </div>
             ) : liveSession ? (
               <div className="chat-thread-inner" data-testid="chat-message-list" aria-label={liveSession.title}>
-                {transcript.map((message) =>
-                  message.role === 'user' && wakeOf(message.meta) ? (
-                    <WorkerReport
+                {transcript.map((message) => {
+                  const runId = message.runId
+                  return (
+                    <TranscriptRow
                       key={message.id}
-                      report={wakeOf(message.meta)!}
-                      at={message.createdAt}
+                      message={message}
+                      fresh={message.id === freshId}
+                      focusClass={focusRing(runId)}
+                      speakerName={speakerName}
+                      speakerAvatar={speakerAvatar}
+                      parts={runId ? partsWithAnswer[runId] : undefined}
+                      phase={runPhase(runId ? runStatus.get(runId) : undefined)}
+                      disclosure={liveDisclosure}
+                      sources={live.rail?.sources.length ?? 0}
+                      stopReason={runId ? stopReasons[runId] : undefined}
+                      files={runId ? filesByRun[runId] : undefined}
+                      usage={runId ? usageByRun[runId] : undefined}
+                      showUsage={showUsage}
+                      onCite={showSource}
+                      onAnswerUi={answerUi}
+                      onOpenPath={openPathLink}
+                      onPathError={showNotice}
+                      onNotice={showNotice}
+                      onPreview={openPreview}
                     />
-                  ) : message.role === 'user' ? (
-                    <article
-                      className={`chat-msg chat-msg-user${focusRing(message.runId)}`}
-                      data-testid="chat-message-user"
-                      data-anchor={message.id}
-                      data-run={message.runId}
-                      data-turn-anchor={turnId(message)}
-                      data-fresh={message.id === freshId ? 'true' : undefined}
-                      key={message.id}
-                    >
-                      <ContextChips meta={message.meta} />
-                      <div className="chat-body-with-copy chat-body-user">
-                        <div className="chat-bubble-wrap">
-                          <div className="chat-bubble">{message.text}</div>
-                        </div>
-                        <CopyButton text={message.text} role="user" />
-                      </div>
-                      {/* The clock is the reader's own: no zone to configure. */}
-                      <div className="chat-msg-meta" data-testid="chat-message-time">
-                        <time
-                          dateTime={message.createdAt}
-                          title={chatStamp(message.createdAt)}
-                        >
-                          {chatClock(message.createdAt)}
-                        </time>
-                      </div>
-                    </article>
-                  ) : message.meta && (message.meta as { compacted?: boolean }).compacted ? (
-                    <section
-                      className="chat-state-card is-quiet"
-                      data-testid="chat-message-compacted"
-                      role="status"
-                      aria-label={t('chat.compact.summaryTitle')}
-                      key={message.id}
-                    >
-                      <span className="chat-state-icon">
-                        <Icon name="archive" size={14} />
-                      </span>
-                      <div className="chat-state-copy">
-                        <b>{t('chat.compact.summaryTitle')}</b>
-                        <span className="chat-compact-summary">{message.text}</span>
-                      </div>
-                    </section>
-                  ) : message.meta && (message.meta as { compaction?: string }).compaction === 'skipped' ? (
-                    <CompactDivider
-                      key={message.id}
-                      state="skipped"
-                      testId="chat-message-compact-skipped"
-                      label={t('chat.compact.skipped')}
-                      detail={
-                        (message.meta as { reason?: string }).reason === 'already_compacted'
-                          ? t('chat.compact.skippedAgain')
-                          : t('chat.compact.skippedSmall')
-                      }
-                    />
-                  ) : message.meta && (message.meta as { compaction?: string }).compaction === 'done' ? (
-                    <CompactDivider
-                      key={message.id}
-                      state="done"
-                      testId="chat-message-compact-done"
-                      label={t('chat.compact.done')}
-                      detail={t('chat.compact.doneDetail', {
-                        folded: (message.meta as { collapsed?: number }).collapsed ?? 0,
-                        kept: (message.meta as { kept?: number }).kept ?? 0,
-                      })}
-                    />
-                  ) : (
-                    <article
-                      className={`chat-msg${focusRing(message.runId)}`}
-                      data-testid="chat-message-agent"
-                      data-anchor={message.id}
-                      data-run={message.runId}
-                      key={message.id}
-                    >
-                      <div className="chat-agent-head">
-                        <span className="chat-agent-badge" data-testid="chat-speaker-badge">
-                          <AgentAvatar avatar={speakerAvatar} name={speakerName} testId="chat-speaker-avatar" />
-                        </span>
-                        <span className="chat-agent-name" data-testid="chat-speaker-name">
-                          {speakerName}
-                        </span>
-                        <time
-                          className="chat-msg-time"
-                          data-testid="chat-message-time"
-                          dateTime={message.createdAt}
-                          title={chatStamp(message.createdAt)}
-                        >
-                          {chatClock(message.createdAt)}
-                        </time>
-                      </div>
-                      <div className="chat-body-with-copy chat-body-agent">
-                        {message.runId && partsWithAnswer[message.runId]?.length ? (
-                          <TurnPartsList
-                            parts={partsWithAnswer[message.runId]}
-                            phase={runPhase(message.runId ? runStatus.get(message.runId) : undefined)}
-                            disclosure={liveDisclosure}
-                            sources={live.rail?.sources.length ?? 0}
-                            onCite={showSource}
-                            onAnswerUi={answerUi}
-                            onOpenPath={openPathLink}
-                            onPathError={showNotice}
-                          />
-                        ) : null}
-                        {/* The parts already carry the answer when the ledger has
-                            its text deltas; printing the stored message as well
-                            would show the same words twice. The message is the
-                            fallback for a turn whose deltas never landed. */}
-                        {message.runId && partsWithAnswer[message.runId]?.some((part) => part.kind === 'text') ? null : message.text ? (
-                          <div className="chat-prose chat-live-text chat-markdown">
-                            <Markdown
-                              text={message.text}
-                              sources={live.rail?.sources.length ?? 0}
-                              onCite={showSource}
-                              onOpenPath={openPathLink}
-                              onPathError={showNotice}
-                            />
-                          </div>
-                        ) : null}
-                        {/* A turn with no answer has no words to copy: its row
-                            carries only the thinking and tool cards it produced. */}
-                        {message.text ? <CopyButton text={message.text} role="agent" /> : null}
-                        {/* Why this turn stops where it does. The runtime records
-                            how the model ended; `length` means the output ran
-                            out mid-stream, and a turn with no answer at all is
-                            its own case — both used to be a blank screen. */}
-                        {(() => {
-                          const reason = message.runId ? (stopReasons[message.runId] ?? '') : ''
-                          const noAnswer = Boolean(
-                            (message.meta as { noAnswer?: boolean } | undefined)?.noAnswer,
-                          )
-                          const note =
-                            reason === 'length'
-                              ? t('chat.compact.truncated', { reason })
-                              : noAnswer
-                                ? t('chat.compact.noAnswer')
-                                : ''
-                          return note ? (
-                            <p className="chat-msg-note" data-testid="chat-message-note" role="status">
-                              {note}
-                            </p>
-                          ) : null
-                        })()}
-                      </div>
-                      {/* The count stays under the answer after the turn is
-                          written; it used to exist only in the streaming bubble
-                          and vanished the moment the reply landed. */}
-                      {message.runId && filesByRun[message.runId]?.length ? (
-                        <div className="chat-msg-files" data-testid="chat-message-files">
-                          {filesByRun[message.runId].map((file) => (
-                            <ArtifactFileChip
-                              key={file.path}
-                              file={file}
-                              onPreview={() => openPreview(file.path)}
-                              onError={showNotice}
-                            />
-                          ))}
-                        </div>
-                      ) : null}
-                      {showUsage && message.runId && usageByRun[message.runId] ? (
-                        <div className="chat-msg-meta">
-                          <UsageLine usage={usageByRun[message.runId]} />
-                        </div>
-                      ) : null}
-                    </article>
-                  ),
-                )}
+                  )
+                })}
                 <LiveTurnTimeline
                   showTimeline={showTimeline}
                   showUsage={showUsage}
@@ -3771,53 +3868,8 @@ export default function ChatPage() {
             </div>
           ) : null}
 
-          <Composer
-            sample={sample}
-            live={
-              liveReady
-                ? {
-                    models: live.models,
-                    model: live.model,
-                    agents: live.agents,
-                    onModel: chooseModel,
-                    onSend: sendLive,
-                    onQueue: enqueue,
-                    onStop: stopLive,
-                    onSync: () => void live.syncModels(),
-                    syncing: live.syncing,
-                    running: live.running,
-                    compacting: compactingContext,
-                  }
-                : null
-            }
-            language={language}
-            pickedAgent={pickedAgent}
-            setPickedAgent={setPickedAgent}
-            draftKey={draftKey}
-            permission={permission}
-            setPermission={setPermission}
-            onTrust={() => {
-              // Focus goes back to the permission select, not to whatever was
-              // last clicked: the dialog is reachable from that control only.
-              dialogTrigger.current = document.querySelector<HTMLElement>(
-                '[data-testid="chat-permission-select"]',
-              )
-              setDialog('trust')
-            }}
-            thinking={thinking}
-            setThinking={setThinking}
-            onNotice={showNotice}
-            onProject={(trigger) => openDialog('project', trigger)}
-            onDetachProject={detachProject}
-            onGrow={followComposerGrow}
-            workspaceLabel={
-              workspace.isDefault ? t('workspace.defaultName') : workspace.name
-            }
-            showWorkspace={sample || blankPage}
-            onMention={liveReady ? live.mention : undefined}
-            skills={catalog.snapshot?.skills ?? []}
-            runtimeId={live.current?.session.runtimeId ?? live.model?.runtimeId ?? ''}
-            projectAside={
+          <ProjectAsideSlotContext.Provider
+            value={
               sample ? undefined : (
                 <div className="chat-subagent-slot">
                   <AgentActivityButton
@@ -3834,41 +3886,73 @@ export default function ChatPage() {
                 </div>
               )
             }
-            queueAside={
-              sample ? undefined : (
-                <QueuedMessages
-                  items={queue}
-                  running={live.running}
-                  onSteer={steerQueued}
-                  onEdit={editQueued}
-                  onDrop={dropQueued}
-                  onMove={moveQueued}
+          >
+            <QueueAsideSlotContext.Provider
+              value={
+                sample ? undefined : (
+                  <QueuedMessages
+                    items={queue}
+                    running={live.running}
+                    onSteer={steerQueued}
+                    onEdit={editQueued}
+                    onDrop={dropQueued}
+                    onMove={moveQueued}
+                  />
+                )
+              }
+            >
+              <ContextAsideSlotContext.Provider
+                value={
+                  <ContextRing
+                    windowSize={contextWindow}
+                    used={contextUsed}
+                    percent={live.context?.percent ?? null}
+                    live={
+                      live.running &&
+                      live.context?.tokens !== null &&
+                      live.context?.tokens !== undefined
+                    }
+                    canCompact={Boolean(liveSession) && !live.running}
+                    compacting={compactingContext}
+                    onCompact={compactLiveContext}
+                  />
+                }
+              >
+                <Composer
+                  sample={sample}
+                  live={composerLive}
+                  language={language}
+                  pickedAgent={pickedAgent}
+                  setPickedAgent={setPickedAgent}
+                  draftKey={draftKey}
+                  permission={permission}
+                  setPermission={setPermission}
+                  onTrust={onComposerTrust}
+                  thinking={thinking}
+                  setThinking={setThinking}
+                  onNotice={showNotice}
+                  onProject={onComposerProject}
+                  onDetachProject={detachProject}
+                  onGrow={followComposerGrow}
+                  workspaceLabel={
+                    workspace.isDefault ? t('workspace.defaultName') : workspace.name
+                  }
+                  showWorkspace={sample || blankPage}
+                  onMention={liveReady ? live.mention : undefined}
+                  skills={composerSkills}
+                  runtimeId={live.current?.session.runtimeId ?? live.model?.runtimeId ?? ''}
+                  draftRequest={draftRequest}
+                  insertRequest={insertRequest}
+                  handoff={handoff}
+                  onHandoffDone={onComposerHandoffDone}
+                  onAutoSend={onComposerAutoSend}
+                  onCompact={compactLiveContext}
+                  onNewSession={onComposerNewSession}
+                  onExport={onComposerExport}
                 />
-              )
-            }
-            draftRequest={draftRequest}
-            insertRequest={insertRequest}
-            handoff={handoff}
-            onHandoffDone={() => setHandoff(null)}
-            onAutoSend={(text, attachment) => sendLive(text, [attachment])}
-            onCompact={compactLiveContext}
-            onNewSession={() => {
-              history.startNew()
-              live.startNew()
-            }}
-            onExport={() => openDialog('export')}
-            contextAside={
-              <ContextRing
-                windowSize={contextWindow}
-                used={contextUsed}
-                percent={live.context?.percent ?? null}
-                live={live.running && live.context?.tokens !== null && live.context?.tokens !== undefined}
-                canCompact={Boolean(liveSession) && !live.running}
-                compacting={compactingContext}
-                onCompact={compactLiveContext}
-              />
-            }
-          />
+              </ContextAsideSlotContext.Provider>
+            </QueueAsideSlotContext.Provider>
+          </ProjectAsideSlotContext.Provider>
         </div>
 
         {railOpen ? (
@@ -4005,6 +4089,224 @@ export default function ChatPage() {
     </section>
   )
 }
+
+/**
+ * One historical transcript row, memoized against the streaming poll.
+ *
+ * Its message, parts, files and answers only change when the ledger or detail
+ * changes. A live tick allocates a new poll array and updates the live bubble;
+ * it must not re-parse every historical Markdown answer, fold every historical
+ * activity list again, or replace the row's DOM nodes under the reader.
+ */
+const TranscriptRow = memo(function TranscriptRow({
+  message,
+  fresh,
+  focusClass,
+  speakerName,
+  speakerAvatar,
+  parts,
+  phase,
+  disclosure,
+  sources,
+  stopReason,
+  files,
+  usage,
+  showUsage,
+  onCite,
+  onAnswerUi,
+  onOpenPath,
+  onPathError,
+  onNotice,
+  onPreview,
+}: {
+  message: SessionMessage
+  fresh: boolean
+  focusClass: string
+  speakerName: string
+  speakerAvatar: string
+  parts?: TurnPart[]
+  phase: ReturnType<typeof runPhase>
+  disclosure: DisclosureApi
+  sources: number
+  stopReason?: string
+  files?: { path: string; relative: string; bytes: number }[]
+  usage?: TurnUsage
+  showUsage: boolean
+  onCite: () => void
+  onAnswerUi: (request: UiRequest, answer: UiAnswer) => void
+  onOpenPath: (path: string) => void
+  onPathError: (message: string) => void
+  onNotice: (message: string) => void
+  onPreview: (path: string) => void
+}) {
+  const { t } = useI18n()
+  const wake = message.role === 'user' ? wakeOf(message.meta) : null
+  if (message.role === 'user' && wake) {
+    return <WorkerReport report={wake} at={message.createdAt} />
+  }
+  if (message.role === 'user') {
+    return (
+      <article
+        className={`chat-msg chat-msg-user${focusClass}`}
+        data-testid="chat-message-user"
+        data-anchor={message.id}
+        data-run={message.runId}
+        data-turn-anchor={turnId(message)}
+        data-fresh={fresh ? 'true' : undefined}
+      >
+        <ContextChips meta={message.meta} />
+        <div className="chat-body-with-copy chat-body-user">
+          <div className="chat-bubble-wrap">
+            <div className="chat-bubble">{message.text}</div>
+          </div>
+          <CopyButton text={message.text} role="user" />
+        </div>
+        {/* The clock is the reader's own: no zone to configure. */}
+        <div className="chat-msg-meta" data-testid="chat-message-time">
+          <time dateTime={message.createdAt} title={chatStamp(message.createdAt)}>
+            {chatClock(message.createdAt)}
+          </time>
+        </div>
+      </article>
+    )
+  }
+  if (message.meta && (message.meta as { compacted?: boolean }).compacted) {
+    return (
+      <section
+        className="chat-state-card is-quiet"
+        data-testid="chat-message-compacted"
+        role="status"
+        aria-label={t('chat.compact.summaryTitle')}
+      >
+        <span className="chat-state-icon">
+          <Icon name="archive" size={14} />
+        </span>
+        <div className="chat-state-copy">
+          <b>{t('chat.compact.summaryTitle')}</b>
+          <span className="chat-compact-summary">{message.text}</span>
+        </div>
+      </section>
+    )
+  }
+  if (message.meta && (message.meta as { compaction?: string }).compaction === 'skipped') {
+    return (
+      <CompactDivider
+        state="skipped"
+        testId="chat-message-compact-skipped"
+        label={t('chat.compact.skipped')}
+        detail={
+          (message.meta as { reason?: string }).reason === 'already_compacted'
+            ? t('chat.compact.skippedAgain')
+            : t('chat.compact.skippedSmall')
+        }
+      />
+    )
+  }
+  if (message.meta && (message.meta as { compaction?: string }).compaction === 'done') {
+    return (
+      <CompactDivider
+        state="done"
+        testId="chat-message-compact-done"
+        label={t('chat.compact.done')}
+        detail={t('chat.compact.doneDetail', {
+          folded: (message.meta as { collapsed?: number }).collapsed ?? 0,
+          kept: (message.meta as { kept?: number }).kept ?? 0,
+        })}
+      />
+    )
+  }
+  const note =
+    stopReason === 'length'
+      ? t('chat.compact.truncated', { reason: stopReason })
+      : Boolean((message.meta as { noAnswer?: boolean } | undefined)?.noAnswer)
+        ? t('chat.compact.noAnswer')
+        : ''
+  return (
+    <article
+      className={`chat-msg${focusClass}`}
+      data-testid="chat-message-agent"
+      data-anchor={message.id}
+      data-run={message.runId}
+    >
+      <div className="chat-agent-head">
+        <span className="chat-agent-badge" data-testid="chat-speaker-badge">
+          <AgentAvatar avatar={speakerAvatar} name={speakerName} testId="chat-speaker-avatar" />
+        </span>
+        <span className="chat-agent-name" data-testid="chat-speaker-name">
+          {speakerName}
+        </span>
+        <time
+          className="chat-msg-time"
+          data-testid="chat-message-time"
+          dateTime={message.createdAt}
+          title={chatStamp(message.createdAt)}
+        >
+          {chatClock(message.createdAt)}
+        </time>
+      </div>
+      <div className="chat-body-with-copy chat-body-agent">
+        {parts?.length ? (
+          <TurnPartsList
+            parts={parts}
+            phase={phase}
+            disclosure={disclosure}
+            sources={sources}
+            onCite={onCite}
+            onAnswerUi={onAnswerUi}
+            onOpenPath={onOpenPath}
+            onPathError={onPathError}
+          />
+        ) : null}
+        {/* The parts already carry the answer when the ledger has its text
+            deltas; printing the stored message as well would show the same
+            words twice. The message is the fallback for a turn whose deltas
+            never landed. */}
+        {parts?.some((part) => part.kind === 'text') ? null : message.text ? (
+          <div className="chat-prose chat-live-text chat-markdown">
+            <Markdown
+              text={message.text}
+              sources={sources}
+              onCite={onCite}
+              onOpenPath={onOpenPath}
+              onPathError={onPathError}
+            />
+          </div>
+        ) : null}
+        {/* A turn with no answer has no words to copy: its row carries only the
+            thinking and tool cards it produced. */}
+        {message.text ? <CopyButton text={message.text} role="agent" /> : null}
+        {/* Why this turn stops where it does. The runtime records how the model
+            ended; `length` means the output ran out mid-stream, and a turn with
+            no answer at all is its own case — both used to be a blank screen. */}
+        {note ? (
+          <p className="chat-msg-note" data-testid="chat-message-note" role="status">
+            {note}
+          </p>
+        ) : null}
+      </div>
+      {/* The count stays under the answer after the turn is written; it used
+          to exist only in the streaming bubble and vanished the moment the
+          reply landed. */}
+      {files?.length ? (
+        <div className="chat-msg-files" data-testid="chat-message-files">
+          {files.map((file) => (
+            <ArtifactFileChip
+              key={file.path}
+              file={file}
+              onPreview={() => onPreview(file.path)}
+              onError={onNotice}
+            />
+          ))}
+        </div>
+      ) : null}
+      {showUsage && usage ? (
+        <div className="chat-msg-meta">
+          <UsageLine usage={usage} />
+        </div>
+      ) : null}
+    </article>
+  )
+})
 
 /** An output file under an answer: click previews, right-click opens the path menu. */
 function ArtifactFileChip({
@@ -4932,7 +5234,29 @@ export function WorkerReport({ report, at }: { report: WakeReport; at: string })
   )
 }
 
-function Composer({
+/**
+ * Dynamic composer surroundings live in their own context slots.
+ *
+ * The field owns draft and menu state inside the memoized Composer. Context
+ * ring updates, queued rows and the sub-agent button change every time a turn
+ * reports usage or work, and passing them as element props would re-render the
+ * whole field on every such update. A context consumer updates by itself while
+ * the memoized Composer — and its textarea — stays untouched.
+ */
+const ProjectAsideSlotContext = createContext<ReactNode>(null)
+const QueueAsideSlotContext = createContext<ReactNode>(null)
+const ContextAsideSlotContext = createContext<ReactNode>(null)
+function ProjectAsideSlot() {
+  return <>{useContext(ProjectAsideSlotContext)}</>
+}
+function QueueAsideSlot() {
+  return <>{useContext(QueueAsideSlotContext)}</>
+}
+function ContextAsideSlot() {
+  return <>{useContext(ContextAsideSlotContext)}</>
+}
+
+function ComposerImpl({
   sample,
   live,
   language,
@@ -4953,8 +5277,6 @@ function Composer({
   onMention,
   skills,
   runtimeId,
-  projectAside,
-  queueAside,
   draftRequest,
   insertRequest,
   handoff,
@@ -4963,7 +5285,6 @@ function Composer({
   onCompact,
   onNewSession,
   onExport,
-  contextAside,
 }: {
   sample: boolean
   live: LiveComposer | null
@@ -5002,10 +5323,6 @@ function Composer({
   /** Installed skills from the live catalog, filtered to this session's runtime. */
   skills: CatalogSkill[]
   runtimeId: string
-  /** The sub-agent control, shown next to the workspace chip. */
-  projectAside?: ReactNode
-  /** Messages queued behind the running turn, shown above the field. */
-  queueAside?: ReactNode
   /** A queued message handed back for editing; the id makes each handoff fire once. */
   draftRequest?: { id: number; text: string; refs: ContextRef[] } | null
   /** Text selected in the transcript and inserted at the composer's caret. */
@@ -5022,8 +5339,6 @@ function Composer({
   onNewSession?: () => void
   /** `/export`: open the export dialog for the open conversation. */
   onExport?: () => void
-  /** Context-window occupancy, below the field. */
-  contextAside?: ReactNode
 }) {
   const { t } = useI18n()
   const enabled = sample || live !== null
@@ -5773,7 +6088,7 @@ function Composer({
 
   return (
     <div className="chat-composer-wrap">
-      {showWorkspace || projectAside ? (
+      {showWorkspace || !sample ? (
         <div className="chat-composer-project-row">
           {showWorkspace ? (
             <span className="chat-project-chip">
@@ -5807,10 +6122,10 @@ function Composer({
               )}
             </span>
           ) : null}
-          {projectAside}
+          <ProjectAsideSlot />
         </div>
       ) : null}
-      {queueAside}
+      <QueueAsideSlot />
       <form
         className={`chat-composer${live?.running ? ' is-working' : ''}`}
         data-testid="chat-composer-form"
@@ -6213,7 +6528,7 @@ function Composer({
               setPermission(next as PermissionMode)
             }}
           />
-          {contextAside}
+          <ContextAsideSlot />
           <div className="chat-composer-actions">
             <button
               type={stopMode ? 'button' : 'submit'}
@@ -6248,6 +6563,8 @@ function Composer({
     </div>
   )
 }
+
+const Composer = memo(ComposerImpl)
 
 /** The context chips a user turn carried, straight from the message meta. */
 export function ContextChips({ meta }: { meta?: Record<string, unknown> }) {

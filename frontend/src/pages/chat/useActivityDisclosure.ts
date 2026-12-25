@@ -118,8 +118,11 @@ export function createDisclosure(scope: string): DisclosureApi {
  * never a growing list of rendered values.
  */
 export function useActivityDisclosure(scope: string): DisclosureApi {
-  const [, setVersion] = useState(0)
+  const [version, setVersion] = useState(0)
   const store = useMemo(() => createDisclosure(scope), [scope])
+  // A toggle changes the identity of the returned API as well as bumping the
+  // version. Memoized transcript rows compare their props shallowly, so a
+  // stable API object would leave the row they just opened stuck closed.
   return useMemo<DisclosureApi>(
     () => ({
       nodeOpen: store.nodeOpen,
@@ -138,6 +141,6 @@ export function useActivityDisclosure(scope: string): DisclosureApi {
         setVersion((value) => value + 1)
       },
     }),
-    [store],
+    [store, version],
   )
 }

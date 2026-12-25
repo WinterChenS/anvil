@@ -1,4 +1,5 @@
 import {
+  memo,
   useEffect,
   useRef,
   useState,
@@ -54,7 +55,7 @@ const ACTIVE_OFFSET = 88
  * the question it belongs to, clicking scrolls there, and scrolling the
  * transcript highlights the bar for the round being read.
  */
-export function ConversationMinimap({
+export const ConversationMinimap = memo(function ConversationMinimap({
   turns,
   containerRef,
   maxHeight = 460,
@@ -304,5 +305,5 @@ export function ConversationMinimap({
         </div>
       ) : null}
     </nav>
-  )
-}
+    )
+})

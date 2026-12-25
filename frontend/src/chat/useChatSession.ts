@@ -7,7 +7,7 @@
 // the turn ends it reloads the session, which replaces the optimistic rows with
 // the stored ones.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   CatalogUnavailable,
   deleteCatalogAgent,
@@ -1001,6 +1001,9 @@ export function useChatSession({
    * frame; `attach` then only has to catch up on events written while away.
    */
   const timelines = useRef(new Map<string, SessionEvent[]>())
+  /** Highest seq already folded into each cached timeline, so appending a
+   *  batch is O(batch) instead of rescanning every polled row each tick. */
+  const timelineLastSeq = useRef(new Map<string, number>())
   const details = useRef(new Map<string, SessionDetail>())
   const visibleSession = useRef<string | null>(null)
   const [rail, setRail] = useState<RailView | null>(null)
@@ -1162,14 +1165,48 @@ export function useChatSession({
    * running in the background therefore updates its own cache continuously;
    * coming back simply shows the latest cached rows, with nothing to rebuild.
    */
+  const clearTimeline = useCallback((sessionId: string) => {
+    timelines.current.delete(sessionId)
+    timelineLastSeq.current.delete(sessionId)
+  }, [])
+
+  /** Publish the cached timeline to the visible view, keeping the state equal
+   *  to the cache even if a low-priority update was interrupted by a switch or
+   *  a terminal clear. */
+  const publishTimeline = useCallback((sessionId: string, lowPriority = false) => {
+    if (visibleSession.current !== sessionId) return
+    const apply = () =>
+      setTurnEvents((previous) => {
+        if (visibleSession.current !== sessionId) return previous
+        const latest = timelines.current.get(sessionId) ?? []
+        return latest === previous ? previous : latest
+      })
+    if (lowPriority) startTransition(apply)
+    else apply()
+  }, [])
+
   const writeTimeline = useCallback(
     (sessionId: string, events: SessionEvent[] | ((previous: SessionEvent[]) => SessionEvent[])) => {
       const previous = timelines.current.get(sessionId) ?? []
       const next = typeof events === 'function' ? events(previous) : events
+      if (next === previous && timelines.current.has(sessionId)) {
+        // Nothing changed. Still ensure the visible view is on this timeline
+        // after a session switch; no state write when it already is.
+        publishTimeline(sessionId)
+        return
+      }
       timelines.current.set(sessionId, next)
-      if (visibleSession.current === sessionId) setTurnEvents(next)
+      if (next.length === 0) {
+        timelineLastSeq.current.delete(sessionId)
+      } else {
+        timelineLastSeq.current.set(
+          sessionId,
+          latestSeq(next, timelineLastSeq.current.get(sessionId) ?? 0),
+        )
+      }
+      publishTimeline(sessionId)
     },
-    [],
+    [publishTimeline],
   )
 
   /**
@@ -1182,15 +1219,20 @@ export function useChatSession({
    * until the finished ledger replaced the streamed rows.
    */
   const appendTimeline = useCallback(
-    (sessionId: string, batch: SessionEvent[]) => {
+    (sessionId: string, batch: SessionEvent[], lowPriority = false) => {
       if (batch.length === 0) return
-      writeTimeline(sessionId, (previous) => {
-        const last = previous.reduce((highest, row) => (row.seq > highest ? row.seq : highest), 0)
-        const fresh = batch.filter((row) => row.seq > last)
-        return fresh.length > 0 ? [...previous, ...fresh] : previous
-      })
+      const previous = timelines.current.get(sessionId) ?? []
+      const last =
+        timelineLastSeq.current.get(sessionId) ??
+        latestSeq(previous, 0)
+      const fresh = batch.filter((row) => row.seq > last)
+      if (fresh.length === 0) return
+      const next = [...previous, ...fresh]
+      timelines.current.set(sessionId, next)
+      timelineLastSeq.current.set(sessionId, latestSeq(fresh, last))
+      publishTimeline(sessionId, lowPriority)
     },
-    [writeTimeline],
+    [publishTimeline],
   )
 
   /** Cache a freshly read detail; paint it only if its session is on screen. */
@@ -1466,7 +1508,7 @@ export function useChatSession({
         // The run ended while the reader was away. The stored answer is now
         // in the detail; drop the streamed timeline so the finished message
         // is not shown twice (once streamed, once from the ledger).
-        timelines.current.delete(sessionId)
+        clearTimeline(sessionId)
         if (visibleSession.current === sessionId) setTurnEvents([])
         try {
           const detail = await loadSession(sessionId)
@@ -1513,13 +1555,14 @@ export function useChatSession({
             since = latestSeq(events, since)
             if (ownsView()) eventCursor.current = Math.max(eventCursor.current, since)
             const fresh = events.filter((event) => !event.runId || !stale.has(event.runId))
-            if (fresh.length > 0 && ownsView()) {
-              appendTimeline(sessionId, fresh)
-            }
-            terminal =
+            const finished =
               fresh.find(
                 (event) => event.kind === 'turn_completed' || event.kind === 'aborted',
-              ) ?? terminal
+              ) ?? null
+            if (fresh.length > 0 && ownsView()) {
+              appendTimeline(sessionId, fresh, finished === null)
+            }
+            terminal = finished ?? terminal
             if (terminal) break
           }
         } catch {
@@ -1555,7 +1598,7 @@ export function useChatSession({
           // this flow finished cleaning up. Hand over to it instead of
           // clearing `running` and leaving the page looking idle while the
           // host is busy — the next send would be rejected.
-          timelines.current.delete(sessionId)
+          clearTimeline(sessionId)
           if (visibleSession.current === sessionId) setTurnEvents([])
           if (ownsView()) {
             activeRunId.current = nextRunning.id
@@ -1567,7 +1610,7 @@ export function useChatSession({
             }, 0)
           }
         } else {
-          timelines.current.delete(sessionId)
+          clearTimeline(sessionId)
           if (visibleSession.current === sessionId) setTurnEvents([])
           if (ownsView()) {
             // Same batch as `send`: the ledger with its assistant message and the
@@ -1594,7 +1637,7 @@ export function useChatSession({
         attaching.current.delete(sessionId)
       }
     },
-    [reloadSessions, refreshRail, refreshContext, writeDetail, appendTimeline, claimRun, releaseRun],
+    [reloadSessions, refreshRail, refreshContext, writeDetail, appendTimeline, clearTimeline, claimRun, releaseRun],
   )
 
   const select = useCallback(
@@ -1872,13 +1915,12 @@ export function useChatSession({
                 // The turn's parts and approval cards come from the same
                 // stream; keeping the batch lets the page render them without
                 // a second read and without re-deriving text.
-                appendTimeline(sessionId, fresh)
-                if (
-                  fresh.some(
-                    (event) =>
-                      event.kind === 'turn_completed' || event.kind === 'aborted',
-                  )
-                ) {
+                const finished = fresh.some(
+                  (event) =>
+                    event.kind === 'turn_completed' || event.kind === 'aborted',
+                )
+                appendTimeline(sessionId, fresh, !finished)
+                if (finished) {
                   releaseTerminal?.()
                 }
               }
@@ -1999,7 +2041,7 @@ export function useChatSession({
           // send finished its cleanup. Keep the running state and adopt the
           // new run from the ledger; clearing it here would let the reader
           // type into a busy session and get rejected.
-          timelines.current.delete(sessionId)
+          clearTimeline(sessionId)
           if (visibleSession.current === sessionId) setTurnEvents([])
           if (ownsView()) {
             activeRunId.current = nextRunning.id
@@ -2013,7 +2055,7 @@ export function useChatSession({
           // a later switch does not draw the answer twice — except after a stop,
           // where the partial answer is exactly what the reader wants kept.
           if (!stopped) {
-            timelines.current.delete(sessionId)
+            clearTimeline(sessionId)
             if (visibleSession.current === sessionId) setTurnEvents([])
           }
           if (ownsView()) {
@@ -2057,6 +2099,7 @@ export function useChatSession({
       refreshContext,
       writeDetail,
       writeTimeline,
+      clearTimeline,
       appendTimeline,
       claimRun,
       releaseRun,
@@ -2086,7 +2129,7 @@ export function useChatSession({
         const mine = detail.runs.find((run) => run.id === terminal.runId)
         if (mine?.status === 'running') return
         writeDetail(sessionId, detail)
-        timelines.current.delete(sessionId)
+        clearTimeline(sessionId)
         setTurnEvents([])
         setRunningSession((value) => (value === sessionId ? null : value))
         setTurnStartedAt(null)
@@ -2117,7 +2160,7 @@ export function useChatSession({
       cancelled = true
       window.clearInterval(timer)
     }
-  }, [available, runningSession, turnEvents, writeDetail, reloadSessions])
+  }, [available, runningSession, turnEvents, writeDetail, reloadSessions, clearTimeline])
 
   const retry = useCallback(() => sendRef.current(lastPrompt.current), [])
   sendRef.current = send
@@ -2283,10 +2326,10 @@ export function useChatSession({
         return null
       }
     },
-    [reloadSessions, writeDetail, writeTimeline],
+    [reloadSessions, writeDetail, writeTimeline, clearTimeline],
   )
 
-  const pending = lastPendingApproval(turnEvents)
+  const pending = useMemo(() => lastPendingApproval(turnEvents), [turnEvents])
 
   return {
     status,

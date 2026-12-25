@@ -2,6 +2,7 @@ import {
   Children,
   createContext,
   isValidElement,
+  memo,
   useContext,
   useMemo,
   useRef,
@@ -137,7 +138,7 @@ function textOf(node: ReactNode): string {
  * task lists, strikethrough and autolinks. Raw HTML in a model reply stays
  * inert and `javascript:` URLs are dropped by the default URL transform.
  */
-export function Markdown({
+export const Markdown = memo(function Markdown({
   text,
   sources = 0,
   onCite,
@@ -234,7 +235,7 @@ export function Markdown({
       {text}
     </ReactMarkdown>
   )
-}
+})
 
 /** One inline code span: a path becomes the same chip as a bare path. */
 function InlineCode({
