@@ -323,6 +323,34 @@ fn accumulate(target: &mut UsageDay, numbers: &UsageNumbers) {
     target.cost += numbers.cost;
 }
 
+const USAGE_EVENTS_SQL: &str = "SELECT e.session_id, e.run_id, e.seq, e.at, e.payload
+     FROM events e WHERE e.kind = 'usage' AND e.at >= ?1
+     ORDER BY e.seq";
+
+const TOOL_EVENTS_SQL: &str = "SELECT e.session_id, e.run_id, e.seq, e.at, e.kind, e.payload
+     FROM events e
+     WHERE e.kind IN ('tool_call', 'tool_result') AND e.at >= ?1
+     ORDER BY e.seq";
+
+const TRACE_RUNS_SQL: &str = "SELECT r.id, r.session_id, r.status, r.started_at, r.ended_at, r.error
+     FROM runs r WHERE r.started_at >= ?1
+     ORDER BY r.started_at DESC LIMIT 40";
+
+fn trace_aggregate_sql(run_count: usize) -> String {
+    // Aggregate the runs we are about to show in one indexed pass. The old
+    // correlated subqueries rescanned the whole events table for every run,
+    // turning this 40-row panel into 80 full table scans. Run ids stay bound
+    // parameters: they are runtime-written strings.
+    let placeholders = vec!["?"; run_count].join(", ");
+    format!(
+        "SELECT run_id, kind, COUNT(*),
+                COALESCE(SUM(CAST(json_extract(payload, '$.usage.totalTokens') AS INTEGER)), 0)
+         FROM events
+         WHERE run_id IN ({placeholders}) AND kind IN ('tool_call', 'usage')
+         GROUP BY run_id, kind"
+    )
+}
+
 /// Build the whole observability view from the ledger.
 pub fn report(connection: &Connection, period: Period, today: &str) -> Result<AuditReport> {
     let since = period.since(today);
@@ -360,11 +388,7 @@ pub fn report(connection: &Connection, period: Period, today: &str) -> Result<Au
     let mut snapshots: HashMap<String, (i64, UsageNumbers)> = HashMap::new();
     let mut totals = UsageTotals::default();
     {
-        let mut statement = connection.prepare(
-            "SELECT e.session_id, e.run_id, e.seq, e.at, e.payload
-             FROM events e WHERE e.kind = 'usage' AND substr(e.at, 1, 10) >= ?1
-             ORDER BY e.seq",
-        )?;
+        let mut statement = connection.prepare(USAGE_EVENTS_SQL)?;
         let rows = statement.query_map(params![since], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -437,12 +461,7 @@ pub fn report(connection: &Connection, period: Period, today: &str) -> Result<Au
     // Tool calls in the same window, for the "tools" total and the exec log.
     let mut executions: Vec<ExecutionRow> = Vec::new();
     {
-        let mut statement = connection.prepare(
-            "SELECT e.session_id, e.run_id, e.seq, e.at, e.kind, e.payload
-             FROM events e
-             WHERE e.kind IN ('tool_call', 'tool_result') AND substr(e.at, 1, 10) >= ?1
-             ORDER BY e.seq",
-        )?;
+        let mut statement = connection.prepare(TOOL_EVENTS_SQL)?;
         let rows = statement.query_map(params![since], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -531,54 +550,69 @@ pub fn report(connection: &Connection, period: Period, today: &str) -> Result<Au
     // ---- traces ----------------------------------------------------------
     let mut traces: Vec<TraceRow> = Vec::new();
     {
-        let mut statement = connection.prepare(
-            "SELECT r.id, r.session_id, r.status, r.started_at, r.ended_at, r.error,
-                    (SELECT COUNT(*) FROM events e
-                       WHERE e.run_id = r.id AND e.kind = 'tool_call'),
-                    COALESCE((
-                       SELECT SUM(CAST(json_extract(e.payload, '$.usage.totalTokens') AS INTEGER))
-                       FROM events e WHERE e.run_id = r.id AND e.kind = 'usage'
-                    ), 0)
-             FROM runs r WHERE substr(r.started_at, 1, 10) >= ?1
-             ORDER BY r.started_at DESC LIMIT 40",
-        )?;
-        let rows = statement.query_map(params![since], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, u64>(6)?,
-                row.get::<_, u64>(7)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, session_id, status, started, ended, error, steps, tokens) = row?;
-            let (title, model, agent) = label(&session_id);
-            let state = if status == "running" {
-                "warn"
-            } else if status == "failed" || error.is_some() {
-                "failed"
-            } else {
-                "success"
-            };
-            traces.push(TraceRow {
-                id,
-                session_id,
-                session: title,
-                model,
-                agent,
-                steps,
-                tokens,
-                started_at: started.clone(),
-                duration_ms: ended
-                    .as_deref()
-                    .map(|end| duration(&started, end))
-                    .unwrap_or(0),
-                state: state.to_string(),
-            });
+        let recent: Vec<(String, String, String, String, Option<String>, Option<String>)> = {
+            let mut statement = connection.prepare(TRACE_RUNS_SQL)?;
+            let rows = statement.query_map(params![since], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+
+        if !recent.is_empty() {
+            let sql = trace_aggregate_sql(recent.len());
+            let run_ids: Vec<&str> = recent.iter().map(|row| row.0.as_str()).collect();
+            let mut statement = connection.prepare(&sql)?;
+            let aggregates = statement.query_map(rusqlite::params_from_iter(run_ids), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u64>(2)?,
+                    row.get::<_, u64>(3)?,
+                ))
+            })?;
+            let mut by_run: HashMap<String, (u64, u64)> = HashMap::new();
+            for row in aggregates {
+                let (run_id, kind, count, tokens) = row?;
+                let entry = by_run.entry(run_id).or_insert((0, 0));
+                match kind.as_str() {
+                    "tool_call" => entry.0 = count,
+                    "usage" => entry.1 = tokens,
+                    _ => {}
+                }
+            }
+            for (id, session_id, status, started, ended, error) in recent {
+                let (steps, tokens) = by_run.get(&id).copied().unwrap_or((0, 0));
+                let (title, model, agent) = label(&session_id);
+                let state = if status == "running" {
+                    "warn"
+                } else if status == "failed" || error.is_some() {
+                    "failed"
+                } else {
+                    "success"
+                };
+                traces.push(TraceRow {
+                    id,
+                    session_id,
+                    session: title,
+                    model,
+                    agent,
+                    steps,
+                    tokens,
+                    started_at: started.clone(),
+                    duration_ms: ended
+                        .as_deref()
+                        .map(|end| duration(&started, end))
+                        .unwrap_or(0),
+                    state: state.to_string(),
+                });
+            }
         }
     }
 
@@ -726,4 +760,43 @@ pub fn executions_csv(rows: &[ExecutionRow], mask: bool) -> String {
 pub fn parse_period(label: &str) -> Result<Period> {
     Period::from_label(label)
         .ok_or_else(|| Error::Rejected(format!("unknown audit period {label:?}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+
+    fn plan(connection: &Connection, sql: &str) -> Vec<String> {
+        let mut statement = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("prepare plan");
+        let rows = statement
+            .query_map(params!["2026-11-01"], |row| row.get::<_, String>(3))
+            .expect("plan rows");
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .expect("collect plan")
+    }
+
+    #[test]
+    fn audit_queries_use_indexes_instead_of_scanning_events_and_runs() {
+        let store = Store::open_in_memory().expect("store");
+        let aggregate = trace_aggregate_sql(1);
+        for (sql, index) in [
+            (USAGE_EVENTS_SQL, "events_kind_at"),
+            (TOOL_EVENTS_SQL, "events_kind_at"),
+            (TRACE_RUNS_SQL, "runs_started"),
+            (aggregate.as_str(), "events_run_kind"),
+        ] {
+            let details = plan(store.raw(), sql);
+            assert!(
+                details.iter().any(|detail| detail.contains(index)),
+                "{sql} should use {index}: {details:?}"
+            );
+            assert!(
+                !details.iter().any(|detail| detail.starts_with("SCAN ")),
+                "{sql} must not full-scan: {details:?}"
+            );
+        }
+    }
 }

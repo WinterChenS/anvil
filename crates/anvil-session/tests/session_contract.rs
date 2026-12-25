@@ -633,6 +633,192 @@ fn tool_calls_pair_with_their_result_and_export_as_csv() {
 }
 
 #[test]
+fn audit_traces_aggregate_steps_and_tokens_for_recent_runs_only() {
+    let (mut store, id) = audit_store();
+    let mut add_run = |run_id: &str, started: &str, ended: Option<&str>, status: RunStatus, error: Option<&str>| {
+        store
+            .start_run(&anvil_session::Run {
+                id: run_id.to_string(),
+                session_id: id.clone(),
+                status: RunStatus::Running,
+                started_at: started.to_string(),
+                ended_at: None,
+                error: None,
+                prompt: "hello".to_string(),
+            })
+            .expect("start run");
+        if let Some(ended) = ended {
+            store
+                .finish_run(run_id, status, ended, error)
+                .expect("finish run");
+        }
+    };
+
+    add_run(
+        "r1",
+        "2026-11-20T10:00:00Z",
+        Some("2026-11-20T10:00:05Z"),
+        RunStatus::Completed,
+        None,
+    );
+    let quoted = "r\"2'quoted";
+    add_run(
+        quoted,
+        "2026-11-19T09:00:00Z",
+        Some("2026-11-19T09:00:02Z"),
+        RunStatus::Failed,
+        Some("boom"),
+    );
+    // Outside the 7-day window; must not appear or leak its counts.
+    add_run(
+        "r-old",
+        "2026-11-01T00:00:00Z",
+        Some("2026-11-01T00:00:02Z"),
+        RunStatus::Completed,
+        None,
+    );
+
+    audit_event(
+        &mut store,
+        &id,
+        "r1",
+        EventKind::ToolCall,
+        serde_json::json!({ "tool": "read", "args": "a" }),
+    );
+    audit_event(
+        &mut store,
+        &id,
+        "r1",
+        EventKind::ToolCall,
+        serde_json::json!({ "tool": "read", "args": "b" }),
+    );
+    audit_event(
+        &mut store,
+        &id,
+        "r1",
+        EventKind::ToolResult,
+        serde_json::json!({ "ok": true }),
+    );
+    audit_event(
+        &mut store,
+        &id,
+        "r1",
+        EventKind::Usage,
+        serde_json::json!({ "usage": { "totalTokens": 120 } }),
+    );
+    audit_event(
+        &mut store,
+        &id,
+        "r1",
+        EventKind::Usage,
+        serde_json::json!({ "usage": { "input": 10, "output": 5 } }),
+    );
+    audit_event(
+        &mut store,
+        &id,
+        quoted,
+        EventKind::ToolCall,
+        serde_json::json!({ "tool": "bash", "args": "ls" }),
+    );
+    audit_event(
+        &mut store,
+        &id,
+        quoted,
+        EventKind::Usage,
+        serde_json::json!({ "usage": { "totalTokens": 50 } }),
+    );
+    audit_event(
+        &mut store,
+        &id,
+        quoted,
+        EventKind::Usage,
+        serde_json::json!({ "usage": { "totalTokens": 25 } }),
+    );
+    audit_event(
+        &mut store,
+        &id,
+        "r-old",
+        EventKind::ToolCall,
+        serde_json::json!({ "tool": "read", "args": "old" }),
+    );
+    audit_event(
+        &mut store,
+        &id,
+        "r-old",
+        EventKind::Usage,
+        serde_json::json!({ "usage": { "totalTokens": 999 } }),
+    );
+
+    let view = anvil_session::audit::report(
+        store.raw(),
+        anvil_session::audit::Period::Days7,
+        "2026-11-21",
+    )
+    .expect("audit");
+    assert_eq!(view.traces.len(), 2);
+    let first = &view.traces[0];
+    assert_eq!(first.id, "r1");
+    assert_eq!(first.session, "报告会话");
+    assert_eq!(first.model, "claude-sonnet-4");
+    assert_eq!(first.agent, "agent-a");
+    assert_eq!(first.steps, 2);
+    assert_eq!(first.tokens, 120);
+    assert_eq!(first.duration_ms, 5_000);
+    assert_eq!(first.state, "success");
+    let second = &view.traces[1];
+    assert_eq!(second.id, quoted);
+    assert_eq!(second.steps, 1);
+    assert_eq!(second.tokens, 75);
+    assert_eq!(second.duration_ms, 2_000);
+    assert_eq!(second.state, "failed");
+}
+
+#[test]
+fn audit_cost_is_summed_once_for_events_and_the_latest_snapshot() {
+    let (mut store, id) = audit_store();
+    audit_event(
+        &mut store,
+        &id,
+        "r1",
+        EventKind::Usage,
+        serde_json::json!({ "usage": { "input": 1, "output": 1, "cost": 0.10 } }),
+    );
+    audit_event(
+        &mut store,
+        &id,
+        "r1",
+        EventKind::Usage,
+        serde_json::json!({ "usage": { "input": 1, "output": 1, "cost": 0.20 } }),
+    );
+    audit_event(
+        &mut store,
+        &id,
+        "r1",
+        EventKind::Usage,
+        serde_json::json!({ "scope": "thread", "usage": { "totalTokens": 50, "cost": 0.30 } }),
+    );
+    audit_event(
+        &mut store,
+        &id,
+        "r1",
+        EventKind::Usage,
+        serde_json::json!({ "scope": "thread", "usage": { "totalTokens": 80, "cost": 0.40 } }),
+    );
+    let view = anvil_session::audit::report(
+        store.raw(),
+        anvil_session::audit::Period::Days7,
+        "2026-11-21",
+    )
+    .expect("audit");
+    assert_eq!(view.usage.totals.calls, 3, "two events plus one latest snapshot");
+    assert!(
+        (view.usage.totals.cost - 0.70).abs() < 1e-9,
+        "cost must be 0.10 + 0.20 + 0.40, got {}",
+        view.usage.totals.cost
+    );
+}
+
+#[test]
 fn the_period_boundaries_are_inclusive_and_calendar_correct() {
     assert_eq!(
         anvil_session::audit::Period::Days7.since("2026-03-03"),

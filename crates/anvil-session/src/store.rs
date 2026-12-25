@@ -232,7 +232,14 @@ impl Store {
             ensure_column(&connection, "sessions", column, declaration)?;
         }
         connection.execute_batch(
-            "CREATE INDEX IF NOT EXISTS sessions_project ON sessions (project_path, updated_at DESC);",
+            "CREATE INDEX IF NOT EXISTS sessions_project ON sessions (project_path, updated_at DESC);
+             -- Observability reads filter events by kind and time, aggregate one
+             -- run's events by kind, and list recent runs by start time. These
+             -- indexes are created on every open so older ledgers get them too
+             -- without a destructive migration.
+             CREATE INDEX IF NOT EXISTS events_kind_at ON events (kind, at);
+             CREATE INDEX IF NOT EXISTS events_run_kind ON events (run_id, kind);
+             CREATE INDEX IF NOT EXISTS runs_started ON runs (started_at DESC);",
         )?;
         Ok(Self { connection })
     }
@@ -1893,6 +1900,64 @@ mod project_tests {
         let mut store = Store::open_in_memory().expect("store");
         let refused = store.set_project("nope", "", "2026-12-08T00:00:04Z");
         assert!(matches!(refused, Err(Error::NotFound(_))));
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+
+    fn audit_indexes(store: &Store) -> Vec<String> {
+        let mut statement = store
+            .raw()
+            .prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'index'
+                   AND name IN ('events_kind_at', 'events_run_kind', 'runs_started')
+                 ORDER BY name",
+            )
+            .expect("prepare index query");
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("index rows");
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .expect("collect indexes")
+    }
+
+    #[test]
+    fn opening_a_ledger_creates_observability_indexes_even_for_an_old_database() {
+        let root = std::env::temp_dir().join(format!(
+            "anvil-store-indexes-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("scratch dir");
+        let db = root.join("ledger.sqlite");
+        {
+            let store = Store::open(&db).expect("store");
+            assert_eq!(
+                audit_indexes(&store),
+                vec!["events_kind_at", "events_run_kind", "runs_started"]
+            );
+            // Simulate a ledger written by the previous build: it had none of
+            // the observability indexes.
+            store
+                .raw()
+                .execute_batch(
+                    "DROP INDEX events_kind_at;
+                     DROP INDEX events_run_kind;
+                     DROP INDEX runs_started;",
+                )
+                .expect("drop indexes");
+            assert!(audit_indexes(&store).is_empty());
+        }
+        let reopened = Store::open(&db).expect("reopen store");
+        assert_eq!(
+            audit_indexes(&reopened),
+            vec!["events_kind_at", "events_run_kind", "runs_started"]
+        );
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
