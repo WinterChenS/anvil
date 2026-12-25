@@ -6,6 +6,7 @@ import {
   getHostPreferences,
   isTauriHost,
   listenHost,
+  notificationTest,
   reportHostLog,
   setHostPreferences,
   type TauriInternals,
@@ -32,10 +33,10 @@ function installTauriMock() {
     invoke: async (command: string, args?: Record<string, unknown>) => {
       calls.push({ command, args })
       if (command === 'get_preferences') {
-        return { theme: 'dark', systemDark: true, resolved: 'dark', language: 'en-US', closeToBackground: true }
+        return { theme: 'dark', systemDark: true, resolved: 'dark', language: 'en-US', closeToBackground: true, notifyOnCompletion: true }
       }
       if (command === 'set_preferences') {
-        return { theme: 'light', systemDark: true, resolved: 'light', language: 'en-US', closeToBackground: false }
+        return { theme: 'light', systemDark: true, resolved: 'light', language: 'en-US', closeToBackground: false, notifyOnCompletion: false }
       }
       if (command === 'plugin:event|listen') return 1
       return null
@@ -117,11 +118,14 @@ describe('Tauri host bridge', () => {
       resolved: 'dark',
       language: 'en-US',
       closeToBackground: true,
+      notifyOnCompletion: true,
     })
     await setHostPreferences({ theme: 'light' })
+    await notificationTest()
     expect(mock.calls).toEqual([
       { command: 'get_preferences', args: undefined },
       { command: 'set_preferences', args: { theme: 'light' } },
+      { command: 'notification_test', args: undefined },
     ])
   })
 

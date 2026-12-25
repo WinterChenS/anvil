@@ -30,7 +30,7 @@ use anvil::prefs::{
     THEME_LIGHT, THEME_SYSTEM, normalize_language, normalize_theme, preferences_json,
     resolve_theme,
 };
-use anvil::state::sanitize_probe;
+use anvil::state::{HostState, sanitize_probe};
 use anvil::system_theme;
 use tauri::utils::assets::AssetKey;
 
@@ -231,6 +231,7 @@ fn preferences_default_to_system_and_zh_cn_when_the_file_is_missing() {
             theme: THEME_SYSTEM.to_string(),
             language: LANGUAGE_ZH_CN.to_string(),
             close_to_background: true,
+            notify_on_completion: true,
         }
     );
     assert!(!read_log(log.path()).contains("theme-options:"));
@@ -281,6 +282,54 @@ fn preferences_accept_valid_values_and_case_insensitive_theme() {
 }
 
 #[test]
+fn legacy_preferences_without_notify_field_default_to_enabled() {
+    let dir = TestDir::new("prefs-legacy-notify");
+    let log = log_in(dir.path());
+    fs::write(
+        dir.join(PREFERENCES_FILE),
+        br#"{"theme":"light","language":"zh-CN","closeToBackground":false}"#,
+    )
+    .expect("write legacy prefs");
+    let store = PreferenceStore::load(dir.path(), &log);
+    assert_eq!(store.snapshot().theme, THEME_LIGHT);
+    assert!(!store.snapshot().close_to_background);
+    assert!(
+        store.snapshot().notify_on_completion,
+        "a file from before the field existed must default to notifications on"
+    );
+}
+
+#[test]
+fn preferences_response_exposes_notify_on_completion_and_validates_patch() {
+    let fixture = EnvFixture::new("state-prefs");
+    let config = fixture.prepare(&[]).expect("valid preflight");
+    let state = HostState::new(
+        config,
+        false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
+    );
+    let snapshot = state.snapshot();
+    assert!(snapshot.notify_on_completion);
+    let value = serde_json::to_value(&snapshot).expect("serialize response");
+    assert_eq!(value["notifyOnCompletion"], true);
+
+    let error = state
+        .set_preferences(None, None, None, None)
+        .expect_err("empty patch must be rejected");
+    assert!(error.contains("notifyOnCompletion"), "{error}");
+
+    let changed = state
+        .set_preferences(None, None, None, Some(false))
+        .expect("set notifyOnCompletion");
+    assert!(!changed.notify_on_completion);
+    let body = fs::read_to_string(fixture.data().join(PREFERENCES_FILE))
+        .expect("read persisted preferences");
+    let persisted: serde_json::Value = serde_json::from_str(&body).expect("parse preferences");
+    assert_eq!(persisted["notifyOnCompletion"], false);
+    assert!(body.ends_with('\n'), "trailing newline kept: {body:?}");
+}
+
+#[test]
 fn preferences_write_is_two_space_json_with_trailing_newline_and_atomic_replace() {
     let dir = TestDir::new("prefs-write");
     let log = log_in(dir.path());
@@ -291,7 +340,7 @@ fn preferences_write_is_two_space_json_with_trailing_newline_and_atomic_replace(
     let body = fs::read_to_string(&path).expect("read preferences");
     assert_eq!(
         body,
-        "{\n  \"theme\": \"dark\",\n  \"language\": \"zh-CN\",\n  \"closeToBackground\": true\n}\n"
+        "{\n  \"theme\": \"dark\",\n  \"language\": \"zh-CN\",\n  \"closeToBackground\": true,\n  \"notifyOnCompletion\": true\n}\n"
     );
     assert!(
         !path.with_extension("json.tmp").exists(),
@@ -303,12 +352,12 @@ fn preferences_write_is_two_space_json_with_trailing_newline_and_atomic_replace(
     let body = fs::read_to_string(&path).expect("read preferences");
     assert_eq!(
         body,
-        "{\n  \"theme\": \"dark\",\n  \"language\": \"en-US\",\n  \"closeToBackground\": true\n}\n"
+        "{\n  \"theme\": \"dark\",\n  \"language\": \"en-US\",\n  \"closeToBackground\": true,\n  \"notifyOnCompletion\": true\n}\n"
     );
     assert!(read_log(log.path()).contains("i18n-options: language=en-US"));
     assert_eq!(
         preferences_json(&store.snapshot()),
-        "{\n  \"theme\": \"dark\",\n  \"language\": \"en-US\",\n  \"closeToBackground\": true\n}\n"
+        "{\n  \"theme\": \"dark\",\n  \"language\": \"en-US\",\n  \"closeToBackground\": true,\n  \"notifyOnCompletion\": true\n}\n"
     );
     store
         .set_close_to_background(false)
@@ -316,6 +365,15 @@ fn preferences_write_is_two_space_json_with_trailing_newline_and_atomic_replace(
     assert!(!store.snapshot().close_to_background);
     let body = fs::read_to_string(&path).expect("read preferences");
     assert!(body.contains("\"closeToBackground\": false"), "{body}");
+
+    store
+        .set_notify_on_completion(false)
+        .expect("set notify on completion");
+    assert!(!store.snapshot().notify_on_completion);
+    assert_eq!(
+        preferences_json(&store.snapshot()),
+        "{\n  \"theme\": \"dark\",\n  \"language\": \"en-US\",\n  \"closeToBackground\": false,\n  \"notifyOnCompletion\": false\n}\n"
+    );
 }
 
 #[test]
@@ -419,6 +477,7 @@ fn initialization_script_contains_the_persisted_state() {
             theme: THEME_DARK.to_string(),
             language: LANGUAGE_EN_US.to_string(),
             close_to_background: true,
+            notify_on_completion: true,
         },
         true,
     );
@@ -442,6 +501,7 @@ fn render_index_injects_before_head_and_sets_the_language() {
             theme: THEME_SYSTEM.to_string(),
             language: LANGUAGE_EN_US.to_string(),
             close_to_background: true,
+            notify_on_completion: true,
         },
         false,
     );
@@ -748,6 +808,7 @@ fn asset_provider_serves_the_frontend_and_rewrites_index() {
             theme: THEME_DARK.to_string(),
             language: LANGUAGE_EN_US.to_string(),
             close_to_background: true,
+            notify_on_completion: true,
         },
         true,
     ));
@@ -838,6 +899,7 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "core:window:allow-close",
             "allow-get-preferences",
             "allow-set-preferences",
+            "allow-notification-test",
             "allow-log-event",
             "allow-open-external",
             "allow-read-image-preview",

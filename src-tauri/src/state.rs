@@ -37,6 +37,9 @@ pub struct PreferencesResponse {
     /// Whether closing the window keeps the host resident in the background.
     #[serde(rename = "closeToBackground")]
     pub close_to_background: bool,
+    /// Whether finishing a turn pushes a system notification.
+    #[serde(rename = "notifyOnCompletion")]
+    pub notify_on_completion: bool,
 }
 
 /// Payload of the `anvil://system-theme` event.
@@ -146,6 +149,7 @@ impl HostState {
             system_dark,
             language: preferences.language,
             close_to_background: preferences.close_to_background,
+            notify_on_completion: preferences.notify_on_completion,
         }
     }
 
@@ -175,9 +179,17 @@ impl HostState {
         theme: Option<&str>,
         language: Option<&str>,
         close_to_background: Option<bool>,
+        notify_on_completion: Option<bool>,
     ) -> Result<PreferencesResponse, String> {
-        if theme.is_none() && language.is_none() && close_to_background.is_none() {
-            return Err("theme, language or closeToBackground is required".to_string());
+        if theme.is_none()
+            && language.is_none()
+            && close_to_background.is_none()
+            && notify_on_completion.is_none()
+        {
+            return Err(
+                "theme, language, closeToBackground or notifyOnCompletion is required"
+                    .to_string(),
+            );
         }
         if let Some(theme) = theme {
             match self.config.preferences.set_theme(theme) {
@@ -219,6 +231,17 @@ impl HostState {
             }
             self.config.log.info(&format!(
                 "window-options: closeToBackground={close} (user selected)"
+            ));
+        }
+        if let Some(notify) = notify_on_completion {
+            if let Err(error) = self.config.preferences.set_notify_on_completion(notify) {
+                self.config
+                    .log
+                    .info(&format!("notifications: reject notifyOnCompletion={notify}: {error}"));
+                return Err(error);
+            }
+            self.config.log.info(&format!(
+                "notifications: notifyOnCompletion={notify} (user selected)"
             ));
         }
         self.sync_background();

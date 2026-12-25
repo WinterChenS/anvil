@@ -23,8 +23,26 @@ pub fn set_preferences(
     theme: Option<String>,
     language: Option<String>,
     close_to_background: Option<bool>,
+    notify_on_completion: Option<bool>,
 ) -> Result<PreferencesResponse, String> {
-    state.set_preferences(theme.as_deref(), language.as_deref(), close_to_background)
+    state.set_preferences(
+        theme.as_deref(),
+        language.as_deref(),
+        close_to_background,
+        notify_on_completion,
+    )
+}
+
+/// Send one system notification to verify the platform permission and the
+/// configured language. Uses the same delivery path as turn-completion
+/// notifications, and works even when `notifyOnCompletion` is switched off.
+#[tauri::command]
+pub fn notification_test(
+    app: AppHandle,
+    state: State<'_, HostState>,
+) -> Result<(), String> {
+    let language = state.config.preferences.snapshot().language;
+    crate::notifications::send_test(&app, &language, &state.config.log)
 }
 
 /// `POST /__anvil/log` equivalent (theme/i18n/layout probe lines).

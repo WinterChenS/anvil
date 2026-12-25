@@ -57,6 +57,7 @@ function installHost() {
           resolved: 'light',
           language: 'zh-CN',
           closeToBackground: true,
+          notifyOnCompletion: true,
         }
       }
       return null

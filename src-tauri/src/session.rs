@@ -248,11 +248,51 @@ impl SessionState {
             eprintln!("anvil: session: {recovered} interrupted run(s) marked failed");
         }
         if let Some(handle) = self.host.lock().ok().and_then(|slot| slot.clone()) {
+            let started_handle = handle.clone();
             service.set_run_started(std::sync::Arc::new(
                 move |session_id: &str, run_id: &str| {
-                    let _ = handle.emit(
+                    let _ = started_handle.emit(
                         "anvil://run-started",
                         serde_json::json!({ "sessionId": session_id, "runId": run_id }),
+                    );
+                },
+            ));
+            // One terminal hook for every caller: ordinary chat, scheduled
+            // fires, DingTalk channel turns and worker wakes all finish here.
+            // Read the title through the reader connection, never the writer
+            // lock the running turn holds, and never let a notification problem
+            // feed back into the turn result.
+            service.set_run_finished(std::sync::Arc::new(
+                move |session_id: &str, run_id: &str, status, error, final_text| {
+                    let Some(host) = handle.try_state::<crate::state::HostState>() else {
+                        return;
+                    };
+                    let preferences = host.config.preferences.snapshot();
+                    if !preferences.notify_on_completion {
+                        return;
+                    }
+                    let title = handle
+                        .try_state::<SessionState>()
+                        .and_then(|state| {
+                            state
+                                .with_reader(|store| {
+                                    store
+                                        .session(session_id)
+                                        .map(|session| session.title)
+                                        .map_err(|error| error.to_wire().to_string())
+                                })
+                                .ok()
+                        })
+                        .unwrap_or_default();
+                    crate::notifications::notify_run_finished(
+                        &handle,
+                        &title,
+                        run_id,
+                        status,
+                        error,
+                        final_text,
+                        &preferences.language,
+                        &host.config.log,
                     );
                 },
             ));

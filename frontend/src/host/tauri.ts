@@ -23,6 +23,8 @@ export interface HostPreferences {
   language: string
   /** Closing the window hides the app instead of ending the host. */
   closeToBackground: boolean
+  /** Sends a system notification when a turn finishes (completed or failed). */
+  notifyOnCompletion: boolean
 }
 
 /** Event the host emits when the Windows app theme flips. */
@@ -175,8 +177,14 @@ export function setHostPreferences(patch: {
   theme?: string
   language?: string
   closeToBackground?: boolean
+  notifyOnCompletion?: boolean
 }): Promise<HostPreferences> {
   return invokeHost<HostPreferences>('set_preferences', patch)
+}
+
+/** Sends one test system notification through the host's delivery path. */
+export function notificationTest(): Promise<null> {
+  return invokeHost<null>('notification_test')
 }
 
 /**

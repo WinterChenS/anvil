@@ -48,7 +48,8 @@ describe('settings sections', () => {
     expect(screen.getByTestId('theme-status')).toBeInTheDocument()
     // One language control only: the general pane's select is the real one.
     expect(screen.getAllByLabelText('界面语言')).toHaveLength(1)
-    expect(screen.getByTestId('settings-notifications-empty')).toHaveTextContent('通知通道尚未接入，这里不会显示任何已启用的通知。')
+    expect(screen.getByTestId('settings-notify-completion')).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByTestId('settings-notify-test')).toHaveTextContent('发送测试通知')
     expect(screen.getByLabelText('本地工作区名称')).toBeDisabled()
     expect(screen.queryByTestId('settings-provider-row')).toBeNull()
     // Time follows the machine; a second clock to configure was only a place
@@ -95,7 +96,8 @@ describe('settings sections', () => {
     await user.selectOptions(screen.getByLabelText('界面语言'), 'en-US')
     await waitFor(() => expect(document.documentElement.lang).toBe('en-US'))
     expect(screen.getByRole('heading', { level: 1, name: 'System settings' })).toBeInTheDocument()
-    expect(screen.getByTestId('settings-notifications-empty')).toHaveTextContent('Notification channels are not connected')
+    expect(screen.getByRole('switch', { name: 'Notify when a turn finishes' })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByTestId('settings-notify-test')).toHaveTextContent('Send test notification')
   })
 
   it('lets the reader hide the token counts under each reply', async () => {
@@ -154,6 +156,90 @@ describe('settings sections', () => {
   })
 })
 
+describe('settings notifications live controls', () => {
+  afterEach(() => {
+    delete (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__
+  })
+
+  function installNotificationsHost(options: {
+    notify?: boolean
+    failSet?: boolean
+    failTest?: boolean
+  } = {}) {
+    let stored = options.notify ?? true
+    const calls: Array<{ command: string; args?: Record<string, unknown> }> = []
+    const preferences = () => ({
+      theme: 'system',
+      systemDark: false,
+      resolved: 'light',
+      language: 'zh-CN',
+      closeToBackground: true,
+      notifyOnCompletion: stored,
+    })
+    const internals = {
+      invoke: async (command: string, args?: Record<string, unknown>) => {
+        calls.push({ command, args })
+        if (command === 'get_preferences') return preferences()
+        if (command === 'set_preferences') {
+          if (options.failSet) throw new Error('write preferences failed')
+          if (typeof args?.notifyOnCompletion === 'boolean') stored = args.notifyOnCompletion
+          return preferences()
+        }
+        if (command === 'notification_test') {
+          if (options.failTest) throw new Error('notification daemon missing')
+          return null
+        }
+        return null
+      },
+    }
+    ;(window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__ =
+      internals as unknown as TauriInternals
+    return calls
+  }
+
+  it('loads and persists the real completion switch and sends a test notification', async () => {
+    const user = userEvent.setup()
+    const calls = installNotificationsHost({ notify: false })
+    renderAt('/settings')
+    const toggle = screen.getByTestId('settings-notify-completion')
+    await waitFor(() => expect(toggle).toHaveAttribute('aria-checked', 'false'))
+
+    await user.click(toggle)
+    await waitFor(() =>
+      expect(calls.some((call) => call.command === 'set_preferences')).toBe(true),
+    )
+    expect(calls.find((call) => call.command === 'set_preferences')?.args).toEqual({
+      notifyOnCompletion: true,
+    })
+    expect(toggle).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByTestId('settings-notice')).toHaveTextContent('已开启：对话完成时发送系统通知。')
+
+    await user.click(screen.getByTestId('settings-notify-test'))
+    await waitFor(() =>
+      expect(calls.some((call) => call.command === 'notification_test')).toBe(true),
+    )
+    expect(screen.getByTestId('settings-notice')).toHaveTextContent('测试通知已发送。')
+  })
+
+  it('rolls the switch back when saving fails and reports test notification failures', async () => {
+    const user = userEvent.setup()
+    installNotificationsHost({ notify: true, failSet: true, failTest: true })
+    renderAt('/settings')
+    const toggle = screen.getByTestId('settings-notify-completion')
+    await waitFor(() => expect(toggle).toHaveAttribute('aria-checked', 'true'))
+
+    await user.click(toggle)
+    await waitFor(() => expect(screen.getByTestId('settings-notice')).toHaveAttribute('data-kind', 'error'))
+    expect(toggle).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByTestId('settings-notice')).toHaveTextContent('write preferences failed')
+
+    await user.click(screen.getByTestId('settings-notify-test'))
+    await waitFor(() =>
+      expect(screen.getByTestId('settings-notice')).toHaveTextContent('测试通知发送失败：notification daemon missing'),
+    )
+  })
+})
+
 describe('settings sample entry', () => {
   it('renders the provider table and the runtime cards', async () => {
     const user = userEvent.setup()
@@ -173,6 +259,17 @@ describe('settings sample entry', () => {
     await user.click(screen.getByTestId('settings-nav-runtime'))
     expect(screen.getAllByTestId('settings-runtime-card')).toHaveLength(3)
     expect(screen.getByTestId('settings-runtime')).toHaveTextContent('pi · v0.48.2')
+  })
+
+  it('keeps the notification sample fixtures without the live controls', () => {
+    renderAt('/?sample=settings')
+    const card = screen.getByTestId('settings-notifications')
+    expect(card).toHaveTextContent('待确认操作')
+    expect(card).toHaveTextContent('定时任务失败')
+    expect(card).toHaveTextContent('每周用量摘要')
+    expect(card.querySelectorAll('[role="switch"]')).toHaveLength(3)
+    expect(screen.queryByTestId('settings-notify-completion')).toBeNull()
+    expect(screen.queryByTestId('settings-notify-test')).toBeNull()
   })
 
   it('keeps the isolated sample entry when switching sections', async () => {

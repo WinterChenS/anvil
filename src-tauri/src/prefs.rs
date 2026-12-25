@@ -1,9 +1,10 @@
 //! Persisted host preferences at `<dataDir>/preferences.json`.
 //!
 //! Format, defaults, normalization and logging match the Go host
-//! (`cmd/anvil/theme.go`): `{"theme", "language", "closeToBackground"}`,
-//! 2-space indent, trailing newline, `tmp` + rename replacement, defaults
-//! `system`/`zh-CN`/resident true, unknown values normalized and logged.
+//! (`cmd/anvil/theme.go`): `{"theme", "language", "closeToBackground",
+//! "notifyOnCompletion"}`, 2-space indent, trailing newline, `tmp` + rename
+//! replacement, defaults `system`/`zh-CN`/resident true/notify true, unknown
+//! values normalized and logged.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,13 @@ pub fn default_close_to_background() -> bool {
     true
 }
 
+/// Whether finishing a turn pushes a system notification. On by default; old
+/// preference files without the field read as `true`.
+#[must_use]
+pub fn default_notify_on_completion() -> bool {
+    true
+}
+
 /// Persisted theme mode, language and close-to-background behaviour.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preferences {
@@ -45,6 +53,10 @@ pub struct Preferences {
     /// without the field are resident by default.
     #[serde(default = "default_close_to_background", rename = "closeToBackground")]
     pub close_to_background: bool,
+    /// Sends a system notification whenever a turn finishes (completed or
+    /// failed); a user-stopped turn stays silent.
+    #[serde(default = "default_notify_on_completion", rename = "notifyOnCompletion")]
+    pub notify_on_completion: bool,
 }
 
 impl Default for Preferences {
@@ -53,6 +65,7 @@ impl Default for Preferences {
             theme: THEME_SYSTEM.to_string(),
             language: LANGUAGE_ZH_CN.to_string(),
             close_to_background: default_close_to_background(),
+            notify_on_completion: default_notify_on_completion(),
         }
     }
 }
@@ -146,6 +159,8 @@ impl PreferenceStore {
                         )),
                         None => {}
                     }
+                    preferences.close_to_background = parsed.close_to_background;
+                    preferences.notify_on_completion = parsed.notify_on_completion;
                 }
                 Err(error) => log.info(&format!(
                     "theme-options: invalid preferences file: {error}; using system"
@@ -219,6 +234,21 @@ impl PreferenceStore {
                 .lock()
                 .map_err(|_| "preference state is poisoned".to_string())?;
             guard.close_to_background = value;
+            guard.clone()
+        };
+        self.write(&snapshot)
+            .map_err(|error| format!("write {}: {error}", self.path.display()))?;
+        Ok(snapshot)
+    }
+
+    /// Persists whether finishing a turn should push a system notification.
+    pub fn set_notify_on_completion(&self, value: bool) -> Result<Preferences, String> {
+        let snapshot = {
+            let mut guard = self
+                .preferences
+                .lock()
+                .map_err(|_| "preference state is poisoned".to_string())?;
+            guard.notify_on_completion = value;
             guard.clone()
         };
         self.write(&snapshot)

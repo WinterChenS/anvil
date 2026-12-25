@@ -446,6 +446,14 @@ pub struct SessionService {
     /// this hook the reader sits in an idle conversation while a turn streams
     /// into the ledger unseen.
     run_started: Option<std::sync::Arc<dyn Fn(&str, &str) + Send + Sync>>,
+    /// Called once when a run reaches its terminal state, whichever caller
+    /// started it: the chat page, a schedule, a channel message or a worker
+    /// wake. The host uses this to send a system notification.
+    run_finished: Option<
+        std::sync::Arc<
+            dyn Fn(&str, &str, RunStatus, Option<&str>, &str) + Send + Sync,
+        >,
+    >,
 }
 
 impl SessionService {
@@ -461,6 +469,7 @@ impl SessionService {
             skill_roots: Vec::new(),
             approval_timeout: std::time::Duration::from_secs(120),
             run_started: None,
+            run_finished: None,
         }
     }
 
@@ -485,12 +494,25 @@ impl SessionService {
             skill_roots: self.skill_roots.clone(),
             approval_timeout: self.approval_timeout,
             run_started: self.run_started.clone(),
+            run_finished: self.run_finished.clone(),
         }
     }
 
     /// Install the listener that hears about runs this caller did not start.
     pub fn set_run_started(&mut self, listener: std::sync::Arc<dyn Fn(&str, &str) + Send + Sync>) {
         self.run_started = Some(listener);
+    }
+
+    /// Install the listener that hears about every finished run, including a
+    /// run whose caller never sees a UI (a schedule, a channel message, a
+    /// background worker wake).
+    pub fn set_run_finished(
+        &mut self,
+        listener: std::sync::Arc<
+            dyn Fn(&str, &str, RunStatus, Option<&str>, &str) + Send + Sync,
+        >,
+    ) {
+        self.run_finished = Some(listener);
     }
 
     /// Roots a `skill` reference may point into, usually the catalog's skill
@@ -1163,6 +1185,13 @@ impl SessionService {
         // A card that outlived its run must not stay answerable.
         self.approvals
             .resolve_session(session_id, ApprovalDecision::Cancel);
+        // The terminal rows are committed before the hook fires, so a listener
+        // reading the session (the host's notification path does) sees the
+        // finished state, not the running one. The listener runs after the
+        // ledger is settled and must never change the outcome of the turn.
+        if let Some(listener) = self.run_finished.clone() {
+            listener(session_id, &run_id, status, error.as_deref(), &final_text);
+        }
 
         Ok(SendOutcome {
             run: Run {

@@ -43,6 +43,7 @@ pub mod library;
 pub mod log;
 pub mod meetings;
 pub mod memory;
+pub mod notifications;
 pub mod options;
 pub mod pi_auth;
 pub mod pi_import;
@@ -68,6 +69,7 @@ pub mod workers;
 pub const APP_COMMANDS: &[&str] = &[
     "get_preferences",
     "set_preferences",
+    "notification_test",
     "log_event",
     "open_external",
     "read_image_preview",

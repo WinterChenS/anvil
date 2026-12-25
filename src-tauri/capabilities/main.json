@@ -13,6 +13,7 @@
     "core:window:allow-close",
     "allow-get-preferences",
     "allow-set-preferences",
+    "allow-notification-test",
     "allow-log-event",
     "allow-open-external",
     "allow-read-image-preview",

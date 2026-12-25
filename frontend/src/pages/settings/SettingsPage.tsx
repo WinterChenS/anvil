@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import { getHostPreferences, isTauriHost, setHostPreferences } from '../../host/tauri'
+import { getHostPreferences, isTauriHost, notificationTest, setHostPreferences } from '../../host/tauri'
 import { revealExportedPath } from '../../host/reveal'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { useI18n } from '../../i18n/LanguageProvider'
@@ -377,6 +377,70 @@ function GeneralPanel({
 
 function NotificationsCard({ sample, onNotice }: { sample: boolean; onNotice: Announce }) {
   const { t } = useI18n()
+  const [notifyOnCompletion, setNotifyOnCompletion] = useState(true)
+  const [testing, setTesting] = useState(false)
+
+  useEffect(() => {
+    if (sample || !isTauriHost()) return
+    let active = true
+    void getHostPreferences()
+      .then((preferences) => {
+        if (active && preferences) {
+          setNotifyOnCompletion(preferences.notifyOnCompletion !== false)
+        }
+      })
+      .catch(() => {
+        // Keep the default enabled behaviour when the host cannot answer.
+      })
+    return () => {
+      active = false
+    }
+  }, [sample])
+
+  const toggleNotifyOnCompletion = () => {
+    const next = !notifyOnCompletion
+    setNotifyOnCompletion(next)
+    if (!isTauriHost()) {
+      if (sample) onNotice(t('settings.notice.toggle'))
+      return
+    }
+    void setHostPreferences({ notifyOnCompletion: next })
+      .then((preferences) => {
+        setNotifyOnCompletion(preferences.notifyOnCompletion !== false)
+        onNotice(
+          t(preferences.notifyOnCompletion !== false
+            ? 'settings.notify.completionOn'
+            : 'settings.notify.completionOff'),
+          'ok',
+        )
+      })
+      .catch((cause: unknown) => {
+        setNotifyOnCompletion(!next)
+        onNotice(describeSessionError(cause), 'error')
+      })
+  }
+
+  const sendTestNotification = () => {
+    if (!isTauriHost()) {
+      onNotice(t('settings.notify.testUnavailable'), 'error')
+      return
+    }
+    setTesting(true)
+    void notificationTest()
+      .then(() => {
+        onNotice(t('settings.notify.testSent'), 'ok')
+      })
+      .catch((cause: unknown) => {
+        onNotice(
+          t('settings.notify.testFailed', { message: describeSessionError(cause) }),
+          'error',
+        )
+      })
+      .finally(() => {
+        setTesting(false)
+      })
+  }
+
   return (
     <Card title={t('settings.notify.title')} testId="settings-notifications">
       {sample ? (
@@ -392,7 +456,33 @@ function NotificationsCard({ sample, onNotice }: { sample: boolean; onNotice: An
           </SettingRow>
         </div>
       ) : (
-        <Empty text={t('settings.notify.empty')} testId="settings-notifications-empty" />
+        <div className="st-rows">
+          <SettingRow
+            title={t('settings.notify.completion')}
+            sub={t('settings.notify.completionSub')}
+          >
+            <PrefSwitch
+              checked={notifyOnCompletion}
+              label={t('settings.notify.completion')}
+              testId="settings-notify-completion"
+              onChange={toggleNotifyOnCompletion}
+            />
+          </SettingRow>
+          <SettingRow
+            title={t('settings.notify.testTitle')}
+            sub={t('settings.notify.testSub')}
+          >
+            <button
+              type="button"
+              className="st-btn st-btn-sm"
+              data-testid="settings-notify-test"
+              disabled={testing}
+              onClick={sendTestNotification}
+            >
+              {testing ? t('settings.notify.testing') : t('settings.notify.test')}
+            </button>
+          </SettingRow>
+        </div>
       )}
     </Card>
   )

@@ -72,6 +72,17 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `settings.language.notice.invalid` | 语言设置无效，已回退到简体中文 | Invalid language setting; reverted to Chinese |
 | `settings.language.notice.readFailed` | 语言设置读取失败，已回退到简体中文 | Could not read the language setting; reverted to Chinese |
 | `settings.language.notice.saveFailed` | 语言设置保存失败，本次选择仍然生效 | Could not save the language setting; this choice is still active |
+| `settings.notify.completion` | 对话完成时通知 | Notify when a turn finishes |
+| `settings.notify.completionSub` | 每轮对话结束（完成或失败）时发送系统通知；手动停止不发送。 | Sends a system notification when a turn finishes (done or failed); manually stopped turns stay silent. |
+| `settings.notify.completionOn` | 已开启：对话完成时发送系统通知。 | On: a system notification is sent when a turn finishes. |
+| `settings.notify.completionOff` | 已关闭：对话完成时不再发送系统通知。 | Off: no system notification when a turn finishes. |
+| `settings.notify.testTitle` | 系统通知测试 | System notification test |
+| `settings.notify.testSub` | 发送一条测试通知，验证当前系统的通知权限。 | Sends one test notification to verify system notification permission. |
+| `settings.notify.test` | 发送测试通知 | Send test notification |
+| `settings.notify.testing` | 正在发送… | Sending… |
+| `settings.notify.testSent` | 测试通知已发送。 | Test notification sent. |
+| `settings.notify.testFailed` | 测试通知发送失败：{message} | Could not send the test notification: {message} |
+| `settings.notify.testUnavailable` | 当前不在桌面客户端中，无法发送系统通知。 | Not running in the desktop app, so the test notification cannot be sent. |
 | `workbench.greeting.morning` | 早上好 | Good morning |
 | `workbench.greeting.afternoon` | 下午好 | Good afternoon |
 | `workbench.greeting.evening` | 晚上好 | Good evening |

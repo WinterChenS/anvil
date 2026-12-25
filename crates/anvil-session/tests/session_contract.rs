@@ -174,6 +174,84 @@ fn a_crashing_adapter_keeps_what_arrived_and_fails_the_run() {
 }
 
 #[test]
+fn run_finished_hook_fires_once_with_terminal_status_error_and_text() {
+    use std::sync::Mutex;
+
+    type Call = (String, String, RunStatus, Option<String>, String);
+
+    let calls: Arc<Mutex<Vec<Call>>> = Arc::new(Mutex::new(Vec::new()));
+    let (adapter, _) = Scripted::new("pi", Behaviour::Echo);
+    let mut service = service_with(Duration::from_secs(2), vec![adapter]);
+    let recorded: Arc<dyn Fn(&str, &str, RunStatus, Option<&str>, &str) + Send + Sync> = {
+        let calls = calls.clone();
+        Arc::new(move |session_id: &str, run_id: &str, status: RunStatus, error: Option<&str>, text: &str| {
+            calls.lock().expect("calls").push((
+                session_id.to_string(),
+                run_id.to_string(),
+                status,
+                error.map(str::to_string),
+                text.to_string(),
+            ));
+        })
+    };
+    service.set_run_finished(recorded);
+    let session = service.open(&spec("pi")).expect("open");
+    let outcome = service.send(&session.id, "hello").expect("send");
+    let calls = calls.lock().expect("calls");
+    assert_eq!(calls.len(), 1, "one notification per finished run");
+    assert_eq!(calls[0].0, session.id);
+    assert_eq!(calls[0].1, outcome.run.id);
+    assert_eq!(calls[0].2, RunStatus::Completed);
+    assert_eq!(calls[0].3, None);
+    assert_eq!(calls[0].4, "echo:hello");
+}
+
+#[test]
+fn run_finished_hook_is_inherited_by_the_turn_fork_and_reports_failures() {
+    use std::sync::Mutex;
+
+    let calls: Arc<Mutex<Vec<(RunStatus, Option<String>, String)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let (adapter, _) = Scripted::new("pi", Behaviour::FailAfterDelta);
+    let root = std::env::temp_dir().join(format!(
+        "anvil-session-hook-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("scratch dir");
+    let db = root.join("sessions.sqlite");
+    let mut base = service_on(&db, vec![adapter]);
+    let recorded: Arc<dyn Fn(&str, &str, RunStatus, Option<&str>, &str) + Send + Sync> = {
+        let calls = calls.clone();
+        Arc::new(move |_session_id: &str, _run_id: &str, status: RunStatus, error: Option<&str>, text: &str| {
+            calls.lock().expect("calls").push((
+                status,
+                error.map(str::to_string),
+                text.to_string(),
+            ));
+        })
+    };
+    base.set_run_finished(recorded);
+    let session = base.open(&spec("pi")).expect("open");
+    let mut turn = base.fork_with_store(Store::open(&db).expect("turn store"));
+    let outcome = turn.send(&session.id, "hello").expect("send");
+    assert_eq!(outcome.run.status, RunStatus::Failed);
+    let calls = calls.lock().expect("calls");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, RunStatus::Failed);
+    assert!(
+        calls[0].1.as_deref().unwrap_or_default().contains("crashed"),
+        "{:?}",
+        calls[0].1
+    );
+    assert_eq!(calls[0].2, "partial");
+    drop(calls);
+    drop(turn);
+    drop(base);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn an_adapter_timeout_becomes_a_failed_run() {
     let (adapter, _) = Scripted::new("pi", Behaviour::Timeout);
     let mut service = service_with(Duration::from_millis(120), vec![adapter]);

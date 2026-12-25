@@ -82,6 +82,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .invoke_handler(tauri::generate_handler![
             crate::commands::get_preferences,
             crate::commands::set_preferences,
+            crate::commands::notification_test,
             crate::commands::log_event,
             crate::commands::open_external,
             crate::commands::read_image_preview,
