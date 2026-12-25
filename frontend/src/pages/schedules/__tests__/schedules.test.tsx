@@ -180,6 +180,27 @@ describe('schedules sample entry', () => {
     expect(screen.getByTestId('schedule-detail')).toHaveTextContent('Run now')
   })
 
+  it('places the full-width list above the summary row and calendar', () => {
+    const { container } = renderAt('/?sample=schedules')
+    const list = screen.getByTestId('schedule-list')
+    const grid = screen.getByTestId('schedule-summary-grid')
+    const detail = screen.getByTestId('schedule-detail')
+    const trend = screen.getByTestId('schedule-trend')
+    const calendar = screen.getByTestId('schedule-calendar')
+
+    expect(list.compareDocumentPosition(grid) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(grid.contains(list)).toBe(false)
+    expect(grid.children).toHaveLength(2)
+    expect(grid.children[0]).toBe(detail)
+    expect(grid.children[1]).toBe(trend)
+    expect(grid.compareDocumentPosition(calendar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(container.querySelector('.sc-split, .sc-stack')).toBeNull()
+
+    const wrap = list.querySelector('.sc-table-wrap')
+    expect(wrap).not.toBeNull()
+    expect(wrap?.querySelectorAll('[data-testid="schedule-row"]')).toHaveLength(6)
+  })
+
   it('renders the sample run calendar and selected-day timeline', () => {
     renderAt('/?sample=schedules')
     const panel = screen.getByTestId('schedule-calendar')
@@ -278,13 +299,42 @@ describe('schedules sample entry', () => {
   })
 })
 
+function cssBlock(css: string, selector: string): string {
+  const start = css.indexOf(`${selector} {`)
+  expect(start).toBeGreaterThanOrEqual(0)
+  return css.slice(start, css.indexOf('}', start) + 1)
+}
+
 describe('schedules responsive contract', () => {
-  it('declares a wide split, a single column below 1180 and scrollable tables', () => {
+  it('declares a stacked dashboard with a two-column summary, bounded table and scrollable timeline', () => {
     const css = readFileSync(resolve(process.cwd(), 'src/pages/schedules/schedules.css'), 'utf8')
-    expect(css).toContain('grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr)')
+
+    expect(css).not.toContain('.sc-split')
+    expect(css).not.toContain('.sc-stack')
+    expect(css).toContain('grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr)')
+    const summary = cssBlock(css, '.sc-summary-grid')
+    expect(summary).toContain('align-items: stretch')
+    expect(summary).toContain('gap: var(--space-8)')
+
+    const tableWrap = cssBlock(css, '.sc-table-wrap')
+    expect(tableWrap).toContain('max-height:')
+    expect(tableWrap).toContain('overflow-x: auto')
+    expect(tableWrap).toContain('overflow-y: auto')
+    expect(tableWrap).toContain('scrollbar-gutter: stable')
+    const tableHead = cssBlock(css, '.sc-table th')
+    expect(tableHead).toContain('position: sticky')
+    expect(tableHead).toContain('top: 0')
+    expect(tableHead).toContain('background: var(--surface)')
+
+    const timeline = cssBlock(css, '.sc-calendar-timeline')
+    expect(timeline).toContain('max-height:')
+    expect(timeline).toContain('overflow-y: auto')
+
     expect(css).toContain('@media (max-width: 1180px)')
+    const narrow = css.slice(css.indexOf('@media (max-width: 1180px)'))
+    expect(narrow).toContain('grid-template-columns: minmax(0, 1fr)')
+    expect(css).toContain('@media (max-width: 900px)')
     expect(css).toContain('@media (max-width: 620px)')
-    expect(css).toContain('overflow-x: auto')
     expect(css).toContain('min-width: 0')
   })
 })

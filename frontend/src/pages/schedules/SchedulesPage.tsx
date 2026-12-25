@@ -690,7 +690,7 @@ export default function SchedulesPage() {
         </span>
       </div>
 
-      <div className="sc-split">
+      <div className="sc-layout">
         <section className="sc-panel" data-testid="schedule-list">
           <div className="sc-panel-head">
             <h2>{t('schedules.list.title')}</h2>
@@ -791,7 +791,7 @@ export default function SchedulesPage() {
           )}
         </section>
 
-        <div className="sc-stack">
+        <div className="sc-summary-grid" data-testid="schedule-summary-grid">
           <section className="sc-panel" data-testid="schedule-detail">
             {current ? (
               <>
@@ -928,9 +928,8 @@ export default function SchedulesPage() {
 
           <ScheduleTrendChart points={trend} />
         </div>
-      </div>
 
-      <RunCalendar
+        <RunCalendar
         month={calendarMonth}
         selectedDay={calendarDay}
         days={calendarDays}
@@ -946,7 +945,8 @@ export default function SchedulesPage() {
           loading={calendarBusy}
           onSelectSchedule={onCalendarSelectTask}
         />
-      </RunCalendar>
+        </RunCalendar>
+      </div>
 
       {deleting ? (
         <div

@@ -276,17 +276,24 @@
   font-size: var(--text-xs);
 }
 
-.sc-split {
-  display: grid;
-  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
-  align-items: start;
-  gap: var(--space-8);
-}
-
-.sc-stack {
+.sc-layout {
   display: flex;
   flex-direction: column;
   gap: var(--space-8);
+  min-width: 0;
+}
+
+.sc-summary-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+  align-items: stretch;
+  gap: var(--space-8);
+  min-width: 0;
+}
+
+.sc-summary-grid > .sc-panel {
+  display: flex;
+  flex-direction: column;
   min-width: 0;
 }
 
@@ -318,7 +325,11 @@
 }
 
 .sc-table-wrap {
+  max-height: min(42vh, 360px);
   overflow-x: auto;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
 }
 
 .sc-table {
@@ -326,14 +337,19 @@
   /* Fixed layout: the task column takes whatever the measured columns leave,
      so a long name truncates instead of pushing the plan and the result away. */
   table-layout: fixed;
-  min-width: 620px;
-  border-collapse: collapse;
+  min-width: 780px;
+  border-collapse: separate;
+  border-spacing: 0;
   font-size: var(--text-sm);
 }
 
 .sc-table th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
   padding: var(--space-3) var(--space-5);
   border-bottom: 1px solid var(--border);
+  background: var(--surface);
   color: var(--muted);
   font-size: var(--text-2xs);
   font-weight: 500;
@@ -379,17 +395,17 @@
 
 .sc-table th:nth-child(2),
 .sc-table td:nth-child(2) {
-  width: 176px;
+  width: 190px;
 }
 
 .sc-table th:nth-child(3),
 .sc-table td:nth-child(3) {
-  width: 156px;
+  width: 170px;
 }
 
 .sc-table th:nth-child(4),
 .sc-table td:nth-child(4) {
-  width: 138px;
+  width: 136px;
 }
 
 .sc-col-switch {
@@ -597,7 +613,7 @@
   display: flex;
   align-items: flex-start;
   gap: var(--space-5);
-  padding: var(--space-7) var(--space-8);
+  padding: var(--space-6) var(--space-7);
   border-bottom: 1px solid var(--border);
 }
 
@@ -625,7 +641,8 @@
 }
 
 .sc-detail-body {
-  padding: var(--space-7) var(--space-8);
+  flex: 1;
+  padding: var(--space-6) var(--space-7);
 }
 
 .sc-dl {
@@ -648,7 +665,7 @@
 }
 
 .sc-block {
-  margin-top: var(--space-7);
+  margin-top: var(--space-6);
 }
 
 .sc-label {
@@ -659,7 +676,7 @@
 }
 
 .sc-prompt {
-  max-height: 132px;
+  max-height: 112px;
   overflow-y: auto;
   padding: var(--space-4);
   border: 1px solid var(--border);
@@ -711,7 +728,7 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  margin-top: var(--space-7);
+  margin-top: var(--space-6);
   flex-wrap: wrap;
 }
 
@@ -722,6 +739,10 @@
 /* Seven-day run chart: compact stacked columns with a real Y axis, success
    accent gradient and a danger cap for failed runs. */
 .sc-trend {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  justify-content: center;
   padding: var(--space-6) var(--space-8) var(--space-7);
 }
 
@@ -751,7 +772,7 @@
 
 .sc-trend-yaxis {
   position: relative;
-  height: 154px;
+  height: 180px;
 }
 
 .sc-trend-ytick {
@@ -772,7 +793,7 @@
 
 .sc-trend-plot {
   position: relative;
-  height: 154px;
+  height: 180px;
 }
 
 .sc-trend-gridline {
@@ -822,7 +843,7 @@
 .sc-trend-stack {
   display: flex;
   flex-direction: column-reverse;
-  width: min(36px, 58%);
+  width: min(44px, 58%);
   overflow: hidden;
   border-radius: var(--r-sm) var(--r-sm) var(--r-xs) var(--r-xs);
   transition: height var(--motion-base) var(--ease-standard);
@@ -1153,7 +1174,7 @@
 }
 
 @media (max-width: 1180px) {
-  .sc-split {
+  .sc-summary-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }
@@ -1212,6 +1233,11 @@
     column-gap: var(--space-2);
   }
 
+  .sc-trend-yaxis,
+  .sc-trend-plot {
+    height: 154px;
+  }
+
   .sc-trend-stack {
     width: min(30px, 62%);
   }
@@ -1222,7 +1248,6 @@
    timeline takes the remaining width. */
 .sc-calendar-panel {
   min-width: 0;
-  margin-top: var(--space-8);
 }
 
 .sc-calendar-error {
@@ -1522,7 +1547,11 @@
 }
 
 .sc-calendar-timeline {
+  max-height: min(42vh, 380px);
   min-width: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: var(--space-2);
 }
 
 .sc-calendar-timeline-head {

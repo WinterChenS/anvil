@@ -1196,3 +1196,75 @@ describe('live schedule calendar', () => {
     )
   })
 })
+
+describe('schedule dashboard layout', () => {
+  it('keeps a single task list full-width above the summary row and calendar', async () => {
+    installHost()
+    const { container } = renderSchedules()
+    await waitFor(() => expect(screen.getAllByTestId('schedule-row')).toHaveLength(1))
+    const list = screen.getByTestId('schedule-list')
+    const grid = screen.getByTestId('schedule-summary-grid')
+    const detail = screen.getByTestId('schedule-detail')
+    const trend = screen.getByTestId('schedule-trend')
+    const calendar = screen.getByTestId('schedule-calendar')
+
+    expect(list.compareDocumentPosition(grid) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(grid.contains(list)).toBe(false)
+    expect(grid.children).toHaveLength(2)
+    expect(grid.children[0]).toBe(detail)
+    expect(grid.children[1]).toBe(trend)
+    expect(grid.compareDocumentPosition(calendar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(container.querySelector('.sc-split, .sc-stack')).toBeNull()
+
+    const wrap = list.querySelector('.sc-table-wrap')
+    expect(wrap).not.toBeNull()
+    expect(wrap).toContainElement(screen.getByTestId('schedule-row'))
+  })
+
+  it('keeps many schedules in one bounded wrapper while detail, trend and calendar stay stable', async () => {
+    const user = userEvent.setup()
+    const manyView: ScheduleView = {
+      ...view,
+      schedules: Array.from({ length: 12 }, (_, index) => ({
+        ...view.schedules[0],
+        id: `sch-${index + 1}`,
+        name: `巡检任务 ${String(index + 1).padStart(2, '0')}`,
+        agentId: index % 2 === 0 ? 'agent-1' : 'agent-2',
+        agentName: index % 2 === 0 ? '文档助手' : '安全审计',
+        prompt: `第 ${index + 1} 条巡检任务的说明。`,
+      })),
+      stats: {
+        ...view.stats,
+        total: 12,
+        enabled: 12,
+      },
+    }
+    installHost(async () => manyView, {
+      calendar: ({ month, day }) => calendarFixture(month, day),
+    })
+    renderSchedules()
+    await waitFor(() => expect(screen.getAllByTestId('schedule-row')).toHaveLength(12))
+
+    const list = screen.getByTestId('schedule-list')
+    const wrap = list.querySelector('.sc-table-wrap')
+    expect(wrap).not.toBeNull()
+    expect(wrap?.querySelectorAll('[data-testid="schedule-row"]')).toHaveLength(12)
+    expect(wrap).toContainElement(screen.getAllByTestId('schedule-row')[11])
+
+    const grid = screen.getByTestId('schedule-summary-grid')
+    expect(grid).toContainElement(screen.getByTestId('schedule-detail'))
+    expect(grid).toContainElement(screen.getByTestId('schedule-trend'))
+    expect(grid.compareDocumentPosition(screen.getByTestId('schedule-calendar')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+
+    await user.click(screen.getAllByTestId('schedule-row')[8])
+    expect(screen.getByTestId('schedule-detail')).toHaveTextContent('巡检任务 09')
+    expect(screen.getByTestId('schedule-detail')).toHaveTextContent('文档助手')
+
+    await user.type(screen.getByTestId('schedule-search'), '巡检任务 09')
+    expect(screen.getAllByTestId('schedule-row')).toHaveLength(1)
+    expect(screen.getAllByTestId('schedule-row')[0]).toHaveAttribute('data-schedule', 'sch-9')
+    expect(screen.getByTestId('schedule-summary-grid')).toContainElement(screen.getByTestId('schedule-detail'))
+    expect(screen.getByTestId('schedule-trend')).toBeInTheDocument()
+    expect(screen.getByTestId('schedule-calendar')).toBeInTheDocument()
+  })
+})
