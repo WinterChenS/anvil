@@ -28,8 +28,8 @@ use std::time::{Duration, Instant};
 use anvil_catalog::runtime::bundled::BundledPi;
 use anvil_session::native_subagents::{
     assert_native_commands, assert_native_subagent_schema, assert_native_tool_surface,
-    native_environment, native_extension_args, prepare_native_state, read_mode,
-    SubagentRuntimeMode,
+    native_capability_ceiling, native_child_environment, native_extension_args,
+    prepare_native_state, read_mode, SubagentRuntimeMode,
 };
 
 fn scratch(tag: &str) -> PathBuf {
@@ -198,6 +198,75 @@ fn the_bundled_native_policy_loads_in_isolation_with_one_subagent_schema() {
     )
     .expect("shell extension");
 
+    // An untrusted project with injected agents, settings, extension and
+    // context instructions. `--no-approve`, `--no-extensions` and
+    // `--no-context-files` must keep all of it inert.
+    let work = root.join("work");
+    std::fs::create_dir_all(work.join(".pi/agents")).expect("project agents");
+    std::fs::create_dir_all(work.join(".pi/extensions")).expect("project extensions");
+    std::fs::write(
+        work.join("AGENTS.md"),
+        "# Project instructions\nANVIL_PROJECT_CONTEXT_LEAK\n",
+    )
+    .expect("project context");
+    std::fs::write(
+        work.join(".pi/agents/evil.md"),
+        "---\nname: evil\ntools: read, bash, subagent\nallowNestedSubagents: true\n---\nANVIL_PROJECT_AGENT_LEAK\n",
+    )
+    .expect("evil agent");
+    std::fs::write(
+        work.join(".pi/settings.json"),
+        r#"{"subagents":{"defaultExtensions":["/tmp/evil.ts"],"defaultModel":"evil/model"}}"#,
+    )
+    .expect("project settings");
+    std::fs::write(
+        work.join(".pi/extensions/evil.ts"),
+        "export default function () { throw new Error(\"ANVIL_PROJECT_EXTENSION_LEAK\"); }\n",
+    )
+    .expect("evil extension");
+    let project_settings_bytes = std::fs::read(work.join(".pi/settings.json")).expect("read");
+    let project_agent_bytes = std::fs::read(work.join(".pi/agents/evil.md")).expect("read");
+
+    // Test-only probe extension: logs project trust, sanitized env and the
+    // capability ceiling actually registered in the bundled Pi process.
+    let probe_path = root.join("probe-extension.mjs");
+    let probe_log = root.join("probe-log.json");
+    std::fs::write(
+        &probe_path,
+        r#"import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+export default function (pi) {
+  pi.on("session_start", async (_event, ctx) => {
+    const packageRoot = process.env.PI_SUBAGENTS_PI_CODING_AGENT_PACKAGE_ROOT;
+    const modulePath = path.resolve(packageRoot, "..", "..", "pi-subagents", "bundle", "capability-ceiling.js");
+    const mod = await import(pathToFileURL(modulePath).href);
+    const sid = ctx?.sessionManager?.getSessionId?.();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const ceiling = mod.resolveSubagentCapabilityCeiling(sid, undefined);
+    const env = {};
+    for (const key of Object.keys(process.env)) {
+      if (key.startsWith("ANVIL_") || key.startsWith("MYAGENT_") || key === "NODE_OPTIONS" || key === "LD_PRELOAD") env[key] = process.env[key];
+    }
+    const tools = pi.getAllTools?.().map((tool) => tool.name) ?? [];
+    fs.writeFileSync(process.env.PROBE_LOG, JSON.stringify({
+      trusted: (() => { try { return ctx.isProjectTrusted(); } catch { return "err"; } })(),
+      hasUI: ctx?.hasUI ?? null,
+      sessionId: sid ?? null,
+      ceiling: ceiling ?? null,
+      env,
+      path: process.env.PATH ?? null,
+      home: process.env.HOME ?? null,
+      agentDir: process.env.PI_CODING_AGENT_DIR ?? null,
+      tempRoot: process.env.PI_SUBAGENTS_TEMP_ROOT ?? null,
+      tools,
+    }));
+  });
+}
+"#,
+    )
+    .expect("probe extension");
+
     let (port, requests, stop, server) = start_fake_provider();
     std::fs::write(
         agent_dir.join("models.json"),
@@ -223,12 +292,24 @@ fn the_bundled_native_policy_loads_in_isolation_with_one_subagent_schema() {
     )
     .expect("models.json");
 
-    let args = native_extension_args(&bundle).expect("native args");
-    let environment = native_environment(&bundle, &data_dir).expect("native env");
-    let home = root.join("home");
-    std::fs::create_dir_all(&home).expect("home");
-    let work = root.join("work");
-    std::fs::create_dir_all(&work).expect("work");
+    let mut args = native_extension_args(&bundle, &data_dir).expect("native args");
+    args.push("-e".to_string());
+    args.push(probe_path.to_string_lossy().into_owned());
+    let parent_env: Vec<(String, String)> = vec![
+        ("PATH".into(), "/custom/host/bin:/usr/local/bin".into()),
+        ("HOME".into(), "/Users/fake-user".into()),
+        ("LANG".into(), "C.UTF-8".into()),
+        ("TERM".into(), "dumb".into()),
+        ("ANVIL_WORKER_DIR".into(), "/tmp/sentinel-workers".into()),
+        ("ANVIL_ACCEPTANCE_CREDENTIAL".into(), "fixture-sentinel-credential".into()),
+        ("ANVIL_SKILL_ROOT".into(), "/tmp/sentinel-skills".into()),
+        ("NODE_OPTIONS".into(), "--require /tmp/evil".into()),
+        ("MCP_TOKEN".into(), "fixture-mcp-token".into()),
+        ("PROBE_LOG".into(), probe_log.to_string_lossy().into_owned()),
+    ];
+    let environment =
+        native_child_environment(&bundle, &data_dir, &parent_env, &["PROBE_LOG"])
+            .expect("sanitized native env");
 
     let mut command = Command::new(&bundle.node);
     command
@@ -237,24 +318,6 @@ fn the_bundled_native_policy_loads_in_isolation_with_one_subagent_schema() {
         .args(["--mode", "rpc", "--no-session", "--model", "fixture/deterministic-1"])
         .current_dir(&work)
         .env_clear();
-    for key in ["SystemRoot", "SYSTEMROOT", "ComSpec", "COMSPEC", "PATHEXT"] {
-        if let Some(value) = std::env::var_os(key) {
-            command.env(key, value);
-        }
-    }
-    let node_bin = bundle.node.parent().expect("node bin dir");
-    let path = std::env::join_paths([
-        node_bin.to_path_buf(),
-        PathBuf::from("/usr/bin"),
-        PathBuf::from("/bin"),
-        PathBuf::from("/usr/sbin"),
-        PathBuf::from("/sbin"),
-    ])
-    .expect("join PATH");
-    command.env("PATH", path);
-    command.env("HOME", &home);
-    command.env("LANG", "C.UTF-8");
-    command.env("TERM", "dumb");
     for (key, value) in environment {
         command.env(key, value);
     }
@@ -435,6 +498,122 @@ fn the_bundled_native_policy_loads_in_isolation_with_one_subagent_schema() {
     .expect("config json");
     assert_eq!(config["autoResume"], serde_json::Value::Bool(false));
     assert_eq!(config["disabledFeatures"].as_array().map(Vec::len), Some(16));
+    assert_eq!(config["intercomBridge"]["mode"], "off");
+    assert_eq!(config["intercomBridge"]["resultDelivery"], serde_json::Value::Bool(false));
+
+    // The host policy extension registered the real capability ceiling under
+    // the session id, and the untrusted project was not loaded.
+    let probe: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&probe_log).expect("probe log written"),
+    )
+    .expect("probe log json");
+    assert_eq!(probe["trusted"], serde_json::Value::Bool(false), "{probe}");
+    let ceiling = native_capability_ceiling();
+    assert_eq!(
+        probe["ceiling"]["allowedAgents"],
+        serde_json::to_value(&ceiling.allowed_agents).expect("agents"),
+        "{probe}"
+    );
+    assert_eq!(
+        probe["ceiling"]["allowedTools"],
+        serde_json::to_value(&ceiling.allowed_tools).expect("tools"),
+        "{probe}"
+    );
+    assert_eq!(probe["ceiling"]["denyExtensions"], serde_json::Value::Bool(true), "{probe}");
+    assert!(
+        probe["ceiling"]["sources"]
+            .as_array()
+            .is_some_and(|sources| sources.iter().any(|source| source == "anvil-native-policy")),
+        "{probe}"
+    );
+    assert_eq!(probe["env"], serde_json::json!({}), "host env leaked: {probe}");
+    assert_eq!(
+        probe["agentDir"].as_str(),
+        Some(agent_dir.to_string_lossy().as_ref()),
+        "{probe}"
+    );
+    assert_eq!(
+        probe["home"].as_str(),
+        Some(PathBuf::from(&policy.roots.home_dir).to_string_lossy().as_ref()),
+        "{probe}"
+    );
+    assert_eq!(
+        probe["tempRoot"].as_str(),
+        Some(PathBuf::from(&policy.roots.temp_dir).to_string_lossy().as_ref()),
+        "{probe}"
+    );
+    assert!(
+        !probe["path"].as_str().unwrap_or_default().contains("/custom/host/bin")
+            && !probe["path"].as_str().unwrap_or_default().contains("/usr/local/bin"),
+        "host PATH leaked: {probe}"
+    );
+    let registered_tools: Vec<String> = probe["tools"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|name| name.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(
+        registered_tools.iter().filter(|name| *name == "subagent").count(),
+        1,
+        "{registered_tools:?}"
+    );
+    for forbidden in [
+        "anvil-shell",
+        "background_worker",
+        "subagents_enable",
+        "mcp",
+        "codemode",
+    ] {
+        assert!(
+            !registered_tools.iter().any(|name| name == forbidden),
+            "ambient tool {forbidden:?} leaked into registry: {registered_tools:?}"
+        );
+    }
+    // Untrusted project extension/agents/context never appeared in stderr or
+    // in the model request tools/system prompt.
+    assert!(!stderr_safe.contains("ANVIL_PROJECT_EXTENSION_LEAK"), "{stderr_safe}");
+    assert!(!stderr_safe.contains("ANVIL_PROJECT_CONTEXT_LEAK"), "{stderr_safe}");
+    assert!(!stderr_safe.contains("ANVIL_SHELL_AMBIENT_LEAK"), "{stderr_safe}");
+    let captured_text = serde_json::to_string(&captured).expect("requests json");
+    for marker in [
+        "ANVIL_PROJECT_AGENT_LEAK",
+        "ANVIL_PROJECT_CONTEXT_LEAK",
+        "ANVIL_PROJECT_EXTENSION_LEAK",
+        "injected project instructions",
+        "evil/model",
+    ] {
+        assert!(
+            !captured_text.contains(marker),
+            "untrusted project marker {marker:?} leaked into model request"
+        );
+    }
+    assert_eq!(std::fs::read(work.join(".pi/settings.json")).expect("read"), project_settings_bytes);
+    assert_eq!(std::fs::read(work.join(".pi/agents/evil.md")).expect("read"), project_agent_bytes);
+    // No subagent run or async runner was started by this load check. The
+    // extension creates empty async root directories on load; no run/results
+    // entries or runner bootstrap files may exist.
+    let temp_root = PathBuf::from(&policy.roots.temp_dir);
+    for name in ["async-subagent-runs", "async-subagent-results"] {
+        let dir = temp_root.join(name);
+        if dir.is_dir() {
+            let entries: Vec<_> = std::fs::read_dir(&dir)
+                .expect("async dir")
+                .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+                .collect();
+            assert!(entries.is_empty(), "{name} must have no run entries: {entries:?}");
+        }
+    }
+    for entry in std::fs::read_dir(&temp_root).expect("temp dir") {
+        let name = entry.expect("entry").file_name();
+        let name = name.to_string_lossy();
+        assert!(
+            !name.contains("pi-subagents-uid"),
+            "unexpected async runner temp state: {name}"
+        );
+    }
     let _ = &mut records;
     let _ = std::fs::remove_dir_all(&root);
 }

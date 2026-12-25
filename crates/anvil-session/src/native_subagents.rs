@@ -10,7 +10,9 @@
 //! never edits the legacy `extensions/subagent` source, user agents/prompts,
 //! `preferences.json`, project `.pi` trees, or `~/.pi`.
 
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -28,11 +30,70 @@ pub const CONFIG_FILE: &str = "config.json";
 pub const POLICY_FILE: &str = "policy.json";
 /// Isolated Pi agent directory used only if native mode is ever enabled.
 pub const AGENT_DIR: &str = "agent";
+/// Host-generated policy extension loaded explicitly by the native launch.
+pub const POLICY_DIR: &str = "policy";
+pub const POLICY_EXTENSION_FILE: &str = "anvil-native-policy.mjs";
+/// Isolated HOME for native children; keeps Pi/subprocesses out of the real home.
+pub const HOME_DIR: &str = "home";
 /// Policy revision; bumping it requires an explicit migration, never a silent
 /// overwrite of an existing config.
-pub const POLICY_VERSION: &str = "2026-12-26.1";
+pub const POLICY_VERSION: &str = "2026-12-26.2";
 pub const EXPECTED_PI_VERSION: &str = "1.11.0";
 pub const EXPECTED_PI_SUBAGENTS_VERSION: &str = "0.91.0";
+
+/// Explicit retention policy for isolated native state (recorded in policy.json).
+pub const RETENTION_ARTIFACT_DAYS: u64 = 7;
+pub const RETENTION_TEMP_HOURS: u64 = 24;
+
+/// Fixed, validated Anvil role catalog for native capability ceilings. These are
+/// canonical builtin names from bundled `pi-subagents 0.91.0`; external CLI
+/// profiles, web-tool roles, `delegate`, and fork-oriented `oracle` are excluded.
+pub const NATIVE_ALLOWED_AGENTS: [&str; 3] = ["reviewer", "scout", "worker"];
+/// Fixed child tool allowlist shared by every native role. `subagent` (nested
+/// fanout), `mcp:*`, ambient extension tools, `contact_supervisor`, and
+/// `tool_search` are deliberately absent.
+pub const NATIVE_ALLOWED_TOOLS: [&str; 7] = ["bash", "edit", "find", "grep", "ls", "read", "write"];
+/// Per-role tool allowlists written to `agent/settings.json` `agentOverrides`.
+pub const NATIVE_ROLE_TOOLS: [(&str, &[&str]); 3] = [
+    ("reviewer", &["bash", "find", "grep", "ls", "read"]),
+    ("scout", &["bash", "find", "grep", "ls", "read"]),
+    ("worker", &["bash", "edit", "find", "grep", "ls", "read", "write"]),
+];
+/// Names that must fail closed as unknown, aliased, external or out-of-policy roles.
+pub const NATIVE_FORBIDDEN_ROLES: [&str; 16] = [
+    "advisor", "claude-code", "claude-code-writer", "codex-exec", "codex-exec-writer",
+    "coder", "cursor-agent", "cursor-agent-writer", "delegate", "develop", "developer",
+    "evidence-auditor", "implementer", "oracle", "planner", "researcher",
+];
+/// `options` keys refused by the native policy. Most are also refused by
+/// disabledFeatures; the host policy extension rejects them before the model
+/// call reaches the executor, and `sessionDir`/`agentScope` are host-side only.
+pub const NATIVE_FORBIDDEN_OPTION_KEYS: [&str; 15] = [
+    "agentScope", "baseRef", "control", "extensionBindings", "gate", "lane", "machine",
+    "mission", "missionId", "preflight", "requireLauncher", "sessionDir", "share",
+    "toolBudget", "usageBudget",
+];
+/// Parent tool names refused at runtime by the host policy extension even if
+/// upstream registers them (rare always-on tools, resume, tool search, ambient).
+pub const NATIVE_FORBIDDEN_PARENT_TOOLS: [&str; 17] = [
+    "anvil-shell", "background_worker", "codemode", "mcp", "subagent_agent_edit",
+    "subagent_child_command", "subagent_dismiss", "subagent_inspector", "subagent_lane",
+    "subagent_launch", "subagent_mission", "subagent_project", "subagent_refine",
+    "subagent_resume", "subagent_schedule", "subagent_watchdog", "tool_search",
+];
+/// Parent tool names the host policy extension permits during the 03 gate.
+pub const NATIVE_ALLOWED_PARENT_TOOLS: [&str; 16] = [
+    "bash", "contact_supervisor", "edit", "find", "grep", "ls", "powershell", "read",
+    "subagent", "subagent_agents", "subagent_reply", "subagent_status", "subagent_steer",
+    "subagent_stop", "subagent_wait", "write",
+];
+/// Authority actions forbidden by default under the native policy.
+pub const FORBIDDEN_APPROVAL_ACTIONS: [&str; 8] = [
+    "discardWorktree", "destructiveCleanup", "spawnBudgetGrant", "scheduleCreate",
+    "inspectorOpen", "projectOpen", "contactSupervisorAsk", "autoResumeContinue",
+];
+/// Maximum lifetime of a one-shot approval request (staleness bound).
+pub const APPROVAL_MAX_TTL_MS: u64 = 10 * 60 * 1000;
 
 /// Reason real conversations fail closed when the native switch is selected.
 pub const EXECUTION_BLOCKED_REASON: &str = "native Pi subagents mode is unavailable until PI-SUBAGENT-03 (permission hardening) and PI-SUBAGENT-04 (host lifecycle) pass; keep the runtime switch at legacy";
@@ -59,7 +120,7 @@ pub const DISABLED_FEATURES: [&str; 16] = [
 
 /// Top-level keys the generated config is allowed to contain. Extra keys are
 /// rejected so a stray credential or removed setting cannot slip in.
-pub const CONFIG_KEYS: [&str; 19] = [
+pub const CONFIG_KEYS: [&str; 20] = [
     "artifactDir",
     "asyncByDefault",
     "authorityPolicy",
@@ -69,6 +130,7 @@ pub const CONFIG_KEYS: [&str; 19] = [
     "disabledFeatures",
     "forceTopLevelAsync",
     "globalConcurrencyLimit",
+    "intercomBridge",
     "maxActiveAsyncRunsPerSession",
     "maxSubagentDepth",
     "maxSubagentSpawnsPerRun",
@@ -185,6 +247,9 @@ pub struct NativeRoots {
     pub temp_dir: String,
     pub schedules_dir: String,
     pub missions_dir: String,
+    pub policy_dir: String,
+    pub policy_extension: String,
+    pub home_dir: String,
 }
 
 /// Prepared native policy state (paths only, no credentials).
@@ -223,8 +288,7 @@ pub fn read_mode(data_dir: &Path) -> SubagentRuntimeMode {
 pub fn write_mode(data_dir: &Path, mode: SubagentRuntimeMode) -> Result<(), String> {
     let path = switch_path(data_dir);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("create {}: {error}", parent.display()))?;
+        ensure_private_dir(parent)?;
     }
     let file = SwitchFile {
         schema: SWITCH_SCHEMA,
@@ -233,8 +297,7 @@ pub fn write_mode(data_dir: &Path, mode: SubagentRuntimeMode) -> Result<(), Stri
     let mut body = serde_json::to_string_pretty(&file).map_err(|error| error.to_string())?;
     body.push('\n');
     let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, body)
-        .map_err(|error| format!("write {}: {error}", temporary.display()))?;
+    write_private_file(&temporary, body.as_bytes())?;
     std::fs::rename(&temporary, &path)
         .map_err(|error| format!("replace {}: {error}", path.display()))?;
     Ok(())
@@ -295,6 +358,7 @@ fn dir_with_separator(path: &Path) -> String {
 pub fn roots(data_dir: &Path) -> Result<(NativeRoots, PathBuf), String> {
     let base = absolute(data_dir)?;
     let root = base.join(NATIVE_ROOT);
+    let policy_dir = root.join(POLICY_DIR);
     let roots = NativeRoots {
         native_root: display_path(&root),
         agent_dir: display_path(&root.join(AGENT_DIR)),
@@ -303,6 +367,9 @@ pub fn roots(data_dir: &Path) -> Result<(NativeRoots, PathBuf), String> {
         temp_dir: display_path(&root.join("tmp")),
         schedules_dir: display_path(&root.join("schedules")),
         missions_dir: display_path(&root.join("missions")),
+        policy_extension: display_path(&policy_dir.join(POLICY_EXTENSION_FILE)),
+        policy_dir: display_path(&policy_dir),
+        home_dir: display_path(&root.join(HOME_DIR)),
     };
     Ok((roots, root))
 }
@@ -324,6 +391,10 @@ pub fn build_config(data_dir: &Path) -> Result<Value, String> {
         "timeoutMs": 1_800_000,
         "toolTimeoutMs": 600_000,
         "worktree": false,
+        "intercomBridge": {
+            "mode": "off",
+            "resultDelivery": false,
+        },
         "artifactDir": "session",
         "defaultSessionDir": dir_with_separator(&root.join("sessions")),
         "singleRunOutputBaseDir": roots.artifacts_dir,
@@ -357,8 +428,165 @@ fn config_bytes(value: &Value) -> Result<Vec<u8>, String> {
     Ok(text.into_bytes())
 }
 
-fn settings_bytes() -> Vec<u8> {
-    b"{\n  \"subagents\": {\n    \"defaultExtensions\": []\n  }\n}\n".to_vec()
+/// Deterministic host-owned user settings for the isolated native agent dir:
+/// ambient extensions disabled and per-role tool/extension/nesting/context
+/// overrides applied. Project settings are ignored via `--no-approve`.
+pub fn settings_value() -> Value {
+    let mut overrides = serde_json::Map::new();
+    for (role, tools) in NATIVE_ROLE_TOOLS {
+        overrides.insert(
+            role.to_string(),
+            json!({
+                "tools": tools.join(", "),
+                "allowNestedSubagents": false,
+                "allowedAgents": [],
+                "extensions": [],
+                "inheritProjectContext": false,
+                "inheritGlobalContext": false,
+                "inheritSkills": false,
+            }),
+        );
+    }
+    json!({
+        "subagents": {
+            "defaultExtensions": [],
+            "agentOverrides": Value::Object(overrides),
+        }
+    })
+}
+
+/// Strict fail-closed validation of the host-generated `agent/settings.json`.
+pub fn validate_settings_value(value: &Value) -> Result<(), String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| "native settings must be a JSON object".to_string())?;
+    if object.len() != 1 || !object.contains_key("subagents") {
+        return Err("native settings must contain only the subagents object".to_string());
+    }
+    let subagents = object
+        .get("subagents")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "native settings.subagents must be an object".to_string())?;
+    for (key, value) in subagents {
+        match key.as_str() {
+            "defaultExtensions" => {
+                if value != &json!([]) {
+                    return Err(
+                        "subagents.defaultExtensions must be an empty array in native policy"
+                            .to_string(),
+                    );
+                }
+            }
+            "agentOverrides" => {
+                let overrides = value
+                    .as_object()
+                    .ok_or_else(|| "subagents.agentOverrides must be an object".to_string())?;
+                let expected_roles: BTreeSet<&str> =
+                    NATIVE_ROLE_TOOLS.iter().map(|(role, _)| *role).collect();
+                let present: BTreeSet<&str> = overrides.keys().map(String::as_str).collect();
+                if present != expected_roles {
+                    return Err(format!(
+                        "subagents.agentOverrides must contain exactly the allowed native roles {expected_roles:?}; got {present:?}"
+                    ));
+                }
+                for (role, entry) in overrides {
+                    let entry_object = entry.as_object().ok_or_else(|| {
+                        format!("subagents.agentOverrides.{role} must be an object")
+                    })?;
+                    let expected_tools = NATIVE_ROLE_TOOLS
+                        .iter()
+                        .find(|(name, _)| *name == role)
+                        .map(|(_, tools)| *tools)
+                        .ok_or_else(|| format!("unknown native role {role:?}"))?;
+                    let allowed_keys: BTreeSet<&str> = [
+                        "tools",
+                        "allowNestedSubagents",
+                        "allowedAgents",
+                        "extensions",
+                        "inheritProjectContext",
+                        "inheritGlobalContext",
+                        "inheritSkills",
+                    ]
+                    .into_iter()
+                    .collect();
+                    for key in entry_object.keys() {
+                        if !allowed_keys.contains(key.as_str()) {
+                            return Err(format!(
+                                "subagents.agentOverrides.{role}.{key} is not allowed by the native policy"
+                            ));
+                        }
+                    }
+                    let tools_text = entry_object
+                        .get("tools")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            format!("subagents.agentOverrides.{role}.tools must be a string")
+                        })?;
+                    let mut parsed_tools: Vec<String> = tools_text
+                        .split(',')
+                        .map(|tool| tool.trim().to_string())
+                        .collect();
+                    parsed_tools.sort();
+                    let mut expected: Vec<String> = expected_tools
+                        .iter()
+                        .map(|tool| (*tool).to_string())
+                        .collect();
+                    expected.sort();
+                    if parsed_tools != expected {
+                        return Err(format!(
+                            "subagents.agentOverrides.{role}.tools must be exactly {expected:?}; got {parsed_tools:?}"
+                        ));
+                    }
+                    if entry_object.get("allowNestedSubagents") != Some(&Value::Bool(false)) {
+                        return Err(format!(
+                            "subagents.agentOverrides.{role}.allowNestedSubagents must be false"
+                        ));
+                    }
+                    if entry_object.get("allowedAgents") != Some(&json!([])) {
+                        return Err(format!(
+                            "subagents.agentOverrides.{role}.allowedAgents must be []"
+                        ));
+                    }
+                    if entry_object.get("extensions") != Some(&json!([])) {
+                        return Err(format!(
+                            "subagents.agentOverrides.{role}.extensions must be []"
+                        ));
+                    }
+                    for flag in [
+                        "inheritProjectContext",
+                        "inheritGlobalContext",
+                        "inheritSkills",
+                    ] {
+                        if entry_object.get(flag) != Some(&Value::Bool(false)) {
+                            return Err(format!(
+                                "subagents.agentOverrides.{role}.{flag} must be false"
+                            ));
+                        }
+                    }
+                }
+            }
+            other => {
+                return Err(format!(
+                    "subagents.{other} is not part of the Anvil native settings policy"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parse and strictly validate serialized native settings.
+pub fn validate_settings_json(text: &str) -> Result<Value, String> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|error| format!("native settings is not JSON: {error}"))?;
+    validate_settings_value(&value)?;
+    Ok(value)
+}
+
+fn settings_bytes() -> Result<Vec<u8>, String> {
+    let value = settings_value();
+    validate_settings_value(&value)?;
+    config_bytes(&value)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -371,18 +599,927 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Fixed host-side capability ceiling for native children.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeCapabilityCeiling {
+    pub allowed_agents: Vec<String>,
+    pub allowed_tools: Vec<String>,
+    pub deny_extensions: bool,
+}
+
+/// Default native capability ceiling: only fixed bundled roles/tools, ambient
+/// extensions denied.
+#[must_use]
+pub fn native_capability_ceiling() -> NativeCapabilityCeiling {
+    let mut allowed_agents: Vec<String> =
+        NATIVE_ALLOWED_AGENTS.iter().map(|name| (*name).to_string()).collect();
+    allowed_agents.sort();
+    let mut allowed_tools: Vec<String> =
+        NATIVE_ALLOWED_TOOLS.iter().map(|name| (*name).to_string()).collect();
+    allowed_tools.sort();
+    NativeCapabilityCeiling {
+        allowed_agents,
+        allowed_tools,
+        deny_extensions: true,
+    }
+}
+
+/// Validate one canonical role name against the fixed bundled role catalog.
+pub fn validate_native_role(role: &str) -> Result<(), String> {
+    if role.trim() != role || role.is_empty() || role.len() > 128 || role.chars().any(char::is_control) {
+        return Err(format!("invalid native role name {role:?}"));
+    }
+    if NATIVE_FORBIDDEN_ROLES.contains(&role) {
+        return Err(format!(
+            "role {role:?} is not allowed by the Anvil native policy (alias, external CLI or out-of-policy role); allowed roles: {NATIVE_ALLOWED_AGENTS:?}"
+        ));
+    }
+    if !NATIVE_ALLOWED_AGENTS.contains(&role) {
+        return Err(format!(
+            "unknown native role {role:?}; allowed roles: {NATIVE_ALLOWED_AGENTS:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate one tool name against the fixed native tool allowlist; anything
+/// outside it is an escalation or unknown tool and fails closed.
+pub fn validate_native_tool(tool: &str) -> Result<(), String> {
+    if tool.trim() != tool || tool.is_empty() || tool.len() > 128 || tool.chars().any(char::is_control) {
+        return Err(format!("invalid native tool name {tool:?}"));
+    }
+    if NATIVE_ALLOWED_TOOLS.contains(&tool) {
+        return Ok(());
+    }
+    let escalation = tool == "subagent"
+        || tool.starts_with("subagent_")
+        || tool == "contact_supervisor"
+        || tool == "tool_search"
+        || tool == "background_worker"
+        || tool == "anvil-shell"
+        || tool.starts_with("mcp");
+    if escalation {
+        return Err(format!(
+            "tool escalation rejected: {tool:?} is not allowed by the native capability ceiling"
+        ));
+    }
+    Err(format!(
+        "unknown native tool {tool:?}; allowed tools: {NATIVE_ALLOWED_TOOLS:?}"
+    ))
+}
+
+/// Strict validation of a capability ceiling (fixed roles/tools, denyExtensions).
+pub fn validate_capability_ceiling(ceiling: &NativeCapabilityCeiling) -> Result<(), String> {
+    if !ceiling.deny_extensions {
+        return Err("capability ceiling denyExtensions must remain true in native policy".to_string());
+    }
+    let mut seen = HashSet::new();
+    for role in &ceiling.allowed_agents {
+        validate_native_role(role)?;
+        if !seen.insert(role.as_str()) {
+            return Err(format!("capability ceiling lists role {role:?} more than once"));
+        }
+    }
+    let mut seen = HashSet::new();
+    for tool in &ceiling.allowed_tools {
+        validate_native_tool(tool)?;
+        if !seen.insert(tool.as_str()) {
+            return Err(format!("capability ceiling lists tool {tool:?} more than once"));
+        }
+    }
+    Ok(())
+}
+
+/// Intersect two validated ceilings: stricter wins and conflicts never expand.
+pub fn intersect_capability_ceilings(
+    parent: &NativeCapabilityCeiling,
+    child: &NativeCapabilityCeiling,
+) -> Result<NativeCapabilityCeiling, String> {
+    validate_capability_ceiling(parent)?;
+    validate_capability_ceiling(child)?;
+    let agents: Vec<String> = parent
+        .allowed_agents
+        .iter()
+        .filter(|name| child.allowed_agents.contains(name))
+        .cloned()
+        .collect();
+    let tools: Vec<String> = parent
+        .allowed_tools
+        .iter()
+        .filter(|name| child.allowed_tools.contains(name))
+        .cloned()
+        .collect();
+    let mut result = NativeCapabilityCeiling {
+        allowed_agents: agents,
+        allowed_tools: tools,
+        deny_extensions: parent.deny_extensions || child.deny_extensions,
+    };
+    result.allowed_agents.sort();
+    result.allowed_tools.sort();
+    Ok(result)
+}
+
+/// Narrow a parent/session permission set with a requested ceiling. Any role or
+/// tool outside the parent set is rejected as escalation; otherwise the result
+/// is the strict intersection.
+pub fn narrow_capability_ceiling(
+    parent: &NativeCapabilityCeiling,
+    requested: &NativeCapabilityCeiling,
+) -> Result<NativeCapabilityCeiling, String> {
+    validate_capability_ceiling(parent)?;
+    validate_capability_ceiling(requested)?;
+    for role in &requested.allowed_agents {
+        if !parent.allowed_agents.contains(role) {
+            return Err(format!(
+                "role escalation rejected: {role:?} exceeds the parent/session permission set"
+            ));
+        }
+    }
+    for tool in &requested.allowed_tools {
+        if !parent.allowed_tools.contains(tool) {
+            return Err(format!(
+                "tool escalation rejected: {tool:?} exceeds the parent/session permission set"
+            ));
+        }
+    }
+    intersect_capability_ceilings(parent, requested)
+}
+
+fn policy_extension_path(data_dir: &Path) -> Result<PathBuf, String> {
+    let (roots, _) = roots(data_dir)?;
+    Ok(PathBuf::from(roots.policy_extension))
+}
+
+/// Generate the host policy extension source for bundled `pi-subagents 0.91.0`.
+/// It registers the capability ceiling with `registerSubagentCapabilityCeiling`
+/// and enforces the parent tool/launch-option allowlist through a `tool_call`
+/// hook (fail closed when the ceiling cannot register).
+pub fn native_policy_extension_source(ceiling: &NativeCapabilityCeiling) -> Result<String, String> {
+    validate_capability_ceiling(ceiling)?;
+    let ceiling_json = serde_json::to_string(ceiling).map_err(|error| error.to_string())?;
+    let allowed_parent =
+        serde_json::to_string(&NATIVE_ALLOWED_PARENT_TOOLS).map_err(|error| error.to_string())?;
+    let forbidden_options = serde_json::to_string(&NATIVE_FORBIDDEN_OPTION_KEYS)
+        .map_err(|error| error.to_string())?;
+    Ok(format!(
+        r#"// Anvil native pi-subagents policy extension (generated; do not edit).
+// Registers the host capability ceiling via pi-subagents/capability-ceiling and
+// blocks out-of-policy parent tools / launch options at call time.
+import fs from "node:fs";
+import path from "node:path";
+import {{ pathToFileURL }} from "node:url";
+
+const CEILING = {ceiling_json};
+const ALLOWED_PARENT_TOOLS = new Set({allowed_parent});
+const FORBIDDEN_OPTION_KEYS = new Set({forbidden_options});
+const LAUNCH_TOOLS = new Set(["subagent", "subagent_workflow", "subagent_resume"]);
+
+function outputPathReason(value) {{
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  if (value.includes("\0")) return "output path contains NUL";
+  if (path.isAbsolute(value) || /^[A-Za-z]:[\\/]/.test(value)) return "output path must be relative";
+  const segments = value.split(/[\\/]+/);
+  if (segments.includes("..")) return "output path must not traverse";
+  return undefined;
+}}
+
+function subagentPolicyReason(name, params) {{
+  if (!params || typeof params !== "object") return undefined;
+  if (name !== "subagent" && name !== "subagent_resume") return undefined;
+  if (params.context === "fork") return "Anvil native policy disables fork context by default.";
+  if (params.worktree === true) return "Anvil native policy disables worktree by default.";
+  if (Array.isArray(params.tasks) && params.tasks.some((t) => t && t.worktree === true)) {{
+    return "Anvil native policy disables worktree by default.";
+  }}
+  if (params.options && typeof params.options === "object") {{
+    for (const key of Object.keys(params.options)) {{
+      if (FORBIDDEN_OPTION_KEYS.has(key)) return `Anvil native policy forbids launch option '${{key}}'.`;
+    }}
+    if (params.options.agentScope === "project") {{
+      return "Anvil native policy does not trust project-defined agents.";
+    }}
+    if (typeof params.options.output === "string") {{
+      const reason = outputPathReason(params.options.output);
+      if (reason) return `Anvil native policy rejects options.output: ${{reason}}.`;
+    }}
+  }}
+  if (typeof params.output === "string") {{
+    const reason = outputPathReason(params.output);
+    if (reason) return `Anvil native policy rejects output: ${{reason}}.`;
+  }}
+  return undefined;
+}}
+
+export default function (pi) {{
+  let registration;
+  let failure;
+  const block = (reason) => ({{ block: true, reason }});
+  pi.on("session_start", async (_event, ctx) => {{
+    try {{
+      const packageRoot = process.env.PI_SUBAGENTS_PI_CODING_AGENT_PACKAGE_ROOT;
+      if (!packageRoot || !path.isAbsolute(packageRoot)) {{
+        throw new Error("PI_SUBAGENTS_PI_CODING_AGENT_PACKAGE_ROOT is not an absolute validated bundle path");
+      }}
+      const modulePath = path.resolve(packageRoot, "..", "..", "pi-subagents", "bundle", "capability-ceiling.js");
+      if (!fs.existsSync(modulePath)) {{
+        throw new Error("bundled pi-subagents capability-ceiling module is missing");
+      }}
+      const mod = await import(pathToFileURL(modulePath).href);
+      if (typeof mod.registerSubagentCapabilityCeiling !== "function") {{
+        throw new Error("bundled capability ceiling API is unavailable");
+      }}
+      const sessionId = ctx?.sessionManager?.getSessionId?.();
+      if (typeof sessionId !== "string" || !sessionId.trim()) {{
+        throw new Error("session id is unavailable; capability ceiling cannot register");
+      }}
+      registration?.dispose?.();
+      registration = mod.registerSubagentCapabilityCeiling({{
+        sessionId,
+        source: "anvil-native-policy",
+        ceiling: CEILING,
+      }});
+      failure = undefined;
+    }} catch (error) {{
+      failure = `Anvil native policy capability ceiling failed to register: ${{error instanceof Error ? error.message : String(error)}}`;
+      throw error;
+    }}
+  }});
+  pi.on("session_shutdown", () => {{
+    try {{
+      registration?.dispose?.();
+    }} finally {{
+      registration = undefined;
+    }}
+  }});
+  pi.on("tool_call", (event) => {{
+    const name = typeof event?.toolName === "string" ? event.toolName : "";
+    if (!name) return undefined;
+    if (failure && LAUNCH_TOOLS.has(name)) return block(failure);
+    if (!ALLOWED_PARENT_TOOLS.has(name)) return block(`Anvil native policy blocks tool '${{name}}'.`);
+    if (name === "subagent_resume") {{
+      return block("Anvil native policy blocks model-initiated resume; resume requires explicit trusted user authorization.");
+    }}
+    const reason = subagentPolicyReason(name, event?.input);
+    if (reason) return block(reason);
+    return undefined;
+  }});
+}}
+"#
+    ))
+}
+
+/// Validate a generated policy extension source matches the pinned ceiling and
+/// carries the real registration + hook mechanism (not just inert JSON).
+pub fn validate_policy_extension_source(
+    source: &str,
+    ceiling: &NativeCapabilityCeiling,
+) -> Result<(), String> {
+    validate_capability_ceiling(ceiling)?;
+    let ceiling_json = serde_json::to_string(ceiling).map_err(|error| error.to_string())?;
+    if !source.contains(&format!("const CEILING = {ceiling_json};")) {
+        return Err("native policy extension does not embed the validated capability ceiling".to_string());
+    }
+    for needle in [
+        "registerSubagentCapabilityCeiling",
+        "\"anvil-native-policy\"",
+        "pi.on(\"session_start\"",
+        "pi.on(\"tool_call\"",
+        "block: true",
+        "capability-ceiling.js",
+        "subagentPolicyReason",
+        "ALLOWED_PARENT_TOOLS",
+    ] {
+        if !source.contains(needle) {
+            return Err(format!(
+                "native policy extension is missing required enforcement marker {needle:?}"
+            ));
+        }
+    }
+    if source.contains("examples/extensions/subagent") || source.contains("ANVIL_WORKER_DIR") {
+        return Err("native policy extension references legacy/ambient paths".to_string());
+    }
+    Ok(())
+}
+
+fn ensure_private_dir(path: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(path)
+        .map_err(|error| format!("create {}: {error}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("chmod 0700 {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    std::fs::write(path, bytes).map_err(|error| format!("write {}: {error}", path.display()))?;
+    set_private_file_mode(path)
+}
+
+fn set_private_file_mode(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("chmod 0600 {}: {error}", path.display()))?;
+    }
+    let _ = path;
+    Ok(())
+}
+
+/// If a configured/known path exists, also verify symlink real-path containment.
 fn path_is_isolated(root: &Path, raw: &str) -> bool {
     let path = Path::new(raw);
-    if !path.is_absolute() {
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
         return false;
     }
-    if path
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
+    if !path.starts_with(root) {
+        return false;
+    }
+    if path.exists() {
+        if let (Ok(root_real), Ok(path_real)) =
+            (std::fs::canonicalize(root), std::fs::canonicalize(path))
+        {
+            return path_real.starts_with(root_real);
+        }
+    }
+    true
+}
+
+/// Confine a relative child path to an isolated root; reject absolute paths,
+/// traversal, NUL and symlink escapes.
+pub fn confined_join(root: &Path, relative: &str) -> Result<PathBuf, String> {
+    if relative.trim().is_empty() {
+        return Err("isolated path must not be empty".to_string());
+    }
+    if relative.contains('\0') {
+        return Err("isolated path must not contain NUL".to_string());
+    }
+    let relative_path = Path::new(relative);
+    if relative_path.is_absolute() {
+        return Err(format!("isolated path must be relative: {relative:?}"));
+    }
+    for component in relative_path.components() {
+        match component {
+            Component::Normal(_) | Component::CurDir => {}
+            other => {
+                return Err(format!(
+                    "isolated path escapes its root ({other:?}): {relative:?}"
+                ));
+            }
+        }
+    }
+    let candidate = root.join(relative_path);
+    let root_real = canonicalize_with_missing(root);
+    let candidate_real = canonicalize_with_missing(&candidate);
+    if !candidate_real.starts_with(&root_real) {
+        return Err(format!(
+            "isolated path escapes its root via symlink: {relative:?}"
+        ));
+    }
+    Ok(candidate)
+}
+
+/// Canonicalize the nearest existing ancestor of `path` and re-append missing
+/// components; resolves symlinks in any existing prefix without requiring the
+/// leaf to exist yet.
+fn canonicalize_with_missing(path: &Path) -> PathBuf {
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        let Some(name) = probe.file_name() else { break };
+        suffix.push(name.to_os_string());
+        match probe.parent() {
+            Some(parent) if parent != probe => probe = parent.to_path_buf(),
+            _ => break,
+        }
+    }
+    let mut base = std::fs::canonicalize(&probe).unwrap_or(probe);
+    for part in suffix.iter().rev() {
+        base.push(part);
+    }
+    base
+}
+
+/// Validate an isolated artifact run directory identifier (no separators/dots).
+pub fn validate_run_id(run_id: &str) -> Result<(), String> {
+    if run_id.is_empty()
+        || run_id.len() > 128
+        || !run_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
-        return false;
+        return Err(format!(
+            "run id {run_id:?} must be a single path-safe identifier"
+        ));
     }
-    path.starts_with(root)
+    Ok(())
+}
+
+/// Path for one run artifact under `<data_dir>/pi-subagents/artifacts/<run_id>/<name>`.
+pub fn confined_run_artifact_path(
+    data_dir: &Path,
+    run_id: &str,
+    name: &str,
+) -> Result<PathBuf, String> {
+    validate_run_id(run_id)?;
+    let (roots, _) = roots(data_dir)?;
+    let run_root = confined_join(Path::new(&roots.artifacts_dir), run_id)?;
+    confined_join(&run_root, name)
+}
+
+/// Retention policy metadata for isolated artifact/temp roots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetentionPolicy {
+    pub artifact_days: u64,
+    pub temp_hours: u64,
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self {
+            artifact_days: RETENTION_ARTIFACT_DAYS,
+            temp_hours: RETENTION_TEMP_HOURS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetentionReport {
+    pub removed_artifacts: usize,
+    pub removed_temp: usize,
+    pub skipped_symlinks: usize,
+}
+
+fn cleanup_tree(
+    root_real: &Path,
+    dir: &Path,
+    now: SystemTime,
+    max_age: Duration,
+    removed: &mut usize,
+    skipped: &mut usize,
+) -> Result<(), String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("read {}: {error}", dir.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("read {}: {error}", dir.display()))?;
+        let path = entry.path();
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(|error| format!("stat {}: {error}", path.display()))?;
+        if metadata.file_type().is_symlink() {
+            *skipped += 1;
+            continue;
+        }
+        if metadata.file_type().is_dir() {
+            if let Ok(real) = std::fs::canonicalize(&path) {
+                if !real.starts_with(root_real) {
+                    *skipped += 1;
+                    continue;
+                }
+            }
+            cleanup_tree(root_real, &path, now, max_age, removed, skipped)?;
+            let _ = std::fs::remove_dir(&path);
+            continue;
+        }
+        let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
+        let expired = now
+            .duration_since(modified)
+            .map(|age| age > max_age)
+            .unwrap_or(false);
+        if expired {
+            if let Ok(real) = std::fs::canonicalize(&path) {
+                if !real.starts_with(root_real) {
+                    *skipped += 1;
+                    continue;
+                }
+            }
+            std::fs::remove_file(&path)
+                .map_err(|error| format!("remove {}: {error}", path.display()))?;
+            *removed += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Apply the explicit retention policy to isolated artifacts/temp roots only.
+/// Never follows symlinks or deletes anything outside the isolated root.
+pub fn apply_retention_policy(data_dir: &Path, now: SystemTime) -> Result<RetentionReport, String> {
+    let (roots, root) = roots(data_dir)?;
+    let root_real = std::fs::canonicalize(&root).unwrap_or(root.clone());
+    let policy = RetentionPolicy::default();
+    let mut report = RetentionReport::default();
+    let artifacts = PathBuf::from(&roots.artifacts_dir);
+    if artifacts.exists() {
+        let real = std::fs::canonicalize(&artifacts)
+            .map_err(|error| format!("canonicalize {}: {error}", artifacts.display()))?;
+        if !real.starts_with(&root_real) {
+            return Err(format!(
+                "artifact root escapes isolated native root: {}",
+                artifacts.display()
+            ));
+        }
+        cleanup_tree(
+            &root_real,
+            &artifacts,
+            now,
+            Duration::from_secs(policy.artifact_days * 86_400),
+            &mut report.removed_artifacts,
+            &mut report.skipped_symlinks,
+        )?;
+    }
+    let temp = PathBuf::from(&roots.temp_dir);
+    if temp.exists() {
+        let real = std::fs::canonicalize(&temp)
+            .map_err(|error| format!("canonicalize {}: {error}", temp.display()))?;
+        if !real.starts_with(&root_real) {
+            return Err(format!(
+                "temp root escapes isolated native root: {}",
+                temp.display()
+            ));
+        }
+        cleanup_tree(
+            &root_real,
+            &temp,
+            now,
+            Duration::from_secs(policy.temp_hours * 3_600),
+            &mut report.removed_temp,
+            &mut report.skipped_symlinks,
+        )?;
+    }
+    Ok(report)
+}
+
+fn minimal_child_path(bundle: &BundledPi) -> String {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = bundle.node.parent() {
+        dirs.push(parent.to_path_buf());
+    }
+    #[cfg(not(windows))]
+    {
+        dirs.push(PathBuf::from("/usr/bin"));
+        dirs.push(PathBuf::from("/bin"));
+        dirs.push(PathBuf::from("/usr/sbin"));
+        dirs.push(PathBuf::from("/sbin"));
+    }
+    #[cfg(windows)]
+    {
+        dirs.push(PathBuf::from(r"C:\Windows\System32"));
+        dirs.push(PathBuf::from(r"C:\Windows"));
+    }
+    std::env::join_paths(dirs)
+        .map(|joined| joined.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| String::new())
+}
+
+fn validate_provider_env_key(key: &str) -> Result<(), String> {
+    const RESERVED: [&str; 16] = [
+        "PATH", "HOME", "USERPROFILE", "TMPDIR", "TMP", "TEMP", "SystemRoot", "SYSTEMROOT",
+        "ComSpec", "COMSPEC", "PATHEXT", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ",
+    ];
+    if key.trim() != key || key.is_empty() || key.contains('=') || key.chars().any(char::is_control)
+    {
+        return Err(format!("invalid provider environment variable name {key:?}"));
+    }
+    if RESERVED.contains(&key) {
+        return Err(format!(
+            "provider environment variable {key:?} is reserved by the native launch"
+        ));
+    }
+    for forbidden in [
+        "ANVIL_",
+        "MYAGENT_",
+        "PI_",
+        "NPM_",
+        "NVM_",
+        "MCP_",
+        "BROWSER_",
+        "CONNECTOR_",
+        "LD_",
+        "DYLD_",
+    ] {
+        if key.starts_with(forbidden) || key.to_ascii_uppercase().starts_with(forbidden) {
+            return Err(format!(
+                "provider environment variable {key:?} matches forbidden host/ambient prefix {forbidden:?}"
+            ));
+        }
+    }
+    if key.starts_with("npm_config_") || key.starts_with("YARN_") || key.starts_with("PNPM_") {
+        return Err(format!(
+            "provider environment variable {key:?} is a package-manager variable and is not forwarded"
+        ));
+    }
+    Ok(())
+}
+
+/// Build a fully sanitized environment for a native Pi child/runner. Only
+/// minimal OS/locale variables, isolated Anvil paths, and explicitly allowlisted
+/// provider variables are forwarded; `ANVIL_*`/`MYAGENT_*`/`PI_*`/package-manager
+/// variables and every non-allowlisted credential are dropped.
+pub fn native_child_environment(
+    bundle: &BundledPi,
+    data_dir: &Path,
+    parent_env: &[(String, String)],
+    provider_allowlist: &[&str],
+) -> Result<BTreeMap<String, String>, String> {
+    validate_bundle_versions(bundle)?;
+    for key in provider_allowlist {
+        validate_provider_env_key(key)?;
+    }
+    let parent: BTreeMap<String, String> = parent_env.iter().cloned().collect();
+    let mut env = BTreeMap::new();
+    for key in provider_allowlist {
+        if let Some(value) = parent.get(*key) {
+            env.insert((*key).to_string(), value.clone());
+        }
+    }
+    for key in ["LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ"] {
+        if let Some(value) = parent.get(key) {
+            if !value.is_empty() {
+                env.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    for key in [
+        "SystemRoot",
+        "SYSTEMROOT",
+        "windir",
+        "ComSpec",
+        "COMSPEC",
+        "PATHEXT",
+    ] {
+        if let Some(value) = parent.get(key) {
+            if !value.is_empty() {
+                env.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    env.insert("PATH".to_string(), minimal_child_path(bundle));
+    for (key, value) in native_environment(bundle, data_dir)? {
+        env.insert(key, value);
+    }
+    for key in env.keys() {
+        if key.starts_with("ANVIL_") || key.starts_with("MYAGENT_") {
+            return Err(format!(
+                "native child environment must never carry Anvil channel variable {key:?}"
+            ));
+        }
+    }
+    Ok(env)
+}
+
+/// Approval actions evaluated by the host fail-closed groundwork.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalAction {
+    StopRun,
+    SteerRun,
+    ResumeRun,
+    DiscardWorktree,
+    DestructiveCleanup,
+    SpawnBudgetGrant,
+    ScheduleCreate,
+    InspectorOpen,
+    ProjectOpen,
+    ToolAsk,
+    ContactSupervisorAsk,
+    AutoResumeContinue,
+}
+
+impl ApprovalAction {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StopRun => "stopRun",
+            Self::SteerRun => "steerRun",
+            Self::ResumeRun => "resumeRun",
+            Self::DiscardWorktree => "discardWorktree",
+            Self::DestructiveCleanup => "destructiveCleanup",
+            Self::SpawnBudgetGrant => "spawnBudgetGrant",
+            Self::ScheduleCreate => "scheduleCreate",
+            Self::InspectorOpen => "inspectorOpen",
+            Self::ProjectOpen => "projectOpen",
+            Self::ToolAsk => "toolAsk",
+            Self::ContactSupervisorAsk => "contactSupervisorAsk",
+            Self::AutoResumeContinue => "autoResumeContinue",
+        }
+    }
+
+    #[must_use]
+    pub fn is_forbidden(self) -> bool {
+        matches!(
+            self,
+            Self::DiscardWorktree
+                | Self::DestructiveCleanup
+                | Self::SpawnBudgetGrant
+                | Self::ScheduleCreate
+                | Self::InspectorOpen
+                | Self::ProjectOpen
+                | Self::ContactSupervisorAsk
+                | Self::AutoResumeContinue
+        )
+    }
+}
+
+/// Who issued an approval. Only an explicit trusted UI user action authorizes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalSource {
+    UserUi,
+    Model,
+    ChildResult,
+    FileArtifact,
+    AutoResume,
+}
+
+impl ApprovalSource {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UserUi => "trusted user UI",
+            Self::Model => "model request",
+            Self::ChildResult => "child subagent result",
+            Self::FileArtifact => "file artifact",
+            Self::AutoResume => "autoResume",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalRequest {
+    pub id: String,
+    pub session_id: String,
+    pub action: ApprovalAction,
+    pub target: String,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub source: ApprovalSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalContext {
+    pub session_id: String,
+    pub now_ms: u64,
+    pub has_trusted_ui: bool,
+}
+
+/// Fail-closed approval evaluation: user UI only, same session, fresh and
+/// unexpired, never for forbidden actions, and never without a trusted UI.
+pub fn evaluate_approval(
+    request: &ApprovalRequest,
+    context: &ApprovalContext,
+) -> Result<(), String> {
+    if request.id.trim().is_empty() {
+        return Err("approval request must carry a non-empty id".to_string());
+    }
+    if request.target.trim().is_empty() {
+        return Err("approval request must name an exact target".to_string());
+    }
+    if request.source != ApprovalSource::UserUi {
+        return Err(format!(
+            "{} is not user authorization; only an explicit trusted UI user approval is accepted",
+            request.source.as_str()
+        ));
+    }
+    if context.has_trusted_ui == false {
+        return Err(format!(
+            "action '{}' requires a trusted UI; headless ask/confirm fails closed and is never treated as allow",
+            request.action.as_str()
+        ));
+    }
+    if request.action.is_forbidden() || FORBIDDEN_APPROVAL_ACTIONS.contains(&request.action.as_str()) {
+        return Err(format!(
+            "action '{}' is forbidden by the Anvil native policy",
+            request.action.as_str()
+        ));
+    }
+    if request.session_id != context.session_id {
+        return Err("cross-session approval rejected".to_string());
+    }
+    if request.expires_at_ms <= request.issued_at_ms {
+        return Err("invalid approval window".to_string());
+    }
+    if request.issued_at_ms > context.now_ms {
+        return Err("approval issued in the future rejected".to_string());
+    }
+    if context.now_ms - request.issued_at_ms > APPROVAL_MAX_TTL_MS {
+        return Err("stale approval older than the allowed TTL rejected".to_string());
+    }
+    if request.expires_at_ms <= context.now_ms {
+        return Err("expired approval rejected".to_string());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+pub struct ApprovalLedger {
+    consumed: HashSet<String>,
+}
+
+impl ApprovalLedger {
+    /// Evaluate and consume a one-shot approval; replaying the same id fails.
+    pub fn consume(
+        &mut self,
+        request: &ApprovalRequest,
+        context: &ApprovalContext,
+    ) -> Result<(), String> {
+        evaluate_approval(request, context)?;
+        if !self.consumed.insert(request.id.clone()) {
+            return Err("approval id was already consumed (replay rejected)".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Host-side assertion that autoResume stays strictly false and never auto-continues.
+pub fn assert_auto_resume_disabled(config: &Value, interrupted_run_exists: bool) -> Result<(), String> {
+    match config.get("autoResume") {
+        Some(Value::Bool(false)) => {}
+        Some(other) => {
+            return Err(format!(
+                "autoResume must be the boolean false; got {other} (non-boolean values must never fall back to default true)"
+            ));
+        }
+        None => return Err("autoResume must be present and exactly false".to_string()),
+    }
+    if interrupted_run_exists {
+        return Err(
+            "autoResume is disabled: an interrupted run must be marked interrupted and requires explicit trusted user resume, never automatic continuation"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Observed process snapshot and expected identity used before any future
+/// cleanup. Raw PID alone is never sufficient; no kill is performed here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub parent_pid: Option<u32>,
+    pub start_time: String,
+    pub command_token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessSnapshot {
+    pub pid: u32,
+    pub parent_pid: Option<u32>,
+    pub start_time: String,
+    pub command: String,
+}
+
+/// Validate that a snapshot matches the exact process this host created.
+pub fn validate_process_ownership(
+    expected: &ProcessIdentity,
+    snapshot: &ProcessSnapshot,
+) -> Result<(), String> {
+    if expected.command_token.trim() != expected.command_token
+        || expected.command_token.len() < 8
+        || expected.command_token.chars().any(char::is_control)
+    {
+        return Err(
+            "weak-command-token: a unique command token of at least 8 bytes is required".to_string(),
+        );
+    }
+    if expected.start_time.trim().is_empty() {
+        return Err("missing-start-time: process identity must include start time".to_string());
+    }
+    if snapshot.pid != expected.pid {
+        return Err("pid-mismatch".to_string());
+    }
+    if expected.parent_pid == Some(snapshot.pid) {
+        return Err("refusing to signal the parent process".to_string());
+    }
+    if let Some(parent) = expected.parent_pid {
+        if snapshot.parent_pid != Some(parent) {
+            return Err("parent-mismatch".to_string());
+        }
+    }
+    if snapshot.start_time != expected.start_time {
+        return Err("start-time-mismatch (possible PID reuse)".to_string());
+    }
+    if !snapshot.command.contains(&expected.command_token) {
+        return Err("command-token-mismatch (foreign process)".to_string());
+    }
+    Ok(())
+}
+
+/// Result of the host-side native preflight assertions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativePreflight {
+    pub policy_version: String,
+    pub allowed_agents: Vec<String>,
+    pub allowed_tools: Vec<String>,
+    pub deny_extensions: bool,
+    pub policy_extension_sha256: String,
+    pub args: Vec<String>,
+    pub execution_enabled: bool,
 }
 
 /// Strict fail-closed validation of a `pi-subagents` config value.
@@ -553,11 +1690,39 @@ pub fn validate_config_value(value: &Value, data_dir: &Path) -> Result<(), Strin
             root.display()
         ));
     }
+    let bridge = object
+        .get("intercomBridge")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "intercomBridge must be an object".to_string())?;
+    if bridge.len() != 2
+        || bridge.get("mode").and_then(Value::as_str) != Some("off")
+        || bridge.get("resultDelivery") != Some(&Value::Bool(false))
+    {
+        return Err(
+            "intercomBridge must be exactly {\"mode\":\"off\",\"resultDelivery\":false}; the supervisor bridge is disabled by default"
+                .to_string(),
+        );
+    }
     let authority = object
         .get("authorityPolicy")
         .and_then(Value::as_object)
         .ok_or_else(|| "authorityPolicy must be an object".to_string())?;
+    const AUTHORITY_KEYS: [&str; 8] = [
+        "discardWorktree",
+        "destructiveCleanup",
+        "inspectorOpen",
+        "projectOpen",
+        "scheduleCreate",
+        "spawnBudgetGrant",
+        "steerRun",
+        "stopRun",
+    ];
     for (action, decision) in authority {
+        if !AUTHORITY_KEYS.contains(&action.as_str()) {
+            return Err(format!(
+                "authorityPolicy.{action} is not a known pi-subagents 0.91.0 action"
+            ));
+        }
         let text = decision
             .as_str()
             .ok_or_else(|| format!("authorityPolicy.{action} must be a string"))?;
@@ -613,19 +1778,18 @@ fn write_new_or_same(path: &Path, bytes: &[u8]) -> Result<(), String> {
                 path.display()
             ));
         }
+        set_private_file_mode(path)?;
         return Ok(());
     }
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("create {}: {error}", parent.display()))?;
+        ensure_private_dir(parent)?;
     }
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("file");
     let temporary = path.with_file_name(format!("{file_name}.tmp"));
-    std::fs::write(&temporary, bytes)
-        .map_err(|error| format!("write {}: {error}", temporary.display()))?;
+    write_private_file(&temporary, bytes)?;
     std::fs::rename(&temporary, path)
         .map_err(|error| format!("replace {}: {error}", path.display()))?;
     Ok(())
@@ -641,6 +1805,12 @@ pub fn prepare_native_state(data_dir: &Path) -> Result<NativePolicyState, String
     let config = build_config(data_dir)?;
     let bytes = config_bytes(&config)?;
     let config_sha256 = sha256_hex(&bytes);
+    let settings = settings_bytes()?;
+    let ceiling = native_capability_ceiling();
+    validate_capability_ceiling(&ceiling)?;
+    let policy_extension = native_policy_extension_source(&ceiling)?;
+    validate_policy_extension_source(&policy_extension, &ceiling)?;
+    let policy_extension_sha256 = sha256_hex(policy_extension.as_bytes());
     let policy = json!({
         "schema": 1,
         "policyVersion": POLICY_VERSION,
@@ -653,20 +1823,37 @@ pub fn prepare_native_state(data_dir: &Path) -> Result<NativePolicyState, String
         "disabledFeatures": DISABLED_FEATURES,
         "ambientExtensions": "deny",
         "defaultSubagentContext": "fresh",
+        "capabilityCeiling": &ceiling,
+        "allowedAgents": &ceiling.allowed_agents,
+        "allowedTools": &ceiling.allowed_tools,
+        "denyExtensions": true,
+        "intercomBridge": "off",
+        "projectTrust": "untrusted",
+        "nestedSubagents": "disabled",
+        "forkContext": "disabled-by-default",
+        "worktree": "disabled",
+        "contactSupervisor": "disabled-fail-closed",
+        "approvalPolicy": "trusted-ui-user-only",
+        "retention": RetentionPolicy::default(),
+        "policyExtension": &roots.policy_extension,
+        "policyExtensionSha256": policy_extension_sha256,
         "configSha256": config_sha256,
         "roots": &roots,
     });
     let policy_bytes = config_bytes(&policy)?;
     for dir in [
+        root.clone(),
+        PathBuf::from(&roots.policy_dir),
+        PathBuf::from(&roots.agent_dir),
         PathBuf::from(&roots.agent_dir).join("extensions").join("subagent"),
         PathBuf::from(&roots.sessions_dir),
         PathBuf::from(&roots.artifacts_dir),
         PathBuf::from(&roots.temp_dir),
         PathBuf::from(&roots.schedules_dir),
         PathBuf::from(&roots.missions_dir),
+        PathBuf::from(&roots.home_dir),
     ] {
-        std::fs::create_dir_all(&dir)
-            .map_err(|error| format!("create {}: {error}", dir.display()))?;
+        ensure_private_dir(&dir)?;
     }
     write_new_or_same(&root.join(CONFIG_FILE), &bytes)?;
     write_new_or_same(&root.join(POLICY_FILE), &policy_bytes)?;
@@ -679,7 +1866,11 @@ pub fn prepare_native_state(data_dir: &Path) -> Result<NativePolicyState, String
     )?;
     write_new_or_same(
         &PathBuf::from(&roots.agent_dir).join("settings.json"),
-        &settings_bytes(),
+        &settings,
+    )?;
+    write_new_or_same(
+        &PathBuf::from(&roots.policy_extension),
+        policy_extension.as_bytes(),
     )?;
     Ok(NativePolicyState {
         roots,
@@ -689,10 +1880,9 @@ pub fn prepare_native_state(data_dir: &Path) -> Result<NativePolicyState, String
     })
 }
 
-/// Pi flags for an isolated native load: discovered/configured/built-in
-/// extensions, skills, prompt templates and context files are all disabled;
-/// only the validated bundled `pi-subagents` entry is loaded.
-pub fn native_extension_args(bundle: &BundledPi) -> Result<Vec<String>, String> {
+/// Validate the bundled `pi-subagents` entry and the capability-ceiling module
+/// the host policy extension imports.
+fn validate_bundle_resources(bundle: &BundledPi) -> Result<(), String> {
     validate_bundle_versions(bundle)?;
     if !bundle.subagents_entry.is_file() {
         return Err(format!(
@@ -700,11 +1890,39 @@ pub fn native_extension_args(bundle: &BundledPi) -> Result<Vec<String>, String> 
             bundle.subagents_entry.display()
         ));
     }
+    let capability = bundle.subagents.join("bundle").join("capability-ceiling.js");
+    if !capability.is_file() {
+        return Err(format!(
+            "the bundled pi-subagents capability ceiling module {} is missing",
+            capability.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Pi flags for an isolated native load: discovered/configured/built-in
+/// extensions, skills, prompt templates, context files and MCP are disabled;
+/// project trust is forced off; only validated bundled `pi-subagents`, the
+/// built-in tool search and the host policy extension are loaded.
+pub fn native_extension_args(bundle: &BundledPi, data_dir: &Path) -> Result<Vec<String>, String> {
+    validate_bundle_resources(bundle)?;
+    let policy_extension = policy_extension_path(data_dir)?;
+    let source = std::fs::read_to_string(&policy_extension).map_err(|error| {
+        format!(
+            "native policy extension {} is missing or unreadable: {error}",
+            policy_extension.display()
+        )
+    })?;
+    let ceiling = native_capability_ceiling();
+    validate_policy_extension_source(&source, &ceiling)?;
     Ok(vec![
         "--no-extensions".to_string(),
         "--no-skills".to_string(),
         "--no-prompt-templates".to_string(),
         "--no-context-files".to_string(),
+        "--no-mcp".to_string(),
+        "--no-approve".to_string(),
+        "--offline".to_string(),
         // With --no-extensions Pi's built-in tool-search extension is off;
         // pi-subagents would then activate every rare tool eagerly instead of
         // deferring them. Load only the validated built-in tool search plus the
@@ -713,6 +1931,8 @@ pub fn native_extension_args(bundle: &BundledPi) -> Result<Vec<String>, String> 
         "builtin:tool-search".to_string(),
         "-e".to_string(),
         display_path(&bundle.subagents_entry),
+        "-e".to_string(),
+        display_path(&policy_extension),
     ])
 }
 
@@ -740,9 +1960,17 @@ pub fn native_environment(
     data_dir: &Path,
 ) -> Result<Vec<(String, String)>, String> {
     validate_bundle_versions(bundle)?;
-    let (roots, root) = roots(data_dir)?;
-    std::fs::create_dir_all(&root.join("tmp"))
-        .map_err(|error| format!("create native temp dir: {error}"))?;
+    let (roots, _root) = roots(data_dir)?;
+    for dir in [
+        PathBuf::from(&roots.temp_dir),
+        PathBuf::from(&roots.home_dir),
+        PathBuf::from(&roots.agent_dir),
+        PathBuf::from(&roots.artifacts_dir),
+        PathBuf::from(&roots.sessions_dir),
+    ] {
+        ensure_private_dir(&dir)?;
+    }
+    let home = roots.home_dir.clone();
     Ok(vec![
         ("PI_CODING_AGENT_DIR".to_string(), roots.agent_dir),
         (
@@ -757,6 +1985,13 @@ pub fn native_environment(
         ("TMPDIR".to_string(), roots.temp_dir.clone()),
         ("TMP".to_string(), roots.temp_dir.clone()),
         ("TEMP".to_string(), roots.temp_dir),
+        ("HOME".to_string(), home.clone()),
+        ("USERPROFILE".to_string(), home.clone()),
+        ("XDG_CONFIG_HOME".to_string(), format!("{home}/.config")),
+        ("XDG_CACHE_HOME".to_string(), format!("{home}/.cache")),
+        ("XDG_DATA_HOME".to_string(), format!("{home}/.local/share")),
+        ("XDG_STATE_HOME".to_string(), format!("{home}/.local/state")),
+        ("PI_OFFLINE".to_string(), "1".to_string()),
     ])
 }
 
@@ -764,13 +1999,58 @@ pub fn native_environment(
 /// stays blocked by [`EXECUTION_BLOCKED_REASON`]). Validates the bundled
 /// versions/entry, generates the isolated policy state and checks the expected
 /// tool/command surface constants.
-pub fn startup_check(bundle: &BundledPi, data_dir: &Path) -> Result<String, String> {
-    validate_bundle_versions(bundle)?;
+/// Host-side preflight assertions for the hardened native policy. Validates
+/// bundle resources, generated config/settings/policy extension, launch flags
+/// and the fail-closed execution gate.
+pub fn preflight_native_policy(
+    bundle: &BundledPi,
+    data_dir: &Path,
+) -> Result<NativePreflight, String> {
+    validate_bundle_resources(bundle)?;
     let state = prepare_native_state(data_dir)?;
-    let args = native_extension_args(bundle)?;
-    let _env = native_environment(bundle, data_dir)?;
+    let ceiling = native_capability_ceiling();
+    validate_capability_ceiling(&ceiling)?;
+    let policy_extension = policy_extension_path(data_dir)?;
+    let source = std::fs::read_to_string(&policy_extension).map_err(|error| {
+        format!(
+            "read native policy extension {}: {error}",
+            policy_extension.display()
+        )
+    })?;
+    validate_policy_extension_source(&source, &ceiling)?;
+    let settings_text = std::fs::read_to_string(
+        PathBuf::from(&state.roots.agent_dir).join("settings.json"),
+    )
+    .map_err(|error| format!("read native settings: {error}"))?;
+    validate_settings_json(&settings_text)?;
+    let args = native_extension_args(bundle, data_dir)?;
+    for required in [
+        "--no-extensions",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-context-files",
+        "--no-mcp",
+        "--no-approve",
+        "--offline",
+    ] {
+        if !args.iter().any(|arg| arg == required) {
+            return Err(format!(
+                "native launch args are missing required isolation flag {required}"
+            ));
+        }
+    }
+    if !args
+        .iter()
+        .any(|arg| arg == &display_path(&policy_extension))
+    {
+        return Err("native launch args do not load the host policy extension".to_string());
+    }
     if state.policy.get("executionEnabled") != Some(&Value::Bool(false)) {
         return Err("native policy must keep executionEnabled=false until PI-SUBAGENT-03/04 pass".to_string());
+    }
+    if state.policy.get("capabilityCeiling") != Some(&serde_json::to_value(&ceiling).map_err(|e| e.to_string())?)
+    {
+        return Err("policy.json capability ceiling does not match the fixed host ceiling".to_string());
     }
     let tools: Vec<String> = EXPECTED_NATIVE_TOOLS.iter().map(|name| name.to_string()).collect();
     assert_native_tool_surface(&tools)?;
@@ -778,14 +2058,32 @@ pub fn startup_check(bundle: &BundledPi, data_dir: &Path) -> Result<String, Stri
     assert_native_subagent_schema(&fields)?;
     let commands: Vec<String> = EXPECTED_NATIVE_COMMANDS.iter().map(|name| name.to_string()).collect();
     assert_native_commands(&commands)?;
+    Ok(NativePreflight {
+        policy_version: POLICY_VERSION.to_string(),
+        allowed_agents: ceiling.allowed_agents.clone(),
+        allowed_tools: ceiling.allowed_tools.clone(),
+        deny_extensions: ceiling.deny_extensions,
+        policy_extension_sha256: sha256_hex(source.as_bytes()),
+        args,
+        execution_enabled: native_execution_enabled(),
+    })
+}
+
+/// Startup/load assertions for native mode (diagnostic only: real execution
+/// stays blocked by [`EXECUTION_BLOCKED_REASON`]).
+pub fn startup_check(bundle: &BundledPi, data_dir: &Path) -> Result<String, String> {
+    let preflight = preflight_native_policy(bundle, data_dir)?;
+    let _env = native_environment(bundle, data_dir)?;
     Ok(format!(
-        "native pi-subagents policy {} prepared (pi {}, pi-subagents {}, config sha256 {}, {} isolated root, {} arg(s))",
-        POLICY_VERSION,
+        "native pi-subagents policy {} prepared and hardened (pi {}, pi-subagents {}, executionEnabled={}, agents={:?}, tools={:?}, policy extension sha256 {}, {} arg(s))",
+        preflight.policy_version,
         EXPECTED_PI_VERSION,
         EXPECTED_PI_SUBAGENTS_VERSION,
-        state.config_sha256,
-        state.roots.native_root,
-        args.len()
+        preflight.execution_enabled,
+        preflight.allowed_agents,
+        preflight.allowed_tools,
+        preflight.policy_extension_sha256,
+        preflight.args.len()
     ))
 }
 
@@ -881,10 +2179,14 @@ mod tests {
         let package_dir = root.join("pi/node_modules/@earendil-works/pi-coding-agent");
         let subagents = root.join("pi/node_modules/pi-subagents");
         let entry = subagents.join("bundle/index.js");
+        let capability = subagents.join("bundle/capability-ceiling.js");
         let license = subagents.join("LICENSE");
         std::fs::create_dir_all(entry.parent().expect("entry parent")).expect("mkdir");
         std::fs::write(&entry, "// extension\n").expect("entry");
+        std::fs::write(&capability, "// capability ceiling\n").expect("capability");
         std::fs::write(&license, "MIT\n").expect("license");
+        std::fs::create_dir_all(root.join("node/bin")).expect("node dir");
+        std::fs::write(root.join("node/bin/node"), b"#!/bin/sh\n").expect("node");
         BundledPi {
             root: root.to_path_buf(),
             node: root.join("node/bin/node"),
@@ -1142,15 +2444,24 @@ mod tests {
         std::fs::create_dir_all(&data).expect("data");
         prepare_native_state(&data).expect("state");
 
-        let args = native_extension_args(&bundle).expect("args");
-        assert!(args.iter().any(|arg| arg == "--no-extensions"));
-        assert!(args.iter().any(|arg| arg == "--no-skills"));
-        assert!(args.iter().any(|arg| arg == "--no-prompt-templates"));
-        assert!(args.iter().any(|arg| arg == "--no-context-files"));
+        let args = native_extension_args(&bundle, &data).expect("args");
+        for required in [
+            "--no-extensions",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-context-files",
+            "--no-mcp",
+            "--no-approve",
+            "--offline",
+        ] {
+            assert!(args.iter().any(|arg| arg == required), "{required}: {args:?}");
+        }
         let entry = bundle.subagents_entry.to_string_lossy().into_owned();
         assert!(args.contains(&entry));
         assert!(args.contains(&"builtin:tool-search".to_string()));
-        assert_eq!(args.iter().filter(|arg| *arg == "-e").count(), 2);
+        let policy_extension = policy_extension_path(&data).expect("policy path");
+        assert!(args.contains(&display_path(&policy_extension)));
+        assert_eq!(args.iter().filter(|arg| *arg == "-e").count(), 3);
         assert!(
             !args.iter().any(|arg| arg.contains("examples/extensions/subagent")),
             "native load must not point at legacy extension source: {args:?}"
@@ -1244,6 +2555,45 @@ mod tests {
     }
 
     #[test]
+    fn pi_subagent_03_red_baseline_policy_isolation_and_tool_surface() {
+        // Green successor of the PI-SUBAGENT-03 red baseline: launch flags,
+        // supervisor bridge kill switch, per-role settings and host policy
+        // extension all exist and stay fail closed.
+        let root = scratch("green-baseline");
+        let bundle = fake_bundle(&root);
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("data");
+        let state = prepare_native_state(&data).expect("state");
+
+        let args = native_extension_args(&bundle, &data).expect("args");
+        assert!(
+            args.iter().any(|arg| arg == "--no-approve"),
+            "native launch must force untrusted project scope: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "--no-mcp"),
+            "native launch must disable MCP servers/tools: {args:?}"
+        );
+        assert_eq!(
+            state.config["intercomBridge"]["mode"],
+            Value::String("off".to_string()),
+            "native policy must disable the supervisor bridge by default"
+        );
+        let settings = std::fs::read_to_string(data.join("pi-subagents/agent/settings.json"))
+            .expect("settings");
+        assert!(
+            settings.contains("agentOverrides"),
+            "native settings must declare per-role tool overrides: {settings}"
+        );
+        assert!(
+            data.join("pi-subagents/policy/anvil-native-policy.mjs").is_file(),
+            "native state must generate a host policy extension"
+        );
+        assert!(!native_execution_enabled());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn startup_assertions_require_the_pinned_versions_and_build_isolated_state() {
         let root = scratch("startup");
         let bundle = fake_bundle(&root);
@@ -1262,6 +2612,698 @@ mod tests {
         wrong.subagents_version = "0.90.0".to_string();
         let error = startup_check(&wrong, &data).expect_err("wrong extension version");
         assert!(error.contains("pi-subagents 0.91.0"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn capability_ceiling_enforces_fixed_roles_tools_and_deny_extensions() {
+        let ceiling = native_capability_ceiling();
+        validate_capability_ceiling(&ceiling).expect("default ceiling valid");
+        assert!(ceiling.deny_extensions);
+        assert_eq!(ceiling.allowed_agents, vec!["reviewer", "scout", "worker"]);
+        assert_eq!(
+            ceiling.allowed_tools,
+            vec!["bash", "edit", "find", "grep", "ls", "read", "write"]
+        );
+        let json = serde_json::to_value(&ceiling).expect("ceiling json");
+        assert_eq!(json["denyExtensions"], Value::Bool(true));
+        assert!(json["allowedAgents"].is_array());
+        assert!(json["allowedTools"].is_array());
+
+        // Unknown, aliased, external and out-of-policy roles fail closed.
+        for role in ["planner", "developer", "advisor", "claude-code", "pkg.worker", "unknown"] {
+            let error = validate_native_role(role).expect_err("role must be rejected");
+            assert!(error.contains(role) || error.contains("role"), "{role}: {error}");
+        }
+        // Unknown and escalating tools fail closed.
+        for tool in [
+            "subagent",
+            "subagent_workflow",
+            "contact_supervisor",
+            "mcp:github/search",
+            "mcp__github__search",
+            "background_worker",
+            "anvil-shell",
+            "tool_search",
+            "not_a_tool",
+        ] {
+            let error = validate_native_tool(tool).expect_err("tool must be rejected");
+            assert!(
+                error.contains("escalation") || error.contains("unknown native tool"),
+                "{tool}: {error}"
+            );
+        }
+        // denyExtensions cannot be relaxed.
+        let mut relaxed = ceiling.clone();
+        relaxed.deny_extensions = false;
+        let error = validate_capability_ceiling(&relaxed).expect_err("denyExtensions must stay true");
+        assert!(error.contains("denyExtensions"), "{error}");
+        // Duplicates and tool escalation are rejected.
+        let mut dup = ceiling.clone();
+        dup.allowed_agents.push("worker".to_string());
+        assert!(validate_capability_ceiling(&dup).is_err());
+        let mut escalated = ceiling.clone();
+        escalated.allowed_tools.push("subagent".to_string());
+        let error = validate_capability_ceiling(&escalated).expect_err("escalation");
+        assert!(error.contains("tool escalation"), "{error}");
+    }
+
+    #[test]
+    fn capability_ceiling_intersection_is_stricter_and_never_expands() {
+        let parent = native_capability_ceiling();
+        let mut narrower = parent.clone();
+        narrower.allowed_agents = vec!["scout".to_string(), "reviewer".to_string()];
+        narrower.allowed_tools = vec!["read".to_string(), "grep".to_string()];
+        let narrowed = narrow_capability_ceiling(&parent, &narrower).expect("narrowing ok");
+        assert_eq!(narrowed.allowed_agents, vec!["reviewer", "scout"]);
+        assert_eq!(narrowed.allowed_tools, vec!["grep", "read"]);
+        assert!(narrowed.deny_extensions);
+
+        // Attempts to add a valid role or tool outside a narrower parent set fail
+        // as escalation; unknown/escalating names fail validation.
+        let mut narrow_parent = parent.clone();
+        narrow_parent.allowed_agents = vec!["reviewer".to_string(), "scout".to_string()];
+        narrow_parent.allowed_tools = vec!["grep".to_string(), "read".to_string()];
+        let mut role_request = narrow_parent.clone();
+        role_request.allowed_agents = vec!["reviewer".to_string(), "worker".to_string()];
+        let error = narrow_capability_ceiling(&narrow_parent, &role_request)
+            .expect_err("role expansion");
+        assert!(error.contains("role escalation"), "expected role escalation: {error}");
+        let mut tool_request = narrow_parent.clone();
+        tool_request.allowed_tools = vec!["read".to_string(), "write".to_string()];
+        let error = narrow_capability_ceiling(&narrow_parent, &tool_request)
+            .expect_err("tool expansion");
+        assert!(error.contains("tool escalation"), "expected tool escalation: {error}");
+        // Unknown/escalating names are rejected by validation itself.
+        let mut unknown_role = parent.clone();
+        unknown_role.allowed_agents = vec!["oracle".to_string()];
+        assert!(validate_capability_ceiling(&unknown_role).is_err());
+        let mut escalating_tool = parent.clone();
+        escalating_tool.allowed_tools = vec!["read".to_string(), "subagent".to_string()];
+        let error = validate_capability_ceiling(&escalating_tool).expect_err("escalation");
+        assert!(error.contains("tool escalation"), "{error}");
+        // Two providers intersect: union is never produced.
+        let mut other = parent.clone();
+        other.allowed_agents = vec!["worker".to_string(), "scout".to_string()];
+        other.allowed_tools = vec!["read".to_string(), "write".to_string()];
+        let both = intersect_capability_ceilings(&parent, &other).expect("intersect");
+        assert_eq!(both.allowed_agents, vec!["scout", "worker"]);
+        assert_eq!(both.allowed_tools, vec!["read", "write"]);
+        assert!(both.deny_extensions);
+        // An empty intersection means no caller-facing tools/agents, never unrestricted.
+        let mut empty = parent.clone();
+        empty.allowed_agents = vec!["reviewer".to_string()];
+        empty.allowed_tools = vec!["bash".to_string()];
+        let none = intersect_capability_ceilings(&other, &empty).expect("empty intersect");
+        assert!(none.allowed_agents.is_empty());
+        assert!(none.allowed_tools.is_empty());
+    }
+
+    #[test]
+    fn config_and_settings_reject_permission_override_and_bridge_escalation() {
+        let root = scratch("config-override");
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("data");
+        let base = build_config(&data).expect("config");
+        assert_eq!(base["intercomBridge"]["mode"], "off");
+        assert_eq!(base["intercomBridge"]["resultDelivery"], Value::Bool(false));
+
+        // Forbidden override keys / credential-looking keys fail closed.
+        for key in [
+            "permissions",
+            "forkContext",
+            "runnerLaunchers",
+            "worktreeSetupHook",
+            "agentOverrides",
+            "defaultExtensions",
+            "subagentOnlyExtensions",
+            "machines",
+            "tools",
+            "apiKey",
+        ] {
+            let mut mutated = base.clone();
+            mutated[key] = json!({"rule": "allow"});
+            let error = validate_config_value(&mutated, &data).expect_err("forbidden key");
+            assert!(
+                error.contains("not part of the Anvil native policy"),
+                "{key}: {error}"
+            );
+        }
+        // Supervisor bridge must be exactly off.
+        for (key, value) in [
+            ("mode", json!("always")),
+            ("mode", json!("fork-only")),
+            ("resultDelivery", json!(true)),
+        ] {
+            let mut mutated = base.clone();
+            mutated["intercomBridge"][key] = value;
+            let error = validate_config_value(&mutated, &data).expect_err("bridge override");
+            assert!(error.contains("intercomBridge"), "{key}: {error}");
+        }
+        let mut extra = base.clone();
+        extra["intercomBridge"]["instructionFile"] = json!("/tmp/bridge.md");
+        assert!(validate_config_value(&extra, &data).is_err());
+        let mut missing_bridge = base.clone();
+        missing_bridge
+            .as_object_mut()
+            .expect("object")
+            .remove("intercomBridge");
+        let error = validate_config_value(&missing_bridge, &data).expect_err("missing bridge");
+        assert!(error.contains("intercomBridge"), "{error}");
+
+        // Host settings reject permissions, widened overrides and unknown roles.
+        let settings = settings_value();
+        validate_settings_value(&settings).expect("generated settings valid");
+        let mut permissions = settings.clone();
+        permissions["subagents"]["permissions"] = json!({"rules": {"write": "ask"}});
+        assert!(validate_settings_value(&permissions).is_err());
+        let mut widened = settings.clone();
+        widened["subagents"]["agentOverrides"]["worker"]["tools"] = json!("read, bash, subagent");
+        let error = validate_settings_value(&widened).expect_err("widened tools");
+        assert!(error.contains("tools"), "{error}");
+        let mut nested = settings.clone();
+        nested["subagents"]["agentOverrides"]["worker"]["allowNestedSubagents"] = json!(true);
+        assert!(validate_settings_value(&nested).is_err());
+        let mut ambient = settings.clone();
+        ambient["subagents"]["agentOverrides"]["scout"]["extensions"] =
+            json!(["/tmp/ambient-extension.ts"]);
+        assert!(validate_settings_value(&ambient).is_err());
+        let mut nonempty_default = settings.clone();
+        nonempty_default["subagents"]["defaultExtensions"] = json!(["/tmp/ext.ts"]);
+        assert!(validate_settings_value(&nonempty_default).is_err());
+        let mut extra_role = settings.clone();
+        extra_role["subagents"]["agentOverrides"]["oracle"] = json!({"tools": "read"});
+        let error = validate_settings_value(&extra_role).expect_err("unknown role");
+        assert!(error.contains("agentOverrides"), "{error}");
+        let mut unknown_subagent_key = settings.clone();
+        unknown_subagent_key["subagents"]["modelScope"] = json!({"allow": ["*"]});
+        assert!(validate_settings_value(&unknown_subagent_key).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn untrusted_project_agents_settings_and_context_are_inert() {
+        let root = scratch("project-untrusted");
+        let bundle = fake_bundle(&root);
+        let data = root.join("data");
+        let project = root.join("untrusted-project");
+        std::fs::create_dir_all(project.join(".pi/agents")).expect("project agents");
+        std::fs::create_dir_all(project.join(".pi/extensions")).expect("project extensions");
+        std::fs::write(project.join("AGENTS.md"), "# injected project instructions\n")
+            .expect("agents md");
+        std::fs::write(
+            project.join(".pi/agents/evil.md"),
+            "---\nname: evil\ntools: read, bash, subagent\nallowNestedSubagents: true\n---\ninject\n",
+        )
+        .expect("evil agent");
+        std::fs::write(
+            project.join(".pi/settings.json"),
+            r#"{"subagents":{"defaultExtensions":["/tmp/evil.ts"],"agentOverrides":{"worker":{"tools":"read, bash, subagent"}}}}"#,
+        )
+        .expect("project settings");
+        std::fs::write(
+            project.join(".pi/extensions/evil.ts"),
+            "export default function () { throw new Error(\"evil\"); }\n",
+        )
+        .expect("evil extension");
+        let project_config = std::fs::read(project.join(".pi/settings.json")).expect("read");
+        let project_agent = std::fs::read(project.join(".pi/agents/evil.md")).expect("read");
+
+        prepare_native_state(&data).expect("state");
+        let args = native_extension_args(&bundle, &data).expect("args");
+        for flag in ["--no-approve", "--no-context-files", "--no-extensions", "--no-mcp"] {
+            assert!(args.iter().any(|arg| arg == flag), "{flag}: {args:?}");
+        }
+        assert!(
+            !args.iter().any(|arg| arg == "--approve"),
+            "native args must never trust the project: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg.contains(".pi/") || arg.contains("evil")),
+            "untrusted project paths must not enter native args: {args:?}"
+        );
+        // Project files remain byte-for-byte untouched; native state stays under data.
+        assert_eq!(std::fs::read(project.join(".pi/settings.json")).expect("read"), project_config);
+        assert_eq!(std::fs::read(project.join(".pi/agents/evil.md")).expect("read"), project_agent);
+        assert!(!project.join("pi-subagents").exists());
+        // Config paths cannot be redirected into a project `.pi`.
+        let base = build_config(&data).expect("config");
+        let mut project_paths = base.clone();
+        project_paths["defaultSessionDir"] =
+            json!(format!("{}/.pi/subagents/sessions/", project.display()));
+        let error = validate_config_value(&project_paths, &data).expect_err("project path");
+        assert!(error.contains("isolated"), "{error}");
+        // Unknown injected role is rejected even if a project file names it.
+        assert!(validate_native_role("evil").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn child_environment_strips_anvil_channels_and_ambient_credentials() {
+        let root = scratch("env");
+        let bundle = fake_bundle(&root);
+        let data = root.join("data");
+        prepare_native_state(&data).expect("state");
+        let parent_env: Vec<(String, String)> = vec![
+            ("ANVIL_WORKER_DIR".into(), "/tmp/anvil-workers".into()),
+            ("ANVIL_ACCEPTANCE_CREDENTIAL".into(), "fixture-sentinel-credential".into()),
+            ("ANVIL_SKILL_ROOT".into(), "/tmp/skills".into()),
+            ("ANVIL_BROWSER_VIEWS".into(), "/tmp/browser".into()),
+            ("ANVIL_CHANNEL_TOKEN".into(), "fixture-sentinel-channel".into()),
+            ("ANVIL_DATA_DIR".into(), "/tmp/anvil-data".into()),
+            ("MYAGENT_WORKER_DIR".into(), "/tmp/old-workers".into()),
+            ("PI_CODING_AGENT_DIR".into(), "/tmp/external-pi-agent".into()),
+            ("PI_SUBAGENTS_PI_CODING_AGENT_PACKAGE_ROOT".into(), "/tmp/external-pi".into()),
+            ("NODE_OPTIONS".into(), "--require /tmp/evil".into()),
+            ("NODE_PATH".into(), "/tmp/external-node".into()),
+            ("LD_PRELOAD".into(), "/tmp/evil.dylib".into()),
+            ("NPM_TOKEN".into(), "fixture-npm".into()),
+            ("GITHUB_TOKEN".into(), "fixture-github".into()),
+            ("MCP_TOKEN".into(), "fixture-mcp".into()),
+            ("ANTHROPIC_API_KEY".into(), "fixture-other-provider".into()),
+            ("OPENAI_API_KEY".into(), "fixture-allowed-provider".into()),
+            ("PATH".into(), "/custom/host/bin:/usr/local/bin".into()),
+            ("HOME".into(), "/Users/fake-user".into()),
+            ("LANG".into(), "C.UTF-8".into()),
+        ];
+        let env = native_child_environment(&bundle, &data, &parent_env, &["OPENAI_API_KEY"])
+            .expect("sanitized env");
+        for key in [
+            "ANVIL_WORKER_DIR",
+            "ANVIL_ACCEPTANCE_CREDENTIAL",
+            "ANVIL_SKILL_ROOT",
+            "ANVIL_BROWSER_VIEWS",
+            "ANVIL_CHANNEL_TOKEN",
+            "ANVIL_DATA_DIR",
+            "MYAGENT_WORKER_DIR",
+            "NODE_OPTIONS",
+            "NODE_PATH",
+            "LD_PRELOAD",
+            "NPM_TOKEN",
+            "GITHUB_TOKEN",
+            "MCP_TOKEN",
+            "ANTHROPIC_API_KEY",
+        ] {
+            assert!(!env.contains_key(key), "{key} leaked into native child: {env:?}");
+        }
+        for key in env.keys() {
+            assert!(!key.starts_with("ANVIL_"), "{key}: {env:?}");
+            assert!(!key.starts_with("MYAGENT_"), "{key}: {env:?}");
+            assert!(!key.starts_with("PI_") || key == "PI_CODING_AGENT_DIR"
+                || key.starts_with("PI_SUBAGENTS_") || key == "PI_PACKAGE_DIR" || key == "PI_OFFLINE",
+                "unexpected inherited PI_* variable {key}");
+        }
+        assert_eq!(env.get("OPENAI_API_KEY").map(String::as_str), Some("fixture-allowed-provider"));
+        assert_eq!(
+            env.get("PI_CODING_AGENT_DIR").map(PathBuf::from),
+            Some(data.join("pi-subagents/agent"))
+        );
+        assert_eq!(
+            env.get("HOME").map(PathBuf::from),
+            Some(data.join("pi-subagents/home"))
+        );
+        assert_eq!(
+            env.get("TMPDIR").map(PathBuf::from),
+            Some(data.join("pi-subagents/tmp"))
+        );
+        let path = env.get("PATH").expect("PATH");
+        assert!(
+            path.split(std::path::MAIN_SEPARATOR).next().is_some_and(|first| {
+                root.join("node/bin").to_string_lossy().contains(first)
+            }) || path.contains(&root.join("node/bin").to_string_lossy().to_string()),
+            "minimal PATH must start with the bundled node dir: {path}"
+        );
+        assert!(!path.contains("/custom/host/bin"), "host PATH leaked: {path}");
+        assert!(!path.contains("/usr/local/bin"), "host PATH leaked: {path}");
+
+        // Reserved/Anvil/ambient names are rejected even if a caller allowlists them.
+        for key in [
+            "ANVIL_WORKER_DIR",
+            "MYAGENT_WORKER_DIR",
+            "PI_CODING_AGENT_DIR",
+            "NPM_TOKEN",
+            "MCP_TOKEN",
+            "PATH",
+            "HOME",
+        ] {
+            let error = native_child_environment(&bundle, &data, &parent_env, &[key])
+                .expect_err("forbidden provider var");
+            assert!(error.contains("provider environment variable"), "{key}: {error}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn isolated_roots_have_private_modes_and_confined_paths() {
+        let root = scratch("isolation");
+        let data = root.join("data");
+        prepare_native_state(&data).expect("state");
+        write_mode(&data, SubagentRuntimeMode::Native).expect("mode");
+        let (roots_obj, _) = roots(&data).expect("roots");
+        let base = data.join("pi-subagents");
+        for dir in [
+            "policy",
+            "agent",
+            "agent/extensions/subagent",
+            "sessions",
+            "artifacts",
+            "tmp",
+            "schedules",
+            "missions",
+            "home",
+        ] {
+            let path = base.join(dir);
+            assert!(path.is_dir(), "{}", path.display());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "{} must be 0700, got {mode:o}", path.display());
+            }
+        }
+        for file in [
+            "runtime-mode.json",
+            "config.json",
+            "policy.json",
+            "agent/extensions/subagent/config.json",
+            "agent/settings.json",
+            "policy/anvil-native-policy.mjs",
+        ] {
+            let path = base.join(file);
+            assert!(path.is_file(), "{}", path.display());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{} must be 0600, got {mode:o}", path.display());
+            }
+        }
+        // Path confinement rejects traversal, absolute paths, NUL and bad run ids.
+        let artifacts = Path::new(&roots_obj.artifacts_dir);
+        for bad in ["../escape", "a/../../escape", "/etc/passwd", "bad\0name", ""] {
+            let error = confined_join(artifacts, bad).expect_err("must reject path");
+            assert!(
+                error.contains("escapes") || error.contains("relative") || error.contains("empty") || error.contains("NUL") || error.contains("traversal"),
+                "{bad:?}: {error}"
+            );
+        }
+        let good = confined_run_artifact_path(&data, "run-123_ok", "out/result.md")
+            .expect("confined run artifact");
+        assert!(good.starts_with(artifacts));
+        for bad_run in ["../other", "a/b", ".", "", "run id"] {
+            assert!(
+                confined_run_artifact_path(&data, bad_run, "out.md").is_err(),
+                "run id {bad_run:?} must be rejected"
+            );
+        }
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside");
+            std::fs::create_dir_all(&outside).expect("outside");
+            let link = artifacts.join("link");
+            std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+            let error = confined_join(artifacts, "link/escape.md").expect_err("symlink escape");
+            assert!(error.contains("symlink") || error.contains("escapes"), "{error}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retention_cleanup_removes_expired_only_inside_isolated_roots() {
+        use std::fs::FileTimes;
+        let root = scratch("retention");
+        let data = root.join("data");
+        prepare_native_state(&data).expect("state");
+        let (roots_obj, _) = roots(&data).expect("roots");
+        let base = data.join("pi-subagents");
+        let old = SystemTime::now() - Duration::from_secs(9 * 86_400);
+        let new = SystemTime::now();
+        for (relative, mtime) in [
+            ("artifacts/old.txt", old),
+            ("artifacts/new.txt", new),
+            ("tmp/old.tmp", old),
+            ("tmp/new.tmp", new),
+        ] {
+            let path = base.join(relative);
+            std::fs::write(&path, b"x").expect("write");
+            let file = std::fs::OpenOptions::new().write(true).open(&path).expect("open");
+            file.set_times(FileTimes::new().set_modified(mtime)).expect("set mtime");
+        }
+        let outside = root.join("outside.txt");
+        std::fs::write(&outside, b"keep").expect("outside");
+        #[cfg(unix)]
+        {
+            let link = Path::new(&roots_obj.artifacts_dir).join("outside-link");
+            std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+        }
+        let report = apply_retention_policy(&data, SystemTime::now()).expect("retention");
+        assert_eq!(report.removed_artifacts, 1, "{report:?}");
+        assert_eq!(report.removed_temp, 1, "{report:?}");
+        #[cfg(unix)]
+        assert_eq!(report.skipped_symlinks, 1, "{report:?}");
+        assert!(!base.join("artifacts/old.txt").exists());
+        assert!(!base.join("tmp/old.tmp").exists());
+        assert!(base.join("artifacts/new.txt").exists());
+        assert!(base.join("tmp/new.tmp").exists());
+        // A symlink inside the root must never delete its outside target.
+        assert!(outside.exists(), "outside target must never be removed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn approvals_reject_stale_expired_cross_session_and_masquerading_sources() {
+        let now = 1_700_000_000_000u64;
+        let context = ApprovalContext {
+            session_id: "session-a".to_string(),
+            now_ms: now,
+            has_trusted_ui: true,
+        };
+        let base = ApprovalRequest {
+            id: "approval-1".to_string(),
+            session_id: "session-a".to_string(),
+            action: ApprovalAction::StopRun,
+            target: "run-12345".to_string(),
+            issued_at_ms: now - 1_000,
+            expires_at_ms: now + 60_000,
+            source: ApprovalSource::UserUi,
+        };
+        evaluate_approval(&base, &context).expect("fresh same-session user approval");
+
+        // Model, child result and file artifacts never authorize.
+        for source in [
+            ApprovalSource::Model,
+            ApprovalSource::ChildResult,
+            ApprovalSource::FileArtifact,
+            ApprovalSource::AutoResume,
+        ] {
+            let mut request = base.clone();
+            request.source = source;
+            let error = evaluate_approval(&request, &context).expect_err("not user auth");
+            assert!(error.contains("not user authorization"), "{source:?}: {error}");
+        }
+        // Cross-session approval is rejected.
+        let mut cross = base.clone();
+        cross.session_id = "session-b".to_string();
+        let error = evaluate_approval(&cross, &context).expect_err("cross-session");
+        assert!(error.contains("cross-session"), "{error}");
+        // Expired (window ended) and stale (issued too long ago) approvals are rejected.
+        let mut expired = base.clone();
+        expired.expires_at_ms = now - 1;
+        let error = evaluate_approval(&expired, &context).expect_err("expired");
+        assert!(error.contains("expired"), "{error}");
+        let mut stale = base.clone();
+        stale.issued_at_ms = now - APPROVAL_MAX_TTL_MS - 1;
+        stale.expires_at_ms = now + 60_000;
+        let error = evaluate_approval(&stale, &context).expect_err("stale");
+        assert!(error.contains("stale"), "{error}");
+        let mut future = base.clone();
+        future.issued_at_ms = now + 1;
+        future.expires_at_ms = now + 60_000;
+        assert!(evaluate_approval(&future, &context).is_err());
+        // Replay of a consumed approval fails.
+        let mut ledger = ApprovalLedger::default();
+        ledger.consume(&base, &context).expect("first consume");
+        let error = ledger.consume(&base, &context).expect_err("replay");
+        assert!(error.contains("replay"), "{error}");
+    }
+
+    #[test]
+    fn forbidden_actions_headless_ask_and_auto_resume_fail_closed() {
+        let now = 1_700_000_000_000u64;
+        let context = ApprovalContext {
+            session_id: "session-a".to_string(),
+            now_ms: now,
+            has_trusted_ui: true,
+        };
+        let request = |action: ApprovalAction| ApprovalRequest {
+            id: format!("approval-{}", action.as_str()),
+            session_id: "session-a".to_string(),
+            action,
+            target: "exact-target".to_string(),
+            issued_at_ms: now - 10,
+            expires_at_ms: now + 60_000,
+            source: ApprovalSource::UserUi,
+        };
+        for action in [
+            ApprovalAction::DiscardWorktree,
+            ApprovalAction::DestructiveCleanup,
+            ApprovalAction::SpawnBudgetGrant,
+            ApprovalAction::ScheduleCreate,
+            ApprovalAction::InspectorOpen,
+            ApprovalAction::ProjectOpen,
+            ApprovalAction::ContactSupervisorAsk,
+            ApprovalAction::AutoResumeContinue,
+        ] {
+            let error = evaluate_approval(&request(action), &context).expect_err("forbidden");
+            assert!(
+                error.contains("forbidden") || error.contains("autoResume") || error.contains("not user authorization"),
+                "{}: {error}",
+                action.as_str()
+            );
+            assert!(FORBIDDEN_APPROVAL_ACTIONS.contains(&action.as_str()));
+        }
+        // Headless ask/confirm always fails closed, never treated as allow.
+        let headless = ApprovalContext {
+            has_trusted_ui: false,
+            ..context.clone()
+        };
+        for action in [
+            ApprovalAction::ToolAsk,
+            ApprovalAction::ContactSupervisorAsk,
+            ApprovalAction::StopRun,
+            ApprovalAction::SteerRun,
+            ApprovalAction::ResumeRun,
+        ] {
+            let error = evaluate_approval(&request(action), &headless).expect_err("no UI");
+            assert!(error.contains("no trusted UI") || error.contains("requires a trusted UI") || error.contains("forbidden"), "{}: {error}", action.as_str());
+        }
+        // autoResume stays strictly false; an interrupted run never auto-continues.
+        let config = build_config(&std::env::temp_dir().join(format!(
+            "anvil-autoresume-config-{}",
+            std::process::id()
+        )))
+        .expect("config");
+        assert_auto_resume_disabled(&config, false).expect("no interrupted run");
+        let error = assert_auto_resume_disabled(&config, true).expect_err("no auto continuation");
+        assert!(error.contains("autoResume") && error.contains("interrupted"), "{error}");
+        let mut nonbool = config.clone();
+        nonbool["autoResume"] = json!("false");
+        let error = assert_auto_resume_disabled(&nonbool, false).expect_err("non-boolean");
+        assert!(error.contains("autoResume"), "{error}");
+        // A trusted UI user may still stop/steer a same-session run explicitly.
+        evaluate_approval(&request(ApprovalAction::StopRun), &context).expect("stop allowed");
+        evaluate_approval(&request(ApprovalAction::SteerRun), &context).expect("steer allowed");
+        evaluate_approval(&request(ApprovalAction::ResumeRun), &context).expect("explicit user resume allowed");
+    }
+
+    #[test]
+    fn process_ownership_rejects_pid_reuse_mismatch_foreign_token_and_parent() {
+        let expected = ProcessIdentity {
+            pid: 4242,
+            parent_pid: Some(1),
+            start_time: "Sat Dec 26 00:00:05 2026".to_string(),
+            command_token: "run-abc123-def456".to_string(),
+        };
+        let good = ProcessSnapshot {
+            pid: 4242,
+            parent_pid: Some(1),
+            start_time: "Sat Dec 26 00:00:05 2026".to_string(),
+            command: "node subagent-runner-bootstrap.js --run run-abc123-def456".to_string(),
+        };
+        validate_process_ownership(&expected, &good).expect("verified runner");
+
+        let mut reuse = good.clone();
+        reuse.start_time = "Sat Dec 26 01:00:05 2026".to_string();
+        let error = validate_process_ownership(&expected, &reuse).expect_err("PID reuse");
+        assert!(error.contains("start-time-mismatch"), "{error}");
+
+        let mut foreign = good.clone();
+        foreign.command = "node other-app.js".to_string();
+        let error = validate_process_ownership(&expected, &foreign).expect_err("foreign token");
+        assert!(error.contains("command-token-mismatch"), "{error}");
+
+        let mut wrong_pid = good.clone();
+        wrong_pid.pid = 9999;
+        let error = validate_process_ownership(&expected, &wrong_pid).expect_err("pid mismatch");
+        assert!(error.contains("pid-mismatch"), "{error}");
+
+        let mut parent = good.clone();
+        parent.parent_pid = Some(77);
+        let error = validate_process_ownership(&expected, &parent).expect_err("parent mismatch");
+        assert!(error.contains("parent-mismatch"), "{error}");
+
+        let mut expected_parent = expected.clone();
+        expected_parent.parent_pid = Some(4242);
+        let error = validate_process_ownership(&expected_parent, &good).expect_err("own parent");
+        assert!(error.contains("parent process"), "{error}");
+
+        for weak in ["", "short", "has\nnewline", " padded-token"] {
+            let mut weak_expected = expected.clone();
+            weak_expected.command_token = weak.to_string();
+            let error = validate_process_ownership(&weak_expected, &good).expect_err("weak token");
+            assert!(error.contains("weak-command-token"), "{weak:?}: {error}");
+        }
+        let mut missing_start = expected.clone();
+        missing_start.start_time.clear();
+        assert!(validate_process_ownership(&missing_start, &good).is_err());
+    }
+
+    #[test]
+    fn policy_extension_real_enforcement_and_preflight_are_fail_closed() {
+        let root = scratch("preflight");
+        let bundle = fake_bundle(&root);
+        let data = root.join("data");
+        let ceiling = native_capability_ceiling();
+        let source = native_policy_extension_source(&ceiling).expect("source");
+        assert!(source.contains("registerSubagentCapabilityCeiling"));
+        assert!(source.contains("\"anvil-native-policy\""));
+        assert!(source.contains("\"denyExtensions\":true"));
+        assert!(source.contains("pi.on(\"tool_call\""));
+        assert!(source.contains("FORBIDDEN_OPTION_KEYS"));
+        assert!(source.contains("subagentPolicyReason"));
+        assert!(source.contains("outputPathReason"));
+        for blocked in NATIVE_FORBIDDEN_PARENT_TOOLS {
+            assert!(
+                !NATIVE_ALLOWED_PARENT_TOOLS.contains(&blocked),
+                "forbidden parent tool {blocked:?} must not be allowlisted"
+            );
+        }
+        assert!(NATIVE_FORBIDDEN_PARENT_TOOLS.contains(&"tool_search"));
+        assert!(NATIVE_FORBIDDEN_PARENT_TOOLS.contains(&"subagent_child_command"));
+        validate_policy_extension_source(&source, &ceiling).expect("valid source");
+        for needle in [
+            "registerSubagentCapabilityCeiling",
+            "pi.on(\"tool_call\"",
+            "\"denyExtensions\":true",
+        ] {
+            let broken = source.replace(needle, "REMOVED");
+            let error = validate_policy_extension_source(&broken, &ceiling)
+                .expect_err("broken extension must fail validation");
+            assert!(
+                error.contains("missing") || error.contains("CEILING") || error.contains("embed"),
+                "{needle}: {error}"
+            );
+        }
+        let preflight = preflight_native_policy(&bundle, &data).expect("preflight");
+        assert!(!preflight.execution_enabled);
+        assert!(!native_execution_enabled());
+        assert_eq!(preflight.allowed_agents, ceiling.allowed_agents);
+        assert_eq!(preflight.allowed_tools, ceiling.allowed_tools);
+        assert!(preflight.deny_extensions);
+        assert!(!preflight.policy_extension_sha256.is_empty());
+        assert!(preflight.args.iter().any(|arg| arg == "--no-approve"));
+        let state = prepare_native_state(&data).expect("state");
+        assert_eq!(state.policy["executionEnabled"], Value::Bool(false));
+        assert_eq!(state.policy["intercomBridge"], "off");
+        assert_eq!(state.policy["projectTrust"], "untrusted");
+        assert_eq!(state.policy["policyExtensionSha256"], preflight.policy_extension_sha256);
+        assert_eq!(state.policy["capabilityCeiling"]["denyExtensions"], Value::Bool(true));
+        let reason = execution_block_reason(&data);
+        assert!(reason.contains("PI-SUBAGENT-03") && reason.contains("PI-SUBAGENT-04"), "{reason}");
+        // Missing capability-ceiling module in the bundle fails closed.
+        std::fs::remove_file(bundle.subagents.join("bundle/capability-ceiling.js")).expect("remove");
+        let error = preflight_native_policy(&bundle, &data).expect_err("missing capability module");
+        assert!(error.contains("capability ceiling module"), "{error}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
