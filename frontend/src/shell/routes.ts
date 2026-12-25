@@ -39,7 +39,6 @@ export const PROTOTYPE_COMMIT = data.prototypeCommit
 export const SHELL_ROUTES: readonly ShellRoute[] = data.screens as ShellRoute[]
 
 export const PRIMARY_ROUTES = SHELL_ROUTES.filter((route) => route.group === 'primary')
-export const TOOL_ROUTES = SHELL_ROUTES.filter((route) => route.group === 'tools')
 
 /**
  * The glyph each section wears in the sidebar.
@@ -96,7 +95,8 @@ export const MEETINGS_ROUTE: ShellRoute = {
 
 /**
  * Channels: IM channels (DingTalk bots) feed inbound messages into real Anvil
- * sessions, so the screen lives beside the other product extensions.
+ * sessions. It is a product extension, but it belongs in the tools menu beside
+ * schedules and settings rather than in the primary sidebar.
  */
 export const CHANNELS_ROUTE: ShellRoute = {
   id: 'channels',
@@ -108,7 +108,7 @@ export const CHANNELS_ROUTE: ShellRoute = {
   navKey: 'nav.channels',
   titleKey: 'page.channels.title',
   breadcrumbKey: 'nav.channels',
-  group: 'primary',
+  group: 'tools',
   breadcrumbParent: '自动化',
   topbarActions: [],
   chrome: 'shell',
@@ -120,14 +120,26 @@ export const CHANNELS_ROUTE: ShellRoute = {
 export const PRODUCT_ROUTES: readonly ShellRoute[] = [MEETINGS_ROUTE, CHANNELS_ROUTE]
 
 /**
- * The sidebar's primary list: the prototype's own order, with meetings after
- * the conversation it is a sibling of and channels after bots.
+ * The primary sidebar list: the prototype's own order, with meetings after
+ * the conversation it is a sibling of. Channels is a tool, not a primary
+ * entry, so it only appears in the tools menu below.
  */
 export const SIDE_NAV_ROUTES: readonly ShellRoute[] = [
   ...PRIMARY_ROUTES.slice(0, 2),
   MEETINGS_ROUTE,
   ...PRIMARY_ROUTES.slice(2),
+]
+
+/**
+ * The tools menu: the prototype's tool screens in their own order, with
+ * channels inserted after schedules and before settings so settings stays
+ * last. Defined here because it depends on CHANNELS_ROUTE.
+ */
+const PROTOTYPE_TOOL_ROUTES = SHELL_ROUTES.filter((route) => route.group === 'tools')
+export const TOOL_ROUTES: readonly ShellRoute[] = [
+  ...PROTOTYPE_TOOL_ROUTES.slice(0, -1),
   CHANNELS_ROUTE,
+  ...PROTOTYPE_TOOL_ROUTES.slice(-1),
 ]
 
 export const ROUTES_BY_PATH = new Map(SHELL_ROUTES.map((route) => [route.path, route]))

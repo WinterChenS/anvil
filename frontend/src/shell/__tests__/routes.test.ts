@@ -79,7 +79,7 @@ describe('shell routes', () => {
     }
   })
 
-  it('keeps the prototype navigation grouping', () => {
+  it('keeps the prototype navigation grouping with channels in the tools menu', () => {
     expect(PRIMARY_ROUTES.map((route) => route.navLabel)).toEqual(['工作台', '对话', 'Bot'])
     expect(TOOL_ROUTES.map((route) => route.navLabel)).toEqual([
       '资源库',
@@ -87,8 +87,12 @@ describe('shell routes', () => {
       'MCP',
       '连接器',
       '定时任务',
+      '渠道',
       '设置',
     ])
+    const labels = TOOL_ROUTES.map((route) => route.navLabel)
+    expect(labels.indexOf('渠道')).toBe(labels.indexOf('定时任务') + 1)
+    expect(labels.indexOf('渠道')).toBe(labels.indexOf('设置') - 1)
     expect(resolveRoute('/chat')?.id).toBe('chat')
     expect(resolveRoute('/does-not-exist')).toBeUndefined()
   })

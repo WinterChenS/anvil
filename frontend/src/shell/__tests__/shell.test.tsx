@@ -170,10 +170,16 @@ describe('shared shell', () => {
     const { container } = renderAt('/')
     const primary = Array.from(container.querySelectorAll('[data-nav-entry][data-group="primary"]'))
     const tools = Array.from(container.querySelectorAll('[data-nav-entry][data-group="tools"]'))
-    // Product screens are primary: the prototype's three, plus one per product
-    // route, and the tool list is untouched.
-    expect(primary).toHaveLength(PRIMARY_ROUTES.length + PRODUCT_ROUTES.length)
+    // Product screens split by group: meetings is primary, channels is a tool.
+    // Primary is the prototype's three plus primary product routes; the tool
+    // list is the prototype's tool screens plus the tools product routes.
+    const primaryProducts = PRODUCT_ROUTES.filter((route) => route.group === 'primary')
+    const toolProducts = PRODUCT_ROUTES.filter((route) => route.group === 'tools')
+    expect(primary).toHaveLength(PRIMARY_ROUTES.length + primaryProducts.length)
     expect(tools).toHaveLength(TOOL_ROUTES.length)
+    expect(TOOL_ROUTES).toHaveLength(
+      SHELL_ROUTES.filter((route) => route.group === 'tools').length + toolProducts.length,
+    )
     expect([...primary, ...tools]).toHaveLength(SHELL_ROUTES.length + PRODUCT_ROUTES.length)
   })
 

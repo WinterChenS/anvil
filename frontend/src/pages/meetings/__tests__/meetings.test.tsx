@@ -47,14 +47,16 @@ describe('meetings route', () => {
     expect(SHELL_ROUTES).toHaveLength(9)
     expect(SHELL_ROUTES.some((route) => route.id === 'meetings')).toBe(false)
     expect(PRODUCT_ROUTES).toEqual([MEETINGS_ROUTE, CHANNELS_ROUTE])
-    // Two primary entries more, in the sidebar after the conversation and Bot.
+    expect(CHANNELS_ROUTE.group).toBe('tools')
+    // One primary entry more, after the conversation and before Bot. Channels
+    // lives in the tools menu instead of the primary sidebar.
     expect(SIDE_NAV_ROUTES.map((route) => route.id)).toEqual([
       'workbench',
       'chat',
       'meetings',
       'agents',
-      'channels',
     ])
+    expect(SIDE_NAV_ROUTES.some((route) => route.id === 'channels')).toBe(false)
   })
 
   it('resolves the list and every detail URL to the meetings screen', () => {
