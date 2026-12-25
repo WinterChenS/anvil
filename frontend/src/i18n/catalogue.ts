@@ -5116,6 +5116,8 @@ const zhCN = {
   'crumb.system': '系统',
   'crumb.chat': '',
   'main.content': '主内容',
+  'common.openFolder': '打开文件夹',
+  'common.openFolderFailed': '无法打开文件夹：{message}',
 
   'brand.subtitle': '本地智能体客户端 · v0.9',
   'runtime.title': '本地运行时',
@@ -5338,6 +5340,8 @@ const enUS: Record<keyof typeof zhCN, string> = {
   'crumb.system': 'System',
   'crumb.chat': '',
   'main.content': 'Main content',
+  'common.openFolder': 'Open folder',
+  'common.openFolderFailed': 'Could not open folder: {message}',
 
   'brand.subtitle': 'Local bot client · v0.9',
   'runtime.title': 'Local runtime',

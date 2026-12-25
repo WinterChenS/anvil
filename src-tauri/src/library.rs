@@ -11,6 +11,7 @@
 //! session a file belongs to is the session whose tool calls named it.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -241,29 +242,89 @@ pub async fn library_preview(
     Ok(String::from_utf8_lossy(slice).into_owned())
 }
 
-/// Show a file in the system file manager.
+/// Show a file or directory in the system file manager.
+///
+/// Exports land either as a file (an audit CSV, a conversation, a recording)
+/// or as a directory (a library export). A file is revealed with itself
+/// selected where the platform supports it; a directory is opened directly.
 #[tauri::command]
 pub async fn library_reveal(path: String) -> Result<(), String> {
     let target = PathBuf::from(&path);
     if !target.exists() {
         return Err("library: that file no longer exists".to_string());
     }
-    #[cfg(windows)]
-    {
-        std::process::Command::new("explorer")
-            .arg(format!("/select,{}", target.display()))
-            .spawn()
-            .map_err(|error| format!("library: {error}"))?;
-    }
-    #[cfg(not(windows))]
-    {
-        let parent = target.parent().unwrap_or(Path::new("."));
-        std::process::Command::new("open")
-            .arg(parent)
-            .spawn()
-            .map_err(|error| format!("library: {error}"))?;
-    }
+    let plan = reveal_plan(&target, target.is_dir(), current_platform());
+    std::process::Command::new(plan.program)
+        .args(plan.args)
+        .spawn()
+        .map_err(|error| format!("library: {error}"))?;
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RevealPlatform {
+    Windows,
+    MacOs,
+    Linux,
+}
+
+fn current_platform() -> RevealPlatform {
+    if cfg!(windows) {
+        RevealPlatform::Windows
+    } else if cfg!(target_os = "macos") {
+        RevealPlatform::MacOs
+    } else {
+        RevealPlatform::Linux
+    }
+}
+
+struct RevealPlan {
+    program: &'static str,
+    args: Vec<OsString>,
+}
+
+/// The fixed program and arguments for showing `target`.
+///
+/// Kept as a pure plan so the Windows/macOS/Linux branches can be tested
+/// without opening a real system window.
+fn reveal_plan(target: &Path, is_dir: bool, platform: RevealPlatform) -> RevealPlan {
+    match platform {
+        RevealPlatform::Windows => {
+            let arg = if is_dir {
+                target.as_os_str().to_os_string()
+            } else {
+                OsString::from(format!("/select,{}", target.display()))
+            };
+            RevealPlan {
+                program: "explorer",
+                args: vec![arg],
+            }
+        }
+        RevealPlatform::MacOs => {
+            if is_dir {
+                RevealPlan {
+                    program: "open",
+                    args: vec![target.as_os_str().to_os_string()],
+                }
+            } else {
+                RevealPlan {
+                    program: "open",
+                    args: vec![OsString::from("-R"), target.as_os_str().to_os_string()],
+                }
+            }
+        }
+        RevealPlatform::Linux => {
+            let directory = if is_dir {
+                target
+            } else {
+                target.parent().unwrap_or(Path::new("."))
+            };
+            RevealPlan {
+                program: "xdg-open",
+                args: vec![directory.as_os_str().to_os_string()],
+            }
+        }
+    }
 }
 
 // ---- helpers --------------------------------------------------------------
@@ -468,4 +529,48 @@ fn unique_target(directory: &Path, name: &str) -> PathBuf {
         }
     }
     candidate
+}
+
+#[cfg(test)]
+mod reveal_tests {
+    use super::*;
+
+    fn args_as_strings(plan: &RevealPlan) -> Vec<String> {
+        plan.args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_directory_opens_directly_on_every_platform() {
+        let dir = Path::new("D:/anvil/exports/library-2026");
+        for (platform, program) in [
+            (RevealPlatform::Windows, "explorer"),
+            (RevealPlatform::MacOs, "open"),
+            (RevealPlatform::Linux, "xdg-open"),
+        ] {
+            let plan = reveal_plan(dir, true, platform);
+            assert_eq!(plan.program, program);
+            assert_eq!(args_as_strings(&plan), vec!["D:/anvil/exports/library-2026"]);
+            assert!(!args_as_strings(&plan).iter().any(|arg| arg.starts_with("/select")));
+        }
+    }
+
+    #[test]
+    fn a_file_is_selected_or_revealed_next_to_its_parent() {
+        let file = Path::new("D:/anvil/exports/audit.csv");
+
+        let windows = reveal_plan(file, false, RevealPlatform::Windows);
+        assert_eq!(windows.program, "explorer");
+        assert_eq!(args_as_strings(&windows), vec!["/select,D:/anvil/exports/audit.csv"]);
+
+        let mac = reveal_plan(file, false, RevealPlatform::MacOs);
+        assert_eq!(mac.program, "open");
+        assert_eq!(args_as_strings(&mac), vec!["-R", "D:/anvil/exports/audit.csv"]);
+
+        let linux = reveal_plan(file, false, RevealPlatform::Linux);
+        assert_eq!(linux.program, "xdg-open");
+        assert_eq!(args_as_strings(&linux), vec!["D:/anvil/exports"]);
+    }
 }

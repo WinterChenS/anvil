@@ -78,6 +78,7 @@ function installHost(
     verify?: { ok: boolean; detail?: string }
     login?: 'ok' | 'fail'
     exportAudit?: 'ok' | 'fail'
+    revealAudit?: 'ok' | 'fail'
   } = {},
 ): Call[] {
   const calls: Call[] = []
@@ -127,6 +128,9 @@ function installHost(
         case 'session_audit_export':
           if (options.exportAudit === 'fail') throw new Error('磁盘写入失败')
           return { path: 'D:/anvil-temp/audit.csv', rows: 12 }
+        case 'library_reveal':
+          if (options.revealAudit === 'fail') throw new Error('Finder 拒绝访问')
+          return null
         default:
           return null
       }
@@ -212,13 +216,19 @@ describe('the results the models pane reports', () => {
 
 describe('the page-level result bar', () => {
   it('marks a finished export as a success and a refused one as a failure', async () => {
-    installHost({ exportAudit: 'ok' })
+    const calls = installHost({ exportAudit: 'ok' })
     renderAt('/settings#security')
     await userEvent.click(await screen.findByTestId('settings-audit-generate'))
     const ok = await screen.findByTestId('settings-notice')
     expect(ok).toHaveAttribute('data-kind', 'ok')
     expect(ok).toHaveAttribute('role', 'status')
     expect(ok).toHaveTextContent('D:/anvil-temp/audit.csv')
+    await userEvent.click(await screen.findByTestId('settings-notice-reveal'))
+    await waitFor(() => {
+      const reveal = of(calls, 'library_reveal')
+      expect(reveal).toHaveLength(1)
+      expect(reveal[0].args).toEqual({ path: 'D:/anvil-temp/audit.csv' })
+    })
 
     cleanup()
     delete (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__
@@ -231,6 +241,26 @@ describe('the page-level result bar', () => {
     expect(failed).toHaveAttribute('data-kind', 'error')
     expect(failed).toHaveAttribute('role', 'alert')
     expect(failed).toHaveTextContent('磁盘写入失败')
+  })
+
+  it('turns a failed folder reveal into an error notice', async () => {
+    const calls = installHost({ exportAudit: 'ok', revealAudit: 'fail' })
+    renderAt('/settings#security')
+    await userEvent.click(await screen.findByTestId('settings-audit-generate'))
+    await userEvent.click(await screen.findByTestId('settings-notice-reveal'))
+    await waitFor(() => expect(of(calls, 'library_reveal')).toHaveLength(1))
+    const failed = await screen.findByTestId('settings-notice')
+    expect(failed).toHaveAttribute('data-kind', 'error')
+    expect(failed).toHaveAttribute('role', 'alert')
+    expect(failed).toHaveTextContent('无法打开文件夹：Finder 拒绝访问')
+    expect(screen.queryByTestId('settings-notice-reveal')).toBeNull()
+  })
+
+  it('does not show the folder action for a sample export', async () => {
+    renderAt('/?sample=settings#security')
+    await userEvent.click(await screen.findByTestId('settings-audit-generate'))
+    expect(screen.getByTestId('settings-notice')).toHaveTextContent('样例模式：审计日志导出未接入')
+    expect(screen.queryByTestId('settings-notice-reveal')).toBeNull()
   })
 })
 

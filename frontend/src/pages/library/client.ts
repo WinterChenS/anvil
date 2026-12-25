@@ -6,6 +6,7 @@
 // the next load instead of lingering as a stale row.
 
 import { invokeHost, isTauriHost } from '../../host/tauri'
+import { revealExportedPath } from '../../host/reveal'
 
 export type AssetKind = 'doc' | 'sheet' | 'page' | 'chart' | 'code' | 'other'
 
@@ -67,7 +68,7 @@ export async function previewAsset(path: string): Promise<string> {
 }
 
 export async function revealAsset(path: string): Promise<void> {
-  await invokeHost('library_reveal', { path })
+  await revealExportedPath(path)
 }
 
 /** `18.4 KB`, `1.2 MB` — one decimal above a kilobyte. */

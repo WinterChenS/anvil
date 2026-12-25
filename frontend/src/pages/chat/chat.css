@@ -264,6 +264,16 @@ button.chat-badge:hover {
   from { opacity: 0; transform: translateY(-4px); }
   to { opacity: 1; transform: none; }
 }
+
+.chat-toast-reveal {
+  flex: none;
+  word-break: normal;
+}
+
+.chat-toast-reveal:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 /* The banner used to stay yellow on screen forever once anything showed a
    notice. Keep the live region for assistive tech, hide it visually. */
 .chat-notice.is-muted {

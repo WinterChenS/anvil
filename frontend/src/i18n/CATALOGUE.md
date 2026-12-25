@@ -30,6 +30,8 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `crumb.system` | 系统 | System |
 | `crumb.chat` |  |  |
 | `main.content` | 主内容 | Main content |
+| `common.openFolder` | 打开文件夹 | Open folder |
+| `common.openFolderFailed` | 无法打开文件夹：{message} | Could not open folder: {message} |
 | `brand.subtitle` | 本地智能体客户端 · v0.9 | Local agent client · v0.9 |
 | `runtime.title` | 本地运行时 | Local runtime |
 | `runtime.status.unknown` | 未检测 | Not detected |

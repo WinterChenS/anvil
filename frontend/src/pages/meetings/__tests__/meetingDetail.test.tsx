@@ -67,6 +67,10 @@ interface HostOptions {
   failPlay?: string
   /** The host's `recordingMode` enum value. */
   mode?: string
+  /** Where `meeting_export_audio` puts the copied WAV. */
+  exportPath?: string
+  /** Refuse a folder reveal, as a file manager that refuses the path would. */
+  revealFail?: boolean
 }
 
 /**
@@ -157,6 +161,11 @@ function installHost(options: HostOptions = {}): Call[] {
           return true
         case 'meeting_recording_snapshot':
           return options.recording ?? idle
+        case 'meeting_export_audio':
+          return options.exportPath ?? null
+        case 'library_reveal':
+          if (options.revealFail) throw new Error('Finder 拒绝访问')
+          return null
         default:
           return null
       }
@@ -508,6 +517,36 @@ describe('starting from a line after the audio has ended', () => {
 
     await userEvent.click(screen.getByRole('button', { name: '[01:19]' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('已经有一个录音在进行。')
+  })
+})
+
+describe('exporting the meeting recording', () => {
+  const savedPath = 'D:/Users/A/Music/产品周会.wav'
+
+  it('offers to open the folder of a saved recording', async () => {
+    const calls = installHost({ exportPath: savedPath })
+    renderAt(`/meetings/${MEETING_ID}`)
+    await screen.findByText('v1 seg 1')
+
+    await userEvent.click(screen.getByRole('button', { name: '导出录音' }))
+    const notice = await screen.findByText(`录音已保存到 ${savedPath}`)
+    expect(notice.closest('[role="status"]')).toHaveTextContent('打开文件夹')
+    await userEvent.click(screen.getByTestId('meeting-export-reveal'))
+    await waitFor(() => {
+      const reveal = calls.find((call) => call.command === 'library_reveal')
+      expect(reveal?.args).toEqual({ path: savedPath })
+    })
+  })
+
+  it('reports when the saved recording folder cannot be opened', async () => {
+    const calls = installHost({ exportPath: savedPath, revealFail: true })
+    renderAt(`/meetings/${MEETING_ID}`)
+    await screen.findByText('v1 seg 1')
+
+    await userEvent.click(screen.getByRole('button', { name: '导出录音' }))
+    await userEvent.click(await screen.findByTestId('meeting-export-reveal'))
+    await waitFor(() => expect(calls.some((call) => call.command === 'library_reveal')).toBe(true))
+    expect(await screen.findByRole('alert')).toHaveTextContent('无法打开文件夹：Finder 拒绝访问')
   })
 })
 

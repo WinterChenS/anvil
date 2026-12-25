@@ -60,7 +60,7 @@ export default function ObservabilityPanel({
   onNotice,
 }: {
   sample: boolean
-  onNotice: (message: string, kind?: 'info' | 'ok' | 'error') => void
+  onNotice: (message: string, kind?: 'info' | 'ok' | 'error', path?: string) => void
 }) {
   const { t } = useI18n()
   const [tab, setTab] = useState<ObservabilityTab>('usage')
@@ -116,7 +116,7 @@ export default function ObservabilityPanel({
     setExporting(true)
     try {
       const result = await exportSessionAudit(period)
-      onNotice(t('settings.obs.exported', { count: result.rows, path: result.path }), 'ok')
+      onNotice(t('settings.obs.exported', { count: result.rows, path: result.path }), 'ok', result.path)
     } catch (cause) {
       onNotice(t('settings.obs.exportFailed', { message: describeSessionError(cause) }), 'error')
     } finally {

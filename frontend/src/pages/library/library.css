@@ -126,6 +126,33 @@
   color: var(--fg-2);
 }
 
+.lib-notice-bar.is-error {
+  border-color: color-mix(in oklab, var(--danger) 30%, var(--border));
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.lib-notice-text {
+  min-width: 0;
+}
+
+.lib-notice-action {
+  flex: none;
+  margin-left: auto;
+}
+
+.lib-notice-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.lib-btn-sm {
+  height: 26px;
+  padding: 0 var(--space-5);
+  border-radius: var(--r-xs);
+  font-size: var(--text-xs-plus);
+}
+
 .lib-stats {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

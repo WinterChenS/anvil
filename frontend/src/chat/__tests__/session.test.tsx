@@ -3200,12 +3200,18 @@ describe('chat rail browser tabs', () => {
 
 describe('chat export', () => {
   /** A host that answers `session_export`, and remembers what it was asked. */
-  function installExportHost(existing = false) {
+  function installExportHost(existing = false, options: { revealFail?: boolean } = {}) {
     const calls: string[] = []
     const seen: Record<string, unknown>[] = []
+    const reveal: Array<Record<string, unknown> | undefined> = []
     const internals = {
       invoke: async (command: string, args?: Record<string, unknown>) => {
         calls.push(command)
+        if (command === 'library_reveal') {
+          reveal.push(args)
+          if (options.revealFail) throw new Error('Finder 拒绝访问')
+          return null
+        }
         if (command === 'catalog_snapshot' || command === 'catalog_refresh') {
           return catalogSnapshot(false)
         }
@@ -3252,7 +3258,7 @@ describe('chat export', () => {
     }
     ;(window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__ =
       internals as unknown as TauriInternals
-    return { calls, seen }
+    return { calls, seen, reveal }
   }
 
   async function openExportDialog() {
@@ -3291,6 +3297,10 @@ describe('chat export', () => {
     await waitFor(() => expect(screen.getByTestId('chat-notice')).toHaveTextContent('D:/data/exports/weekly.md'))
     expect(screen.getByTestId('chat-toast')).toHaveTextContent('D:/data/exports/weekly.md')
     expect(screen.getByTestId('chat-export-done')).toHaveTextContent('D:/data/exports/weekly.md')
+    // The toast names the path and offers the folder action too, not only the dialog.
+    await userEvent.click(screen.getByTestId('chat-toast-reveal'))
+    await waitFor(() => expect(host.reveal).toHaveLength(1))
+    expect(host.reveal[0]).toEqual({ path: 'D:/data/exports/weekly.md' })
     await userEvent.click(screen.getByRole('button', { name: '完成' }))
     await waitFor(() => expect(screen.queryByRole('dialog', { name: '导出会话' })).toBeNull())
   })
@@ -3345,6 +3355,23 @@ describe('chat export', () => {
     // screen-reader notice.
     expect(screen.getByTestId('chat-export-error')).toHaveTextContent('已取消')
     confirm.mockRestore()
+  })
+
+  it('reports a failed folder reveal from the export toast', async () => {
+    const host = installExportHost(false, { revealFail: true })
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+    const dialog = await openExportDialog()
+    await userEvent.click(within(dialog).getByRole('button', { name: '导出到本机' }))
+    await userEvent.click(await screen.findByTestId('chat-toast-reveal'))
+    await waitFor(() => expect(host.reveal).toHaveLength(1))
+    expect(host.reveal[0]).toEqual({ path: 'D:/data/exports/weekly.html' })
+    await waitFor(() =>
+      expect(screen.getByTestId('chat-notice')).toHaveTextContent('无法打开文件夹：Finder 拒绝访问'),
+    )
   })
 })
 

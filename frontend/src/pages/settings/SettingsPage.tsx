@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { getHostPreferences, isTauriHost, setHostPreferences } from '../../host/tauri'
+import { revealExportedPath } from '../../host/reveal'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { useI18n } from '../../i18n/LanguageProvider'
 import type { MessageKey } from '../../i18n/catalogue'
@@ -37,7 +38,8 @@ type SectionId = 'general' | 'models' | 'runtime' | 'meeting' | 'observability' 
 /** What the page-level bar is reporting. A saved setting, a job that finished
  *  and one that failed are three different events and must not share a tone. */
 type NoticeKind = 'info' | 'ok' | 'error'
-type Notice = { text: string; kind: NoticeKind }
+type Notice = { text: string; kind: NoticeKind; path?: string }
+type Announce = (message: string, kind?: NoticeKind, path?: string) => void
 
 const SECTIONS: Array<{ id: SectionId; icon: string; labelKey: MessageKey; keywords: string }> = [
   { id: 'general', icon: 'settings', labelKey: 'settings.nav.general', keywords: '通用 工作区 外观 通知' },
@@ -74,7 +76,8 @@ export default function SettingsPage() {
   // fixtures disappear as soon as the user opens another section.
   const base = sample ? '/__sample/settings' : '/settings'
   const open = (id: SectionId) => navigate({ pathname: base, search: location.search, hash: id === 'general' ? '' : `#${id}` })
-  const announce = (message: string, kind: NoticeKind = 'info') => setNotice({ text: message, kind })
+  const announce = (message: string, kind: NoticeKind = 'info', path?: string) =>
+    setNotice({ text: message, kind, ...(path ? { path } : {}) })
 
   return (
     <section className="st-page" data-testid="settings-page" data-sample={sample ? 'true' : 'false'}>
@@ -101,7 +104,29 @@ export default function SettingsPage() {
           data-kind={notice.kind}
           role={notice.kind === 'error' ? 'alert' : 'status'}
         >
-          {notice.text}
+          <span className="st-notice-text">{notice.text}</span>
+          {notice.path ? (
+            <button
+              type="button"
+              className="st-btn st-btn-sm st-btn-ghost st-notice-action"
+              data-testid="settings-notice-reveal"
+              onClick={() => {
+                const target = notice.path
+                if (!target) return
+                void revealExportedPath(target).catch((cause: unknown) => {
+                  announce(
+                    t('common.openFolderFailed', {
+                      message: cause instanceof Error ? cause.message : String(cause),
+                    }),
+                    'error',
+                  )
+                })
+              }}
+            >
+              <Icon name="folder" size={12} />
+              {t('common.openFolder')}
+            </button>
+          ) : null}
         </div>
       ) : null}
 
@@ -167,7 +192,7 @@ function BehaviourCard({
   onNotice,
 }: {
   sample: boolean
-  onNotice: (message: string, kind?: NoticeKind) => void
+  onNotice: Announce
 }) {
   const { t } = useI18n()
   const [showTimeline, setShowTimeline] = useBoolPreference(PREF_SHOW_TIMELINE, false)
@@ -309,7 +334,7 @@ function GeneralPanel({
   sample: boolean
   language: 'zh-CN' | 'en-US'
   onLanguage: (language: 'zh-CN' | 'en-US') => void
-  onNotice: (message: string, kind?: NoticeKind) => void
+  onNotice: Announce
 }) {
   const { t } = useI18n()
   return (
@@ -350,7 +375,7 @@ function GeneralPanel({
   )
 }
 
-function NotificationsCard({ sample, onNotice }: { sample: boolean; onNotice: (message: string, kind?: NoticeKind) => void }) {
+function NotificationsCard({ sample, onNotice }: { sample: boolean; onNotice: Announce }) {
   const { t } = useI18n()
   return (
     <Card title={t('settings.notify.title')} testId="settings-notifications">
@@ -373,7 +398,7 @@ function NotificationsCard({ sample, onNotice }: { sample: boolean; onNotice: (m
   )
 }
 
-function ModelsPanel({ sample, onNotice }: { sample: boolean; onNotice: (message: string, kind?: NoticeKind) => void }) {
+function ModelsPanel({ sample, onNotice }: { sample: boolean; onNotice: Announce }) {
   const { t } = useI18n()
   const catalog = useCatalog(!sample)
   const [query, setQuery] = useState('')
@@ -477,7 +502,7 @@ function ModelsPanel({ sample, onNotice }: { sample: boolean; onNotice: (message
   )
 }
 
-function RuntimePanel({ sample, onNotice }: { sample: boolean; onNotice: (message: string, kind?: NoticeKind) => void }) {
+function RuntimePanel({ sample, onNotice }: { sample: boolean; onNotice: Announce }) {
   const { t } = useI18n()
   const catalog = useCatalog(!sample)
   const [permission, setPermission] = useState('balanced')
@@ -632,7 +657,7 @@ function RuntimePanel({ sample, onNotice }: { sample: boolean; onNotice: (messag
   )
 }
 
-function SecurityPanel({ sample, onNotice }: { sample: boolean; onNotice: (message: string, kind?: NoticeKind) => void }) {
+function SecurityPanel({ sample, onNotice }: { sample: boolean; onNotice: Announce }) {
   const { t } = useI18n()
   const [auditMask, setAuditMask] = useBoolPreference(PREF_AUDIT_MASK, true)
   const [auditPeriod, setAuditPeriod] = useState<AuditPeriod>('30')
@@ -645,7 +670,7 @@ function SecurityPanel({ sample, onNotice }: { sample: boolean; onNotice: (messa
     setExporting(true)
     try {
       const result = await exportSessionAudit(auditPeriod, auditMask)
-      onNotice(t('settings.security.exportDone', { count: result.rows, path: result.path }), 'ok')
+      onNotice(t('settings.security.exportDone', { count: result.rows, path: result.path }), 'ok', result.path)
     } catch (cause) {
       onNotice(t('settings.security.exportFailed', { message: describeSessionError(cause) }), 'error')
     } finally {

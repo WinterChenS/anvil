@@ -81,6 +81,7 @@ import {
   type UiAnswer,
   type UiRequest,
 } from '../../chat/client'
+import { revealExportedPath } from '../../host/reveal'
 import {
   BROWSER_SHOW_EVENT,
   BROWSER_TABS_EVENT,
@@ -1712,7 +1713,7 @@ export default function ChatPage() {
   // Actions that write a file need a visible answer: the screen-reader notice
   // above is deliberately invisible, so an export looked like it did nothing
   // even though the file was on disk. This toast shows for a few seconds.
-  const [toast, setToast] = useState('')
+  const [toast, setToast] = useState<{ message: string; path?: string } | null>(null)
   /** The reader is above the live tail, so the jump-back button is visible. */
   const [scrollAway, setScrollAway] = useState(false)
   // Sub-agents: the composer-row control counts them, the floating panel shows
@@ -1918,9 +1919,15 @@ export default function ChatPage() {
   }, [historyOpen])
 
   const showNotice = (message: string) => setNotice(message)
-  const showToast = useCallback((message: string) => {
-    setToast(message)
-    window.setTimeout(() => setToast((current) => (current === message ? '' : current)), 7000)
+  const showToast = useCallback((message: string, path?: string) => {
+    setToast(path ? { message, path } : { message })
+    window.setTimeout(
+      () =>
+        setToast((current) =>
+          current?.message === message && current.path === path ? null : current,
+        ),
+      7000,
+    )
   }, [])
   // The pane's controls are created once; the notice handler they call may be
   // replaced by a later render, so they read it through a ref.
@@ -2055,7 +2062,7 @@ export default function ChatPage() {
       const message = t('chat.export.saved', { path })
       // The file is written under the app's data dir — without a visible path
       // the reader cannot find it and the action looks like it did nothing.
-      showToast(message)
+      showToast(message, path)
       return { ok: true, message, path, fileName, bytes }
     }
     try {
@@ -3389,7 +3396,28 @@ export default function ChatPage() {
       {toast ? (
         <div className="chat-toast" data-testid="chat-toast" role="status">
           <Icon name="check" size={14} />
-          <span>{toast}</span>
+          <span>{toast.message}</span>
+          {toast.path ? (
+            <button
+              type="button"
+              className="chat-btn chat-btn-sm chat-toast-reveal"
+              data-testid="chat-toast-reveal"
+              onClick={() => {
+                const target = toast.path
+                if (!target) return
+                void revealExportedPath(target).catch((cause: unknown) => {
+                  showNotice(
+                    t('common.openFolderFailed', {
+                      message: cause instanceof Error ? cause.message : String(cause),
+                    }),
+                  )
+                })
+              }}
+            >
+              <Icon name="folder" size={12} />
+              {t('common.openFolder')}
+            </button>
+          ) : null}
         </div>
       ) : null}
 

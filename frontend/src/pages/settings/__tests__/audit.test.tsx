@@ -75,8 +75,11 @@ afterEach(() => {
 
 function installHost(
   overrides: Partial<AuditReport> = {},
-  audit?: (args?: Record<string, unknown>) => Promise<AuditReport>,
+  auditOrReveal?: ((args?: Record<string, unknown>) => Promise<AuditReport>) | string,
+  revealFailureArg = '',
 ) {
+  const audit = typeof auditOrReveal === 'function' ? auditOrReveal : undefined
+  const revealFailure = typeof auditOrReveal === 'string' ? auditOrReveal : revealFailureArg
   const calls: Array<{ command: string; args?: Record<string, unknown> }> = []
   const value = { ...report, ...overrides }
   const internals = {
@@ -84,6 +87,10 @@ function installHost(
       calls.push({ command, args })
       if (command === 'session_audit') return audit ? audit(args) : value
       if (command === 'session_audit_export') return { path: 'D:/anvil/exports/audit.csv', rows: 1 }
+      if (command === 'library_reveal') {
+        if (revealFailure) throw new Error(revealFailure)
+        return null
+      }
       if (command === 'catalog_snapshot' || command === 'catalog_sync_inventory') {
         return { runtimes: [], models: [], skills: [], tools: [], mcp: [], syncs: [], adapterFailures: [], scannedAt: '2026-11-21T00:00:00Z' }
       }
@@ -338,6 +345,33 @@ describe('the observability view reads the real ledger', () => {
       expect(calls.some((call) => call.command === 'session_audit_export')).toBe(true),
     )
     expect(await screen.findByTestId('settings-notice')).toHaveTextContent('audit.csv')
+    await user.click(await screen.findByTestId('settings-notice-reveal'))
+    await waitFor(() => {
+      const reveal = calls.find((call) => call.command === 'library_reveal')
+      expect(reveal?.args).toEqual({ path: 'D:/anvil/exports/audit.csv' })
+    })
+  })
+
+  it('reports when the exported CSV folder cannot be opened', async () => {
+    const calls = installHost({}, 'Finder 拒绝访问')
+    const user = userEvent.setup()
+    renderAt('/settings#observability')
+    await screen.findByTestId('settings-audit-totals')
+    await user.click(screen.getByTestId('settings-audit-export'))
+    await user.click(await screen.findByTestId('settings-notice-reveal'))
+    await waitFor(() => expect(calls.some((call) => call.command === 'library_reveal')).toBe(true))
+    const failed = await screen.findByTestId('settings-notice')
+    expect(failed).toHaveAttribute('data-kind', 'error')
+    expect(failed).toHaveAttribute('role', 'alert')
+    expect(failed).toHaveTextContent('无法打开文件夹：Finder 拒绝访问')
+  })
+
+  it('does not offer the folder action in sample mode', async () => {
+    const user = userEvent.setup()
+    renderAt('/?sample=settings#observability')
+    await user.click(screen.getByTestId('settings-audit-export'))
+    expect(screen.getByTestId('settings-notice')).toHaveTextContent('样例模式：CSV 导出未接入')
+    expect(screen.queryByTestId('settings-notice-reveal')).toBeNull()
   })
 })
 
@@ -358,6 +392,19 @@ describe('the security audit export is real', () => {
       expect(call?.args).toEqual({ period: 'month', mask: true })
     })
     expect(await screen.findByTestId('settings-notice')).toHaveTextContent('已导出 1 条审计记录')
+    await user.click(await screen.findByTestId('settings-notice-reveal'))
+    await waitFor(() => {
+      const reveal = calls.find((entry) => entry.command === 'library_reveal')
+      expect(reveal?.args).toEqual({ path: 'D:/anvil/exports/audit.csv' })
+    })
+  })
+
+  it('does not offer the folder action on the sample security audit export', async () => {
+    const user = userEvent.setup()
+    renderAt('/?sample=settings#security')
+    await user.click(screen.getByTestId('settings-audit-generate'))
+    expect(screen.getByTestId('settings-notice')).toHaveTextContent('样例模式：审计日志导出未接入')
+    expect(screen.queryByTestId('settings-notice-reveal')).toBeNull()
   })
 
   it('persists the masking preference across a remount', async () => {

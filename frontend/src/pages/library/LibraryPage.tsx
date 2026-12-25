@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useI18n } from '../../i18n/LanguageProvider'
+import { revealExportedPath } from '../../host/reveal'
 import type { MessageKey } from '../../i18n/catalogue'
 import Icon from '../../shell/Icon'
 import { AssetDetailDialog, ExportAssetsDialog, ImportAssetDialog } from './LibraryDialogs'
@@ -109,7 +110,7 @@ export default function LibraryPage() {
   const [tab, setTab] = useState<'all' | AssetType>('all')
   // The sample keeps the prototype's two preselected rows; live starts empty.
   const [selected, setSelected] = useState<string[]>(() => (sample ? ['migration-plan', 'compat-matrix'] : []))
-  const [notice, setNotice] = useState('')
+  const [notice, setNotice] = useState<{ text: string; path?: string; error?: boolean } | null>(null)
   const [failure, setFailure] = useState('')
   const [detail, setDetail] = useState<AssetView | null>(null)
   const [importOpen, setImportOpen] = useState(false)
@@ -261,7 +262,8 @@ export default function LibraryPage() {
   })
   const selectedAssets = assets.filter((asset) => selected.includes(asset.id))
 
-  const announce = (message: string) => setNotice(message)
+  const announce = (message: string, path?: string, error = false) =>
+    setNotice({ text: message, ...(path ? { path } : {}), ...(error ? { error: true } : {}) })
   const open = (setter: (value: boolean) => void, element: HTMLElement) => {
     trigger.current = element
     setter(true)
@@ -299,7 +301,7 @@ export default function LibraryPage() {
     setBusy(true)
     try {
       const directory = await exportLibrary(paths)
-      announce(t('library.notice.exported', { path: directory }))
+      announce(t('library.notice.exported', { path: directory }), directory)
     } catch (error) {
       announce(t('library.notice.failed', { message: error instanceof Error ? error.message : String(error) }))
     } finally {
@@ -350,7 +352,38 @@ export default function LibraryPage() {
         </div>
       ) : null}
       {failure ? <div className="lib-notice-bar" data-testid="library-error" role="alert">{failure}</div> : null}
-      {notice ? <div className="lib-notice-bar" data-testid="library-notice" role="status">{notice}</div> : null}
+      {notice ? (
+        <div
+          className={`lib-notice-bar${notice.error ? ' is-error' : ''}`}
+          data-testid="library-notice"
+          role={notice.error ? 'alert' : 'status'}
+        >
+          <span className="lib-notice-text">{notice.text}</span>
+          {notice.path ? (
+            <button
+              type="button"
+              className="lib-btn lib-btn-sm lib-notice-action"
+              data-testid="library-notice-reveal"
+              onClick={() => {
+                const target = notice.path
+                if (!target) return
+                void revealExportedPath(target).catch((cause: unknown) => {
+                  announce(
+                    t('common.openFolderFailed', {
+                      message: cause instanceof Error ? cause.message : String(cause),
+                    }),
+                    undefined,
+                    true,
+                  )
+                })
+              }}
+            >
+              <Icon name="folder" size={12} />
+              {t('common.openFolder')}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       <section className="lib-stats" data-testid="library-stats" aria-label={t('library.title')}>
         {stats.map((stat) => (

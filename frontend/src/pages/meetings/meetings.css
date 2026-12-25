@@ -279,6 +279,20 @@
   color: var(--muted);
 }
 
+.mtg-export-notice {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.mtg-export-reveal {
+  height: 26px;
+  padding: 0 var(--space-5);
+  border-radius: var(--r-xs);
+  font-size: var(--text-xs-plus);
+}
+
 .mtg-model {
   display: flex;
   align-items: center;

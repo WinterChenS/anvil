@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { useI18n } from '../../i18n/LanguageProvider'
+import { revealExportedPath } from '../../host/reveal'
 import type { MessageKey } from '../../i18n/catalogue'
 import Icon from '../../shell/Icon'
 import {
@@ -91,7 +92,7 @@ export default function MeetingDetailPage() {
   const [handoffBusy, setHandoffBusy] = useState(false)
   const [askStop, setAskStop] = useState(false)
   const [exportBusy, setExportBusy] = useState(false)
-  const [notice, setNotice] = useState<string | null>(null)
+  const [notice, setNotice] = useState<{ text: string; path?: string; error?: boolean } | null>(null)
   const [artifacts, setArtifacts] = useState<Artifact[]>([])
   // The notes being previewed: its text is read once and rendered in a sandboxed
   // frame, so the page never navigates away from the meeting.
@@ -400,7 +401,7 @@ export default function MeetingDetailPage() {
     setExportBusy(true)
     try {
       const saved = await exportAudio(meetingId)
-      if (saved) setNotice(t('meetings.exportedTo', { path: saved }))
+      if (saved) setNotice({ text: t('meetings.exportedTo', { path: saved }), path: saved })
     } catch (error) {
       setFailure(errorCode(error))
     } finally {
@@ -596,8 +597,33 @@ export default function MeetingDetailPage() {
       />
 
       {notice && (
-        <p className="mtg-hint" role="status">
-          {notice}
+        <p
+          className={notice.error ? 'mtg-note mtg-note-error mtg-export-notice' : 'mtg-hint mtg-export-notice'}
+          role={notice.error ? 'alert' : 'status'}
+        >
+          <span>{notice.text}</span>
+          {notice.path ? (
+            <button
+              type="button"
+              className="mtg-btn mtg-btn-quiet mtg-export-reveal"
+              data-testid="meeting-export-reveal"
+              onClick={() => {
+                const target = notice.path
+                if (!target) return
+                void revealExportedPath(target).catch((cause: unknown) => {
+                  setNotice({
+                    text: t('common.openFolderFailed', {
+                      message: cause instanceof Error ? cause.message : String(cause),
+                    }),
+                    error: true,
+                  })
+                })
+              }}
+            >
+              <Icon name="folder" size={12} />
+              {t('common.openFolder')}
+            </button>
+          ) : null}
         </p>
       )}
       {live && gaps > 0 && (

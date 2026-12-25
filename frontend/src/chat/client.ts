@@ -5,6 +5,7 @@
 // honest "not connected" state instead of inventing messages.
 
 import { invokeHost, isTauriHost } from '../host/tauri'
+import { revealExportedPath } from '../host/reveal'
 import type { BrowserTabsState, WorkerInfo } from '../host/tauri'
 
 export type { BrowserTabInfo, BrowserTabsState, WorkerInfo } from '../host/tauri'
@@ -487,7 +488,7 @@ export function exportConversation(
  * find; the reveal is how the success message stops being just a path.
  */
 export function revealExportedFile(path: string): Promise<void> {
-  return hostCall<void>('library_reveal', { path })
+  return revealExportedPath(path)
 }
 
 /** The right rail's four panes, derived from the session's own ledger. */

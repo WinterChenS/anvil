@@ -5,6 +5,7 @@ import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { AppRoutes } from '../../../App'
+import type { TauriInternals } from '../../../host/tauri'
 
 function renderAt(url: string) {
   return render(
@@ -20,7 +21,53 @@ beforeEach(() => {
   document.title = ''
 })
 
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  delete (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__
+})
+
+const LIVE_EXPORT_DIR = 'D:/anvil/exports/library-2026-12-13-100000'
+
+function installLibraryHost(options: { revealFail?: boolean } = {}) {
+  const calls: Array<{ command: string; args?: Record<string, unknown> }> = []
+  const view = {
+    assets: [
+      {
+        id: 'lib-1',
+        name: 'report.md',
+        path: 'D:/proj/out/report.md',
+        relative: 'out/report.md',
+        ext: 'md',
+        kind: 'doc',
+        bytes: 2048,
+        session: '季度审计',
+        sessionId: 'sess-1',
+        at: '2026-11-20T10:05:00Z',
+        source: 'session',
+      },
+    ],
+    stats: { assets: 1, bytes: 2048, weekAdded: 1, sessions: 1, imported: 0, byKind: { doc: 1 } },
+    root: 'D:/anvil/library',
+  }
+  const internals = {
+    invoke: async (command: string, args?: Record<string, unknown>) => {
+      calls.push({ command, args })
+      if (command === 'library_overview') return view
+      if (command === 'library_preview') return '# 报告'
+      if (command === 'library_export') return LIVE_EXPORT_DIR
+      if (command === 'library_reveal') {
+        if (options.revealFail) throw new Error('Finder 拒绝访问')
+        return null
+      }
+      if (command === 'session_list') return { sessions: [], total: 0 }
+      if (command === 'session_projects') return []
+      return null
+    },
+  }
+  ;(window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__ =
+    internals as unknown as TauriInternals
+  return calls
+}
 
 describe('library normal entry', () => {
   it('renders zero statistics, no assets and disabled actions', () => {
@@ -129,6 +176,7 @@ describe('library sample entry', () => {
     expect(within(dialog).queryByText('v1-to-v2-migration-plan.md')).toBeNull()
     await user.click(within(dialog).getByRole('button', { name: '导出' }))
     expect(screen.getByTestId('library-notice')).toHaveTextContent('样例模式：导出未接入')
+    expect(screen.queryByTestId('library-notice-reveal')).toBeNull()
     await waitFor(() => expect(document.activeElement).toBe(trigger))
   })
 
@@ -152,6 +200,59 @@ describe('library sample entry', () => {
     await user.click(screen.getByRole('button', { name: 'Open v1-to-v2-migration-plan.md' }))
     expect(screen.getByRole('dialog', { name: 'v1-to-v2-migration-plan.md' })).toHaveTextContent('Source chat')
     expect(screen.getByRole('button', { name: 'Download' })).toBeInTheDocument()
+  })
+})
+
+describe('library live export', () => {
+  it('offers to open the exported folder after a real export', async () => {
+    const calls = installLibraryHost()
+    const user = userEvent.setup()
+    renderAt('/library')
+    await waitFor(() => expect(screen.getAllByTestId('library-card')).toHaveLength(1))
+    await user.click(screen.getByLabelText('选择 report.md'))
+    await user.click(screen.getByTestId('library-export'))
+    const dialog = screen.getByRole('dialog', { name: '导出所选产出物' })
+    await user.click(within(dialog).getByRole('button', { name: '导出' }))
+    const notice = await screen.findByTestId('library-notice')
+    expect(notice).toHaveTextContent(LIVE_EXPORT_DIR)
+    await user.click(screen.getByTestId('library-notice-reveal'))
+    await waitFor(() => {
+      const reveal = calls.find((call) => call.command === 'library_reveal')
+      expect(reveal?.args).toEqual({ path: LIVE_EXPORT_DIR })
+    })
+  })
+
+  it('covers the detail dialog export through the same notice', async () => {
+    const calls = installLibraryHost()
+    const user = userEvent.setup()
+    renderAt('/library')
+    await waitFor(() => expect(screen.getAllByTestId('library-card')).toHaveLength(1))
+    await user.click(screen.getByRole('button', { name: '打开 report.md' }))
+    const dialog = await screen.findByRole('dialog', { name: 'report.md' })
+    await user.click(within(dialog).getByRole('button', { name: '导出这个文件' }))
+    expect(await screen.findByTestId('library-notice')).toHaveTextContent(LIVE_EXPORT_DIR)
+    await user.click(screen.getByTestId('library-notice-reveal'))
+    await waitFor(() => {
+      const reveal = calls.find((call) => call.command === 'library_reveal')
+      expect(reveal?.args).toEqual({ path: LIVE_EXPORT_DIR })
+    })
+  })
+
+  it('reports when the exported folder cannot be opened', async () => {
+    const calls = installLibraryHost({ revealFail: true })
+    const user = userEvent.setup()
+    renderAt('/library')
+    await waitFor(() => expect(screen.getAllByTestId('library-card')).toHaveLength(1))
+    await user.click(screen.getByLabelText('选择 report.md'))
+    await user.click(screen.getByTestId('library-export'))
+    const dialog = screen.getByRole('dialog', { name: '导出所选产出物' })
+    await user.click(within(dialog).getByRole('button', { name: '导出' }))
+    await user.click(await screen.findByTestId('library-notice-reveal'))
+    await waitFor(() => expect(calls.some((call) => call.command === 'library_reveal')).toBe(true))
+    const notice = await screen.findByTestId('library-notice')
+    expect(notice).toHaveAttribute('role', 'alert')
+    expect(notice).toHaveTextContent('无法打开文件夹：Finder 拒绝访问')
+    expect(screen.queryByTestId('library-notice-reveal')).toBeNull()
   })
 })
 
