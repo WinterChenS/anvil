@@ -236,6 +236,21 @@ pub fn hide(app: &AppHandle) {
     }
 }
 
+/// Destroy the floating window when the host is really exiting.
+///
+/// Hiding is right while a meeting records, but a hidden second Tauri window
+/// still counts as a live window and can keep the event loop from quitting after
+/// the main window closes.
+pub fn destroy(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(WINDOW)
+        && let Err(error) = window.destroy()
+    {
+        crate::log::error(format!(
+            "meetings: the floating window could not be destroyed: {error}"
+        ));
+    }
+}
+
 /// Give the card a shape, animated from the one it has.
 pub fn set_collapsed(app: &AppHandle, collapsed: bool) -> tauri::Result<()> {
     // Called from the page, which runs on the UI thread already; kept here so a

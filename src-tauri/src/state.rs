@@ -211,6 +211,7 @@ impl HostState {
                 }
             }
         }
+        let previous_language = self.config.preferences.snapshot().language;
         if let Some(language) = language
             && let Err(error) = self
                 .config
@@ -246,7 +247,11 @@ impl HostState {
         }
         self.sync_background();
         let language = self.config.preferences.snapshot().language;
-        if let Ok(guard) = self.window.lock()
+        // Only touch the tray menu when the language really changed: the tray
+        // stays live while a menu is open, and rebuilding it on every theme or
+        // window-option write could drop the user's next click.
+        if language != previous_language
+            && let Ok(guard) = self.window.lock()
             && let Some(window) = guard.as_ref()
         {
             crate::tray::refresh_language(window.app_handle(), &language);

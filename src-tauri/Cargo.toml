@@ -78,6 +78,8 @@ tauri-plugin-updater = "2.14.1"
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Registry",
+    # Tray restore: AttachThreadInput / GetCurrentThreadId for foreground focus.
+    "Win32_System_Threading",
     # The folder picker: `SHBrowseForFolderW` and the COM allocator it returns.
     "Win32_System_Com",
     "Win32_UI_Shell",

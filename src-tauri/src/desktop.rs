@@ -18,6 +18,54 @@ use crate::session::SessionState;
 use crate::state::{HostState, create_main_window, start_system_theme_poller};
 use crate::system_theme;
 
+/// What a main-window close request should do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CloseAction {
+    /// A recording is running: keep the window and ask the page what to do.
+    AskExit { recording_id: String, state: String },
+    /// Keep the host resident by hiding the window.
+    HideToBackground,
+    /// Really close the window and exit the host.
+    Close,
+}
+
+/// Pure close policy: a live recording always wins, then the user's preference.
+fn close_action(recording: Option<(String, String)>, close_to_background: bool) -> CloseAction {
+    if let Some((recording_id, state)) = recording {
+        CloseAction::AskExit {
+            recording_id,
+            state,
+        }
+    } else if close_to_background {
+        CloseAction::HideToBackground
+    } else {
+        CloseAction::Close
+    }
+}
+
+/// One delayed retry for a hide that did not confirm, on a worker so the event
+/// loop never waits on the window call.
+fn retry_hide_in_background(handle: &tauri::AppHandle) {
+    let worker = handle.clone();
+    let spawned = std::thread::Builder::new()
+        .name("anvil-hide-retry".to_string())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            if !crate::tray::hide_main_window(&worker) {
+                worker
+                    .state::<HostState>()
+                    .config
+                    .log
+                    .error("window-options: close -> hide to background retry failed");
+            }
+        });
+    if let Err(error) = spawned {
+        handle.state::<HostState>().config.log.error(&format!(
+            "window-options: hide retry thread failed: {error}"
+        ));
+    }
+}
+
 /// Runs the desktop host. Returns an error when preflight fails.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = HostConfig::from_env()?;
@@ -405,21 +453,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     // would otherwise end a capture the user is relying on with
                     // nothing but a truncated file to show for it.
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        if let Some((recording_id, state)) = handle
-                            .state::<crate::meetings::service::MeetingService>()
-                            .active_recording()
-                        {
-                            api.prevent_close();
-                            let _ = handle.emit_to(
-                                "main",
-                                crate::meetings::service::EXIT_EVENT,
-                                serde_json::json!({
-                                    "recordingId": recording_id,
-                                    "state": state,
-                                }),
-                            );
-                            return;
-                        }
+                        // Check the lock-free flag first. Only a recording that
+                        // really exists takes the service lock; an idle close
+                        // must never wait behind a meeting operation and look
+                        // like an unresponsive close button.
+                        let recording = {
+                            let service = handle.state::<crate::meetings::service::MeetingService>();
+                            if service.recording_active() {
+                                service.active_recording()
+                            } else {
+                                None
+                            }
+                        };
                         // Closing the window can keep the host resident: the
                         // schedules, workers and any background browser bridge
                         // stay alive while the tray / Dock icon is the way back.
@@ -429,20 +474,74 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             .preferences
                             .snapshot()
                             .close_to_background;
-                        if background {
-                            api.prevent_close();
-                            crate::tray::hide_main_window(&handle);
-                            handle
-                                .state::<HostState>()
-                                .config
-                                .log
-                                .info("window-options: window hidden to background");
-                            return;
+                        match close_action(recording, background) {
+                            CloseAction::AskExit {
+                                recording_id,
+                                state,
+                            } => {
+                                api.prevent_close();
+                                // Bring the page back before emitting: a minimised
+                                // or hidden WebView2 can drop the exit prompt.
+                                crate::tray::show_main_window(&handle);
+                                if let Err(error) = handle.emit_to(
+                                    "main",
+                                    crate::meetings::service::EXIT_EVENT,
+                                    serde_json::json!({
+                                        "recordingId": recording_id,
+                                        "state": state,
+                                    }),
+                                ) {
+                                    handle
+                                        .state::<HostState>()
+                                        .config
+                                        .log
+                                        .error(&format!(
+                                            "window-options: close -> exit prompt failed: {error}"
+                                        ));
+                                }
+                                handle
+                                    .state::<HostState>()
+                                    .config
+                                    .log
+                                    .info("window-options: close -> recording exit requested");
+                            }
+                            CloseAction::HideToBackground => {
+                                api.prevent_close();
+                                let hidden = crate::tray::hide_main_window(&handle);
+                                handle
+                                    .state::<HostState>()
+                                    .config
+                                    .log
+                                    .info("window-options: close -> hidden to background");
+                                if !hidden {
+                                    handle
+                                        .state::<HostState>()
+                                        .config
+                                        .log
+                                        .error("window-options: close -> hide to background did not confirm; retrying once");
+                                    retry_hide_in_background(&handle);
+                                }
+                            }
+                            CloseAction::Close => {
+                                // A hidden meeting-overlay is a second Tauri
+                                // window: left alive it keeps the event loop
+                                // from exiting after the main window closes.
+                                crate::meetings::overlay::destroy(&handle);
+                                handle.state::<crate::pi_auth::PiLoginState>().cancel_all();
+                                handle
+                                    .state::<HostState>()
+                                    .config
+                                    .log
+                                    .info("window-options: close -> exiting");
+                            }
                         }
-                        handle.state::<crate::pi_auth::PiLoginState>().cancel_all();
                         return;
                     }
                     if matches!(event, tauri::WindowEvent::Destroyed) {
+                        // Fallback for closes that never passed CloseRequested
+                        // (OS shutdown or an explicit destroy): no hidden
+                        // floating window may keep the host alive.
+                        crate::meetings::overlay::destroy(&handle);
                         handle.state::<crate::pi_auth::PiLoginState>().cancel_all();
                     }
                 });
@@ -854,6 +953,27 @@ mod tests {
             )
         );
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn close_action_prefers_a_recording_then_the_preference() {
+        let recording = ("meeting-1".to_string(), "recording".to_string());
+        assert_eq!(
+            close_action(Some(recording.clone()), true),
+            CloseAction::AskExit {
+                recording_id: "meeting-1".to_string(),
+                state: "recording".to_string(),
+            }
+        );
+        assert_eq!(
+            close_action(Some(recording), false),
+            CloseAction::AskExit {
+                recording_id: "meeting-1".to_string(),
+                state: "recording".to_string(),
+            }
+        );
+        assert_eq!(close_action(None, true), CloseAction::HideToBackground);
+        assert_eq!(close_action(None, false), CloseAction::Close);
     }
 
     #[test]

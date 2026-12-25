@@ -97,9 +97,19 @@ pub fn overview(session_id: Option<&str>) -> Vec<WorkerOverview> {
 }
 
 /// Snapshot for the composer's running-worker chip.
+///
+/// The page polls this while a worker runs; keep the supervisor lock off the
+/// main event loop.
 #[tauri::command]
-pub fn worker_overview(session_id: Option<String>) -> Vec<WorkerOverview> {
-    overview(session_id.as_deref())
+pub async fn worker_overview(session_id: Option<String>) -> Vec<WorkerOverview> {
+    tauri::async_runtime::spawn_blocking(move || overview(session_id.as_deref()))
+        .await
+        .unwrap_or_else(|error| {
+            crate::log::error(format!(
+                "workers: overview task ended unexpectedly: {error}"
+            ));
+            Vec::new()
+        })
 }
 
 /// A worker child this process owns.

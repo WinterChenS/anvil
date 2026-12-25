@@ -5242,8 +5242,33 @@ pub async fn browser_open_path(
 
 /// Snapshot of the tab strip.
 #[tauri::command]
-pub fn browser_tabs(state: tauri::State<'_, BrowserHandle>) -> Value {
-    state.get().tabs_payload()
+pub async fn browser_tabs(app: AppHandle) -> Value {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.try_state::<BrowserHandle>()
+            .map(|state| state.get().tabs_payload())
+            .unwrap_or_else(|| {
+                json!({
+                    "tabs": [],
+                    "activeId": null,
+                    "active": null,
+                    "open": false,
+                    "port": 0
+                })
+            })
+    })
+    .await
+    .unwrap_or_else(|error| {
+        crate::log::error(format!(
+            "browser: tab snapshot task ended unexpectedly: {error}"
+        ));
+        json!({
+            "tabs": [],
+            "activeId": null,
+            "active": null,
+            "open": false,
+            "port": 0
+        })
+    })
 }
 
 /// Open a new active tab on `url` (or about:blank).
@@ -5349,13 +5374,35 @@ pub async fn browser_close(state: tauri::State<'_, BrowserHandle>) -> Result<(),
 
 /// Whether the pane currently holds a page, and the bridge port it answers on.
 #[tauri::command]
-pub fn browser_status(state: tauri::State<'_, BrowserHandle>) -> serde_json::Value {
-    let browser = state.get();
-    serde_json::json!({
-        "open": browser.is_open(),
-        "port": browser.port(),
-        "activeId": browser.active_tab_id(),
-        "tabs": browser.tabs_payload()["tabs"],
+pub async fn browser_status(app: AppHandle) -> serde_json::Value {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(state) = app.try_state::<BrowserHandle>() else {
+            return json!({
+                "open": false,
+                "port": 0,
+                "activeId": null,
+                "tabs": []
+            });
+        };
+        let browser = state.get();
+        json!({
+            "open": browser.is_open(),
+            "port": browser.port(),
+            "activeId": browser.active_tab_id(),
+            "tabs": browser.tabs_payload()["tabs"],
+        })
+    })
+    .await
+    .unwrap_or_else(|error| {
+        crate::log::error(format!(
+            "browser: status task ended unexpectedly: {error}"
+        ));
+        json!({
+            "open": false,
+            "port": 0,
+            "activeId": null,
+            "tabs": []
+        })
     })
 }
 

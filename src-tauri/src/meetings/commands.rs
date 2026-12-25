@@ -106,8 +106,19 @@ pub fn meeting_detail(
 }
 
 #[tauri::command]
-pub fn meeting_recording_snapshot(service: State<'_, MeetingService>) -> Snapshot {
-    service.snapshot()
+pub async fn meeting_recording_snapshot(app: tauri::AppHandle) -> Snapshot {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.try_state::<MeetingService>()
+            .map(|service| service.snapshot())
+            .unwrap_or_else(super::service::idle_snapshot)
+    })
+    .await
+    .unwrap_or_else(|error| {
+        crate::log::error(format!(
+            "meetings: recording snapshot task ended unexpectedly: {error}"
+        ));
+        super::service::idle_snapshot()
+    })
 }
 
 #[tauri::command]
@@ -526,9 +537,24 @@ pub fn meeting_set_summary_requested(
 }
 
 /// The microphone and system meters, for the ring around the record button.
+///
+/// Async on purpose: the page polls this at animation rate, and taking the
+/// service lock on the main event loop would stall window and tray input while
+/// another meeting operation runs.
 #[tauri::command]
-pub fn meeting_levels(service: State<'_, MeetingService>) -> super::service::Levels {
-    service.levels()
+pub async fn meeting_levels(app: tauri::AppHandle) -> super::service::Levels {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.try_state::<MeetingService>()
+            .map(|service| service.levels())
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_else(|error| {
+        crate::log::error(format!(
+            "meetings: recording levels task ended unexpectedly: {error}"
+        ));
+        super::service::Levels::default()
+    })
 }
 
 /// Whether the rolling preview runs while recording.
@@ -547,26 +573,47 @@ pub fn meeting_set_live_preview(
 
 /// The rolling transcript of the recording in progress.
 #[tauri::command]
-pub fn meeting_live_transcript(
-    service: State<'_, MeetingService>,
-) -> super::live::LiveView {
-    service.live_transcript()
+pub async fn meeting_live_transcript(app: tauri::AppHandle) -> super::live::LiveView {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.try_state::<MeetingService>()
+            .map(|service| service.live_transcript())
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_else(|error| {
+        crate::log::error(format!(
+            "meetings: live transcript task ended unexpectedly: {error}"
+        ));
+        super::live::LiveView::default()
+    })
 }
 
 /// The floating recorder's state: pinned, and what it would be controlling.
 #[tauri::command]
-pub fn meeting_overlay(
-    app: tauri::AppHandle,
-    service: State<'_, MeetingService>,
-) -> Result<OverlayView, WireError> {
-    let mut view = service.overlay().map_err(WireError::from)?;
-    // The shape belongs to the window, not to the recorder, so it is read here
-    // where the window state is reachable.
-    view.collapsed = app
-        .try_state::<super::overlay::OverlayState>()
-        .map(|state| state.collapsed())
-        .unwrap_or(false);
-    Ok(view)
+pub async fn meeting_overlay(app: tauri::AppHandle) -> Result<OverlayView, WireError> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<OverlayView, WireError> {
+        let service = app.try_state::<MeetingService>().ok_or_else(|| {
+            WireError::new(model::codes::INTERNAL, "the meeting service is unavailable")
+        })?;
+        let mut view = service.overlay().map_err(WireError::from)?;
+        // The shape belongs to the window, not to the recorder, so it is read
+        // here where the window state is reachable.
+        view.collapsed = app
+            .try_state::<super::overlay::OverlayState>()
+            .map(|state| state.collapsed())
+            .unwrap_or(false);
+        Ok(view)
+    })
+    .await
+    .map_err(|error| {
+        crate::log::error(format!(
+            "meetings: overlay state task ended unexpectedly: {error}"
+        ));
+        WireError::new(
+            model::codes::INTERNAL,
+            format!("overlay state task failed: {error}"),
+        )
+    })?
 }
 
 /// Pin the floating recorder so it stays up while the app is in front.

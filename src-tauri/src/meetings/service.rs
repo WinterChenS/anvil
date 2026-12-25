@@ -84,6 +84,26 @@ pub struct Levels {
     pub revision: u64,
 }
 
+impl Default for Levels {
+    fn default() -> Self {
+        Self {
+            state: IDLE.to_string(),
+            mic_level: 0.0,
+            system_level: 0.0,
+            revision: 0,
+        }
+    }
+}
+
+/// The snapshot shown when no recording is in flight.
+#[must_use]
+pub fn idle_snapshot() -> Snapshot {
+    Snapshot {
+        state: IDLE.to_string(),
+        ..Snapshot::default()
+    }
+}
+
 /// Which characters of `original` are missing from `kept`: the first change to
 /// the last, so deleting from the middle of a line gives one span, not two.
 fn removed_span(original: &[char], kept: &[char]) -> (usize, usize) {
@@ -240,6 +260,13 @@ pub struct MeetingService {
     /// The Whisper weights that came with the app, when this build shipped any.
     bundled_model: Option<PathBuf>,
     inner: Mutex<Inner>,
+    /// True while `inner.recorder` holds a live recording.
+    ///
+    /// The close handler and the floating-window poller ask every few hundred
+    /// milliseconds. Taking `inner` just to learn that no recording runs used
+    /// to make those polls wait behind a database or transcription operation,
+    /// and a window close could stall on the same lock.
+    recording_active: AtomicBool,
     download: Arc<Mutex<DownloadState>>,
     active_job: Mutex<Option<ActiveJob>>,
     import: Mutex<ImportState>,
@@ -272,6 +299,7 @@ impl MeetingService {
                 broken: None,
                 app: None,
             }),
+            recording_active: AtomicBool::new(false),
             download: Arc::new(Mutex::new(DownloadState {
                 running: false,
                 model_id: None,
@@ -566,11 +594,22 @@ impl MeetingService {
             .unwrap_or_default()
     }
 
+    /// Whether a recording is in flight, without taking the service lock.
+    #[must_use]
+    pub fn recording_active(&self) -> bool {
+        self.recording_active.load(Ordering::Acquire)
+    }
+
     /// The recording in flight, if any: its id and state.
     ///
     /// The exit path asks this before closing a window or handing the app to an
     /// installer. Both would otherwise discard a capture the user is relying on.
+    /// When the lock-free flag says nothing is recording this never touches
+    /// `inner`, so an idle close cannot wait on an unrelated operation.
     pub fn active_recording(&self) -> Option<(String, String)> {
+        if !self.recording_active() {
+            return None;
+        }
         let inner = self.inner.lock().ok()?;
         let recorder = inner.recorder.as_ref()?;
         Some((recorder.meeting_id().to_string(), recorder.snapshot().state))
@@ -592,18 +631,15 @@ impl MeetingService {
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        if !self.recording_active() {
+            return idle_snapshot();
+        }
         let Ok(inner) = self.inner.lock() else {
-            return Snapshot {
-                state: IDLE.to_string(),
-                ..Snapshot::default()
-            };
+            return idle_snapshot();
         };
         match &inner.recorder {
             Some(recorder) => recorder.snapshot(),
-            None => Snapshot {
-                state: IDLE.to_string(),
-                ..Snapshot::default()
-            },
+            None => idle_snapshot(),
         }
     }
 
@@ -1348,6 +1384,7 @@ impl MeetingService {
             Ok(recorder) => {
                 let snapshot = recorder.snapshot();
                 inner.recorder = Some(recorder);
+                self.recording_active.store(true, Ordering::Release);
                 // The floating window shows the meeting as it happens, not only
                 // once it is sealed. Started here so it can never outlive the
                 // recorder it reads.
@@ -1449,15 +1486,18 @@ impl MeetingService {
         let mut recorder = match inner.recorder.take() {
             Some(recorder) => recorder,
             None => {
+                self.recording_active.store(false, Ordering::Release);
                 return Err(Error::conflict(
                     codes::STALE_RECORDING,
                     "there is no recording to stop",
                 ));
             }
         };
+        self.recording_active.store(false, Ordering::Release);
         if recorder.meeting_id() != recording_id {
             // Put it back: a stale control must not end the live recording.
             inner.recorder = Some(recorder);
+            self.recording_active.store(true, Ordering::Release);
             return Err(Error::conflict(
                 codes::STALE_RECORDING,
                 "that recording already ended",
@@ -2023,10 +2063,33 @@ mod tests {
         // service must answer "nothing", or the app could never be closed.
         let root = temp_root("exit-idle");
         let service = MeetingService::new(root.clone());
+        assert!(!service.recording_active());
         assert!(service.active_recording().is_none());
         // Asking for the guard must not open the database either: the exit path
         // runs before any meeting command has been issued.
         assert!(!root.join("meetings").exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_recording_flag_is_lock_free_and_survives_a_stop_race() {
+        let root = temp_root("recording-flag");
+        let service = MeetingService::new(root.clone());
+        assert!(!service.recording_active());
+        // Hold `inner` on this same thread: an idle check that tried to take
+        // the lock would deadlock here instead of answering "nothing".
+        let guard = service.inner.lock().expect("service lock");
+        assert!(service.active_recording().is_none());
+        drop(guard);
+        // A flag that is still true while the recorder is already gone (the
+        // stop race) must answer None rather than keeping the close blocked.
+        service.recording_active.store(true, Ordering::Release);
+        assert!(service.recording_active());
+        assert!(service.active_recording().is_none());
+        // A failed stop with no recorder must also clear the flag.
+        assert!(service.stop("missing").is_err());
+        assert!(!service.recording_active());
+        assert!(service.active_recording().is_none());
         std::fs::remove_dir_all(&root).ok();
     }
 
