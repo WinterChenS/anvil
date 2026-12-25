@@ -14,7 +14,7 @@ use anvil_catalog::channel::{ChannelPeerRecord, ChannelRecord};
 use anvil_catalog::connector;
 use anvil_catalog::model::{AgentDraft, AgentRecord, ModelRecord};
 use anvil_session::memory::PROMPT_BUDGET;
-use anvil_session::model::{SessionStatus, THINKING_LEVELS};
+use anvil_session::model::{Role, SessionStatus, THINKING_LEVELS};
 use anvil_session::schedule::{self, ScheduleDraft, ScheduleTarget};
 use anvil_session::SessionQuery;
 use serde_json::{Map, Value, json};
@@ -162,9 +162,48 @@ fn session_view(summary: &anvil_session::SessionSummary) -> Value {
     })
 }
 
+/// Conservative write classification: anything that looks like a mutation or
+/// outbound transfer requires the approved `write_connector` path; only the
+/// connector's explicit read/list/search tools are classified read-only.
 fn is_write_tool(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.contains("create") || lower.contains("send") || lower.contains("append")
+    [
+        "create", "send", "append", "write", "update", "delete", "remove", "set",
+        "move", "copy", "post", "put", "patch", "share", "invite", "insert", "add",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Only an explicit false-like value disables a connector guard, matching
+/// `connectors::Config::flag`; bool `false` is also treated as disabled.
+fn flag_disabled(config: &serde_json::Map<String, Value>, key: &str) -> bool {
+    match config.get(key) {
+        Some(Value::Bool(false)) => true,
+        Some(Value::String(value)) => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "false" | "0" | "no"
+        ),
+        _ => false,
+    }
+}
+
+/// Fail closed before any connector write/send when the connector's own guard
+/// is switched off (mail: `allowSend`; Notion/DingTalk: `allowWrite`).
+fn ensure_connector_write_allowed(row: &anvil_catalog::connector::ConnectorRow) -> Result<(), String> {
+    if flag_disabled(&row.config, "allowWrite") {
+        return Err(format!(
+            "connector {} has allowWrite disabled in settings",
+            row.id
+        ));
+    }
+    if row.kind.eq_ignore_ascii_case("MAIL") && flag_disabled(&row.config, "allowSend") {
+        return Err(format!(
+            "connector {} has allowSend disabled in settings",
+            row.id
+        ));
+    }
+    Ok(())
 }
 
 fn validate_slug(slug: &str) -> Result<(), String> {
@@ -184,7 +223,10 @@ fn validate_slug(slug: &str) -> Result<(), String> {
 }
 
 fn present_slugs(agents: &[AgentRecord]) -> HashSet<String> {
-    agents.iter().map(|agent| agent.slug.clone()).collect()
+    agents
+        .iter()
+        .map(|agent| agent.slug.to_ascii_lowercase())
+        .collect()
 }
 
 fn derive_slug(name: &str, taken: &HashSet<String>) -> String {
@@ -457,6 +499,7 @@ fn prepare_create_bot(session: &SessionState, map: &Map<String, Value>) -> Resul
     let slug = match optional_text(map, "slug", 64)? {
         Some(slug) => {
             validate_slug(&slug)?;
+            let slug = slug.to_ascii_lowercase();
             if taken.contains(&slug) {
                 return Err(format!("Bot slug {slug:?} is already in use; creation never overwrites an existing Bot"));
             }
@@ -558,6 +601,12 @@ fn resolve_bot_selector_for_delegate(
         return Err(format!("Bot {} has no runtime/model binding", agent.name));
     }
     let model = find_model(store, &agent.runtime_id, &agent.model_id)?;
+    if !model.enabled {
+        return Err(format!(
+            "model {}/{} is disabled in the catalog",
+            agent.runtime_id, agent.model_id
+        ));
+    }
     Ok((agent, model))
 }
 
@@ -683,14 +732,15 @@ fn prepare_send_existing(
         Ok((seq, summary.title))
     })?;
     let args = json!({ "sessionId": session_id, "text": text });
+    let safe_title = redact_text(&title, 120);
     let preconditions = json!({
         "action": "send_existing_session",
         "sessionId": session_id,
         "latestSeq": latest_seq,
-        "sessionTitle": title,
+        "sessionTitle": safe_title,
     });
     let preview = format!(
-        "向既有对话“{title}”({session_id}) 的最新版本 seq={latest_seq} 发送任务：{}。仅只读工具集；若用户抢先输入或会话运行中则拒绝并需重新确认，有效期 5 分钟。",
+        "向既有对话“{safe_title}”({session_id}) 的最新版本 seq={latest_seq} 发送任务：{}。仅只读工具集；若用户抢先输入或会话运行中则拒绝并需重新确认，有效期 5 分钟。",
         truncate(&redact_text(&text, 500), 500),
     );
     Ok(draft(args, preconditions, preview))
@@ -731,16 +781,8 @@ fn prepare_connector(
     if action_name == "write_connector" && !write {
         return Err(format!("{tool} is read-only; use read_connector"));
     }
-    if write
-        && row
-            .config
-            .get("allowWrite")
-            .and_then(Value::as_str)
-            .is_some_and(|value| value.eq_ignore_ascii_case("false"))
-    {
-        return Err(format!(
-            "connector {connector_id} has allowWrite disabled in settings"
-        ));
+    if write {
+        ensure_connector_write_allowed(&row)?;
     }
     let args = json!({ "connectorId": row.id, "tool": tool, "params": params });
     let preconditions = json!({
@@ -768,6 +810,8 @@ fn prepare_create_schedule(
 ) -> Result<Draft, String> {
     let name = required_text(map, "name", 80)?;
     let cron = required_text(map, "cron", 120)?;
+    schedule::Cron::parse(&cron)
+        .map_err(|error| format!("invalid cron: {}", error.to_wire()))?;
     let prompt = required_prompt(map, "prompt", 4000)?;
     if let Some(permission) = optional_text(map, "permission", 32)? {
         if !permission.eq_ignore_ascii_case("readonly") {
@@ -780,7 +824,7 @@ fn prepare_create_schedule(
     let offset = optional_i64(map, "utcOffsetMinutes", 0, -840, 840)?;
     let store = catalog_store(session)?;
     let agent = match optional_text(map, "agentId", 160)? {
-        Some(id) => find_agent_id(&store, &id)?,
+        Some(selector) => find_agent(&store, &selector)?,
         None => {
             let agents = agents_of(&store)?;
             agents
@@ -923,8 +967,7 @@ fn execute_list_bots(session: &SessionState, args: &Map<String, Value>) -> Resul
     let limit = optional_limit(args, "limit", 20, 1, 50)?;
     let store = catalog_store(session)?;
     let agents = agents_of(&store)?;
-    let total_found = agents.len();
-    let bots: Vec<Value> = agents
+    let matched: Vec<AgentRecord> = agents
         .into_iter()
         .filter(|agent| {
             query.is_empty()
@@ -933,6 +976,10 @@ fn execute_list_bots(session: &SessionState, args: &Map<String, Value>) -> Resul
                 || agent.id.to_ascii_lowercase().contains(&query)
                 || agent.description.to_ascii_lowercase().contains(&query)
         })
+        .collect();
+    let total = matched.len();
+    let bots: Vec<Value> = matched
+        .into_iter()
         .take(limit)
         .map(|agent| bot_view(&agent))
         .collect();
@@ -940,8 +987,8 @@ fn execute_list_bots(session: &SessionState, args: &Map<String, Value>) -> Resul
         "ok": true,
         "action": "list_bots",
         "bots": bots,
-        "total": total_found,
-        "truncated": total_found > bots.len(),
+        "total": total,
+        "truncated": total > bots.len(),
     }))
 }
 
@@ -956,8 +1003,7 @@ fn execute_list_models(
     let limit = optional_limit(args, "limit", 20, 1, 50)?;
     let store = catalog_store(session)?;
     let models = models_of(&store)?;
-    let total_found = models.len();
-    let list: Vec<Value> = models
+    let matched: Vec<ModelRecord> = models
         .into_iter()
         .filter(|model| runtime_id.is_empty() || model.runtime_id == runtime_id)
         .filter(|model| {
@@ -965,6 +1011,10 @@ fn execute_list_models(
                 || model.model_id.to_ascii_lowercase().contains(&query)
                 || model.display_name.to_ascii_lowercase().contains(&query)
         })
+        .collect();
+    let total = matched.len();
+    let list: Vec<Value> = matched
+        .into_iter()
         .take(limit)
         .map(|model| model_view(&model))
         .collect();
@@ -972,8 +1022,8 @@ fn execute_list_models(
         "ok": true,
         "action": "list_models",
         "models": list,
-        "total": total_found,
-        "truncated": total_found > list.len(),
+        "total": total,
+        "truncated": total > list.len(),
     }))
 }
 
@@ -1017,38 +1067,69 @@ fn execute_search_sessions(
     }))
 }
 
+/// Read only the newest `limit` messages straight from the ledger so a long
+/// conversation cannot be loaded wholesale just to show its tail.
+fn recent_messages_bounded(
+    store: &anvil_session::Store,
+    session_id: &str,
+    limit: usize,
+) -> Result<Vec<(Role, i64, String, String)>, String> {
+    let mut statement = store
+        .raw()
+        .prepare(
+            "SELECT role, seq, created_at, text FROM messages
+             WHERE session_id = ?1 ORDER BY seq DESC LIMIT ?2",
+        )
+        .map_err(|error| format!("messages: {error}"))?;
+    let rows = statement
+        .query_map(rusqlite::params![session_id, limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|error| format!("messages: {error}"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (role, seq, at, text) = row.map_err(|error| format!("messages: {error}"))?;
+        let role = Role::from_label(&role).unwrap_or(Role::System);
+        out.push((role, seq, at, text));
+    }
+    out.reverse();
+    Ok(out)
+}
+
 fn execute_read_session(
     session: &SessionState,
     args: &Map<String, Value>,
 ) -> Result<Value, String> {
     let session_id = required_text(args, "sessionId", 160)?;
     let limit = optional_limit(args, "limit", 20, 1, 50)?;
-    let (summary, messages) = session.with_reader(|store| {
+    let (summary, recent) = session.with_reader(|store| {
         let summary = store
             .session(&session_id)
             .map_err(|error| error.to_wire().to_string())?;
-        let messages = store
-            .messages(&session_id)
-            .map_err(|error| error.to_wire().to_string())?;
-        Ok((summary, messages))
+        let recent = recent_messages_bounded(store, &session_id, limit)?;
+        Ok((summary, recent))
     })?;
-    let start = messages.len().saturating_sub(limit);
     let mut total_chars = 0usize;
-    let mut truncated = start > 0;
+    let mut truncated = summary.message_count > recent.len() as i64;
     let mut out = Vec::new();
-    for message in messages.into_iter().skip(start) {
+    for (role, seq, at, raw_text) in recent {
         if total_chars >= 12_000 {
             truncated = true;
             break;
         }
         let remaining = 12_000usize.saturating_sub(total_chars);
         let budget = remaining.min(1500);
-        let text = truncate(&redact_text(&message.text, budget), budget);
+        let text = truncate(&redact_text(&raw_text, budget), budget);
         total_chars += text.chars().count();
         out.push(json!({
-            "role": message.role.as_str(),
-            "seq": message.seq,
-            "at": message.created_at,
+            "role": role.as_str(),
+            "seq": seq,
+            "at": at,
             "text": text,
         }));
     }
@@ -1201,7 +1282,7 @@ fn execute_list_channels(session: &SessionState) -> Result<Value, String> {
             .map_err(|error| error.to_wire().to_string())?;
         channels.push(json!({
             "id": row.id,
-            "name": row.name,
+            "name": redact_text(&row.name, 120),
             "kind": row.kind,
             "enabled": row.enabled,
             "status": row.status,
@@ -1212,7 +1293,7 @@ fn execute_list_channels(session: &SessionState) -> Result<Value, String> {
                 .map(|peer| json!({
                     "peerKey": peer.peer_key,
                     "peerKind": peer.peer_kind,
-                    "peerName": peer.peer_name,
+                    "peerName": redact_text(&peer.peer_name, 120),
                     "sessionId": peer.session_id,
                 }))
                 .collect::<Vec<_>>(),
@@ -1236,31 +1317,68 @@ fn execute_create_bot(
     let description = optional_text(args, "description", 400)?.unwrap_or_default();
     let slug = required_text(args, "slug", 64)?;
     validate_slug(&slug)?;
+    let slug = slug.to_ascii_lowercase();
     let runtime_id = required_text(args, "runtimeId", 64)?;
     let model_id = required_text(args, "modelId", 160)?;
+    if preconditions["action"] != json!("create_bot")
+        || preconditions["slug"] != json!(slug)
+        || preconditions["runtimeId"] != json!(runtime_id)
+        || preconditions["modelId"] != json!(model_id)
+    {
+        return Err("prepared Bot binding is inconsistent; confirm again".to_string());
+    }
+    if args.get("permission").and_then(Value::as_str) != Some("readonly") {
+        return Err("superbot can only create readonly Bots".to_string());
+    }
     let store = catalog_store(session)?;
     let model = find_model(&store, &runtime_id, &model_id)?;
     if !model.enabled || preconditions["modelUpdatedAt"] != json!(model.updated_at) {
         return Err("model binding changed since preparation; confirm again".to_string());
     }
     let agents = agents_of(&store)?;
-    if agents.iter().any(|agent| agent.slug == slug) {
+    if agents
+        .iter()
+        .any(|agent| agent.slug.eq_ignore_ascii_case(&slug))
+    {
         return Err(format!(
             "Bot slug {slug:?} is already in use; creation never overwrites an existing Bot"
         ));
     }
-    let skills: Vec<String> = args
-        .get("skills")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+    let skills = match args.get("skills") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            if items.len() > 20 {
+                return Err("skills may contain at most 20 entries".to_string());
+            }
+            let available: HashSet<String> = store
+                .skills()
+                .map_err(|error| format!("catalog skills: {}", error.to_wire()))?
+                .into_iter()
+                .filter(|row| row.runtime_id == runtime_id)
+                .map(|row| row.name)
+                .collect();
+            let mut out = Vec::new();
+            for item in items {
+                let skill = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty() && value.chars().count() <= 80)
+                    .ok_or_else(|| "each skill must be a non-empty string".to_string())?;
+                if !available.contains(skill) {
+                    return Err(format!("skill {skill:?} is not installed for {runtime_id}"));
+                }
+                if !out.iter().any(|existing: &String| existing == skill) {
+                    out.push(skill.to_string());
+                }
+            }
+            out
+        }
+        Some(_) => return Err("skills must be an array of strings".to_string()),
+    };
     let thinking = optional_text(args, "thinking", 32)?.unwrap_or_else(|| "medium".to_string());
+    if !THINKING_LEVELS.contains(&thinking.as_str()) {
+        return Err(format!("unknown thinking level {thinking:?}"));
+    }
     let system_prompt = optional_text(args, "systemPrompt", 8000)?.unwrap_or_default();
     let draft = AgentDraft {
         id: None,
@@ -1313,8 +1431,15 @@ fn run_result(
         .error
         .as_deref()
         .map(|error| truncate(&redact_text(error, 1000), 1000));
+    let ok = report.status == "completed";
+    let summary = if text.is_empty() {
+        format!("会话 {} 运行状态：{}", session_id, report.status)
+    } else {
+        truncate(&text, 120)
+    };
     Ok(json!({
-        "ok": true,
+        "ok": ok,
+        "dispatched": true,
         "action": action,
         "sessionId": session_id,
         "runId": report.run_id,
@@ -1322,6 +1447,7 @@ fn run_result(
         "text": text,
         "error": error,
         "eventCount": report.event_count,
+        "summary": summary,
     }))
 }
 
@@ -1334,10 +1460,16 @@ fn execute_delegate_to_bot(
         .as_str()
         .ok_or_else(|| "prepared delegation is missing its Bot binding".to_string())?;
     let task = required_prompt(args, "task", 4000)?;
+    if preconditions["action"] != json!("delegate_to_bot")
+        || args.get("target").and_then(Value::as_str) != Some(agent_id)
+        || preconditions["delegatedPermission"] != json!("readonly")
+    {
+        return Err("prepared delegation binding is inconsistent; confirm again".to_string());
+    }
     let store = catalog_store(session)?;
     let agent = find_agent_id(&store, agent_id)?;
-    if !agent.enabled {
-        return Err(format!("Bot {} is disabled", agent.name));
+    if !agent.enabled || agent.group_kind == "sub" {
+        return Err(format!("Bot {} cannot accept a delegation", agent.name));
     }
     if preconditions["agentUpdatedAt"] != json!(agent.updated_at)
         || preconditions["runtimeId"] != json!(agent.runtime_id)
@@ -1346,7 +1478,7 @@ fn execute_delegate_to_bot(
         return Err("Bot configuration changed since preparation; confirm again".to_string());
     }
     let model = find_model(&store, &agent.runtime_id, &agent.model_id)?;
-    if preconditions["modelUpdatedAt"] != json!(model.updated_at) {
+    if !model.enabled || preconditions["modelUpdatedAt"] != json!(model.updated_at) {
         return Err("Bot model binding changed since preparation; confirm again".to_string());
     }
     let opened = session.open_for_agent(&agent.id, String::new(), None)?;
@@ -1368,11 +1500,17 @@ fn execute_create_session(
 ) -> Result<Value, String> {
     let store = catalog_store(session)?;
     let title = optional_text(args, "title", 120)?;
+    if preconditions["action"] != json!("create_session") {
+        return Err("prepared session binding is inconsistent; confirm again".to_string());
+    }
     let opened = match preconditions["targetKind"].as_str() {
         Some("agent") => {
             let agent_id = preconditions["agentId"]
                 .as_str()
                 .ok_or_else(|| "prepared session is missing its Bot binding".to_string())?;
+            if args.get("agentId").and_then(Value::as_str) != Some(agent_id) {
+                return Err("prepared session binding is inconsistent; confirm again".to_string());
+            }
             let agent = find_agent_id(&store, agent_id)?;
             if !agent.enabled || agent.group_kind == "sub" {
                 return Err(format!("Bot {} cannot open a conversation", agent.name));
@@ -1396,6 +1534,11 @@ fn execute_create_session(
             let model_id = preconditions["modelId"]
                 .as_str()
                 .ok_or_else(|| "prepared session is missing its model binding".to_string())?;
+            if args.get("runtimeId").and_then(Value::as_str) != Some(runtime_id)
+                || args.get("modelId").and_then(Value::as_str) != Some(model_id)
+            {
+                return Err("prepared session binding is inconsistent; confirm again".to_string());
+            }
             let model = find_model(&store, runtime_id, model_id)?;
             if !model.enabled || preconditions["modelUpdatedAt"] != json!(model.updated_at) {
                 return Err("model binding changed since preparation; confirm again".to_string());
@@ -1428,6 +1571,11 @@ fn execute_send_existing(
         .as_i64()
         .ok_or_else(|| "prepared dispatch is missing its latest seq binding".to_string())?;
     let text = required_prompt(args, "text", 4000)?;
+    if preconditions["action"] != json!("send_existing_session")
+        || args.get("sessionId").and_then(Value::as_str) != Some(session_id)
+    {
+        return Err("prepared dispatch binding is inconsistent; confirm again".to_string());
+    }
     // Revalidate before claiming, then dispatch_existing_guarded claims the
     // in-flight slot and rechecks the sequence inside that critical section.
     let current_seq = session.with_reader(|store| {
@@ -1465,6 +1613,12 @@ fn execute_connector(
     let connector_id = required_text(args, "connectorId", 120)?;
     let tool = required_text(args, "tool", 80)?;
     let params = bounded_params(args.get("params"))?;
+    if preconditions["action"] != json!(action_name)
+        || preconditions["connectorId"] != json!(connector_id)
+        || preconditions["tool"] != json!(tool)
+    {
+        return Err("prepared connector binding is inconsistent; confirm again".to_string());
+    }
     let store = catalog_store(session)?;
     let row = store
         .connector(&connector_id)
@@ -1488,16 +1642,8 @@ fn execute_connector(
     if write != expected_write || preconditions["requiresWrite"].as_bool() != Some(write) {
         return Err("connector tool classification changed since preparation; prepare again".to_string());
     }
-    if write
-        && row
-            .config
-            .get("allowWrite")
-            .and_then(Value::as_str)
-            .is_some_and(|value| value.eq_ignore_ascii_case("false"))
-    {
-        return Err(format!(
-            "connector {connector_id} has allowWrite disabled in settings"
-        ));
+    if write {
+        ensure_connector_write_allowed(&row)?;
     }
     let reply = external.call_connector(&connector_id, &tool, &params);
     let sanitized = redact_value(&reply);
@@ -1533,6 +1679,12 @@ fn execute_create_schedule(
     let agent_id = preconditions["agentId"]
         .as_str()
         .ok_or_else(|| "prepared schedule is missing its Bot binding".to_string())?;
+    if preconditions["action"] != json!("create_schedule")
+        || args.get("agentId").and_then(Value::as_str) != Some(agent_id)
+        || args.get("permission").and_then(Value::as_str) != Some("readonly")
+    {
+        return Err("prepared schedule binding is inconsistent; confirm again".to_string());
+    }
     let store = catalog_store(session)?;
     let agent = find_agent_id(&store, agent_id)?;
     if !agent.enabled || agent.group_kind == "sub" {
@@ -1603,6 +1755,12 @@ fn execute_send_channel(
         .as_str()
         .ok_or_else(|| "prepared channel send is missing its peer binding".to_string())?;
     let text = required_prompt(args, "text", 4000)?;
+    if preconditions["action"] != json!("send_channel")
+        || args.get("channel").and_then(Value::as_str) != Some(channel_id)
+        || args.get("peer").and_then(Value::as_str) != Some(peer_key)
+    {
+        return Err("prepared channel binding is inconsistent; confirm again".to_string());
+    }
     let store = catalog_store(session)?;
     let channels = store
         .channels()
@@ -1610,7 +1768,7 @@ fn execute_send_channel(
     let channel = crate::channels::push::resolve_channel(&channels, channel_id)?;
     if channel.id != channel_id
         || preconditions["channelUpdatedAt"] != json!(channel.updated_at)
-        || channel.enabled != true
+        || !channel.enabled
     {
         return Err("channel changed since preparation; confirm again".to_string());
     }
@@ -1618,10 +1776,14 @@ fn execute_send_channel(
         .channel_peers(&channel.id)
         .map_err(|error| error.to_wire().to_string())?;
     let peer = resolve_channel_peer(&channel, &peer_rows, peer_key)?;
-    if peer.peer_key != peer_key {
+    if peer.peer_key != peer_key
+        || preconditions["peerKind"] != json!(peer.peer_kind)
+    {
         return Err("channel peer changed since preparation; confirm again".to_string());
     }
-    let sent = external.push_channel(&channel.id, &peer.peer_key, &text)?;
+    let sent = external
+        .push_channel(&channel.id, &peer.peer_key, &text)
+        .map_err(|error| truncate(&redact_text(&error, 800), 800))?;
     Ok(json!({
         "ok": true,
         "action": "send_channel",

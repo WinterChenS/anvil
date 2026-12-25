@@ -13,6 +13,8 @@ mod host;
 mod pending;
 mod schema;
 #[cfg(test)]
+mod service_tests;
+#[cfg(test)]
 mod tests;
 
 use serde_json::Value;

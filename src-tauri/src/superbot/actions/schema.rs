@@ -513,7 +513,10 @@ pub(super) fn optional_limit(
 }
 
 /// Validate a free-form params object without letting it become a bulk
-/// transfer or a deeply nested injection payload.
+/// transfer or a deeply nested injection payload. Returns the authoritative
+/// raw params for execution; secret-key fields are rejected outright because
+/// credentials live in the host's connector settings, and redaction happens
+/// only when building the public payload/preview.
 pub(super) fn bounded_params(value: Option<&Value>) -> Result<Value, String> {
     match value {
         None | Some(Value::Null) => Ok(json!({})),
@@ -526,10 +529,33 @@ pub(super) fn bounded_params(value: Option<&Value>) -> Result<Value, String> {
                 return Err("params is too large (limit 16 KiB)".to_string());
             }
             check_depth(value, 5)?;
-            Ok(redact_value(value))
+            reject_credential_fields(value)?;
+            Ok(value.clone())
         }
         Some(_) => Err("params must be a JSON object".to_string()),
     }
+}
+
+fn reject_credential_fields(value: &Value) -> Result<(), String> {
+    match value {
+        Value::Object(map) => {
+            for (key, item) in map {
+                if is_secret_key(key) {
+                    return Err(format!(
+                        "params must not carry credential field {key:?}; credentials stay in host settings"
+                    ));
+                }
+                reject_credential_fields(item)?;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                reject_credential_fields(item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn check_depth(value: &Value, remaining: usize) -> Result<(), String> {
@@ -610,8 +636,14 @@ fn redact_value_with_limit(value: &Value, max_chars: usize, depth: usize) -> Val
 }
 
 /// Bound and redact one string before it is shown to the model or a preview.
+///
+/// Besides `key=value`/`key: value` assignments it masks the value after an
+/// auth scheme (`Bearer <token>`, `Basic <blob>`) and tokens following a
+/// secret assignment with an empty value (`Authorization: Bearer <token>`),
+/// so a header echoed by a connector or stored in a message cannot leak.
 pub(super) fn redact_text(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
+    let mut pending = 0usize;
     for (index, token) in text.split_inclusive(char::is_whitespace).enumerate() {
         if index >= 4000 {
             out.push_str("…[truncated]");
@@ -621,9 +653,26 @@ pub(super) fn redact_text(text: &str, max_chars: usize) -> String {
             Some(pos) => (&token[..pos], &token[pos..]),
             None => (token, ""),
         };
-        let redacted = redact_token(word);
-        out.push_str(&redacted);
-        out.push_str(ending);
+        if word.is_empty() {
+            out.push_str(ending);
+        } else if pending > 0 {
+            out.push_str("***");
+            pending -= 1;
+            out.push_str(ending);
+        } else {
+            let trimmed = word
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+            if trimmed.eq_ignore_ascii_case("bearer") || trimmed.eq_ignore_ascii_case("basic") {
+                out.push_str("***");
+                pending = 1;
+                out.push_str(ending);
+            } else {
+                let (redacted, extra) = redact_token_with_pending(word);
+                out.push_str(&redacted);
+                pending = extra;
+                out.push_str(ending);
+            }
+        }
         if out.chars().count() >= max_chars {
             out = out.chars().take(max_chars).collect();
             out.push('…');
@@ -637,17 +686,24 @@ pub(super) fn redact_text(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn redact_token(word: &str) -> String {
+fn redact_token_with_pending(word: &str) -> (String, usize) {
     for separator in ['=', ':'] {
         if let Some(pos) = word.find(separator) {
             let (key, rest) = word.split_at(pos);
             let trimmed_key = key.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
             if !trimmed_key.is_empty() && is_secret_key(trimmed_key) {
-                return format!("{key}{separator}***{}", if rest.ends_with(',') { "," } else { "" });
+                let after = rest.get(separator.len_utf8()..).unwrap_or("");
+                if after.trim().is_empty() {
+                    // `Authorization: <scheme> <token>`: mask the scheme/token
+                    // (or a bare value) that follows.
+                    return (format!("{key}{separator}***"), 2);
+                }
+                let suffix = if rest.ends_with(',') { "," } else { "" };
+                return (format!("{key}{separator}***{suffix}"), 0);
             }
         }
     }
-    word.to_string()
+    (word.to_string(), 0)
 }
 
 pub(super) fn truncate(text: &str, max_chars: usize) -> String {
