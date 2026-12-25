@@ -68,7 +68,7 @@ describe('settings sections', () => {
     await user.click(screen.getByTestId('settings-nav-runtime'))
     expect(screen.getByTestId('settings-runtime-empty')).toBeInTheDocument()
     await user.click(screen.getByTestId('settings-nav-observability'))
-    expect(screen.getByTestId('settings-usage-empty')).toBeInTheDocument()
+    expect(await screen.findByTestId('settings-usage-empty')).toBeInTheDocument()
     await user.click(screen.getByTestId('settings-nav-security'))
     expect(screen.getByTestId('settings-security-empty')).toBeInTheDocument()
   })
@@ -200,6 +200,12 @@ describe('settings sample entry', () => {
     renderAt('/?sample=settings#observability')
     expect(screen.getByTestId('settings-usage')).toHaveTextContent('6.2M')
     expect(screen.getByTestId('settings-usage')).toHaveTextContent('$58.40')
+    expect(screen.getByTestId('settings-audit-chart')).toHaveAttribute('role', 'img')
+    expect(
+      screen.getByTestId('settings-audit-chart').querySelectorAll('[data-testid="settings-audit-chart-point"]'),
+    ).toHaveLength(7)
+    expect(screen.getByTestId('settings-audit-by-model').querySelector('svg[role="img"]')).toBeInTheDocument()
+    expect(screen.getByTestId('settings-audit-by-agent').querySelector('svg[role="img"]')).toBeInTheDocument()
     await user.click(screen.getByRole('tab', { name: '链路' }))
     expect(screen.getAllByTestId('settings-trace-row')).toHaveLength(4)
     expect(screen.getByTestId('settings-traces')).toHaveTextContent('tr_8f2c91a4')

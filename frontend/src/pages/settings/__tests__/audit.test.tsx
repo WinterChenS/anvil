@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -73,13 +73,16 @@ afterEach(() => {
   delete (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__
 })
 
-function installHost(overrides: Partial<AuditReport> = {}) {
+function installHost(
+  overrides: Partial<AuditReport> = {},
+  audit?: (args?: Record<string, unknown>) => Promise<AuditReport>,
+) {
   const calls: Array<{ command: string; args?: Record<string, unknown> }> = []
   const value = { ...report, ...overrides }
   const internals = {
     invoke: async (command: string, args?: Record<string, unknown>) => {
       calls.push({ command, args })
-      if (command === 'session_audit') return value
+      if (command === 'session_audit') return audit ? audit(args) : value
       if (command === 'session_audit_export') return { path: 'D:/anvil/exports/audit.csv', rows: 1 }
       if (command === 'catalog_snapshot' || command === 'catalog_sync_inventory') {
         return { runtimes: [], models: [], skills: [], tools: [], mcp: [], syncs: [], adapterFailures: [], scannedAt: '2026-11-21T00:00:00Z' }
@@ -128,9 +131,156 @@ describe('the observability view reads the real ledger', () => {
     expect(totals.textContent).toContain('输出 500m')
     expect(totals.textContent).toContain('缓存命中 250m')
     expect(screen.getByTestId('settings-audit-by-model').textContent).toContain('1.7b')
-    const cell = screen.getByTestId('settings-audit-chart').querySelector('.st-chart-col') as HTMLElement
-    expect(cell.getAttribute('title')).toContain('1.7b')
-    expect(cell.getAttribute('title')).toContain('250m')
+    const chart = screen.getByTestId('settings-audit-chart')
+    expect(chart).toHaveAttribute('role', 'img')
+    const points = chart.querySelectorAll('[data-testid="settings-audit-chart-point"]')
+    expect(points).toHaveLength(1)
+    const label = points[0].getAttribute('aria-label') ?? ''
+    expect(label).toContain('2026-11-21')
+    expect(label).toContain('1.7b')
+    expect(label).toContain('1.2b')
+    expect(label).toContain('500m')
+    expect(label).toContain('250m')
+    expect(label).toContain('$1.00')
+    expect(points[0].querySelector('title')?.textContent).toContain('1.7b')
+  })
+
+  it('shows a skeleton while the ledger is loading, then replaces it with data', async () => {
+    let resolveAudit: ((value: AuditReport) => void) | undefined
+    installHost(
+      {},
+      () =>
+        new Promise<AuditReport>((resolve) => {
+          resolveAudit = resolve
+        }),
+    )
+    renderAt('/settings#observability')
+    const skeleton = await screen.findByTestId('settings-observability-skeleton')
+    expect(skeleton).toHaveAttribute('aria-busy', 'true')
+    expect(screen.queryByTestId('settings-audit-totals')).toBeNull()
+    expect(screen.queryByTestId('settings-usage-empty')).toBeNull()
+    await waitFor(() => expect(resolveAudit).toBeDefined())
+    await act(async () => {
+      resolveAudit!(report)
+    })
+    await screen.findByTestId('settings-audit-totals')
+    expect(screen.queryByTestId('settings-observability-skeleton')).toBeNull()
+  })
+
+  it('shows the skeleton again while a new period is loading', async () => {
+    let resolveSecond: ((value: AuditReport) => void) | undefined
+    installHost({}, (args) => {
+      if (args?.period === '30') {
+        return new Promise<AuditReport>((resolve) => {
+          resolveSecond = resolve
+        })
+      }
+      return Promise.resolve(report)
+    })
+    const user = userEvent.setup()
+    renderAt('/settings#observability')
+    await screen.findByTestId('settings-audit-totals')
+    await user.selectOptions(screen.getByTestId('settings-audit-period'), '30')
+    const skeleton = await screen.findByTestId('settings-observability-skeleton')
+    expect(skeleton).toHaveAttribute('aria-busy', 'true')
+    expect(screen.queryByTestId('settings-audit-totals')).toBeNull()
+    await waitFor(() => expect(resolveSecond).toBeDefined())
+    await act(async () => {
+      resolveSecond!({ ...report, period: '30' })
+    })
+    await screen.findByTestId('settings-audit-totals')
+    expect(screen.queryByTestId('settings-observability-skeleton')).toBeNull()
+  })
+
+  it('shows a table skeleton on the traces tab while loading', async () => {
+    let resolveAudit: ((value: AuditReport) => void) | undefined
+    installHost(
+      {},
+      () =>
+        new Promise<AuditReport>((resolve) => {
+          resolveAudit = resolve
+        }),
+    )
+    const user = userEvent.setup()
+    renderAt('/settings#observability')
+    await screen.findByTestId('settings-observability-skeleton')
+    await user.click(screen.getByRole('tab', { name: '链路' }))
+    expect(screen.getByTestId('settings-observability-skeleton')).toBeInTheDocument()
+    expect(screen.queryByTestId('settings-traces')).toBeNull()
+    await waitFor(() => expect(resolveAudit).toBeDefined())
+    await act(async () => {
+      resolveAudit!(report)
+    })
+    expect(await screen.findByTestId('settings-traces')).toBeInTheDocument()
+  })
+
+  it('exposes chart points with data labels and a focus tooltip', async () => {
+    installHost()
+    renderAt('/settings#observability')
+    await screen.findByTestId('settings-audit-totals')
+    const chart = screen.getByTestId('settings-audit-chart')
+    expect(chart).toHaveAttribute('role', 'img')
+    expect(chart.getAttribute('aria-label')).toContain('Token')
+    const points = chart.querySelectorAll('[data-testid="settings-audit-chart-point"]')
+    expect(points).toHaveLength(2)
+    const first = points[0] as SVGElement
+    const label = first.getAttribute('aria-label') ?? ''
+    expect(label).toContain('2026-11-20')
+    expect(label).toContain('1.2k')
+    expect(label).toContain('400')
+    expect(label).toContain('100')
+    expect(label).toContain('$0.40')
+    fireEvent.focus(first)
+    const tooltip = await screen.findByTestId('settings-audit-chart-tooltip')
+    expect(tooltip.textContent).toContain('2026-11-20')
+    expect(tooltip.textContent).toContain('1.2k')
+    expect(tooltip.textContent).toContain('$0.40')
+  })
+
+  it('renders model and bot distributions as donuts with percentages', async () => {
+    installHost()
+    renderAt('/settings#observability')
+    await screen.findByTestId('settings-audit-totals')
+    const byModel = screen.getByTestId('settings-audit-by-model')
+    expect(byModel.querySelector('svg[role="img"]')).toBeInTheDocument()
+    expect(byModel.textContent).toContain('claude-sonnet-4')
+    expect(byModel.textContent).toContain('100.0%')
+    expect(byModel.textContent).toContain('2k')
+    const byAgent = screen.getByTestId('settings-audit-by-agent')
+    expect(byAgent.querySelector('svg[role="img"]')).toBeInTheDocument()
+    expect(byAgent.textContent).toContain('agent-a')
+    expect(byAgent.textContent).toContain('2k')
+  })
+
+  it('renders the first 100 execution rows and reveals more on demand', async () => {
+    const many = Array.from({ length: 150 }, (_, index) => ({
+      at: `2026-11-21T10:${String(Math.floor(index / 60)).padStart(2, '0')}:${String(index % 60).padStart(2, '0')}Z`,
+      action: index === 0 ? 'bash' : `tool_${index}`,
+      subject: `cmd ${index}`,
+      session: 's',
+      model: 'claude-sonnet-4',
+      ok: true,
+      duration_ms: 100 + index,
+    }))
+    installHost({ ...report, executions: many })
+    const user = userEvent.setup()
+    renderAt('/settings#observability')
+    await screen.findByTestId('settings-audit-totals')
+    await user.click(screen.getByRole('tab', { name: '执行' }))
+    expect(screen.getAllByTestId('settings-execution-row')).toHaveLength(100)
+    const more = screen.getByTestId('settings-executions-show-more')
+    expect(more).toHaveTextContent('显示更多')
+    await user.click(more)
+    expect(screen.getAllByTestId('settings-execution-row')).toHaveLength(150)
+    expect(screen.queryByTestId('settings-executions-show-more')).toBeNull()
+  })
+
+  it('shows a clear error state when the ledger cannot be read', async () => {
+    installHost({}, () => Promise.reject(new Error('ledger locked')))
+    renderAt('/settings#observability')
+    const empty = await screen.findByTestId('settings-usage-empty')
+    expect(empty.textContent).toContain('ledger locked')
+    expect(screen.queryByTestId('settings-observability-skeleton')).toBeNull()
   })
 
   it('re-reads the ledger when the period changes', async () => {

@@ -924,3 +924,13 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `schedules.detail.notifyChannel` | 通知渠道 | Notify channel |
 | `schedules.detail.notifyRecipient` | 通知接收人 | Notify recipient |
 | `schedules.detail.notifyNone` | 不通知 | No notification |
+| `settings.obs.chartAria` | Token 用量趋势图 | Token usage trend |
+| `settings.obs.chartEmpty` | 所选周期内没有可绘制的用量趋势。 | No usage trend to plot for the selected period. |
+| `settings.obs.chartPointAria` | {date} · 合计 {total} · 输入 {input} · 输出 {output} · 缓存命中 {cached} · 调用 {calls} 次 · 费用 {cost} | {date} · Total {total} · input {input} · output {output} · cached {cached} · {calls} calls · cost {cost} |
+| `settings.obs.chartTotal` | 合计 | Total |
+| `settings.obs.byAgentEmpty` | 所选周期内没有按 Bot 的用量。 | No per-bot usage in the selected period. |
+| `settings.obs.shareAria` | 按{label}的 Token 占比 | Token share by {label} |
+| `settings.obs.shareTotal` | 合计 | Total |
+| `settings.obs.skeletonAria` | 正在加载观测数据 | Loading observability data |
+| `settings.obs.showMore` | 显示更多 | Show more |
+| `settings.obs.showingCount` | 已显示 {shown} / {total} 条 | Showing {shown} of {total} |

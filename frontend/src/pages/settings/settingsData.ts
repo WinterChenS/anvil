@@ -96,27 +96,27 @@ export const sampleUsage = [
 ]
 
 export const sampleUsageBars = [
-  { label: 'gpt-5.1', width: 78, note: '2.8M · $31.20' },
-  { label: 'claude-sonnet-4.5', width: 52, note: '1.9M · $18.60' },
-  { label: 'gemini-3-pro', width: 28, note: '0.9M · $6.40' },
-  { label: 'settings.obs.other', width: 18, note: '0.6M · $2.20' },
+  { label: 'gpt-5.1', tokens: 2_800_000, calls: 520, cached: 900_000 },
+  { label: 'claude-sonnet-4.5', tokens: 1_900_000, calls: 360, cached: 620_000 },
+  { label: 'gemini-3-pro', tokens: 900_000, calls: 210, cached: 180_000 },
+  { label: 'settings.obs.other', tokens: 600_000, calls: 194, cached: 120_000 },
 ]
 
 export const sampleAgentBars = [
-  { label: '迁移工程师', width: 72, note: '2.3M' },
-  { label: '数据分析师', width: 49, note: '1.6M' },
-  { label: '研究员', width: 37, note: '1.2M' },
-  { label: 'settings.obs.otherAgents', width: 34, note: '1.1M' },
+  { label: '迁移工程师', tokens: 2_300_000, calls: 420, cached: 700_000 },
+  { label: '数据分析师', tokens: 1_600_000, calls: 310, cached: 480_000 },
+  { label: '研究员', tokens: 1_200_000, calls: 260, cached: 320_000 },
+  { label: 'settings.obs.otherAgents', tokens: 1_100_000, calls: 294, cached: 320_000 },
 ]
 
 export const sampleUsageChart = [
-  { label: '11/02', input: 36, output: 12 },
-  { label: '11/03', input: 48, output: 16 },
-  { label: '11/04', input: 42, output: 14 },
-  { label: '11/05', input: 62, output: 20 },
-  { label: '11/06', input: 54, output: 18 },
-  { label: '11/07', input: 67, output: 22 },
-  { label: 'settings.obs.today', input: 44, output: 15 },
+  { label: '11/02', input: 780_000, output: 210_000, cached: 180_000, cost: 4.2, calls: 96 },
+  { label: '11/03', input: 920_000, output: 260_000, cached: 220_000, cost: 5.1, calls: 118 },
+  { label: '11/04', input: 840_000, output: 230_000, cached: 200_000, cost: 4.6, calls: 104 },
+  { label: '11/05', input: 1_120_000, output: 320_000, cached: 280_000, cost: 6.2, calls: 142 },
+  { label: '11/06', input: 980_000, output: 280_000, cached: 240_000, cost: 5.4, calls: 126 },
+  { label: '11/07', input: 1_180_000, output: 340_000, cached: 300_000, cost: 6.6, calls: 151 },
+  { label: 'settings.obs.today', input: 860_000, output: 240_000, cached: 210_000, cost: 4.8, calls: 109 },
 ]
 
 export const samplePermissions = [
