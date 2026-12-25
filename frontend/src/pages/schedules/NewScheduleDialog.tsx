@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useI18n } from '../../i18n/LanguageProvider'
 import type { MessageKey } from '../../i18n/catalogue'
 import Icon from '../../shell/Icon'
@@ -14,6 +14,7 @@ import {
   utcOffsetMinutes,
   type ScheduleRecord,
 } from './client'
+import { formatNextRun, nextRunAfter, parseCron } from './cron'
 
 const CRON_PATTERN = /^\s*\S+(\s+\S+){4}\s*$/
 
@@ -57,7 +58,7 @@ export default function NewScheduleDialog({
   onNotice: (message: string) => void
   onSaved?: () => Promise<void> | void
 }) {
-  const { t } = useI18n()
+  const { language, t } = useI18n()
   const ref = useRef<HTMLDivElement>(null)
   const [name, setName] = useState('')
   const [agentId, setAgentId] = useState('')
@@ -218,6 +219,31 @@ export default function NewScheduleDialog({
   const peerLabel = (peer: ChannelPeer) =>
     `${peer.peerName || peer.peerKey}${peer.sessionId ? '' : t('schedules.form.peerAllowlistSuffix')}`
 
+  const paused = Boolean(initial && !initial.enabled)
+  const cronStatus = useMemo(() => {
+    const parsed = parseCron(cron)
+    if (!parsed) return { kind: 'invalid' as const }
+    if (paused) return { kind: 'paused' as const }
+    const next = nextRunAfter(parsed, new Date(), utcOffsetMinutes())
+    return next ? { kind: 'next' as const, next } : { kind: 'none' as const }
+  }, [cron, open, paused, timezone])
+  const cronHint = (() => {
+    const prefix = t('schedules.form.cronHint')
+    if (cronStatus.kind === 'invalid') {
+      return t('schedules.form.cronHintInvalid', { prefix })
+    }
+    if (cronStatus.kind === 'paused') {
+      return t('schedules.form.cronHintPaused', { prefix })
+    }
+    if (cronStatus.kind === 'none') {
+      return t('schedules.form.cronHintNoMatch', { prefix })
+    }
+    return t('schedules.form.cronHintNext', {
+      prefix,
+      time: formatNextRun(cronStatus.next, language),
+    })
+  })()
+
   if (!open) return null
 
   const submit = async () => {
@@ -317,21 +343,25 @@ export default function NewScheduleDialog({
                 ))}
               </select>
             </label>
-            <label className="sc-field">
-              <span>{t('schedules.form.cron')}</span>
-              <input className="mono" value={cron} onChange={(event) => { setCron(event.target.value); setError('') }} />
-            </label>
+            <div className="sc-field-cell">
+              <label className="sc-field">
+                <span>{t('schedules.form.cron')}</span>
+                <input className="mono" value={cron} onChange={(event) => { setCron(event.target.value); setError('') }} />
+              </label>
+              <small className="sc-field-hint" data-testid="schedule-cron-hint">{cronHint}</small>
+            </div>
             <label className="sc-field">
               <span>{t('schedules.form.timezone')}</span>
               <input className="mono" value={timezone} onChange={(event) => setTimezone(event.target.value)} />
             </label>
           </div>
-          <small className="sc-form-hint">{t('schedules.form.cronHint')}</small>
-          <label className="sc-field">
-            <span>{t('schedules.form.prompt')}</span>
-            <textarea rows={3} value={prompt} placeholder={t('schedules.form.promptPlaceholder')} onChange={(event) => setPrompt(event.target.value)} />
-          </label>
-          <small className="sc-form-hint">{t('schedules.form.promptHint')}</small>
+          <div className="sc-field-cell">
+            <label className="sc-field">
+              <span>{t('schedules.form.prompt')}</span>
+              <textarea rows={3} value={prompt} placeholder={t('schedules.form.promptPlaceholder')} onChange={(event) => setPrompt(event.target.value)} />
+            </label>
+            <small className="sc-field-hint">{t('schedules.form.promptHint')}</small>
+          </div>
           <div className="sc-form-grid">
             <label className="sc-field">
               <span>{t('schedules.form.permission')}</span>
@@ -359,7 +389,7 @@ export default function NewScheduleDialog({
                   }}
                 >
                   <option value="">
-                    {channels.length > 0
+                    {channels.length > 0 || channelId
                       ? t('schedules.form.channelPlaceholder')
                       : t('schedules.form.noChannels')}
                   </option>
@@ -443,17 +473,17 @@ export default function NewScheduleDialog({
                 ))}
               </select>
             </label>
+            {(output === 'im' && channelId) || notifyChannelId ? (
+              <small className="sc-field-hint sc-field-full" data-testid="schedule-allowlist-hint">
+                {t('schedules.form.recipientAllowlistHint')}
+              </small>
+            ) : null}
+            {channels.length === 0 && !notifyChannelId && !(output === 'im' && channelId) ? (
+              <small className="sc-field-hint sc-field-full" data-testid="schedule-no-connected-channels">
+                {t('schedules.form.noChannels')}
+              </small>
+            ) : null}
           </div>
-          {(output === 'im' && channelId) || notifyChannelId ? (
-            <small className="sc-form-hint" data-testid="schedule-allowlist-hint">
-              {t('schedules.form.recipientAllowlistHint')}
-            </small>
-          ) : null}
-          {channels.length === 0 ? (
-            <small className="sc-form-hint" data-testid="schedule-no-connected-channels">
-              {t('schedules.form.noChannels')}
-            </small>
-          ) : null}
           <label className="sc-check">
             <input type="checkbox" checked={notify} onChange={(event) => setNotify(event.target.checked)} />
             <span>

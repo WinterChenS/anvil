@@ -906,6 +906,11 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `channels.fields.allowedGroupIds.hint` | 群 conversationId 白名单，逗号或换行分隔；留空 = 不使用群聊 | Group conversationId allowlist, comma or newline separated; leave empty to disable group chat |
 | `channels.fields.permission.label` | 渠道权限 | Channel permission |
 | `channels.fields.permission.hint` | 默认跟随绑定的 Agent 权限；显式选择只读或完全访问会覆盖 Agent 设置 | Follows the bound agent permission by default; explicitly choosing read-only or full access overrides the agent setting |
+| `schedules.form.cronHint` | 分 时 日 月 周 | minute hour day month weekday |
+| `schedules.form.cronHintNext` | {prefix} · 下次运行：{time} | {prefix} · next run: {time} |
+| `schedules.form.cronHintInvalid` | {prefix} · cron 表达式无效 | {prefix} · invalid cron expression |
+| `schedules.form.cronHintNoMatch` | {prefix} · 没有匹配的运行时间 | {prefix} · no matching run time |
+| `schedules.form.cronHintPaused` | {prefix} · 已暂停 | {prefix} · paused |
 | `schedules.form.output.im` | IM 渠道 | IM channel |
 | `schedules.form.channel` | 渠道 | Channel |
 | `schedules.form.channelPlaceholder` | 请选择已连接的渠道 | Select a connected channel |

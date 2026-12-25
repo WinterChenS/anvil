@@ -3,10 +3,11 @@ import { resolve } from 'node:path'
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppRoutes } from '../../../App'
 import type { TauriInternals } from '../../../host/tauri'
-import type { ScheduleView } from '../client'
+import { utcOffsetMinutes, type ScheduleView } from '../client'
+import { formatNextRun, nextCronRun } from '../cron'
 
 const LONG_NAME = '每日站会纪要汇总（产品、设计与基础设施三组，含中英双语）'
 
@@ -256,6 +257,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
   delete (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__
 })
 
@@ -601,9 +603,10 @@ describe('IM schedule targets', () => {
     await waitFor(() => expect(screen.getByTestId('schedule-empty')).toBeInTheDocument())
     await user.click(screen.getByTestId('schedule-new'))
     const dialog = await screen.findByRole('dialog', { name: '新建定时任务' })
-    expect(await within(dialog).findByTestId('schedule-no-connected-channels')).toHaveTextContent(
-      '没有已连接的钉钉渠道，请先在渠道页配置并连接',
-    )
+    const noChannelsHint = await within(dialog).findByTestId('schedule-no-connected-channels')
+    expect(noChannelsHint).toHaveTextContent('没有已连接的钉钉渠道，请先在渠道页配置并连接')
+    expect(noChannelsHint).toHaveClass('sc-field-hint')
+    expect(noChannelsHint.parentElement).toContainElement(within(dialog).getByLabelText('通知渠道'))
     await user.selectOptions(within(dialog).getByLabelText('输出位置'), 'im')
     const channelSelect = within(dialog).getByLabelText('渠道')
     expect(channelSelect).toHaveTextContent('没有已连接的钉钉渠道，请先在渠道页配置并连接')
@@ -701,6 +704,147 @@ describe('IM schedule targets', () => {
       notifyChannelId: 'ch_old',
       notifyChannelPeerKey: 'staff-old',
     })
+  })
+})
+
+describe('schedule dialog hints', () => {
+  it('computes the next run from the current cron and shows invalid and no-match states', async () => {
+    const fixedNow = new Date('2026-12-25T00:30:00Z')
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(fixedNow)
+    const user = userEvent.setup()
+    render(
+      <MemoryRouter initialEntries={['/?sample=schedules']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+    await user.click(screen.getByTestId('schedule-new'))
+    const dialog = screen.getByRole('dialog', { name: '新建定时任务' })
+    const cronInput = within(dialog).getByLabelText('计划（cron）')
+    const hint = within(dialog).getByTestId('schedule-cron-hint')
+    expect(hint).toHaveClass('sc-field-hint')
+    expect(hint.parentElement).toContainElement(cronInput)
+
+    const weekday = nextCronRun('0 9 * * 1-5', fixedNow, utcOffsetMinutes())
+    expect(weekday).not.toBeNull()
+    expect(hint).toHaveTextContent(
+      `分 时 日 月 周 · 下次运行：${formatNextRun(weekday as Date, 'zh-CN')}`,
+    )
+    expect(hint).not.toHaveTextContent('明天 09:00')
+
+    await user.clear(cronInput)
+    await user.type(cronInput, '*/15 * * * *')
+    const every15 = nextCronRun('*/15 * * * *', fixedNow, utcOffsetMinutes())
+    expect(every15).not.toBeNull()
+    expect(hint).toHaveTextContent(
+      `分 时 日 月 周 · 下次运行：${formatNextRun(every15 as Date, 'zh-CN')}`,
+    )
+    expect(hint).not.toHaveTextContent('明天 09:00')
+
+    await user.clear(cronInput)
+    await user.type(cronInput, '0 9 *')
+    expect(hint).toHaveTextContent('分 时 日 月 周 · cron 表达式无效')
+
+    await user.clear(cronInput)
+    await user.type(cronInput, '0 4 31 2 *')
+    expect(hint).toHaveTextContent('分 时 日 月 周 · 没有匹配的运行时间')
+  })
+
+  it('shows paused instead of a next run when editing a paused schedule', async () => {
+    const pausedView: ScheduleView = {
+      ...view,
+      schedules: [{ ...view.schedules[0], enabled: false }],
+      stats: { ...view.stats, enabled: 0 },
+    }
+    installHost(async () => pausedView)
+    renderSchedules()
+    await waitFor(() => expect(screen.getAllByTestId('schedule-row')).toHaveLength(1))
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: '编辑配置' }))
+    const dialog = await screen.findByRole('dialog', { name: '编辑定时任务' })
+    expect(within(dialog).getByTestId('schedule-cron-hint')).toHaveTextContent('分 时 日 月 周 · 已暂停')
+  })
+
+  it('does not claim there are no connected channels when an existing notify channel is selected', async () => {
+    const oldTargetView: ScheduleView = {
+      ...emptyView,
+      schedules: [
+        {
+          ...view.schedules[0],
+          outputTarget: 'library',
+          notifyChannelId: 'ch_old',
+          notifyChannelPeerKey: 'staff-old',
+        },
+      ],
+      stats: {
+        ...emptyView.stats,
+        total: 1,
+        enabled: 1,
+        nextRunAt: '2026-11-24T01:00:00Z',
+      },
+    }
+    const disconnected = {
+      ...channelOverview,
+      channels: channelOverview.channels.filter((channel) => channel.id !== 'ch_1'),
+    }
+    installHost(async () => oldTargetView, {
+      channelsOverview: disconnected,
+      peers: { ...channelPeers, ch_old: [] },
+    })
+    renderSchedules()
+    await waitFor(() => expect(screen.getAllByTestId('schedule-row')).toHaveLength(1))
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: '编辑配置' }))
+    const dialog = await screen.findByRole('dialog', { name: '编辑定时任务' })
+    const notifyChannel = within(dialog).getByLabelText('通知渠道')
+    await waitFor(() => expect(notifyChannel).toHaveValue('ch_old'))
+    expect(within(dialog).queryByTestId('schedule-no-connected-channels')).toBeNull()
+    expect(
+      within(dialog).queryByText('没有已连接的钉钉渠道，请先在渠道页配置并连接'),
+    ).toBeNull()
+    const hint = within(dialog).getByTestId('schedule-allowlist-hint')
+    expect(hint).toHaveClass('sc-field-hint')
+    expect(hint).toHaveClass('sc-field-full')
+    expect(hint.parentElement).toContainElement(notifyChannel)
+  })
+
+  it('does not claim there are no connected channels when an existing IM channel is selected', async () => {
+    const oldImView: ScheduleView = {
+      ...emptyView,
+      schedules: [
+        {
+          ...view.schedules[0],
+          outputTarget: 'im',
+          channelId: 'ch_old',
+          channelPeerKey: 'staff-old',
+        },
+      ],
+      stats: {
+        ...emptyView.stats,
+        total: 1,
+        enabled: 1,
+        nextRunAt: '2026-11-24T01:00:00Z',
+      },
+    }
+    const disconnected = {
+      ...channelOverview,
+      channels: channelOverview.channels.filter((channel) => channel.id !== 'ch_1'),
+    }
+    installHost(async () => oldImView, {
+      channelsOverview: disconnected,
+      peers: { ...channelPeers, ch_old: [] },
+    })
+    renderSchedules()
+    await waitFor(() => expect(screen.getAllByTestId('schedule-row')).toHaveLength(1))
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: '编辑配置' }))
+    const dialog = await screen.findByRole('dialog', { name: '编辑定时任务' })
+    const channelSelect = within(dialog).getByLabelText('渠道')
+    await waitFor(() => expect(channelSelect).toHaveValue('ch_old'))
+    expect(within(dialog).queryByTestId('schedule-no-connected-channels')).toBeNull()
+    expect(
+      within(dialog).queryByText('没有已连接的钉钉渠道，请先在渠道页配置并连接'),
+    ).toBeNull()
   })
 })
 

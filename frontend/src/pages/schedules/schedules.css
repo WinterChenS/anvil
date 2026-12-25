@@ -881,6 +881,22 @@
   margin-bottom: 0;
 }
 
+.sc-field-cell {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  margin-bottom: var(--space-5);
+}
+
+.sc-field-cell > .sc-field {
+  margin-bottom: 0;
+}
+
+.sc-form-grid .sc-field-cell {
+  margin-bottom: 0;
+}
+
 .sc-field input,
 .sc-field textarea {
   width: 100%;
@@ -895,11 +911,24 @@
   resize: vertical;
 }
 
-.sc-form-hint {
+.sc-field-hint {
   display: block;
-  margin: calc(-1 * var(--space-3)) 0 var(--space-5);
+  margin: 0;
   color: var(--muted);
   font-size: var(--text-2xs);
+  line-height: 1.5;
+}
+
+.sc-field-full {
+  grid-column: 1 / -1;
+}
+
+.sc-form-hint {
+  display: block;
+  margin: 0 0 var(--space-5);
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  line-height: 1.5;
 }
 
 .sc-check {
