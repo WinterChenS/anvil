@@ -18,7 +18,7 @@
 - Pi 核心没有内置 `subagent` 工具，提供扩展 API 和子会话 SDK。
 - 内置 Pi 1.8.0 自带的 `examples/extensions/subagent` 是示例：支持同步单任务、并行、chain，但整次调用阻塞，没有后台运行、中途控制或完整真实模型报告。
 - 用户本机个人 Pi 另装 `pi-subagents 0.90.0`（独立生态扩展，MIT，要求 Pi >=1.2.0）。它用原生 Pi 子会话提供真正的同步和异步：`async:false` 前景阻塞，`async:true` 启动独立后台 runner；还支持逐任务 `model`/`thinking`/`timeoutMs`、角色、并行/chain/工作流、真实状态/会话、`steer`/`interrupt`/`stop`/`resume`、工具/角色上限、并发/期限和生命周期产物。它是 Anvil 现在未充分利用的能力来源，但不能说成 Pi 核心自带。
-- Anvil 当前运行的是旧示例同步扩展副本和自研 `anvil-background` 后台任务（Rust 宿主启动 `pi -p`、固定 30 分钟、写 wake report）；旧同步/后台调用参数没有逐任务 model/thinking，面板模型来自请求，不能单独证明实际运行模型。
+- Anvil 已经自动安装并正在同步 `subagent` 链路使用内置 Pi 1.8.0 的示例扩展副本（单任务/并行/chain），不是没有内置子代理扩展；另有自研 `anvil-background` 后台任务（Rust 宿主启动 `pi -p`、固定 30 分钟、写 wake report）。旧同步/后台调用参数没有逐任务 model/thinking，面板模型来自请求，不能单独证明实际运行模型。现有同步扩展可以继续扩展或升级为完整 `pi-subagents`，但两者都不能绕过宿主每轮关闭 Pi 导致的 async 生命周期缺口。
 
 ### 2.2 关键限制：不能只“装上扩展”
 
@@ -36,7 +36,7 @@
 
 ## 3 · 计划已定的路线
 
-1. **固定生态扩展，不自研等价物。** 经许可证/来源/校验审核，将获准 `pi-subagents` 版本及完整依赖闭包作为应用内置资源；不读用户个人 `~/.pi`，运行时不联网安装。先默认关闭并可切换到 legacy，同一会话不并存两个同名工具。
+1. **保留现有内置路径并升级，不自研等价物。** 现有内置示例副本已经提供同步单任务/并行/chain，可直接使用，也可扩展作为过渡；推荐路线是经许可证/来源/校验审核，将获准完整 `pi-subagents` 版本及完整依赖闭包作为应用内置资源，旧扩展作为 legacy/回退。不读用户个人 `~/.pi`，运行时不联网安装；先默认关闭并可切换，同一会话不并存两个同名工具。
 2. **宿主拥有后台。** 用宿主 binding + 权威状态/产物 + 一次性 delivery ledger 处理 native async，父 Pi 已退出时由宿主读取并唤醒，父进程还活着时防止原生通知和宿主重复唤醒。应用退出清理 runner；重开只标中断，不自动 resume/重放；所有后台有宿主期限。
 3. **先硬化再开放。** 先过 capability ceiling、工具/角色白名单、项目信任、环境清理、隔离 artifact/temp 根、禁止 ambient 扩展和危险 feature；默认关闭外部 CLI/远端/分享/定时/清理/workflow gate/自动 fork 等。headless `ask` 在无受信 UI 时失败关闭。
 4. **模型和模式分清来源。** 显式同步/后台、按任务 model/thinking、保留旧继承/默认语义；请求值、上游 `resolvedModel`、child assistant 真实元数据、未确认/冲突分开显示。不从任务正文、父模型或混合日志推断；不静默换模型/模式。

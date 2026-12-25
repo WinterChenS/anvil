@@ -26,7 +26,7 @@
 
 追加核实的事实：
 
-- Pi 核心没有内置 subagent；Anvil 内置 Pi 1.8.0 自带的 examples/extensions/subagent 是同步示例，另有 Anvil 自研 anvil-background。用户本机个人 Pi 另装 pi-subagents 0.90.0，提供真正的同步/异步、逐任务 model/thinking、控制、模型/生命周期产物和高级编排。它不是 Anvil 已安装依赖，也不能直接拿用户个人目录当供应链。
+- Pi 核心没有内置 subagent 工具；但 Anvil 已自动安装并在同步链路实际使用内置 Pi 1.8.0 自带的 examples/extensions/subagent 副本（同步单/并行/chain），不是没有内置子代理扩展，可直接利用或升级。另有 Anvil 自研 anvil-background。用户本机个人 Pi 另装 pi-subagents 0.90.0，提供真正的同步/异步、逐任务 model/thinking、控制、模型/生命周期产物和高级编排。它不是 Anvil 已安装依赖，也不能直接拿用户个人目录当供应链。
 - 隔离探测只复制扩展目录会因缺 yaml 启动失败；完整依赖树可在隔离 agent dir 下被内置 Pi 1.8.0 加载并注册命令，但尚未验证实际 runner、模型、通知或桌面。
 - Anvil 当前每轮结束关闭父 Pi，上游 detached runner 的完成 watcher 随 session shutdown 停止；只装扩展会丢失后台完成唤醒。必须由宿主管理生命周期、读取权威状态/产物、只唤醒一次、清理退出和禁止 autoResume；权限、环境和危险 feature 默认值也需先硬化。
 - 原同步工具和后台请求参数均无逐任务 model/thinking；面板 worker.model 来自请求。新计划要求分别记录请求、上游解析、child assistant 实际元数据及未知/冲突，不从父模型/任务正文/混合日志推。旧同步和后台入口在开关关闭时保持原行为。
