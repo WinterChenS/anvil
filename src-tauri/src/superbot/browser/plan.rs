@@ -53,6 +53,7 @@ const FORBIDDEN_PARAM_KEYS: &[&str] = &[
     "audit",
     "screenshotBefore",
     "screenshotAfter",
+    "__guard",
 ];
 
 const ALLOWED_TOP_KEYS: &[&str] = &["plan", "step", "steps", "summary", "done", "handoff"];
@@ -618,6 +619,10 @@ pub(super) fn classify_failure(reply: &Value) -> FailureAction {
             FailureAction::Handoff(format!("需要桌面人工输入：{}", clip(&message, 160)))
         }
         "browser_closed" => FailureAction::Handoff("浏览器页面已关闭，无法继续执行".to_string()),
+        "target_lost" => FailureAction::Handoff(format!(
+            "专属标签目标已失效（{}），不会在其他标签上执行，交还用户",
+            clip(&message, 160)
+        )),
         "host_error" => FailureAction::Handoff(format!("宿主执行失败：{}", clip(&message, 160))),
         "stale_ref" | "target_not_found" | "param_error" | "invalid_url" | "timeout" | "unsupported"
         | "expression_error" | "navigation_failed" | "page_error" => {

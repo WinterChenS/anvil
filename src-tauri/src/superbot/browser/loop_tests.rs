@@ -39,6 +39,8 @@ fn page_observation(url: &str, title: &str, refs: Vec<RefEntry>) -> Observation 
         refs,
         has_password: false,
         has_captcha: false,
+        document_id: String::new(),
+        snapshot_id: String::new(),
     }
 }
 

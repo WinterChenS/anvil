@@ -17,7 +17,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter};
 
-use crate::browser::{Browser, BrowserError, CallReply};
+use crate::browser::{Browser, BrowserError, BrowserTarget, CallReply};
 
 /// One request, parsed far enough to route it.
 struct Request {
@@ -195,12 +195,71 @@ fn outcome_json(result: Result<CallReply, BrowserError>) -> String {
     }
 }
 
-/// A runtime's tool call.
+/// Methods a dedicated bound browser target may invoke through the bridge.
+/// Tab management, host policy/audit/handoff, screenshots, paste/upload/
+/// download, storage/cookies, dialogs and history actions are rejected so the
+/// bound path can never fall back to active_tab. The superbot planner's own
+/// allow-list is narrower still.
+const BOUND_METHODS: &[&str] = &[
+    "snapshot",
+    "text",
+    "title",
+    "url",
+    "metrics",
+    "waitFor",
+    "waitForFunction",
+    "evaluate",
+    "boundingBox",
+    "navigate",
+    "click",
+    "fill",
+    "press",
+    "scroll",
+    "hover",
+];
+
+/// A runtime's tool call (ordinary path: existing semantics, active-tab target).
 ///
 /// SUPERBOT-WEB: raised from private to `pub(crate)` so the dedicated browser
 /// sub-agent can reuse the same URL policy, risk confirmation, audit and
-/// screenshot chain. The body is unchanged; no new HTTP entry is exposed.
+/// screenshot chain. No new HTTP entry is exposed.
 pub(crate) fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> String {
+    dispatch_with_target(app, browser, body, None)
+}
+
+/// Dedicated path: identical JSON, risk confirmation, URL policy and audit
+/// chain, but every target-dependent check, page call and error post_state is
+/// pinned to `target` and never falls back to active_tab.
+pub(crate) fn dispatch_for_target(
+    app: &AppHandle,
+    browser: &Arc<Browser>,
+    body: &str,
+    target: &BrowserTarget,
+) -> String {
+    dispatch_with_target(app, browser, body, Some(target))
+}
+
+/// Only the dedicated path may carry the host-injected `__guard` parameter.
+/// Ordinary bridge requests keep their old protocol: an accidental/external
+/// `__guard` key is stripped before preflight/execute/audit.
+pub(crate) fn normalize_dispatch_params(
+    mut params: Value,
+    target: Option<&BrowserTarget>,
+) -> Value {
+    if target.is_none()
+        && let Some(object) = params.as_object_mut()
+    {
+        object.remove("__guard");
+    }
+    params
+}
+
+fn dispatch_with_target(
+    app: &AppHandle,
+    browser: &Arc<Browser>,
+    body: &str,
+    target: Option<&BrowserTarget>,
+) -> String {
     let parsed: Value = match serde_json::from_str(body) {
         Ok(value) => value,
         Err(error) => return error_response("bad_json", format!("bad json: {error}")),
@@ -210,42 +269,17 @@ pub(crate) fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> S
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let params = parsed.get("params").cloned().unwrap_or(Value::Null);
+    let params = normalize_dispatch_params(
+        parsed.get("params").cloned().unwrap_or(Value::Null),
+        target,
+    );
 
-    let preflight: Result<(), BrowserError> = (|| {
-        let input_mode = crate::browser::requested_input_mode(&params)?;
-        crate::browser::Browser::audit_shot_request(&params)?;
-        if let Some(confirm) = params.get("confirm")
-            && !confirm.is_null()
-            && !confirm.is_boolean()
-        {
-            return Err(BrowserError::new("param_error", "confirm must be a boolean"));
-        }
-        browser.check_confirmation(&method, &params)?;
-        if matches!(method.as_str(), "open" | "navigate" | "newTab") {
-            let url = params
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or("about:blank");
-            let parsed_url = crate::browser::parse_url(url)
-                .map_err(|error| BrowserError::new("invalid_url", error))?;
-            browser.check_url_policy(&parsed_url)?;
-        }
-        if input_mode == crate::browser::InputMode::Trusted
-            && !crate::browser::supports_trusted_input(&method)
-        {
-            return Err(BrowserError::new(
-                "trusted_input_unavailable",
-                format!(
-                    "trusted input is not supported for `{method}`; use inputMode:\"synthetic\" or call handOff"
-                ),
-            ));
-        }
-        Ok(())
-    })();
-    let preflight = preflight.map_err(|mut error| {
+    let preflight = preflight_dispatch(browser, &method, &params, target).map_err(|mut error| {
         if error.post_state.is_none() {
-            error.post_state = browser.current_post_state();
+            error.post_state = match target {
+                Some(target) => browser.target_post_state(target),
+                None => browser.current_post_state(),
+            };
         }
         error
     });
@@ -258,7 +292,7 @@ pub(crate) fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> S
         Ok(()) => {
             let shots =
                 crate::browser::Browser::audit_shot_request(&params).unwrap_or((None, None));
-            if let Some(choice) = &shots.0 {
+            if target.is_none() && let Some(choice) = &shots.0 {
                 match browser.take_audit_screenshot(&method, "before", choice) {
                     Ok(path) => before_screenshot = Some(path),
                     Err(error) => audit_errors.push(format!(
@@ -267,8 +301,8 @@ pub(crate) fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> S
                     )),
                 }
             }
-            let outcome = execute_dispatch(app, browser, &method, &params);
-            if let Some(choice) = &shots.1 {
+            let outcome = execute_dispatch(app, browser, &method, &params, target);
+            if target.is_none() && let Some(choice) = &shots.1 {
                 match browser.take_audit_screenshot(&method, "after", choice) {
                     Ok(path) => after_screenshot = Some(path),
                     Err(error) => audit_errors.push(format!(
@@ -286,6 +320,7 @@ pub(crate) fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> S
         before_screenshot.as_deref(),
         after_screenshot.as_deref(),
         &audit_errors,
+        target,
     );
     browser.record_audit(
         &method,
@@ -298,19 +333,132 @@ pub(crate) fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> S
     outcome_json(result)
 }
 
+/// Preflight shared by ordinary and dedicated bridge dispatch. Keeps the
+/// existing input-mode, audit, confirmation, URL policy and trusted-input
+/// checks; a bound request additionally validates its target binding (pinned
+/// post_state) and rejects methods/tab selectors that would leave the target.
+pub(crate) fn preflight_dispatch(
+    browser: &Browser,
+    method: &str,
+    params: &Value,
+    target: Option<&BrowserTarget>,
+) -> Result<(), BrowserError> {
+    let checked: Result<(), BrowserError> = (|| {
+        if let Some(target) = target {
+            browser.check_target_binding(target)?;
+            if !BOUND_METHODS.contains(&method) {
+                return Err(browser.scope_bound_error(
+                    target,
+                    "param_error",
+                    format!("method `{method}` is not allowed on a bound browser target"),
+                ));
+            }
+            if let Some(raw) = params
+                .get("tabId")
+                .or_else(|| params.get("tab"))
+                .and_then(Value::as_str)
+                && raw != target.tab_id
+            {
+                return Err(browser.scope_bound_error(
+                    target,
+                    "param_error",
+                    format!(
+                        "bound request tabId {raw} does not match the owned target {}",
+                        target.tab_id
+                    ),
+                ));
+            }
+            if method == "navigate" {
+                if params.get("newTab").and_then(Value::as_bool) == Some(true) {
+                    return Err(browser.scope_bound_error(
+                        target,
+                        "param_error",
+                        "navigate on a bound target cannot open a new tab",
+                    ));
+                }
+                if crate::browser::explicit_profile(params)?.is_some() {
+                    return Err(browser.scope_bound_error(
+                        target,
+                        "param_error",
+                        "navigate on a bound target cannot change the browser profile",
+                    ));
+                }
+            }
+        }
+        let input_mode = crate::browser::requested_input_mode(params)?;
+        crate::browser::Browser::audit_shot_request(params)?;
+        if let Some(confirm) = params.get("confirm")
+            && !confirm.is_null()
+            && !confirm.is_boolean()
+        {
+            return Err(BrowserError::new("param_error", "confirm must be a boolean"));
+        }
+        browser.check_confirmation_with(method, params, None)?;
+        if matches!(method, "open" | "navigate") {
+            let url = params
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("about:blank");
+            let parsed_url = crate::browser::parse_url(url)
+                .map_err(|error| BrowserError::new("invalid_url", error))?;
+            browser.check_url_policy_with(&parsed_url, None)?;
+        }
+        if input_mode == crate::browser::InputMode::Trusted {
+            if target.is_some() {
+                return Err(BrowserError::new(
+                    "trusted_input_unavailable",
+                    "trusted desktop input is not available on a bound browser target; use inputMode:\"synthetic\" or call handOff",
+                ));
+            }
+            if !crate::browser::supports_trusted_input(method) {
+                return Err(BrowserError::new(
+                    "trusted_input_unavailable",
+                    format!(
+                        "trusted input is not supported for `{method}`; use inputMode:\"synthetic\" or call handOff"
+                    ),
+                ));
+            }
+        }
+        if let Some(target) = target {
+            let shots = crate::browser::Browser::audit_shot_request(params)?;
+            if shots.0.is_some() || shots.1.is_some() {
+                return Err(browser.scope_bound_error(
+                    target,
+                    "param_error",
+                    "audit screenshots are not available on a bound browser target",
+                ));
+            }
+        }
+        Ok(())
+    })();
+    checked.map_err(|mut error| {
+        if error.post_state.is_none() {
+            error.post_state = match target {
+                Some(target) => browser.target_post_state(target),
+                None => browser.current_post_state(),
+            };
+        }
+        error
+    })
+}
+
 fn attach_audit_meta(
     browser: &Arc<Browser>,
     result: &mut Result<CallReply, BrowserError>,
     before: Option<&str>,
     after: Option<&str>,
     errors: &[String],
+    target: Option<&BrowserTarget>,
 ) {
     if before.is_none() && after.is_none() && errors.is_empty() {
         return;
     }
     let ensure_state = |post_state: Option<Value>| -> Value {
         let mut state = post_state
-            .or_else(|| browser.current_post_state())
+            .or_else(|| match target {
+                Some(target) => browser.target_post_state(target),
+                None => browser.current_post_state(),
+            })
             .unwrap_or_else(|| json!({}));
         if !state.is_object() {
             state = json!({});
@@ -442,12 +590,72 @@ fn dispatch_open_url(
     }
 }
 
+fn dispatch_open_url_bound(
+    app: &AppHandle,
+    browser: &Arc<Browser>,
+    target: &BrowserTarget,
+    params: &Value,
+) -> Result<CallReply, BrowserError> {
+    let url = params
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("about:blank");
+    let parsed = crate::browser::parse_url(url).map_err(|error| {
+        BrowserError::new("invalid_url", error).with_post_state(browser.target_post_state(target))
+    })?;
+    if let Some(raw) = params
+        .get("tabId")
+        .or_else(|| params.get("tab"))
+        .and_then(Value::as_str)
+        && raw != target.tab_id
+    {
+        return Err(browser.scope_bound_error(
+            target,
+            "param_error",
+            format!(
+                "navigate tabId {raw} does not match the owned target {}",
+                target.tab_id
+            ),
+        ));
+    }
+    let target_url = parsed.to_string();
+    browser.navigate_bound(app, target, parsed, target_url.clone())?;
+    show_pane(app, &target_url, Some(&target.tab_id));
+    Ok(CallReply::new(
+        json!({
+            "url": target_url,
+            "tabId": target.tab_id,
+        }),
+        browser.target_post_state(target),
+    ))
+}
+
 fn execute_dispatch(
     app: &AppHandle,
     browser: &Arc<Browser>,
     method: &str,
     params: &Value,
+    target: Option<&BrowserTarget>,
 ) -> Result<CallReply, BrowserError> {
+    if let Some(target) = target {
+        return match method {
+            "navigate" => dispatch_open_url_bound(app, browser, target, params),
+            "waitFor" => browser.wait_for_on_target(target, params),
+            "waitForFunction" => browser.wait_for_function_on_target(target, params),
+            "evaluate" => browser.evaluate_on_target(target, params),
+            _ => {
+                let input_mode = crate::browser::requested_input_mode(params)?;
+                if input_mode == crate::browser::InputMode::Trusted {
+                    return Err(browser.scope_bound_error(
+                        target,
+                        "trusted_input_unavailable",
+                        "trusted desktop input is not available on a bound browser target; use inputMode:\"synthetic\" or call handOff",
+                    ));
+                }
+                browser.call_on_target(target, method, params)
+            }
+        };
+    }
     match method {
         "handOff" => browser.hand_off(Some(app), params),
         "setPolicy" => browser.set_policy(params),

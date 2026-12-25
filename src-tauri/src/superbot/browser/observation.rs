@@ -22,6 +22,15 @@ pub(super) struct RefEntry {
     pub kind: String,
 }
 
+/// Page document + snapshot identity captured from the runtime's post_state.
+/// Host actions bind to this guard so a new document or reassigned snapshot
+/// cannot be mistaken for the observation the planner acted on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PageGuard {
+    pub document_id: String,
+    pub snapshot_id: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Observation {
     pub url: String,
@@ -31,6 +40,8 @@ pub(super) struct Observation {
     pub refs: Vec<RefEntry>,
     pub has_password: bool,
     pub has_captcha: bool,
+    pub document_id: String,
+    pub snapshot_id: String,
 }
 
 /// 去掉控制字符、替换尖括号并截断，防止页面文本逃逸资料围栏。
@@ -115,6 +126,12 @@ impl Observation {
     fn from_post_state(&mut self, post_state: &Value) {
         self.url = string_at(post_state, "url", 512);
         self.title = string_at(post_state, "title", 160);
+        self.document_id = string_at(post_state, "documentId", 64);
+        self.snapshot_id = match post_state.get("snapshotId") {
+            Some(Value::String(text)) => sanitize_page_text(text, 32),
+            Some(Value::Number(number)) => sanitize_page_text(&number.to_string(), 32),
+            _ => String::new(),
+        };
         self.focused = match post_state.get("focused") {
             Some(Value::Object(object)) => {
                 let tag = string_at(&Value::Object(object.clone()), "tag", 16);
@@ -193,7 +210,21 @@ impl Observation {
         }
         self.has_password.hash(&mut hasher);
         self.has_captcha.hash(&mut hasher);
+        self.document_id.hash(&mut hasher);
+        self.snapshot_id.hash(&mut hasher);
         hasher.finish()
+    }
+
+    /// Host-side guard for dedicated page actions; only present when both the
+    /// document and snapshot identities were reported by the page runtime.
+    pub(super) fn page_guard(&self) -> Option<PageGuard> {
+        if self.document_id.is_empty() || self.snapshot_id.is_empty() {
+            return None;
+        }
+        Some(PageGuard {
+            document_id: self.document_id.clone(),
+            snapshot_id: self.snapshot_id.clone(),
+        })
     }
 
     /// 供模型提示使用的紧凑 JSON，带长度上限且字段均已净化。

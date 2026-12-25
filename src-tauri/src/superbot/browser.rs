@@ -16,6 +16,8 @@ mod plan;
 mod runner;
 
 #[cfg(test)]
+mod guard_tests;
+#[cfg(test)]
 mod loop_tests;
 
 use std::path::PathBuf;

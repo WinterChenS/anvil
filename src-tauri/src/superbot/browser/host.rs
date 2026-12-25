@@ -9,11 +9,15 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::browser::{Browser, BrowserHandle, BrowserProfile, SHOW_EVENT};
-use crate::superbot::browser::observation::Observation;
+use crate::browser::{Browser, BrowserHandle, BrowserProfile, BrowserTarget, SHOW_EVENT};
+use crate::superbot::browser::observation::{Observation, PageGuard};
 use crate::superbot::browser::plan::{self, Step};
 
 use super::Limits;
+
+/// Upper bound a dedicated action waits for target readiness/position before
+/// returning an explainable refusal instead of acting on an unstable target.
+pub(super) const DEDICATED_GUARD_WAIT_MS: u64 = 250;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TabState {
@@ -24,10 +28,11 @@ pub(super) enum TabState {
     Lost(String),
 }
 
-/// 创建标签前的快照与新快照对比，只接受“本次新建且当前活跃的隔离标签”。
-///
-/// `tabs_payload()` 在建表临界区之后返回整个标签列表，单看 `activeId`
-/// 可能指到已有标签或并发打开的其他标签；归属必须由集合差证明。
+/// Legacy snapshot-diff ownership check kept for its historical regression
+/// test. Production creation now returns the exact created id/generation from
+/// `Browser::new_dedicated_tab`, so `AppHost::prepare` no longer infers
+/// ownership from a later `activeId` payload.
+#[allow(dead_code)]
 pub(super) fn select_created_tab(
     before: &Value,
     after: &Value,
@@ -150,6 +155,51 @@ pub(super) fn preflight_step(owned_tab_id: &str, step: &Step) -> Result<(), Stri
     Ok(())
 }
 
+/// Methods that act on the observed page document and therefore carry the
+/// host-injected `__guard` (page document + snapshot identity + dedicated fast
+/// path). Reads and waitFor don't carry it so a wait may cross a navigation.
+pub(super) fn method_uses_page_guard(method: &str) -> bool {
+    matches!(method, "click" | "fill" | "press" | "hover" | "scroll" | "navigate")
+}
+
+/// Build the exact bridge params for one dedicated step: the owned tabId is
+/// pinned by the host and, for page actions, the host-injected `__guard`
+/// binds the action to the document/snapshot from the latest observation.
+/// Model-supplied `__guard` is rejected earlier by `plan::parse_plan_output`.
+pub(super) fn step_params_for_target(
+    step: &Step,
+    target: &BrowserTarget,
+    guard: Option<&PageGuard>,
+) -> Value {
+    let mut params = step.params.clone();
+    let object = match params.as_object_mut() {
+        Some(object) => object,
+        None => {
+            params = json!({});
+            params.as_object_mut().expect("params object")
+        }
+    };
+    object.insert("tabId".to_string(), json!(target.tab_id));
+    // Host owns the guard: strip any caller-supplied copy before injecting.
+    object.remove("__guard");
+    if method_uses_page_guard(&step.method)
+        && let Some(guard) = guard
+        && !guard.document_id.is_empty()
+        && !guard.snapshot_id.is_empty()
+    {
+        object.insert(
+            "__guard".to_string(),
+            json!({
+                "documentId": guard.document_id,
+                "snapshotId": guard.snapshot_id,
+                "fast": true,
+                "waitMs": DEDICATED_GUARD_WAIT_MS,
+            }),
+        );
+    }
+    params
+}
+
 /// 清理时只能关闭本任务拥有的标签。
 pub(super) fn should_close_tab(owned_tab_id: &str, tab_id: &str, keep_open: bool) -> bool {
     !keep_open && owned_tab_id == tab_id
@@ -167,42 +217,47 @@ pub(super) trait Host {
 pub(super) struct AppHost {
     app: AppHandle,
     browser: Arc<Browser>,
-    tab_id: String,
+    target: BrowserTarget,
+    page_guard: Option<PageGuard>,
 }
 
 impl AppHost {
-    /// 为一项浏览器任务打开专属隔离标签并请求右侧面板展示。
+    /// 为一项浏览器任务打开专属隔离标签并请求右侧面板展示。标签归属由
+    /// 创建临界区直接返回的 id/代次证明，不从之后的 activeId 反推。
     pub(super) fn prepare(app: &AppHandle) -> Result<Self, String> {
         let browser = app
             .try_state::<BrowserHandle>()
             .map(|handle| handle.get())
             .ok_or_else(|| "浏览器运行时尚未就绪".to_string())?;
-        let before = browser.tabs_payload();
-        let payload = browser.new_tab_with_profile(
+        let target = browser.new_dedicated_tab(
             app,
             Some("about:blank".to_string()),
-            true,
             BrowserProfile::Isolated,
         )?;
-        let tab_id = select_created_tab(&before, &payload, BrowserProfile::Isolated.as_str())?;
         let _ = app.emit(
             SHOW_EVENT,
-            json!({ "url": "about:blank", "tabId": tab_id, "profile": "isolated" }),
+            json!({
+                "url": "about:blank",
+                "tabId": target.tab_id,
+                "profile": target.profile.as_str(),
+            }),
         );
         Ok(Self {
             app: app.clone(),
             browser,
-            tab_id,
+            target,
+            page_guard: None,
         })
     }
 
     pub(super) fn tab_id(&self) -> &str {
-        &self.tab_id
+        &self.target.tab_id
     }
 
     fn dispatch_bridge(&self, method: &str, params: Value) -> Value {
         let body = json!({ "method": method, "params": params }).to_string();
-        let raw = crate::bridge::dispatch(&self.app, &self.browser, &body);
+        let raw =
+            crate::bridge::dispatch_for_target(&self.app, &self.browser, &body, &self.target);
         serde_json::from_str::<Value>(&raw).unwrap_or_else(|error| {
             json!({
                 "ok": false,
@@ -215,15 +270,18 @@ impl AppHost {
 
 impl Host for AppHost {
     fn tab_id(&self) -> &str {
-        &self.tab_id
+        &self.target.tab_id
     }
 
     fn check(&mut self, tab_id: &str) -> TabState {
         let payload = self.browser.tabs_payload();
-        if let Err(state) = tab_gate(&payload, &self.tab_id, tab_id) {
+        if let Err(state) = tab_gate(&payload, &self.target.tab_id, tab_id) {
             return state;
         }
-        if !self.browser.is_open() {
+        if let Err(error) = self.browser.check_target_binding(&self.target) {
+            return TabState::Lost(error.message);
+        }
+        if !self.browser.target_is_open(&self.target) {
             return TabState::Hidden("浏览器面板未打开或页面不可见".to_string());
         }
         let Some(window) = self.app.get_window("main") else {
@@ -238,23 +296,18 @@ impl Host for AppHost {
     }
 
     fn execute(&mut self, step: &Step) -> Value {
-        if let Err(error) = preflight_step(&self.tab_id, step) {
+        if let Err(error) = preflight_step(&self.target.tab_id, step) {
             return json!({ "ok": false, "code": "host_error", "error": error });
         }
-        let mut params = step.params.clone();
-        if let Some(object) = params.as_object_mut() {
-            object.insert("tabId".to_string(), json!(step.tab_id));
-        } else {
-            params = json!({ "tabId": step.tab_id });
-        }
+        let params = step_params_for_target(step, &self.target, self.page_guard.as_ref());
         self.dispatch_bridge(&step.method, params)
     }
 
     fn observe(&mut self, tab_id: &str, limits: &Limits) -> Result<Observation, String> {
-        if tab_id != self.tab_id {
+        if tab_id != self.target.tab_id {
             return Err(format!(
                 "观察请求的标签 {tab_id} 不属于本任务的专属标签 {}",
-                self.tab_id
+                self.target.tab_id
             ));
         }
         let params = json!({
@@ -270,11 +323,13 @@ impl Host for AppHost {
                 .to_string();
             return Err(error);
         }
-        Ok(Observation::from_reply(&reply, limits))
+        let observation = Observation::from_reply(&reply, limits);
+        self.page_guard = observation.page_guard();
+        Ok(observation)
     }
 
     fn cleanup(&mut self, tab_id: &str, keep_open: bool) {
-        if should_close_tab(&self.tab_id, tab_id, keep_open) {
+        if should_close_tab(&self.target.tab_id, tab_id, keep_open) {
             let _ = self.browser.close_tab(&self.app, tab_id);
         }
     }
