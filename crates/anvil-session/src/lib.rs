@@ -26,6 +26,7 @@ pub mod export;
 pub mod extensions;
 pub mod memory;
 pub mod model;
+pub mod native_subagents;
 pub mod persona;
 pub mod preview;
 pub mod rail;

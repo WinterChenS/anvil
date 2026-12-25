@@ -38,7 +38,18 @@ pub const RESOURCE_SUBDIR: &str = "runtime/pi";
 pub const DIR_ENV: &str = "ANVIL_BUNDLED_PI_DIR";
 
 /// The manifest schema this build understands.
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
+
+/// One package in the pinned `pi-subagents` runtime dependency closure.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClosurePackage {
+    pub name: String,
+    pub version: String,
+    pub path: String,
+    pub license: String,
+    pub sha256: String,
+}
 
 /// `manifest.json`, written by `anvil-devtools bundle-pi`.
 #[derive(Debug, Clone, Deserialize)]
@@ -52,10 +63,24 @@ pub struct Manifest {
     pub node: String,
     pub pi_package: String,
     pub pi_version: String,
+    #[serde(default)]
+    pub pi_license: String,
     pub cli: String,
     pub pi_ai: String,
     pub subagent_source: String,
     pub package_dir: String,
+    #[serde(default)]
+    pub subagents_package: String,
+    #[serde(default)]
+    pub subagents_version: String,
+    #[serde(default)]
+    pub subagents_entry: String,
+    #[serde(default)]
+    pub subagents_license: String,
+    #[serde(default)]
+    pub subagents_license_file: String,
+    #[serde(default)]
+    pub subagents_closure: Vec<ClosurePackage>,
     #[serde(default)]
     pub licenses: Vec<String>,
     #[serde(default)]
@@ -75,6 +100,17 @@ pub struct BundledPi {
     pub pi_ai: PathBuf,
     /// `examples/extensions/subagent`, which the app installs for delegation.
     pub subagent_source: PathBuf,
+    /// Pi's package root (`pi/node_modules/@earendil-works/pi-coding-agent`).
+    pub package_dir: PathBuf,
+    /// The bundled `pi-subagents` package directory.
+    pub subagents: PathBuf,
+    /// `pi-subagents`'s Pi extension entry (`bundle/index.js`).
+    pub subagents_entry: PathBuf,
+    /// The license text shipped with `pi-subagents`.
+    pub subagents_license_file: PathBuf,
+    pub pi_license: String,
+    pub subagents_version: String,
+    pub subagents_license: String,
     /// Pi's agent directory: `PI_CODING_AGENT_DIR`, i.e. the Anvil data dir.
     pub agent_dir: PathBuf,
     /// User-level skill root: `<agent_dir>/skill`.
@@ -198,12 +234,92 @@ impl BundledPi {
         let cli = resolve(&root, &manifest.cli)?;
         let pi_ai = resolve(&root, &manifest.pi_ai)?;
         let subagent_source = resolve(&root, &manifest.subagent_source)?;
+        let package_dir = resolve(&root, &manifest.package_dir)?;
+        let subagents = resolve(&root, &manifest.subagents_package)?;
+        let subagents_entry = resolve(&root, &manifest.subagents_entry)?;
+        let subagents_license_file = resolve(&root, &manifest.subagents_license_file)?;
+        if manifest.pi_license.trim().is_empty() {
+            return Err(format!(
+                "the bundled Pi manifest {} records no license for {}",
+                manifest_path.display(),
+                manifest.pi_package
+            ));
+        }
+        if manifest.subagents_license.trim().is_empty() {
+            return Err(format!(
+                "the bundled Pi manifest {} records no license for pi-subagents",
+                manifest_path.display()
+            ));
+        }
+        if manifest.subagents_closure.is_empty() {
+            return Err(format!(
+                "the bundled Pi manifest {} contains no pi-subagents dependency closure",
+                manifest_path.display()
+            ));
+        }
+        for package in &manifest.subagents_closure {
+            let path = resolve(&root, &package.path)?;
+            if !path.is_dir() {
+                return Err(format!(
+                    "the bundled Pi runtime is incomplete: {} is not a directory",
+                    path.display()
+                ));
+            }
+            if package.name.trim().is_empty()
+                || package.version.trim().is_empty()
+                || package.license.trim().is_empty()
+                || package.sha256.trim().is_empty()
+            {
+                return Err(format!(
+                    "the bundled Pi manifest {} has an incomplete closure record for {:?}",
+                    manifest_path.display(),
+                    package.path
+                ));
+            }
+        }
+        let subagents_meta = std::fs::read_to_string(subagents.join("package.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+        let Some(subagents_meta) = subagents_meta else {
+            return Err(format!(
+                "the bundled Pi runtime is incomplete: {}/package.json cannot be read; reinstall Anvil",
+                subagents.display()
+            ));
+        };
+        let name = subagents_meta.get("name").and_then(serde_json::Value::as_str);
+        let version = subagents_meta
+            .get("version")
+            .and_then(serde_json::Value::as_str);
+        let license = subagents_meta
+            .get("license")
+            .and_then(serde_json::Value::as_str);
+        if name != Some("pi-subagents")
+            || version != Some(manifest.subagents_version.as_str())
+            || license != Some(manifest.subagents_license.as_str())
+        {
+            return Err(format!(
+                "the bundled pi-subagents manifest disagrees with {}: expected {} {}, found {:?}/{:?}/{:?}; reinstall Anvil",
+                subagents.join("package.json").display(),
+                manifest.subagents_version,
+                manifest.subagents_license,
+                name,
+                version,
+                license
+            ));
+        }
         Ok(Self {
             root,
             node,
             cli,
             pi_ai,
             subagent_source,
+            package_dir,
+            subagents,
+            subagents_entry,
+            subagents_license_file,
+            pi_license: manifest.pi_license,
+            subagents_version: manifest.subagents_version,
+            subagents_license: manifest.subagents_license,
             agent_dir: plain(data_dir),
             skill_root: plain(data_dir).join("skill"),
             node_version: manifest.node_version,
@@ -582,7 +698,7 @@ mod tests {
         let platform = host_platform();
         format!(
             r#"{{
-  "schema": 1,
+  "schema": 2,
   "target": "{platform}-{arch}",
   "platform": "{platform}",
   "arch": "{arch}",
@@ -590,11 +706,26 @@ mod tests {
   "node": "node/bin/node",
   "piPackage": "@earendil-works/pi-coding-agent",
   "piVersion": "1.6.0",
+  "piLicense": "MIT",
   "cli": "pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
   "piAi": "pi/node_modules/@earendil-works/pi-ai/dist/providers/all.js",
   "subagentSource": "pi/node_modules/@earendil-works/pi-coding-agent/examples/extensions/subagent",
   "packageDir": "pi/node_modules/@earendil-works/pi-coding-agent",
-  "licenses": ["node/LICENSE"]
+  "subagentsPackage": "pi/node_modules/pi-subagents",
+  "subagentsVersion": "0.91.0",
+  "subagentsEntry": "pi/node_modules/pi-subagents/bundle/index.js",
+  "subagentsLicense": "MIT",
+  "subagentsLicenseFile": "pi/node_modules/pi-subagents/LICENSE",
+  "subagentsClosure": [
+    {{
+      "name": "pi-subagents",
+      "version": "0.91.0",
+      "path": "pi/node_modules/pi-subagents",
+      "license": "MIT",
+      "sha256": "00"
+    }}
+  ],
+  "licenses": ["node/LICENSE", "pi/node_modules/pi-subagents/LICENSE"]
 }}"#
         )
     }
@@ -614,6 +745,15 @@ mod tests {
                 "pi/node_modules/@earendil-works/pi-coding-agent/examples/extensions/subagent/index.ts",
                 "//",
             ),
+            (
+                "pi/node_modules/pi-subagents/package.json",
+                r#"{"name":"pi-subagents","version":"0.91.0","license":"MIT","pi":{"extensions":["./bundle/index.js"]}}"#,
+            ),
+            (
+                "pi/node_modules/pi-subagents/bundle/index.js",
+                "// extension",
+            ),
+            ("pi/node_modules/pi-subagents/LICENSE", "MIT\n"),
         ] {
             let path = root.join(relative);
             std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
@@ -689,6 +829,17 @@ mod tests {
         let error = BundledPi::from_dir(&root, &root.join("data")).expect_err("must fail");
         assert!(error.contains("plan9"), "{error}");
         assert!(error.contains(host_platform()), "{error}");
+    }
+
+    #[test]
+    fn a_manifest_from_the_old_schema_is_refused() {
+        let root = scratch("old-schema");
+        stage(&root);
+        write_manifest(&root, &good_manifest().replace("\"schema\": 2", "\"schema\": 1"));
+        let error = BundledPi::from_dir(&root, &root.join("data")).expect_err("old schema must fail");
+        assert!(error.contains("version 1"), "{error}");
+        assert!(error.contains("understands 2"), "{error}");
+        assert!(error.contains("reinstall Anvil"), "{error}");
     }
 
     #[test]

@@ -1,0 +1,49 @@
+Anvil bundled Pi runtime — third-party notices
+==============================================
+
+This runtime bundle carries the following third-party packages. Each package is
+distributed under the license its own package.json declares and ships with the
+license text included in its npm tarball/package directory where upstream
+provides one.
+
+@earendil-works/pi-coding-agent 1.11.0
+  License: MIT (declared in package.json; the npm tarball ships no standalone
+  LICENSE file, so this notice records the package, version, license and source)
+  Source: https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.11.0.tgz
+  Integrity: sha512-fbrXgetaUwe5gn6rU4KUe5kzqZOzuupjmerbTNCa+0KPtkdJpVUkQEMC1WF93T1zT6qC+oOk961uUFKv24WbPA==
+  Repository: https://github.com/earendil-works/pi
+
+pi-subagents 0.91.0
+  License: MIT
+  Copyright (c) 2026 Nico Bailon
+  Source: https://registry.npmjs.org/pi-subagents/-/pi-subagents-0.91.0.tgz
+  Integrity: sha512-dLDCSAYWqO9kRz92hA1JFnj7cBA32PDg0Q9TrHSkrx7h/qT3aceG0bNQIMWm6oBSd8Ao7x/Oz1VKyBOzraw9wg==
+  Repository: https://github.com/nicobailon/pi-subagents
+  Full license text: pi/node_modules/pi-subagents/LICENSE
+
+pi-subagents runtime dependencies (full closure, pinned in
+src-tauri/runtime-pi/package-lock.json):
+  @js-temporal/polyfill 0.5.1 (ISC), jsbi 4.3.2 (Apache-2.0),
+  acorn 8.18.0 (MIT), jiti 2.7.0 (MIT), undici 8.12.4 (MIT),
+  yaml 2.8.3 (ISC, nested under pi-subagents; distinct from Pi's yaml 2.9.0)
+
+MIT License text
+----------------
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

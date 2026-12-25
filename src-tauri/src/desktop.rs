@@ -742,6 +742,7 @@ fn start_bundled_runtime(app: &tauri::App) {
     let handle = app.handle().clone();
     let host = app.state::<HostState>();
     let data_dir = host.config.data_dir.clone();
+    let subagent_mode = anvil_session::native_subagents::read_mode(&data_dir);
     let result = crate::bundled::load(&handle, &data_dir);
     host.set_pi(&result);
     // Tell the catalogue as well, in both outcomes. A loaded bundle is the only
@@ -777,6 +778,16 @@ fn start_bundled_runtime(app: &tauri::App) {
                     .config
                     .log
                     .info(&format!("pi: skill root not registered: {error}")),
+            }
+            if subagent_mode == anvil_session::native_subagents::SubagentRuntimeMode::Native {
+                match anvil_session::native_subagents::startup_check(bundle, &data_dir) {
+                    Ok(summary) => host.config.log.info(&format!(
+                        "pi-subagents: startup assertions passed: {summary}"
+                    )),
+                    Err(error) => host.config.log.info(&format!(
+                        "pi-subagents: native startup assertions failed (execution stays blocked): {error}"
+                    )),
+                }
             }
         }
         Err(error) => {
@@ -843,60 +854,70 @@ fn start_bundled_runtime(app: &tauri::App) {
         }
     }
 
-    // Delegation is part of the shipped runtime, not an optional plugin the
-    // reader has to discover in settings. Install it once when this build first
-    // sees a profile; `install_pi_subagent` is idempotent and leaves agent and
-    // prompt files the user edited alone.
-    {
-        use anvil_session::extensions::{install_pi_subagent, pi_subagent_status};
-        let before = pi_subagent_status();
-        if !before.installed && before.can_install {
-            match install_pi_subagent() {
-                Ok(report) => host.config.log.info(&format!(
-                    "pi: installed the bundled subagent extension ({} agent(s), {} prompt(s))",
-                    report.status.agents, report.status.prompts
-                )),
-                Err(error) => host.config.log.info(&format!(
-                    "pi: could not install the bundled subagent extension: {}",
-                    error.to_wire()
-                )),
+    if subagent_mode == anvil_session::native_subagents::SubagentRuntimeMode::Native {
+        // Native mode is selected but PI-SUBAGENT-03/04 gates are not passed:
+        // keep legacy extension files/agents untouched and do not install
+        // legacy subagent/background extensions. Real conversations fail
+        // closed in `session.rs`; rollback is writing `legacy` to the switch.
+        host.config.log.info(&format!(
+            "pi-subagents: runtime mode=native (execution blocked pending PI-SUBAGENT-03/04; legacy extension install skipped)"
+        ));
+    } else {
+        // Delegation is part of the shipped runtime, not an optional plugin the
+        // reader has to discover in settings. Install it once when this build first
+        // sees a profile; `install_pi_subagent` is idempotent and leaves agent and
+        // prompt files the user edited alone.
+        {
+            use anvil_session::extensions::{install_pi_subagent, pi_subagent_status};
+            let before = pi_subagent_status();
+            if !before.installed && before.can_install {
+                match install_pi_subagent() {
+                    Ok(report) => host.config.log.info(&format!(
+                        "pi: installed the bundled subagent extension ({} agent(s), {} prompt(s))",
+                        report.status.agents, report.status.prompts
+                    )),
+                    Err(error) => host.config.log.info(&format!(
+                        "pi: could not install the bundled subagent extension: {}",
+                        error.to_wire()
+                    )),
+                }
             }
         }
-    }
 
-    // The tool that lets a long job outlive its turn. Installed next to
-    // `subagent` (it imports that extension's agent discovery), and refreshed
-    // on every launch so an upgrade replaces the copy the old build wrote.
-    match anvil_session::extensions::install_background_extension() {
-        Ok(report) if report.written > 0 => host.config.log.info(&format!(
-            "pi: installed the background worker extension at {}",
-            report.dir
-        )),
-        Ok(_) => {}
-        Err(error) => host.config.log.info(&format!(
-            "pi: could not install the background worker extension: {}",
-            error.to_wire()
-        )),
-    }
-
-    // A sub agent saved by an older build has a row and no file, so pi has never
-    // been able to delegate to it. Reconcile once at startup instead of waiting
-    // for the user to press 保存 again.
-    let catalog = app.state::<CatalogState>();
-    match catalog.with_service(|service| service.snapshot().map_err(|error| error.to_wire())) {
-        Ok(snapshot) => {
-            let report = crate::subagents::sync_agents(&snapshot.agents);
-            if !report.is_noop() {
-                host.config.log.info(&crate::subagents::summary(
-                    crate::subagents::agents_dir(),
-                    &report,
-                ));
-            }
+        // The tool that lets a long job outlive its turn. Installed next to
+        // `subagent` (it imports that extension's agent discovery), and refreshed
+        // on every launch so an upgrade replaces the copy the old build wrote.
+        match anvil_session::extensions::install_background_extension() {
+            Ok(report) if report.written > 0 => host.config.log.info(&format!(
+                "pi: installed the background worker extension at {}",
+                report.dir
+            )),
+            Ok(_) => {}
+            Err(error) => host.config.log.info(&format!(
+                "pi: could not install the background worker extension: {}",
+                error.to_wire()
+            )),
         }
-        Err(error) => host
-            .config
-            .log
-            .info(&format!("subagents: not synced at startup: {error}")),
+
+        // A sub agent saved by an older build has a row and no file, so pi has never
+        // been able to delegate to it. Reconcile once at startup instead of waiting
+        // for the user to press 保存 again.
+        let catalog = app.state::<CatalogState>();
+        match catalog.with_service(|service| service.snapshot().map_err(|error| error.to_wire())) {
+            Ok(snapshot) => {
+                let report = crate::subagents::sync_agents(&snapshot.agents);
+                if !report.is_noop() {
+                    host.config.log.info(&crate::subagents::summary(
+                        crate::subagents::agents_dir(),
+                        &report,
+                    ));
+                }
+            }
+            Err(error) => host
+                .config
+                .log
+                .info(&format!("subagents: not synced at startup: {error}")),
+        }
     }
 }
 

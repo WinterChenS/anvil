@@ -219,14 +219,31 @@ impl SessionState {
         // install that is `node <cli>` with the data root pinned; for a damaged
         // one it is an adapter that refuses every turn with the loader's reason;
         // only a development host falls back to whatever `pi` PATH offers.
-        let registry = match (self.bundled_pi(), self.pi_failure()) {
-            (Some(bundle), _) => anvil_session::default_registry_with_pi(std::sync::Arc::new(
-                anvil_session::adapters::pi::PiAdapter::bundled((*bundle).clone()),
-            )),
-            (None, Some(reason)) => anvil_session::default_registry_with_pi(std::sync::Arc::new(
+        let data_dir = self
+            .database
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let subagent_mode = anvil_session::native_subagents::read_mode(&data_dir);
+        let registry = if subagent_mode == anvil_session::native_subagents::SubagentRuntimeMode::Native {
+            // Native execution is gated behind PI-SUBAGENT-03 (permission
+            // hardening) and PI-SUBAGENT-04 (host lifecycle), neither of which
+            // has passed. Fail closed instead of loading legacy tools or
+            // starting a half-wired native path; history/read paths still work.
+            let reason = anvil_session::native_subagents::execution_block_reason(&data_dir);
+            anvil_session::default_registry_with_pi(std::sync::Arc::new(
                 anvil_session::adapters::pi::PiAdapter::unavailable(reason),
-            )),
-            (None, None) => anvil_session::default_registry(),
+            ))
+        } else {
+            match (self.bundled_pi(), self.pi_failure()) {
+                (Some(bundle), _) => anvil_session::default_registry_with_pi(std::sync::Arc::new(
+                    anvil_session::adapters::pi::PiAdapter::bundled((*bundle).clone()),
+                )),
+                (None, Some(reason)) => anvil_session::default_registry_with_pi(std::sync::Arc::new(
+                    anvil_session::adapters::pi::PiAdapter::unavailable(reason),
+                )),
+                (None, None) => anvil_session::default_registry(),
+            }
         };
         let mut service = SessionService::new(
             store,
@@ -2036,6 +2053,87 @@ mod tests {
         );
         // Missing catalog must not break observability.
         assert!(catalog_agent_names(&dir.join("missing.sqlite")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_native_switch_fails_closed_while_legacy_remains_the_default() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join(".tmp")
+            .join("test")
+            .join("host-session")
+            .join("native-switch");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let state = SessionState::new(
+            dir.join("sessions.sqlite"),
+            dir.join("state"),
+            dir.join("catalog.sqlite"),
+        );
+        // Default (absent switch) is legacy: initialization succeeds exactly as
+        // before, with no native policy generated.
+        state.ensure().expect("legacy init");
+        assert!(!dir.join("pi-subagents").exists());
+
+        // Selecting native persists the switch, and real session opening now
+        // fails closed with the PI-SUBAGENT-03/04 gate reason.
+        anvil_session::native_subagents::write_mode(
+            &dir,
+            anvil_session::native_subagents::SubagentRuntimeMode::Native,
+        )
+        .expect("write switch");
+        assert_eq!(
+            anvil_session::native_subagents::read_mode(&dir),
+            anvil_session::native_subagents::SubagentRuntimeMode::Native
+        );
+        let native = SessionState::new(
+            dir.join("sessions.sqlite"),
+            dir.join("state"),
+            dir.join("catalog.sqlite"),
+        );
+        let mut agent = anvil_catalog::model::AgentRecord::default_persona();
+        agent.runtime_id = "pi".to_string();
+        agent.model_id = "model-1".to_string();
+        let spec = spec_for_agent(
+            agent,
+            vec![],
+            String::new(),
+            dir.join("work").to_string_lossy().into_owned(),
+            None,
+            "",
+        );
+        let error = native
+            .with_writer(|service| {
+                service
+                    .open(&spec)
+                    .map_err(|error| error.to_wire().to_string())
+            })
+            .expect_err("native mode must fail closed");
+        assert!(error.contains("PI-SUBAGENT-03"), "{error}");
+        assert!(error.contains("PI-SUBAGENT-04"), "{error}");
+        assert!(error.contains("legacy"), "{error}");
+        // Reads stay available.
+        native
+            .with_reader(|store| {
+                store
+                    .sessions(&SessionQuery::default())
+                    .map_err(|error| error.to_wire().to_string())
+            })
+            .expect("history remains readable");
+
+        // Rolling back to legacy restores the normal (non-blocked) path: the
+        // blocked reason disappears because the adapter is the regular bundled
+        // one or, in a test host without bundle resources, PATH discovery.
+        anvil_session::native_subagents::write_mode(
+            &dir,
+            anvil_session::native_subagents::SubagentRuntimeMode::Legacy,
+        )
+        .expect("rollback");
+        assert_eq!(
+            anvil_session::native_subagents::read_mode(&dir),
+            anvil_session::native_subagents::SubagentRuntimeMode::Legacy
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

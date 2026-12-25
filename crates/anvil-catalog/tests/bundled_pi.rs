@@ -100,6 +100,18 @@ fn stage_bundle(root: &Path, version: &str) -> BundledPi {
             .join("examples/extensions/subagent/prompts"),
     )
     .expect("prompts");
+    write(
+        &root.join("pi/node_modules/pi-subagents/package.json"),
+        br#"{"name":"pi-subagents","version":"0.91.0","license":"MIT","pi":{"extensions":["./bundle/index.js"]}}"#,
+    );
+    write(
+        &root.join("pi/node_modules/pi-subagents/bundle/index.js"),
+        b"// extension\n",
+    );
+    write(
+        &root.join("pi/node_modules/pi-subagents/LICENSE"),
+        b"MIT\n",
+    );
     let platform = anvil_catalog::runtime::bundled::host_platform();
     let arch = anvil_catalog::runtime::bundled::host_arch();
     let node = if cfg!(windows) {
@@ -111,7 +123,7 @@ fn stage_bundle(root: &Path, version: &str) -> BundledPi {
         &root.join("manifest.json"),
         format!(
             r#"{{
-  "schema": 1,
+  "schema": 2,
   "target": "{platform}-{arch}",
   "platform": "{platform}",
   "arch": "{arch}",
@@ -119,11 +131,20 @@ fn stage_bundle(root: &Path, version: &str) -> BundledPi {
   "node": "{node}",
   "piPackage": "@earendil-works/pi-coding-agent",
   "piVersion": "{version}",
+  "piLicense": "MIT",
   "cli": "{package_dir}/dist/bundle/cli.js",
   "piAi": "{package_dir}/node_modules/@earendil-works/pi-ai/dist/providers/all.js",
   "subagentSource": "{package_dir}/examples/extensions/subagent",
   "packageDir": "{package_dir}",
-  "licenses": ["node/LICENSE"]
+  "subagentsPackage": "pi/node_modules/pi-subagents",
+  "subagentsVersion": "0.91.0",
+  "subagentsEntry": "pi/node_modules/pi-subagents/bundle/index.js",
+  "subagentsLicense": "MIT",
+  "subagentsLicenseFile": "pi/node_modules/pi-subagents/LICENSE",
+  "subagentsClosure": [
+    {{"name":"pi-subagents","version":"0.91.0","path":"pi/node_modules/pi-subagents","license":"MIT","sha256":"00"}}
+  ],
+  "licenses": ["node/LICENSE", "pi/node_modules/pi-subagents/LICENSE"]
 }}"#
         )
         .as_bytes(),

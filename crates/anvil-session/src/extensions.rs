@@ -926,6 +926,13 @@ mod tests {
             cli: root.join("pi/dist/bundle/cli.js"),
             pi_ai: root.join("pi/dist/providers/all.js"),
             subagent_source: source.clone(),
+            package_dir: root.join("pi/node_modules/@earendil-works/pi-coding-agent"),
+            subagents: root.join("pi/node_modules/pi-subagents"),
+            subagents_entry: root.join("pi/node_modules/pi-subagents/bundle/index.js"),
+            subagents_license_file: root.join("pi/node_modules/pi-subagents/LICENSE"),
+            pi_license: "MIT".to_string(),
+            subagents_version: "0.91.0".to_string(),
+            subagents_license: "MIT".to_string(),
             agent_dir: data.clone(),
             skill_root: data.join("skill"),
             node_version: "24.16.0".to_string(),
@@ -1284,5 +1291,50 @@ mod tests {
         let third = install_shell_extension_into(&root).expect("update");
         assert_eq!(third.written, 1);
         assert!(std::fs::read_to_string(&entry).expect("read").contains("anvil-shell"));
+    }
+
+    #[test]
+    fn legacy_install_update_and_background_are_unchanged_by_a_native_switch() {
+        use crate::native_subagents::{read_mode, write_mode, SubagentRuntimeMode};
+
+        let root = temp_root("legacy-mode-regression");
+        let source = fake_source(&root);
+        let agent_dir = root.join("agent");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        // Native mode persisted in the isolated state file must not change the
+        // legacy copy/update/background paths or generate native config.
+        write_mode(&agent_dir, SubagentRuntimeMode::Native).expect("native switch");
+        assert_eq!(read_mode(&agent_dir), SubagentRuntimeMode::Native);
+
+        let first = install_into(&agent_dir, &source).expect("legacy install");
+        assert_eq!(first.written, 6, "{first:?}");
+        assert_eq!(first.skipped, 0);
+        assert!(first.status.installed);
+        let background = install_background_at(&agent_dir).expect("background companion");
+        assert_eq!(background.written, 1);
+        assert!(agent_dir.join("extensions/anvil-background/index.ts").is_file());
+
+        // A user-edited agent survives the update and the extension source moves.
+        let custom = agent_dir.join("agents/custom.md");
+        std::fs::write(&custom, "# mine\n").expect("custom");
+        std::fs::write(source.join("index.ts"), "// legacy v2\n").expect("v2");
+        let updated = install_into(&agent_dir, &source).expect("legacy update");
+        assert_eq!(
+            std::fs::read_to_string(agent_dir.join("extensions/subagent/index.ts")).expect("read"),
+            "// legacy v2\n"
+        );
+        assert_eq!(std::fs::read_to_string(&custom).expect("custom"), "# mine\n");
+        assert!(updated.status.update_available == false);
+
+        // Native config/policy was never generated in legacy-owned directories,
+        // and the switch rolls back to legacy by writing the same file.
+        assert!(!agent_dir.join("extensions/subagent/config.json").exists());
+        assert!(!agent_dir.join("pi-subagents/config.json").exists());
+        assert!(agent_dir.join("pi-subagents/runtime-mode.json").is_file());
+        write_mode(&agent_dir, SubagentRuntimeMode::Legacy).expect("rollback");
+        assert_eq!(read_mode(&agent_dir), SubagentRuntimeMode::Legacy);
+        let status = status_at(&agent_dir, Some(&source), false);
+        assert!(status.installed);
+        assert!(!status.update_available);
     }
 }

@@ -11,11 +11,18 @@
 //! ```text
 //! node/node.exe            Windows; `node/bin/node` on macOS and Linux
 //! node/LICENSE             Node's own licence, as distributed
-//! pi/package.json          the pinned dependency input
+//! pi/package.json          the pinned dependency input (Pi 1.11.0 + pi-subagents 0.91.0)
 //! pi/package-lock.json     ditto — `npm ci` only ever sees these two
+//! pi/THIRD_PARTY_NOTICES.txt  licence/notice records for the bundled runtime
 //! pi/node_modules/…        `npm ci --omit=dev --ignore-scripts` output
 //! manifest.json            what is inside, with hashes, for the host to check
 //! ```
+//!
+//! The dependency closure is validated package by package: Pi 1.11.0, the
+//! bundled `pi-subagents 0.91.0` extension, its complete runtime dependency
+//! closure (including the nested `yaml 2.8.3` distinct from Pi's `yaml 2.9.0`),
+//! peer resolution from the staged Pi packages, official registry URLs, license
+//! declarations/files and the absence of duplicate or unexpected copies.
 //!
 //! Nothing here talks to the network except the two documented reads: the
 //! official Node archive (verified against a pinned SHA-256) and the npm
@@ -30,7 +37,7 @@ use sha2::{Digest, Sha256};
 use crate::gate::{EXIT_ASSERTION, EXIT_INCOMPLETE, EXIT_PASS};
 
 /// Node release the installers carry. Matches `engines.node` in
-/// `src-tauri/runtime-pi/package.json` — Pi 1.8.0 needs `>=22.19.0`, and a
+/// `src-tauri/runtime-pi/package.json` — Pi 1.11.0 needs `>=22.19.0`, and a
 /// single pinned build keeps every platform on the same interpreter.
 pub const NODE_VERSION: &str = "24.16.0";
 
@@ -43,6 +50,12 @@ pub const DEFAULT_OUT: &str = "src-tauri/bundle-runtime/pi";
 /// Directory name inside the Tauri install resources (`bundle.resources` in
 /// `src-tauri/tauri.bundle.conf.json` maps this tree to `runtime/pi/`).
 pub const RESOURCE_DIR: &str = "runtime/pi";
+
+pub const PI_PACKAGE_NAME: &str = "@earendil-works/pi-coding-agent";
+pub const PI_SUBAGENTS_PACKAGE: &str = "pi-subagents";
+const PI_SUBAGENTS_ENTRY_TAIL: &str = "bundle/index.js";
+const THIRD_PARTY_NOTICES: &str = "THIRD_PARTY_NOTICES.txt";
+const OFFICIAL_REGISTRY: &str = "https://registry.npmjs.org/";
 
 const PI_CLI_TAIL: &str = "dist/bundle/cli.js";
 const PI_AI_TAIL: &str = "dist/providers/all.js";
@@ -229,6 +242,21 @@ fn macho_arch(cpu: u32) -> Arch {
     }
 }
 
+/// One package in the pinned `pi-subagents` runtime dependency closure.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClosurePackage {
+    pub name: String,
+    pub version: String,
+    /// Package directory relative to the bundle root (`pi/node_modules/...`).
+    pub path: String,
+    pub license: String,
+    /// SHA-256 of the installed package.json. The lockfile carries each
+    /// package's tarball `integrity`; `docs/evidence/pi-subagent-02/supply/`
+    /// carries the tarball SHA-256 records.
+    pub sha256: String,
+}
+
 /// What `manifest.json` records, and what the host reads at runtime to build
 /// its one and only `Command` for Pi.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -244,19 +272,28 @@ pub struct Manifest {
     pub node: String,
     pub pi_package: String,
     pub pi_version: String,
+    pub pi_license: String,
     pub cli: String,
     pub pi_ai: String,
     pub pi_mcp: String,
+    /// Legacy `examples/extensions/subagent` copy the default (legacy) mode uses.
     pub subagent_source: String,
     pub package_dir: String,
+    /// Bundled `pi-subagents` package, its entry point and license records.
+    pub subagents_package: String,
+    pub subagents_version: String,
+    pub subagents_entry: String,
+    pub subagents_license: String,
+    pub subagents_license_file: String,
+    pub subagents_closure: Vec<ClosurePackage>,
     pub licenses: Vec<String>,
     pub generated_at: String,
-    /// Hashes of the two files whose corruption turns into a "cannot start pi"
+    /// Hashes of the files whose corruption turns into a "cannot start pi"
     /// dialog, so a truncated install can be named instead of guessed at.
     pub sha256: std::collections::BTreeMap<String, String>,
 }
 
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
 
 impl Manifest {
     /// Whether two manifests describe the same tree.
@@ -279,24 +316,29 @@ pub struct Layout {
     pub node: PathBuf,
     pub node_license: PathBuf,
     pub npm_project: PathBuf,
+    pub notices: PathBuf,
     pub package_dir: PathBuf,
     pub cli: PathBuf,
     pub pi_ai: PathBuf,
     pub pi_mcp: PathBuf,
     pub subagent: PathBuf,
+    pub subagents: PathBuf,
+    pub subagents_entry: PathBuf,
+    pub subagents_license_file: PathBuf,
 }
 
 impl Layout {
     #[must_use]
     pub fn for_target(target: &Target) -> Self {
-        let package_dir = PathBuf::from("pi")
+        let npm_project = PathBuf::from("pi");
+        let package_dir = npm_project
             .join("node_modules")
             .join("@earendil-works")
             .join("pi-coding-agent");
         // npm hoists when it can and nests on a version conflict, and which one
         // happens depends on the resolver's mood; both layouts are checked at
         // run time by the host, so the manifest records what is actually here.
-        let flat_ai = PathBuf::from("pi")
+        let flat_ai = npm_project
             .join("node_modules")
             .join("@earendil-works")
             .join("pi-ai")
@@ -311,7 +353,7 @@ impl Layout {
         } else {
             flat_ai
         };
-        let flat_mcp = PathBuf::from("pi")
+        let flat_mcp = npm_project
             .join("node_modules")
             .join("@earendil-works")
             .join("pi-mcp")
@@ -326,6 +368,9 @@ impl Layout {
         } else {
             flat_mcp
         };
+        let subagents = npm_project
+            .join("node_modules")
+            .join("pi-subagents");
         Self {
             node: if target.platform == "windows" {
                 PathBuf::from("node").join("node.exe")
@@ -333,12 +378,16 @@ impl Layout {
                 PathBuf::from("node").join("bin").join("node")
             },
             node_license: PathBuf::from("node").join("LICENSE"),
-            npm_project: PathBuf::from("pi"),
+            notices: npm_project.join(THIRD_PARTY_NOTICES),
+            npm_project,
             package_dir: package_dir.clone(),
             cli: package_dir.join(PI_CLI_TAIL),
             pi_ai,
             pi_mcp,
             subagent: package_dir.join(SUBAGENT_TAIL),
+            subagents_entry: subagents.join(PI_SUBAGENTS_ENTRY_TAIL),
+            subagents_license_file: subagents.join("LICENSE"),
+            subagents,
         }
     }
 }
@@ -347,6 +396,30 @@ impl Layout {
 /// entry, its agent loader and the two resource directories it renders from.
 const SUBAGENT_FILES: [&str; 2] = ["index.ts", "agents.ts"];
 const SUBAGENT_DIRS: [&str; 2] = ["agents", "prompts"];
+
+/// One package the lockfile says must exist for `pi-subagents` to run.
+#[derive(Debug, Clone)]
+struct ClosureExpectation {
+    /// Lockfile/package path relative to the npm project root (`node_modules/...`).
+    path: String,
+    name: String,
+    version: String,
+    license: String,
+}
+
+#[derive(Debug, Clone)]
+struct PeerExpectation {
+    name: String,
+    range: String,
+    path: String,
+    version: String,
+}
+
+struct SubagentsExpectations {
+    closure: Vec<ClosureExpectation>,
+    peers: Vec<PeerExpectation>,
+    nested_allowed: std::collections::BTreeSet<String>,
+}
 
 /// Check a staged (or shipped) tree, returning the manifest it should have.
 ///
@@ -387,16 +460,98 @@ pub fn verify_tree(root: &Path, target: &Target) -> Result<Manifest, Vec<String>
 
     // 2. The npm project the tree was built from must be the pinned one, or the
     //    staged tree cannot be reproduced by rerunning this command.
+    let npm_dir = root.join(&layout.npm_project);
     for name in ["package.json", "package-lock.json"] {
-        let path = root.join(&layout.npm_project).join(name);
+        let path = npm_dir.join(name);
         if !path.is_file() {
             problems.push(format!("{}: missing", path.display()));
         }
     }
-    let installed = read_pi_manifest(&root.join(&layout.package_dir));
-    match &installed {
+    if !root.join(&layout.notices).is_file() {
+        problems.push(format!(
+            "{}: third-party license notices are missing",
+            layout.notices.display()
+        ));
+    }
+    let staged_package = read_json(&npm_dir.join("package.json"));
+    let staged_lock = read_json(&npm_dir.join("package-lock.json"));
+    if let Some(staged) = &staged_package {
+        let needed_pi = pinned_pi_version();
+        let needed_subagents = pinned_subagents_version();
+        let deps = staged.get("dependencies").and_then(serde_json::Value::as_object);
+        for (name, wanted) in [
+            (PI_PACKAGE_NAME, needed_pi.as_deref()),
+            (PI_SUBAGENTS_PACKAGE, needed_subagents.as_deref()),
+        ] {
+            let declared = deps
+                .and_then(|map| map.get(name))
+                .and_then(serde_json::Value::as_str);
+            match (declared, wanted) {
+                (Some(actual), Some(expected)) if actual == expected => {}
+                (Some(actual), Some(expected)) => problems.push(format!(
+                    "pi/package.json pins {name} {actual}, but the repository pins {expected}"
+                )),
+                _ => problems.push(format!(
+                    "pi/package.json does not pin {name}; the staged input is not the pinned one"
+                )),
+            }
+        }
+        if let Some(repo) = pinned_package_json() {
+            if staged != &repo {
+                problems.push(
+                    "pi/package.json differs from src-tauri/runtime-pi/package.json; rerun bundle-pi"
+                        .to_string(),
+                );
+            }
+        }
+    } else {
+        problems.push(format!(
+            "{}: unreadable package.json — the npm input was not staged",
+            npm_dir.display()
+        ));
+    }
+    if let Some(lock) = &staged_lock {
+        validate_official_registry(lock, &mut problems);
+        if let Some(repo) = pinned_lock_json() {
+            if lock != &repo {
+                problems.push(
+                    "pi/package-lock.json differs from src-tauri/runtime-pi/package-lock.json; the staged tree is not reproducible"
+                        .to_string(),
+                );
+            }
+        }
+        let root_entry = lock
+            .get("packages")
+            .and_then(|packages| packages.get(""))
+            .and_then(|entry| entry.get("dependencies"))
+            .and_then(serde_json::Value::as_object);
+        for (name, wanted) in [
+            (PI_PACKAGE_NAME, pinned_pi_version()),
+            (PI_SUBAGENTS_PACKAGE, pinned_subagents_version()),
+        ] {
+            let declared = root_entry
+                .and_then(|map| map.get(name))
+                .and_then(serde_json::Value::as_str);
+            match (declared, wanted) {
+                (Some(actual), Some(expected)) if actual == expected => {}
+                _ => problems.push(format!(
+                    "pi/package-lock.json does not lock {name} at the pinned version"
+                )),
+            }
+        }
+    } else {
+        problems.push(format!(
+            "{}: unreadable package-lock.json — the npm input was not staged",
+            npm_dir.join("package-lock.json").display()
+        ));
+    }
+
+    // 3. The Pi package itself: name, version, license.
+    let pi_dir = root.join(&layout.package_dir);
+    let installed = read_pi_manifest(&pi_dir);
+    let pi_license = match &installed {
         Some((name, version, license)) => {
-            if name != "@earendil-works/pi-coding-agent" {
+            if name != PI_PACKAGE_NAME {
                 problems.push(format!("installed package is {name}, not pi-coding-agent"));
             }
             if let Some(expected) = pinned_pi_version() {
@@ -409,20 +564,24 @@ pub fn verify_tree(root: &Path, target: &Target) -> Result<Manifest, Vec<String>
             if license.trim().is_empty() {
                 problems.push("pi's package.json declares no licence".to_string());
             }
+            license.clone()
         }
-        None => problems.push(format!(
-            "{}: unreadable package.json — pi was not installed",
-            layout.package_dir.display()
-        )),
-    }
+        None => {
+            problems.push(format!(
+                "{}: unreadable package.json — pi was not installed",
+                layout.package_dir.display()
+            ));
+            String::new()
+        }
+    };
 
-    // 3. The CLI. This is the file the host executes; a tree without it is the
+    // 4. The CLI. This is the file the host executes; a tree without it is the
     //    "installed but cannot start" package the plan refuses to publish.
     if !root.join(&layout.cli).is_file() {
         problems.push(format!("{}: the pi CLI is missing", layout.cli.display()));
     }
 
-    // 4. The OAuth module the sign-in helper imports.
+    // 5. The OAuth module the sign-in helper imports.
     if !root.join(&layout.pi_ai).is_file() {
         problems.push(format!(
             "{}: the pi-ai provider bundle is missing (app sign-in cannot work)",
@@ -430,7 +589,7 @@ pub fn verify_tree(root: &Path, target: &Target) -> Result<Manifest, Vec<String>
         ));
     }
 
-    // 5. Pi's built-in MCP client, which the MCP page configures.
+    // 6. Pi's built-in MCP client, which the MCP page configures.
     if !root.join(&layout.pi_mcp).is_file() {
         problems.push(format!(
             "{}: the pi-mcp bundle is missing (MCP servers cannot connect)",
@@ -438,7 +597,7 @@ pub fn verify_tree(root: &Path, target: &Target) -> Result<Manifest, Vec<String>
         ));
     }
 
-    // 6. The sub-agent extension the app manages.
+    // 7. The legacy sub-agent extension the app manages in legacy mode.
     for name in SUBAGENT_FILES {
         let path = root.join(&layout.subagent).join(name);
         if !path.is_file() {
@@ -452,44 +611,297 @@ pub fn verify_tree(root: &Path, target: &Target) -> Result<Manifest, Vec<String>
         }
     }
 
+    // 8. The native `pi-subagents` package and its complete dependency closure.
+    let subagents_dir = root.join(&layout.subagents);
+    let mut subagents_license = String::new();
+    let mut subagents_version = String::new();
+    match read_package_json(&subagents_dir) {
+        Some(value) => {
+            let name = string_field(&value, "name");
+            let version = string_field(&value, "version");
+            let license = string_field(&value, "license");
+            if name != PI_SUBAGENTS_PACKAGE {
+                problems.push(format!(
+                    "{}: installed package is {name}, not {PI_SUBAGENTS_PACKAGE}",
+                    layout.subagents.display()
+                ));
+            }
+            if let Some(expected) = pinned_subagents_version() {
+                if version != expected {
+                    problems.push(format!(
+                        "installed pi-subagents is {version} but the lockfile pins {expected}"
+                    ));
+                }
+            }
+            if license.trim().is_empty() {
+                problems.push(format!(
+                    "{}: pi-subagents declares no licence",
+                    layout.subagents.display()
+                ));
+            }
+            let declares_entry = value
+                .get("pi")
+                .and_then(|pi| pi.get("extensions"))
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|entries| {
+                    entries.iter().any(|entry| {
+                        entry.as_str().is_some_and(|entry| {
+                            let cleaned = entry.trim_start_matches("./");
+                            cleaned == PI_SUBAGENTS_ENTRY_TAIL
+                        })
+                    })
+                });
+            if !declares_entry {
+                problems.push(format!(
+                    "{}: package.json does not declare {PI_SUBAGENTS_ENTRY_TAIL} as its Pi extension",
+                    layout.subagents.display()
+                ));
+            }
+            subagents_license = license;
+            subagents_version = version;
+        }
+        None => problems.push(format!(
+            "{}: unreadable package.json — pi-subagents was not installed",
+            layout.subagents.display()
+        )),
+    }
+    if !root.join(&layout.subagents_entry).is_file() {
+        problems.push(format!(
+            "{}: the pi-subagents extension entry point is missing",
+            layout.subagents_entry.display()
+        ));
+    }
+    if !root.join(&layout.subagents_license_file).is_file() {
+        problems.push(format!(
+            "{}: pi-subagents LICENSE file is missing",
+            layout.subagents_license_file.display()
+        ));
+    }
+    let fallback_lock = pinned_lock_json();
+    if let Some(lock) = staged_lock.as_ref().or(fallback_lock.as_ref()) {
+        let mut closure_records: Vec<ClosurePackage> = Vec::new();
+        let mut closure_licenses: Vec<String> = Vec::new();
+        if let Some(expectations) = subagents_expectations(lock, &mut problems) {
+            // Extra locked packages under the extension's nested node_modules
+            // are either duplicates or unpinned additions.
+            if let Some(packages) = lock.get("packages").and_then(serde_json::Value::as_object) {
+                let prefix = "node_modules/pi-subagents/node_modules/";
+                let mut extras: Vec<&String> = packages
+                    .keys()
+                    .filter(|key| key.starts_with(prefix) && !expectations.nested_allowed.contains(*key))
+                    .collect();
+                extras.sort();
+                for extra in extras {
+                    problems.push(format!(
+                        "{extra}: unexpected nested package under pi-subagents (not part of the pinned closure)"
+                    ));
+                }
+            }
+            for expected in &expectations.closure {
+                let relative = Path::new("pi").join(&expected.path);
+                let dir = root.join(&relative);
+                match read_package_json(&dir) {
+                    Some(value) => {
+                        let name = string_field(&value, "name");
+                        let version = string_field(&value, "version");
+                        let license = string_field(&value, "license");
+                        if name != expected.name {
+                            problems.push(format!(
+                                "{}: expected package {name} to be {}, found {name}",
+                                relative.display(),
+                                expected.name
+                            ));
+                        }
+                        if version != expected.version {
+                            problems.push(format!(
+                                "{}: installed version {version} does not match locked version {}",
+                                relative.display(),
+                                expected.version
+                            ));
+                        }
+                        if license.trim().is_empty() {
+                            problems.push(format!(
+                                "{}: declared license is empty",
+                                relative.display()
+                            ));
+                        }
+                        if license != expected.license {
+                            problems.push(format!(
+                                "{}: declared license {license:?} differs from the lockfile's {:?}",
+                                relative.display(),
+                                expected.license
+                            ));
+                        }
+                        match sha256_file(&dir.join("package.json")) {
+                            Ok(hash) => closure_records.push(ClosurePackage {
+                                name: expected.name.clone(),
+                                version: expected.version.clone(),
+                                path: path_string(&relative),
+                                license: expected.license.clone(),
+                                sha256: hash,
+                            }),
+                            Err(error) => problems.push(error),
+                        }
+                        closure_licenses.extend(license_files_under(root, &relative));
+                    }
+                    None => problems.push(format!(
+                        "{}: missing from the pi-subagents dependency closure",
+                        relative.display()
+                    )),
+                }
+            }
+            for peer in &expectations.peers {
+                let relative = Path::new("pi").join(&peer.path);
+                let nested = subagents_dir
+                    .join("node_modules")
+                    .join(&peer.name);
+                if nested.exists() {
+                    problems.push(format!(
+                        "pi-subagents carries a nested copy of peer {} at {}; peers must resolve from the staged Pi packages",
+                        peer.name,
+                        nested.display()
+                    ));
+                }
+                match read_package_json(&root.join(&relative)) {
+                    Some(value) => {
+                        let version = string_field(&value, "version");
+                        if !version_satisfies(&version, &peer.range) {
+                            problems.push(format!(
+                                "pi-subagents peer {} resolves to {version}, which does not satisfy {} (locked at {})",
+                                peer.name, peer.range, peer.version
+                            ));
+                        }
+                    }
+                    None => problems.push(format!(
+                        "{}: pi-subagents peer {} is missing from the staged Pi packages",
+                        relative.display(),
+                        peer.name
+                    )),
+                }
+            }
+            // Physical nested packages that are not in the lockfile closure are
+            // stray copies (for example a duplicated pi-coding-agent tree).
+            if let Ok(entries) = std::fs::read_dir(subagents_dir.join("node_modules")) {
+                let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+                for entry in entries.filter_map(std::result::Result::ok) {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name == ".bin" {
+                        continue;
+                    }
+                    if name.starts_with('@') {
+                        if let Ok(scoped) = std::fs::read_dir(entry.path()) {
+                            for child in scoped.filter_map(std::result::Result::ok) {
+                                let full = format!("{name}/{}", child.file_name().to_string_lossy());
+                                candidates.push((full, child.path()));
+                            }
+                        }
+                    } else {
+                        candidates.push((name, entry.path()));
+                    }
+                }
+                for (name, path) in candidates {
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let lock_path = format!("node_modules/pi-subagents/node_modules/{name}");
+                    if !expectations.nested_allowed.contains(&lock_path) {
+                        problems.push(format!(
+                            "pi-subagents/node_modules/{name}: unexpected nested package (duplicate or unpinned)"
+                        ));
+                    }
+                }
+            }
+        }
+        if !problems.is_empty() {
+            return Err(problems);
+        }
+        let (_, version, _) = installed.clone().expect("checked above");
+        let mut sha256 = std::collections::BTreeMap::new();
+        let mut hashed_paths: Vec<PathBuf> = vec![
+            layout.node.clone(),
+            layout.cli.clone(),
+            layout.notices.clone(),
+            layout.subagents_entry.clone(),
+            layout.subagents_license_file.clone(),
+        ];
+        for record in &closure_records {
+            hashed_paths.push(PathBuf::from(&record.path).join("package.json"));
+        }
+        for relative in hashed_paths {
+            let path = if relative.starts_with("pi/") || relative.starts_with("node/") {
+                root.join(&relative)
+            } else {
+                root.join(&layout.npm_project).join(&relative)
+            };
+            sha256.insert(
+                path_string(&relative),
+                sha256_file(&path).map_err(|error| vec![error])?,
+            );
+        }
+        let mut licenses = vec![
+            path_string(&layout.node_license),
+            path_string(&layout.notices),
+        ];
+        licenses.extend(pi_license_files(root, &layout.package_dir));
+        licenses.push(path_string(&layout.subagents_license_file));
+        licenses.extend(closure_licenses);
+        licenses.sort();
+        licenses.dedup();
+
+        return Ok(Manifest {
+            schema: SCHEMA,
+            target: target.id.to_string(),
+            platform: target.platform.to_string(),
+            arch: target.arch.to_string(),
+            node_version: NODE_VERSION.to_string(),
+            node: path_string(&layout.node),
+            pi_package: PI_PACKAGE_NAME.to_string(),
+            pi_version: version,
+            pi_license,
+            cli: path_string(&layout.cli),
+            pi_ai: path_string(&layout.pi_ai),
+            pi_mcp: path_string(&layout.pi_mcp),
+            subagent_source: path_string(&layout.subagent),
+            package_dir: path_string(&layout.package_dir),
+            subagents_package: path_string(&layout.subagents),
+            subagents_version,
+            subagents_entry: path_string(&layout.subagents_entry),
+            subagents_license,
+            subagents_license_file: path_string(&layout.subagents_license_file),
+            subagents_closure: closure_records,
+            licenses,
+            generated_at: String::new(),
+            sha256,
+        });
+    }
+
     if !problems.is_empty() {
         return Err(problems);
     }
+    Err(vec![
+        "pi/package-lock.json: unavailable, cannot verify the pi-subagents closure".to_string(),
+    ])
+}
 
-    let (_, version, _) = installed.expect("checked above");
-    let mut sha256 = std::collections::BTreeMap::new();
-    for relative in [&layout.node, &layout.cli] {
-        sha256.insert(
-            path_string(relative),
-            sha256_file(&root.join(relative)).map_err(|error| vec![error])?,
-        );
-    }
-    let mut licenses = vec![path_string(&layout.node_license)];
-    licenses.extend(pi_license_files(root, &layout.package_dir));
+fn read_json(path: &Path) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
 
-    Ok(Manifest {
-        schema: SCHEMA,
-        target: target.id.to_string(),
-        platform: target.platform.to_string(),
-        arch: target.arch.to_string(),
-        node_version: NODE_VERSION.to_string(),
-        node: path_string(&layout.node),
-        pi_package: "@earendil-works/pi-coding-agent".to_string(),
-        pi_version: version,
-        cli: path_string(&layout.cli),
-        pi_ai: path_string(&layout.pi_ai),
-        pi_mcp: path_string(&layout.pi_mcp),
-        subagent_source: path_string(&layout.subagent),
-        package_dir: path_string(&layout.package_dir),
-        licenses,
-        generated_at: String::new(),
-        sha256,
-    })
+fn read_package_json(dir: &Path) -> Option<serde_json::Value> {
+    read_json(&dir.join("package.json"))
+}
+
+fn string_field(value: &serde_json::Value, name: &str) -> String {
+    value
+        .get(name)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn read_pi_manifest(dir: &Path) -> Option<(String, String, String)> {
-    let text = std::fs::read_to_string(dir.join("package.json")).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let value = read_package_json(dir)?;
     let name = value.get("name")?.as_str()?.to_string();
     let version = value.get("version")?.as_str()?.to_string();
     let license = value
@@ -507,7 +919,11 @@ fn read_pi_manifest(dir: &Path) -> Option<(String, String, String)> {
 /// "no file" is a fact to record rather than a failure — the declared SPDX id in
 /// `package.json` is what ships with the code.
 fn pi_license_files(root: &Path, package_dir: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(root.join(package_dir)) else {
+    license_files_under(root, package_dir)
+}
+
+fn license_files_under(root: &Path, relative_dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root.join(relative_dir)) else {
         return Vec::new();
     };
     let mut found: Vec<String> = entries
@@ -516,26 +932,293 @@ fn pi_license_files(root: &Path, package_dir: &Path) -> Vec<String> {
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .filter(|name| {
             let upper = name.to_ascii_uppercase();
-            upper.starts_with("LICENSE") || upper.starts_with("COPYING")
+            upper.starts_with("LICENSE") || upper.starts_with("COPYING") || upper.starts_with("NOTICE")
         })
-        .map(|name| path_string(&package_dir.join(name)))
+        .map(|name| path_string(&relative_dir.join(name)))
         .collect();
     found.sort();
     found
 }
 
+fn validate_official_registry(lock: &serde_json::Value, problems: &mut Vec<String>) {
+    let Some(packages) = lock.get("packages").and_then(serde_json::Value::as_object) else {
+        problems.push("pi/package-lock.json has no packages map".to_string());
+        return;
+    };
+    for (path, entry) in packages {
+        if path.is_empty() {
+            continue;
+        }
+        if entry.get("link").is_some() {
+            continue;
+        }
+        match entry.get("resolved").and_then(serde_json::Value::as_str) {
+            Some(url) if url.starts_with(OFFICIAL_REGISTRY) => {}
+            Some(url) => problems.push(format!(
+                "pi/package-lock.json {path}: resolved URL {url:?} is not from {OFFICIAL_REGISTRY}"
+            )),
+            None => problems.push(format!(
+                "pi/package-lock.json {path}: missing resolved registry URL"
+            )),
+        }
+    }
+}
+
+fn package_name_from_lock_path(path: &str) -> String {
+    if path == "node_modules/pi-subagents" {
+        return PI_SUBAGENTS_PACKAGE.to_string();
+    }
+    if let Some((_, suffix)) = path.rsplit_once("/node_modules/") {
+        return suffix.to_string();
+    }
+    path.strip_prefix("node_modules/")
+        .unwrap_or(path)
+        .to_string()
+}
+
+fn parent_module_path(path: &str) -> Option<String> {
+    let segments: Vec<&str> = path.split('/').collect();
+    let index = segments.iter().rposition(|segment| *segment == "node_modules")?;
+    if index == 0 {
+        return Some(String::new());
+    }
+    Some(segments[..index].join("/"))
+}
+
+fn resolve_lock_dependency(
+    packages: &serde_json::Map<String, serde_json::Value>,
+    from: &str,
+    dependency: &str,
+) -> Option<String> {
+    let mut base = Some(from.to_string());
+    loop {
+        let current = match base.as_deref() {
+            Some(path) if !path.is_empty() => path,
+            _ => "",
+        };
+        let candidate = if current.is_empty() {
+            format!("node_modules/{dependency}")
+        } else {
+            format!("{current}/node_modules/{dependency}")
+        };
+        if packages.contains_key(&candidate) {
+            return Some(candidate);
+        }
+        if current.is_empty() {
+            return None;
+        }
+        base = parent_module_path(current);
+    }
+}
+
+fn subagents_expectations(
+    lock: &serde_json::Value,
+    problems: &mut Vec<String>,
+) -> Option<SubagentsExpectations> {
+    let packages = lock
+        .get("packages")
+        .and_then(serde_json::Value::as_object)?;
+    let root_path = "node_modules/pi-subagents";
+    let root_entry = packages.get(root_path)?;
+    let mut closure: Vec<ClosureExpectation> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    queue.push_back(root_path.to_string());
+    while let Some(current) = queue.pop_front() {
+        if !seen.insert(current.clone()) {
+            continue;
+        }
+        let Some(entry) = packages.get(&current) else {
+            problems.push(format!(
+                "pi/package-lock.json: {current} is referenced but missing from the lockfile"
+            ));
+            continue;
+        };
+        let name = package_name_from_lock_path(&current);
+        let version = string_field(entry, "version");
+        let license = string_field(entry, "license");
+        if version.is_empty() {
+            problems.push(format!(
+                "pi/package-lock.json {current}: missing version"
+            ));
+        }
+        if license.trim().is_empty() {
+            problems.push(format!(
+                "pi/package-lock.json {current}: missing license declaration"
+            ));
+        }
+        closure.push(ClosureExpectation {
+            path: current.clone(),
+            name,
+            version,
+            license,
+        });
+        if let Some(dependencies) = entry
+            .get("dependencies")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (dependency, range_value) in dependencies {
+                let range = range_value.as_str().unwrap_or("*");
+                match resolve_lock_dependency(packages, &current, dependency) {
+                    Some(path) => {
+                        let dep = &packages[&path];
+                        let version = string_field(dep, "version");
+                        if !version_satisfies(&version, range) {
+                            problems.push(format!(
+                                "pi/package-lock.json {path}: version {version} does not satisfy {dependency}@{range} required by {current}"
+                            ));
+                        }
+                        queue.push_back(path);
+                    }
+                    None => problems.push(format!(
+                        "pi/package-lock.json: dependency {dependency}@{range} of {current} is missing"
+                    )),
+                }
+            }
+        }
+    }
+    let mut peers: Vec<PeerExpectation> = Vec::new();
+    if let Some(peer_dependencies) = root_entry
+        .get("peerDependencies")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (peer, range_value) in peer_dependencies {
+            let range = range_value.as_str().unwrap_or("*").to_string();
+            let expected_root = format!("node_modules/{peer}");
+            match resolve_lock_dependency(packages, root_path, peer) {
+                Some(path) if path == expected_root => {
+                    let entry = &packages[&path];
+                    peers.push(PeerExpectation {
+                        name: peer.clone(),
+                        range,
+                        path,
+                        version: string_field(entry, "version"),
+                    });
+                }
+                Some(path) => problems.push(format!(
+                    "pi-subagents peer {peer} resolves to {path}, not the bundled top-level {expected_root}; duplicate or nested peer copies are not allowed"
+                )),
+                None => problems.push(format!(
+                    "pi-subagents peer {peer} is missing from the locked Pi packages"
+                )),
+            }
+        }
+    }
+    let nested_prefix = "node_modules/pi-subagents/node_modules/";
+    let nested_allowed: std::collections::BTreeSet<String> = closure
+        .iter()
+        .map(|entry| entry.path.clone())
+        .filter(|path| path.starts_with(nested_prefix))
+        .collect();
+    Some(SubagentsExpectations {
+        closure,
+        peers,
+        nested_allowed,
+    })
+}
+
+fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
+    let core = version.split('-').next().unwrap_or(version);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().unwrap_or(0);
+    let patch = parts
+        .next()
+        .unwrap_or("0")
+        .split('+')
+        .next()
+        .unwrap_or("0")
+        .parse()
+        .unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+fn version_satisfies(version: &str, range: &str) -> bool {
+    range.split("||").any(|part| satisfies_one(version, part.trim()))
+}
+
+fn satisfies_one(version: &str, range: &str) -> bool {
+    if range.is_empty() || range == "*" {
+        return true;
+    }
+    let Some(current) = parse_version(version) else {
+        return false;
+    };
+    for token in range.split_whitespace() {
+        let (operator, raw) = if let Some(rest) = token.strip_prefix(">=") {
+            (">=", rest)
+        } else if let Some(rest) = token.strip_prefix("<=") {
+            ("<=", rest)
+        } else if let Some(rest) = token.strip_prefix('>') {
+            (">", rest)
+        } else if let Some(rest) = token.strip_prefix('<') {
+            ("<", rest)
+        } else if let Some(rest) = token.strip_prefix('^') {
+            ("^", rest)
+        } else if let Some(rest) = token.strip_prefix('~') {
+            ("~", rest)
+        } else if let Some(rest) = token.strip_prefix('=') {
+            ("=", rest)
+        } else {
+            ("=", token)
+        };
+        let Some(target) = parse_version(raw) else {
+            return false;
+        };
+        let matches = match operator {
+            "=" => current == target,
+            ">=" => current >= target,
+            "<=" => current <= target,
+            ">" => current > target,
+            "<" => current < target,
+            "^" => {
+                if target.0 > 0 {
+                    current >= target && current < (target.0 + 1, 0, 0)
+                } else if target.1 > 0 {
+                    current >= target && current < (0, target.1 + 1, 0)
+                } else {
+                    current >= target && current < (0, 0, target.2 + 1)
+                }
+            }
+            "~" => current >= target && current < (target.0, target.1 + 1, 0),
+            _ => false,
+        };
+        if !matches {
+            return false;
+        }
+    }
+    true
+}
+
 /// Version the lockfile pins, read from the checked-in npm project.
 #[must_use]
 pub fn pinned_pi_version() -> Option<String> {
-    let root = repo_root().ok()?;
-    let text = std::fs::read_to_string(root.join(NPM_PROJECT).join("package-lock.json")).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value
-        .get("packages")?
-        .get("node_modules/@earendil-works/pi-coding-agent")?
+    pinned_lock_dependency(PI_PACKAGE_NAME)
+}
+
+/// Version the lockfile pins for the bundled `pi-subagents` extension.
+#[must_use]
+pub fn pinned_subagents_version() -> Option<String> {
+    pinned_lock_dependency(PI_SUBAGENTS_PACKAGE)
+}
+
+fn pinned_lock_dependency(name: &str) -> Option<String> {
+    let lock = pinned_lock_json()?;
+    lock.get("packages")?
+        .get(format!("node_modules/{name}"))?
         .get("version")?
         .as_str()
         .map(str::to_string)
+}
+
+fn pinned_lock_json() -> Option<serde_json::Value> {
+    let root = repo_root().ok()?;
+    read_json(&root.join(NPM_PROJECT).join("package-lock.json"))
+}
+
+fn pinned_package_json() -> Option<serde_json::Value> {
+    let root = repo_root().ok()?;
+    read_json(&root.join(NPM_PROJECT).join("package.json"))
 }
 
 fn path_string(path: &Path) -> String {
@@ -646,10 +1329,12 @@ pub fn run(args: &[String]) -> i32 {
             Ok(manifest) => match read_manifest(&options.out) {
                 Some(on_disk) if on_disk.matches_tree(&manifest) => {
                     println!(
-                        "bundle-pi check: {} is complete ({}, pi {})",
+                        "bundle-pi check: {} is complete ({}, pi {}, pi-subagents {}, {} closure package(s))",
                         options.out.display(),
                         manifest.target,
-                        manifest.pi_version
+                        manifest.pi_version,
+                        manifest.subagents_version,
+                        manifest.subagents_closure.len()
                     );
                     EXIT_PASS
                 }
@@ -680,11 +1365,12 @@ pub fn run(args: &[String]) -> i32 {
     match prepare(&options, target) {
         Ok(manifest) => {
             println!(
-                "bundle-pi: staged {} for {} (node {}, pi {})",
+                "bundle-pi: staged {} for {} (node {}, pi {}, pi-subagents {})",
                 options.out.display(),
                 manifest.target,
                 manifest.node_version,
-                manifest.pi_version
+                manifest.pi_version,
+                manifest.subagents_version
             );
             for (file, hash) in &manifest.sha256 {
                 println!("  {hash}  {file}");
@@ -869,7 +1555,7 @@ fn stage_npm_project(repo: &Path, out: &Path) -> Result<(), String> {
     let source = repo.join(NPM_PROJECT);
     let destination = out.join("pi");
     std::fs::create_dir_all(&destination).map_err(|error| error.to_string())?;
-    for name in ["package.json", "package-lock.json"] {
+    for name in ["package.json", "package-lock.json", THIRD_PARTY_NOTICES] {
         let from = source.join(name);
         if !from.is_file() {
             return Err(format!("{}: missing dependency input", from.display()));
@@ -886,14 +1572,28 @@ fn run_npm_ci(out: &Path) -> Result<(), String> {
             .to_string()
     })?;
     let project = out.join("pi");
-    let cache = repo_root()?.join(".tmp").join("npm-cache");
-    let temp = repo_root()?.join(".tmp").join("temp");
+    let scratch = repo_root()?.join(".tmp");
+    let cache = scratch.join("npm-cache");
+    let temp = scratch.join("temp");
+    let configs = scratch.join("bundle-cache");
     std::fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
     std::fs::create_dir_all(&temp).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&configs).map_err(|error| error.to_string())?;
+    let userconfig = configs.join("npm-userconfig");
+    let globalconfig = configs.join("npm-globalconfig");
+    // Keep npm inside the worktree: an inherited user/global npmrc could point
+    // at another registry or cache. These files are throwaway inputs.
+    std::fs::write(
+        &userconfig,
+        "registry=https://registry.npmjs.org/\naudit=false\nfund=false\nupdate-notifier=false\n",
+    )
+    .map_err(|error| format!("write {}: {error}", userconfig.display()))?;
+    std::fs::write(&globalconfig, "\n")
+        .map_err(|error| format!("write {}: {error}", globalconfig.display()))?;
 
     // npm is a Node script: its own directory has to come first so the sibling
     // Node runs it, exactly as the runtime installer does on this machine.
-    let env = child_env_with(npm.parent(), &cache, &temp);
+    let env = child_env_with(npm.parent(), &cache, &temp, &userconfig, &globalconfig);
     println!("bundle-pi: npm ci in {}", project.display());
     let output = std::process::Command::new(&npm)
         .current_dir(&project)
@@ -901,6 +1601,7 @@ fn run_npm_ci(out: &Path) -> Result<(), String> {
             "ci",
             "--omit=dev",
             "--ignore-scripts",
+            "--prefer-offline",
             "--no-audit",
             "--no-fund",
             "--loglevel=error",
@@ -937,17 +1638,36 @@ fn which_npm() -> Option<PathBuf> {
     None
 }
 
-fn child_env_with(npm_dir: Option<&Path>, cache: &Path, temp: &Path) -> Vec<(String, String)> {
+fn child_env_with(
+    npm_dir: Option<&Path>,
+    cache: &Path,
+    temp: &Path,
+    userconfig: &Path,
+    globalconfig: &Path,
+) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = std::env::vars()
         .filter(|(key, _)| {
-            // A preset npm cache or temp dir would put the build on C:.
-            !key.eq_ignore_ascii_case("npm_config_cache")
+            // A preset npm cache, config or temp dir would put the build on C:
+            // or let the user's registry choice leak into the release input.
+            !key.to_ascii_lowercase().starts_with("npm_config_")
                 && !key.eq_ignore_ascii_case("TEMP")
                 && !key.eq_ignore_ascii_case("TMP")
                 && !key.eq_ignore_ascii_case("TMPDIR")
         })
         .collect();
     env.push(("npm_config_cache".to_string(), cache.display().to_string()));
+    env.push((
+        "npm_config_userconfig".to_string(),
+        userconfig.display().to_string(),
+    ));
+    env.push((
+        "npm_config_globalconfig".to_string(),
+        globalconfig.display().to_string(),
+    ));
+    env.push((
+        "npm_config_registry".to_string(),
+        "https://registry.npmjs.org/".to_string(),
+    ));
     for key in ["TEMP", "TMP", "TMPDIR"] {
         env.push((key.to_string(), temp.display().to_string()));
     }
@@ -1046,27 +1766,79 @@ mod tests {
     }
 
     /// A tree that would pass, so each test can break exactly one thing.
+    ///
+    /// The fixture copies the real pinned `src-tauri/runtime-pi` package.json and
+    /// package-lock.json and materialises the locked packages as tiny stubs, so
+    /// the closure checks below exercise the actual pinned graph rather than a
+    /// hand-written approximation.
     fn complete_tree(name: &str, target: &Target) -> PathBuf {
         let root = fixture(name);
         let layout = Layout::for_target(target);
+        let repo = repo_root().expect("repo");
+        let source = repo.join(NPM_PROJECT);
+        std::fs::create_dir_all(root.join(&layout.npm_project)).expect("create pi input dir");
+        for name in ["package.json", "package-lock.json", THIRD_PARTY_NOTICES] {
+            std::fs::copy(source.join(name), root.join(&layout.npm_project).join(name))
+                .expect("copy pinned npm input");
+        }
+        let lock = read_json(&source.join("package-lock.json")).expect("pinned lock");
+        let packages = lock
+            .get("packages")
+            .and_then(serde_json::Value::as_object)
+            .expect("lock packages");
+        for (path, entry) in packages {
+            if path.is_empty() {
+                continue;
+            }
+            let name = package_name_from_lock_path(path);
+            let package_dir = root.join(&layout.npm_project).join(path);
+            if name == PI_SUBAGENTS_PACKAGE {
+                let value = serde_json::json!({
+                    "name": name,
+                    "version": entry.get("version").and_then(serde_json::Value::as_str).unwrap_or(""),
+                    "license": entry.get("license").and_then(serde_json::Value::as_str).unwrap_or(""),
+                    "pi": { "extensions": [PI_SUBAGENTS_ENTRY_TAIL] }
+                });
+                write_file(
+                    &package_dir.join("package.json"),
+                    serde_json::to_string(&value).expect("json").as_bytes(),
+                );
+            } else {
+                let value = serde_json::json!({
+                    "name": name,
+                    "version": entry.get("version").and_then(serde_json::Value::as_str).unwrap_or(""),
+                    "license": entry.get("license").and_then(serde_json::Value::as_str).unwrap_or("")
+                });
+                write_file(
+                    &package_dir.join("package.json"),
+                    serde_json::to_string(&value).expect("json").as_bytes(),
+                );
+            }
+            if path == "node_modules/pi-subagents"
+                || path.starts_with("node_modules/pi-subagents/node_modules/")
+                || matches!(
+                    path.as_str(),
+                    "node_modules/@js-temporal/polyfill"
+                        | "node_modules/jsbi"
+                        | "node_modules/acorn"
+                        | "node_modules/jiti"
+                        | "node_modules/undici"
+                )
+            {
+                write_file(&package_dir.join("LICENSE"), b"license\n");
+            }
+        }
         if target.platform == "windows" {
             write_pe(&root.join(&layout.node), 0x8664);
         } else {
             write_elf(&root.join(&layout.node), 0x3e);
         }
         write_file(&root.join(&layout.node_license), b"MIT");
-        write_file(&root.join(&layout.npm_project).join("package.json"), b"{}");
-        write_file(
-            &root.join(&layout.npm_project).join("package-lock.json"),
-            b"{}",
-        );
-        write_file(
-            &root.join(&layout.package_dir).join("package.json"),
-            br#"{"name":"@earendil-works/pi-coding-agent","version":"1.8.0","license":"MIT"}"#,
-        );
         write_file(&root.join(&layout.cli), b"// cli");
         write_file(&root.join(&layout.pi_ai), b"export {}");
         write_file(&root.join(&layout.pi_mcp), b"export {}");
+        write_file(&root.join(&layout.subagents_entry), b"// pi-subagents bundle entry");
+        write_file(&root.join(&layout.subagents_license_file), b"MIT\n");
         for name in SUBAGENT_FILES {
             write_file(&root.join(&layout.subagent).join(name), b"//");
         }
@@ -1097,14 +1869,54 @@ mod tests {
         let manifest = verify_tree(&root, win()).expect("complete tree must pass");
         assert_eq!(manifest.target, "win-x64");
         assert_eq!(manifest.node_version, NODE_VERSION);
-        assert_eq!(manifest.pi_version, "1.8.0");
+        assert_eq!(manifest.pi_version, "1.11.0");
+        assert_eq!(manifest.pi_license, "MIT");
+        assert_eq!(manifest.subagents_version, "0.91.0");
+        assert_eq!(manifest.subagents_license, "MIT");
         assert_eq!(
             manifest.cli,
             "pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
         );
-        assert_eq!(manifest.sha256.len(), 2);
+        assert_eq!(
+            manifest.subagents_package,
+            "pi/node_modules/pi-subagents"
+        );
+        assert_eq!(
+            manifest.subagents_entry,
+            "pi/node_modules/pi-subagents/bundle/index.js"
+        );
+        assert_eq!(
+            manifest.subagents_closure.len(),
+            7,
+            "pi-subagents + six runtime dependency packages: {:?}",
+            manifest.subagents_closure
+        );
+        assert!(manifest.subagents_closure.iter().any(|pkg| {
+            pkg.name == "yaml"
+                && pkg.version == "2.8.3"
+                && pkg.path == "pi/node_modules/pi-subagents/node_modules/yaml"
+        }));
+        assert!(manifest.subagents_closure.iter().any(|pkg| {
+            pkg.name == "@js-temporal/polyfill" && pkg.version == "0.5.1"
+        }));
+        assert!(manifest.subagents_closure.iter().any(|pkg| {
+            pkg.name == "jsbi" && pkg.version == "4.3.2" && pkg.license == "Apache-2.0"
+        }));
         assert!(manifest.sha256.contains_key("node/node.exe"));
+        assert!(manifest.sha256.contains_key(
+            "pi/node_modules/pi-subagents/bundle/index.js"
+        ));
+        assert!(
+            manifest
+                .sha256
+                .contains_key("pi/node_modules/pi-subagents/LICENSE")
+        );
         assert!(manifest.licenses.contains(&"node/LICENSE".to_string()));
+        assert!(
+            manifest
+                .licenses
+                .contains(&"pi/node_modules/pi-subagents/LICENSE".to_string())
+        );
     }
 
     /// The failure this check exists for: a Node for the wrong architecture
@@ -1204,9 +2016,187 @@ mod tests {
     }
 
     #[test]
-    fn the_pinned_version_comes_from_the_lockfile() {
+    fn the_pinned_versions_come_from_the_lockfile() {
         let pinned = pinned_pi_version().expect("lockfile must pin pi");
-        assert_eq!(pinned, "1.8.0");
+        assert_eq!(pinned, "1.11.0");
+        let subagents = pinned_subagents_version().expect("lockfile must pin pi-subagents");
+        assert_eq!(subagents, "0.91.0");
+    }
+
+    #[test]
+    fn a_missing_subagents_package_or_closure_member_is_rejected() {
+        let root = complete_tree("missing-subagents-closure", win());
+        std::fs::remove_dir_all(root.join("pi/node_modules/@js-temporal/polyfill"))
+            .expect("remove polyfill");
+        let problems = verify_tree(&root, win()).expect_err("missing closure must fail");
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("@js-temporal/polyfill")
+                    && problem.contains("missing")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn a_closure_package_at_the_wrong_version_is_rejected() {
+        let root = complete_tree("wrong-closure-version", win());
+        std::fs::write(
+            root.join("pi/node_modules/pi-subagents/node_modules/yaml/package.json"),
+            br#"{"name":"yaml","version":"2.9.0","license":"ISC"}"#,
+        )
+        .expect("rewrite yaml");
+        let problems = verify_tree(&root, win()).expect_err("wrong closure version must fail");
+        assert!(
+            problems.iter().any(|problem| {
+                problem.contains("yaml") && problem.contains("does not match locked version 2.8.3")
+            }),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn a_missing_or_wrong_subagents_license_is_rejected() {
+        let root = complete_tree("missing-subagents-license", win());
+        std::fs::remove_file(root.join("pi/node_modules/pi-subagents/LICENSE"))
+            .expect("remove LICENSE");
+        let problems = verify_tree(&root, win()).expect_err("missing license must fail");
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("LICENSE file is missing")),
+            "{problems:?}"
+        );
+
+        let root = complete_tree("wrong-subagents-license", win());
+        std::fs::write(
+            root.join("pi/node_modules/pi-subagents/package.json"),
+            br#"{"name":"pi-subagents","version":"0.91.0","license":"Apache-2.0","pi":{"extensions":["./bundle/index.js"]}}"#,
+        )
+        .expect("rewrite package.json");
+        let problems = verify_tree(&root, win()).expect_err("wrong license must fail");
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("differs from the lockfile")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn an_extra_nested_package_under_subagents_is_rejected() {
+        let root = complete_tree("extra-nested", win());
+        write_file(
+            &root.join("pi/node_modules/pi-subagents/node_modules/left-pad/package.json"),
+            br#"{"name":"left-pad","version":"1.0.0","license":"MIT"}"#,
+        );
+        let problems = verify_tree(&root, win()).expect_err("extra nested package must fail");
+        assert!(
+            problems.iter().any(|problem| {
+                problem.contains("unexpected nested package") && problem.contains("left-pad")
+            }),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn a_duplicate_pi_coding_agent_under_subagents_is_rejected() {
+        let root = complete_tree("duplicate-pi", win());
+        write_file(
+            &root.join(
+                "pi/node_modules/pi-subagents/node_modules/@earendil-works/pi-coding-agent/package.json",
+            ),
+            br#"{"name":"@earendil-works/pi-coding-agent","version":"1.11.0","license":"MIT"}"#,
+        );
+        let problems = verify_tree(&root, win()).expect_err("duplicate pi must fail");
+        assert!(
+            problems.iter().any(|problem| {
+                problem.contains("unexpected nested package")
+                    && problem.contains("@earendil-works/pi-coding-agent")
+            }),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn a_peer_resolving_to_a_nested_copy_is_rejected() {
+        let root = complete_tree("peer-conflict", win());
+        std::fs::remove_dir_all(root.join("pi/node_modules/typebox")).expect("remove root typebox");
+        write_file(
+            &root.join("pi/node_modules/pi-subagents/node_modules/typebox/package.json"),
+            br#"{"name":"typebox","version":"1.3.27","license":"MIT"}"#,
+        );
+        let problems = verify_tree(&root, win()).expect_err("peer conflict must fail");
+        assert!(
+            problems.iter().any(|problem| {
+                problem.contains("nested copy of peer typebox")
+                    || (problem.contains("unexpected nested package") && problem.contains("typebox"))
+            }),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("typebox") && problem.contains("missing")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn a_non_official_registry_lockfile_is_rejected() {
+        let root = complete_tree("npmmirror-lock", win());
+        let lock_path = root.join("pi/package-lock.json");
+        let text = std::fs::read_to_string(&lock_path).expect("read lock");
+        std::fs::write(
+            &lock_path,
+            text.replace(
+                "https://registry.npmjs.org/",
+                "https://registry.npmmirror.com/",
+            ),
+        )
+        .expect("rewrite lock");
+        let problems = verify_tree(&root, win()).expect_err("npmmirror lock must fail");
+        assert!(
+            problems.iter().any(|problem| {
+                problem.contains("is not from https://registry.npmjs.org")
+            }),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn a_missing_third_party_notice_is_rejected() {
+        let root = complete_tree("missing-notices", win());
+        std::fs::remove_file(root.join("pi/THIRD_PARTY_NOTICES.txt"))
+            .expect("remove notices");
+        let problems = verify_tree(&root, win()).expect_err("missing notices must fail");
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("license notices are missing")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn a_tampered_staged_lockfile_is_rejected() {
+        let root = complete_tree("tampered-lock", win());
+        let lock_path = root.join("pi/package-lock.json");
+        let mut value = read_json(&lock_path).expect("lock");
+        value["packages"]["node_modules/jiti"]["version"] =
+            serde_json::Value::String("9.9.9".to_string());
+        std::fs::write(
+            &lock_path,
+            serde_json::to_string_pretty(&value).expect("serialize"),
+        )
+        .expect("write lock");
+        let problems = verify_tree(&root, win()).expect_err("tampered lock must fail");
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("differs from src-tauri/runtime-pi/package-lock.json")),
+            "{problems:?}"
+        );
     }
 
     /// A release job re-checks the tree it just staged. The build stamp moves
