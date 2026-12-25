@@ -271,8 +271,14 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          gh release download "$TAG" --pattern latest.json --output latest.json --clobber
-          gh api "repos/${REPO}/releases/tags/${TAG}" > release.json
+          # A draft release is not returned by /releases/tags/<tag>; resolve it
+          # from the release list so the manifest can be fixed before publish.
+          gh api --paginate "repos/${REPO}/releases?per_page=100" \
+            | jq -s --arg tag "$TAG" 'add | map(select(.tag_name == $tag)) | first' > release.json
+          jq -e --arg tag "$TAG" '.id != null and .tag_name == $tag' release.json > /dev/null
+          ASSET_ID=$(jq -r '[.assets[] | select(.name == "latest.json") | .id][0] // empty' release.json)
+          test -n "$ASSET_ID"
+          gh api -H "Accept: application/octet-stream" "repos/${REPO}/releases/assets/${ASSET_ID}" > latest.json
           bash scripts/fix-updater-manifest.sh latest.json release.json "$TAG" "$REPO" fixed-manifest/latest.json
           cat fixed-manifest/latest.json
           jq empty fixed-manifest/latest.json
@@ -305,22 +311,36 @@ jobs:
           fi
 
       # Replace the manifest the action uploaded before the draft becomes
-      # visible. Upload from a directory so the asset name stays latest.json.
+      # visible. Use the release id/upload URL because draft releases are not
+      # addressable by tag through the release endpoints.
       - name: Replace latest.json with stable download URLs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if jq -e '.assets | map(.name) | index("latest.json") != null' release.json > /dev/null; then
-            gh release delete-asset "$TAG" latest.json --yes
+          ASSET_ID=$(jq -r '[.assets[] | select(.name == "latest.json") | .id][0] // empty' release.json)
+          if [ -n "$ASSET_ID" ]; then
+            gh api -X DELETE "repos/${REPO}/releases/assets/${ASSET_ID}"
           fi
-          gh release upload "$TAG" fixed-manifest/latest.json --clobber
+          UPLOAD_URL=$(jq -r '.upload_url' release.json | sed 's/{?name,label}//')
+          curl --fail-with-body -sS -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            --data-binary @fixed-manifest/latest.json \
+            "${UPLOAD_URL}?name=latest.json" > uploaded.json
+          jq -e '.name == "latest.json"' uploaded.json > /dev/null
 
       - name: Publish the draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          gh release edit "$TAG" --draft=false --latest
+          RELEASE_ID=$(jq -r '.id' release.json)
+          gh api --method PATCH "repos/${REPO}/releases/${RELEASE_ID}" \
+            -F draft=false -F make_latest=true > published.json
+          jq -e --arg tag "$TAG" '.draft == false and .tag_name == $tag' published.json > /dev/null
