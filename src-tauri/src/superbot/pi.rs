@@ -24,9 +24,6 @@ pub(crate) const MAX_STDOUT_BYTES: usize = 384 * 1024;
 pub(crate) const MAX_STDERR_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_PROMPT_CHARS: usize = 48_000;
 pub(crate) const PI_TIMEOUT_MS: u64 = 120_000;
-/// Startup grace added to the wall-clock bound so a slow process exec is not
-/// mistaken for a hanging child before it has run; still bounded overall.
-const STARTUP_GRACE_MS: u64 = 1_000;
 
 /// System prompt for the main coordinator, passed as `--system-prompt`.
 pub(crate) const SYSTEM_PROMPT: &str = r#"你是 Anvil 的「超级 Bot」主协调器。你只输出一个 JSON 对象，不输出 Markdown 或其它文字。
@@ -170,11 +167,6 @@ fn run_bounded(
     });
 
     let started = Instant::now();
-    // A loaded machine can take a few hundred milliseconds to exec a freshly
-    // spawned child; the wall-clock bound starts at spawn, so allow a small
-    // startup grace before the timeout triggers. The bound stays finite
-    // (`timeout + STARTUP_GRACE_MS`), and the child is still killed and reaped.
-    let deadline = timeout.saturating_add(Duration::from_millis(STARTUP_GRACE_MS));
     let mut status = None;
     let mut timed_out = false;
     let mut cancelled = false;
@@ -196,7 +188,7 @@ fn run_bounded(
             let _ = child.wait();
             break;
         }
-        if started.elapsed() >= deadline {
+        if started.elapsed() >= timeout {
             timed_out = true;
             let _ = child.kill();
             let _ = child.wait();

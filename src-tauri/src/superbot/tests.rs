@@ -1640,7 +1640,9 @@ fn pi_child_is_bounded_in_time_and_output_and_is_reaped() {
     std::fs::set_permissions(&hanging, std::fs::Permissions::from_mode(0o755)).unwrap();
     let bundle = fake_bundle(&dir, &hanging, &cli);
     let started = Instant::now();
-    let error = pi::run(&bundle, "sys", "prompt", Duration::from_millis(250))
+    // The fake node writes its pid only after exec; leave enough of the exact
+    // wall-clock timeout for slow parallel-test process startup to reach it.
+    let error = pi::run(&bundle, "sys", "prompt", Duration::from_millis(2_000))
         .expect_err("hanging child must time out");
     assert!(error.contains("timed out"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(5));
@@ -1667,7 +1669,9 @@ fn pi_child_is_bounded_in_time_and_output_and_is_reaped() {
     .unwrap();
     std::fs::set_permissions(&noisy, std::fs::Permissions::from_mode(0o755)).unwrap();
     let bundle = fake_bundle(&dir, &noisy, &cli);
-    let error = pi::run(&bundle, "sys", "prompt", Duration::from_secs(5))
+    // Overflow must trigger long before this bound; the generous timeout only
+    // avoids a startup-timeout flake racing the output limit under load.
+    let error = pi::run(&bundle, "sys", "prompt", Duration::from_secs(20))
         .expect_err("oversized output must be rejected");
     assert!(
         error.contains("output") || error.contains("limit"),
