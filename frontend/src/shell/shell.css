@@ -319,6 +319,25 @@ html[data-window-chrome="linux"] .main[data-route="chat"] {
   line-height: 1.35;
 }
 
+.nav-flyout-toggle {
+  display: block;
+  width: 100%;
+  margin-top: var(--space-3);
+  padding: var(--space-4);
+  border: 0;
+  border-top: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--text-xs-plus);
+  text-align: left;
+  cursor: pointer;
+}
+
+.nav-flyout-toggle:hover {
+  background: var(--surface-2);
+  color: var(--fg);
+}
+
 .nav-flyout-item small {
   display: block;
   margin-top: var(--space-1);

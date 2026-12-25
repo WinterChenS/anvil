@@ -140,17 +140,23 @@ describe('sidebar rows', () => {
     expect(ruleFor(shellCss, '.nav-item > svg:first-child')).toMatch(/width:\s*16px/)
   })
 
-  it('keeps meetings in the primary list and moves channels into the tools menu', () => {
+  it('keeps meetings in the primary list, puts Super Bot in the Bot slot and moves channels into the tools menu', () => {
     const { container } = renderAt('/')
     const ids = Array.from(container.querySelectorAll('[data-nav-entry][data-group="primary"]')).map(
       (entry) => entry.id,
     )
-    expect(ids).toEqual(['nav-workbench', 'nav-chat', 'nav-meetings', 'nav-agents'])
+    expect(ids).toEqual(['nav-workbench', 'nav-chat', 'nav-meetings', 'nav-superbot'])
 
     const channels = container.querySelector('#tools-menu #nav-channels')
     expect(channels).not.toBeNull()
     expect(channels).toHaveAttribute('data-group', 'tools')
     expect(channels).toHaveAttribute('href', '/channels')
+
+    // The original Bot settings page is still reachable at /agents from tools.
+    const agents = container.querySelector('#tools-menu #nav-agents')
+    expect(agents).not.toBeNull()
+    expect(agents).toHaveAttribute('data-group', 'tools')
+    expect(agents).toHaveAttribute('href', '/agents')
   })
 
   it('marks the current row with a quiet plate and leaves focus its own outline', () => {

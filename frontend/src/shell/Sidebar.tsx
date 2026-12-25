@@ -6,8 +6,9 @@ import { useChatHistory } from '../chat/ChatHistoryProvider'
 import { isTauriHost } from '../host/tauri'
 import { subscribeUpdates, updateSnapshot } from '../updates/store'
 import { useI18n } from '../i18n/LanguageProvider'
+import { PREF_NAV_RESTORE_LEGACY, useBoolPreference } from '../preferences/flags'
 import Icon from './Icon'
-import { SIDE_NAV_ROUTES, routeIcon } from './routes'
+import { routeIcon, sideNavRoutes } from './routes'
 import ToolsMenu from './ToolsMenu'
 import { SHELL_SAMPLE_FIXTURE, useShellSample } from './sampleNavigation'
 
@@ -35,6 +36,8 @@ export default function Sidebar({
   const chatSample = useChatSample()
   const history = useChatHistory()
   const shellSample = useShellSample()
+  const [restoreLegacy] = useBoolPreference(PREF_NAV_RESTORE_LEGACY, false)
+  const navRoutes = sideNavRoutes(restoreLegacy)
   const agentsSample =
     location.pathname === '/__sample/agents' || new URLSearchParams(location.search).get('sample') === 'agents'
   const skillsSample =
@@ -75,7 +78,7 @@ export default function Sidebar({
 
       <div className="nav-group">
         <div className="nav-label">{t('nav.group.start')}</div>
-        {SIDE_NAV_ROUTES.map((route) => {
+        {navRoutes.map((route) => {
           const count = shellSample && route.id === 'chat' ? SHELL_SAMPLE_FIXTURE.chatCount : null
           return (
             <NavLink

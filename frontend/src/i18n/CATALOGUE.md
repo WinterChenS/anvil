@@ -1186,3 +1186,69 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `connectors.probe.what.readPageBody` | 读取页面正文 | Reading the page body |
 | `connectors.probe.what.createPage` | 新建页面 | Creating the page |
 | `channels.type.dingtalkBot` | 钉钉机器人 | DingTalk bot |
+| `nav.superbot` | 超级 Bot | Super Bot |
+| `nav.botSettings` | Bot 设置 | Bot settings |
+| `nav.restoreLegacy` | 恢复原导航 | Restore original navigation |
+| `nav.restoreSuperbot` | 恢复超级 Bot 导航 | Use Super Bot navigation |
+| `page.superbot.title` | 超级 Bot | Super Bot |
+| `crumb.superbot` | 超级 Bot | Super Bot |
+| `superbot.subtitle` | 常驻的跨工作协调入口。默认关闭，启用后才启动本机 Pi、调度任务和写入记录。 | A persistent, cross-project coordinator. Off by default; enabling starts local Pi, schedules tasks and records activity. |
+| `superbot.loading` | 正在读取超级 Bot 状态… | Reading Super Bot state… |
+| `superbot.readFailed` | 读取超级 Bot 状态失败：{message} | Could not read Super Bot state: {message} |
+| `superbot.refreshFailed` | 刷新失败，下面显示的是上次读取的状态：{message} | Refresh failed; showing the last state read: {message} |
+| `superbot.hostUnavailable` | 未连接桌面宿主，无法读取超级 Bot 状态。 | The desktop host is not connected, so Super Bot state cannot be read. |
+| `superbot.retry` | 重试 | Retry |
+| `superbot.disabled.title` | 超级 Bot 未启用 | Super Bot is disabled |
+| `superbot.disabled.body` | 默认不运行。启用后才会启动本机 Pi、调度任务和写入记录；停用会立即停止自动工作并保留已有记录。 | Stopped by default. Enabling starts local Pi, schedules tasks and records activity; disabling stops automatic work immediately and keeps existing records. |
+| `superbot.enable` | 启用超级 Bot | Enable Super Bot |
+| `superbot.disable` | 停用超级 Bot | Disable Super Bot |
+| `superbot.busy` | 超级 Bot 正在工作 | Super Bot is working |
+| `superbot.settings.title` | 运行设置 | Run settings |
+| `superbot.proactive.label` | 主动跟进 | Proactive follow-ups |
+| `superbot.proactive.hint` | 仅在启用后生效：空闲时针对未决事项提醒一次，夜间免打扰且每天最多一次。 | Only active after enabling: one reminder for unresolved items after idle time, quiet at night and at most once a day. |
+| `superbot.idle.label` | 空闲分钟数（1–1440） | Idle minutes (1–1440) |
+| `superbot.idle.apply` | 保存 | Save |
+| `superbot.idle.invalid` | 空闲分钟数必须是 1 到 1440 的整数。 | Idle minutes must be a whole number from 1 to 1440. |
+| `superbot.timeline.title` | 时间线 | Timeline |
+| `superbot.timeline.empty` | 还没有消息。输入一条消息开始，或等待主动跟进。 | No messages yet. Send one to start, or wait for a proactive follow-up. |
+| `superbot.role.user` | 你 | You |
+| `superbot.role.assistant` | 超级 Bot | Super Bot |
+| `superbot.role.followup` | 主动跟进 | Proactive follow-up |
+| `superbot.role.system` | 系统 | System |
+| `superbot.composer.label` | 给超级 Bot 的消息 | Message to Super Bot |
+| `superbot.composer.placeholder` | 补充要求或新目标；运行中也可以继续发送。 | Add requirements or a new goal; you can keep sending while it works. |
+| `superbot.composer.hint` | 运行中也可以继续发送，输入框保持可用。 | You can keep sending while it works; the composer stays available. |
+| `superbot.send` | 发送 | Send |
+| `superbot.send.disabledHint` | 启用后才能发送。 | Enable Super Bot to send. |
+| `superbot.tasks.title` | 任务 | Tasks |
+| `superbot.tasks.empty` | 当前没有任务。 | No tasks yet. |
+| `superbot.task.kind.browser` | 浏览器 | Browser |
+| `superbot.task.kind.action` | 应用动作 | App action |
+| `superbot.task.status.queued` | 排队中 | Queued |
+| `superbot.task.status.running` | 运行中 | Running |
+| `superbot.task.status.awaiting_approval` | 等待确认 | Awaiting approval |
+| `superbot.task.status.completed` | 已完成 | Completed |
+| `superbot.task.status.failed` | 失败 | Failed |
+| `superbot.task.status.stopped` | 已停止 | Stopped |
+| `superbot.task.status.handoff` | 等待接管 | Needs handoff |
+| `superbot.task.status.unknown` | 状态 {status} | Status {status} |
+| `superbot.task.progress` | 步骤 {step} / {total} | Step {step} / {total} |
+| `superbot.task.step` | 当前步骤 {step} | Current step {step} |
+| `superbot.task.plan` | 查看计划（{count} 步） | View plan ({count} steps) |
+| `superbot.task.tab` | 标签 {tabId} | Tab {tabId} |
+| `superbot.task.interrupted` | 上次运行在重启时中断，未自动重放。 | The previous run was interrupted by a restart and was not replayed. |
+| `superbot.task.steerPlaceholder` | 只给这个任务补充要求 | Add a requirement for this task only |
+| `superbot.task.steerSend` | 补充 | Steer |
+| `superbot.task.stop` | 停止任务 | Stop task |
+| `superbot.task.handoff` | 交还给我 | Hand off |
+| `superbot.task.stopAll` | 停止全部任务 | Stop all tasks |
+| `superbot.approvals.title` | 待确认操作 | Approvals |
+| `superbot.approval.expires` | 有效期至 {time} | Expires at {time} |
+| `superbot.approval.remaining` | 剩余 {remaining} | {remaining} remaining |
+| `superbot.approval.expired` | 已过期，操作不会执行。 | Expired; the action will not run. |
+| `superbot.approval.approve` | 批准执行 | Approve |
+| `superbot.approval.reject` | 拒绝 | Reject |
+| `superbot.approval.hint` | 确认只来自本机界面；批准按宿主保存的具体动作执行一次。 | Confirmation comes only from this local UI; approval runs the host-held prepared action once. |
+| `superbot.actionFailed` | 操作失败：{message} | Action failed: {message} |
+| `superbot.dismiss` | 关闭 | Dismiss |
+| `superbot.error.dismiss` | 关闭错误提示 | Dismiss error |
