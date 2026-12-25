@@ -19,6 +19,7 @@ import PagePlaceholder from './shell/PagePlaceholder'
 import Shell from './shell/Shell'
 import { SHELL_ROUTES, WORKBENCH_ROUTE } from './shell/routes'
 import { installInputSanitizer } from './shell/inputSanitizer'
+import { GlobalTextContextMenu } from './shell/GlobalTextContextMenu'
 
 function FallbackPage() {
   const { pathname } = useLocation()
@@ -38,6 +39,7 @@ function AppProviders({ children }: { children: ReactNode }) {
     <ThemeProvider>
       <LanguageProvider>
         {children}
+        <GlobalTextContextMenu />
       </LanguageProvider>
     </ThemeProvider>
   )

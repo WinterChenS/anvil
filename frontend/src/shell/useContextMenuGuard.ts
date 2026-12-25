@@ -10,11 +10,13 @@ import { useEffect } from 'react'
 // The built-in browser pane is a separate child webview with its own document
 // and its own menu, so it is deliberately out of reach here.
 //
-// The composer supplies its own editing menu (TextContextMenu) and handles
-// `contextmenu` explicitly; every other surface still has no native menu. The
-// composer menu reads clipboard text through the Tauri host's native clipboard
-// rather than `navigator.clipboard.readText()`, which would make WKWebView show
-// a system "Paste" authorization bubble on top of the menu.
+// Every editable text field (textarea, text-like input types, contenteditable)
+// gets the app-wide custom editing menu from `GlobalTextContextMenu`, mounted in
+// AppProviders so routes, dialogs and portals are covered. Non-text controls
+// (checkbox/radio/file/number/date/…) and non-input surfaces still have no
+// native menu. The editing menu reads clipboard text through the Tauri host's
+// native clipboard rather than `navigator.clipboard.readText()`, which would
+// make WKWebView show a system "Paste" authorization bubble on top of the menu.
 export function useContextMenuGuard(): void {
   useEffect(() => {
     const swallow = (event: MouseEvent) => {

@@ -426,12 +426,18 @@ entry; they must not be reintroduced outside isolated sample fixtures.
   draws its own menu (返回/刷新/另存为/打印) over the app. The prototype's custom
   menu was removed in v67; a desktop surface should not put browser commands on
   the pointer.
-- The composer textarea is the one deliberate exception: it opens its own
-  editing menu (剪切 / 复制 / 粘贴 / 删除 / 全选) on right-click. Every other
-  surface still has no native menu. Under the Tauri host the paste item reads
-  clipboard text through the host's native OS clipboard (`read_clipboard_text`),
-  not `navigator.clipboard.readText()`, so WKWebView does not draw a system
-  "Paste" authorization bubble over the menu.
+- Every editable text field opens the app's own editing menu (剪切 / 复制 /
+  粘贴 / 删除 / 全选) on right-click: textareas (including the chat composer),
+  text-like inputs (text/search/email/url/tel/password) and contenteditable
+  hosts. The menu is mounted once in `AppProviders` (`GlobalTextContextMenu`),
+  so every route, dialog and portal input shares it; actions are gated by
+  selection, value, readOnly and the clipboard state, while disabled fields do
+  not open a menu and password fields keep paste but disable copy/cut.
+- Non-text controls (checkbox/radio/file/number/date/range/colour/hidden/submit/
+  button) and non-input surfaces still have no native right-click menu. Under
+  the Tauri host the paste item reads clipboard text through the host's native
+  OS clipboard (`read_clipboard_text`), not `navigator.clipboard.readText()`, so
+  WKWebView does not draw a system "Paste" authorization bubble over the menu.
 - The built-in browser pane is a child webview with its own document and keeps
   its own menu (返回 / 前进 / 重新加载 / 复制页面地址), drawn inside the page so it
   sits above the native view.

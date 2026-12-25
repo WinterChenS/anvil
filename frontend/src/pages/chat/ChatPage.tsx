@@ -42,7 +42,6 @@ import {
 import ChatDialogs, { type ChatDialogKind, type ExportRequest } from './ChatDialogs'
 import { PathActionMenu } from './PathActionMenu'
 import { SelectionMenu } from './SelectionMenu'
-import { TextContextMenu, type TextContextMenuState } from './TextContextMenu'
 import { browserPaneMode, previewOpensInBrowser } from './browserPane'
 import {
   AgentActivityButton,
@@ -51,6 +50,7 @@ import {
   mergeSubAgents,
 } from './SubAgents'
 import { THINKING_LABELS, clampThinkingLevel, supportedThinkingLevels } from '../../shell/thinking'
+import { TEXT_CONTEXT_MENU_NOTICE_EVENT } from '../../shell/textContextMenuNotice'
 import {
   describeSessionError,
   browserAction,
@@ -1935,6 +1935,18 @@ export default function ChatPage() {
   // The pane's controls are created once; the notice handler they call may be
   // replaced by a later render, so they read it through a ref.
   noticeRef.current = showNotice
+
+  // The app-wide text editing menu lives in AppProviders, above this page; its
+  // copy/paste failure notices still land in the chat status for the composer's
+  // existing feedback contract.
+  useEffect(() => {
+    const onTextMenuNotice = (event: Event) => {
+      const message = (event as CustomEvent<unknown>).detail
+      if (typeof message === 'string' && message) noticeRef.current?.(message)
+    }
+    document.addEventListener(TEXT_CONTEXT_MENU_NOTICE_EVENT, onTextMenuNotice)
+    return () => document.removeEventListener(TEXT_CONTEXT_MENU_NOTICE_EVENT, onTextMenuNotice)
+  }, [])
 
   // One object for the pane's whole life. It is the effect dependency that
   // places the native view, so a new object per render would park the page
@@ -5011,7 +5023,6 @@ function Composer({
   })
   const [mentionOpen, setMentionOpen] = useState(false)
   const [attachmentOpen, setAttachmentOpen] = useState(false)
-  const [contextMenu, setContextMenu] = useState<TextContextMenuState | null>(null)
   // One action button serves both jobs. A draft always wins: typing while a
   // turn streams queues the message, and the stop action appears only once the
   // field is empty. That keeps "send" and "stop" from ever competing for the
@@ -5924,25 +5935,6 @@ function Composer({
             onClick={rememberSelection}
             onBlur={rememberSelection}
             onKeyDown={onKeyDown}
-            onContextMenu={(event) => {
-              event.preventDefault()
-              const field = event.currentTarget
-              const value = field.value
-              const start = field.selectionStart ?? value.length
-              const end = field.selectionEnd ?? start
-              const from = Math.min(start, end)
-              const to = Math.max(start, end)
-              setContextMenu({
-                x: event.clientX,
-                y: event.clientY,
-                selectionStart: from,
-                selectionEnd: to,
-                selectedText: value.slice(from, to),
-                value,
-                disabled: field.disabled,
-                readOnly: field.readOnly,
-              })
-            }}
           />
         </div>
         {attachments.length > 0 ? (
@@ -6234,12 +6226,6 @@ function Composer({
           </div>
         </div>
       </form>
-      <TextContextMenu
-        menu={contextMenu}
-        fieldRef={textareaRef}
-        onClose={() => setContextMenu(null)}
-        onNotice={onNotice}
-      />
       <span className="sr-only">{language}</span>
     </div>
   )

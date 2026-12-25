@@ -1,10 +1,19 @@
-import { useEffect, useRef, useState, type RefObject } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useI18n } from '../../i18n/LanguageProvider'
 import { readClipboardText } from '../../host/clipboard'
 import { copyText } from './copyText'
+import {
+  focusField,
+  isPasswordField,
+  readFieldValue,
+  restoreFieldSelection,
+  selectField,
+  writeFieldValue,
+  type EditableTextField,
+} from '../../shell/editableText'
 
-/** What the composer recorded when its context menu opened. */
+/** What the global editor menu recorded when its context menu opened. */
 export type TextContextMenuState = {
   x: number
   y: number
@@ -14,6 +23,8 @@ export type TextContextMenuState = {
   value: string
   disabled: boolean
   readOnly: boolean
+  /** The field the menu was opened on; kept so clicks on the portal still edit it. */
+  field?: EditableTextField
 }
 
 type ClipboardState =
@@ -31,48 +42,13 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 /**
- * Write through the native prototype setter so React's `_valueTracker` still
- * holds the old value and the dispatched `input` event reaches `onChange`.
- * The caret is placed before the event so the composer's own sanitize/mention
- * path sees the same selection a real edit would have.
- */
-function writeFieldValue(
-  field: HTMLTextAreaElement,
-  value: string,
-  start: number,
-  end = start,
-): void {
-  const view = field.ownerDocument?.defaultView
-  const prototype = view?.HTMLTextAreaElement?.prototype ?? HTMLTextAreaElement.prototype
-  const setter = Object.getOwnPropertyDescriptor(prototype, 'value')?.set
-  if (setter) setter.call(field, value)
-  else field.value = value
-  try {
-    field.focus({ preventScroll: true })
-  } catch {
-    field.focus()
-  }
-  try {
-    field.setSelectionRange(start, end)
-  } catch {
-    // A disabled field has no selection; the caller already checked.
-  }
-  const EventCtor = view?.Event ?? Event
-  field.dispatchEvent(new EventCtor('input', { bubbles: true }))
-  try {
-    field.focus({ preventScroll: true })
-  } catch {
-    field.focus()
-  }
-}
-
-/**
- * The right-click menu for a controlled textarea.
+ * The right-click editing menu for a controlled text field.
  *
- * The shell swallows the native menu everywhere, so the composer supplies the
- * few editing commands a reader expects there. Every edit goes through the
- * field's native value setter plus an `input` event, which keeps the composer's
- * controlled state, control-character sanitizing and mention refresh intact.
+ * The shell swallows the native menu everywhere and `GlobalTextContextMenu`
+ * supplies these editing commands for every textarea, text-like input and
+ * contenteditable. Every edit goes through the field's native value setter plus
+ * an `input` event, which keeps React's controlled state, the composer's
+ * control-character sanitizing and mention refresh intact.
  */
 export function TextContextMenu({
   menu,
@@ -82,7 +58,8 @@ export function TextContextMenu({
   testId = 'chat-composer-menu',
 }: {
   menu: TextContextMenuState | null
-  fieldRef: RefObject<HTMLTextAreaElement | null>
+  /** Kept for callers that hold a ref; the global menu records `menu.field`. */
+  fieldRef?: { readonly current: EditableTextField | null }
   onClose: () => void
   onNotice?: (message: string) => void
   testId?: string
@@ -91,42 +68,22 @@ export function TextContextMenu({
   const menuRef = useRef<HTMLDivElement>(null)
   const [clipboard, setClipboard] = useState<ClipboardState>({ status: 'pending' })
 
+  const fieldOf = (): EditableTextField | null => menu?.field ?? fieldRef?.current ?? null
+
   const restoreFocus = () => {
-    const field = fieldRef.current
+    const field = fieldOf()
     if (!field || !menu) return
-    try {
-      field.focus({ preventScroll: true })
-    } catch {
-      field.focus()
-    }
-    try {
-      const max = field.value.length
-      const start = clamp(menu.selectionStart, 0, max)
-      const end = clamp(menu.selectionEnd, start, max)
-      field.setSelectionRange(start, end)
-    } catch {
-      // Disabled fields cannot restore a selection.
-    }
+    focusField(field)
+    restoreFieldSelection(field, menu.selectionStart, menu.selectionEnd)
   }
 
   // Keep the field focused and its selection intact while the menu is open.
   useEffect(() => {
     if (!menu) return
-    const field = fieldRef.current
+    const field = menu.field ?? fieldRef?.current
     if (!field) return
-    try {
-      field.focus({ preventScroll: true })
-    } catch {
-      field.focus()
-    }
-    try {
-      const max = field.value.length
-      const start = clamp(menu.selectionStart, 0, max)
-      const end = clamp(menu.selectionEnd, start, max)
-      field.setSelectionRange(start, end)
-    } catch {
-      // Disabled fields cannot restore a selection.
-    }
+    focusField(field)
+    restoreFieldSelection(field, menu.selectionStart, menu.selectionEnd)
   }, [menu, fieldRef])
 
   // Read the clipboard when the menu opens. Under Tauri that goes through the
@@ -183,9 +140,11 @@ export function TextContextMenu({
 
   if (!menu) return null
 
+  const activeField = fieldOf()
+  const secret = activeField ? isPasswordField(activeField) : false
   const selectionEmpty = menu.selectedText.length === 0
-  const cutDisabled = selectionEmpty || menu.disabled || menu.readOnly
-  const copyDisabled = selectionEmpty
+  const cutDisabled = selectionEmpty || menu.disabled || menu.readOnly || secret
+  const copyDisabled = selectionEmpty || secret
   const pasteDisabled = menu.disabled || menu.readOnly || clipboard.status === 'empty'
   const deleteDisabled = selectionEmpty || menu.disabled || menu.readOnly
   const selectAllDisabled = menu.value.length === 0 || menu.disabled
@@ -200,9 +159,9 @@ export function TextContextMenu({
   )
 
   const deleteSelection = () => {
-    const field = fieldRef.current
+    const field = fieldOf()
     if (!field || menu.disabled || menu.readOnly) return
-    const value = field.value
+    const value = readFieldValue(field)
     const start = clamp(menu.selectionStart, 0, value.length)
     const end = clamp(menu.selectionEnd, start, value.length)
     if (start === end) return
@@ -210,9 +169,9 @@ export function TextContextMenu({
   }
 
   const insertText = (raw: string) => {
-    const field = fieldRef.current
+    const field = fieldOf()
     if (!field || menu.disabled || menu.readOnly) return
-    const value = field.value
+    const value = readFieldValue(field)
     const start = clamp(menu.selectionStart, 0, value.length)
     const end = clamp(menu.selectionEnd, start, value.length)
     const next = value.slice(0, start) + raw + value.slice(end)
@@ -220,7 +179,7 @@ export function TextContextMenu({
   }
 
   const copy = async () => {
-    if (selectionEmpty) return
+    if (copyDisabled) return
     const ok = await copyText(menu.selectedText)
     onNotice?.(ok ? t('chat.selection.copied') : t('chat.composer.menu.copyFailed'))
     restoreFocus()
@@ -288,14 +247,9 @@ export function TextContextMenu({
 
   const selectAll = () => {
     if (selectAllDisabled) return
-    const field = fieldRef.current
+    const field = fieldOf()
     if (!field) return
-    try {
-      field.focus({ preventScroll: true })
-    } catch {
-      field.focus()
-    }
-    field.select()
+    selectField(field)
     onClose()
   }
 
