@@ -22,6 +22,9 @@ use crate::session::SessionState;
 
 use host::AppExternal;
 
+/// Single host approval TTL (5 minutes), shared with the CORE coordinator.
+pub(super) const ACTION_TTL_MS: i64 = pending::ACTION_TTL_MS;
+
 /// Actions and capabilities exposed to the main Bot. Read-only; no secrets.
 pub(super) fn catalog() -> Value {
     schema::catalog_value()

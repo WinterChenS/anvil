@@ -1,0 +1,256 @@
+//! Host adapters for the SUPERBOT-CORE coordinator.
+//!
+//! Production binds the coordinator's [`Backend`] to the real existing
+//! services (actions catalogue/prepare/execute, the fail-closed browser agent,
+//! session status reads and host logging) and its [`Reasoner`] to one isolated
+//! bundled-Pi print-mode turn. The Tauri commands below are the only new IPC
+//! entry points; the event is only an invalidation signal.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use anvil_catalog::runtime::bundled::BundledPi;
+use anvil_session::SessionQuery;
+use anvil_session::model::SessionStatus;
+use serde_json::{Value, json};
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::session::SessionState;
+use crate::state::HostState;
+
+use super::{Backend, ReasonRequest, Reasoner, Superbot, actions, browser, pi};
+
+/// Invalidation event only: the UI must read a fresh snapshot, never treat the
+/// payload as a business result.
+pub const CHANGED_EVENT: &str = "anvil://superbot-changed";
+
+struct HostBackend {
+    app: AppHandle,
+}
+
+impl Backend for HostBackend {
+    fn catalog(&self) -> Value {
+        actions::catalog()
+    }
+
+    fn context(&self, query: &str) -> Value {
+        actions::context(&self.app, query)
+    }
+
+    fn prepare(&self, name: &str, args: &Value) -> Result<Value, String> {
+        actions::prepare(&self.app, name, args)
+    }
+
+    fn execute(&self, prepared: &Value, approved: bool) -> Result<Value, String> {
+        actions::execute(&self.app, prepared, approved)
+    }
+
+    fn browser_run(
+        &self,
+        goal: &str,
+        control: &std::sync::mpsc::Receiver<Value>,
+        progress: &mut dyn FnMut(Value),
+    ) -> Result<Value, String> {
+        browser::run(&self.app, goal, control, progress)
+    }
+
+    fn emit_changed(&self) {
+        let _ = self.app.emit(CHANGED_EVENT, json!({ "changed": true }));
+    }
+
+    fn bundled_pi(&self) -> Result<Arc<BundledPi>, String> {
+        let Some(state) = self.app.try_state::<SessionState>() else {
+            return Err("superbot: session service is not ready".to_string());
+        };
+        if let Some(bundle) = state.bundled_pi() {
+            return Ok(bundle);
+        }
+        if let Some(reason) = state.pi_failure() {
+            return Err(format!("superbot: bundled Pi is unavailable: {reason}"));
+        }
+        Err("superbot: bundled Pi is not ready".to_string())
+    }
+
+    fn any_chat_running(&self) -> bool {
+        let Some(state) = self.app.try_state::<SessionState>() else {
+            return false;
+        };
+        state
+            .with_reader(|store| {
+                let page = store
+                    .sessions(&SessionQuery {
+                        limit: Some(200),
+                        ..Default::default()
+                    })
+                    .map_err(|error| error.to_wire().to_string())?;
+                Ok(page
+                    .sessions
+                    .iter()
+                    .any(|session| session.status == SessionStatus::Running))
+            })
+            .unwrap_or(false)
+    }
+
+    fn log(&self, line: &str) {
+        if let Some(host) = self.app.try_state::<HostState>() {
+            host.config.log.info(line);
+        }
+    }
+}
+
+struct BundledPiReasoner {
+    backend: Arc<dyn Backend>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Reasoner for BundledPiReasoner {
+    fn reason(&self, request: &ReasonRequest) -> Result<String, String> {
+        let bundle = self.backend.bundled_pi()?;
+        let stream = pi::run_with_cancel(
+            &bundle,
+            &request.system,
+            &request.prompt,
+            Duration::from_millis(pi::PI_TIMEOUT_MS),
+            &self.cancel,
+        )?;
+        let text = pi::extract_final_text(&stream);
+        if text.trim().is_empty() {
+            return Err("superbot: bundled Pi returned no structured output".to_string());
+        }
+        Ok(text)
+    }
+}
+
+/// Tauri-managed coordinator plus the dormant proactive tick scheduler.
+pub struct SuperbotState {
+    superbot: Arc<Superbot>,
+    cancel_reasoning: Arc<AtomicBool>,
+    scheduler_stop: Arc<(Mutex<bool>, Condvar)>,
+    scheduler: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl SuperbotState {
+    /// The coordinator handle used by the IPC commands.
+    pub fn coordinator(&self) -> Arc<Superbot> {
+        Arc::clone(&self.superbot)
+    }
+
+    /// Stop the scheduler and every coordinator thread. Safe to call twice.
+    pub fn shutdown(&self) {
+        self.cancel_reasoning.store(true, Ordering::SeqCst);
+        {
+            let (lock, wake) = &*self.scheduler_stop;
+            if let Ok(mut stop) = lock.lock() {
+                *stop = true;
+                wake.notify_all();
+            }
+        }
+        let scheduler = self
+            .scheduler
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(scheduler) = scheduler {
+            let _ = scheduler.join();
+        }
+        self.superbot.shutdown();
+    }
+}
+
+/// Minutes east of UTC. `ANVIL_UTC_OFFSET` mirrors the existing connector
+/// helper; the fallback (UTC+8) matches that helper's documented default.
+fn local_offset_minutes() -> i32 {
+    if let Ok(raw) = std::env::var("ANVIL_UTC_OFFSET") {
+        if let Ok(value) = raw.parse::<i32>() {
+            return value.clamp(-840, 840);
+        }
+    }
+    480
+}
+
+/// Build the coordinator and its scheduler thread. The scheduler stays dormant
+/// (no tick, no session-ledger read, no Pi) until `enabled && proactive`.
+pub fn start(app: AppHandle) -> SuperbotState {
+    let backend: Arc<dyn Backend> = Arc::new(HostBackend { app: app.clone() });
+    let cancel_reasoning = Arc::new(AtomicBool::new(false));
+    let reasoner: Arc<dyn Reasoner> = Arc::new(BundledPiReasoner {
+        backend: Arc::clone(&backend),
+        cancel: Arc::clone(&cancel_reasoning),
+    });
+    let data_dir = app
+        .try_state::<HostState>()
+        .map(|state| state.config.data_dir.clone())
+        .unwrap_or_default();
+    let now = anvil_session::clock::unix_millis();
+    let superbot = Superbot::new(data_dir, backend, reasoner, now);
+
+    let stop = Arc::new((Mutex::new(false), Condvar::new()));
+    let scheduler = {
+        let superbot = Arc::clone(&superbot);
+        let stop = Arc::clone(&stop);
+        thread::Builder::new()
+            .name("anvil-superbot-scheduler".to_string())
+            .spawn(move || loop {
+                let (lock, wake) = &*stop;
+                let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if *guard {
+                    break;
+                }
+                let (guard, _) = wake
+                    .wait_timeout(guard, Duration::from_secs(30))
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if *guard {
+                    break;
+                }
+                drop(guard);
+                if superbot.enabled_and_proactive() {
+                    let now = anvil_session::clock::unix_millis();
+                    if let Err(error) = superbot.tick(now, local_offset_minutes()) {
+                        eprintln!("anvil: superbot tick: {error}");
+                    }
+                }
+            })
+            .ok()
+    };
+    SuperbotState {
+        superbot,
+        cancel_reasoning,
+        scheduler_stop: stop,
+        scheduler: Mutex::new(scheduler),
+    }
+}
+
+/// Read the snapshot. An ordinary command, no side effects.
+#[tauri::command]
+pub async fn superbot_snapshot(app: AppHandle) -> Result<Value, String> {
+    let state = app
+        .try_state::<SuperbotState>()
+        .ok_or_else(|| "superbot: coordinator is not available".to_string())?;
+    let superbot = state.coordinator();
+    superbot.snapshot(anvil_session::clock::unix_millis())
+}
+
+/// Send one UI command. Only this trusted window can call it; approval
+/// execution still uses the host-held prepared token from `prepare`.
+#[tauri::command]
+pub async fn superbot_command(app: AppHandle, request: Value) -> Result<Value, String> {
+    let state = app
+        .try_state::<SuperbotState>()
+        .ok_or_else(|| "superbot: coordinator is not available".to_string())?;
+    let superbot = state.coordinator();
+    superbot.command(request, anvil_session::clock::unix_millis())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_and_offset_helpers_are_stable() {
+        assert_eq!(CHANGED_EVENT, "anvil://superbot-changed");
+        let offset = local_offset_minutes();
+        assert!((-840..=840).contains(&offset));
+    }
+}

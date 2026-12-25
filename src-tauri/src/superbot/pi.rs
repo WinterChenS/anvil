@@ -24,6 +24,9 @@ pub(crate) const MAX_STDOUT_BYTES: usize = 384 * 1024;
 pub(crate) const MAX_STDERR_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_PROMPT_CHARS: usize = 48_000;
 pub(crate) const PI_TIMEOUT_MS: u64 = 120_000;
+/// Startup grace added to the wall-clock bound so a slow process exec is not
+/// mistaken for a hanging child before it has run; still bounded overall.
+const STARTUP_GRACE_MS: u64 = 1_000;
 
 /// System prompt for the main coordinator, passed as `--system-prompt`.
 pub(crate) const SYSTEM_PROMPT: &str = r#"你是 Anvil 的「超级 Bot」主协调器。你只输出一个 JSON 对象，不输出 Markdown 或其它文字。
@@ -111,6 +114,27 @@ pub(crate) fn run(
     prompt: &str,
     timeout: Duration,
 ) -> Result<String, String> {
+    run_bounded(bundle, system, prompt, timeout, None)
+}
+
+/// Same turn, additionally interrupted promptly when the host exits.
+pub(crate) fn run_with_cancel(
+    bundle: &BundledPi,
+    system: &str,
+    prompt: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    run_bounded(bundle, system, prompt, timeout, Some(cancel))
+}
+
+fn run_bounded(
+    bundle: &BundledPi,
+    system: &str,
+    prompt: &str,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
     let prompt = truncate_chars(prompt, MAX_PROMPT_CHARS);
     let mut command = command(bundle, system, &prompt);
     let mut child = command
@@ -146,8 +170,14 @@ pub(crate) fn run(
     });
 
     let started = Instant::now();
+    // A loaded machine can take a few hundred milliseconds to exec a freshly
+    // spawned child; the wall-clock bound starts at spawn, so allow a small
+    // startup grace before the timeout triggers. The bound stays finite
+    // (`timeout + STARTUP_GRACE_MS`), and the child is still killed and reaped.
+    let deadline = timeout.saturating_add(Duration::from_millis(STARTUP_GRACE_MS));
     let mut status = None;
     let mut timed_out = false;
+    let mut cancelled = false;
     let mut output_limit = false;
     loop {
         if let Ok(Some(code)) = child.try_wait() {
@@ -160,7 +190,13 @@ pub(crate) fn run(
             let _ = child.wait();
             break;
         }
-        if started.elapsed() >= timeout {
+        if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            cancelled = true;
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        if started.elapsed() >= deadline {
             timed_out = true;
             let _ = child.kill();
             let _ = child.wait();
@@ -182,6 +218,9 @@ pub(crate) fn run(
         Err(_) => (Vec::new(), false),
     };
 
+    if cancelled {
+        return Err("superbot: pi cancelled by host shutdown".to_string());
+    }
     if timed_out {
         return Err(format!(
             "superbot: pi timed out after {} ms",
@@ -295,96 +334,101 @@ pub(crate) fn parse_plan(text: &str) -> Result<Plan, String> {
     }
     let mut operations = Vec::with_capacity(operations_value.len());
     for item in operations_value {
-        let entry = item
-            .as_object()
-            .ok_or_else(|| "superbot: operation 必须是对象".to_string())?;
-        let op = entry
-            .get("op")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "superbot: operation 缺少 op".to_string())?;
-        let required = |key: &str, max: usize| -> Result<String, String> {
-            let text = entry
-                .get(key)
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("superbot: {op} 缺少字符串字段 {key}"))?;
-            let cleaned = clean_text(text, max);
-            if cleaned.is_empty() {
-                return Err(format!("superbot: {op} 的 {key} 不能为空"));
-            }
-            Ok(cleaned)
-        };
-        let optional = |key: &str, max: usize| -> String {
-            entry
-                .get(key)
-                .and_then(Value::as_str)
-                .map(|text| clean_text(text, max))
-                .unwrap_or_default()
-        };
-        let operation = match op {
-            "action" => {
-                let name = required("name", 100)?;
-                let args = match entry.get("args") {
-                    None | Some(Value::Null) => serde_json::json!({}),
-                    Some(Value::Object(map)) => Value::Object(map.clone()),
-                    Some(_) => return Err("superbot: action 的 args 必须是对象".to_string()),
-                };
-                Operation::Action { name, args }
-            }
-            "browser" => Operation::Browser {
-                title: required("title", 80)?,
-                goal: required("goal", 4_000)?,
-            },
-            "steer" => Operation::Steer {
-                task_id: required("taskId", 120)?,
-                text: required("text", 4_000)?,
-            },
-            "stop" => Operation::Stop {
-                task_id: required("taskId", 120)?,
-            },
-            "pending" => {
-                let title = required("title", 120)?;
-                let background = optional("background", 4_000);
-                let next = optional("next", 2_000);
-                let options = match entry.get("options") {
-                    None | Some(Value::Null) => Vec::new(),
-                    Some(Value::Array(items)) => {
-                        if items.len() > 6 {
-                            return Err("superbot: pending 选项过多".to_string());
-                        }
-                        items
-                            .iter()
-                            .map(|item| {
-                                item.as_str()
-                                    .map(|text| clean_text(text, 200))
-                                    .unwrap_or_default()
-                            })
-                            .filter(|text| !text.is_empty())
-                            .collect()
-                    }
-                    Some(_) => return Err("superbot: pending 的 options 必须是数组".to_string()),
-                };
-                Operation::Pending {
-                    title,
-                    background,
-                    options,
-                    next,
-                }
-            }
-            "clear_pending" => Operation::ClearPending {
-                id: required("id", 120)?,
-            },
-            other => {
-                return Err(format!(
-                    "superbot: 未知操作 {other}；只允许 action/browser/steer/stop/pending/clear_pending"
-                ));
-            }
-        };
-        operations.push(operation);
+        operations.push(parse_operation(item)?);
     }
     Ok(Plan { reply, operations })
 }
 
-fn strip_code_fence(text: &str) -> &str {
+/// Validate one operation entry. `parse_plan` rejects the whole plan on the
+/// first invalid entry; the CORE coordinator calls this per entry so one
+/// forged operation cannot discard an otherwise valid request (and still
+/// never executes the forged entry).
+pub(crate) fn parse_operation(item: &Value) -> Result<Operation, String> {
+    let entry = item
+        .as_object()
+        .ok_or_else(|| "superbot: operation 必须是对象".to_string())?;
+    let op = entry
+        .get("op")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "superbot: operation 缺少 op".to_string())?;
+    let required = |key: &str, max: usize| -> Result<String, String> {
+        let text = entry
+            .get(key)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("superbot: {op} 缺少字符串字段 {key}"))?;
+        let cleaned = clean_text(text, max);
+        if cleaned.is_empty() {
+            return Err(format!("superbot: {op} 的 {key} 不能为空"));
+        }
+        Ok(cleaned)
+    };
+    let optional = |key: &str, max: usize| -> String {
+        entry
+            .get(key)
+            .and_then(Value::as_str)
+            .map(|text| clean_text(text, max))
+            .unwrap_or_default()
+    };
+    match op {
+        "action" => {
+            let name = required("name", 100)?;
+            let args = match entry.get("args") {
+                None | Some(Value::Null) => serde_json::json!({}),
+                Some(Value::Object(map)) => Value::Object(map.clone()),
+                Some(_) => return Err("superbot: action 的 args 必须是对象".to_string()),
+            };
+            Ok(Operation::Action { name, args })
+        }
+        "browser" => Ok(Operation::Browser {
+            title: required("title", 80)?,
+            goal: required("goal", 4_000)?,
+        }),
+        "steer" => Ok(Operation::Steer {
+            task_id: required("taskId", 120)?,
+            text: required("text", 4_000)?,
+        }),
+        "stop" => Ok(Operation::Stop {
+            task_id: required("taskId", 120)?,
+        }),
+        "pending" => {
+            let title = required("title", 120)?;
+            let background = optional("background", 4_000);
+            let next = optional("next", 2_000);
+            let options = match entry.get("options") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) => {
+                    if items.len() > 6 {
+                        return Err("superbot: pending 选项过多".to_string());
+                    }
+                    items
+                        .iter()
+                        .map(|item| {
+                            item.as_str()
+                                .map(|text| clean_text(text, 200))
+                                .unwrap_or_default()
+                        })
+                        .filter(|text| !text.is_empty())
+                        .collect()
+                }
+                Some(_) => return Err("superbot: pending 的 options 必须是数组".to_string()),
+            };
+            Ok(Operation::Pending {
+                title,
+                background,
+                options,
+                next,
+            })
+        }
+        "clear_pending" => Ok(Operation::ClearPending {
+            id: required("id", 120)?,
+        }),
+        other => Err(format!(
+            "superbot: 未知操作 {other}；只允许 action/browser/steer/stop/pending/clear_pending"
+        )),
+    }
+}
+
+pub(crate) fn strip_code_fence(text: &str) -> &str {
     let trimmed = text.trim();
     if !trimmed.starts_with("```") {
         return trimmed;

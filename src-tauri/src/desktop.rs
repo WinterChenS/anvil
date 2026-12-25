@@ -323,7 +323,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::skills::skill_save_file,
             crate::skills::skill_create,
             crate::skills::skill_import,
-            crate::skills::skill_remove
+            crate::skills::skill_remove,
+            crate::superbot::host::superbot_snapshot,
+            crate::superbot::host::superbot_command
         ])
         .setup(|app| {
             // From here on, background threads that have no state handle can log
@@ -625,6 +627,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             // the timer and the stop button reachable when Anvil is minimised.
             app.manage(crate::meetings::overlay::OverlayState::default());
             crate::meetings::overlay::spawn(app.handle().clone());
+            // SUPERBOT-CORE: disabled by default, so no Pi or tick runs until
+            // the trusted page enables it; shutdown stops it on exit.
+            app.manage(crate::superbot::host::start(app.handle().clone()));
             // Background workers: the queue the `background_worker` tool writes
             // to, the children this host owns, and the wake-up when they finish.
             crate::workers::start(app.handle().clone());
@@ -642,6 +647,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             if matches!(event, tauri::RunEvent::Exit) {
                 handle.state::<crate::pi_auth::PiLoginState>().cancel_all();
+                if let Some(superbot) = handle.try_state::<crate::superbot::host::SuperbotState>() {
+                    superbot.shutdown();
+                }
                 handle.state::<HostState>().stop();
                 // A running turn owns a pi `node.exe` under the data directory;
                 // leave it alive and the next installer cannot overwrite the

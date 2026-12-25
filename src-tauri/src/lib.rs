@@ -264,4 +264,7 @@ pub const APP_COMMANDS: &[&str] = &[
     "meeting_prepare_chat",
     "meeting_export_audio",
     "meeting_install_skill",
+    // SUPERBOT-CORE host IPC: snapshot read and one validated command entry.
+    "superbot_snapshot",
+    "superbot_command",
 ];

@@ -596,7 +596,7 @@ fn errors_recover_and_corrupt_or_unwritable_storage_never_breaks_the_host() {
     );
     // No side effect on actions from merely loading/failing.
     assert!(inspect2.execute_calls.lock().unwrap().is_empty());
-    let _ = inspect.logs.lock().unwrap();
+    drop(inspect.logs.lock().unwrap());
     sb2.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&blocked_root);
@@ -814,7 +814,10 @@ fn browser_tasks_are_owned_steerable_stoppable_and_hand_off_safely() {
     assert_eq!(browser["tabId"], json!("tab-42"));
     assert_eq!(browser["detail"], json!("打开报价页面"));
     assert_eq!(action["status"], json!("completed"));
-    assert_eq!(inspect.browser_started.lock().unwrap(), vec!["查两个站点报价"]);
+    assert_eq!(
+        *inspect.browser_started.lock().unwrap(),
+        vec!["查两个站点报价".to_string()]
+    );
 
     // Steer belongs to the browser task and only live tasks accept it.
     sb.command(
@@ -1405,7 +1408,7 @@ fn proactive_followups_respect_switches_idle_dnd_dedupe_and_restart() {
     let sb_after_restart = Arc::new(Superbot::new(
         dir.join("data"),
         backend2,
-        reasoner2,
+        reasoner2.clone(),
         day5 + 3 * 60 * 60_000,
     ));
     configure(
