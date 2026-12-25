@@ -113,6 +113,7 @@ interface HostOptions {
   failSnapshot?: () => string | null
   failCommand?: (request: SuperbotCommand) => string | null
   onCommand?: (request: SuperbotCommand, current: SuperbotSnapshot) => SuperbotSnapshot
+  browserTabsState?: { tabs: unknown[]; activeId: string | null; open: boolean; port: number }
 }
 
 function installHost(options: HostOptions = {}) {
@@ -150,6 +151,9 @@ function installHost(options: HostOptions = {}) {
       current = clone(options.onCommand?.(request, clone(current)) ?? applyHostCommand(current, request))
       return clone(current)
     }
+    if (command === 'browser_tabs') {
+      return options.browserTabsState ? clone(options.browserTabsState) : null
+    }
     return null
   })
 
@@ -182,9 +186,12 @@ function installHost(options: HostOptions = {}) {
         .filter((call) => call.command === 'superbot_command')
         .map((call) => (call.args?.request ?? {}) as SuperbotCommand),
     triggerChanged(payload: unknown = { changed: true }) {
-      const listener = listeners.get('anvil://superbot-changed')
-      if (!listener) throw new Error('superbot-changed listener is not registered')
-      listener({ event: 'anvil://superbot-changed', id: 0, payload })
+      this.triggerEvent('anvil://superbot-changed', payload)
+    },
+    triggerEvent(event: string, payload: unknown = {}) {
+      const listener = listeners.get(event)
+      if (!listener) throw new Error(`${event} listener is not registered`)
+      listener({ event, id: 0, payload })
     },
     listenerCount: (event = 'anvil://superbot-changed') => (listeners.has(event) ? 1 : 0),
   }
@@ -795,5 +802,147 @@ describe('localization', () => {
     expect(screen.getByTestId('superbot-approve-ap-1')).toHaveTextContent('Approve')
     expect(screen.getByTestId('superbot-message-m3')).toHaveTextContent('Proactive follow-up')
     expect(page.textContent ?? '').not.toMatch(/[\u4e00-\u9fff]/)
+  })
+})
+
+
+describe('right-side browser pane wiring', () => {
+  it('opens on browser-show, reports the pane rect and closes when no browser task is active', async () => {
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.classList.contains('chat-browser-view')) {
+        return {
+          left: 100,
+          top: 50,
+          width: 400,
+          height: 300,
+          right: 500,
+          bottom: 350,
+          x: 100,
+          y: 50,
+          toJSON: () => ({}),
+        } as DOMRect
+      }
+      return {
+        left: 0,
+        top: 0,
+        width: 0,
+        height: 0,
+        right: 0,
+        bottom: 0,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      } as DOMRect
+    })
+    try {
+      const host = installHost({ snapshot: disabledSnapshot({ enabled: true }) })
+      const view = renderAt()
+      await screen.findByTestId('superbot-page')
+      await waitFor(() => expect(host.listenerCount('anvil://browser-show')).toBe(1))
+      expect(screen.queryByTestId('superbot-browser-pane')).toBeNull()
+
+      await act(async () => {
+        host.triggerEvent('anvil://browser-show', {
+          url: 'https://example.test/page',
+          tabId: 'tab-9',
+        })
+      })
+      const pane = await screen.findByTestId('superbot-browser-pane')
+      expect(pane).toHaveTextContent('浏览器面板')
+      expect(screen.getByTestId('chat-browser-view')).toBeInTheDocument()
+      await waitFor(() =>
+        expect(host.calls.some((call) => call.command === 'browser_tabs')).toBe(true),
+      )
+      await waitFor(() =>
+        expect(host.calls).toContainEqual({
+          command: 'browser_bounds',
+          args: { x: 108, y: 50, w: 392, h: 300 },
+        }),
+      )
+      expect(screen.getByTestId('chat-browser-url')).toHaveValue('https://example.test/page')
+
+      const user = userEvent.setup()
+      await user.click(screen.getByTestId('superbot-browser-close'))
+      await waitFor(() => expect(screen.queryByTestId('superbot-browser-pane')).toBeNull())
+      await waitFor(() =>
+        expect(host.calls).toContainEqual({
+          command: 'browser_bounds',
+          args: { x: 0, y: 0, w: 0, h: 0 },
+        }),
+      )
+      view.unmount()
+    } finally {
+      rectSpy.mockRestore()
+    }
+  })
+
+  it('stays visible and cannot be collapsed while a browser task is live or handed off', async () => {
+    const host = installHost({
+      snapshot: disabledSnapshot({
+        enabled: true,
+        tasks: [
+          liveTask({ id: 't1', status: 'running', tabId: 'tab-1' }),
+          {
+            id: 't2',
+            kind: 'browser',
+            title: '已交给用户',
+            status: 'handoff',
+            detail: '需要接管',
+            tabId: 'tab-2',
+          },
+        ],
+      }),
+    })
+    renderAt()
+    await screen.findByTestId('superbot-browser-pane')
+    expect(screen.getByTestId('superbot-browser-hint')).toHaveTextContent('浏览器子代理正在使用右侧面板')
+    expect(screen.queryByTestId('superbot-browser-close')).toBeNull()
+
+    const user = userEvent.setup()
+    await act(async () => {
+      host.triggerEvent('anvil://browser-show', {
+        url: 'https://example.test/handoff',
+        tabId: 'tab-2',
+      })
+    })
+    host.setSnapshot(
+      disabledSnapshot({
+        enabled: true,
+        tasks: [
+          {
+            id: 't2',
+            kind: 'browser',
+            title: '已交给用户',
+            status: 'handoff',
+            detail: '需要接管',
+            tabId: 'tab-2',
+          },
+        ],
+      }),
+    )
+    await act(async () => {
+      host.triggerChanged()
+    })
+    await waitFor(() => expect(screen.queryByTestId('superbot-browser-hint')).toBeNull())
+    expect(screen.getByTestId('superbot-browser-pane')).toBeInTheDocument()
+    await user.click(screen.getByTestId('superbot-browser-close'))
+    await waitFor(() => expect(screen.queryByTestId('superbot-browser-pane')).toBeNull())
+  })
+
+  it('registers no browser listener and shows no pane while disabled', async () => {
+    const host = installHost({
+      snapshot: disabledSnapshot({
+        tasks: [liveTask({ id: 't1', status: 'running', tabId: 'tab-1' })],
+      }),
+    })
+    renderAt()
+    await screen.findByTestId('superbot-page')
+    expect(screen.queryByTestId('superbot-browser-pane')).toBeNull()
+    expect(host.listenerCount('anvil://browser-show')).toBe(0)
+    expect(host.listenerCount('anvil://browser-tabs')).toBe(0)
+    expect(host.calls.some((call) => call.command === 'browser_tabs')).toBe(false)
+    expect(host.commandCalls()).toEqual([])
   })
 })

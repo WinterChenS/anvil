@@ -8,6 +8,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type FormEvent,
@@ -15,7 +16,28 @@ import {
 } from 'react'
 import { useI18n } from '../../i18n/LanguageProvider'
 import type { Language, MessageKey } from '../../i18n/catalogue'
-import { isTauriHost } from '../../host/tauri'
+import {
+  BROWSER_SHOW_EVENT,
+  BROWSER_TABS_EVENT,
+  isTauriHost,
+  listenHost,
+  type BrowserShowPayload,
+} from '../../host/tauri'
+import {
+  browserAction,
+  browserBounds,
+  browserClose,
+  browserOpen,
+  browserScroll,
+  browserTabClose,
+  browserTabNew,
+  browserTabSelect,
+  browserTabs as fetchBrowserTabs,
+  type BrowserTabInfo,
+  type BrowserTabsState,
+} from '../../chat/client'
+import { browserPaneMode } from '../chat/browserPane'
+import { LiveBrowser } from '../chat/ChatRail'
 import { useSendShortcut } from '../../preferences/flags'
 import { SUPERBOT_ROUTE } from '../../shell/routes'
 import {
@@ -239,6 +261,15 @@ export default function SuperbotPage() {
   const [idleDraft, setIdleDraft] = useState('')
   const [idleError, setIdleError] = useState(false)
   const [now, setNow] = useState(() => Date.now())
+  const [browserPaneOpen, setBrowserPaneOpen] = useState(false)
+  const [browserTabs, setBrowserTabs] = useState<BrowserTabInfo[]>([])
+  const [browserActiveId, setBrowserActiveId] = useState<string | null>(null)
+  const [browserUrl, setBrowserUrl] = useState('')
+  const browserTabsRef = useRef<BrowserTabInfo[]>([])
+  const browserActiveIdRef = useRef<string | null>(null)
+  const localTabSeqRef = useRef(0)
+  browserTabsRef.current = browserTabs
+  browserActiveIdRef.current = browserActiveId
 
   const mountedRef = useRef(true)
   const seqRef = useRef(0)
@@ -340,6 +371,190 @@ export default function SuperbotPage() {
     [commitSnapshot],
   )
 
+  const commitBrowserTabs = useCallback(
+    (tabs: BrowserTabInfo[], activeId: string | null) => {
+      const normalized = tabs.map((tab) => ({ ...tab, active: tab.id === activeId }))
+      browserTabsRef.current = normalized
+      browserActiveIdRef.current = activeId
+      setBrowserTabs(normalized)
+      setBrowserActiveId(activeId)
+      const active = normalized.find((tab) => tab.id === activeId)
+      setBrowserUrl(active?.url ?? '')
+    },
+    [],
+  )
+
+  const applyBrowserTabs = useCallback(
+    (state: unknown): boolean => {
+      if (!state || typeof state !== 'object') return false
+      const payload = state as { tabs?: unknown; activeId?: unknown }
+      if (!Array.isArray(payload.tabs)) return false
+      const tabs: BrowserTabInfo[] = []
+      for (const entry of payload.tabs) {
+        if (!entry || typeof entry !== 'object') continue
+        const raw = entry as Record<string, unknown>
+        if (typeof raw.id !== 'string') continue
+        tabs.push({
+          id: raw.id,
+          url: typeof raw.url === 'string' ? raw.url : '',
+          title: typeof raw.title === 'string' ? raw.title : '',
+          active: raw.active === true,
+        })
+      }
+      const activeId =
+        typeof payload.activeId === 'string'
+          ? payload.activeId
+          : (tabs.find((tab) => tab.active)?.id ?? null)
+      commitBrowserTabs(tabs, activeId)
+      return true
+    },
+    [commitBrowserTabs],
+  )
+
+  const refreshBrowserTabs = useCallback(() => {
+    if (!isTauriHost() || browserPaneMode() !== 'native') return
+    void fetchBrowserTabs()
+      .then((state) => {
+        applyBrowserTabs(state)
+      })
+      .catch(() => undefined)
+  }, [applyBrowserTabs])
+
+  const openLocalBrowserUrl = useCallback(
+    (url: string, tabId?: string) => {
+      const current = browserTabsRef.current
+      if (tabId) {
+        const exists = current.some((tab) => tab.id === tabId)
+        const next = exists
+          ? current.map((tab) => (tab.id === tabId ? { ...tab, url, title: '' } : tab))
+          : [
+              ...current.map((tab) => ({ ...tab, active: false })),
+              { id: tabId, url, title: '', active: true },
+            ]
+        commitBrowserTabs(next, tabId)
+        return
+      }
+      const activeId = browserActiveIdRef.current
+      const active =
+        current.find((tab) => tab.id === activeId) ??
+        current.find((tab) => tab.active) ??
+        current[0]
+      if (active) {
+        commitBrowserTabs(
+          current.map((tab) => (tab.id === active.id ? { ...tab, url, title: '' } : tab)),
+          active.id,
+        )
+        return
+      }
+      const id = `local-${++localTabSeqRef.current}`
+      commitBrowserTabs([{ id, url, title: '', active: true }], id)
+    },
+    [commitBrowserTabs],
+  )
+
+  const removeLocalBrowserTab = useCallback(
+    (id: string) => {
+      const current = browserTabsRef.current
+      const index = current.findIndex((tab) => tab.id === id)
+      if (index < 0) return
+      const remaining = current.filter((tab) => tab.id !== id)
+      const activeId = browserActiveIdRef.current
+      let nextActive = activeId
+      if (activeId === id) {
+        const next = remaining[Math.min(index, remaining.length - 1)] ?? remaining[0] ?? null
+        nextActive = next?.id ?? null
+      }
+      commitBrowserTabs(remaining, nextActive)
+    },
+    [commitBrowserTabs],
+  )
+
+  const browserControl = useMemo(
+    () => ({
+      open: (url: string) => {
+        openLocalBrowserUrl(url)
+        if (browserPaneMode() === 'iframe') return
+        void browserOpen(url).catch((cause: unknown) =>
+          setActionFailure(describeSuperbotError(cause)),
+        )
+      },
+      close: () => {
+        commitBrowserTabs([], null)
+        if (browserPaneMode() === 'iframe') return
+        void browserClose().catch(() => undefined)
+      },
+      action: (method: 'back' | 'forward' | 'reload') => {
+        if (browserPaneMode() === 'iframe') return
+        void browserAction(method).catch(() => undefined)
+      },
+      scroll: (dy: number) => {
+        if (browserPaneMode() === 'iframe') return
+        void browserScroll(dy).catch(() => undefined)
+      },
+      bounds: (rect: { x: number; y: number; w: number; h: number }) => {
+        if (browserPaneMode() === 'iframe') return
+        void browserBounds(rect).catch(() => undefined)
+      },
+    }),
+    [commitBrowserTabs, openLocalBrowserUrl],
+  )
+
+  const newBrowserTab = useCallback(() => {
+    if (browserPaneMode() === 'iframe') {
+      const id = `local-${++localTabSeqRef.current}`
+      commitBrowserTabs(
+        [...browserTabsRef.current, { id, url: '', title: '', active: true }],
+        id,
+      )
+      return
+    }
+    void browserTabNew()
+      .then((state) => {
+        if (!applyBrowserTabs(state)) {
+          const id = `local-${++localTabSeqRef.current}`
+          commitBrowserTabs(
+            [...browserTabsRef.current, { id, url: '', title: '', active: true }],
+            id,
+          )
+        }
+      })
+      .catch((cause: unknown) => setActionFailure(describeSuperbotError(cause)))
+  }, [applyBrowserTabs, commitBrowserTabs])
+
+  const selectBrowserTab = useCallback(
+    (id: string) => {
+      if (browserPaneMode() === 'iframe') {
+        const current = browserTabsRef.current
+        if (current.some((tab) => tab.id === id)) commitBrowserTabs(current, id)
+        return
+      }
+      void browserTabSelect(id)
+        .then((state) => {
+          if (!applyBrowserTabs(state)) {
+            const current = browserTabsRef.current
+            if (current.some((tab) => tab.id === id)) commitBrowserTabs(current, id)
+          }
+        })
+        .catch((cause: unknown) => setActionFailure(describeSuperbotError(cause)))
+    },
+    [applyBrowserTabs, commitBrowserTabs],
+  )
+
+  const closeBrowserTab = useCallback(
+    (id: string) => {
+      if (browserPaneMode() === 'iframe') {
+        removeLocalBrowserTab(id)
+        return
+      }
+      void browserTabClose(id)
+        .then((state) => {
+          if (!applyBrowserTabs(state)) removeLocalBrowserTab(id)
+        })
+        .catch((cause: unknown) => setActionFailure(describeSuperbotError(cause)))
+    },
+    [applyBrowserTabs, removeLocalBrowserTab],
+  )
+
   // Activity is a coarse timestamp only, and only while enabled + proactive.
   // The event payload is never read, so no keystroke or text content is sent.
   const activityActive = snapshot?.enabled === true && snapshot.proactive === true
@@ -369,6 +584,49 @@ export default function SuperbotPage() {
   const enabled = snapshot?.enabled === true
   const enabledRef = useRef(enabled)
   enabledRef.current = enabled
+
+  // The right-side browser pane is host-owned: the runtime's `browser-show`
+  // event opens it, and its reported rect is what lets the host attach the
+  // dedicated isolated child webview. Disabled pages register no browser
+  // listeners and issue no browser host commands.
+  useEffect(() => {
+    if (!enabled || !isTauriHost()) return
+    let disposed = false
+    let stopShow: (() => void) | null = null
+    let stopTabs: (() => void) | null = null
+    void listenHost<BrowserShowPayload>(BROWSER_SHOW_EVENT, (payload) => {
+      const url = typeof payload?.url === 'string' ? payload.url : ''
+      if (!url) return
+      const tabId = typeof payload?.tabId === 'string' && payload.tabId ? payload.tabId : undefined
+      setBrowserPaneOpen(true)
+      openLocalBrowserUrl(url, tabId)
+      if (browserPaneMode() === 'native') refreshBrowserTabs()
+    })
+      .then((unlisten) => {
+        if (disposed) unlisten()
+        else stopShow = unlisten
+      })
+      .catch(() => {
+        // Hosts without the event bridge still show the pane for live tasks.
+      })
+    if (browserPaneMode() === 'native') {
+      void listenHost<BrowserTabsState>(BROWSER_TABS_EVENT, (payload) => {
+        if (!disposed) applyBrowserTabs(payload)
+      })
+        .then((unlisten) => {
+          if (disposed) unlisten()
+          else stopTabs = unlisten
+        })
+        .catch(() => undefined)
+      refreshBrowserTabs()
+    }
+    return () => {
+      disposed = true
+      stopShow?.()
+      stopTabs?.()
+    }
+  }, [enabled, openLocalBrowserUrl, refreshBrowserTabs, applyBrowserTabs])
+
   useEffect(() => {
     if (!enabled) return
     let focused = true
@@ -451,6 +709,17 @@ export default function SuperbotPage() {
       void sendDraft()
     }
   }
+
+  // Running/queued browser tasks pin the pane open: the sub-agent must have a
+  // visible right-side view to act on. A handed-off task is terminal for the
+  // host, so the pane stays open only while the user keeps it open and may be
+  // collapsed like any other pane.
+  const browserTaskRunning =
+    snapshot?.tasks.some(
+      (task) =>
+        task.kind === 'browser' && (task.status === 'queued' || task.status === 'running'),
+    ) ?? false
+  const showBrowserPane = enabled && (browserTaskRunning || browserPaneOpen)
 
   const pageState = snapshot
     ? readFailure
@@ -639,7 +908,7 @@ export default function SuperbotPage() {
             </form>
           </section>
 
-          <div className="sb-columns">
+          <div className={`sb-columns${showBrowserPane ? ' has-browser' : ''}`}>
             <section className="sb-panel sb-timeline" data-testid="superbot-timeline" aria-labelledby="sb-timeline-title">
               <h2 id="sb-timeline-title">{t('superbot.timeline.title')}</h2>
               {snapshot.messages.length === 0 ? (
@@ -805,6 +1074,45 @@ export default function SuperbotPage() {
                 </section>
               ) : null}
             </div>
+
+            {showBrowserPane ? (
+              <aside
+                className="sb-panel sb-browser-panel"
+                data-testid="superbot-browser-pane"
+                aria-label={t('superbot.browser.title')}
+              >
+                <header className="sb-panel-head">
+                  <h2>{t('superbot.browser.title')}</h2>
+                  {browserTaskRunning ? null : (
+                    <button
+                      type="button"
+                      className="sb-btn sb-btn-sm"
+                      data-testid="superbot-browser-close"
+                      onClick={() => setBrowserPaneOpen(false)}
+                    >
+                      {t('superbot.browser.close')}
+                    </button>
+                  )}
+                </header>
+                {browserTaskRunning ? (
+                  <p className="sb-hint" data-testid="superbot-browser-hint">
+                    {t('superbot.browser.activeHint')}
+                  </p>
+                ) : null}
+                <div className="sb-browser-body">
+                  <LiveBrowser
+                    view={null}
+                    browser={browserControl}
+                    url={browserUrl}
+                    browserTabs={browserTabs}
+                    browserActiveId={browserActiveId}
+                    onTabNew={newBrowserTab}
+                    onTabSelect={selectBrowserTab}
+                    onTabClose={closeBrowserTab}
+                  />
+                </div>
+              </aside>
+            ) : null}
           </div>
         </div>
       ) : null}

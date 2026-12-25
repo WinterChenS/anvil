@@ -650,7 +650,7 @@ function tabLabel(tab: BrowserTabInfo, untitled: string): string {
  *  a typed address opens the native view instead. The view is placed by the
  *  host over `chat-browser-view`, which is why this component reports its rect
  *  whenever it moves: the pane is DOM, the page on top of it is WebView2. */
-function LiveBrowser({
+export function LiveBrowser({
   view,
   browser,
   url,
