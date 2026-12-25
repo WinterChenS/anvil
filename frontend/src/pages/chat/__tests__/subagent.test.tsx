@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LanguageProvider } from '../../../i18n/LanguageProvider'
 import type { LanguageEnvironment } from '../../../i18n/language'
@@ -427,6 +427,62 @@ describe('unified agent activity', () => {
       wrap(<AgentActivityButton agents={[]} workers={[]} open={false} onToggle={() => undefined} />),
     )
     expect(empty.container).toBeEmptyDOMElement()
+  })
+
+  it('closes on an outside press but ignores presses inside the panel or on the trigger', () => {
+    const agents = [
+      subAgentFromLive({ ...base, id: 'a', status: 'running', name: 'scout', task: 'count files' }),
+    ]
+    const workers = [worker()]
+    function Harness() {
+      const [open, setOpen] = useState(false)
+      return (
+        <AgentActivityButton
+          agents={agents}
+          workers={workers}
+          open={open}
+          onToggle={() => setOpen((value) => !value)}
+          onClose={() => setOpen(false)}
+        />
+      )
+    }
+    render(wrap(<Harness />))
+    const trigger = screen.getByTestId('chat-subagent-trigger')
+    // Opening via the trigger: pointerdown on it must not close before its
+    // click toggles the panel open.
+    fireEvent.pointerDown(trigger)
+    fireEvent.mouseDown(trigger)
+    fireEvent.click(trigger)
+    expect(screen.getByTestId('chat-subagent-popover')).toBeInTheDocument()
+
+    // Pressing inside the panel (a worker row) leaves it open.
+    const workerRow = screen.getByTestId('chat-worker-item')
+    fireEvent.pointerDown(workerRow)
+    fireEvent.mouseDown(workerRow)
+    fireEvent.click(workerRow)
+    expect(screen.getByTestId('chat-subagent-popover')).toBeInTheDocument()
+
+    // A pointer press outside closes it.
+    fireEvent.pointerDown(document.body)
+    expect(screen.queryByTestId('chat-subagent-popover')).toBeNull()
+
+    // Reopen; a mousedown outside closes it too (environments without pointer events).
+    fireEvent.pointerDown(trigger)
+    fireEvent.mouseDown(trigger)
+    fireEvent.click(trigger)
+    expect(screen.getByTestId('chat-subagent-popover')).toBeInTheDocument()
+    fireEvent.mouseDown(document.body)
+    expect(screen.queryByTestId('chat-subagent-popover')).toBeNull()
+
+    // While open, pressing the trigger toggles it closed exactly once.
+    fireEvent.pointerDown(trigger)
+    fireEvent.mouseDown(trigger)
+    fireEvent.click(trigger)
+    expect(screen.getByTestId('chat-subagent-popover')).toBeInTheDocument()
+    fireEvent.pointerDown(trigger)
+    fireEvent.mouseDown(trigger)
+    fireEvent.click(trigger)
+    expect(screen.queryByTestId('chat-subagent-popover')).toBeNull()
   })
 
   it('archives only finished sub-agents, never running ones or workers', () => {

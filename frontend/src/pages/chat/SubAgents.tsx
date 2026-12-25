@@ -11,6 +11,7 @@
 //   like the main conversation: task, reasoning, tool calls, answer.
 
 import { useEffect, useRef, useState } from 'react'
+import type { RefObject } from 'react'
 import type { RailSubAgent, RailSubAgentStep, WorkerInfo } from '../../chat/client'
 import type { LiveSubAgent } from '../../chat/useChatSession'
 import { imageSrc } from '../../chat/image'
@@ -173,6 +174,34 @@ export function AgentActivityButton({
   onClose,
 }: AgentActivityButtonProps) {
   const { t } = useI18n()
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const popoverRef = useRef<HTMLDivElement | null>(null)
+  const closeRef = useRef<() => void>(() => undefined)
+  closeRef.current = onClose ?? onToggle
+  // Pressing anywhere outside the trigger and its panel dismisses the panel.
+  // The trigger is excluded so its own click toggles once instead of closing
+  // on pointerdown and immediately reopening on click. Both pointerdown and
+  // mousedown are watched in the capture phase (as the attachment drawer is)
+  // because not every target delivers pointer events.
+  useEffect(() => {
+    if (!open) return
+    const onOutside = (event: Event) => {
+      const node = event.target as Node | null
+      if (!node) return
+      const path = typeof event.composedPath === 'function' ? event.composedPath() : []
+      const trigger = triggerRef.current
+      const popover = popoverRef.current
+      if (trigger && (trigger.contains(node) || path.includes(trigger))) return
+      if (popover && (popover.contains(node) || path.includes(popover))) return
+      closeRef.current()
+    }
+    document.addEventListener('pointerdown', onOutside, true)
+    document.addEventListener('mousedown', onOutside, true)
+    return () => {
+      document.removeEventListener('pointerdown', onOutside, true)
+      document.removeEventListener('mousedown', onOutside, true)
+    }
+  }, [open])
   const runningWorkers = workers.filter((worker) => worker.status === 'running')
   const agentCounts = counts(agents)
   const running = agentCounts.running + runningWorkers.length
@@ -191,6 +220,7 @@ export function AgentActivityButton({
         aria-haspopup="dialog"
         aria-label={t('chat.activity.panel.title')}
         title={t('chat.activity.panel.title')}
+        ref={triggerRef}
         onClick={onToggle}
       >
         {running > 0 ? (
@@ -232,6 +262,7 @@ export function AgentActivityButton({
           onArchive={onArchive ?? (() => undefined)}
           onArchiveCompleted={onArchiveCompleted ?? (() => undefined)}
           onClose={onClose ?? onToggle}
+          panelRef={popoverRef}
         />
       ) : null}
     </>
@@ -268,6 +299,7 @@ export function SubAgentList({
   onArchive,
   onArchiveCompleted,
   onClose,
+  panelRef,
 }: {
   agents: SubAgentView[]
   workers?: WorkerInfo[]
@@ -276,6 +308,7 @@ export function SubAgentList({
   onArchive: (id: string) => void
   onArchiveCompleted: (ids: string[]) => void
   onClose: () => void
+  panelRef?: RefObject<HTMLDivElement | null>
 }) {
   const { t } = useI18n()
   const finishedIds = agents
@@ -287,6 +320,7 @@ export function SubAgentList({
   const hasContent = agents.length > 0 || runningWorkers.length > 0
   return (
     <div
+      ref={panelRef}
       className="chat-subagent-popover"
       data-testid="chat-subagent-popover"
       role="dialog"
