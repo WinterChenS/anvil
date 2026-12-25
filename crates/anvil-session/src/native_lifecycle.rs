@@ -1,0 +1,4168 @@
+//! Host-owned lifecycle for native `pi-subagents` runs (PI-SUBAGENT-04).
+//!
+//! The bundled `pi-subagents 0.91.0` extension owns child scheduling; the host
+//! owns everything that must outlive a parent Pi process:
+//!
+//! * a durable per-run binding (run id, owner session, explicit sync/async mode,
+//!   requested params/model/thinking, cwd, host deadline, runner identity);
+//! * authoritative observation from the run's `status.json` snapshot, with
+//!   completion-replay/result files as secondary authority and process-terminal
+//!   / events strictly as hints (partial writes and conflicting late files are
+//!   recorded, never upgraded into a wrong terminal state);
+//! * a one-time delivery ledger keyed by run identity + owner session (never by
+//!   text or a prefix). The parent Pi keeps native `subagent-notify` ownership
+//!   while it is alive; the host only claims a host wake after the parent is
+//!   gone and only when the owner session is still open;
+//! * verified process ownership for detached runners (unique command token +
+//!   start time + process table match; no raw PID kill, no unowned process is
+//!   ever signalled), host deadlines, app-exit cleanup, and restart
+//!   reconciliation that marks stale runs interrupted and never auto-resumes;
+//! * trusted-UI control checks for stop/interrupt/resume; a model, child result
+//!   or file artifact can never authorize a resume and resume always requires a
+//!   new child/run id with fresh quota and deadline validation.
+//!
+//! Every file this module writes stays under `<data_dir>/pi-subagents/`. It
+//! never launches Pi itself, never reads user `~/.pi` or external installs, and
+//! only reads artifacts inside the isolated native temp root.
+
+use std::collections::BTreeSet;
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anvil_catalog::runtime::bundled::BundledPi;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::native_subagents::{
+    self, absolute, ensure_private_dir, load_config, path_is_isolated, preflight_native_policy,
+    prepare_native_state, read_mode, sha256_hex, validate_native_role, validate_process_ownership,
+    validate_run_id, write_new_or_same, write_private_file, ApprovalAction, ApprovalContext,
+    ApprovalRequest, ApprovalSource, NativePolicyState, ProcessIdentity, ProcessSnapshot,
+    SubagentRuntimeMode,
+};
+use crate::worker::{WakeReport, WorkerStatus};
+
+/// Directory under `<data_dir>/pi-subagents/` for lifecycle state.
+pub const LIFECYCLE_DIR: &str = "lifecycle";
+/// Durable per-run binding files, named `<runId>.json`.
+pub const BINDINGS_DIR: &str = "bindings";
+/// One-time delivery ledger files, named `<runId>.json`.
+pub const DELIVERIES_DIR: &str = "deliveries";
+pub const BINDING_SCHEMA: u32 = 1;
+pub const DELIVERY_SCHEMA: u32 = 1;
+
+/// Host hard deadline ceiling for any native run (30 minutes, matching the
+/// legacy worker semantics). Upstream has no top-level deadline for composite
+/// async runs; the host never lets a runner outlive this bound.
+pub const HOST_DEADLINE_MAX_MS: u64 = 30 * 60 * 1000;
+/// Grace between SIGTERM and SIGKILL for an identity-verified runner.
+pub const DEFAULT_TERMINATION_GRACE_MS: u64 = 1_500;
+/// Bound for one artifact JSON read.
+const MAX_ARTIFACT_BYTES: u64 = 1024 * 1024;
+/// Tail of `events.jsonl` inspected as hints only.
+const MAX_EVENT_TAIL_BYTES: u64 = 64 * 1024;
+/// Bound for any transient report text taken from child output.
+const MAX_REPORT_TEXT_CHARS: usize = 2_000;
+
+const RUNNER_BOOTSTRAP_MARKER: &str = "subagent-runner-bootstrap";
+
+/// Current Unix time in milliseconds.
+#[must_use]
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// How the run was requested. Explicit; an omitted upstream `async` is not
+/// coerced into either mode by the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NativeRunMode {
+    Sync,
+    Async,
+}
+
+impl NativeRunMode {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sync => "sync",
+            Self::Async => "async",
+        }
+    }
+}
+
+/// What shape the run was requested in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NativeRunOperation {
+    Single,
+    Parallel,
+    Chain,
+}
+
+impl NativeRunOperation {
+    /// Map the upstream `details.mode` / receipt spelling.
+    #[must_use]
+    pub fn from_upstream(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "single" | "agent" => Some(Self::Single),
+            "parallel" | "tasks" | "fanout" => Some(Self::Parallel),
+            "chain" => Some(Self::Chain),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Parallel => "parallel",
+            Self::Chain => "chain",
+        }
+    }
+}
+
+/// Lifecycle state of one host-bound run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeRunState {
+    Pending,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    TimedOut,
+    Interrupted,
+    Unknown,
+}
+
+impl NativeRunState {
+    #[must_use]
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Cancelled | Self::TimedOut | Self::Interrupted
+        )
+    }
+
+    /// States for which a host wake report may be produced. Interrupted and
+    /// cancelled runs are surfaced for user action instead of waking a turn.
+    #[must_use]
+    pub fn is_deliverable_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::TimedOut)
+    }
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
+            Self::Interrupted => "interrupted",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    fn from_upstream(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "queued" | "starting" | "running" | "pending" | "active" | "in_progress" => Self::Running,
+            "complete" | "completed" | "done" | "success" | "succeeded" => Self::Completed,
+            "failed" | "error" | "errored" => Self::Failed,
+            "cancelled" | "canceled" | "stopped" | "aborted" => Self::Cancelled,
+            "timed_out" | "timedout" | "timeout" | "deadline_exceeded" => Self::TimedOut,
+            "interrupted" | "paused" | "needs_attention" => Self::Interrupted,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Requested (not resolved) parameters, recorded exactly as requested.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestedParams {
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub timeout_ms: Option<u64>,
+}
+
+/// Durable record for one native run, independent of parent Pi lifetime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeRunBinding {
+    pub schema: u32,
+    pub policy_version: String,
+    pub run_id: String,
+    pub owner_session: String,
+    pub mode: NativeRunMode,
+    pub operation: NativeRunOperation,
+    pub agents: Vec<String>,
+    pub requested: RequestedParams,
+    pub cwd: String,
+    pub label: Option<String>,
+    pub task_digest: Option<String>,
+    pub async_dir: Option<String>,
+    pub created_at_ms: u64,
+    pub host_deadline_at_ms: u64,
+    pub host_deadline_cap_ms: u64,
+    pub deadline_source: String,
+    pub parent: Option<ProcessIdentity>,
+    pub runner: Option<ProcessIdentity>,
+    pub state: NativeRunState,
+    pub state_reason: Option<String>,
+    pub requires_user_action: bool,
+    pub native_notify_observed_at_ms: Option<u64>,
+    pub delivery_channel: Option<DeliveryChannel>,
+    pub delivered_at_ms: Option<u64>,
+    pub last_observed_at_ms: Option<u64>,
+    pub updated_at_ms: u64,
+}
+
+/// Input for [`create_binding`]. The host builds this from the real tool
+/// request/receipt after the native policy gate allowed the run.
+#[derive(Debug, Clone)]
+pub struct NativeRunDraft {
+    pub run_id: String,
+    pub owner_session: String,
+    pub mode: NativeRunMode,
+    pub operation: NativeRunOperation,
+    pub agents: Vec<String>,
+    pub requested_model: Option<String>,
+    pub requested_thinking: Option<String>,
+    pub requested_timeout_ms: Option<u64>,
+    pub cwd: String,
+    pub label: Option<String>,
+    pub task_digest: Option<String>,
+    pub async_dir: Option<String>,
+    pub parent: Option<ProcessIdentity>,
+    pub created_at_ms: u64,
+    pub host_deadline_cap_ms: Option<u64>,
+}
+
+// ---------------------------------------------------------------------------
+// Paths + binding store
+// ---------------------------------------------------------------------------
+
+/// `<data_dir>/pi-subagents/lifecycle`.
+pub fn lifecycle_root(data_dir: &Path) -> Result<PathBuf, String> {
+    let (_, root) = native_subagents::roots(data_dir)?;
+    Ok(root.join(LIFECYCLE_DIR))
+}
+
+fn bindings_root(data_dir: &Path) -> Result<PathBuf, String> {
+    Ok(lifecycle_root(data_dir)?.join(BINDINGS_DIR))
+}
+
+fn deliveries_root(data_dir: &Path) -> Result<PathBuf, String> {
+    Ok(lifecycle_root(data_dir)?.join(DELIVERIES_DIR))
+}
+
+fn binding_path(data_dir: &Path, run_id: &str) -> Result<PathBuf, String> {
+    validate_run_id(run_id)?;
+    let root = bindings_root(data_dir)?;
+    Ok(root.join(format!("{run_id}.json")))
+}
+
+fn delivery_path(data_dir: &Path, run_id: &str) -> Result<PathBuf, String> {
+    validate_run_id(run_id)?;
+    let root = deliveries_root(data_dir)?;
+    Ok(root.join(format!("{run_id}.json")))
+}
+
+fn validate_owner_session(owner: &str) -> Result<(), String> {
+    if owner.trim() != owner
+        || owner.is_empty()
+        || owner.len() > 256
+        || owner.chars().any(char::is_control)
+    {
+        return Err(format!("invalid native run owner session {owner:?}"));
+    }
+    Ok(())
+}
+
+fn validate_optional_model(model: &Option<String>) -> Result<(), String> {
+    if let Some(model) = model {
+        if model.trim() != model || model.is_empty() || model.len() > 256 || model.chars().any(char::is_control)
+        {
+            return Err(format!("invalid requested model {model:?}"));
+        }
+    }
+    Ok(())
+}
+
+const ALLOWED_THINKING: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+fn validate_optional_thinking(thinking: &Option<String>) -> Result<(), String> {
+    if let Some(value) = thinking {
+        if !ALLOWED_THINKING.contains(&value.as_str()) {
+            return Err(format!(
+                "requested thinking level {value:?} is not one of {ALLOWED_THINKING:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_parent_identity(parent: &ProcessIdentity) -> Result<(), String> {
+    if parent.start_time.trim().is_empty() {
+        return Err("parent process identity requires a start time".to_string());
+    }
+    // The parent identity is used for liveness checks only (never for
+    // signalling). Pi 1.11.0 sets its process title to `pi`, so the observed
+    // title is the only command token available; the start time is what makes
+    // a reused PID distinguishable.
+    if parent.command_token.trim() != parent.command_token
+        || parent.command_token.is_empty()
+        || parent.command_token.chars().any(char::is_control)
+    {
+        return Err("parent process identity requires a non-empty command token".to_string());
+    }
+    Ok(())
+}
+
+/// Validate an `asyncDir` received from upstream: absolute, ending in
+/// `<runId>`, inside the isolated native temp root, under `async-subagent-runs`.
+fn validate_async_dir(data_dir: &Path, run_id: &str, async_dir: &str) -> Result<(), String> {
+    let (roots, _) = native_subagents::roots(data_dir)?;
+    let temp_root = Path::new(&roots.temp_dir);
+    if !path_is_isolated(temp_root, async_dir) {
+        return Err(format!(
+            "asyncDir {async_dir:?} escapes the isolated native temp root {}",
+            temp_root.display()
+        ));
+    }
+    let path = Path::new(async_dir);
+    if path.file_name().and_then(|name| name.to_str()) != Some(run_id) {
+        return Err(format!(
+            "asyncDir {async_dir:?} does not belong to run {run_id}"
+        ));
+    }
+    if path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        != Some("async-subagent-runs")
+    {
+        return Err(format!(
+            "asyncDir {async_dir:?} is not under the upstream async-subagent-runs root"
+        ));
+    }
+    Ok(())
+}
+
+fn compute_deadline(
+    created_at_ms: u64,
+    requested_timeout_ms: Option<u64>,
+    cap_ms: u64,
+) -> Result<(u64, String), String> {
+    if cap_ms == 0 || cap_ms > HOST_DEADLINE_MAX_MS {
+        return Err(format!(
+            "host deadline cap {cap_ms} ms is outside the allowed 1..={HOST_DEADLINE_MAX_MS} ms bound"
+        ));
+    }
+    if let Some(requested) = requested_timeout_ms {
+        if requested == 0 {
+            return Err("requested timeoutMs must be at least 1".to_string());
+        }
+        let effective = requested.min(cap_ms);
+        let source = if requested <= cap_ms { "requested" } else { "host-capped" };
+        return Ok((created_at_ms.saturating_add(effective), source.to_string()));
+    }
+    Ok((created_at_ms.saturating_add(cap_ms), "host-default".to_string()))
+}
+
+fn binding_bytes(binding: &NativeRunBinding) -> Result<Vec<u8>, String> {
+    let mut text = serde_json::to_string_pretty(binding).map_err(|error| error.to_string())?;
+    text.push('\n');
+    Ok(text.into_bytes())
+}
+
+fn validate_binding(binding: &NativeRunBinding) -> Result<(), String> {
+    if binding.schema != BINDING_SCHEMA {
+        return Err(format!(
+            "native run binding schema {} is not supported (expected {BINDING_SCHEMA})",
+            binding.schema
+        ));
+    }
+    validate_run_id(&binding.run_id)?;
+    validate_owner_session(&binding.owner_session)?;
+    if binding.agents.is_empty() {
+        return Err("native run binding requires at least one agent".to_string());
+    }
+    for agent in &binding.agents {
+        validate_native_role(agent)?;
+    }
+    validate_optional_model(&binding.requested.model)?;
+    validate_optional_thinking(&binding.requested.thinking)?;
+    if binding.cwd.trim().is_empty() || binding.cwd.chars().any(char::is_control) {
+        return Err("native run binding requires a non-empty cwd".to_string());
+    }
+    if binding.host_deadline_at_ms <= binding.created_at_ms {
+        return Err("native run binding deadline must be after its creation time".to_string());
+    }
+    match binding.mode {
+        NativeRunMode::Async => {
+            if binding.async_dir.is_none() {
+                return Err("async native run binding requires an asyncDir".to_string());
+            }
+        }
+        NativeRunMode::Sync => {
+            if binding.async_dir.is_some() {
+                return Err("sync native run binding must not carry an asyncDir".to_string());
+            }
+        }
+    }
+    if let Some(parent) = &binding.parent {
+        validate_parent_identity(parent)?;
+    }
+    if let Some(runner) = &binding.runner {
+        if runner.start_time.trim().is_empty()
+            || runner.command_token.len() < 8
+            || runner.command_token.chars().any(char::is_control)
+        {
+            return Err("bound runner identity is invalid".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Create and persist the durable binding for one native run. Requires the
+/// explicit native runtime switch and a valid native policy; refuses to
+/// overwrite an existing binding for the same run id with different content.
+pub fn create_binding(data_dir: &Path, draft: &NativeRunDraft) -> Result<NativeRunBinding, String> {
+    if read_mode(data_dir) != SubagentRuntimeMode::Native {
+        return Err(
+            "native lifecycle bindings require the explicit native runtime switch; the default switch is legacy"
+                .to_string(),
+        );
+    }
+    let config = load_config(data_dir)?;
+    crate::native_subagents::assert_auto_resume_disabled(&config, false)?;
+    validate_run_id(&draft.run_id)?;
+    validate_owner_session(&draft.owner_session)?;
+    if draft.agents.is_empty() {
+        return Err("native run request requires at least one agent".to_string());
+    }
+    if draft.operation == NativeRunOperation::Single && draft.agents.len() != 1 {
+        return Err("a single native run request requires exactly one agent".to_string());
+    }
+    if draft.mode == NativeRunMode::Async && draft.operation != NativeRunOperation::Single {
+        return Err(
+            "async composite/workflow native runs are blocked in PI-SUBAGENT-04: upstream launches a non-detached workflow-script child without a unique per-run runner token (and has unbounded composite async defaults), so host deadline/ownership cannot be enforced safely until PI-SUBAGENT-07"
+                .to_string(),
+        );
+    }
+    for agent in &draft.agents {
+        validate_native_role(agent)?;
+    }
+    validate_optional_model(&draft.requested_model)?;
+    validate_optional_thinking(&draft.requested_thinking)?;
+    if draft.cwd.trim().is_empty() || draft.cwd.chars().any(char::is_control) {
+        return Err("native run request requires a non-empty cwd".to_string());
+    }
+    if let Some(label) = &draft.label {
+        if label.trim().is_empty() || label.chars().count() > 80 || label.chars().any(char::is_control)
+        {
+            return Err("native run label must be 1..=80 printable characters".to_string());
+        }
+    }
+    match draft.mode {
+        NativeRunMode::Async => {
+            let async_dir = draft
+                .async_dir
+                .as_deref()
+                .ok_or_else(|| "async native run request requires the asyncDir receipt".to_string())?;
+            validate_async_dir(data_dir, &draft.run_id, async_dir)?;
+        }
+        NativeRunMode::Sync => {
+            if draft.async_dir.is_some() {
+                return Err("sync native run request must not carry an asyncDir".to_string());
+            }
+        }
+    }
+    if let Some(parent) = &draft.parent {
+        validate_parent_identity(parent)?;
+    }
+    let cap = draft.host_deadline_cap_ms.unwrap_or(HOST_DEADLINE_MAX_MS);
+    let (host_deadline_at_ms, deadline_source) =
+        compute_deadline(draft.created_at_ms, draft.requested_timeout_ms, cap)?;
+    let binding = NativeRunBinding {
+        schema: BINDING_SCHEMA,
+        policy_version: native_subagents::POLICY_VERSION.to_string(),
+        run_id: draft.run_id.clone(),
+        owner_session: draft.owner_session.clone(),
+        mode: draft.mode,
+        operation: draft.operation,
+        agents: draft.agents.clone(),
+        requested: RequestedParams {
+            model: draft.requested_model.clone(),
+            thinking: draft.requested_thinking.clone(),
+            timeout_ms: draft.requested_timeout_ms,
+        },
+        cwd: draft.cwd.clone(),
+        label: draft.label.clone(),
+        task_digest: draft.task_digest.clone(),
+        async_dir: draft.async_dir.clone(),
+        created_at_ms: draft.created_at_ms,
+        host_deadline_at_ms,
+        host_deadline_cap_ms: cap,
+        deadline_source,
+        parent: draft.parent.clone(),
+        runner: None,
+        state: NativeRunState::Pending,
+        state_reason: None,
+        requires_user_action: false,
+        native_notify_observed_at_ms: None,
+        delivery_channel: None,
+        delivered_at_ms: None,
+        last_observed_at_ms: None,
+        updated_at_ms: draft.created_at_ms,
+    };
+    validate_binding(&binding)?;
+    let path = binding_path(data_dir, &binding.run_id)?;
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    write_new_or_same(&path, &binding_bytes(&binding)?)?;
+    load_binding(data_dir, &binding.run_id)
+}
+
+/// Load one persisted binding.
+pub fn load_binding(data_dir: &Path, run_id: &str) -> Result<NativeRunBinding, String> {
+    let path = binding_path(data_dir, run_id)?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|error| format!("read native binding {}: {error}", path.display()))?;
+    let binding: NativeRunBinding = serde_json::from_str(&text)
+        .map_err(|error| format!("parse native binding {}: {error}", path.display()))?;
+    validate_binding(&binding)?;
+    if binding.run_id != run_id {
+        return Err(format!(
+            "native binding {} claims run id {}",
+            path.display(),
+            binding.run_id
+        ));
+    }
+    Ok(binding)
+}
+
+/// Persist an updated binding atomically (tmp + rename).
+pub fn save_binding(data_dir: &Path, binding: &NativeRunBinding) -> Result<(), String> {
+    validate_binding(binding)?;
+    let path = binding_path(data_dir, &binding.run_id)?;
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    let temporary = path.with_extension("json.tmp");
+    write_private_file(&temporary, &binding_bytes(binding)?)?;
+    std::fs::rename(&temporary, &path)
+        .map_err(|error| format!("replace {}: {error}", path.display()))
+}
+
+/// All persisted bindings, sorted by creation time then run id.
+pub fn list_bindings(data_dir: &Path) -> Result<Vec<NativeRunBinding>, String> {
+    let dir = bindings_root(data_dir)?;
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("read {}: {error}", dir.display())),
+    };
+    let mut bindings = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("read {}: {error}", dir.display()))?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let run_id = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .ok_or_else(|| format!("bad binding filename {}", path.display()))?;
+        bindings.push(load_binding(data_dir, run_id)?);
+    }
+    bindings.sort_by(|a, b| {
+        a.created_at_ms
+            .cmp(&b.created_at_ms)
+            .then_with(|| a.run_id.cmp(&b.run_id))
+    });
+    Ok(bindings)
+}
+
+fn update_binding(
+    data_dir: &Path,
+    run_id: &str,
+    now_ms: u64,
+    mutate: impl FnOnce(&mut NativeRunBinding),
+) -> Result<NativeRunBinding, String> {
+    let mut binding = load_binding(data_dir, run_id)?;
+    mutate(&mut binding);
+    binding.updated_at_ms = now_ms;
+    save_binding(data_dir, &binding)?;
+    Ok(binding)
+}
+
+// ---------------------------------------------------------------------------
+// Upstream request / receipt / notification parsing
+// ---------------------------------------------------------------------------
+
+/// Requested fields parsed from a `subagent` tool call. This is only a shape
+/// hint; the adapter (PI-SUBAGENT-05) owns model normalization.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubagentRequestHint {
+    pub agents: Vec<String>,
+    pub operation: Option<NativeRunOperation>,
+    pub mode: Option<NativeRunMode>,
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub timeout_ms: Option<u64>,
+    pub label: Option<String>,
+    pub cwd: Option<String>,
+    pub task_digest: Option<String>,
+}
+
+fn collect_agents_from_steps(steps: &Value) -> Vec<String> {
+    steps
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|step| step.get("agent").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn split_model_thinking(model: &str) -> (String, Option<String>) {
+    if let Some((base, suffix)) = model.rsplit_once(':') {
+        if ALLOWED_THINKING.contains(&suffix) && !base.is_empty() {
+            return (model.to_string(), Some(suffix.to_string()));
+        }
+    }
+    (model.to_string(), None)
+}
+
+/// Parse the `subagent` tool input into a request hint. Mode is only returned
+/// when `async` was explicitly present.
+#[must_use]
+pub fn parse_subagent_tool_request(args: &Value) -> SubagentRequestHint {
+    let mut hint = SubagentRequestHint::default();
+    if let Some(async_flag) = args.get("async").and_then(Value::as_bool) {
+        hint.mode = Some(if async_flag {
+            NativeRunMode::Async
+        } else {
+            NativeRunMode::Sync
+        });
+    }
+    let chain = args.pointer("/options/chain");
+    let tasks = args.get("tasks");
+    let mut task_texts: Vec<String> = Vec::new();
+    if let Some(chain) = chain.and_then(Value::as_array).filter(|list| !list.is_empty()) {
+        hint.operation = Some(NativeRunOperation::Chain);
+        hint.agents = chain
+            .iter()
+            .filter_map(|step| step.get("agent").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        task_texts = chain
+            .iter()
+            .filter_map(|step| step.get("task").and_then(Value::as_str).map(str::to_string))
+            .collect();
+    } else if let Some(tasks) = tasks.and_then(Value::as_array).filter(|list| !list.is_empty()) {
+        hint.operation = Some(NativeRunOperation::Parallel);
+        hint.agents = tasks
+            .iter()
+            .filter_map(|task| task.get("agent").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        task_texts = tasks
+            .iter()
+            .filter_map(|task| task.get("task").and_then(Value::as_str).map(str::to_string))
+            .collect();
+    } else if let Some(agent) = args.get("agent").and_then(Value::as_str) {
+        hint.operation = Some(NativeRunOperation::Single);
+        hint.agents = vec![agent.to_string()];
+        if let Some(task) = args.get("task").and_then(Value::as_str) {
+            task_texts.push(task.to_string());
+        }
+    }
+    if let Some(model) = args.get("model").and_then(Value::as_str) {
+        let (model, thinking) = split_model_thinking(model);
+        hint.model = Some(model);
+        hint.thinking = thinking;
+    }
+    hint.timeout_ms = args.get("timeoutMs").and_then(Value::as_u64);
+    hint.label = args
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    hint.cwd = args
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if !task_texts.is_empty() {
+        hint.task_digest = Some(sha256_hex(task_texts.join("\n").as_bytes()));
+    }
+    hint
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolEventKind {
+    Update,
+    End,
+}
+
+/// Parsed upstream tool event (`tool_execution_update` / `tool_execution_end`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentToolEvent {
+    pub kind: ToolEventKind,
+    pub is_error: Option<bool>,
+    pub run_id: Option<String>,
+    pub async_id: Option<String>,
+    pub async_dir: Option<String>,
+    pub deadline_at_ms: Option<u64>,
+    pub timeout_ms: Option<u64>,
+    pub operation: Option<NativeRunOperation>,
+    pub agents: Vec<String>,
+    pub exit_codes: Vec<i32>,
+    pub results_success: Option<bool>,
+    pub timed_out: bool,
+}
+
+fn is_subagent_tool_name(name: &str) -> bool {
+    name == "subagent" || name.starts_with("subagent:") || name == "spawn_subagent"
+}
+
+/// Parse a real `tool_execution_update|end` record for the `subagent` tool.
+#[must_use]
+pub fn parse_subagent_tool_event(record: &Value) -> Option<SubagentToolEvent> {
+    let kind = match record.get("type").and_then(Value::as_str) {
+        Some("tool_execution_update") => ToolEventKind::Update,
+        Some("tool_execution_end") => ToolEventKind::End,
+        _ => return None,
+    };
+    let name = record.get("toolName").and_then(Value::as_str)?;
+    if !is_subagent_tool_name(name) {
+        return None;
+    }
+    let payload = match kind {
+        ToolEventKind::Update => record
+            .get("partialResult")
+            .or_else(|| record.get("result")),
+        ToolEventKind::End => record.get("result"),
+    };
+    let details = payload
+        .and_then(|payload| payload.get("details"))
+        .or_else(|| record.get("details"))?;
+    let is_error = record
+        .get("isError")
+        .and_then(Value::as_bool)
+        .or_else(|| payload.and_then(|p| p.get("isError")).and_then(Value::as_bool));
+    // Foreground timeout receipts carry `details: {}` and only mention the run
+    // id inside the error text/artifact paths; extract it as a hint from there.
+    let content_text: String = payload
+        .and_then(|payload| payload.get("content"))
+        .and_then(Value::as_array)
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let run_id = details
+        .get("runId")
+        .and_then(Value::as_str)
+        .or_else(|| details.get("asyncId").and_then(Value::as_str))
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .or_else(|| extract_run_id_from_text(&content_text));
+    let async_id = details
+        .get("asyncId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let async_dir = details
+        .get("asyncDir")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let deadline_at_ms = details.get("deadlineAt").and_then(Value::as_u64);
+    let timeout_ms = details.get("timeoutMs").and_then(Value::as_u64);
+    let operation = details
+        .get("mode")
+        .and_then(Value::as_str)
+        .and_then(NativeRunOperation::from_upstream);
+    let mut agents = Vec::new();
+    let mut exit_codes = Vec::new();
+    let mut all_ok = true;
+    let mut saw_result = false;
+    let mut timed_out = false;
+    if let Some(results) = details.get("results").and_then(Value::as_array) {
+        for result in results {
+            saw_result = true;
+            if let Some(agent) = result.get("agent").and_then(Value::as_str) {
+                agents.push(agent.to_string());
+            }
+            if let Some(code) = result.get("exitCode").and_then(Value::as_i64) {
+                exit_codes.push(code as i32);
+                if code != 0 {
+                    all_ok = false;
+                }
+            }
+            if result.get("success") == Some(&Value::Bool(false)) {
+                all_ok = false;
+            }
+            if result.get("timedOut") == Some(&Value::Bool(true))
+                || result
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|status| status.contains("timeout") || status.contains("timed_out"))
+            {
+                timed_out = true;
+            }
+            if let Some(output) = result.get("output").and_then(Value::as_str) {
+                if output.to_ascii_lowercase().contains("timed out") {
+                    timed_out = true;
+                }
+            }
+        }
+    }
+    if agents.is_empty() {
+        if let Some(steps) = details.get("steps") {
+            agents = collect_agents_from_steps(steps);
+        }
+    }
+    let lower_text = content_text.to_ascii_lowercase();
+    if lower_text.contains("timed out") || lower_text.contains("timed-out") || lower_text.contains("timed_out") {
+        timed_out = true;
+    }
+    let results_success = if saw_result && !exit_codes.is_empty() && agents.is_empty() {
+        Some(all_ok)
+    } else if saw_result {
+        Some(all_ok)
+    } else {
+        None
+    };
+    let results_success = results_success.map(|ok| ok && !timed_out);
+    Some(SubagentToolEvent {
+        kind,
+        is_error,
+        run_id,
+        async_id,
+        async_dir,
+        deadline_at_ms,
+        timeout_ms,
+        operation,
+        agents,
+        exit_codes,
+        results_success,
+        timed_out,
+    })
+}
+
+fn extract_run_id_from_text(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 36 {
+        return None;
+    }
+    let is_hex = |byte: u8| byte.is_ascii_hexdigit();
+    for start in 0..=bytes.len() - 36 {
+        let window = &bytes[start..start + 36];
+        let dashes_ok = window[8] == b'-' && window[13] == b'-' && window[18] == b'-' && window[23] == b'-';
+        if !dashes_ok {
+            continue;
+        }
+        if window
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| matches!(index, 8 | 13 | 18 | 23) || is_hex(*byte))
+        {
+            let candidate = String::from_utf8_lossy(window).into_owned();
+            if validate_run_id(&candidate).is_ok() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn truncate_chars(value: &str, max: usize) -> String {
+    if value.chars().count() <= max {
+        return value.to_string();
+    }
+    value.chars().take(max).collect()
+}
+
+/// One run entry from a `subagent-notify` custom message (`details.runs[]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifyRunHint {
+    pub run_id: String,
+    pub agent: Option<String>,
+    pub status: Option<String>,
+    pub async_dir: Option<String>,
+    pub duration_ms: Option<u64>,
+}
+
+/// Parse `subagent-notify` (`message_start`/`message_end` custom message) into
+/// run hints. This is a hint only; authority still comes from the snapshot.
+#[must_use]
+pub fn parse_subagent_notify_event(record: &Value) -> Vec<NotifyRunHint> {
+    let kind = record.get("type").and_then(Value::as_str);
+    if !matches!(kind, Some("message_start") | Some("message_end")) {
+        return Vec::new();
+    }
+    let Some(message) = record.get("message") else {
+        return Vec::new();
+    };
+    if message.get("customType").and_then(Value::as_str) != Some("subagent-notify") {
+        return Vec::new();
+    }
+    let mut hints = Vec::new();
+    if let Some(runs) = message
+        .pointer("/details/runs")
+        .and_then(Value::as_array)
+    {
+        for run in runs {
+            let Some(run_id) = run.get("runId").and_then(Value::as_str) else {
+                continue;
+            };
+            if validate_run_id(run_id).is_err() {
+                continue;
+            }
+            hints.push(NotifyRunHint {
+                run_id: run_id.to_string(),
+                agent: run.get("agent").and_then(Value::as_str).map(str::to_string),
+                status: run.get("status").and_then(Value::as_str).map(str::to_string),
+                async_dir: run.get("asyncDir").and_then(Value::as_str).map(str::to_string),
+                duration_ms: run.get("durationMs").and_then(Value::as_u64),
+            });
+        }
+    }
+    if hints.is_empty() {
+        if let Some(message_text) = message.get("content").and_then(Value::as_str) {
+            let _ = message_text;
+        }
+    }
+    hints
+}
+
+// ---------------------------------------------------------------------------
+// Authoritative observation
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+struct RunArtifacts {
+    status: PathBuf,
+    events: PathBuf,
+    process_terminal: PathBuf,
+    result: PathBuf,
+    replay: PathBuf,
+}
+
+fn run_artifact_paths(
+    data_dir: &Path,
+    binding: &NativeRunBinding,
+) -> Result<Option<RunArtifacts>, String> {
+    let Some(async_dir) = binding.async_dir.as_deref() else {
+        return Ok(None);
+    };
+    validate_async_dir(data_dir, &binding.run_id, async_dir)?;
+    let async_path = Path::new(async_dir);
+    let runs_root = async_path
+        .parent()
+        .ok_or_else(|| "asyncDir has no runs root".to_string())?;
+    let base = runs_root
+        .parent()
+        .ok_or_else(|| "asyncDir has no base root".to_string())?;
+    let (roots, _) = native_subagents::roots(data_dir)?;
+    if !path_is_isolated(Path::new(&roots.temp_dir), &base.display().to_string()) {
+        return Err("async artifact base escapes the isolated native temp root".to_string());
+    }
+    let results = base.join("async-subagent-results");
+    Ok(Some(RunArtifacts {
+        status: async_path.join("status.json"),
+        events: async_path.join("events.jsonl"),
+        process_terminal: async_path.join("process-terminal.json"),
+        result: results.join(format!("{}.json", binding.run_id)),
+        replay: results
+            .join("completion-replay")
+            .join(format!("{}.json", binding.run_id)),
+    }))
+}
+
+fn read_bounded(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            if meta.len() > max_bytes {
+                return Err(format!(
+                    "artifact {} exceeds the bounded read limit of {max_bytes} bytes",
+                    path.display()
+                ));
+            }
+            std::fs::read(path)
+                .map(Some)
+                .map_err(|error| format!("read {}: {error}", path.display()))
+        }
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("stat {}: {error}", path.display())),
+    }
+}
+
+fn read_tail(path: &Path, max_bytes: u64) -> Result<Option<String>, String> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("open {}: {error}", path.display())),
+    };
+    let len = file
+        .metadata()
+        .map(|meta| meta.len())
+        .map_err(|error| format!("stat {}: {error}", path.display()))?;
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))
+            .map_err(|error| format!("seek {}: {error}", path.display()))?;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|error| format!("read {}: {error}", path.display()))?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    // Drop the first partial line when the tail started mid-file.
+    if start > 0 {
+        if let Some(newline) = text.find('\n') {
+            return Ok(Some(text[newline + 1..].to_string()));
+        }
+    }
+    Ok(Some(text))
+}
+
+fn inspect_items(
+    items: &Value,
+) -> (Vec<String>, Vec<i32>, Option<bool>, Vec<String>) {
+    let mut agents = Vec::new();
+    let mut exit_codes = Vec::new();
+    let mut okay = true;
+    let mut saw = false;
+    let mut outputs = Vec::new();
+    if let Some(list) = items.as_array() {
+        for item in list {
+            saw = true;
+            if let Some(agent) = item.get("agent").and_then(Value::as_str) {
+                if !agents.iter().any(|known| known == agent) {
+                    agents.push(agent.to_string());
+                }
+            }
+            if let Some(code) = item.get("exitCode").and_then(Value::as_i64) {
+                exit_codes.push(code as i32);
+                if code != 0 {
+                    okay = false;
+                }
+            }
+            if item.get("success") == Some(&Value::Bool(false)) {
+                okay = false;
+            }
+            if let Some(output) = item.get("output").and_then(Value::as_str) {
+                if output != "<omitted>" && !output.is_empty() {
+                    outputs.push(truncate_chars(output, 400));
+                }
+            }
+        }
+    }
+    let success = if saw { Some(okay) } else { None };
+    (agents, exit_codes, success, outputs)
+}
+
+fn run_id_of(value: &Value) -> Option<&str> {
+    value
+        .get("runId")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("id").and_then(Value::as_str))
+}
+
+/// Authoritative observation of one run from upstream artifacts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpstreamObservation {
+    pub run_id: String,
+    pub authoritative_state: NativeRunState,
+    pub authority_source: String,
+    pub status_raw_state: Option<String>,
+    pub status_artifact_version: Option<u64>,
+    pub status_partial: bool,
+    pub status_run_id: Option<String>,
+    pub runner_pid: Option<u32>,
+    pub process_terminal_state: Option<String>,
+    pub process_terminal_reason: Option<String>,
+    pub result_file_present: bool,
+    pub replay_present: bool,
+    pub success: Option<bool>,
+    pub exit_codes: Vec<i32>,
+    pub agents: Vec<String>,
+    /// Transient child output for the wake report. Never persisted in bindings
+    /// or the ledger; truncated.
+    pub deliverable_text: Option<String>,
+    pub conflicts: Vec<String>,
+    pub hints: Vec<String>,
+    pub observed_at_ms: u64,
+}
+
+impl UpstreamObservation {
+    fn empty(run_id: &str, now_ms: u64) -> Self {
+        Self {
+            run_id: run_id.to_string(),
+            authoritative_state: NativeRunState::Unknown,
+            authority_source: "none".to_string(),
+            status_raw_state: None,
+            status_artifact_version: None,
+            status_partial: false,
+            status_run_id: None,
+            runner_pid: None,
+            process_terminal_state: None,
+            process_terminal_reason: None,
+            result_file_present: false,
+            replay_present: false,
+            success: None,
+            exit_codes: Vec::new(),
+            agents: Vec::new(),
+            deliverable_text: None,
+            conflicts: Vec::new(),
+            hints: Vec::new(),
+            observed_at_ms: now_ms,
+        }
+    }
+}
+
+/// Read the latest authoritative state of an async run.
+///
+/// Authority order: `status.json` snapshot first; `completion-replay` and the
+/// result file only serve as authority when the snapshot is missing/unreadable,
+/// and never upgrade a terminal snapshot. `process-terminal.json` and
+/// `events.jsonl` never decide state; they contribute hints/conflicts only.
+pub fn observe_run(
+    data_dir: &Path,
+    binding: &NativeRunBinding,
+    now_ms: u64,
+) -> Result<UpstreamObservation, String> {
+    let mut observation = UpstreamObservation::empty(&binding.run_id, now_ms);
+    let Some(artifacts) = run_artifact_paths(data_dir, binding)? else {
+        // Foreground sync runs live inside the parent turn and have no detached
+        // artifacts; their receipt carries the state.
+        observation.authority_source = "foreground-receipt".to_string();
+        return Ok(observation);
+    };
+
+    let mut snapshot_state: Option<NativeRunState> = None;
+    let mut snapshot_success: Option<bool> = None;
+    match read_bounded(&artifacts.status, MAX_ARTIFACT_BYTES) {
+        Ok(Some(bytes)) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(value) => {
+                let run_id = run_id_of(&value).map(str::to_string);
+                observation.status_run_id = run_id.clone();
+                if let Some(found) = &run_id {
+                    if found != &binding.run_id {
+                        observation.conflicts.push(format!(
+                            "status.json belongs to run {found}, not {}; snapshot ignored",
+                            binding.run_id
+                        ));
+                    } else {
+                        extract_status_snapshot(&value, &mut observation, &mut snapshot_state, &mut snapshot_success);
+                    }
+                } else {
+                    extract_status_snapshot(&value, &mut observation, &mut snapshot_state, &mut snapshot_success);
+                }
+            }
+            Err(_) => {
+                observation.status_partial = true;
+                observation
+                    .conflicts
+                    .push("status.json is not valid JSON (partial write?); snapshot not authoritative yet".to_string());
+            }
+        },
+        Ok(None) => {}
+        Err(error) => {
+            observation.status_partial = true;
+            observation
+                .conflicts
+                .push(format!("status.json could not be read: {error}"));
+        }
+    }
+    if let Some(state) = snapshot_state {
+        observation.authoritative_state = state;
+        observation.authority_source = "status-snapshot".to_string();
+        observation.success = snapshot_success;
+    }
+
+    // process-terminal.json: hint only.
+    match read_bounded(&artifacts.process_terminal, MAX_ARTIFACT_BYTES) {
+        Ok(Some(bytes)) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(value) => {
+                observation.process_terminal_state = value
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                observation.process_terminal_reason = value
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if let Some(instances) = value.get("instances").and_then(Value::as_array) {
+                    let nonzero = instances.iter().find_map(|instance| {
+                        instance
+                            .get("exitCode")
+                            .and_then(Value::as_i64)
+                            .filter(|code| *code != 0)
+                    });
+                    if let Some(code) = nonzero {
+                        if observation.authority_source == "status-snapshot"
+                            && observation.authoritative_state == NativeRunState::Completed
+                            && observation.success == Some(true)
+                        {
+                            observation.conflicts.push(format!(
+                                "process-terminal reports exit code {code} while the status snapshot reports completion"
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(_) => observation
+                .conflicts
+                .push("process-terminal.json is unparseable; treated as a hint only".to_string()),
+        },
+        Ok(None) => {}
+        Err(error) => observation
+            .hints
+            .push(format!("process-terminal unreadable: {error}")),
+    }
+
+    // Result file: secondary authority only when the snapshot is unavailable.
+    let mut result_state: Option<NativeRunState> = None;
+    let mut result_success: Option<bool> = None;
+    match read_bounded(&artifacts.result, MAX_ARTIFACT_BYTES) {
+        Ok(Some(bytes)) => {
+            observation.result_file_present = true;
+            match serde_json::from_slice::<Value>(&bytes) {
+                Ok(value) => {
+                    let run_id = run_id_of(&value).map(str::to_string);
+                    if let Some(found) = &run_id {
+                        if found != &binding.run_id {
+                            observation.conflicts.push(format!(
+                                "result file belongs to run {found}, not {}; treated as a hint only",
+                                binding.run_id
+                            ));
+                        } else {
+                            let raw_state = value
+                                .get("state")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            let state = raw_state
+                                .as_deref()
+                                .map(NativeRunState::from_upstream)
+                                .unwrap_or(NativeRunState::Unknown);
+                            let (agents, exit_codes, success, outputs) = inspect_items(
+                                value.get("results").unwrap_or(&Value::Null),
+                            );
+                            merge_agents(&mut observation.agents, agents);
+                            merge_exit_codes(&mut observation.exit_codes, exit_codes);
+                            let success = value
+                                .get("success")
+                                .and_then(Value::as_bool)
+                                .or(success);
+                            let state = adjust_state(state, success);
+                            if state.is_terminal() {
+                                result_state = Some(state);
+                                result_success = success;
+                            }
+                            if observation.deliverable_text.is_none() {
+                                let mut text = outputs.join("\n");
+                                if text.is_empty() {
+                                    if let Some(summary) =
+                                        value.get("summary").and_then(Value::as_str)
+                                    {
+                                        if summary != "<omitted>" {
+                                            text = summary.to_string();
+                                        }
+                                    }
+                                }
+                                if !text.is_empty() {
+                                    observation.deliverable_text =
+                                        Some(truncate_chars(&text, MAX_REPORT_TEXT_CHARS));
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => observation.conflicts.push(
+                    "result file is partial/unparseable; treated as a hint only".to_string(),
+                ),
+            }
+        }
+        Ok(None) => {}
+        Err(error) => observation
+            .hints
+            .push(format!("result file unreadable: {error}")),
+    }
+
+    // Completion replay: secondary authority when the snapshot is unavailable.
+    let mut replay_state: Option<NativeRunState> = None;
+    let mut replay_success: Option<bool> = None;
+    match read_bounded(&artifacts.replay, MAX_ARTIFACT_BYTES) {
+        Ok(Some(bytes)) => {
+            observation.replay_present = true;
+            match serde_json::from_slice::<Value>(&bytes) {
+                Ok(value) => {
+                    let run_id = value
+                        .get("runId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    if run_id.as_deref() != Some(binding.run_id.as_str()) {
+                        observation.conflicts.push(format!(
+                            "completion-replay run id {:?} does not match {}; treated as a hint only",
+                            run_id, binding.run_id
+                        ));
+                    } else {
+                        let completion = value.get("completion").unwrap_or(&value);
+                        let raw_state = completion
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let state = raw_state
+                            .as_deref()
+                            .map(NativeRunState::from_upstream)
+                            .unwrap_or(NativeRunState::Unknown);
+                        let (agents, exit_codes, success, outputs) =
+                            inspect_items(completion.get("results").unwrap_or(&Value::Null));
+                        merge_agents(&mut observation.agents, agents);
+                        merge_exit_codes(&mut observation.exit_codes, exit_codes);
+                        let success = completion
+                            .get("success")
+                            .and_then(Value::as_bool)
+                            .or(success);
+                        let state = adjust_state(state, success);
+                        if state.is_terminal() {
+                            replay_state = Some(state);
+                            replay_success = success;
+                        }
+                        if observation.deliverable_text.is_none() {
+                            let text = outputs.join("\n");
+                            if !text.is_empty() {
+                                observation.deliverable_text =
+                                    Some(truncate_chars(&text, MAX_REPORT_TEXT_CHARS));
+                            }
+                        }
+                    }
+                }
+                Err(_) => observation.conflicts.push(
+                    "completion-replay is partial/unparseable; treated as a hint only".to_string(),
+                ),
+            }
+        }
+        Ok(None) => {}
+        Err(error) => observation
+            .hints
+            .push(format!("completion-replay unreadable: {error}")),
+    }
+
+    // Resolve authority and conflicts.
+    match observation.authority_source.as_str() {
+        "status-snapshot" => {
+            if let Some(replay) = replay_state {
+                if replay != observation.authoritative_state {
+                    observation.conflicts.push(format!(
+                        "completion-replay reports {} while the status snapshot ({}) is authoritative",
+                        replay.as_str(),
+                        observation.authoritative_state.as_str()
+                    ));
+                } else if let Some(success) = replay_success {
+                    if observation.success.is_none() {
+                        observation.success = Some(success);
+                    } else if observation.success != Some(success) {
+                        observation.conflicts.push(
+                            "completion-replay success differs from the status snapshot; snapshot authoritative"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            if let Some(result) = result_state {
+                if result != observation.authoritative_state {
+                    observation.conflicts.push(format!(
+                        "result file reports {} while the status snapshot ({}) is authoritative",
+                        result.as_str(),
+                        observation.authoritative_state.as_str()
+                    ));
+                } else if let Some(success) = result_success {
+                    if observation.success.is_none() {
+                        observation.success = Some(success);
+                    } else if observation.success != Some(success) {
+                        observation.conflicts.push(
+                            "result file success differs from the status snapshot; snapshot authoritative"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        "none" => {
+            if let Some(replay) = replay_state {
+                observation.authoritative_state = replay;
+                observation.authority_source = "completion-replay".to_string();
+                observation.success = replay_success;
+                if let Some(result) = result_state {
+                    if result != replay {
+                        observation.conflicts.push(format!(
+                            "result file reports {} while completion-replay reports {}; replay is authoritative",
+                            result.as_str(),
+                            replay.as_str()
+                        ));
+                    }
+                }
+            } else if let Some(result) = result_state {
+                observation.authoritative_state = result;
+                observation.authority_source = "result-file".to_string();
+                observation.success = result_success;
+            }
+        }
+        _ => {}
+    }
+
+    // Events: hints only, bounded tail read.
+    if let Ok(Some(tail)) = read_tail(&artifacts.events, MAX_EVENT_TAIL_BYTES) {
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for line in tail.lines().filter(|line| !line.trim().is_empty()) {
+            if let Ok(value) = serde_json::from_str::<Value>(line) {
+                if let Some(kind) = value.get("type").and_then(Value::as_str) {
+                    if matches!(
+                        kind,
+                        "subagent.run.started"
+                            | "subagent.run.completed"
+                            | "subagent.run.failed"
+                            | "subagent.run.process_terminal"
+                    ) {
+                        seen.insert(kind.to_string());
+                    }
+                }
+            }
+        }
+        for hint in seen {
+            if (hint == "subagent.run.completed" || hint == "subagent.run.failed")
+                && observation.authority_source == "status-snapshot"
+                && matches!(
+                    observation.authoritative_state,
+                    NativeRunState::Running | NativeRunState::Pending
+                )
+            {
+                observation.conflicts.push(format!(
+                    "events hint {hint} while the status snapshot is still {}; snapshot authoritative",
+                    observation.authoritative_state.as_str()
+                ));
+            }
+            observation.hints.push(hint);
+        }
+    }
+
+    Ok(observation)
+}
+
+fn merge_agents(target: &mut Vec<String>, incoming: Vec<String>) {
+    for agent in incoming {
+        if !target.iter().any(|known| known == &agent) {
+            target.push(agent);
+        }
+    }
+}
+
+fn merge_exit_codes(target: &mut Vec<i32>, incoming: Vec<i32>) {
+    for code in incoming {
+        if !target.contains(&code) {
+            target.push(code);
+        }
+    }
+}
+
+fn adjust_state(state: NativeRunState, success: Option<bool>) -> NativeRunState {
+    if state == NativeRunState::Completed && success == Some(false) {
+        return NativeRunState::Failed;
+    }
+    state
+}
+
+fn extract_status_snapshot(
+    value: &Value,
+    observation: &mut UpstreamObservation,
+    snapshot_state: &mut Option<NativeRunState>,
+    snapshot_success: &mut Option<bool>,
+) {
+    observation.status_artifact_version = value.get("lifecycleArtifactVersion").and_then(Value::as_u64);
+    observation.runner_pid = value.get("pid").and_then(Value::as_u64).map(|pid| pid as u32);
+    let raw_state = value.get("state").and_then(Value::as_str).map(str::to_string);
+    observation.status_raw_state = raw_state.clone();
+    let mut state = raw_state
+        .as_deref()
+        .map(NativeRunState::from_upstream)
+        .unwrap_or(NativeRunState::Unknown);
+    let (mut agents, mut exit_codes, items_success, _) =
+        inspect_items(value.get("results").unwrap_or(&Value::Null));
+    let mut success = value.get("success").and_then(Value::as_bool).or(items_success);
+    if let Some(steps) = value.get("steps").and_then(Value::as_array) {
+        for step in steps {
+            if let Some(agent) = step.get("agent").and_then(Value::as_str) {
+                if !agents.iter().any(|known| known == agent) {
+                    agents.push(agent.to_string());
+                }
+            }
+            if let Some(code) = step.get("exitCode").and_then(Value::as_i64) {
+                exit_codes.push(code as i32);
+                if code != 0 {
+                    success = Some(false);
+                } else if success.is_none() {
+                    success = Some(true);
+                }
+            }
+            if step.get("status").and_then(Value::as_str) == Some("failed") {
+                success = Some(false);
+            }
+        }
+    }
+    state = adjust_state(state, success);
+    merge_agents(&mut observation.agents, agents);
+    merge_exit_codes(&mut observation.exit_codes, exit_codes);
+    if state.is_terminal() {
+        observation.success = success.or(if state == NativeRunState::Completed {
+            Some(true)
+        } else {
+            Some(false)
+        });
+        *snapshot_state = Some(state);
+        *snapshot_success = observation.success;
+    } else {
+        *snapshot_state = Some(state);
+        *snapshot_success = None;
+        if state == NativeRunState::Unknown {
+            // Keep the raw state for diagnostics.
+            observation.status_raw_state = raw_state;
+        }
+    }
+}
+
+fn effective_state(binding: &NativeRunBinding, observation: &UpstreamObservation) -> NativeRunState {
+    match binding.state {
+        NativeRunState::Interrupted => NativeRunState::Interrupted,
+        NativeRunState::TimedOut => NativeRunState::TimedOut,
+        NativeRunState::Cancelled => NativeRunState::Cancelled,
+        NativeRunState::Completed | NativeRunState::Failed => binding.state,
+        _ => {
+            if observation.authoritative_state.is_terminal() {
+                observation.authoritative_state
+            } else if observation.authoritative_state == NativeRunState::Running {
+                NativeRunState::Running
+            } else {
+                binding.state
+            }
+        }
+    }
+}
+
+/// Observe a run and update its binding monotonically. A binding marked
+/// interrupted/timed out/cancelled never upgrades itself back; a late terminal
+/// observation after an interruption is recorded as a conflict but does not
+/// flip state or trigger a wake.
+pub fn observe_and_update(
+    data_dir: &Path,
+    run_id: &str,
+    now_ms: u64,
+) -> Result<(NativeRunBinding, UpstreamObservation), String> {
+    let binding = load_binding(data_dir, run_id)?;
+    let mut observation = observe_run(data_dir, &binding, now_ms)?;
+    let mut updated = binding.clone();
+    let terminal_obs = observation.authoritative_state.is_terminal();
+    match updated.state {
+        NativeRunState::Interrupted | NativeRunState::TimedOut | NativeRunState::Cancelled => {
+            if terminal_obs
+                && observation.authoritative_state != NativeRunState::Interrupted
+                && updated.state == NativeRunState::Interrupted
+            {
+                observation.conflicts.push(format!(
+                    "late terminal observation {} after the run was marked interrupted; requires explicit user action",
+                    observation.authoritative_state.as_str()
+                ));
+            }
+        }
+        NativeRunState::Completed | NativeRunState::Failed => {
+            // Already terminal from an earlier host observation; never downgrade.
+        }
+        _ => {
+            if terminal_obs {
+                updated.state = observation.authoritative_state;
+                updated.state_reason = Some(format!(
+                    "observed terminal state from {}",
+                    observation.authority_source
+                ));
+                if updated.state == NativeRunState::Interrupted {
+                    updated.requires_user_action = true;
+                }
+            } else if observation.authoritative_state == NativeRunState::Running {
+                updated.state = NativeRunState::Running;
+                updated.state_reason = Some(format!(
+                    "observed running state from {}",
+                    observation.authority_source
+                ));
+            }
+        }
+    }
+    updated.last_observed_at_ms = Some(now_ms);
+    updated.updated_at_ms = now_ms;
+    save_binding(data_dir, &updated)?;
+    Ok((updated, observation))
+}
+
+/// Apply a real foreground (`async:false`) tool receipt to its sync binding.
+/// Foreground runs never outlive their parent turn and never produce a host
+/// wake; the receipt is the terminal evidence.
+pub fn apply_foreground_receipt(
+    data_dir: &Path,
+    run_id: &str,
+    receipt: &SubagentToolEvent,
+    now_ms: u64,
+) -> Result<NativeRunBinding, String> {
+    if receipt.kind != ToolEventKind::End {
+        return Err("foreground binding needs the terminal tool_execution_end receipt".to_string());
+    }
+    update_binding(data_dir, run_id, now_ms, |binding| {
+        if binding.mode != NativeRunMode::Sync {
+            binding.state = NativeRunState::Failed;
+            binding.state_reason =
+                Some("internal: foreground receipt applied to a non-sync binding".to_string());
+            return;
+        }
+        let failed = receipt.is_error == Some(true)
+            || receipt.timed_out
+            || receipt.results_success == Some(false)
+            || receipt.exit_codes.iter().any(|code| *code != 0);
+        binding.state = if receipt.timed_out {
+            NativeRunState::TimedOut
+        } else if failed {
+            NativeRunState::Failed
+        } else {
+            NativeRunState::Completed
+        };
+        let mut reason = format!(
+            "foreground receipt: isError={:?}, timedOut={}, exitCodes={:?}",
+            receipt.is_error, receipt.timed_out, receipt.exit_codes
+        );
+        if binding.agents.is_empty() && !receipt.agents.is_empty() {
+            binding.agents = receipt.agents.clone();
+        }
+        if !receipt.agents.is_empty() && binding.agents != receipt.agents {
+            // Keep requested agents (validated roles); the receipt agents are a
+            // second view for PI-SUBAGENT-05 normalization.
+            reason.push_str(&format!(", receiptAgents={:?}", receipt.agents));
+        }
+        binding.state_reason = Some(reason);
+        binding.last_observed_at_ms = Some(now_ms);
+    })
+}
+
+// ---------------------------------------------------------------------------
+// One-time delivery ledger
+// ---------------------------------------------------------------------------
+
+/// Which path owns the one completion delivery for a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryChannel {
+    /// The still-alive parent Pi received the upstream `subagent-notify`.
+    ParentNativeNotify,
+    /// The parent is gone; the host claims the completion as a wake turn.
+    HostWake,
+}
+
+impl DeliveryChannel {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ParentNativeNotify => "parent_native_notify",
+            Self::HostWake => "host_wake",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryRecord {
+    pub schema: u32,
+    pub run_id: String,
+    pub owner_session: String,
+    pub mode: NativeRunMode,
+    pub channel: DeliveryChannel,
+    pub state: NativeRunState,
+    pub claimed_at_ms: u64,
+}
+
+/// Result of an atomic one-time delivery claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryClaim {
+    Claimed(DeliveryRecord),
+    /// `None` means a ledger file exists but is unreadable (fail closed: never
+    /// redeliver on a corrupt ledger).
+    AlreadyDelivered(Option<DeliveryRecord>),
+}
+
+/// Read the delivery ledger entry for a run.
+pub fn read_delivery(data_dir: &Path, run_id: &str) -> Result<Option<DeliveryRecord>, String> {
+    let path = delivery_path(data_dir, run_id)?;
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let record: DeliveryRecord = serde_json::from_str(&text)
+                .map_err(|error| format!("delivery ledger {} is unreadable: {error}", path.display()))?;
+            if record.schema != DELIVERY_SCHEMA || record.run_id != run_id {
+                return Err(format!(
+                    "delivery ledger {} is malformed or belongs to another run",
+                    path.display()
+                ));
+            }
+            Ok(Some(record))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("read {}: {error}", path.display())),
+    }
+}
+
+/// Atomically claim the single delivery for a run identity. The record is
+/// persisted (create_new + fsync) before the caller delivers/wakes; a second
+/// claim, from either channel or another owner, never returns `Claimed`.
+pub fn claim_delivery(
+    data_dir: &Path,
+    binding: &NativeRunBinding,
+    channel: DeliveryChannel,
+    state: NativeRunState,
+    now_ms: u64,
+) -> Result<DeliveryClaim, String> {
+    let path = delivery_path(data_dir, &binding.run_id)?;
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    let record = DeliveryRecord {
+        schema: DELIVERY_SCHEMA,
+        run_id: binding.run_id.clone(),
+        owner_session: binding.owner_session.clone(),
+        mode: binding.mode,
+        channel,
+        state,
+        claimed_at_ms: now_ms,
+    };
+    let mut body = serde_json::to_string_pretty(&record).map_err(|error| error.to_string())?;
+    body.push('\n');
+    match OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(mut file) => {
+            file.write_all(body.as_bytes())
+                .map_err(|error| format!("write delivery ledger {}: {error}", path.display()))?;
+            file.sync_all()
+                .map_err(|error| format!("sync delivery ledger {}: {error}", path.display()))?;
+            set_private(&path)?;
+            Ok(DeliveryClaim::Claimed(record))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let existing = read_delivery(data_dir, &binding.run_id).ok().flatten();
+            if let Some(existing) = &existing {
+                if existing.owner_session != binding.owner_session {
+                    // A different owner's delivery record still blocks any new
+                    // claim, and its contents are not returned to this owner.
+                    return Ok(DeliveryClaim::AlreadyDelivered(None));
+                }
+            }
+            Ok(DeliveryClaim::AlreadyDelivered(existing))
+        }
+        Err(error) => Err(format!(
+            "create delivery ledger {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+fn set_private(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("chmod 0600 {}: {error}", path.display()))?;
+    }
+    let _ = path;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeNotifyOutcome {
+    Claimed(DeliveryRecord),
+    AlreadyDelivered(Option<DeliveryRecord>),
+    UnknownRun,
+}
+
+/// Record a real `subagent-notify` hint for one run. Only a bound run can be
+/// recorded; the first claim (native notify or host wake) wins forever.
+pub fn record_native_notify(
+    data_dir: &Path,
+    run_id: &str,
+    now_ms: u64,
+) -> Result<NativeNotifyOutcome, String> {
+    let Ok(binding) = load_binding(data_dir, run_id) else {
+        return Ok(NativeNotifyOutcome::UnknownRun);
+    };
+    let state = if binding.state.is_terminal() {
+        binding.state
+    } else {
+        NativeRunState::Completed
+    };
+    match claim_delivery(
+        data_dir,
+        &binding,
+        DeliveryChannel::ParentNativeNotify,
+        state,
+        now_ms,
+    )? {
+        DeliveryClaim::Claimed(record) => {
+            let _ = update_binding(data_dir, run_id, now_ms, |binding| {
+                binding.native_notify_observed_at_ms = Some(now_ms);
+                binding.delivery_channel = Some(DeliveryChannel::ParentNativeNotify);
+                binding.delivered_at_ms = Some(now_ms);
+            });
+            Ok(NativeNotifyOutcome::Claimed(record))
+        }
+        DeliveryClaim::AlreadyDelivered(existing) => {
+            let _ = update_binding(data_dir, run_id, now_ms, |binding| {
+                binding.native_notify_observed_at_ms = Some(now_ms);
+            });
+            Ok(NativeNotifyOutcome::AlreadyDelivered(existing))
+        }
+    }
+}
+
+/// Apply all `subagent-notify` hints in one real RPC record.
+pub fn record_native_notify_event(
+    data_dir: &Path,
+    record: &Value,
+    now_ms: u64,
+) -> Result<Vec<(NotifyRunHint, NativeNotifyOutcome)>, String> {
+    let mut outcomes = Vec::new();
+    for hint in parse_subagent_notify_event(record) {
+        let outcome = record_native_notify(data_dir, &hint.run_id, now_ms)?;
+        outcomes.push((hint, outcome));
+    }
+    Ok(outcomes)
+}
+
+/// What the host should do after observing a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryAction {
+    WaitNotTerminal,
+    /// The parent Pi process is alive and owns native completion delivery.
+    DeferToParent { reason: String },
+    /// The host claimed the single delivery and may build a wake report.
+    HostWake(DeliveryRecord),
+    AlreadyDelivered(Option<DeliveryRecord>),
+    Blocked(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct DeliveryDecision {
+    pub action: DeliveryAction,
+    pub binding: NativeRunBinding,
+    pub effective_state: NativeRunState,
+}
+
+/// Decide whether the host may claim a wake for a run. Exactly one of the
+/// parent-native path and the host wake can ever claim the ledger.
+pub fn decide_delivery(
+    data_dir: &Path,
+    binding: &NativeRunBinding,
+    observation: &UpstreamObservation,
+    parent_alive: bool,
+    session_open: bool,
+    now_ms: u64,
+) -> Result<DeliveryDecision, String> {
+    let state = effective_state(binding, observation);
+    let mut updated = binding.clone();
+    if binding.mode == NativeRunMode::Sync {
+        return Ok(DeliveryDecision {
+            action: DeliveryAction::DeferToParent {
+                reason: "foreground sync completion is returned inline by the parent turn; the host never wakes a sync run"
+                    .to_string(),
+            },
+            binding: updated,
+            effective_state: state,
+        });
+    }
+    if binding.state == NativeRunState::Interrupted {
+        return Ok(DeliveryDecision {
+            action: DeliveryAction::Blocked(
+                "run was marked interrupted; it requires explicit trusted user action and is never auto-delivered or resumed"
+                    .to_string(),
+            ),
+            binding: updated,
+            effective_state: state,
+        });
+    }
+    if binding.state == NativeRunState::Cancelled {
+        return Ok(DeliveryDecision {
+            action: DeliveryAction::Blocked(
+                "run was cancelled; no completion wake is delivered".to_string(),
+            ),
+            binding: updated,
+            effective_state: state,
+        });
+    }
+    if !state.is_deliverable_terminal() {
+        return Ok(DeliveryDecision {
+            action: DeliveryAction::WaitNotTerminal,
+            binding: updated,
+            effective_state: state,
+        });
+    }
+    match read_delivery(data_dir, &binding.run_id) {
+        Ok(Some(record)) => {
+            return Ok(DeliveryDecision {
+                action: DeliveryAction::AlreadyDelivered(Some(record)),
+                binding: updated,
+                effective_state: state,
+            });
+        }
+        Err(_) => {
+            return Ok(DeliveryDecision {
+                action: DeliveryAction::AlreadyDelivered(None),
+                binding: updated,
+                effective_state: state,
+            });
+        }
+        Ok(None) => {}
+    }
+    if parent_alive {
+        return Ok(DeliveryDecision {
+            action: DeliveryAction::DeferToParent {
+                reason: "parent Pi process is still alive and owns native completion delivery (subagent-notify/triggerTurn); host wake suppressed"
+                    .to_string(),
+            },
+            binding: updated,
+            effective_state: state,
+        });
+    }
+    if !session_open {
+        return Ok(DeliveryDecision {
+            action: DeliveryAction::Blocked(
+                "owner session is closed or missing; the final report is not delivered as a wake"
+                    .to_string(),
+            ),
+            binding: updated,
+            effective_state: state,
+        });
+    }
+    match claim_delivery(data_dir, binding, DeliveryChannel::HostWake, state, now_ms)? {
+        DeliveryClaim::Claimed(record) => {
+            updated.delivery_channel = Some(DeliveryChannel::HostWake);
+            updated.delivered_at_ms = Some(now_ms);
+            updated.updated_at_ms = now_ms;
+            save_binding(data_dir, &updated)?;
+            Ok(DeliveryDecision {
+                action: DeliveryAction::HostWake(record),
+                binding: updated,
+                effective_state: state,
+            })
+        }
+        DeliveryClaim::AlreadyDelivered(existing) => Ok(DeliveryDecision {
+            action: DeliveryAction::AlreadyDelivered(existing),
+            binding: updated,
+            effective_state: state,
+        }),
+    }
+}
+
+/// Build the non-user wake report for a terminal host-claimed run.
+pub fn build_wake_report(
+    binding: &NativeRunBinding,
+    observation: &UpstreamObservation,
+) -> Result<Option<WakeReport>, String> {
+    let state = effective_state(binding, observation);
+    if !state.is_deliverable_terminal() {
+        return Ok(None);
+    }
+    let (status, error) = match state {
+        NativeRunState::Completed => (WorkerStatus::Completed, None),
+        NativeRunState::Failed => (
+            WorkerStatus::Failed,
+            Some(
+                binding
+                    .state_reason
+                    .clone()
+                    .unwrap_or_else(|| "native subagent run failed".to_string()),
+            ),
+        ),
+        NativeRunState::TimedOut => (
+            WorkerStatus::Failed,
+            Some("host hard deadline exceeded; runner stopped without retry or mode switch".to_string()),
+        ),
+        _ => return Ok(None),
+    };
+    let mut text = format!(
+        "native subagent run {}: {} (mode={}, operation={}, agents={:?}, source={}, success={:?}, exitCodes={:?})",
+        binding.run_id,
+        state.as_str(),
+        binding.mode.as_str(),
+        binding.operation.as_str(),
+        binding.agents,
+        observation.authority_source,
+        observation.success,
+        observation.exit_codes
+    );
+    if let Some(detail) = &observation.deliverable_text {
+        if !detail.trim().is_empty() {
+            text.push_str("\n");
+            text.push_str(&truncate_chars(detail.trim(), MAX_REPORT_TEXT_CHARS));
+        }
+    }
+    Ok(Some(WakeReport {
+        id: binding.run_id.clone(),
+        agent: binding.agents.join("+"),
+        task: binding
+            .label
+            .clone()
+            .unwrap_or_else(|| format!("native {} run", binding.operation.as_str())),
+        status,
+        text,
+        error,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Process supervisor / verified ownership
+// ---------------------------------------------------------------------------
+
+/// One row of the live process table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessRow {
+    pub pid: u32,
+    pub ppid: u32,
+    pub pgid: u32,
+    pub start_time: String,
+    pub command: String,
+}
+
+fn take_token<'a>(input: &'a str) -> Option<(&'a str, &'a str)> {
+    let input = input.trim_start();
+    if input.is_empty() {
+        return None;
+    }
+    match input.find(char::is_whitespace) {
+        Some(index) => Some((&input[..index], input[index..].trim_start())),
+        None => Some((input, "")),
+    }
+}
+
+/// Parse `ps -axo pid=,ppid=,pgid=,lstart=,command=` output.
+pub fn parse_ps_table(text: &str) -> Result<Vec<ProcessRow>, String> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((pid, rest)) = take_token(line) else { continue };
+        let Some((ppid, rest)) = take_token(rest) else { continue };
+        let Some((pgid, rest)) = take_token(rest) else { continue };
+        let (Ok(pid), Ok(ppid), Ok(pgid)) = (
+            pid.parse::<u32>(),
+            ppid.parse::<u32>(),
+            pgid.parse::<u32>(),
+        ) else {
+            continue;
+        };
+        let mut rest = rest;
+        let mut start_parts = Vec::new();
+        for _ in 0..5 {
+            let Some((part, next)) = take_token(rest) else {
+                break;
+            };
+            start_parts.push(part);
+            rest = next;
+        }
+        if start_parts.len() < 5 {
+            continue;
+        }
+        rows.push(ProcessRow {
+            pid,
+            ppid,
+            pgid,
+            start_time: start_parts.join(" "),
+            command: rest.trim_start().to_string(),
+        });
+    }
+    Ok(rows)
+}
+
+/// Live process table. Unix only in PI-SUBAGENT-04 (macOS evidence); Windows
+/// has no Job Object implementation yet and must keep native async disabled.
+#[cfg(unix)]
+pub fn list_processes() -> Result<Vec<ProcessRow>, String> {
+    let output = std::process::Command::new("ps")
+        .args(["-axo", "pid=,ppid=,pgid=,lstart=,command="])
+        .output()
+        .map_err(|error| format!("run ps: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("ps exited with {}", output.status));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_ps_table(&text)
+}
+
+#[cfg(not(unix))]
+pub fn list_processes() -> Result<Vec<ProcessRow>, String> {
+    Err("native runner supervision requires a unix process table; native async runs remain disabled on this platform (Windows Job Object is PI-SUBAGENT-09)"
+        .to_string())
+}
+
+/// The unique command token for a detached runner of `run_id`.
+#[must_use]
+pub fn runner_command_token(run_id: &str) -> String {
+    format!("async-cfg-{run_id}.json")
+}
+
+/// Capture the parent Pi RPC process identity while it is alive.
+///
+/// Bundled Pi 1.11.0 sets its process title to `pi`, so the observed command
+/// title is recorded as the liveness token together with the start time. The
+/// parent identity is never used to signal a process.
+pub fn capture_parent_identity(pid: u32, rows: &[ProcessRow]) -> Result<ProcessIdentity, String> {
+    let row = rows
+        .iter()
+        .find(|row| row.pid == pid)
+        .ok_or_else(|| format!("parent process {pid} not found in the process table"))?;
+    let command = row.command.trim();
+    if command.is_empty() || command.chars().any(char::is_control) {
+        return Err(format!("process {pid} has no inspectable command title"));
+    }
+    Ok(ProcessIdentity {
+        pid,
+        parent_pid: None,
+        start_time: row.start_time.clone(),
+        command_token: command.to_string(),
+    })
+}
+
+/// Whether a captured process identity still matches a live process.
+#[must_use]
+pub fn process_is_alive(identity: &ProcessIdentity, rows: &[ProcessRow]) -> bool {
+    rows.iter().any(|row| {
+        row.pid == identity.pid
+            && row.start_time == identity.start_time
+            && row.command.contains(&identity.command_token)
+    })
+}
+
+/// Find the detached runner row belonging to `run_id` (unique launch token +
+/// bootstrap marker).
+#[must_use]
+pub fn find_runner_row<'a>(rows: &'a [ProcessRow], run_id: &str) -> Option<&'a ProcessRow> {
+    let token = runner_command_token(run_id);
+    rows.iter().find(|row| {
+        row.command.contains(&token) && row.command.contains(RUNNER_BOOTSTRAP_MARKER)
+    })
+}
+
+/// Verify a runner identity against a live process table snapshot.
+pub fn verify_owned_runner(
+    identity: &ProcessIdentity,
+    rows: &[ProcessRow],
+    parent_pid: Option<u32>,
+) -> Result<ProcessRow, String> {
+    let row = rows
+        .iter()
+        .find(|row| row.pid == identity.pid)
+        .ok_or_else(|| "runner-not-found".to_string())?;
+    if parent_pid == Some(row.pid) {
+        return Err("refusing to signal the parent process".to_string());
+    }
+    if !row.command.contains(RUNNER_BOOTSTRAP_MARKER) {
+        return Err("command-token-mismatch (not a subagent runner)".to_string());
+    }
+    validate_process_ownership(
+        identity,
+        &ProcessSnapshot {
+            pid: row.pid,
+            parent_pid: Some(row.ppid),
+            start_time: row.start_time.clone(),
+            command: row.command.clone(),
+        },
+    )?;
+    Ok(row.clone())
+}
+
+/// Bind the live runner row to a binding (verified unique token), persist it and
+/// register the runner for app-exit cleanup. Returns `None` while the runner
+/// has not appeared yet.
+pub fn bind_runner_identity(
+    data_dir: &Path,
+    binding: &mut NativeRunBinding,
+    rows: &[ProcessRow],
+    now_ms: u64,
+) -> Result<Option<ProcessIdentity>, String> {
+    if binding.mode != NativeRunMode::Async {
+        return Ok(None);
+    }
+    if let Some(existing) = &binding.runner {
+        return Ok(Some(existing.clone()));
+    }
+    let Some(row) = find_runner_row(rows, &binding.run_id) else {
+        return Ok(None);
+    };
+    let parent_pid = binding.parent.as_ref().map(|parent| parent.pid);
+    if parent_pid == Some(row.pid) {
+        return Err("refusing to bind the parent process as the run runner".to_string());
+    }
+    let identity = ProcessIdentity {
+        pid: row.pid,
+        parent_pid: None,
+        start_time: row.start_time.clone(),
+        command_token: runner_command_token(&binding.run_id),
+    };
+    validate_process_ownership(
+        &identity,
+        &ProcessSnapshot {
+            pid: row.pid,
+            parent_pid: Some(row.ppid),
+            start_time: row.start_time.clone(),
+            command: row.command.clone(),
+        },
+    )?;
+    binding.runner = Some(identity.clone());
+    binding.updated_at_ms = now_ms;
+    save_binding(data_dir, binding)?;
+    register_owned_run(
+        data_dir,
+        &binding.run_id,
+        &binding.owner_session,
+        &identity,
+        parent_pid,
+    );
+    Ok(Some(identity))
+}
+
+#[cfg(unix)]
+fn send_signal(pid: u32, signal: &str) -> Result<(), String> {
+    use std::process::Command;
+    let status = Command::new("kill")
+        .args([format!("-{signal}"), pid.to_string()])
+        .status()
+        .map_err(|error| format!("run kill -{signal} {pid}: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("kill -{signal} {pid} exited with {status}"))
+    }
+}
+
+#[cfg(not(unix))]
+fn send_signal(_pid: u32, _signal: &str) -> Result<(), String> {
+    Err("signalling owned runners requires a unix platform (Windows stays disabled until PI-SUBAGENT-09)"
+        .to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminationOutcome {
+    pub verified_before_signal: bool,
+    pub already_gone: bool,
+    pub signaled: bool,
+    pub gone: bool,
+    pub used_sigkill: bool,
+    pub detail: String,
+}
+
+/// Terminate one runner only after verifying its identity (start time +
+/// unique command token + not the parent) against the live process table.
+/// SIGTERM first; SIGKILL only after re-verifying identity following the grace.
+pub fn terminate_owned_runner(
+    identity: &ProcessIdentity,
+    parent_pid: Option<u32>,
+    grace: Duration,
+) -> Result<TerminationOutcome, String> {
+    let rows = list_processes()?;
+    match verify_owned_runner(identity, &rows, parent_pid) {
+        Ok(_) => {}
+        Err(reason) if reason == "runner-not-found" => {
+            return Ok(TerminationOutcome {
+                verified_before_signal: false,
+                already_gone: true,
+                signaled: false,
+                gone: true,
+                used_sigkill: false,
+                detail: "runner was already gone".to_string(),
+            });
+        }
+        Err(reason) => return Err(format!("refused to signal: {reason}")),
+    }
+    send_signal(identity.pid, "TERM")?;
+    let deadline = Instant::now() + grace;
+    loop {
+        std::thread::sleep(Duration::from_millis(25));
+        let rows = list_processes()?;
+        if !rows.iter().any(|row| row.pid == identity.pid) {
+            return Ok(TerminationOutcome {
+                verified_before_signal: true,
+                already_gone: false,
+                signaled: true,
+                gone: true,
+                used_sigkill: false,
+                detail: "terminated with SIGTERM".to_string(),
+            });
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+    // Re-verify identity before escalating; if the pid changed owner we do not
+    // signal it.
+    let rows = list_processes()?;
+    match verify_owned_runner(identity, &rows, parent_pid) {
+        Ok(_) => send_signal(identity.pid, "KILL")?,
+        Err(reason) => {
+            return Ok(TerminationOutcome {
+                verified_before_signal: true,
+                already_gone: false,
+                signaled: false,
+                gone: !rows.iter().any(|row| row.pid == identity.pid),
+                used_sigkill: false,
+                detail: format!("refused SIGKILL after re-verification: {reason}"),
+            });
+        }
+    }
+    let kill_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        std::thread::sleep(Duration::from_millis(25));
+        let rows = list_processes()?;
+        if !rows.iter().any(|row| row.pid == identity.pid) {
+            return Ok(TerminationOutcome {
+                verified_before_signal: true,
+                already_gone: false,
+                signaled: true,
+                gone: true,
+                used_sigkill: true,
+                detail: "terminated with SIGKILL after grace".to_string(),
+            });
+        }
+        if Instant::now() >= kill_deadline {
+            return Ok(TerminationOutcome {
+                verified_before_signal: true,
+                already_gone: false,
+                signaled: true,
+                gone: false,
+                used_sigkill: true,
+                detail: "runner still alive after SIGKILL".to_string(),
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Process-global registry of owned runners (app-exit cleanup)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct OwnedRunEntry {
+    data_dir: PathBuf,
+    run_id: String,
+    #[allow(dead_code)]
+    owner_session: String,
+    identity: ProcessIdentity,
+    parent_pid: Option<u32>,
+}
+
+fn owned_registry() -> &'static Mutex<Vec<OwnedRunEntry>> {
+    static REGISTRY: OnceLock<Mutex<Vec<OwnedRunEntry>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn register_owned_run(
+    data_dir: &Path,
+    run_id: &str,
+    owner_session: &str,
+    identity: &ProcessIdentity,
+    parent_pid: Option<u32>,
+) {
+    let data_dir = absolute(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    if let Ok(mut registry) = owned_registry().lock() {
+        registry.retain(|entry| {
+            !(entry.data_dir == data_dir && entry.run_id == run_id)
+        });
+        registry.push(OwnedRunEntry {
+            data_dir,
+            run_id: run_id.to_string(),
+            owner_session: owner_session.to_string(),
+            identity: identity.clone(),
+            parent_pid,
+        });
+    }
+}
+
+fn unregister_owned_run(data_dir: &Path, run_id: &str) {
+    let data_dir = absolute(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    if let Ok(mut registry) = owned_registry().lock() {
+        registry.retain(|entry| !(entry.data_dir == data_dir && entry.run_id == run_id));
+    }
+}
+
+/// Number of runners currently registered for app-exit cleanup (test aid).
+#[must_use]
+pub fn registered_owned_run_count() -> usize {
+    owned_registry()
+        .lock()
+        .map(|registry| registry.len())
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShutdownReport {
+    pub terminated: Vec<String>,
+    pub already_gone: Vec<String>,
+    pub failed: Vec<String>,
+    pub residual_pids: Vec<u32>,
+    pub marked_interrupted: Vec<String>,
+}
+
+/// App-exit cleanup (`RunEvent::Exit`): terminate every runner this host
+/// process registered, verify it is gone, and mark its binding interrupted so
+/// the next launch never auto-resumes or replays it.
+pub fn shutdown_owned_runs(now_ms: u64, grace: Duration) -> ShutdownReport {
+    shutdown_owned_runs_filtered(now_ms, grace, None)
+}
+
+/// Same as [`shutdown_owned_runs`] scoped to one data root (tests).
+pub fn shutdown_owned_runs_for(data_dir: &Path, now_ms: u64, grace: Duration) -> ShutdownReport {
+    let data_dir = absolute(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    shutdown_owned_runs_filtered(now_ms, grace, Some(data_dir))
+}
+
+fn shutdown_owned_runs_filtered(
+    now_ms: u64,
+    grace: Duration,
+    only: Option<PathBuf>,
+) -> ShutdownReport {
+    let entries: Vec<OwnedRunEntry> = {
+        let Ok(mut registry) = owned_registry().lock() else {
+            return ShutdownReport::default();
+        };
+        let mut taken = Vec::new();
+        registry.retain(|entry| {
+            if only.as_ref().is_none_or(|target| entry.data_dir == *target) {
+                taken.push(entry.clone());
+                false
+            } else {
+                true
+            }
+        });
+        taken
+    };
+    let mut report = ShutdownReport::default();
+    for entry in entries {
+        match terminate_owned_runner(&entry.identity, entry.parent_pid, grace) {
+            Ok(outcome) if outcome.gone => {
+                if outcome.already_gone {
+                    report.already_gone.push(entry.run_id.clone());
+                } else {
+                    report.terminated.push(entry.run_id.clone());
+                }
+                if let Ok(Some(_)) = update_binding_if_exists(
+                    &entry.data_dir,
+                    &entry.run_id,
+                    now_ms,
+                    |binding| {
+                        if !binding.state.is_terminal() {
+                            binding.state = NativeRunState::Interrupted;
+                            binding.requires_user_action = true;
+                            binding.state_reason = Some(format!(
+                                "host-exit cleanup: {}; marked interrupted and never auto-resumed or replayed",
+                                outcome.detail
+                            ));
+                        }
+                    },
+                ) {
+                    report.marked_interrupted.push(entry.run_id.clone());
+                }
+            }
+            Ok(outcome) => {
+                report.failed.push(format!("{}: {}", entry.run_id, outcome.detail));
+                report.residual_pids.push(entry.identity.pid);
+            }
+            Err(error) => {
+                report.failed.push(format!("{}: {error}", entry.run_id));
+                report.residual_pids.push(entry.identity.pid);
+            }
+        }
+    }
+    report
+}
+
+fn update_binding_if_exists(
+    data_dir: &Path,
+    run_id: &str,
+    now_ms: u64,
+    mutate: impl FnOnce(&mut NativeRunBinding),
+) -> Result<Option<NativeRunBinding>, String> {
+    match load_binding(data_dir, run_id) {
+        Ok(mut binding) => {
+            mutate(&mut binding);
+            binding.updated_at_ms = now_ms;
+            save_binding(data_dir, &binding)?;
+            Ok(Some(binding))
+        }
+        Err(error) if error.contains("No such file") || error.contains("os error 2") => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host deadlines
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeadlineOutcome {
+    /// A foreground sync run exceeded the host deadline: the host must cancel
+    /// the owning turn (the binding is marked timed out, never retried).
+    SyncCancelTurn { run_id: String },
+    AsyncTerminated { run_id: String, partial_preserved: bool },
+    AsyncNoRunner { run_id: String, partial_preserved: bool },
+    Residual { run_id: String, pid: Option<u32>, detail: String },
+    Failed { run_id: String, error: String },
+}
+
+/// Enforce host hard deadlines for every running/pending binding. Timeout ends
+/// the run via verified runner termination and preserves partial artifacts; it
+/// never retries, switches mode or resumes.
+pub fn enforce_deadlines(
+    data_dir: &Path,
+    now_ms: u64,
+    grace: Duration,
+) -> Result<Vec<DeadlineOutcome>, String> {
+    let bindings = list_bindings(data_dir)?;
+    let mut outcomes = Vec::new();
+    for binding in bindings {
+        if binding.state.is_terminal() || now_ms < binding.host_deadline_at_ms {
+            continue;
+        }
+        if binding.mode == NativeRunMode::Sync {
+            update_binding(data_dir, &binding.run_id, now_ms, |binding| {
+                binding.state = NativeRunState::TimedOut;
+                binding.state_reason = Some(
+                    "host deadline exceeded (foreground sync run); cancel the owning turn; no retry or mode switch"
+                        .to_string(),
+                );
+            })?;
+            outcomes.push(DeadlineOutcome::SyncCancelTurn {
+                run_id: binding.run_id,
+            });
+            continue;
+        }
+        let partial_preserved = binding
+            .async_dir
+            .as_deref()
+            .map(|dir| Path::new(dir).exists())
+            .unwrap_or(false);
+        let mut current = binding.clone();
+        let rows = match list_processes() {
+            Ok(rows) => rows,
+            Err(error) => {
+                outcomes.push(DeadlineOutcome::Failed {
+                    run_id: current.run_id,
+                    error,
+                });
+                continue;
+            }
+        };
+        if current.runner.is_none() {
+            if let Err(error) = bind_runner_identity(data_dir, &mut current, &rows, now_ms) {
+                outcomes.push(DeadlineOutcome::Failed {
+                    run_id: current.run_id,
+                    error,
+                });
+                continue;
+            }
+        }
+        let Some(identity) = current.runner.clone() else {
+            update_binding(data_dir, &current.run_id, now_ms, |binding| {
+                binding.state = NativeRunState::TimedOut;
+                binding.state_reason = Some(
+                    "host deadline exceeded; no runner process was found; partial artifacts preserved; no retry"
+                        .to_string(),
+                );
+            })?;
+            outcomes.push(DeadlineOutcome::AsyncNoRunner {
+                run_id: current.run_id,
+                partial_preserved,
+            });
+            continue;
+        };
+        let parent_pid = current.parent.as_ref().map(|parent| parent.pid);
+        match terminate_owned_runner(&identity, parent_pid, grace) {
+            Ok(outcome) if outcome.gone => {
+                unregister_owned_run(data_dir, &current.run_id);
+                update_binding(data_dir, &current.run_id, now_ms, |binding| {
+                    binding.state = NativeRunState::TimedOut;
+                    binding.requires_user_action = false;
+                    binding.state_reason = Some(format!(
+                        "host deadline exceeded: {}; partial artifacts preserved; no retry or mode switch",
+                        outcome.detail
+                    ));
+                })?;
+                outcomes.push(DeadlineOutcome::AsyncTerminated {
+                    run_id: current.run_id,
+                    partial_preserved,
+                });
+            }
+            Ok(outcome) => {
+                update_binding(data_dir, &current.run_id, now_ms, |binding| {
+                    binding.state_reason = Some(format!(
+                        "host deadline exceeded but the owned runner did not exit: {}",
+                        outcome.detail
+                    ));
+                })?;
+                outcomes.push(DeadlineOutcome::Residual {
+                    run_id: current.run_id,
+                    pid: Some(identity.pid),
+                    detail: outcome.detail,
+                });
+            }
+            Err(error) => {
+                outcomes.push(DeadlineOutcome::Failed {
+                    run_id: current.run_id,
+                    error,
+                });
+            }
+        }
+    }
+    Ok(outcomes)
+}
+
+// ---------------------------------------------------------------------------
+// Restart reconciliation
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestartReport {
+    /// Bindings that were pending/running/unknown and are now interrupted.
+    pub interrupted: Vec<String>,
+    /// Bindings already terminal; untouched.
+    pub left_terminal: Vec<String>,
+    /// Binding files that could not be parsed; fail closed (never spawned).
+    pub malformed: Vec<String>,
+    /// Policy config was validated with `autoResume:false`.
+    pub config_auto_resume_false: bool,
+    /// Reconciliation never auto-continues anything.
+    pub auto_resume_blocked: bool,
+}
+
+/// Apply restart reconciliation after a previous host process exited: every
+/// non-terminal binding becomes `interrupted` with `requires_user_action`
+/// and explicitly no auto-resume/replay/spawn. Never starts anything.
+pub fn reconcile_after_restart(data_dir: &Path, now_ms: u64) -> Result<RestartReport, String> {
+    let dir = bindings_root(data_dir)?;
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RestartReport {
+                config_auto_resume_false: true,
+                auto_resume_blocked: true,
+                ..Default::default()
+            });
+        }
+        Err(error) => return Err(format!("read {}: {error}", dir.display())),
+    };
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("read {}: {error}", dir.display()))?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+            files.push(path);
+        }
+    }
+    if files.is_empty() {
+        return Ok(RestartReport {
+            config_auto_resume_false: true,
+            auto_resume_blocked: true,
+            ..Default::default()
+        });
+    }
+    let config = load_config(data_dir)?;
+    crate::native_subagents::assert_auto_resume_disabled(&config, false)?;
+    files.sort();
+    let mut report = RestartReport {
+        config_auto_resume_false: true,
+        auto_resume_blocked: true,
+        ..Default::default()
+    };
+    for path in files {
+        let Some(run_id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            report.malformed.push(path.display().to_string());
+            continue;
+        };
+        let binding = match load_binding(data_dir, run_id) {
+            Ok(binding) => binding,
+            Err(_) => {
+                report.malformed.push(run_id.to_string());
+                continue;
+            }
+        };
+        match binding.state {
+            NativeRunState::Pending | NativeRunState::Running | NativeRunState::Unknown => {
+                let updated = update_binding(data_dir, run_id, now_ms, |binding| {
+                    binding.state = NativeRunState::Interrupted;
+                    binding.requires_user_action = true;
+                    binding.state_reason = Some(
+                        "host-restart: run state from the previous host process is not trusted; marked interrupted and requires explicit user action (never auto-resumed, replayed or woken)"
+                            .to_string(),
+                    );
+                })?;
+                if updated.state == NativeRunState::Interrupted {
+                    report.interrupted.push(run_id.to_string());
+                }
+            }
+            _ => report.left_terminal.push(run_id.to_string()),
+        }
+    }
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Trusted-UI control (stop / interrupt / resume)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlAction {
+    Stop,
+    Interrupt,
+    Resume,
+}
+
+impl ControlAction {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Interrupt => "interrupt",
+            Self::Resume => "resume",
+        }
+    }
+
+    fn approval_action(self) -> ApprovalAction {
+        match self {
+            Self::Stop | Self::Interrupt => ApprovalAction::StopRun,
+            Self::Resume => ApprovalAction::ResumeRun,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeControlRequest {
+    /// Trusted-UI approval bound to the exact session/action/id.
+    pub approval: ApprovalRequest,
+    pub action: ControlAction,
+    pub run_id: String,
+    /// Resume must name a new run id (never reuses the old one).
+    pub new_run_id: Option<String>,
+    pub requested_agents: Option<Vec<String>>,
+    pub requested_timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeControlContext<'a> {
+    pub approval: ApprovalContext,
+    pub binding: &'a NativeRunBinding,
+    pub config: &'a Value,
+    pub active_async_for_session: usize,
+    pub spawns_for_session: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumePlan {
+    pub previous_run_id: String,
+    pub new_run_id: String,
+    pub owner_session: String,
+    pub agents: Vec<String>,
+    pub host_deadline_at_ms: u64,
+    pub deadline_source: String,
+    pub approval_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlDecision {
+    Stop { run_id: String, terminate: bool },
+    Interrupt { run_id: String, terminate: bool },
+    Resume(ResumePlan),
+}
+
+/// Evaluate a host-trusted control request. A model request, child result,
+/// file artifact or autoResume source is rejected by [`evaluate_approval`] with
+/// the same fail-closed rules as PI-SUBAGENT-03; the state, deadline and quota
+/// checks below never expand permissions.
+pub fn evaluate_control(
+    request: &NativeControlRequest,
+    context: &NativeControlContext<'_>,
+) -> Result<ControlDecision, String> {
+    let expected_action = request.action.approval_action();
+    if request.approval.action != expected_action {
+        return Err(format!(
+            "control '{}' requires approval action '{}', got '{}'",
+            request.action.as_str(),
+            expected_action.as_str(),
+            request.approval.action.as_str()
+        ));
+    }
+    if request.approval.source != ApprovalSource::UserUi {
+        return Err("only a trusted UI user action may control a native run; model, child result, file artifact and autoResume sources are rejected".to_string());
+    }
+    let context_session = context.approval.session_id.clone();
+    crate::native_subagents::evaluate_approval(&request.approval, &context.approval)?;
+    if request.approval.session_id != context.binding.owner_session {
+        return Err("cross-session control rejected: the run belongs to another session".to_string());
+    }
+    let _ = context_session;
+    if request.run_id != context.binding.run_id {
+        return Err(format!(
+            "control targets run {}, not the bound run {}",
+            request.run_id, context.binding.run_id
+        ));
+    }
+    match request.action {
+        ControlAction::Stop | ControlAction::Interrupt => {
+            if !matches!(
+                context.binding.state,
+                NativeRunState::Pending | NativeRunState::Running | NativeRunState::Unknown
+            ) {
+                return Err(format!(
+                    "run {} is already terminal ({}); {} is refused",
+                    context.binding.run_id,
+                    context.binding.state.as_str(),
+                    request.action.as_str()
+                ));
+            }
+            let terminate = context.binding.runner.is_some();
+            Ok(if request.action == ControlAction::Stop {
+                ControlDecision::Stop {
+                    run_id: context.binding.run_id.clone(),
+                    terminate,
+                }
+            } else {
+                ControlDecision::Interrupt {
+                    run_id: context.binding.run_id.clone(),
+                    terminate,
+                }
+            })
+        }
+        ControlAction::Resume => {
+            if !matches!(
+                context.binding.state,
+                NativeRunState::Interrupted
+                    | NativeRunState::Cancelled
+                    | NativeRunState::TimedOut
+                    | NativeRunState::Failed
+            ) {
+                return Err(format!(
+                    "run {} in state {} cannot be resumed; only interrupted, stopped, timed out or failed runs require an explicit new child",
+                    context.binding.run_id,
+                    context.binding.state.as_str()
+                ));
+            }
+            let new_run_id = request
+                .new_run_id
+                .as_deref()
+                .ok_or_else(|| "resume must create a new child run id (never reuses the previous one)".to_string())?;
+            validate_run_id(new_run_id)?;
+            if new_run_id == context.binding.run_id {
+                return Err("resume must create a new run id; reusing the old run id is rejected".to_string());
+            }
+            let agents = request
+                .requested_agents
+                .clone()
+                .unwrap_or_else(|| context.binding.agents.clone());
+            if agents.is_empty() {
+                return Err("resume requires at least one validated role".to_string());
+            }
+            for agent in &agents {
+                validate_native_role(agent)?;
+            }
+            validate_optional_thinking(&context.binding.requested.thinking)?;
+            let max_active = context
+                .config
+                .get("maxActiveAsyncRunsPerSession")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "native config maxActiveAsyncRunsPerSession is missing".to_string())?;
+            if context.active_async_for_session as u64 >= max_active {
+                return Err(format!(
+                    "resume rejected: session already has {} active async run(s), maxActiveAsyncRunsPerSession={max_active}",
+                    context.active_async_for_session
+                ));
+            }
+            let max_spawns = context
+                .config
+                .get("maxSubagentSpawnsPerSession")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "native config maxSubagentSpawnsPerSession is missing".to_string())?;
+            if context.spawns_for_session as u64 >= max_spawns {
+                return Err(format!(
+                    "resume rejected: session spawn quota exhausted ({} of {max_spawns})",
+                    context.spawns_for_session
+                ));
+            }
+            let config_timeout = context
+                .config
+                .get("timeoutMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(HOST_DEADLINE_MAX_MS);
+            let cap = config_timeout.min(HOST_DEADLINE_MAX_MS);
+            let (deadline, source) =
+                compute_deadline(context.approval.now_ms, request.requested_timeout_ms, cap)?;
+            if deadline <= context.approval.now_ms {
+                return Err("resume rejected: computed deadline is not in the future".to_string());
+            }
+            Ok(ControlDecision::Resume(ResumePlan {
+                previous_run_id: context.binding.run_id.clone(),
+                new_run_id: new_run_id.to_string(),
+                owner_session: context.binding.owner_session.clone(),
+                agents,
+                host_deadline_at_ms: deadline,
+                deadline_source: source,
+                approval_id: request.approval.id.clone(),
+            }))
+        }
+    }
+}
+
+/// Execute a host-approved stop/interrupt against the verified owned runner.
+/// Callers must have consumed the approval with [`evaluate_control`] and an
+/// `ApprovalLedger` first.
+pub fn execute_stop_or_interrupt(
+    data_dir: &Path,
+    binding: &mut NativeRunBinding,
+    action: ControlAction,
+    now_ms: u64,
+    grace: Duration,
+) -> Result<TerminationOutcome, String> {
+    if !matches!(action, ControlAction::Stop | ControlAction::Interrupt) {
+        return Err("execute_stop_or_interrupt accepts only stop or interrupt".to_string());
+    }
+    let mut current = binding.clone();
+    if current.runner.is_none() && current.mode == NativeRunMode::Async {
+        let rows = list_processes()?;
+        let _ = bind_runner_identity(data_dir, &mut current, &rows, now_ms)?;
+    }
+    let parent_pid = current.parent.as_ref().map(|parent| parent.pid);
+    let outcome = match current.runner.clone() {
+        Some(identity) => terminate_owned_runner(&identity, parent_pid, grace)?,
+        None => TerminationOutcome {
+            verified_before_signal: false,
+            already_gone: true,
+            signaled: false,
+            gone: true,
+            used_sigkill: false,
+            detail: "no detached runner bound; state updated only".to_string(),
+        },
+    };
+    if !outcome.gone {
+        return Err(format!(
+            "owned runner did not exit while {} was requested: {}",
+            action.as_str(),
+            outcome.detail
+        ));
+    }
+    unregister_owned_run(data_dir, &current.run_id);
+    let reason = match action {
+        ControlAction::Stop => "stopped by trusted UI user action; no retry",
+        ControlAction::Interrupt => {
+            "interrupted by trusted UI user action; requires an explicit new child to resume"
+        }
+        ControlAction::Resume => unreachable!(),
+    };
+    let updated = update_binding(data_dir, &current.run_id, now_ms, |binding| {
+        binding.state = match action {
+            ControlAction::Stop => NativeRunState::Cancelled,
+            ControlAction::Interrupt => NativeRunState::Interrupted,
+            ControlAction::Resume => NativeRunState::Interrupted,
+        };
+        binding.requires_user_action = true;
+        binding.state_reason = Some(reason.to_string());
+    })?;
+    *binding = updated;
+    Ok(outcome)
+}
+
+// ---------------------------------------------------------------------------
+// Guarded native enable path
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LifecycleGate {
+    pub policy_version: String,
+    pub pi_version: String,
+    pub pi_subagents_version: String,
+    pub host_deadline_max_ms: u64,
+    pub allowed_agents: Vec<String>,
+    pub allowed_tools: Vec<String>,
+    pub args: Vec<String>,
+}
+
+/// The guarded native lifecycle gate: native mode switch must be explicit,
+/// the bundled policy (PI-SUBAGENT-02/03) must validate, and the generated
+/// state must record the PI-SUBAGENT-04 host lifecycle gate. This is the only
+/// admission path for host-supervised native sync/async runs; the real chat
+/// path stays fail-closed until PI-SUBAGENT-05/06 wire adapter and UI.
+pub fn lifecycle_gate(bundle: &BundledPi, data_dir: &Path) -> Result<LifecycleGate, String> {
+    if read_mode(data_dir) != SubagentRuntimeMode::Native {
+        return Err(
+            "native lifecycle requires the explicit native runtime switch; the default switch is legacy"
+                .to_string(),
+        );
+    }
+    let preflight = preflight_native_policy(bundle, data_dir)?;
+    let state: NativePolicyState = prepare_native_state(data_dir)?;
+    if state.policy.get("lifecycleEnabled") != Some(&Value::Bool(true))
+        || state.policy.get("lifecycleVersion") != Some(&Value::from(1))
+    {
+        return Err("native policy does not record the PI-SUBAGENT-04 host lifecycle gate".to_string());
+    }
+    crate::native_subagents::assert_auto_resume_disabled(&state.config, false)?;
+    Ok(LifecycleGate {
+        policy_version: preflight.policy_version,
+        pi_version: native_subagents::EXPECTED_PI_VERSION.to_string(),
+        pi_subagents_version: native_subagents::EXPECTED_PI_SUBAGENTS_VERSION.to_string(),
+        host_deadline_max_ms: HOST_DEADLINE_MAX_MS,
+        allowed_agents: preflight.allowed_agents,
+        allowed_tools: preflight.allowed_tools,
+        args: preflight.args,
+    })
+}
+
+/// Sanitized public summary of a binding for logs/evidence (no content,
+/// model output or thinking text beyond requested ids).
+#[must_use]
+pub fn binding_summary(binding: &NativeRunBinding) -> Value {
+    json!({
+        "runId": binding.run_id,
+        "ownerSessionPresent": !binding.owner_session.is_empty(),
+        "mode": binding.mode.as_str(),
+        "operation": binding.operation.as_str(),
+        "agents": binding.agents,
+        "requestedModel": binding.requested.model,
+        "requestedThinking": binding.requested.thinking,
+        "timeoutMs": binding.requested.timeout_ms,
+        "createdAtMs": binding.created_at_ms,
+        "hostDeadlineAtMs": binding.host_deadline_at_ms,
+        "deadlineSource": binding.deadline_source,
+        "state": binding.state.as_str(),
+        "requiresUserAction": binding.requires_user_action,
+        "hasParent": binding.parent.is_some(),
+        "runnerPid": binding.runner.as_ref().map(|runner| runner.pid),
+        "runnerPgidPresent": binding.runner.is_some(),
+        "deliveryChannel": binding.delivery_channel.map(DeliveryChannel::as_str),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_subagents::write_mode;
+    use crate::worker::WorkerStatus;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join(".tmp")
+            .join("test")
+            .join("pi-subagent-04-unit")
+            .join(format!("{tag}-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create scratch");
+        root
+    }
+
+    fn native_data(tag: &str) -> (PathBuf, PathBuf) {
+        let root = scratch(tag);
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("data");
+        write_mode(&data, SubagentRuntimeMode::Native).expect("native switch");
+        prepare_native_state(&data).expect("prepare native state");
+        let temp_root = root.join("tmp");
+        std::fs::create_dir_all(&temp_root).expect("tmp");
+        (root, data)
+    }
+
+    fn test_run_id(n: u8) -> String {
+        format!("00000000-0000-4000-8000-{n:012}")
+    }
+
+    fn async_dir_for(data: &Path, run_id: &str) -> PathBuf {
+        let (roots, _) = native_subagents::roots(data).expect("roots");
+        PathBuf::from(roots.temp_dir)
+            .join("pi-subagents-uid-501")
+            .join("async-subagent-runs")
+            .join(run_id)
+    }
+
+    fn draft(data: &Path, run_id: &str, mode: NativeRunMode) -> NativeRunDraft {
+        let async_dir = if mode == NativeRunMode::Async {
+            let dir = async_dir_for(data, run_id);
+            std::fs::create_dir_all(&dir).expect("async dir");
+            Some(dir.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+        NativeRunDraft {
+            run_id: run_id.to_string(),
+            owner_session: "session-owner-1".to_string(),
+            mode,
+            operation: NativeRunOperation::Single,
+            agents: vec!["scout".to_string()],
+            requested_model: None,
+            requested_thinking: Some("low".to_string()),
+            requested_timeout_ms: Some(30_000),
+            cwd: "/tmp/fixture-workspace".to_string(),
+            label: Some("fixture-label".to_string()),
+            task_digest: Some(sha256_hex(b"fixture task brief")),
+            async_dir,
+            parent: None,
+            created_at_ms: 1_790_000_000_000,
+            host_deadline_cap_ms: None,
+        }
+    }
+
+    fn write_artifact(data: &Path, run_id: &str, name: &str, value: &Value) {
+        let dir = async_dir_for(data, run_id);
+        std::fs::create_dir_all(&dir).expect("async dir");
+        std::fs::write(dir.join(name), serde_json::to_string(value).unwrap()).expect("write artifact");
+    }
+
+    fn write_result_artifact(data: &Path, run_id: &str, value: &Value, replay: bool) {
+        let dir = async_dir_for(data, run_id);
+        let base = dir.parent().and_then(Path::parent).expect("base");
+        let results = if replay {
+            base.join("async-subagent-results")
+                .join("completion-replay")
+        } else {
+            base.join("async-subagent-results")
+        };
+        std::fs::create_dir_all(&results).expect("results dir");
+        std::fs::write(
+            results.join(format!("{run_id}.json")),
+            serde_json::to_string(value).unwrap(),
+        )
+        .expect("write result");
+    }
+
+    fn status_complete(run_id: &str) -> Value {
+        json!({
+            "runId": run_id,
+            "state": "complete",
+            "lifecycleArtifactVersion": 3,
+            "mode": "single",
+            "pid": 42001,
+            "turnCount": 1,
+            "startedAt": 1_790_000_000_000u64,
+            "endedAt": 1_790_000_003_106u64,
+            "steps": [{
+                "agent": "scout",
+                "exitCode": 0,
+                "model": "fixture/deterministic-1:low",
+                "thinking": "low",
+                "status": "completed"
+            }],
+            "processTerminal": { "version": 1, "runId": run_id, "state": "observed" }
+        })
+    }
+
+    fn result_file(run_id: &str) -> Value {
+        json!({
+            "id": run_id,
+            "state": "complete",
+            "success": true,
+            "mode": "single",
+            "summary": "fixture summary",
+            "results": [{
+                "agent": "scout",
+                "exitCode": 0,
+                "success": true,
+                "output": "FIXTURE_CHILD_OK",
+                "thinking": "low",
+                "model": "fixture/deterministic-1:low"
+            }]
+        })
+    }
+
+    fn replay_file(run_id: &str) -> Value {
+        json!({
+            "version": 1,
+            "runId": run_id,
+            "sessionId": "session-owner-1",
+            "completedAt": 1_790_000_003_106u64,
+            "expiresAt": 1_790_000_603_106u64,
+            "completion": {
+                "runId": run_id,
+                "state": "complete",
+                "success": true,
+                "results": [{
+                    "agent": "scout",
+                    "success": true,
+                    "output": "FIXTURE_CHILD_OK_REPLAY"
+                }]
+            }
+        })
+    }
+
+    #[test]
+    fn binding_requires_the_native_switch_valid_roles_and_a_bounded_deadline() {
+        // Default (legacy) switch refuses any binding.
+        let root = scratch("binding-legacy");
+        let legacy = root.join("data");
+        std::fs::create_dir_all(&legacy).expect("data");
+        let error = create_binding(&legacy, &draft(&legacy, &test_run_id(1), NativeRunMode::Sync))
+            .expect_err("legacy mode must refuse");
+        assert!(error.contains("legacy"), "{error}");
+
+        let (root, data) = native_data("binding");
+        let run_id = test_run_id(2);
+        let mut request = draft(&data, &run_id, NativeRunMode::Async);
+        let binding = create_binding(&data, &request).expect("binding");
+        assert_eq!(binding.schema, BINDING_SCHEMA);
+        assert_eq!(binding.state, NativeRunState::Pending);
+        assert_eq!(binding.mode, NativeRunMode::Async);
+        assert_eq!(binding.requested.thinking.as_deref(), Some("low"));
+        assert_eq!(binding.host_deadline_at_ms, 1_790_000_030_000);
+        assert_eq!(binding.deadline_source, "requested");
+        // Idempotent create with identical draft; differing draft is refused.
+        create_binding(&data, &request).expect("idempotent binding");
+        request.owner_session = "another-session".to_string();
+        let error = create_binding(&data, &request).expect_err("rebinding");
+        assert!(error.contains("refusing to overwrite") || error.contains("different"), "{error}");
+
+        // Role escalation is rejected before persistence.
+        let mut bad = draft(&data, &test_run_id(3), NativeRunMode::Sync);
+        bad.agents = vec!["oracle".to_string()];
+        let error = create_binding(&data, &bad).expect_err("out-of-policy role");
+        assert!(error.contains("oracle") || error.contains("not allowed"), "{error}");
+
+        // Async requires an isolated asyncDir belonging to the run inside temp.
+        let mut bad = draft(&data, &test_run_id(4), NativeRunMode::Async);
+        bad.async_dir = Some("/tmp/outside/async-subagent-runs/00000000-0000-4000-8000-000000000004".into());
+        let error = create_binding(&data, &bad).expect_err("outside asyncDir");
+        assert!(error.contains("escapes") || error.contains("temp"), "{error}");
+        let mut bad = draft(&data, &test_run_id(5), NativeRunMode::Sync);
+        bad.async_dir = Some(async_dir_for(&data, &test_run_id(5)).to_string_lossy().into_owned());
+        let error = create_binding(&data, &bad).expect_err("sync asyncDir");
+        assert!(error.contains("must not carry"), "{error}");
+
+        // Host hard deadline is capped even when upstream requested more or
+        // omitted the timeout (composite/workflow async has no upstream top-level
+        // deadline).
+        let mut capped = draft(&data, &test_run_id(6), NativeRunMode::Async);
+        capped.requested_timeout_ms = Some(90_000_000);
+        let binding = create_binding(&data, &capped).expect("capped");
+        assert_eq!(binding.deadline_source, "host-capped");
+        assert_eq!(binding.host_deadline_at_ms, capped.created_at_ms + HOST_DEADLINE_MAX_MS);
+        // Async composite/workflow runs are refused by the binding gate: upstream
+        // launches a non-detached workflow-script child with no unique per-run
+        // token and no unbounded composite deadline, so host ownership cannot be
+        // enforced safely until PI-SUBAGENT-07.
+        let mut async_composite = draft(&data, &test_run_id(7), NativeRunMode::Async);
+        async_composite.operation = NativeRunOperation::Parallel;
+        async_composite.agents = vec!["scout".into(), "reviewer".into()];
+        let error = create_binding(&data, &async_composite).expect_err("async composite blocked");
+        assert!(error.contains("async composite"), "{error}");
+        let mut async_chain = draft(&data, &test_run_id(9), NativeRunMode::Async);
+        async_chain.operation = NativeRunOperation::Chain;
+        async_chain.agents = vec!["scout".into(), "reviewer".into()];
+        assert!(create_binding(&data, &async_chain).is_err());
+        // Explicit sync composite is allowed and still capped by the host
+        // deadline when upstream omitted a timeout.
+        let mut defaulted = draft(&data, &test_run_id(7), NativeRunMode::Sync);
+        defaulted.requested_timeout_ms = None;
+        defaulted.operation = NativeRunOperation::Parallel;
+        defaulted.agents = vec!["scout".into(), "reviewer".into()];
+        let binding = create_binding(&data, &defaulted).expect("defaulted sync parallel");
+        assert_eq!(binding.deadline_source, "host-default");
+        assert_eq!(binding.host_deadline_at_ms, defaulted.created_at_ms + HOST_DEADLINE_MAX_MS);
+        let mut async_defaulted = draft(&data, &test_run_id(15), NativeRunMode::Async);
+        async_defaulted.requested_timeout_ms = None;
+        let binding = create_binding(&data, &async_defaulted).expect("async defaulted");
+        assert_eq!(binding.deadline_source, "host-default");
+        assert_eq!(binding.host_deadline_at_ms, async_defaulted.created_at_ms + HOST_DEADLINE_MAX_MS);
+        let mut zero = draft(&data, &test_run_id(8), NativeRunMode::Sync);
+        zero.host_deadline_cap_ms = Some(0);
+        assert!(create_binding(&data, &zero).is_err());
+
+        let listed = list_bindings(&data).expect("list");
+        assert!(listed.iter().any(|binding| binding.run_id == run_id));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn request_receipt_and_notify_parsers_match_real_0_91_shapes() {
+        let single = json!({
+            "agent": "scout",
+            "task": "FIXTURE_CHILD_TASK: reply with OK",
+            "async": true,
+            "label": "fixture-async",
+            "timeoutMs": 30000,
+            "model": "fixture/deterministic-1:low"
+        });
+        let hint = parse_subagent_tool_request(&single);
+        assert_eq!(hint.mode, Some(NativeRunMode::Async));
+        assert_eq!(hint.operation, Some(NativeRunOperation::Single));
+        assert_eq!(hint.agents, vec!["scout".to_string()]);
+        assert_eq!(hint.thinking.as_deref(), Some("low"));
+        assert_eq!(hint.model.as_deref(), Some("fixture/deterministic-1:low"));
+        assert_eq!(hint.timeout_ms, Some(30_000));
+        assert_eq!(hint.label.as_deref(), Some("fixture-async"));
+        assert!(hint.task_digest.as_deref().is_some_and(|digest| digest.len() == 64));
+
+        let omitted = json!({ "agent": "scout", "task": "x" });
+        assert_eq!(parse_subagent_tool_request(&omitted).mode, None);
+
+        let parallel = json!({
+            "async": false,
+            "tasks": [
+                { "agent": "scout", "task": "FIXTURE_CHILD_TASK: a" },
+                { "agent": "reviewer", "task": "FIXTURE_CHILD_TASK: b" }
+            ]
+        });
+        let hint = parse_subagent_tool_request(&parallel);
+        assert_eq!(hint.mode, Some(NativeRunMode::Sync));
+        assert_eq!(hint.operation, Some(NativeRunOperation::Parallel));
+        assert_eq!(hint.agents, vec!["scout".to_string(), "reviewer".to_string()]);
+
+        let chain = json!({
+            "async": false,
+            "options": { "chain": [
+                { "agent": "scout", "task": "FIXTURE_CHILD_TASK: step1" },
+                { "agent": "reviewer", "task": "FIXTURE_CHILD_TASK: step2" }
+            ]}
+        });
+        let hint = parse_subagent_tool_request(&chain);
+        assert_eq!(hint.operation, Some(NativeRunOperation::Chain));
+        assert_eq!(hint.agents.len(), 2);
+
+        // Foreground tool_execution_end receipt shape (fixtures/foreground-tool-details.json).
+        let foreground = json!({
+            "type": "tool_execution_end",
+            "toolName": "subagent",
+            "isError": false,
+            "result": { "details": {
+                "mode": "single",
+                "context": "fresh",
+                "runId": "00000000-0000-4000-8000-000000000001",
+                "timeoutMs": 90000,
+                "results": [{
+                    "agent": "scout",
+                    "exitCode": 0,
+                    "model": "fixture/deterministic-1:low",
+                    "thinking": "low",
+                    "success": true
+                }]
+            }}
+        });
+        let receipt = parse_subagent_tool_event(&foreground).expect("foreground receipt");
+        assert_eq!(receipt.kind, ToolEventKind::End);
+        assert_eq!(receipt.run_id.as_deref(), Some("00000000-0000-4000-8000-000000000001"));
+        assert_eq!(receipt.async_dir, None);
+        assert_eq!(receipt.operation, Some(NativeRunOperation::Single));
+        assert_eq!(receipt.agents, vec!["scout".to_string()]);
+        assert_eq!(receipt.exit_codes, vec![0]);
+        assert_eq!(receipt.results_success, Some(true));
+        assert!(!receipt.timed_out);
+
+        // Async receipt shape (fixtures/async-tool-receipt.json).
+        let async_receipt = json!({
+            "type": "tool_execution_end",
+            "toolName": "subagent",
+            "isError": false,
+            "result": { "details": {
+                "asyncDir": "/tmp/pi-subagents-uid-501/async-subagent-runs/00000000-0000-4000-8000-000000000001",
+                "asyncId": "00000000-0000-4000-8000-000000000001",
+                "runId": "00000000-0000-4000-8000-000000000001",
+                "context": "fresh",
+                "deadlineAt": 1_790_000_090_000u64,
+                "mode": "single",
+                "results": [],
+                "timeoutMs": 90000,
+                "toolCallId": "call_fixture_1"
+            }}
+        });
+        let receipt = parse_subagent_tool_event(&async_receipt).expect("async receipt");
+        assert_eq!(receipt.run_id.as_deref(), Some("00000000-0000-4000-8000-000000000001"));
+        assert_eq!(receipt.async_dir.as_deref(), Some("/tmp/pi-subagents-uid-501/async-subagent-runs/00000000-0000-4000-8000-000000000001"));
+        assert_eq!(receipt.deadline_at_ms, Some(1_790_000_090_000));
+        assert_eq!(receipt.timeout_ms, Some(90_000));
+        assert!(receipt.results_success.is_none());
+
+        // Timeout-shaped foreground receipt.
+        let timed_out = json!({
+            "type": "tool_execution_end",
+            "toolName": "subagent",
+            "isError": true,
+            "result": { "details": {
+                "mode": "single",
+                "runId": "00000000-0000-4000-8000-000000000002",
+                "results": [{ "agent": "scout", "exitCode": -1, "success": false, "status": "timed_out" }]
+            }}
+        });
+        let receipt = parse_subagent_tool_event(&timed_out).expect("timeout receipt");
+        assert!(receipt.timed_out);
+        assert_eq!(receipt.is_error, Some(true));
+        assert_eq!(receipt.results_success, Some(false));
+
+        // Non-subagent tool records and non-terminal events are ignored.
+        assert!(parse_subagent_tool_event(&json!({"type":"tool_execution_end","toolName":"bash"})).is_none());
+        assert!(parse_subagent_tool_event(&json!({"type":"tool_execution_start","toolName":"subagent"})).is_none());
+
+        // subagent-notify message (fixtures/subagent-notify-message.json).
+        let notify = json!({
+            "type": "message_end",
+            "message": {
+                "role": "custom",
+                "customType": "subagent-notify",
+                "content": "synthetic notification text",
+                "details": { "runs": [{
+                    "agent": "scout",
+                    "asyncDir": "/tmp/pi-subagents-uid-501/async-subagent-runs/00000000-0000-4000-8000-000000000001",
+                    "durationMs": 3106,
+                    "runId": "00000000-0000-4000-8000-000000000001",
+                    "status": "completed"
+                }]}
+            }
+        });
+        let hints = parse_subagent_notify_event(&notify);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].run_id, "00000000-0000-4000-8000-000000000001");
+        assert_eq!(hints[0].status.as_deref(), Some("completed"));
+        assert_eq!(hints[0].duration_ms, Some(3106));
+        assert!(parse_subagent_notify_event(&json!({"type":"message_end","message":{"role":"assistant","content":"x"}})).is_empty());
+        // Invalid run ids in notify hints are dropped.
+        let invalid = json!({
+            "type": "message_start",
+            "message": { "customType": "subagent-notify", "details": { "runs": [{ "runId": "../escape" }] } }
+        });
+        assert!(parse_subagent_notify_event(&invalid).is_empty());
+    }
+
+    #[test]
+    fn observation_uses_the_snapshot_as_authority_and_handles_partial_and_conflicting_files() {
+        let (root, data) = native_data("observe");
+        let run_id = test_run_id(10);
+        let binding = create_binding(&data, &draft(&data, &run_id, NativeRunMode::Async)).expect("binding");
+
+        // Nothing yet: unknown, not terminal.
+        let obs = observe_run(&data, &binding, 1).expect("observe");
+        assert_eq!(obs.authoritative_state, NativeRunState::Unknown);
+        assert_eq!(obs.authority_source, "none");
+
+        // Running snapshot + a stale/late result claiming completion: snapshot
+        // is authoritative and the conflict is recorded.
+        write_artifact(&data, &run_id, "status.json", &json!({
+            "runId": run_id, "state": "running", "lifecycleArtifactVersion": 3, "pid": 42001,
+            "steps": [{ "agent": "scout", "status": "pending" }]
+        }));
+        write_result_artifact(&data, &run_id, &result_file(&run_id), false);
+        let obs = observe_run(&data, &binding, 2).expect("observe");
+        assert_eq!(obs.authoritative_state, NativeRunState::Running);
+        assert_eq!(obs.authority_source, "status-snapshot");
+        assert!(obs.result_file_present);
+        assert!(
+            obs.conflicts.iter().any(|c| c.contains("result file reports completed")),
+            "{:?}",
+            obs.conflicts
+        );
+
+        // Partial status write (truncated JSON) never becomes a terminal state;
+        // a valid completion replay is not trusted over a read error? It may
+        // supply authority only when the snapshot is unavailable.
+        std::fs::write(async_dir_for(&data, &run_id).join("status.json"), b"{\"runId\":\"123\"").expect("partial");
+        let obs = observe_run(&data, &binding, 3).expect("observe");
+        assert!(obs.status_partial);
+        assert!(obs.conflicts.iter().any(|c| c.contains("partial write")));
+        assert_eq!(obs.authority_source, "result-file");
+        assert_eq!(obs.authoritative_state, NativeRunState::Completed);
+        assert_eq!(obs.deliverable_text.as_deref(), Some("FIXTURE_CHILD_OK"));
+
+        // Replay is authoritative only when the snapshot is missing/partial.
+        std::fs::remove_file(async_dir_for(&data, &run_id).join("status.json")).expect("remove");
+        write_result_artifact(&data, &run_id, &replay_file(&run_id), true);
+        let obs = observe_run(&data, &binding, 4).expect("observe");
+        assert_eq!(obs.authority_source, "completion-replay");
+        assert_eq!(obs.authoritative_state, NativeRunState::Completed);
+        assert!(obs.replay_present);
+
+        // Snapshot complete vs conflicting replay failure: snapshot wins.
+        write_artifact(&data, &run_id, "status.json", &status_complete(&run_id));
+        let mut bad_replay = replay_file(&run_id);
+        bad_replay["completion"]["state"] = json!("failed");
+        bad_replay["completion"]["success"] = json!(false);
+        write_result_artifact(&data, &run_id, &bad_replay, true);
+        let obs = observe_run(&data, &binding, 5).expect("observe");
+        assert_eq!(obs.authoritative_state, NativeRunState::Completed);
+        assert_eq!(obs.authority_source, "status-snapshot");
+        assert!(obs.conflicts.iter().any(|c| c.contains("completion-replay reports failed")), "{:?}", obs.conflicts);
+
+        // A status file belonging to another run is ignored.
+        let results_root = async_dir_for(&data, &run_id)
+            .parent()
+            .and_then(Path::parent)
+            .expect("base")
+            .join("async-subagent-results");
+        std::fs::remove_file(results_root.join(format!("{run_id}.json"))).ok();
+        std::fs::remove_file(results_root.join("completion-replay").join(format!("{run_id}.json"))).ok();
+        write_artifact(&data, &run_id, "status.json", &status_complete(&test_run_id(11)));
+        let obs = observe_run(&data, &binding, 6).expect("observe");
+        assert_eq!(obs.authoritative_state, NativeRunState::Unknown);
+        assert!(obs.conflicts.iter().any(|c| c.contains("belongs to run")), "{:?}", obs.conflicts);
+
+        // process-terminal is a hint only: nonzero exit next to a complete
+        // snapshot never flips state, only records a conflict.
+        write_artifact(&data, &run_id, "status.json", &status_complete(&run_id));
+        write_artifact(&data, &run_id, "process-terminal.json", &json!({
+            "version": 1, "runId": run_id, "state": "observed",
+            "instances": [{ "kind": "runner", "exitCode": 9, "signal": null }]
+        }));
+        let obs = observe_run(&data, &binding, 7).expect("observe");
+        assert_eq!(obs.authoritative_state, NativeRunState::Completed);
+        assert_eq!(obs.process_terminal_state.as_deref(), Some("observed"));
+        assert!(obs.conflicts.iter().any(|c| c.contains("process-terminal reports exit code 9")), "{:?}", obs.conflicts);
+
+        // events hints never decide state; a completion hint next to a running
+        // snapshot is a recorded conflict.
+        write_artifact(&data, &run_id, "status.json", &json!({
+            "runId": run_id, "state": "running", "lifecycleArtifactVersion": 3,
+            "steps": [{ "agent": "scout", "status": "pending" }]
+        }));
+        std::fs::write(
+            async_dir_for(&data, &run_id).join("events.jsonl"),
+            "{\"type\":\"subagent.run.started\"}\n{\"type\":\"subagent.run.completed\"}\n",
+        )
+        .expect("events");
+        let obs = observe_run(&data, &binding, 8).expect("observe");
+        assert_eq!(obs.authoritative_state, NativeRunState::Running);
+        assert!(obs.hints.iter().any(|h| h == "subagent.run.completed"));
+        assert!(obs.conflicts.iter().any(|c| c.contains("events hint")), "{:?}", obs.conflicts);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn observation_updates_are_monotonic_and_interrupted_never_upgrades() {
+        let (root, data) = native_data("observe-update");
+        let run_id = test_run_id(12);
+        create_binding(&data, &draft(&data, &run_id, NativeRunMode::Async)).expect("binding");
+        write_artifact(&data, &run_id, "status.json", &status_complete(&run_id));
+        let (binding, obs) = observe_and_update(&data, &run_id, 10).expect("observe update");
+        assert_eq!(binding.state, NativeRunState::Completed);
+        assert_eq!(obs.authoritative_state, NativeRunState::Completed);
+
+        // Running snapshot after a completed one never downgrades.
+        write_artifact(&data, &run_id, "status.json", &json!({
+            "runId": run_id, "state": "running", "steps": [{ "agent": "scout", "status": "pending" }]
+        }));
+        let (binding, _) = observe_and_update(&data, &run_id, 11).expect("observe update");
+        assert_eq!(binding.state, NativeRunState::Completed);
+
+        // A restarted host marks a running binding interrupted, and a late
+        // completion after that stays interrupted (no auto wake/replay).
+        let run2 = test_run_id(13);
+        create_binding(&data, &draft(&data, &run2, NativeRunMode::Async)).expect("binding");
+        write_artifact(&data, &run2, "status.json", &json!({
+            "runId": run2, "state": "running", "steps": [{ "agent": "scout", "status": "pending" }]
+        }));
+        let (binding, _) = observe_and_update(&data, &run2, 12).expect("running");
+        assert_eq!(binding.state, NativeRunState::Running);
+        update_binding(&data, &run2, 13, |binding| {
+            binding.state = NativeRunState::Interrupted;
+            binding.requires_user_action = true;
+        })
+        .expect("interrupt");
+        write_artifact(&data, &run2, "status.json", &status_complete(&run2));
+        let (binding, obs) = observe_and_update(&data, &run2, 14).expect("late complete");
+        assert_eq!(binding.state, NativeRunState::Interrupted);
+        assert!(binding.requires_user_action);
+        assert!(obs.conflicts.iter().any(|c| c.contains("late terminal observation")), "{:?}", obs.conflicts);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delivery_ledger_is_one_time_keyed_by_run_and_owner_even_under_races() {
+        let (root, data) = native_data("ledger");
+        let run_id = test_run_id(20);
+        let binding = create_binding(&data, &draft(&data, &run_id, NativeRunMode::Async)).expect("binding");
+        write_artifact(&data, &run_id, "status.json", &status_complete(&run_id));
+        let obs = observe_run(&data, &binding, 1).expect("observe");
+
+        // Parent alive: host defers and writes NO ledger entry (native notify owns it).
+        let decision = decide_delivery(&data, &binding, &obs, true, true, 2).expect("decide");
+        assert!(matches!(decision.action, DeliveryAction::DeferToParent { .. }));
+        assert!(read_delivery(&data, &run_id).expect("ledger").is_none());
+
+        // Parent gone, session closed: blocked, still no ledger entry.
+        let decision = decide_delivery(&data, &binding, &obs, false, false, 3).expect("decide");
+        assert!(matches!(decision.action, DeliveryAction::Blocked(_)));
+        assert!(read_delivery(&data, &run_id).expect("ledger").is_none());
+
+        // Parent gone, session open: host claims host_wake and persists before delivery.
+        let decision = decide_delivery(&data, &binding, &obs, false, true, 4).expect("decide");
+        let record = match decision.action {
+            DeliveryAction::HostWake(record) => record,
+            other => panic!("expected HostWake, got {other:?}"),
+        };
+        assert_eq!(record.run_id, run_id);
+        assert_eq!(record.owner_session, "session-owner-1");
+        assert_eq!(record.channel, DeliveryChannel::HostWake);
+        let persisted = read_delivery(&data, &run_id).expect("ledger").expect("persisted");
+        assert_eq!(persisted, record);
+        // Second decide is AlreadyDelivered; no second host wake.
+        let again = decide_delivery(&data, &decision.binding, &obs, false, true, 5).expect("decide");
+        assert!(matches!(again.action, DeliveryAction::AlreadyDelivered(Some(_))));
+        // A late native notify hint cannot double-deliver either.
+        let outcome = record_native_notify(&data, &run_id, 6).expect("notify");
+        assert!(matches!(outcome, NativeNotifyOutcome::AlreadyDelivered(Some(_))));
+
+        // Parent-native notify first: host watcher never double-wakes.
+        let run2 = test_run_id(21);
+        let binding2 = create_binding(&data, &draft(&data, &run2, NativeRunMode::Async)).expect("binding");
+        write_artifact(&data, &run2, "status.json", &status_complete(&run2));
+        let obs2 = observe_run(&data, &binding2, 1).expect("observe");
+        let outcome = record_native_notify(&data, &run2, 2).expect("notify");
+        let record = match outcome {
+            NativeNotifyOutcome::Claimed(record) => record,
+            other => panic!("expected native claim, got {other:?}"),
+        };
+        assert_eq!(record.channel, DeliveryChannel::ParentNativeNotify);
+        // Even if the host misreads the parent as gone, the ledger blocks a wake.
+        let decision = decide_delivery(&data, &binding2, &obs2, false, true, 3).expect("decide");
+        assert!(matches!(decision.action, DeliveryAction::AlreadyDelivered(Some(_))));
+        // Duplicate notify hints are idempotent.
+        assert!(matches!(
+            record_native_notify(&data, &run2, 4).expect("notify"),
+            NativeNotifyOutcome::AlreadyDelivered(Some(_))
+        ));
+        assert!(matches!(
+            record_native_notify(&data, &test_run_id(99), 5).expect("unknown"),
+            NativeNotifyOutcome::UnknownRun
+        ));
+
+        // Sync runs always defer to the parent inline result; no host wake.
+        let run3 = test_run_id(22);
+        let sync_binding = create_binding(&data, &draft(&data, &run3, NativeRunMode::Sync)).expect("sync");
+        let obs3 = observe_run(&data, &sync_binding, 1).expect("observe");
+        let decision = decide_delivery(&data, &sync_binding, &obs3, false, true, 2).expect("decide");
+        assert!(matches!(decision.action, DeliveryAction::DeferToParent { .. }));
+
+        // Interrupted bindings are never auto-delivered.
+        let run4 = test_run_id(23);
+        create_binding(&data, &draft(&data, &run4, NativeRunMode::Async)).expect("binding");
+        let interrupted = update_binding(&data, &run4, 2, |binding| {
+            binding.state = NativeRunState::Interrupted;
+            binding.requires_user_action = true;
+        })
+        .expect("interrupt");
+        let obs4 = observe_run(&data, &interrupted, 3).expect("observe");
+        let decision = decide_delivery(&data, &interrupted, &obs4, false, true, 4).expect("decide");
+        assert!(matches!(decision.action, DeliveryAction::Blocked(_)));
+
+        // Concurrent claims on one run: exactly one wins.
+        let run5 = test_run_id(24);
+        let binding5 = Arc::new(
+            create_binding(&data, &draft(&data, &run5, NativeRunMode::Async)).expect("binding"),
+        );
+        let mut handles = Vec::new();
+        for index in 0..8u64 {
+            let data = data.clone();
+            let binding = Arc::clone(&binding5);
+            handles.push(std::thread::spawn(move || {
+                let channel = if index % 2 == 0 {
+                    DeliveryChannel::HostWake
+                } else {
+                    DeliveryChannel::ParentNativeNotify
+                };
+                claim_delivery(&data, &binding, channel, NativeRunState::Completed, 10 + index)
+                    .expect("claim")
+            }));
+        }
+        let mut claimed = 0;
+        for handle in handles {
+            if matches!(handle.join().expect("thread"), DeliveryClaim::Claimed(_)) {
+                claimed += 1;
+            }
+        }
+        assert_eq!(claimed, 1, "exactly one delivery claim may win");
+
+        // A corrupt ledger fails closed and never redelivers.
+        std::fs::write(
+            lifecycle_root(&data).expect("root").join("deliveries").join(format!("{}.json", test_run_id(25))),
+            b"{broken",
+        )
+        .expect("corrupt ledger");
+        let run6 = test_run_id(25);
+        create_binding(&data, &draft(&data, &run6, NativeRunMode::Async)).expect("binding");
+        write_artifact(&data, &run6, "status.json", &status_complete(&run6));
+        let decision = decide_delivery(
+            &data,
+            &load_binding(&data, &run6).expect("binding"),
+            &observe_run(&data, &load_binding(&data, &run6).expect("binding"), 1).expect("observe"),
+            false,
+            true,
+            2,
+        )
+        .expect("decide");
+        assert!(matches!(decision.action, DeliveryAction::AlreadyDelivered(None)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wake_report_is_a_non_user_turn_through_the_session_service() {
+        use crate::adapter::{AdapterEvent, RunOutcome, SessionAdapter};
+        use crate::model::{EventKind, OpenedSession, SessionCapabilities, SessionContext, SessionSpec};
+        use crate::service::SessionService;
+        use crate::{Registry, Store};
+
+        struct Echo {
+            id: String,
+        }
+        impl SessionAdapter for Echo {
+            fn id(&self) -> &str {
+                &self.id
+            }
+            fn capabilities(&self) -> SessionCapabilities {
+                SessionCapabilities::full()
+            }
+            fn open(&self, _context: &SessionContext, spec: &SessionSpec) -> crate::Result<OpenedSession> {
+                Ok(OpenedSession {
+                    runtime_id: spec.runtime_id.clone(),
+                    native_id: "native-probe".into(),
+                    model: spec.model.clone(),
+                    cwd: spec.cwd.clone(),
+                    ..Default::default()
+                })
+            }
+            fn send(
+                &self,
+                _context: &SessionContext,
+                _opened: &OpenedSession,
+                prompt: &str,
+                _cancel: &crate::adapter::Cancel,
+                sink: &mut dyn FnMut(AdapterEvent),
+            ) -> crate::Result<RunOutcome> {
+                sink(AdapterEvent::text_delta("echo:"));
+                sink(AdapterEvent::new(EventKind::Usage, serde_json::json!({"totalTokens": 3})));
+                Ok(RunOutcome::completed(&format!("echo:{prompt}"), None))
+            }
+        }
+
+        let (root, data) = native_data("wake");
+        let run_id = test_run_id(30);
+        create_binding(&data, &draft(&data, &run_id, NativeRunMode::Async)).expect("binding");
+        write_artifact(&data, &run_id, "status.json", &status_complete(&run_id));
+        let (binding, obs) = observe_and_update(&data, &run_id, 5).expect("observe");
+        let decision = decide_delivery(&data, &binding, &obs, false, true, 6).expect("decide");
+        assert!(matches!(decision.action, DeliveryAction::HostWake(_)));
+        let report = build_wake_report(&binding, &obs)
+            .expect("report")
+            .expect("deliverable terminal");
+        assert_eq!(report.id, run_id);
+        assert_eq!(report.status, WorkerStatus::Completed);
+        assert!(report.text.contains("completed"), "{}", report.text);
+
+        let mut registry = Registry::new();
+        registry.register(Arc::new(Echo { id: "pi".into() })).expect("register");
+        let mut service = SessionService::new(
+            Store::open_in_memory().expect("store"),
+            registry,
+            SessionContext {
+                state_dir: root.join("svc"),
+                run_timeout: Some(Duration::from_secs(5)),
+            },
+        );
+        let session = service
+            .open(&SessionSpec {
+                runtime_id: "pi".into(),
+                model: "auto/fixture".into(),
+                cwd: "/tmp/fixture-workspace".into(),
+                ..Default::default()
+            })
+            .expect("open");
+        // The ledger is persisted before the wake; the wake path is the existing
+        // non-user wake (`SessionService::send_wake`), never a user bubble.
+        service.send_wake(&session.id, report).expect("wake");
+        let messages = service.store().messages(&session.id).expect("messages");
+        let wake = messages
+            .iter()
+            .find(|message| message.role == crate::model::Role::User)
+            .expect("wake turn");
+        let meta = wake.meta.as_ref().expect("meta");
+        assert_eq!(meta["wake"]["id"], run_id);
+        assert_eq!(meta["wake"]["status"], "completed");
+        assert!(wake.text.contains("不是用户的新指令") || wake.text.contains("native"), "{}", wake.text);
+        // The one-time ledger refuses a second delivery for the same run.
+        let second = decide_delivery(
+            &data,
+            &load_binding(&data, &run_id).expect("binding"),
+            &obs,
+            false,
+            true,
+            7,
+        )
+        .expect("decide");
+        assert!(matches!(second.action, DeliveryAction::AlreadyDelivered(_)));
+        let wake_turns = messages
+            .iter()
+            .filter(|message| message.role == crate::model::Role::User)
+            .count();
+        assert_eq!(wake_turns, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn process_table_parsing_and_runner_identity_checks_reject_unowned_pids() {
+        let table = "\
+  101     1     101 Sat Dec 26 00:00:05 2026 /usr/bin/something --flag value
+42001 41999 42001 Sat Dec 26 00:00:05 2026 /isolated/node /isolated/pi-coding-agent/dist/bundle/cli.js --mode rpc
+42002 42001 42002 Sat Dec 26 00:00:06 2026 /isolated/node --import file:///isolated/runner-preload.mjs /isolated/pi-subagents/src/runs/background/subagent-runner-bootstrap.js /isolated/tmp/pi-subagents-uid-501/async-cfg-00000000-0000-4000-8000-000000000040.json
+";
+        let rows = parse_ps_table(table).expect("parse ps");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].pid, 42001);
+        assert_eq!(rows[1].start_time, "Sat Dec 26 00:00:05 2026");
+        assert!(rows[2].command.contains("subagent-runner-bootstrap.js"));
+
+        let run_id = test_run_id(40);
+        let runner = find_runner_row(&rows, &run_id).expect("runner row");
+        assert_eq!(runner.pid, 42002);
+        assert_eq!(runner.pgid, 42002);
+
+        let parent = capture_parent_identity(42001, &rows).expect("parent identity");
+        assert!(parent.command_token.contains("pi-coding-agent"), "{:?}", parent.command_token);
+        assert!(process_is_alive(&parent, &rows));
+        // Wrong start time means a reused PID: not alive.
+        let mut stale_parent = parent.clone();
+        stale_parent.start_time = "Thu Jan  1 00:00:00 1970".into();
+        assert!(!process_is_alive(&stale_parent, &rows));
+
+        let identity = ProcessIdentity {
+            pid: 42002,
+            parent_pid: None,
+            start_time: runner.start_time.clone(),
+            command_token: runner_command_token(&run_id),
+        };
+        verify_owned_runner(&identity, &rows, Some(42001)).expect("valid runner");
+        // Never signal the parent.
+        let parent_as_runner = ProcessIdentity { pid: 42001, ..identity.clone() };
+        assert!(verify_owned_runner(&parent_as_runner, &rows, Some(42001)).is_err());
+        // PID reuse / wrong start time is refused.
+        let reused = ProcessIdentity {
+            start_time: "Thu Jan  1 00:00:00 1970".into(),
+            ..identity.clone()
+        };
+        assert!(verify_owned_runner(&reused, &rows, Some(42001)).is_err());
+        // Foreign process with the pid but not the runner command is refused.
+        let foreign = ProcessIdentity {
+            pid: 101,
+            start_time: rows[0].start_time.clone(),
+            command_token: runner_command_token(&run_id),
+            parent_pid: None,
+        };
+        assert!(verify_owned_runner(&foreign, &rows, Some(42001)).is_err());
+        // A weak command token is rejected by the shared ownership validator.
+        let weak = ProcessIdentity { command_token: "short".into(), ..identity.clone() };
+        assert!(verify_owned_runner(&weak, &rows, Some(42001)).is_err());
+        // Missing processes are reported as already gone by validation.
+        let gone = ProcessIdentity { pid: 55555, ..identity };
+        assert_eq!(verify_owned_runner(&gone, &rows, Some(42001)).unwrap_err(), "runner-not-found");
+    }
+
+    #[test]
+    fn deadlines_mark_sync_for_turn_cancel_and_async_without_runner_as_timed_out() {
+        let (root, data) = native_data("deadline");
+        let _unused = &root;
+        let sync_run = test_run_id(50);
+        let mut sync_draft = draft(&data, &sync_run, NativeRunMode::Sync);
+        sync_draft.requested_timeout_ms = Some(1_000);
+        create_binding(&data, &sync_draft).expect("sync binding");
+        let async_run = test_run_id(51);
+        let mut async_draft = draft(&data, &async_run, NativeRunMode::Async);
+        async_draft.requested_timeout_ms = Some(1_000);
+        create_binding(&data, &async_draft).expect("async binding");
+        let live_run = test_run_id(52);
+        let mut live_draft = draft(&data, &live_run, NativeRunMode::Async);
+        live_draft.requested_timeout_ms = Some(60_000);
+        create_binding(&data, &live_draft).expect("live binding");
+
+        let outcomes = enforce_deadlines(&data, 1_790_000_010_000, Duration::from_millis(50))
+            .expect("enforce");
+        assert!(outcomes.iter().any(|outcome| matches!(outcome, DeadlineOutcome::SyncCancelTurn { run_id } if run_id == &sync_run)), "{outcomes:?}");
+        assert!(outcomes.iter().any(|outcome| matches!(outcome, DeadlineOutcome::AsyncNoRunner { run_id, .. } if run_id == &async_run)), "{outcomes:?}");
+        assert!(!outcomes.iter().any(|outcome| matches!(outcome, DeadlineOutcome::AsyncTerminated { run_id, .. } | DeadlineOutcome::SyncCancelTurn { run_id } | DeadlineOutcome::AsyncNoRunner { run_id, .. } if run_id == &live_run)), "{outcomes:?}");
+        let sync_binding = load_binding(&data, &sync_run).expect("sync");
+        assert_eq!(sync_binding.state, NativeRunState::TimedOut);
+        assert!(sync_binding.state_reason.as_deref().unwrap_or("").contains("deadline"));
+        let async_binding = load_binding(&data, &async_run).expect("async");
+        assert_eq!(async_binding.state, NativeRunState::TimedOut);
+        assert!(async_binding.requires_user_action == false);
+        // No retry and no mode switch: only the state changed.
+        let live_binding = load_binding(&data, &live_run).expect("live");
+        assert_eq!(live_binding.state, NativeRunState::Pending);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restart_reconcile_marks_running_interrupted_and_never_auto_resumes() {
+        let (root, data) = native_data("restart");
+        let running_run = test_run_id(60);
+        let ready_draft = draft(&data, &running_run, NativeRunMode::Async);
+        create_binding(&data, &ready_draft).expect("binding");
+        let done_run = test_run_id(61);
+        create_binding(&data, &draft(&data, &done_run, NativeRunMode::Async)).expect("binding");
+        let done = update_binding(&data, &done_run, 2, |binding| {
+            binding.state = NativeRunState::Completed;
+        })
+        .expect("complete");
+        assert_eq!(done.state, NativeRunState::Completed);
+
+        let report = reconcile_after_restart(&data, 1_790_000_100_000).expect("reconcile");
+        assert!(report.config_auto_resume_false);
+        assert!(report.auto_resume_blocked);
+        assert_eq!(report.interrupted, vec![running_run.clone()]);
+        assert_eq!(report.left_terminal, vec![done_run.clone()]);
+        let binding = load_binding(&data, &running_run).expect("binding");
+        assert_eq!(binding.state, NativeRunState::Interrupted);
+        assert!(binding.requires_user_action);
+        assert!(binding.state_reason.as_deref().unwrap_or("").contains("host-restart"));
+        assert!(binding.delivery_channel.is_none());
+        assert!(read_delivery(&data, &running_run).expect("ledger").is_none());
+        // Re-running reconciliation is idempotent (now terminal -> untouched).
+        let report = reconcile_after_restart(&data, 1_790_000_100_100).expect("reconcile");
+        assert!(report.interrupted.is_empty());
+        assert!(report.left_terminal.contains(&running_run));
+
+        // Tampered autoResume fails closed when bindings exist.
+        let config_path = lifecycle_root(&data)
+            .expect("root")
+            .parent()
+            .expect("parent")
+            .join("config.json");
+        std::fs::write(&config_path, "{\"autoResume\":true}\n").expect("tamper");
+        let error = reconcile_after_restart(&data, 1_790_000_100_200).expect_err("tampered config");
+        assert!(error.contains("autoResume") || error.contains("missing required"), "{error}");
+
+        // A fresh data root with no bindings reconciles as a no-op.
+        let root2 = scratch("restart-empty");
+        let data2 = root2.join("data");
+        std::fs::create_dir_all(&data2).expect("data");
+        let report = reconcile_after_restart(&data2, 5).expect("no bindings");
+        assert!(report.interrupted.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn control_requires_trusted_user_and_revalidates_state_deadline_and_quota() {
+        let (root, data) = native_data("control");
+        let config = load_config(&data).expect("config");
+        let run_id = test_run_id(70);
+        create_binding(&data, &draft(&data, &run_id, NativeRunMode::Async)).expect("binding");
+        let running = update_binding(&data, &run_id, 100, |binding| {
+            binding.state = NativeRunState::Running;
+            binding.runner = Some(ProcessIdentity {
+                pid: 42_002,
+                parent_pid: None,
+                start_time: "Sat Dec 26 00:00:06 2026".into(),
+                command_token: runner_command_token(&run_id),
+            });
+        })
+        .expect("running");
+        fn approval_ctx(now_ms: u64) -> ApprovalContext {
+            ApprovalContext {
+                session_id: "session-owner-1".into(),
+                now_ms,
+                has_trusted_ui: true,
+            }
+        }
+        fn context<'a>(
+            binding: &'a NativeRunBinding,
+            config: &'a Value,
+            now_ms: u64,
+            active: usize,
+            spawns: usize,
+        ) -> NativeControlContext<'a> {
+            NativeControlContext {
+                approval: approval_ctx(now_ms),
+                binding,
+                config,
+                active_async_for_session: active,
+                spawns_for_session: spawns,
+            }
+        }
+        let request = |action: ControlAction, approval_action: ApprovalAction, source: ApprovalSource, id: &str, run: &str| {
+            NativeControlRequest {
+                approval: ApprovalRequest {
+                    id: id.to_string(),
+                    session_id: "session-owner-1".into(),
+                    action: approval_action,
+                    target: run.to_string(),
+                    issued_at_ms: 9_000,
+                    expires_at_ms: 9_000 + 60_000,
+                    source,
+                },
+                action,
+                run_id: run.to_string(),
+                new_run_id: None,
+                requested_agents: None,
+                requested_timeout_ms: None,
+            }
+        };
+        // Trusted UI stop arrives while the run is live.
+        let stop = request(ControlAction::Stop, ApprovalAction::StopRun, ApprovalSource::UserUi, "ui-stop-1", &run_id);
+        let decision = evaluate_control(&stop, &context(&running, &config, 10_000, 0, 1)).expect("stop allowed");
+        assert_eq!(decision, ControlDecision::Stop { run_id: run_id.clone(), terminate: true });
+        // Model/child-result/file/autoResume cannot authorize even a stop.
+        for source in [
+            ApprovalSource::Model,
+            ApprovalSource::ChildResult,
+            ApprovalSource::FileArtifact,
+            ApprovalSource::AutoResume,
+        ] {
+            let forged = request(ControlAction::Stop, ApprovalAction::StopRun, source, "ui-stop-2", &run_id);
+            let error = evaluate_control(&forged, &context(&running, &config, 10_000, 0, 1))
+                .expect_err("non-user control rejected");
+            assert!(error.contains("trusted UI") || error.contains("user authorization"), "{error}");
+        }
+        // Headless UI fails closed for every control action.
+        let mut headless = context(&running, &config, 10_000, 0, 1);
+        headless.approval.has_trusted_ui = false;
+        assert!(evaluate_control(&stop, &headless).is_err());
+        // Cross-session approval is rejected.
+        let mut cross = request(ControlAction::Stop, ApprovalAction::StopRun, ApprovalSource::UserUi, "ui-stop-3", &run_id);
+        cross.approval.session_id = "other-session".into();
+        assert!(evaluate_control(&cross, &context(&running, &config, 10_000, 0, 1)).is_err());
+        // Expired approval is rejected.
+        assert!(evaluate_control(&stop, &context(&running, &config, 9_000 + 60_001, 0, 1)).is_err());
+        // Wrong approval action for the control action is rejected.
+        let mismatched = request(ControlAction::Resume, ApprovalAction::StopRun, ApprovalSource::UserUi, "ui-4", &run_id);
+        assert!(evaluate_control(&mismatched, &context(&running, &config, 10_000, 0, 1)).is_err());
+        // Stop on a terminal run is refused.
+        let completed = update_binding(&data, &run_id, 101, |binding| binding.state = NativeRunState::Completed)
+            .expect("complete");
+        assert!(evaluate_control(&stop, &context(&completed, &config, 10_000, 0, 1)).is_err());
+        // One-shot approval replay is refused by the existing ledger.
+        let mut ledger = crate::native_subagents::ApprovalLedger::default();
+        ledger.consume(&stop.approval, &approval_ctx(10_000)).expect("consume");
+        assert!(ledger.consume(&stop.approval, &approval_ctx(10_001)).is_err());
+
+        // Resume on an interrupted binding requires a NEW run id, valid roles,
+        // quota and an explicit trusted approval.
+        let interrupted = update_binding(&data, &run_id, 102, |binding| {
+            binding.state = NativeRunState::Interrupted;
+            binding.requires_user_action = true;
+        })
+        .expect("interrupt");
+        let mut resume = request(ControlAction::Resume, ApprovalAction::ResumeRun, ApprovalSource::UserUi, "ui-resume-1", &run_id);
+        resume.new_run_id = None;
+        let error = evaluate_control(&resume, &context(&interrupted, &config, 10_000, 0, 1)).expect_err("missing new run id");
+        assert!(error.contains("new child run id"), "{error}");
+        resume.new_run_id = Some(run_id.clone());
+        let error = evaluate_control(&resume, &context(&interrupted, &config, 10_000, 0, 1)).expect_err("reusing old id");
+        assert!(error.contains("reusing the old run id"), "{error}");
+        resume.new_run_id = Some(test_run_id(71));
+        let plan = evaluate_control(&resume, &context(&interrupted, &config, 10_000, 0, 1)).expect("valid resume plan");
+        match plan {
+            ControlDecision::Resume(plan) => {
+                assert_eq!(plan.previous_run_id, run_id);
+                assert_eq!(plan.new_run_id, test_run_id(71));
+                assert!(plan.host_deadline_at_ms > 10_000);
+                assert!(plan.host_deadline_at_ms <= 10_000 + HOST_DEADLINE_MAX_MS);
+                assert_eq!(plan.approval_id, "ui-resume-1");
+            }
+            other => panic!("expected resume plan, got {other:?}"),
+        }
+        // Resume with an out-of-policy role fails closed.
+        let mut escalated = resume.clone();
+        escalated.requested_agents = Some(vec!["oracle".into()]);
+        assert!(evaluate_control(&escalated, &context(&interrupted, &config, 10_000, 0, 1)).is_err());
+        // Resume rejected when quota is full or async concurrency ceiling reached.
+        let error = evaluate_control(&resume, &context(&interrupted, &config, 10_000, 2, 1)).expect_err("active quota");
+        assert!(error.contains("maxActiveAsyncRunsPerSession"), "{error}");
+        let error = evaluate_control(&resume, &context(&interrupted, &config, 10_000, 0, 32)).expect_err("spawn quota");
+        assert!(error.contains("spawn quota"), "{error}");
+        // Resume by model/child result/autoResume is never accepted.
+        for source in [
+            ApprovalSource::Model,
+            ApprovalSource::ChildResult,
+            ApprovalSource::FileArtifact,
+            ApprovalSource::AutoResume,
+        ] {
+            let forged = request(ControlAction::Resume, ApprovalAction::ResumeRun, source, "ui-resume-forged", &run_id);
+            assert!(evaluate_control(&forged, &context(&interrupted, &config, 10_000, 0, 1)).is_err());
+        }
+        // Running or completed runs cannot be resumed in this task.
+        let still_running = update_binding(&data, &run_id, 103, |binding| binding.state = NativeRunState::Running).expect("running");
+        let error = evaluate_control(&resume, &context(&still_running, &config, 10_000, 0, 1)).expect_err("running resume");
+        assert!(error.contains("cannot be resumed"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lifecycle_gate_requires_explicit_native_mode_and_validated_policy() {
+        let root = scratch("gate");
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("data");
+        // Fake bundle shaped like BundledPi::from_dir expects.
+        let bundle_root = root.join("bundle");
+        let package_dir = bundle_root.join("pi/node_modules/@earendil-works/pi-coding-agent");
+        let subagents = bundle_root.join("pi/node_modules/pi-subagents");
+        let entry = subagents.join("bundle/index.js");
+        let capability = subagents.join("bundle/capability-ceiling.js");
+        let license = subagents.join("LICENSE");
+        std::fs::create_dir_all(entry.parent().expect("entry parent")).expect("mkdir");
+        std::fs::write(&entry, "// extension\n").expect("entry");
+        std::fs::write(&capability, "// capability ceiling\n").expect("capability");
+        std::fs::write(&license, "MIT\n").expect("license");
+        std::fs::create_dir_all(bundle_root.join("node/bin")).expect("node dir");
+        std::fs::write(bundle_root.join("node/bin/node"), b"#!/bin/sh\n").expect("node");
+        let bundle = BundledPi {
+            root: bundle_root.clone(),
+            node: bundle_root.join("node/bin/node"),
+            cli: package_dir.join("dist/bundle/cli.js"),
+            pi_ai: package_dir.join("node_modules/@earendil-works/pi-ai/dist/providers/all.js"),
+            subagent_source: package_dir.join("examples/extensions/subagent"),
+            package_dir,
+            subagents,
+            subagents_entry: entry,
+            subagents_license_file: license,
+            pi_license: "MIT".to_string(),
+            pi_version: "1.11.0".to_string(),
+            subagents_version: "0.91.0".to_string(),
+            subagents_license: "MIT".to_string(),
+            agent_dir: data.clone(),
+            skill_root: data.join("skill"),
+            node_version: "24.16.0".to_string(),
+            target: "mac-arm64".to_string(),
+        };
+        // Legacy (default) gate refuses before doing anything.
+        let error = lifecycle_gate(&bundle, &data).expect_err("legacy refused");
+        assert!(error.contains("legacy"), "{error}");
+        write_mode(&data, SubagentRuntimeMode::Native).expect("switch");
+        let gate = lifecycle_gate(&bundle, &data).expect("gate");
+        assert_eq!(gate.policy_version, native_subagents::POLICY_VERSION);
+        assert_eq!(gate.pi_version, "1.11.0");
+        assert_eq!(gate.pi_subagents_version, "0.91.0");
+        assert_eq!(gate.host_deadline_max_ms, HOST_DEADLINE_MAX_MS);
+        assert!(gate.allowed_agents.contains(&"scout".to_string()));
+        assert!(gate.allowed_tools.contains(&"read".to_string()));
+        assert!(gate.args.iter().any(|arg| arg == "--no-extensions"));
+        assert!(gate.args.iter().any(|arg| arg == "--no-approve"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

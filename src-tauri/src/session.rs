@@ -226,10 +226,18 @@ impl SessionState {
             .unwrap_or_else(|| PathBuf::from("."));
         let subagent_mode = anvil_session::native_subagents::read_mode(&data_dir);
         let registry = if subagent_mode == anvil_session::native_subagents::SubagentRuntimeMode::Native {
-            // Native execution is gated behind PI-SUBAGENT-03 (permission
-            // hardening) and PI-SUBAGENT-04 (host lifecycle), neither of which
-            // has passed. Fail closed instead of loading legacy tools or
-            // starting a half-wired native path; history/read paths still work.
+            // PI-SUBAGENT-04 restart reconciliation: a binding left pending,
+            // running or unknown by the previous host process is marked
+            // interrupted and requires explicit user action; nothing is ever
+            // auto-resumed, replayed or spawned here.
+            if let Err(error) = anvil_session::native_lifecycle::reconcile_after_restart(
+                &data_dir,
+                anvil_session::native_lifecycle::now_unix_ms(),
+            ) {
+                eprintln!("anvil: session: native lifecycle restart reconciliation failed closed: {error}");
+            }
+            // Real chat turns still fail closed until PI-SUBAGENT-05 (adapter
+            // event/model normalization) and PI-SUBAGENT-06 (UI) pass.
             let reason = anvil_session::native_subagents::execution_block_reason(&data_dir);
             anvil_session::default_registry_with_pi(std::sync::Arc::new(
                 anvil_session::adapters::pi::PiAdapter::unavailable(reason),
@@ -684,6 +692,29 @@ impl SessionState {
             }
         }
         roots
+    }
+
+    /// Deliver a PI-SUBAGENT-04 native completion report as a non-user wake
+    /// turn, only when the owner session is still alive and idle. A closed,
+    /// deleted, cancelled or busy session keeps the user's turn: the report is
+    /// never injected over new input and never replayed (the one-time delivery
+    /// ledger has already recorded the attempt).
+    pub(crate) fn deliver_native_wake(
+        &self,
+        session_id: &str,
+        report: anvil_session::worker::WakeReport,
+    ) -> Result<(), String> {
+        if !self.is_live(session_id) {
+            return Err(format!(
+                "native wake: owner session {session_id:?} no longer exists; report not delivered"
+            ));
+        }
+        if !self.is_idle(session_id) {
+            return Err(format!(
+                "native wake: session {session_id:?} already has a run in flight; the user keeps the turn and no wake is injected"
+            ));
+        }
+        self.send_wake(session_id, report)
     }
 
     /// Drop the last turn's report into the conversation as a new turn.
@@ -2077,7 +2108,7 @@ mod tests {
         assert!(!dir.join("pi-subagents").exists());
 
         // Selecting native persists the switch, and real session opening now
-        // fails closed with the PI-SUBAGENT-03/04 gate reason.
+        // fails closed with the PI-SUBAGENT-05/06 gate reason.
         anvil_session::native_subagents::write_mode(
             &dir,
             anvil_session::native_subagents::SubagentRuntimeMode::Native,
@@ -2110,8 +2141,8 @@ mod tests {
                     .map_err(|error| error.to_wire().to_string())
             })
             .expect_err("native mode must fail closed");
-        assert!(error.contains("PI-SUBAGENT-03"), "{error}");
-        assert!(error.contains("PI-SUBAGENT-04"), "{error}");
+        assert!(error.contains("PI-SUBAGENT-05"), "{error}");
+        assert!(error.contains("PI-SUBAGENT-06"), "{error}");
         assert!(error.contains("legacy"), "{error}");
         // Reads stay available.
         native
@@ -2134,6 +2165,145 @@ mod tests {
             anvil_session::native_subagents::read_mode(&dir),
             anvil_session::native_subagents::SubagentRuntimeMode::Legacy
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_native_switch_reconciles_old_running_bindings_on_restart() {
+        use anvil_session::native_lifecycle::{
+            create_binding, load_binding, save_binding, NativeRunDraft, NativeRunMode,
+            NativeRunOperation, NativeRunState,
+        };
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .join(".tmp")
+            .join("test")
+            .join("host-session")
+            .join("native-restart");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        anvil_session::native_subagents::write_mode(
+            &dir,
+            anvil_session::native_subagents::SubagentRuntimeMode::Native,
+        )
+        .expect("write native switch");
+        anvil_session::native_subagents::prepare_native_state(&dir).expect("prepare native state");
+        let run_id = "00000000-0000-4000-8000-000000000111";
+        let async_dir = dir
+            .join("pi-subagents")
+            .join("tmp")
+            .join("pi-subagents-uid-501")
+            .join("async-subagent-runs")
+            .join(run_id);
+        std::fs::create_dir_all(&async_dir).expect("async run dir");
+        let mut draft = NativeRunDraft {
+            run_id: run_id.to_string(),
+            owner_session: "session-owner-restart".to_string(),
+            mode: NativeRunMode::Async,
+            operation: NativeRunOperation::Single,
+            agents: vec!["scout".to_string()],
+            requested_model: None,
+            requested_thinking: Some("low".to_string()),
+            requested_timeout_ms: Some(30_000),
+            cwd: dir.join("work").to_string_lossy().into_owned(),
+            label: Some("restart-fixture".to_string()),
+            task_digest: None,
+            async_dir: Some(async_dir.to_string_lossy().into_owned()),
+            parent: None,
+            created_at_ms: 1_790_000_000_000,
+            host_deadline_cap_ms: None,
+        };
+        draft.task_digest = None;
+        let binding = create_binding(&dir, &draft).expect("native binding");
+        let mut running = binding;
+        running.state = NativeRunState::Running;
+        save_binding(&dir, &running).expect("running binding");
+
+        // A fresh host process (restart): the previous running binding is
+        // marked interrupted with explicit user action required, and nothing is
+        // auto-resumed, replayed or spawned.
+        let restarted = SessionState::new(
+            dir.join("sessions.sqlite"),
+            dir.join("state"),
+            dir.join("catalog.sqlite"),
+        );
+        restarted.ensure().expect("native init runs restart reconciliation");
+        let reconciled = load_binding(&dir, run_id).expect("reconciled binding");
+        assert_eq!(reconciled.state, NativeRunState::Interrupted);
+        assert!(reconciled.requires_user_action);
+        assert!(
+            reconciled
+                .state_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("host-restart"),
+            "{:?}",
+            reconciled.state_reason
+        );
+        assert!(reconciled.delivery_channel.is_none());
+        assert!(reconciled.runner.is_none(), "restart must never bind or spawn a runner");
+        let config: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("pi-subagents/config.json")).expect("config"),
+        )
+        .expect("config json");
+        assert_eq!(config["autoResume"], serde_json::Value::Bool(false));
+        assert!(
+            !dir.join("pi-subagents/lifecycle/deliveries")
+                .join(format!("{run_id}.json"))
+                .exists(),
+            "restart reconciliation must not claim a delivery"
+        );
+        // A second restart is idempotent; open still fails closed for chat.
+        let second = SessionState::new(
+            dir.join("sessions.sqlite"),
+            dir.join("state"),
+            dir.join("catalog.sqlite"),
+        );
+        second.ensure().expect("second restart");
+        assert_eq!(
+            load_binding(&dir, run_id).expect("binding").state,
+            NativeRunState::Interrupted
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_wake_refuses_a_closed_session_without_touching_the_runtime() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .join(".tmp")
+            .join("test")
+            .join("host-session")
+            .join("native-wake-refusal");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let state = SessionState::new(
+            dir.join("sessions.sqlite"),
+            dir.join("state"),
+            dir.join("catalog.sqlite"),
+        );
+        let report = anvil_session::worker::WakeReport {
+            id: "00000000-0000-4000-8000-000000000222".to_string(),
+            agent: "scout".to_string(),
+            task: "native single run".to_string(),
+            status: anvil_session::worker::WorkerStatus::Completed,
+            text: "native subagent run completed".to_string(),
+            error: None,
+        };
+        let error = state
+            .deliver_native_wake("missing-session-id", report)
+            .expect_err("closed/deleted session must refuse the wake");
+        assert!(error.contains("no longer exists"), "{error}");
+        let sessions = state
+            .with_reader(|store| {
+                store
+                    .sessions(&SessionQuery::default())
+                    .map_err(|error| error.to_wire().to_string())
+            })
+            .expect("ledger readable");
+        assert!(sessions.sessions.is_empty(), "no wake turn was created: {:?}", sessions.sessions);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -651,6 +651,28 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 // Workers are children of this process, not of pi: nothing else
                 // would stop them once the window is gone.
                 crate::workers::shutdown();
+                // PI-SUBAGENT-04: detached native subagent runners observed by
+                // this host are identity-verified, stopped and marked
+                // interrupted so nothing keeps working or auto-resumes after
+                // the app exits.
+                let native_shutdown = anvil_session::native_lifecycle::shutdown_owned_runs(
+                    anvil_session::native_lifecycle::now_unix_ms(),
+                    std::time::Duration::from_millis(
+                        anvil_session::native_lifecycle::DEFAULT_TERMINATION_GRACE_MS,
+                    ),
+                );
+                if !native_shutdown.terminated.is_empty()
+                    || !native_shutdown.failed.is_empty()
+                    || !native_shutdown.residual_pids.is_empty()
+                {
+                    eprintln!(
+                        "anvil: native lifecycle exit cleanup: terminated={:?} alreadyGone={:?} failed={:?} residualPids={:?}",
+                        native_shutdown.terminated,
+                        native_shutdown.already_gone,
+                        native_shutdown.failed,
+                        native_shutdown.residual_pids
+                    );
+                }
                 // Channel Stream connections live on their own threads; stop
                 // and join them before the process exits.
                 crate::channels::runtime::shutdown();

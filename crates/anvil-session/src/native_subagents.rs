@@ -37,7 +37,7 @@ pub const POLICY_EXTENSION_FILE: &str = "anvil-native-policy.mjs";
 pub const HOME_DIR: &str = "home";
 /// Policy revision; bumping it requires an explicit migration, never a silent
 /// overwrite of an existing config.
-pub const POLICY_VERSION: &str = "2026-12-26.2";
+pub const POLICY_VERSION: &str = "2026-12-26.3";
 pub const EXPECTED_PI_VERSION: &str = "1.11.0";
 pub const EXPECTED_PI_SUBAGENTS_VERSION: &str = "0.91.0";
 
@@ -75,6 +75,9 @@ pub const NATIVE_FORBIDDEN_OPTION_KEYS: [&str; 15] = [
 ];
 /// Parent tool names refused at runtime by the host policy extension even if
 /// upstream registers them (rare always-on tools, resume, tool search, ambient).
+/// `subagent_launch` stays model-forbidden; the only exception is the internal
+/// workflow launch offer from bundled pi-subagents (tasks/chain), validated by
+/// `workflowLaunchReason` before it is allowed.
 pub const NATIVE_FORBIDDEN_PARENT_TOOLS: [&str; 17] = [
     "anvil-shell", "background_worker", "codemode", "mcp", "subagent_agent_edit",
     "subagent_child_command", "subagent_dismiss", "subagent_inspector", "subagent_lane",
@@ -96,7 +99,12 @@ pub const FORBIDDEN_APPROVAL_ACTIONS: [&str; 8] = [
 pub const APPROVAL_MAX_TTL_MS: u64 = 10 * 60 * 1000;
 
 /// Reason real conversations fail closed when the native switch is selected.
-pub const EXECUTION_BLOCKED_REASON: &str = "native Pi subagents mode is unavailable until PI-SUBAGENT-03 (permission hardening) and PI-SUBAGENT-04 (host lifecycle) pass; keep the runtime switch at legacy";
+///
+/// PI-SUBAGENT-03 (permission hardening) and PI-SUBAGENT-04 (host-owned
+/// lifecycle and supervisor) have passed; adapter event/model normalization
+/// (PI-SUBAGENT-05) and the native UI (PI-SUBAGENT-06) are still required
+/// before a real chat turn may launch in native mode.
+pub const EXECUTION_BLOCKED_REASON: &str = "native Pi subagents chat execution remains disabled until PI-SUBAGENT-05 (adapter event/model normalization) and PI-SUBAGENT-06 (UI) pass; keep the runtime switch at legacy";
 
 /// All feature groups `pi-subagents 0.91.0` accepts that this policy disables.
 pub const DISABLED_FEATURES: [&str; 16] = [
@@ -320,7 +328,7 @@ pub fn execution_block_reason(data_dir: &Path) -> String {
     }
 }
 
-fn absolute(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn absolute(path: &Path) -> Result<PathBuf, String> {
     let base = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -437,7 +445,7 @@ pub fn settings_value() -> Value {
         overrides.insert(
             role.to_string(),
             json!({
-                "tools": tools.join(", "),
+                "tools": tools,
                 "allowNestedSubagents": false,
                 "allowedAgents": [],
                 "extensions": [],
@@ -516,16 +524,28 @@ pub fn validate_settings_value(value: &Value) -> Result<(), String> {
                             ));
                         }
                     }
-                    let tools_text = entry_object
+                    // pi-subagents 0.91.0 parses override `tools` as an array
+                    // of strings (or `"inherit"`/`false`); a comma string is
+                    // rejected when a real run loads the agent (found by the
+                    // PI-SUBAGENT-04 real-process tests).
+                    let tools_array = entry_object
                         .get("tools")
-                        .and_then(Value::as_str)
+                        .and_then(Value::as_array)
                         .ok_or_else(|| {
-                            format!("subagents.agentOverrides.{role}.tools must be a string")
+                            format!("subagents.agentOverrides.{role}.tools must be an array of strings")
                         })?;
-                    let mut parsed_tools: Vec<String> = tools_text
-                        .split(',')
-                        .map(|tool| tool.trim().to_string())
-                        .collect();
+                    let mut parsed_tools: Vec<String> = Vec::new();
+                    for tool in tools_array {
+                        let name = tool.as_str().ok_or_else(|| {
+                            format!("subagents.agentOverrides.{role}.tools entries must be strings")
+                        })?;
+                        if name.trim() != name || name.is_empty() {
+                            return Err(format!(
+                                "subagents.agentOverrides.{role}.tools entry {name:?} is invalid"
+                            ));
+                        }
+                        parsed_tools.push(name.to_string());
+                    }
                     parsed_tools.sort();
                     let mut expected: Vec<String> = expected_tools
                         .iter()
@@ -589,7 +609,7 @@ fn settings_bytes() -> Result<Vec<u8>, String> {
     config_bytes(&value)
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hasher
@@ -784,13 +804,64 @@ function outputPathReason(value) {{
   return undefined;
 }}
 
+function roleAllowed(agent) {{
+  return typeof agent === "string" && CEILING.allowedAgents.includes(agent);
+}}
+
+function agentReason(agent) {{
+  if (typeof agent !== "string" || !agent.trim()) return undefined;
+  if (agent.trim() !== agent) return "Anvil native policy rejects a malformed agent name.";
+  if (!roleAllowed(agent)) return `Anvil native policy blocks agent '${{agent}}'.`;
+  return undefined;
+}}
+
+function workflowLaunchReason(params) {{
+  // Internal approval offer emitted by bundled pi-subagents before a workflow
+  // child starts (tasks/chain with workflow-scripts disabled). The tool starts
+  // nothing itself and refuses direct calls; the host still validates the
+  // offer fields and every top-level `subagent` call is checked separately.
+  if (!params || typeof params !== "object") return "workflow child launch offer has no input";
+  if (typeof params.workflowRunId !== "string" || !params.workflowRunId.trim()) {{
+    return "workflow child launch requires a workflowRunId offer";
+  }}
+  if (typeof params.key !== "string" || !params.key.trim()) {{
+    return "workflow child launch requires a child key";
+  }}
+  if (params.worktree === true) return "Anvil native policy disables worktree by default.";
+  if (Array.isArray(params.commands) && params.commands.length > 0) {{
+    return "Anvil native policy forbids workflow gate commands.";
+  }}
+  if (params.resume !== undefined && params.resume !== null && params.resume !== "") {{
+    return "Anvil native policy blocks workflow resume launches.";
+  }}
+  const roleReason = agentReason(params.agent);
+  if (roleReason) return roleReason;
+  if (typeof params.model === "string" && (params.model.trim() !== params.model || params.model.length > 256 || /[\u0000-\u001f\u007f]/.test(params.model))) {{
+    return "Anvil native policy rejects an invalid workflow child model.";
+  }}
+  return undefined;
+}}
+
 function subagentPolicyReason(name, params) {{
   if (!params || typeof params !== "object") return undefined;
   if (name !== "subagent" && name !== "subagent_resume") return undefined;
   if (params.context === "fork") return "Anvil native policy disables fork context by default.";
   if (params.worktree === true) return "Anvil native policy disables worktree by default.";
-  if (Array.isArray(params.tasks) && params.tasks.some((t) => t && t.worktree === true)) {{
-    return "Anvil native policy disables worktree by default.";
+  const isComposite =
+    (Array.isArray(params.tasks) && params.tasks.length > 0) ||
+    (params.options && typeof params.options === "object" && Array.isArray(params.options.chain) && params.options.chain.length > 0);
+  if (isComposite && params.async !== false) {{
+    return "Anvil native policy blocks async composite/workflow runs: explicit async:false is required until PI-SUBAGENT-07 provides safe workflow child ownership.";
+  }}
+  const topAgentReason = agentReason(params.agent);
+  if (topAgentReason) return topAgentReason;
+  if (Array.isArray(params.tasks)) {{
+    for (const t of params.tasks) {{
+      if (!t || typeof t !== "object") continue;
+      if (t.worktree === true) return "Anvil native policy disables worktree by default.";
+      const taskRoleReason = agentReason(t.agent);
+      if (taskRoleReason) return taskRoleReason;
+    }}
   }}
   if (params.options && typeof params.options === "object") {{
     for (const key of Object.keys(params.options)) {{
@@ -802,6 +873,14 @@ function subagentPolicyReason(name, params) {{
     if (typeof params.options.output === "string") {{
       const reason = outputPathReason(params.options.output);
       if (reason) return `Anvil native policy rejects options.output: ${{reason}}.`;
+    }}
+    if (Array.isArray(params.options.chain)) {{
+      for (const step of params.options.chain) {{
+        if (!step || typeof step !== "object") continue;
+        if (step.worktree === true) return "Anvil native policy disables worktree by default.";
+        const stepRoleReason = agentReason(step.agent);
+        if (stepRoleReason) return stepRoleReason;
+      }}
     }}
   }}
   if (typeof params.output === "string") {{
@@ -855,7 +934,15 @@ export default function (pi) {{
   pi.on("tool_call", (event) => {{
     const name = typeof event?.toolName === "string" ? event.toolName : "";
     if (!name) return undefined;
-    if (failure && LAUNCH_TOOLS.has(name)) return block(failure);
+    if (failure && (LAUNCH_TOOLS.has(name) || name === "subagent_launch")) return block(failure);
+    if (name === "subagent_launch") {{
+      // Only bundled pi-subagents uses this internal launch offer (tasks/chain
+      // with workflow-scripts disabled); direct model calls start nothing and
+      // are refused upstream. Validate the offer fields before allowing it.
+      const launchReason = workflowLaunchReason(event?.input);
+      if (launchReason) return block(launchReason);
+      return undefined;
+    }}
     if (!ALLOWED_PARENT_TOOLS.has(name)) return block(`Anvil native policy blocks tool '${{name}}'.`);
     if (name === "subagent_resume") {{
       return block("Anvil native policy blocks model-initiated resume; resume requires explicit trusted user authorization.");
@@ -888,6 +975,8 @@ pub fn validate_policy_extension_source(
         "block: true",
         "capability-ceiling.js",
         "subagentPolicyReason",
+        "workflowLaunchReason",
+        "isComposite",
         "ALLOWED_PARENT_TOOLS",
     ] {
         if !source.contains(needle) {
@@ -902,7 +991,7 @@ pub fn validate_policy_extension_source(
     Ok(())
 }
 
-fn ensure_private_dir(path: &Path) -> Result<(), String> {
+pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), String> {
     std::fs::create_dir_all(path)
         .map_err(|error| format!("create {}: {error}", path.display()))?;
     #[cfg(unix)]
@@ -914,7 +1003,7 @@ fn ensure_private_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|error| format!("write {}: {error}", path.display()))?;
     set_private_file_mode(path)
 }
@@ -931,7 +1020,7 @@ fn set_private_file_mode(path: &Path) -> Result<(), String> {
 }
 
 /// If a configured/known path exists, also verify symlink real-path containment.
-fn path_is_isolated(root: &Path, raw: &str) -> bool {
+pub(crate) fn path_is_isolated(root: &Path, raw: &str) -> bool {
     let path = Path::new(raw);
     if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
         return false;
@@ -1458,7 +1547,8 @@ pub fn assert_auto_resume_disabled(config: &Value, interrupted_run_exists: bool)
 
 /// Observed process snapshot and expected identity used before any future
 /// cleanup. Raw PID alone is never sufficient; no kill is performed here.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProcessIdentity {
     pub pid: u32,
     pub parent_pid: Option<u32>,
@@ -1466,7 +1556,8 @@ pub struct ProcessIdentity {
     pub command_token: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProcessSnapshot {
     pub pid: u32,
     pub parent_pid: Option<u32>,
@@ -1768,7 +1859,7 @@ pub fn load_config(data_dir: &Path) -> Result<Value, String> {
     validate_config_json(&text, data_dir).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-fn write_new_or_same(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_new_or_same(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if path.exists() {
         let existing = std::fs::read(path)
             .map_err(|error| format!("read {}: {error}", path.display()))?;
@@ -1816,7 +1907,9 @@ pub fn prepare_native_state(data_dir: &Path) -> Result<NativePolicyState, String
         "policyVersion": POLICY_VERSION,
         "mode": SubagentRuntimeMode::Native.as_str(),
         "executionEnabled": native_execution_enabled(),
-        "blockedBy": ["PI-SUBAGENT-03", "PI-SUBAGENT-04"],
+        "lifecycleEnabled": true,
+        "lifecycleVersion": 1,
+        "blockedBy": ["PI-SUBAGENT-05", "PI-SUBAGENT-06"],
         "piVersion": EXPECTED_PI_VERSION,
         "piSubagentsVersion": EXPECTED_PI_SUBAGENTS_VERSION,
         "autoResume": false,
@@ -2046,7 +2139,12 @@ pub fn preflight_native_policy(
         return Err("native launch args do not load the host policy extension".to_string());
     }
     if state.policy.get("executionEnabled") != Some(&Value::Bool(false)) {
-        return Err("native policy must keep executionEnabled=false until PI-SUBAGENT-03/04 pass".to_string());
+        return Err("native policy must keep executionEnabled=false until PI-SUBAGENT-05/06 pass".to_string());
+    }
+    if state.policy.get("lifecycleEnabled") != Some(&Value::Bool(true))
+        || state.policy.get("lifecycleVersion") != Some(&Value::from(1))
+    {
+        return Err("native policy must record the PI-SUBAGENT-04 host lifecycle gate".to_string());
     }
     if state.policy.get("capabilityCeiling") != Some(&serde_json::to_value(&ceiling).map_err(|e| e.to_string())?)
     {
@@ -2543,8 +2641,8 @@ mod tests {
         prepare_native_state(&data).expect("state");
         assert!(!native_execution_enabled());
         let reason = execution_block_reason(&data);
-        assert!(reason.contains("PI-SUBAGENT-03"), "{reason}");
-        assert!(reason.contains("PI-SUBAGENT-04"), "{reason}");
+        assert!(reason.contains("PI-SUBAGENT-05"), "{reason}");
+        assert!(reason.contains("PI-SUBAGENT-06"), "{reason}");
         assert!(reason.contains("legacy"), "{reason}");
 
         std::fs::write(data.join("pi-subagents/config.json"), b"{\"autoResume\":true}\n")
@@ -2778,7 +2876,7 @@ mod tests {
         permissions["subagents"]["permissions"] = json!({"rules": {"write": "ask"}});
         assert!(validate_settings_value(&permissions).is_err());
         let mut widened = settings.clone();
-        widened["subagents"]["agentOverrides"]["worker"]["tools"] = json!("read, bash, subagent");
+        widened["subagents"]["agentOverrides"]["worker"]["tools"] = json!(["read", "bash", "subagent"]);
         let error = validate_settings_value(&widened).expect_err("widened tools");
         assert!(error.contains("tools"), "{error}");
         let mut nested = settings.clone();
@@ -3299,7 +3397,7 @@ mod tests {
         assert_eq!(state.policy["policyExtensionSha256"], preflight.policy_extension_sha256);
         assert_eq!(state.policy["capabilityCeiling"]["denyExtensions"], Value::Bool(true));
         let reason = execution_block_reason(&data);
-        assert!(reason.contains("PI-SUBAGENT-03") && reason.contains("PI-SUBAGENT-04"), "{reason}");
+        assert!(reason.contains("PI-SUBAGENT-05") && reason.contains("PI-SUBAGENT-06"), "{reason}");
         // Missing capability-ceiling module in the bundle fails closed.
         std::fs::remove_file(bundle.subagents.join("bundle/capability-ceiling.js")).expect("remove");
         let error = preflight_native_policy(&bundle, &data).expect_err("missing capability module");

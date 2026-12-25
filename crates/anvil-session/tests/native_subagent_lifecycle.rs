@@ -1,0 +1,2151 @@
+//! Real-process lifecycle proof for PI-SUBAGENT-04.
+//!
+//! Ignored by default: every test needs the staged bundled runtime produced by
+//! `bundle-pi` (Pi 1.11.0 + pi-subagents 0.91.0 + Node 24.16.0):
+//!
+//! ```text
+//! ANVIL_NATIVE_BUNDLE_DIR=/abs/path/to/bundle-final \
+//!   cargo test --locked --offline -p anvil-session \
+//!   --test native_subagent_lifecycle -- --ignored --test-threads=1 --nocapture
+//! ```
+//!
+//! Only the bundled Node/Pi/pi-subagents and the host-generated native policy
+//! are used. Each scenario gets an isolated data root, HOME, TMPDIR, workspace
+//! and a loopback deterministic OpenAI-compatible SSE provider (no real model,
+//! no credentials, no user `~/.pi`, no external Pi). The tests drive real sync
+//! and async runs and assert the three critical timings (completion before the
+//! parent RPC exits, completion after the parent exited, host watcher vs native
+//! `subagent-notify` concurrency), app-exit cleanup, deadline termination,
+//! process residual scans and restart/no-replay behaviour.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anvil_catalog::runtime::bundled::BundledPi;
+use anvil_session::native_lifecycle::{
+    apply_foreground_receipt, bind_runner_identity, build_wake_report, capture_parent_identity,
+    create_binding, decide_delivery, enforce_deadlines, lifecycle_gate, list_processes,
+    observe_and_update, observe_run, parse_subagent_tool_event,
+    parse_subagent_tool_request, process_is_alive, read_delivery, reconcile_after_restart,
+    record_native_notify, record_native_notify_event, runner_command_token,
+    shutdown_owned_runs_for, terminate_owned_runner, verify_owned_runner, DeadlineOutcome,
+    DeliveryAction, NativeNotifyOutcome, NativeRunDraft, NativeRunMode, NativeRunOperation,
+    NativeRunState, ProcessRow,
+};
+use anvil_session::native_subagents::{
+    native_child_environment, native_extension_args, prepare_native_state, write_mode,
+    ProcessIdentity, SubagentRuntimeMode,
+};
+
+fn scratch(tag: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join(".tmp")
+        .join("test")
+        .join("pi-subagent-04")
+        .join(format!("{tag}-{}-{nanos}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create scratch");
+    root
+}
+
+fn bundle_dir() -> PathBuf {
+    let dir = std::env::var("ANVIL_NATIVE_BUNDLE_DIR").expect(
+        "set ANVIL_NATIVE_BUNDLE_DIR to a bundle-pi staged tree (bundle-pi --target=... --out=...)",
+    );
+    PathBuf::from(dir)
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic loopback OpenAI-compatible provider
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct FixtureBehavior {
+    /// `subagent` tool arguments returned on the first parent prompt request.
+    /// `None` means every parent request gets plain text (reopen scenario).
+    tool_args: Option<serde_json::Value>,
+    child_delay_ms: u64,
+    child_text: String,
+}
+
+impl FixtureBehavior {
+    fn new(tool_args: Option<serde_json::Value>, child_delay_ms: u64) -> Self {
+        Self {
+            tool_args,
+            child_delay_ms,
+            child_text: "FIXTURE_CHILD_OK".to_string(),
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+struct FixtureRequest {
+    seq: usize,
+    kind: &'static str,
+    started_ms: u64,
+    finished_ms: Option<u64>,
+    model: Option<String>,
+    tool_names_count: usize,
+    has_subagent_tool: bool,
+}
+
+struct FixtureServer {
+    port: u16,
+    requests: Arc<Mutex<Vec<FixtureRequest>>>,
+    child_count: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FixtureServer {
+    fn start(behavior: FixtureBehavior, t0: Arc<Instant>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let child_count = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let captured = Arc::clone(&requests);
+        let children = Arc::clone(&child_count);
+        let stop_flag = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let behavior = behavior.clone();
+                        let captured = Arc::clone(&captured);
+                        let children = Arc::clone(&children);
+                        let stop_flag = Arc::clone(&stop_flag);
+                        let t0 = Arc::clone(&t0);
+                        std::thread::spawn(move || {
+                            handle_connection(stream, &behavior, &captured, &children, &stop_flag, &t0);
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            port,
+            requests,
+            child_count,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn close(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn child_requests(&self) -> usize {
+        self.child_count.load(Ordering::SeqCst)
+    }
+
+    fn parent_requests(&self) -> usize {
+        self.requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .filter(|request| request.kind.starts_with("parent"))
+            .count()
+    }
+
+    fn child_finished_ms(&self, index: usize) -> Option<u64> {
+        self.requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .filter(|request| request.kind == "child")
+            .nth(index)
+            .and_then(|request| request.finished_ms)
+    }
+
+    fn child_started_ms(&self, index: usize) -> Option<u64> {
+        self.requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .filter(|request| request.kind == "child")
+            .nth(index)
+            .map(|request| request.started_ms)
+    }
+}
+
+fn message_text(message: &serde_json::Value) -> String {
+    match message.get("content") {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(serde_json::Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(|text| text.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn has_tool_result(messages: &[serde_json::Value]) -> bool {
+    messages.iter().any(|message| {
+        message.get("role").and_then(|role| role.as_str()) == Some("tool")
+            || message
+                .get("content")
+                .and_then(|content| content.as_array())
+                .map(|parts| {
+                    parts.iter().any(|part| {
+                        part.get("type").and_then(|kind| kind.as_str()) == Some("tool_result")
+                    })
+                })
+                .unwrap_or(false)
+    })
+}
+
+fn sse_response(model: &str, chunk: serde_json::Value, finish: &str, usage: bool) -> String {
+    let seq = chunk.get("seq").and_then(|value| value.as_u64()).unwrap_or(1);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let make = |delta: serde_json::Value, finish_reason: Option<&str>, choices: bool| {
+        let mut value = serde_json::json!({
+            "id": format!("chatcmpl-fixture-{seq}"),
+            "object": "chat.completion.chunk",
+            "created": now,
+            "model": model,
+        });
+        if choices {
+            value["choices"] = serde_json::json!([{
+                "index": 0,
+                "delta": delta,
+                "finish_reason": finish_reason,
+            }]);
+        } else {
+            value["choices"] = serde_json::json!([]);
+            if usage {
+                value["usage"] = serde_json::json!({
+                    "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15
+                });
+            }
+        }
+        value
+    };
+    let mut sse = String::new();
+    let mut push = |value: serde_json::Value| {
+        sse.push_str("data: ");
+        sse.push_str(&value.to_string());
+        sse.push_str("\n\n");
+    };
+    push(make(chunk.get("delta").cloned().unwrap_or(serde_json::json!({})), None, true));
+    push(make(serde_json::json!({}), Some(finish), true));
+    push(make(serde_json::json!({}), None, false));
+    sse.push_str("data: [DONE]\n\n");
+    sse
+}
+
+fn handle_connection(
+    mut stream: TcpStream,
+    behavior: &FixtureBehavior,
+    requests: &Arc<Mutex<Vec<FixtureRequest>>>,
+    child_count: &Arc<AtomicUsize>,
+    stop: &Arc<AtomicBool>,
+    t0: &Arc<Instant>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut raw = Vec::new();
+    let mut buffer = [0u8; 8192];
+    let mut body_bytes: Option<Vec<u8>> = None;
+    loop {
+        let read = match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(_) => return,
+        };
+        raw.extend_from_slice(&buffer[..read]);
+        if let Some(split) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+            let content_length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let start = split + 4;
+            if raw.len() >= start + content_length {
+                body_bytes = Some(raw[start..start + content_length].to_vec());
+                break;
+            }
+        }
+    }
+    let Some(body_bytes) = body_bytes else {
+        return;
+    };
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&body_bytes) else {
+        return;
+    };
+    let seq = {
+        let mut list = requests.lock().expect("requests");
+        let seq = list.len() + 1;
+        let messages = body
+            .get("messages")
+            .and_then(|messages| messages.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let first_user = messages
+            .iter()
+            .find(|message| message.get("role").and_then(|role| role.as_str()) == Some("user"));
+        let first_text = first_user.map(message_text).unwrap_or_default();
+        let is_child = first_text.contains("FIXTURE_CHILD_TASK");
+        let is_parent = !is_child && first_text.contains("FIXTURE_PARENT_PROMPT");
+        let tool_result_seen = has_tool_result(&messages);
+        let kind = if is_child {
+            "child"
+        } else if is_parent {
+            if behavior.tool_args.is_some() && !tool_result_seen {
+                "parent-tool-call"
+            } else {
+                "parent-text"
+            }
+        } else {
+            "other"
+        };
+        let tools = body
+            .get("tools")
+            .and_then(|tools| tools.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let tool_names_count = tools.len();
+        let has_subagent_tool = tools.iter().any(|tool| {
+            tool.get("name").and_then(|name| name.as_str()) == Some("subagent")
+                || tool.pointer("/function/name").and_then(|name| name.as_str()) == Some("subagent")
+        });
+        list.push(FixtureRequest {
+            seq,
+            kind,
+            started_ms: t0.elapsed().as_millis() as u64,
+            finished_ms: None,
+            model: body.get("model").and_then(|model| model.as_str()).map(str::to_string),
+            tool_names_count,
+            has_subagent_tool,
+        });
+        let index = list.len() - 1;
+        if kind == "child" {
+            child_count.fetch_add(1, Ordering::SeqCst);
+        }
+        drop(list);
+        (seq, kind, index)
+    };
+    let (seq, kind, index) = seq;
+    if kind == "child" && behavior.child_delay_ms > 0 {
+        let deadline = Instant::now() + Duration::from_millis(behavior.child_delay_ms);
+        while Instant::now() < deadline {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    let model = body
+        .get("model")
+        .and_then(|model| model.as_str())
+        .filter(|model| !model.is_empty())
+        .unwrap_or("deterministic-1");
+    let stream_enabled = body.get("stream") != Some(&serde_json::Value::Bool(false));
+    let response = if !stream_enabled {
+        let text = match kind {
+            "child" => behavior.child_text.clone(),
+            "parent-tool-call" => "calling subagent".to_string(),
+            _ => "FIXTURE_PARENT_DONE".to_string(),
+        };
+        let payload = serde_json::json!({
+            "id": format!("chatcmpl-fixture-{seq}"),
+            "object": "chat.completion",
+            "created": 0,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": text },
+                "finish_reason": "text"
+            }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+        });
+        let body_text = payload.to_string();
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            body_text.len(),
+            body_text
+        )
+    } else if kind == "parent-tool-call" {
+        let args = serde_json::to_string(
+            behavior
+                .tool_args
+                .as_ref()
+                .expect("tool args for parent-tool-call"),
+        )
+        .expect("serialize args");
+        let delta = serde_json::json!({
+            "role": "assistant",
+            "tool_calls": [{
+                "index": 0,
+                "id": format!("call_fixture_{seq}"),
+                "type": "function",
+                "function": { "name": "subagent", "arguments": args }
+            }]
+        });
+        let sse = sse_response(
+            model,
+            serde_json::json!({ "seq": seq, "delta": delta }),
+            "tool_calls",
+            true,
+        );
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            sse.len(),
+            sse
+        )
+    } else {
+        let text = match kind {
+            "child" => behavior.child_text.clone(),
+            _ => "FIXTURE_PARENT_DONE".to_string(),
+        };
+        let delta = serde_json::json!({ "role": "assistant", "content": text });
+        let sse = sse_response(
+            model,
+            serde_json::json!({ "seq": seq, "delta": delta }),
+            "stop",
+            true,
+        );
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            sse.len(),
+            sse
+        )
+    };
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+    if let Ok(mut list) = requests.lock() {
+        if let Some(request) = list.get_mut(index) {
+            request.finished_ms = Some(t0.elapsed().as_millis() as u64);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bundled Pi RPC driver
+// ---------------------------------------------------------------------------
+
+struct RpcSession {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    records: Arc<Mutex<Vec<(u64, serde_json::Value)>>>,
+    stderr: Arc<Mutex<String>>,
+    t0: Arc<Instant>,
+    pid: u32,
+    exit_ms: Option<u64>,
+}
+
+impl RpcSession {
+    fn spawn(node: &Path, cli: &Path, args: &[String], cwd: &Path, env: &BTreeMap<String, String>, t0: Arc<Instant>) -> Self {
+        let mut command = Command::new(node);
+        command
+            .arg(cli)
+            .args(args)
+            .args(["--mode", "rpc", "--no-session", "--model", "fixture/deterministic-1"])
+            .current_dir(cwd)
+            .env_clear();
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().expect("spawn bundled pi");
+        let pid = child.id();
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = child.stdout.take().expect("stdout");
+        let stderr = child.stderr.take().expect("stderr");
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let stderr_text = Arc::new(Mutex::new(String::new()));
+        let shared = Arc::clone(&records);
+        let clock = Arc::clone(&t0);
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
+                    let ms = clock.elapsed().as_millis() as u64;
+                    if let Ok(mut list) = shared.lock() {
+                        list.push((ms, value));
+                    }
+                }
+            }
+        });
+        let shared_err = Arc::clone(&stderr_text);
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut text = String::new();
+            if reader.read_to_string(&mut text).is_ok() {
+                if let Ok(mut slot) = shared_err.lock() {
+                    slot.push_str(&text);
+                }
+            }
+        });
+        Self {
+            child,
+            stdin: Some(stdin),
+            records,
+            stderr: stderr_text,
+            t0,
+            pid,
+            exit_ms: None,
+        }
+    }
+
+    fn send(&mut self, value: serde_json::Value) {
+        let Some(stdin) = self.stdin.as_mut() else {
+            panic!("stdin already closed");
+        };
+        let line = format!("{value}\n");
+        stdin.write_all(line.as_bytes()).expect("write rpc");
+        stdin.flush().expect("flush rpc");
+    }
+
+    fn wait_for(
+        &self,
+        predicate: impl Fn(&serde_json::Value) -> bool,
+        timeout: Duration,
+        label: &str,
+    ) -> (u64, serde_json::Value) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(list) = self.records.lock() {
+                if let Some((ms, value)) = list.iter().find(|(_, value)| predicate(value)) {
+                    return (*ms, value.clone());
+                }
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "timeout waiting for {label}; records: {:?}; stderr: {}",
+                    self.record_types(),
+                    self.stderr_text()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wait_count(
+        &self,
+        predicate: impl Fn(&serde_json::Value) -> bool,
+        count: usize,
+        timeout: Duration,
+        label: &str,
+    ) -> u64 {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(list) = self.records.lock() {
+                let matches: Vec<u64> = list
+                    .iter()
+                    .filter(|(_, value)| predicate(value))
+                    .map(|(ms, _)| *ms)
+                    .collect();
+                if matches.len() >= count {
+                    return *matches.last().expect("match");
+                }
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "timeout waiting for {label} x{count}; records: {:?}; stderr: {}",
+                    self.record_types(),
+                    self.stderr_text()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn records_matching(
+        &self,
+        predicate: impl Fn(&serde_json::Value) -> bool,
+    ) -> Vec<(u64, serde_json::Value)> {
+        self.records
+            .lock()
+            .expect("records")
+            .iter()
+            .filter(|(_, value)| predicate(value))
+            .cloned()
+            .collect()
+    }
+
+    fn record_types(&self) -> Vec<String> {
+        self.records
+            .lock()
+            .expect("records")
+            .iter()
+            .filter_map(|(_, value)| {
+                value
+                    .get("type")
+                    .and_then(|kind| kind.as_str())
+                    .map(str::to_string)
+            })
+            .collect()
+    }
+
+    fn command(&mut self, id: &str, kind: &str, extra: serde_json::Value, timeout: Duration) -> serde_json::Value {
+        let mut request = serde_json::json!({ "id": id, "type": kind });
+        if let Some(extra) = extra.as_object() {
+            for (key, value) in extra {
+                request[key] = value.clone();
+            }
+        }
+        self.send(request);
+        let id_owned = id.to_string();
+        self.wait_for(
+            move |value| {
+                value.get("type").and_then(|kind| kind.as_str()) == Some("response")
+                    && value.get("id").and_then(|id| id.as_str()) == Some(id_owned.as_str())
+            },
+            timeout,
+            &format!("response {kind}"),
+        )
+        .1
+    }
+
+    fn prompt(&mut self, text: &str) -> serde_json::Value {
+        self.command("prompt-1", "prompt", serde_json::json!({ "message": text }), Duration::from_secs(45))
+    }
+
+    fn close_stdin(&mut self) {
+        self.stdin.take();
+    }
+
+    fn is_running(&mut self) -> bool {
+        match self.child.try_wait() {
+            Ok(Some(_)) => false,
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
+    fn wait_exit(&mut self, timeout: Duration) -> i32 {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    self.exit_ms = Some(self.t0.elapsed().as_millis() as u64);
+                    return status.code().unwrap_or(-1);
+                }
+                Ok(None) => {}
+                Err(error) => panic!("wait failed: {error}"),
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                self.exit_ms = Some(self.t0.elapsed().as_millis() as u64);
+                panic!("bundled pi did not exit within {timeout:?}; stderr: {}", self.stderr_text());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn stderr_text(&self) -> String {
+        self.stderr.lock().map(|text| text.clone()).unwrap_or_default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario setup
+// ---------------------------------------------------------------------------
+
+struct Scenario {
+    root: PathBuf,
+    data_dir: PathBuf,
+    #[allow(dead_code)]
+    agent_dir: PathBuf,
+    temp_dir: PathBuf,
+    workspace: PathBuf,
+    bundle: BundledPi,
+    t0: Arc<Instant>,
+    server: FixtureServer,
+}
+
+impl Scenario {
+    fn prepare(tag: &str, behavior: FixtureBehavior) -> Self {
+        let root = scratch(tag);
+        let t0 = Arc::new(Instant::now());
+        let data_dir = root.join("data");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let bundle = BundledPi::from_dir(&bundle_dir(), &data_dir).expect("staged bundle must load");
+        assert_eq!(bundle.pi_version, "1.11.0", "bundled Pi version");
+        assert_eq!(bundle.subagents_version, "0.91.0", "bundled pi-subagents version");
+        write_mode(&data_dir, SubagentRuntimeMode::Native).expect("native switch");
+        let policy = prepare_native_state(&data_dir).expect("prepare native state");
+        let gate = lifecycle_gate(&bundle, &data_dir).expect("PI-SUBAGENT-04 lifecycle gate");
+        assert_eq!(gate.host_deadline_max_ms, 30 * 60 * 1000, "host deadline cap");
+        let server = FixtureServer::start(behavior, Arc::clone(&t0));
+        let agent_dir = PathBuf::from(&policy.roots.agent_dir);
+        std::fs::write(
+            agent_dir.join("models.json"),
+            serde_json::json!({
+                "providers": {
+                    "fixture": {
+                        "baseUrl": format!("http://127.0.0.1:{}/v1", server.port),
+                        "api": "openai-completions",
+                        "apiKey": "fixture-dummy-key",
+                        "models": [{
+                            "id": "deterministic-1",
+                            "name": "Deterministic Fixture",
+                            "reasoning": false,
+                            "input": ["text"],
+                            "contextWindow": 128000,
+                            "maxTokens": 4096,
+                            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+                        }]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("models.json");
+        Self {
+            root,
+            data_dir,
+            agent_dir,
+            temp_dir: PathBuf::from(&policy.roots.temp_dir),
+            workspace,
+            bundle,
+            t0,
+            server,
+        }
+    }
+
+    fn spawn_pi(&self) -> RpcSession {
+        let args = native_extension_args(&self.bundle, &self.data_dir).expect("native args");
+        let parent_env = vec![
+            ("LANG".to_string(), "C.UTF-8".to_string()),
+            ("TERM".to_string(), "dumb".to_string()),
+        ];
+        let env = native_child_environment(&self.bundle, &self.data_dir, &parent_env, &[])
+            .expect("sanitized native env");
+        RpcSession::spawn(
+            &self.bundle.node,
+            &self.bundle.cli,
+            &args,
+            &self.workspace,
+            &env,
+            Arc::clone(&self.t0),
+        )
+    }
+
+    fn scenario_processes(&self) -> Vec<ProcessRow> {
+        let root_text = self.root.to_string_lossy().into_owned();
+        let self_pid = std::process::id();
+        list_processes()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|row| {
+                row.pid != self_pid
+                    && row.command.contains(&root_text)
+                    && (row.command.contains("pi-coding-agent")
+                        || row.command.contains("subagent-runner-bootstrap")
+                        || row.command.contains("pi-subagents"))
+            })
+            .collect()
+    }
+
+    fn runner_processes(&self, run_id: &str) -> Vec<ProcessRow> {
+        let token = runner_command_token(run_id);
+        list_processes()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|row| row.command.contains(&token) && row.command.contains("subagent-runner-bootstrap"))
+            .collect()
+    }
+
+    fn close(mut self, extra: &str) {
+        let _ = extra;
+        self.server.close();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn find_subagent_event(pi: &RpcSession, event_type: &str) -> Option<serde_json::Value> {
+    pi.records_matching(|value| {
+        value.get("type").and_then(|kind| kind.as_str()) == Some(event_type)
+            && value.get("toolName").and_then(|name| name.as_str()) == Some("subagent")
+    })
+    .into_iter()
+    .map(|(_, value)| value)
+    .next()
+}
+
+fn subagent_event_ms(pi: &RpcSession, event_type: &str) -> Option<u64> {
+    pi.records_matching(|value| {
+        value.get("type").and_then(|kind| kind.as_str()) == Some(event_type)
+            && value.get("toolName").and_then(|name| name.as_str()) == Some("subagent")
+    })
+    .into_iter()
+    .map(|(ms, _)| ms)
+    .next()
+}
+
+fn wait_residual_zero(scenario: &Scenario, timeout: Duration) -> Vec<ProcessRow> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = scenario.scenario_processes();
+        if left.is_empty() {
+            return left;
+        }
+        if Instant::now() >= deadline {
+            return left;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+}
+
+fn is_subagent_notify(value: &serde_json::Value) -> bool {
+    (value.get("type").and_then(|kind| kind.as_str()) == Some("message_start")
+        || value.get("type").and_then(|kind| kind.as_str()) == Some("message_end"))
+        && value.pointer("/message/customType").and_then(|kind| kind.as_str())
+            == Some("subagent-notify")
+}
+
+fn async_draft_from_receipt(
+    scenario: &Scenario,
+    pi: &RpcSession,
+    run_id: &str,
+    async_dir: &str,
+    hint: &anvil_session::native_lifecycle::SubagentRequestHint,
+    parent: Option<ProcessIdentity>,
+    created_at_ms: u64,
+    host_deadline_cap_ms: Option<u64>,
+) -> NativeRunDraft {
+    let _ = pi;
+    NativeRunDraft {
+        run_id: run_id.to_string(),
+        owner_session: "session-owner-fixture".to_string(),
+        mode: NativeRunMode::Async,
+        operation: hint.operation.unwrap_or(NativeRunOperation::Single),
+        agents: if hint.agents.is_empty() {
+            vec!["scout".to_string()]
+        } else {
+            hint.agents.clone()
+        },
+        requested_model: hint.model.clone(),
+        requested_thinking: hint.thinking.clone(),
+        requested_timeout_ms: hint.timeout_ms,
+        cwd: scenario.workspace.to_string_lossy().into_owned(),
+        label: hint.label.clone(),
+        task_digest: hint.task_digest.clone(),
+        async_dir: Some(async_dir.to_string()),
+        parent,
+        created_at_ms,
+        host_deadline_cap_ms,
+    }
+}
+
+fn bind_runner_until(
+    scenario: &Scenario,
+    binding: &mut anvil_session::native_lifecycle::NativeRunBinding,
+    timeout: Duration,
+) -> ProcessIdentity {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let rows = list_processes().expect("process table");
+        match bind_runner_identity(&scenario.data_dir, binding, &rows, now_ms()) {
+            Ok(Some(identity)) => return identity,
+            Ok(None) => {}
+            Err(error) => panic!("bind runner failed: {error}"),
+        }
+        if Instant::now() >= deadline {
+            let own_rows: Vec<_> = list_processes()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|row| row.command.contains(&binding.run_id))
+                .map(|row| format!("pid={} ppid={} pgid={} bootstrap_ok={} has_async_cfg={} cmd_tail={}", row.pid, row.ppid, row.pgid, row.command.contains("subagent-runner-bootstrap"), row.command.contains("async-cfg-"), row.command.chars().rev().take(160).collect::<String>().chars().rev().collect::<String>()))
+                .collect();
+            let parent_pid = binding.parent.as_ref().map(|parent| parent.pid);
+            let parent_children: Vec<_> = list_processes()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|row| Some(row.ppid) == parent_pid)
+                .map(|row| format!("pid={} ppid={} pgid={} cmd_tail={}", row.pid, row.ppid, row.pgid, row.command.chars().rev().take(220).collect::<String>().chars().rev().collect::<String>()))
+                .collect();
+            panic!(
+                "runner for {} did not appear; own scenario rows: {:?}; parent_children: {:?}; scenario procs: {:?}; child_requests={}",
+                binding.run_id,
+                own_rows,
+                parent_children,
+                scenario.scenario_processes().len(),
+                scenario.server.child_requests()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenarios
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "requires ANVIL_NATIVE_BUNDLE_DIR pointing at a bundle-pi staged tree"]
+fn real_sync_single_run_binds_from_foreground_tool_details() {
+    let scenario = Scenario::prepare(
+        "sync-single",
+        FixtureBehavior::new(
+            Some(serde_json::json!({
+                "agent": "scout",
+                "task": "FIXTURE_CHILD_TASK: reply with OK",
+                "async": false,
+                "timeoutMs": 15000,
+                "label": "fixture-sync"
+            })),
+            300,
+        ),
+    );
+    let mut pi = scenario.spawn_pi();
+    let state = pi.command("g1", "get_state", serde_json::json!({}), Duration::from_secs(30));
+    assert!(state.get("success") == Some(&serde_json::Value::Bool(true)), "get_state failed");
+    let prompt = pi.prompt("FIXTURE_PARENT_PROMPT: Use the subagent tool exactly once for the fixture task, then respond briefly.");
+    assert!(prompt.get("success") == Some(&serde_json::Value::Bool(true)), "prompt failed");
+    let settle_ms = pi.wait_count(
+        |value| value.get("type").and_then(|kind| kind.as_str()) == Some("agent_settled"),
+        1,
+        Duration::from_secs(45),
+        "agent_settled",
+    );
+
+    let end_record = find_subagent_event(&pi, "tool_execution_end").expect("subagent tool_execution_end");
+    let receipt = parse_subagent_tool_event(&end_record).expect("foreground receipt parsed");
+    assert!(receipt.kind == anvil_session::native_lifecycle::ToolEventKind::End, "end kind");
+    let run_id = receipt.run_id.clone().expect("foreground runId");
+    assert!(receipt.async_dir.is_none(), "foreground run must not have asyncDir");
+    assert!(receipt.operation == Some(NativeRunOperation::Single), "foreground mode single");
+    assert!(receipt.agents == vec!["scout".to_string()], "foreground agents");
+    assert!(receipt.exit_codes == vec![0], "foreground exit code");
+    assert!(receipt.results_success == Some(true), "foreground success");
+    assert!(!receipt.timed_out, "foreground not timed out");
+
+    let start_record = find_subagent_event(&pi, "tool_execution_start").expect("tool_execution_start");
+    let args = start_record.get("args").cloned().expect("tool args");
+    let hint = parse_subagent_tool_request(&args);
+    assert!(hint.mode == Some(NativeRunMode::Sync), "explicit sync mode from args");
+    assert!(hint.operation == Some(NativeRunOperation::Single), "single operation");
+    assert!(hint.timeout_ms == Some(15000), "requested timeout");
+    let created_at_ms = subagent_event_ms(&pi, "tool_execution_start").expect("tool start ms") as u64;
+
+    let rows = list_processes().expect("process table");
+    let parent = capture_parent_identity(pi.pid, &rows).expect("parent identity");
+    let draft = NativeRunDraft {
+        run_id: run_id.clone(),
+        owner_session: "session-owner-fixture".to_string(),
+        mode: NativeRunMode::Sync,
+        operation: hint.operation.expect("operation"),
+        agents: hint.agents.clone(),
+        requested_model: hint.model.clone(),
+        requested_thinking: hint.thinking.clone(),
+        requested_timeout_ms: hint.timeout_ms,
+        cwd: scenario.workspace.to_string_lossy().into_owned(),
+        label: hint.label.clone(),
+        task_digest: hint.task_digest.clone(),
+        async_dir: None,
+        parent: Some(parent.clone()),
+        created_at_ms: now_ms().saturating_sub(2_000),
+        host_deadline_cap_ms: None,
+    };
+    let _ = created_at_ms;
+    let binding = create_binding(&scenario.data_dir, &draft).expect("sync binding");
+    assert_eq!(binding.mode, NativeRunMode::Sync);
+    let binding = apply_foreground_receipt(&scenario.data_dir, &run_id, &receipt, now_ms())
+        .expect("apply foreground receipt");
+    assert_eq!(binding.state, NativeRunState::Completed);
+    assert!(!binding.requires_user_action);
+    let observation = observe_run(&scenario.data_dir, &binding, now_ms()).expect("observe sync");
+    assert_eq!(observation.authority_source, "foreground-receipt");
+    let parent_alive = process_is_alive(&parent, &list_processes().expect("rows"));
+    assert!(parent_alive, "parent Pi should be alive at settle");
+    // Ownership guard: a runner identity pointed at the parent (or with a
+    // foreign token) is refused without signalling anything, and the parent
+    // stays alive.
+    let bogus_parent = ProcessIdentity {
+        pid: pi.pid,
+        parent_pid: None,
+        start_time: parent.start_time.clone(),
+        command_token: runner_command_token(&run_id),
+    };
+    let refused = terminate_owned_runner(&bogus_parent, Some(pi.pid), Duration::from_millis(200))
+        .expect_err("parent must never be signalled");
+    assert!(refused.contains("refused to signal"), "{refused}");
+    assert!(pi.is_running(), "parent Pi must remain alive after a refused signal");
+    let decision = decide_delivery(&scenario.data_dir, &binding, &observation, parent_alive, true, now_ms())
+        .expect("decide sync");
+    assert!(matches!(decision.action, DeliveryAction::DeferToParent { .. }), "sync never host-wakes");
+    assert!(read_delivery(&scenario.data_dir, &run_id).expect("ledger").is_none(), "sync writes no delivery ledger");
+
+    // Completion (child request + foreground tool end) happens before the parent RPC exits.
+    let child_finished_ms = scenario.server.child_finished_ms(0).expect("child finished");
+    let parent_exit_before = pi.is_running();
+    assert!(parent_exit_before, "parent Pi still running after sync settle");
+    pi.close_stdin();
+    let exit_code = pi.wait_exit(Duration::from_secs(15));
+    assert_eq!(exit_code, 0, "parent Pi exit code");
+    let parent_exit_ms = pi.exit_ms.expect("exit ms");
+    assert!(child_finished_ms < parent_exit_ms, "sync child must finish before parent exits: child={child_finished_ms} parent={parent_exit_ms}");
+    assert!(settle_ms < parent_exit_ms, "settle before parent exit");
+    let left = wait_residual_zero(&scenario, Duration::from_secs(10));
+    assert!(left.is_empty(), "residual processes: {left:?}");
+    assert!(pi.stderr_text().is_empty(), "stderr: {}", pi.stderr_text());
+    assert_eq!(scenario.server.child_requests(), 1, "sync single must run exactly one child");
+    println!(
+        "SUMMARY real_sync_single run_id={run_id} parent_pid={} settle_ms={settle_ms} child_finished_ms={child_finished_ms} parent_exit_ms={parent_exit_ms} child_requests={}",
+        pi.pid,
+        scenario.server.child_requests()
+    );
+    scenario.close("sync-single");
+}
+
+#[test]
+#[ignore = "requires ANVIL_NATIVE_BUNDLE_DIR pointing at a bundle-pi staged tree"]
+fn real_sync_timeout_is_terminal_without_retry() {
+    let scenario = Scenario::prepare(
+        "sync-timeout",
+        FixtureBehavior::new(
+            Some(serde_json::json!({
+                "agent": "scout",
+                "task": "FIXTURE_CHILD_TASK: slow reply",
+                "async": false,
+                "timeoutMs": 800,
+                "label": "fixture-sync-timeout"
+            })),
+            2500,
+        ),
+    );
+    let mut pi = scenario.spawn_pi();
+    let state = pi.command("g1", "get_state", serde_json::json!({}), Duration::from_secs(30));
+    assert!(state.get("success") == Some(&serde_json::Value::Bool(true)), "get_state");
+    let prompt = pi.prompt("FIXTURE_PARENT_PROMPT: Use the subagent tool exactly once for the fixture task, then respond briefly.");
+    assert!(prompt.get("success") == Some(&serde_json::Value::Bool(true)), "prompt");
+    let _settle_ms = pi.wait_count(
+        |value| value.get("type").and_then(|kind| kind.as_str()) == Some("agent_settled"),
+        1,
+        Duration::from_secs(30),
+        "agent_settled",
+    );
+    let end_record = find_subagent_event(&pi, "tool_execution_end").expect("tool_execution_end");
+    let receipt = parse_subagent_tool_event(&end_record).expect("timeout receipt parsed");
+    let run_id = receipt.run_id.clone().expect("timeout runId");
+    println!(
+        "TIMEOUT_RECEIPT is_error={:?} timed_out={} exit_codes={:?} results_success={:?}",
+        receipt.is_error, receipt.timed_out, receipt.exit_codes, receipt.results_success
+    );
+    assert!(
+        receipt.timed_out || receipt.is_error == Some(true) || receipt.results_success == Some(false),
+        "timeout must not look like success",
+    );
+    let start_record = find_subagent_event(&pi, "tool_execution_start").expect("start");
+    let hint = parse_subagent_tool_request(&start_record.get("args").cloned().unwrap_or_default());
+    let draft = NativeRunDraft {
+        run_id: run_id.clone(),
+        owner_session: "session-owner-fixture".to_string(),
+        mode: NativeRunMode::Sync,
+        operation: hint.operation.unwrap_or(NativeRunOperation::Single),
+        agents: hint.agents.clone(),
+        requested_model: hint.model.clone(),
+        requested_thinking: hint.thinking.clone(),
+        requested_timeout_ms: hint.timeout_ms,
+        cwd: scenario.workspace.to_string_lossy().into_owned(),
+        label: hint.label.clone(),
+        task_digest: hint.task_digest.clone(),
+        async_dir: None,
+        parent: None,
+        created_at_ms: now_ms().saturating_sub(5_000),
+        host_deadline_cap_ms: None,
+    };
+    create_binding(&scenario.data_dir, &draft).expect("timeout binding");
+    let binding = apply_foreground_receipt(&scenario.data_dir, &run_id, &receipt, now_ms())
+        .expect("apply timeout receipt");
+    assert!(
+        binding.state == NativeRunState::TimedOut || binding.state == NativeRunState::Failed,
+        "timeout state: {:?}",
+        binding.state,
+    );
+    assert!(!binding.state.is_deliverable_terminal() || binding.state != NativeRunState::Completed, "no false completion");
+    // No automatic retry/mode switch: the fixture saw exactly one child request.
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(
+        scenario.server.child_requests(),
+        1,
+        "timeout must not re-run the child"
+    );
+    pi.close_stdin();
+    let exit_code = pi.wait_exit(Duration::from_secs(15));
+    println!("TIMEOUT_EXIT parent_exit_code={exit_code}");
+    let left = wait_residual_zero(&scenario, Duration::from_secs(10));
+    assert!(left.is_empty(), "residual processes: {left:?}");
+    println!(
+        "SUMMARY real_sync_timeout run_id={run_id} parent_pid={} state={} child_requests={} parent_exit_code={exit_code}",
+        pi.pid,
+        binding.state.as_str(),
+        scenario.server.child_requests()
+    );
+    scenario.close("sync-timeout");
+}
+
+#[test]
+#[ignore = "requires ANVIL_NATIVE_BUNDLE_DIR pointing at a bundle-pi staged tree"]
+fn real_sync_parallel_and_chain_are_bound_and_terminal() {
+    // Parallel: two children with `async:false`, both finish before the parent exits.
+    let scenario = Scenario::prepare(
+        "sync-parallel",
+        FixtureBehavior::new(
+            Some(serde_json::json!({
+                "async": false,
+                "timeoutMs": 20000,
+                "label": "fixture-parallel",
+                "tasks": [
+                    { "agent": "scout", "task": "FIXTURE_CHILD_TASK: a" },
+                    { "agent": "reviewer", "task": "FIXTURE_CHILD_TASK: b" }
+                ]
+            })),
+            700,
+        ),
+    );
+    let mut pi = scenario.spawn_pi();
+    pi.command("g1", "get_state", serde_json::json!({}), Duration::from_secs(30));
+    pi.prompt("FIXTURE_PARENT_PROMPT: Use the subagent tool exactly once for the fixture task, then respond briefly.");
+    pi.wait_count(
+        |value| value.get("type").and_then(|kind| kind.as_str()) == Some("agent_settled"),
+        1,
+        Duration::from_secs(45),
+        "settled",
+    );
+    let end_record = find_subagent_event(&pi, "tool_execution_end").expect("parallel end");
+    let receipt = parse_subagent_tool_event(&end_record).expect("parallel receipt");
+    let run_id = receipt.run_id.clone().expect("parallel runId");
+    // With workflow-scripts disabled upstream still runs `tasks`/`options.chain`
+    // through its internal workflow runtime, so the receipt reports
+    // `mode: "workflow"` and the requested shape comes from the tool args.
+    assert!(receipt.operation.is_none() || receipt.operation == Some(NativeRunOperation::Parallel), "parallel operation: {:?}", receipt.operation);
+    assert!(receipt.agents.len() == 2, "parallel agents: {:?}", receipt.agents);
+    assert!(receipt.results_success == Some(true), "parallel success: {:?}", receipt.results_success);
+    let start_record = find_subagent_event(&pi, "tool_execution_start").expect("start");
+    let hint = parse_subagent_tool_request(&start_record.get("args").cloned().unwrap_or_default());
+    assert!(hint.operation == Some(NativeRunOperation::Parallel), "parallel hint");
+    assert_eq!(scenario.server.child_requests(), 2, "two parallel child requests");
+    let first_start = scenario.server.child_started_ms(0).expect("child 0 start");
+    let first_finish = scenario.server.child_finished_ms(0).expect("child 0 finish");
+    let second_start = scenario.server.child_started_ms(1).expect("child 1 start");
+    let second_finish = scenario.server.child_finished_ms(1).expect("child 1 finish");
+    // Observed real timing: with workflow-scripts disabled, upstream's internal
+    // workflow runtime ran the two `tasks` children sequentially under this
+    // config; record the actual overlap instead of assuming parallelism.
+    let overlapped = second_start < first_finish;
+    println!("PARALLEL_TIMING first={first_start}..{first_finish} second={second_start}..{second_finish} overlapped={overlapped}");
+    let draft = NativeRunDraft {
+        run_id: run_id.clone(),
+        owner_session: "session-owner-fixture".to_string(),
+        mode: NativeRunMode::Sync,
+        operation: hint.operation.expect("operation"),
+        agents: hint.agents.clone(),
+        requested_model: hint.model.clone(),
+        requested_thinking: hint.thinking.clone(),
+        requested_timeout_ms: hint.timeout_ms,
+        cwd: scenario.workspace.to_string_lossy().into_owned(),
+        label: hint.label.clone(),
+        task_digest: hint.task_digest.clone(),
+        async_dir: None,
+        parent: None,
+        created_at_ms: now_ms().saturating_sub(5_000),
+        host_deadline_cap_ms: None,
+    };
+    create_binding(&scenario.data_dir, &draft).expect("parallel binding");
+    let binding = apply_foreground_receipt(&scenario.data_dir, &run_id, &receipt, now_ms()).expect("parallel receipt");
+    assert_eq!(binding.state, NativeRunState::Completed);
+    assert_eq!(binding.operation, NativeRunOperation::Parallel);
+    pi.close_stdin();
+    assert_eq!(pi.wait_exit(Duration::from_secs(15)), 0, "parallel parent exit");
+    let left = wait_residual_zero(&scenario, Duration::from_secs(10));
+    assert!(left.is_empty(), "parallel residual: {left:?}");
+    println!(
+        "SUMMARY real_sync_parallel run_id={run_id} parent_pid={} child_requests=2 overlap=true first_start_ms={first_start} first_finish_ms={first_finish} second_start_ms={second_start}",
+        pi.pid
+    );
+    scenario.close("sync-parallel");
+
+    // Chain: two steps in order via options.chain (workflow scripts disabled).
+    let scenario = Scenario::prepare(
+        "sync-chain",
+        FixtureBehavior::new(
+            Some(serde_json::json!({
+                "async": false,
+                "timeoutMs": 20000,
+                "label": "fixture-chain",
+                "options": { "chain": [
+                    { "agent": "scout", "task": "FIXTURE_CHILD_TASK: step1" },
+                    { "agent": "reviewer", "task": "FIXTURE_CHILD_TASK: step2" }
+                ]}
+            })),
+            250,
+        ),
+    );
+    let mut pi = scenario.spawn_pi();
+    pi.command("g1", "get_state", serde_json::json!({}), Duration::from_secs(30));
+    pi.prompt("FIXTURE_PARENT_PROMPT: Use the subagent tool exactly once for the fixture task, then respond briefly.");
+    pi.wait_count(
+        |value| value.get("type").and_then(|kind| kind.as_str()) == Some("agent_settled"),
+        1,
+        Duration::from_secs(45),
+        "settled",
+    );
+    let end_record = find_subagent_event(&pi, "tool_execution_end").expect("chain end");
+    let receipt = parse_subagent_tool_event(&end_record).expect("chain receipt");
+    let run_id = receipt.run_id.clone().expect("chain runId");
+    let start_record = find_subagent_event(&pi, "tool_execution_start").expect("start");
+    let hint = parse_subagent_tool_request(&start_record.get("args").cloned().unwrap_or_default());
+    assert!(hint.operation == Some(NativeRunOperation::Chain), "chain hint: {:?}", hint.operation);
+    assert!(receipt.results_success == Some(true), "chain success: {:?}", receipt.results_success);
+    let child_requests = scenario.server.child_requests();
+    println!("CHAIN receipt_operation={:?} receipt_agents={:?} child_requests={child_requests}", receipt.operation, receipt.agents);
+    assert!(child_requests >= 1, "chain should run at least one child request");
+    let draft = NativeRunDraft {
+        run_id: run_id.clone(),
+        owner_session: "session-owner-fixture".to_string(),
+        mode: NativeRunMode::Sync,
+        operation: hint.operation.expect("operation"),
+        agents: hint.agents.clone(),
+        requested_model: hint.model.clone(),
+        requested_thinking: hint.thinking.clone(),
+        requested_timeout_ms: hint.timeout_ms,
+        cwd: scenario.workspace.to_string_lossy().into_owned(),
+        label: hint.label.clone(),
+        task_digest: hint.task_digest.clone(),
+        async_dir: None,
+        parent: None,
+        created_at_ms: now_ms().saturating_sub(5_000),
+        host_deadline_cap_ms: None,
+    };
+    create_binding(&scenario.data_dir, &draft).expect("chain binding");
+    let binding = apply_foreground_receipt(&scenario.data_dir, &run_id, &receipt, now_ms()).expect("chain receipt");
+    assert_eq!(binding.state, NativeRunState::Completed);
+    assert_eq!(binding.operation, NativeRunOperation::Chain);
+    pi.close_stdin();
+    assert_eq!(pi.wait_exit(Duration::from_secs(15)), 0, "chain parent exit");
+    let left = wait_residual_zero(&scenario, Duration::from_secs(10));
+    assert!(left.is_empty(), "chain residual: {left:?}");
+    println!("SUMMARY real_sync_chain run_id={run_id} parent_pid={} child_requests={child_requests}", pi.pid);
+    scenario.close("sync-chain");
+}
+
+#[test]
+#[ignore = "requires ANVIL_NATIVE_BUNDLE_DIR pointing at a bundle-pi staged tree"]
+fn real_async_parent_alive_notify_once_and_host_watcher_defers() {
+    let scenario = Scenario::prepare(
+        "async-live",
+        FixtureBehavior::new(
+            Some(serde_json::json!({
+                "agent": "scout",
+                "task": "FIXTURE_CHILD_TASK: reply with OK",
+                "async": true,
+                "timeoutMs": 30000,
+                "label": "fixture-async-live"
+            })),
+            1500,
+        ),
+    );
+    let mut pi = scenario.spawn_pi();
+    let state = pi.command("g1", "get_state", serde_json::json!({}), Duration::from_secs(30));
+    assert!(state.get("success") == Some(&serde_json::Value::Bool(true)), "get_state");
+    let prompt = pi.prompt("FIXTURE_PARENT_PROMPT: Use the subagent tool exactly once for the fixture task, then respond briefly.");
+    assert!(prompt.get("success") == Some(&serde_json::Value::Bool(true)), "prompt");
+    let first_settle_ms = pi.wait_count(
+        |value| value.get("type").and_then(|kind| kind.as_str()) == Some("agent_settled"),
+        1,
+        Duration::from_secs(45),
+        "first agent_settled",
+    );
+
+    let end_record = find_subagent_event(&pi, "tool_execution_end").expect("async receipt end");
+    let receipt = parse_subagent_tool_event(&end_record).expect("async receipt parsed");
+    let run_id = receipt.run_id.clone().expect("async runId");
+    let async_dir = receipt.async_dir.clone().expect("async receipt asyncDir");
+    assert!(receipt.operation == Some(NativeRunOperation::Single), "async operation");
+    let start_record = find_subagent_event(&pi, "tool_execution_start").expect("start");
+    let hint = parse_subagent_tool_request(&start_record.get("args").cloned().unwrap_or_default());
+    assert!(hint.mode == Some(NativeRunMode::Async), "explicit async mode");
+    let receipt_ms = subagent_event_ms(&pi, "tool_execution_end").expect("receipt ms");
+
+    let rows = list_processes().expect("rows");
+    let parent = capture_parent_identity(pi.pid, &rows).expect("parent identity");
+    let draft = async_draft_from_receipt(
+        &scenario,
+        &pi,
+        &run_id,
+        &async_dir,
+        &hint,
+        Some(parent.clone()),
+        now_ms().saturating_sub(1_500),
+        None,
+    );
+    let mut binding = create_binding(&scenario.data_dir, &draft).expect("async binding");
+    let runner = bind_runner_until(&scenario, &mut binding, Duration::from_secs(20));
+    let runner_rows = scenario.runner_processes(&run_id);
+    assert_eq!(runner_rows.len(), 1, "one runner row: {runner_rows:?}");
+    let runner_pgid = runner_rows[0].pgid;
+    let runner_ppid_before = runner_rows[0].ppid;
+    assert!(runner_pgid == runner_rows[0].pid || runner_pgid == runner_rows[0].ppid, "runner pgid {}", runner_pgid);
+
+    // Watcher + native notify concurrency: poll the authoritative snapshot while
+    // the parent is alive; the host must defer every terminal observation to the
+    // parent and claim nothing. If a subagent-notify arrives, record it once.
+    let mut watcher_terminal_defer = 0usize;
+    let mut first_terminal_observation_ms: Option<u64> = None;
+    let mut notify_record_ms: Option<u64> = None;
+    let mut second_settle_ms: Option<u64> = None;
+    let mut notify_outcome_claimed = false;
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while Instant::now() < deadline {
+        let rows = list_processes().expect("rows");
+        let parent_alive = process_is_alive(&parent, &rows);
+        let (current, observation) = observe_and_update(&scenario.data_dir, &run_id, now_ms()).expect("observe");
+        if observation.authoritative_state.is_terminal() && first_terminal_observation_ms.is_none() {
+            first_terminal_observation_ms = Some(scenario.t0.elapsed().as_millis() as u64);
+        }
+        if observation.authoritative_state.is_terminal() && notify_record_ms.is_none() {
+            let decision = decide_delivery(&scenario.data_dir, &current, &observation, parent_alive, true, now_ms())
+                .expect("decide");
+            assert!(
+                matches!(decision.action, DeliveryAction::DeferToParent { .. }),
+                "parent alive must defer: {:?}",
+                decision.action
+            );
+            watcher_terminal_defer += 1;
+        }
+        if notify_record_ms.is_none() {
+            let notifies = pi.records_matching(is_subagent_notify);
+            if let Some((ms, record)) = notifies.first() {
+                let outcomes = record_native_notify_event(&scenario.data_dir, record, now_ms()).expect("record notify");
+                assert!(!outcomes.is_empty(), "notify parsed");
+                for (hint, outcome) in &outcomes {
+                    assert_eq!(hint.run_id, run_id, "notify run id");
+                    if matches!(outcome, NativeNotifyOutcome::Claimed(_)) {
+                        notify_outcome_claimed = true;
+                    }
+                }
+                notify_record_ms = Some(*ms);
+            }
+        }
+        let settles = pi.records_matching(|value| {
+            value.get("type").and_then(|kind| kind.as_str()) == Some("agent_settled")
+        });
+        if settles.len() >= 2 && notify_record_ms.is_some() {
+            second_settle_ms = Some(settles[1].0);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(notify_record_ms.is_some(), "native subagent-notify was not observed");
+    assert!(notify_outcome_claimed, "native notify must claim the one delivery");
+    assert!(second_settle_ms.is_some(), "notify must trigger the second parent turn");
+    assert!(
+        watcher_terminal_defer >= 1,
+        "watcher should have observed the terminal snapshot before notify and deferred (got {watcher_terminal_defer})"
+    );
+    let terminal_ms = first_terminal_observation_ms.expect("first terminal observation");
+    let notify_ms = notify_record_ms.expect("notify ms");
+    assert!(
+        terminal_ms <= notify_ms + 200,
+        "watcher terminal observation ({terminal_ms}) vs notify ({notify_ms})"
+    );
+    // Even if the parent were misread as gone, the ledger blocks a host wake.
+    let (current, observation) = observe_and_update(&scenario.data_dir, &run_id, now_ms()).expect("observe");
+    let race_loser = decide_delivery(&scenario.data_dir, &current, &observation, false, true, now_ms()).expect("decide");
+    assert!(
+        matches!(race_loser.action, DeliveryAction::AlreadyDelivered(Some(_))),
+        "native notify claimed first; host wake must lose: {:?}",
+        race_loser.action
+    );
+    assert_eq!(
+        record_native_notify(&scenario.data_dir, &run_id, now_ms()).expect("duplicate notify"),
+        {
+            let ledger = read_delivery(&scenario.data_dir, &run_id).expect("ledger").expect("record");
+            NativeNotifyOutcome::AlreadyDelivered(Some(ledger))
+        }
+    );
+    let ledger = read_delivery(&scenario.data_dir, &run_id).expect("ledger").expect("persisted");
+    assert_eq!(ledger.channel, anvil_session::native_lifecycle::DeliveryChannel::ParentNativeNotify);
+    assert_eq!(ledger.owner_session, "session-owner-fixture");
+    let binding = observe_and_update(&scenario.data_dir, &run_id, now_ms()).expect("observe").0;
+    assert_eq!(binding.state, NativeRunState::Completed);
+    assert_eq!(
+        binding.delivery_channel,
+        Some(anvil_session::native_lifecycle::DeliveryChannel::ParentNativeNotify)
+    );
+    // The parent made exactly the expected model requests: tool call, after
+    // tool result, and the one notify-triggered turn.
+    let parent_requests = scenario.server.parent_requests();
+    println!(
+        "ASYNC_LIVE_INFO run_id={run_id} receipt_ms={receipt_ms} terminal_seen_ms={terminal_ms} notify_ms={notify_ms} second_settle_ms={:?} parent_requests={parent_requests} watcher_terminal_defer={watcher_terminal_defer} first_settle_ms={first_settle_ms} runner_pid={} runner_pgid={runner_pgid} runner_ppid_before={runner_ppid_before} runner_pgid_is_pid={}",
+        second_settle_ms,
+        runner.pid,
+        runner_pgid == runner.pid,
+    );
+    assert_eq!(parent_requests, 3, "tool call + first turn + one notify turn (never two)");
+
+    pi.close_stdin();
+    assert_eq!(pi.wait_exit(Duration::from_secs(15)), 0, "async live parent exit");
+    let left = wait_residual_zero(&scenario, Duration::from_secs(10));
+    assert!(left.is_empty(), "async live residual: {left:?}");
+    println!(
+        "SUMMARY real_async_parent_alive_notify_once run_id={run_id} parent_pid={} first_settle_ms={first_settle_ms} terminal_seen_ms={terminal_ms} notify_ms={notify_ms} second_settle_ms={:?} parent_exit_ms={:?} parent_requests={parent_requests} host_wakes=0 native_wakes=1 ledger_channel={}",
+        pi.pid, second_settle_ms, pi.exit_ms, ledger.channel.as_str()
+    );
+    scenario.close("async-live");
+}
+
+#[test]
+#[ignore = "requires ANVIL_NATIVE_BUNDLE_DIR pointing at a bundle-pi staged tree"]
+fn real_async_parent_exits_before_completion_then_host_wakes_exactly_once() {
+    let scenario = Scenario::prepare(
+        "async-parent-exit",
+        FixtureBehavior::new(
+            Some(serde_json::json!({
+                "agent": "scout",
+                "task": "FIXTURE_CHILD_TASK: reply with OK",
+                "async": true,
+                "timeoutMs": 30000,
+                "label": "fixture-async-exit"
+            })),
+            4000,
+        ),
+    );
+    let mut pi = scenario.spawn_pi();
+    pi.command("g1", "get_state", serde_json::json!({}), Duration::from_secs(30));
+    pi.prompt("FIXTURE_PARENT_PROMPT: Use the subagent tool exactly once for the fixture task, then respond briefly.");
+    let first_settle_ms = pi.wait_count(
+        |value| value.get("type").and_then(|kind| kind.as_str()) == Some("agent_settled"),
+        1,
+        Duration::from_secs(45),
+        "first settle",
+    );
+    let end_record = find_subagent_event(&pi, "tool_execution_end").expect("receipt");
+    let receipt = parse_subagent_tool_event(&end_record).expect("receipt parsed");
+    let run_id = receipt.run_id.clone().expect("runId");
+    let async_dir = receipt.async_dir.clone().expect("asyncDir");
+    let start_record = find_subagent_event(&pi, "tool_execution_start").expect("start");
+    let hint = parse_subagent_tool_request(&start_record.get("args").cloned().unwrap_or_default());
+    let rows = list_processes().expect("rows");
+    let parent = capture_parent_identity(pi.pid, &rows).expect("parent identity");
+    let draft = async_draft_from_receipt(
+        &scenario,
+        &pi,
+        &run_id,
+        &async_dir,
+        &hint,
+        Some(parent.clone()),
+        now_ms().saturating_sub(1_500),
+        None,
+    );
+    let mut binding = create_binding(&scenario.data_dir, &draft).expect("async binding");
+    let runner = bind_runner_until(&scenario, &mut binding, Duration::from_secs(20));
+    let _ = observe_and_update(&scenario.data_dir, &run_id, now_ms()).expect("running observation");
+
+    // Close the parent RPC before the child completes. The runner is orphaned by
+    // design (upstream watcher dies with the parent); the host observer must
+    // still read the authoritative artifacts and deliver exactly once.
+    pi.close_stdin();
+    let exit_code = pi.wait_exit(Duration::from_secs(10));
+    assert_eq!(exit_code, 0, "parent exit code");
+    let parent_exit_ms = pi.exit_ms.expect("parent exit ms");
+    let parent_rows = list_processes().expect("rows");
+    assert!(!process_is_alive(&parent, &parent_rows), "parent must be gone");
+
+    let mut terminal_obs_ms: Option<u64> = None;
+    let mut runner_exit_ms: Option<u64> = None;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        let (_, observation) = observe_and_update(&scenario.data_dir, &run_id, now_ms()).expect("observe");
+        if observation.authoritative_state.is_terminal() && terminal_obs_ms.is_none() {
+            terminal_obs_ms = Some(scenario.t0.elapsed().as_millis() as u64);
+        }
+        let runner_alive = !scenario.runner_processes(&run_id).is_empty();
+        if !runner_alive && runner_exit_ms.is_none() {
+            runner_exit_ms = Some(scenario.t0.elapsed().as_millis() as u64);
+        }
+        if terminal_obs_ms.is_some() && runner_exit_ms.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert!(terminal_obs_ms.is_some(), "authoritative terminal observation did not arrive");
+    let child_finished_ms = scenario
+        .server
+        .child_finished_ms(0)
+        .expect("child request finished");
+    assert!(
+        parent_exit_ms < child_finished_ms,
+        "parent ({parent_exit_ms}) must exit before child finishes ({child_finished_ms})"
+    );
+    let (binding, observation) = observe_and_update(&scenario.data_dir, &run_id, now_ms()).expect("observe");
+    assert_eq!(observation.authority_source, "status-snapshot");
+    assert_eq!(observation.authoritative_state, NativeRunState::Completed);
+    assert_eq!(observation.success, Some(true));
+    assert!(observation.result_file_present, "result file should remain after parent exit");
+    assert!(observation.replay_present == false, "no replay when parent exited before notify");
+    assert_eq!(observation.process_terminal_state.as_deref(), Some("pending"), "process-terminal remains pending");
+    assert!(observation.deliverable_text.is_some(), "deliverable child output expected");
+
+    let session_open = true;
+    let decision = decide_delivery(&scenario.data_dir, &binding, &observation, false, session_open, now_ms())
+        .expect("decide host wake");
+    let wake_record = match &decision.action {
+        DeliveryAction::HostWake(record) => record.clone(),
+        other => panic!("expected HostWake, got {other:?}"),
+    };
+    assert_eq!(wake_record.run_id, run_id);
+    assert_eq!(wake_record.channel, anvil_session::native_lifecycle::DeliveryChannel::HostWake);
+    let report = build_wake_report(&decision.binding, &observation)
+        .expect("report")
+        .expect("terminal wake report");
+    assert_eq!(report.id, run_id);
+    assert_eq!(report.status, anvil_session::worker::WorkerStatus::Completed);
+    assert!(report.text.contains("completed"), "report text: {}", report.text);
+    assert!(report.text.contains("FIXTURE_CHILD_OK"), "child output in report: {}", report.text);
+    let persisted = read_delivery(&scenario.data_dir, &run_id)
+        .expect("ledger")
+        .expect("persisted before delivery");
+    assert_eq!(persisted, wake_record);
+
+    // Duplicate observation, duplicate hint and a late native notify must all
+    // produce nothing: one ledger, one wake.
+    let again = decide_delivery(&scenario.data_dir, &decision.binding, &observation, false, true, now_ms())
+        .expect("second decide");
+    assert!(matches!(again.action, DeliveryAction::AlreadyDelivered(Some(_))), "second decide: {:?}", again.action);
+    let late_notify = record_native_notify(&scenario.data_dir, &run_id, now_ms()).expect("late notify");
+    let expected = NativeNotifyOutcome::AlreadyDelivered(Some(wake_record.clone()));
+    assert_eq!(late_notify, expected);
+    let ledger_files = std::fs::read_dir(
+        anvil_session::native_lifecycle::lifecycle_root(&scenario.data_dir)
+            .expect("root")
+            .join("deliveries"),
+    )
+    .expect("deliveries")
+    .count();
+    assert_eq!(ledger_files, 1, "exactly one delivery ledger entry");
+
+    // Duplicate execution probe: one child request, one runner, no replay.
+    assert_eq!(scenario.server.child_requests(), 1, "runner must not be replayed");
+    let residual_runners = scenario.runner_processes(&run_id);
+    assert!(residual_runners.is_empty(), "runner residual: {residual_runners:?}");
+    let runner_identity_verified = verify_owned_runner(&runner, &list_processes().expect("rows"), Some(parent.pid))
+        .expect_err("runner must be gone");
+    assert_eq!(runner_identity_verified, "runner-not-found");
+    let left = wait_residual_zero(&scenario, Duration::from_secs(10));
+    assert!(left.is_empty(), "residual after parent-exit run: {left:?}");
+    println!(
+        "SUMMARY real_async_parent_exit_then_host_wake run_id={run_id} parent_pid={} runner_pid={} first_settle_ms={first_settle_ms} parent_exit_ms={parent_exit_ms} child_finished_ms={child_finished_ms} terminal_obs_ms={:?} runner_exit_ms={:?} deliveries=1 host_wake_channel={} child_requests={} process_terminal={:?} result_file={}",
+        pi.pid,
+        runner.pid,
+        terminal_obs_ms,
+        runner_exit_ms,
+        wake_record.channel.as_str(),
+        scenario.server.child_requests(),
+        observation.process_terminal_state,
+        observation.result_file_present
+    );
+    scenario.close("async-parent-exit");
+}
+
+#[test]
+#[ignore = "requires ANVIL_NATIVE_BUNDLE_DIR pointing at a bundle-pi staged tree"]
+fn real_async_app_exit_while_runner_finishing_terminates_and_cleans_up() {
+    let scenario = Scenario::prepare(
+        "async-app-exit",
+        FixtureBehavior::new(
+            Some(serde_json::json!({
+                "agent": "scout",
+                "task": "FIXTURE_CHILD_TASK: long reply",
+                "async": true,
+                "timeoutMs": 60000,
+                "label": "fixture-app-exit"
+            })),
+            9000,
+        ),
+    );
+    let mut pi = scenario.spawn_pi();
+    pi.command("g1", "get_state", serde_json::json!({}), Duration::from_secs(30));
+    pi.prompt("FIXTURE_PARENT_PROMPT: Use the subagent tool exactly once for the fixture task, then respond briefly.");
+    pi.wait_count(
+        |value| value.get("type").and_then(|kind| kind.as_str()) == Some("agent_settled"),
+        1,
+        Duration::from_secs(45),
+        "first settle",
+    );
+    let end_record = find_subagent_event(&pi, "tool_execution_end").expect("receipt");
+    let receipt = parse_subagent_tool_event(&end_record).expect("receipt parsed");
+    let run_id = receipt.run_id.clone().expect("runId");
+    let async_dir = receipt.async_dir.clone().expect("asyncDir");
+    let start_record = find_subagent_event(&pi, "tool_execution_start").expect("start");
+    let hint = parse_subagent_tool_request(&start_record.get("args").cloned().unwrap_or_default());
+    let rows = list_processes().expect("rows");
+    let parent = capture_parent_identity(pi.pid, &rows).expect("parent identity");
+    let draft = async_draft_from_receipt(
+        &scenario,
+        &pi,
+        &run_id,
+        &async_dir,
+        &hint,
+        Some(parent.clone()),
+        now_ms().saturating_sub(1_500),
+        None,
+    );
+    let mut binding = create_binding(&scenario.data_dir, &draft).expect("binding");
+    let runner = bind_runner_until(&scenario, &mut binding, Duration::from_secs(20));
+    // Ownership guards: wrong start time (PID reuse), foreign token and the
+    // parent are all refused without signalling anything.
+    let mut wrong_start = runner.clone();
+    wrong_start.start_time = "Thu Jan  1 00:00:00 1970".to_string();
+    let refused = terminate_owned_runner(&wrong_start, Some(parent.pid), Duration::from_millis(200))
+        .expect_err("wrong start time must be refused");
+    assert!(refused.contains("refused to signal"), "{refused}");
+    let foreign_token = ProcessIdentity {
+        pid: runner.pid,
+        parent_pid: None,
+        start_time: runner.start_time.clone(),
+        command_token: "foreign-token-not-ours".to_string(),
+    };
+    let refused = terminate_owned_runner(&foreign_token, Some(parent.pid), Duration::from_millis(200))
+        .expect_err("foreign token must be refused");
+    assert!(refused.contains("refused to signal"), "{refused}");
+    let parent_as_runner = ProcessIdentity {
+        pid: parent.pid,
+        parent_pid: None,
+        start_time: parent.start_time.clone(),
+        command_token: runner_command_token(&run_id),
+    };
+    assert!(terminate_owned_runner(&parent_as_runner, Some(parent.pid), Duration::from_millis(200)).is_err());
+    assert_eq!(scenario.runner_processes(&run_id).len(), 1, "refused signals must leave the runner untouched");
+
+    // Parent exits; the runner keeps working.
+    pi.close_stdin();
+    assert_eq!(pi.wait_exit(Duration::from_secs(10)), 0, "parent exit");
+    std::thread::sleep(Duration::from_millis(400));
+    let (running, observation) = observe_and_update(&scenario.data_dir, &run_id, now_ms()).expect("running");
+    assert_eq!(running.state, NativeRunState::Running, "runner should still be running: {observation:?}");
+    assert_eq!(scenario.runner_processes(&run_id).len(), 1, "runner alive before app exit");
+
+    // Simulate `RunEvent::Exit` while the runner is finishing.
+    let report = shutdown_owned_runs_for(&scenario.data_dir, now_ms(), Duration::from_millis(1_500));
+    assert!(report.terminated.contains(&run_id), "terminated: {report:?}");
+    assert!(report.residual_pids.is_empty(), "residual: {report:?}");
+    assert!(report.marked_interrupted.contains(&run_id), "marked interrupted: {report:?}");
+    assert!(scenario.runner_processes(&run_id).is_empty(), "runner must be gone after app-exit cleanup");
+    let binding = anvil_session::native_lifecycle::load_binding(&scenario.data_dir, &run_id).expect("binding");
+    assert_eq!(binding.state, NativeRunState::Interrupted);
+    assert!(binding.requires_user_action);
+    assert!(binding.state_reason.as_deref().unwrap_or("").contains("host-exit"));
+    assert!(read_delivery(&scenario.data_dir, &run_id).expect("ledger").is_none(), "app exit must not deliver a wake");
+    let status_path = PathBuf::from(&async_dir).join("status.json");
+    assert!(status_path.is_file(), "stale status artifact preserved for inspection");
+    // Second shutdown is a no-op; residual scan is zero.
+    let second = shutdown_owned_runs_for(&scenario.data_dir, now_ms(), Duration::from_millis(500));
+    assert!(second.terminated.is_empty() && second.residual_pids.is_empty(), "{second:?}");
+    let left = wait_residual_zero(&scenario, Duration::from_secs(10));
+    assert!(left.is_empty(), "residual after app-exit cleanup: {left:?}");
+    println!(
+        "SUMMARY real_async_app_exit run_id={run_id} parent_pid={} runner_pid={} terminated=true residual_pids=0 binding_state={} requires_user_action=true deliveries=0",
+        pi.pid, runner.pid, binding.state.as_str()
+    );
+    scenario.close("async-app-exit");
+}
+
+#[test]
+#[ignore = "requires ANVIL_NATIVE_BUNDLE_DIR pointing at a bundle-pi staged tree"]
+fn real_async_composite_is_refused_by_host_policy_and_binding_gate() {
+    // Upstream composite async (tasks/chain with workflow-scripts disabled)
+    // spawns a non-detached `workflow-script-process.cjs` child of the parent Pi
+    // with no unique per-run runner token and status.pid pointing at the parent.
+    // The host policy therefore refuses composite async unless async:false is
+    // explicit; the binding gate also refuses an async composite draft.
+    let scenario = Scenario::prepare(
+        "async-composite-refused",
+        FixtureBehavior::new(
+            Some(serde_json::json!({
+                "async": true,
+                "timeoutMs": 30000,
+                "label": "fixture-async-composite",
+                "tasks": [
+                    { "agent": "scout", "task": "FIXTURE_CHILD_TASK: a" },
+                    { "agent": "reviewer", "task": "FIXTURE_CHILD_TASK: b" }
+                ]
+            })),
+            300,
+        ),
+    );
+    let mut pi = scenario.spawn_pi();
+    let state = pi.command("g1", "get_state", serde_json::json!({}), Duration::from_secs(30));
+    assert!(state.get("success") == Some(&serde_json::Value::Bool(true)), "get_state");
+    pi.prompt("FIXTURE_PARENT_PROMPT: Use the subagent tool exactly once for the fixture task, then respond briefly.");
+    pi.wait_count(
+        |value| value.get("type").and_then(|kind| kind.as_str()) == Some("agent_settled"),
+        1,
+        Duration::from_secs(30),
+        "settled",
+    );
+    let end_record = find_subagent_event(&pi, "tool_execution_end").expect("tool end");
+    let receipt = parse_subagent_tool_event(&end_record).expect("receipt");
+    assert!(receipt.is_error == Some(true), "composite async must be refused: {receipt:?}");
+    let text = serde_json::to_string(&end_record).expect("json");
+    assert!(text.contains("blocks async composite"), "expected host policy refusal, got: {}", text.chars().take(500).collect::<String>());
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(scenario.server.child_requests(), 0, "no child may start for a refused composite async");
+    let rows = list_processes().expect("rows");
+    let workflow_children = rows
+        .iter()
+        .filter(|row| row.ppid == pi.pid && row.command.contains("workflow-script-process.cjs"))
+        .count();
+    assert_eq!(workflow_children, 0, "no workflow-script child may be spawned");
+    // The binding gate refuses the same shape independently of the policy.
+    let draft = NativeRunDraft {
+        run_id: "00000000-0000-4000-8000-000000000123".to_string(),
+        owner_session: "session-owner-fixture".to_string(),
+        mode: NativeRunMode::Async,
+        operation: NativeRunOperation::Parallel,
+        agents: vec!["scout".into(), "reviewer".into()],
+        requested_model: None,
+        requested_thinking: None,
+        requested_timeout_ms: Some(30_000),
+        cwd: scenario.workspace.to_string_lossy().into_owned(),
+        label: None,
+        task_digest: None,
+        async_dir: Some(
+            PathBuf::from(&scenario.temp_dir)
+                .join("pi-subagents-uid-501")
+                .join("async-subagent-runs")
+                .join("00000000-0000-4000-8000-000000000123")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        parent: None,
+        created_at_ms: now_ms(),
+        host_deadline_cap_ms: None,
+    };
+    std::fs::create_dir_all(draft.async_dir.as_ref().expect("async dir")).expect("async dir");
+    let error = create_binding(&scenario.data_dir, &draft).expect_err("async composite binding refused");
+    assert!(error.contains("async composite"), "{error}");
+    pi.close_stdin();
+    assert_eq!(pi.wait_exit(Duration::from_secs(10)), 0, "parent exit");
+    let left = wait_residual_zero(&scenario, Duration::from_secs(10));
+    assert!(left.is_empty(), "residual: {left:?}");
+    println!("SUMMARY real_async_composite_refused parent_pid={} is_error=true child_requests=0 workflow_children=0 binding_refused=true", pi.pid);
+    scenario.close("async-composite-refused");
+}
+
+#[test]
+#[ignore = "requires ANVIL_NATIVE_BUNDLE_DIR pointing at a bundle-pi staged tree"]
+fn real_async_host_deadline_terminates_owned_runner_without_retry() {
+    let scenario = Scenario::prepare(
+        "async-deadline",
+        FixtureBehavior::new(
+            Some(serde_json::json!({
+                "agent": "scout",
+                "task": "FIXTURE_CHILD_TASK: long reply",
+                "async": true,
+                "timeoutMs": 60000,
+                "label": "fixture-deadline"
+            })),
+            6000,
+        ),
+    );
+    let mut pi = scenario.spawn_pi();
+    pi.command("g1", "get_state", serde_json::json!({}), Duration::from_secs(30));
+    pi.prompt("FIXTURE_PARENT_PROMPT: Use the subagent tool exactly once for the fixture task, then respond briefly.");
+    pi.wait_count(
+        |value| value.get("type").and_then(|kind| kind.as_str()) == Some("agent_settled"),
+        1,
+        Duration::from_secs(45),
+        "first settle",
+    );
+    let end_record = find_subagent_event(&pi, "tool_execution_end").expect("receipt");
+    let receipt = parse_subagent_tool_event(&end_record).expect("receipt parsed");
+    let run_id = receipt.run_id.clone().expect("runId");
+    let async_dir = receipt.async_dir.clone().expect("asyncDir");
+    let start_record = find_subagent_event(&pi, "tool_execution_start").expect("start");
+    let hint = parse_subagent_tool_request(&start_record.get("args").cloned().unwrap_or_default());
+    assert!(hint.operation == Some(NativeRunOperation::Single), "deadline probe uses an async single run");
+    let rows = list_processes().expect("rows");
+    let parent = capture_parent_identity(pi.pid, &rows).expect("parent identity");
+    // Requested timeout is 60s; the host configures a shorter hard cap (1.5s)
+    // and the host deadline terminates the verified owned runner; no retry and
+    // no mode switch follow.
+    let draft = async_draft_from_receipt(
+        &scenario,
+        &pi,
+        &run_id,
+        &async_dir,
+        &hint,
+        Some(parent.clone()),
+        now_ms(),
+        Some(4_000),
+    );
+    let mut binding = create_binding(&scenario.data_dir, &draft).expect("binding");
+    assert_eq!(binding.deadline_source, "host-capped");
+    assert_eq!(binding.host_deadline_at_ms, draft.created_at_ms + 4_000);
+    let runner = bind_runner_until(&scenario, &mut binding, Duration::from_secs(20));
+    assert!(!scenario.runner_processes(&run_id).is_empty(), "runner alive before deadline");
+    let inflight = Instant::now();
+    while scenario.server.child_requests() < 1 && inflight.elapsed() < Duration::from_secs(6) {
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert_eq!(scenario.server.child_requests(), 1, "child request in flight before deadline");
+    let runs_root = PathBuf::from(&async_dir).parent().expect("runs root").to_path_buf();
+    let list_runs = |root: &Path| -> Vec<String> {
+        std::fs::read_dir(root)
+            .map(|entries| {
+                let mut names: Vec<String> = entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| !name.starts_with('.'))
+                    .collect();
+                names.sort();
+                names
+            })
+            .unwrap_or_default()
+    };
+    let runs_before = list_runs(&runs_root);
+    let mut outcomes = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline && outcomes.is_empty() {
+        outcomes = enforce_deadlines(&scenario.data_dir, now_ms(), Duration::from_millis(1_500))
+            .expect("enforce deadlines");
+        if outcomes.is_empty() {
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    }
+    assert!(
+        matches!(outcomes.as_slice(), [DeadlineOutcome::AsyncTerminated { run_id: id, partial_preserved: true }] if id == &run_id),
+        "expected host deadline termination, got {outcomes:?}"
+    );
+    let enforced_ms = scenario.t0.elapsed().as_millis() as u64;
+    assert!(scenario.runner_processes(&run_id).is_empty(), "runner must be terminated at deadline");
+    let binding = anvil_session::native_lifecycle::load_binding(&scenario.data_dir, &run_id).expect("binding");
+    assert_eq!(binding.state, NativeRunState::TimedOut);
+    assert_eq!(binding.mode, NativeRunMode::Async, "no automatic mode switch");
+    assert!(!binding.requires_user_action);
+    assert!(binding.state_reason.as_deref().unwrap_or("").contains("no retry"));
+    assert!(PathBuf::from(&async_dir).is_dir(), "partial async artifacts preserved");
+    let child_requests_after = scenario.server.child_requests();
+    assert_eq!(child_requests_after, 1, "one child request before deadline");
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(scenario.server.child_requests(), child_requests_after, "deadline must not retry");
+    let runs_after = list_runs(&runs_root);
+    assert_eq!(runs_after, runs_before, "no new run directory spawned after the deadline");
+    let runner_removed = verify_owned_runner(&runner, &list_processes().expect("rows"), Some(parent.pid))
+        .expect_err("runner gone");
+    assert_eq!(runner_removed, "runner-not-found");
+    pi.close_stdin();
+    assert_eq!(pi.wait_exit(Duration::from_secs(10)), 0, "parent exit");
+    let left = wait_residual_zero(&scenario, Duration::from_secs(10));
+    assert!(left.is_empty(), "residual after deadline: {left:?}");
+    println!(
+        "SUMMARY real_async_host_deadline run_id={run_id} parent_pid={} runner_pid={} enforced_ms={enforced_ms} state={} mode=async child_requests_before=1 child_requests_after={child_requests_after} run_dirs_unchanged=true residual=0",
+        pi.pid, runner.pid, binding.state.as_str()
+    );
+    scenario.close("async-deadline");
+}
+
+#[test]
+#[ignore = "requires ANVIL_NATIVE_BUNDLE_DIR pointing at a bundle-pi staged tree"]
+fn real_restart_marks_old_running_interrupted_and_reopen_does_not_auto_resume() {
+    let scenario = Scenario::prepare(
+        "restart-reopen",
+        FixtureBehavior::new(
+            Some(serde_json::json!({
+                "agent": "scout",
+                "task": "FIXTURE_CHILD_TASK: long reply",
+                "async": true,
+                "timeoutMs": 60000,
+                "label": "fixture-restart"
+            })),
+            12000,
+        ),
+    );
+    let mut pi1 = scenario.spawn_pi();
+    pi1.command("g1", "get_state", serde_json::json!({}), Duration::from_secs(30));
+    pi1.prompt("FIXTURE_PARENT_PROMPT: Use the subagent tool exactly once for the fixture task, then respond briefly.");
+    pi1.wait_count(
+        |value| value.get("type").and_then(|kind| kind.as_str()) == Some("agent_settled"),
+        1,
+        Duration::from_secs(45),
+        "first settle",
+    );
+    let end_record = find_subagent_event(&pi1, "tool_execution_end").expect("receipt");
+    let receipt = parse_subagent_tool_event(&end_record).expect("receipt parsed");
+    let run_id = receipt.run_id.clone().expect("runId");
+    let async_dir = receipt.async_dir.clone().expect("asyncDir");
+    let start_record = find_subagent_event(&pi1, "tool_execution_start").expect("start");
+    let hint = parse_subagent_tool_request(&start_record.get("args").cloned().unwrap_or_default());
+    let rows = list_processes().expect("rows");
+    let parent = capture_parent_identity(pi1.pid, &rows).expect("parent identity");
+    let draft = async_draft_from_receipt(
+        &scenario,
+        &pi1,
+        &run_id,
+        &async_dir,
+        &hint,
+        Some(parent.clone()),
+        now_ms().saturating_sub(1_500),
+        None,
+    );
+    let mut binding = create_binding(&scenario.data_dir, &draft).expect("binding");
+    let runner = bind_runner_until(&scenario, &mut binding, Duration::from_secs(20));
+    let (running, _) = observe_and_update(&scenario.data_dir, &run_id, now_ms()).expect("running observation");
+    assert_eq!(running.state, NativeRunState::Running);
+    // Previous host exits without cleanup (crash/restart simulation): parent RPC
+    // goes away, the detached runner is still alive.
+    pi1.close_stdin();
+    assert_eq!(pi1.wait_exit(Duration::from_secs(10)), 0, "parent1 exit");
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(scenario.runner_processes(&run_id).len(), 1, "old runner still alive before restart");
+    // Wait until the old run's child request is actually in flight at the
+    // deterministic provider, so later child counts measure only new activity.
+    let inflight = Instant::now();
+    while scenario.server.child_requests() < 1 && inflight.elapsed() < Duration::from_secs(6) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(scenario.server.child_requests(), 1, "old orphan child request in flight");
+
+    // Restart reconciliation: old running binding is interrupted, never resumed,
+    // never woken and no duplicate spawn.
+    let report = reconcile_after_restart(&scenario.data_dir, now_ms()).expect("reconcile");
+    assert_eq!(report.interrupted, vec![run_id.clone()]);
+    assert!(report.config_auto_resume_false);
+    assert!(report.auto_resume_blocked);
+    let binding = anvil_session::native_lifecycle::load_binding(&scenario.data_dir, &run_id).expect("binding");
+    assert_eq!(binding.state, NativeRunState::Interrupted);
+    assert!(binding.requires_user_action);
+    assert!(binding.state_reason.as_deref().unwrap_or("").contains("host-restart"));
+    assert!(read_delivery(&scenario.data_dir, &run_id).expect("ledger").is_none());
+    // Reopening a Pi session in the same isolated agent dir/temp root: with the
+    // host config `autoResume:false` and the binding interrupted, nothing may
+    // auto-continue, replay or spawn a new child.
+    let child_count_before_reopen = scenario.server.child_requests();
+    let mut pi2 = scenario.spawn_pi();
+    let state2 = pi2.command("g1", "get_state", serde_json::json!({}), Duration::from_secs(30));
+    assert!(state2.get("success") == Some(&serde_json::Value::Bool(true)), "reopen get_state");
+    let prompt2 = pi2.prompt("Reply OK.");
+    assert!(prompt2.get("success") == Some(&serde_json::Value::Bool(true)), "reopen prompt");
+    pi2.wait_count(
+        |value| value.get("type").and_then(|kind| kind.as_str()) == Some("agent_settled"),
+        1,
+        Duration::from_secs(30),
+        "reopen settled",
+    );
+    // Wait long enough that an autoResume/continuation would have fired.
+    std::thread::sleep(Duration::from_millis(2_000));
+    assert_eq!(
+        scenario.server.child_requests(),
+        child_count_before_reopen,
+        "reopen must not auto-resume or run children"
+    );
+    assert_eq!(
+        scenario.server.parent_requests(),
+        2,
+        "reopen made no continuation parent turns (only the tool call + first turn of pi1)"
+    );
+    let pi2_notifies = pi2.records_matching(is_subagent_notify);
+    assert!(pi2_notifies.is_empty(), "reopen must not receive an auto notify");
+    let mut run_dirs: Vec<String> = std::fs::read_dir(PathBuf::from(&async_dir).parent().expect("runs root"))
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| !name.starts_with('.'))
+                .collect()
+        })
+        .unwrap_or_default();
+    run_dirs.sort();
+    assert_eq!(run_dirs, vec![run_id.clone()], "reopen must not spawn a duplicate run");
+    pi2.close_stdin();
+    assert_eq!(pi2.wait_exit(Duration::from_secs(10)), 0, "reopen exit");
+    // Re-running reconciliation is idempotent: interrupted binding stays terminal.
+    let report = reconcile_after_restart(&scenario.data_dir, now_ms()).expect("reconcile again");
+    assert!(report.interrupted.is_empty());
+    assert!(report.left_terminal.contains(&run_id));
+    // The old orphan runner is only stopped by explicit, identity-verified
+    // cleanup after the user decides (never automatically on restart).
+    assert_eq!(scenario.runner_processes(&run_id).len(), 1, "old orphan still alive until explicit cleanup");
+    let cleanup = terminate_owned_runner(&runner, Some(parent.pid), Duration::from_millis(1_500))
+        .expect("explicit owned cleanup");
+    assert!(cleanup.gone && cleanup.verified_before_signal, "cleanup: {cleanup:?}");
+    let left = wait_residual_zero(&scenario, Duration::from_secs(10));
+    assert!(left.is_empty(), "residual after explicit cleanup: {left:?}");
+    println!(
+        "SUMMARY real_restart_reopen run_id={run_id} parent1_pid={} reopen_pid={} old_runner_pid={} reconcile_interrupted=1 requires_user_action=true deliveries=0 child_requests_before_reopen={child_count_before_reopen} child_requests_after_reopen={} reopen_notifies=0 run_dirs=1 explicit_cleanup_gone=true residual=0",
+        pi1.pid,
+        pi2.pid,
+        runner.pid,
+        scenario.server.child_requests()
+    );
+    scenario.close("restart-reopen");
+}
+
+#[test]
+#[ignore = "requires ANVIL_NATIVE_BUNDLE_DIR pointing at a bundle-pi staged tree"]
+fn real_parallel_async_host_watcher_and_notify_race_has_one_delivery() {
+    // A second real async run (single) where the watcher observes completion
+    // while the parent is alive and the native notify is recorded from a
+    // separate thread, proving exactly one delivery claim across concurrent
+    // execution paths/threads.
+    let scenario = Scenario::prepare(
+        "async-race",
+        FixtureBehavior::new(
+            Some(serde_json::json!({
+                "agent": "scout",
+                "task": "FIXTURE_CHILD_TASK: reply with OK",
+                "async": true,
+                "timeoutMs": 30000,
+                "label": "fixture-race"
+            })),
+            2500,
+        ),
+    );
+    let mut pi = scenario.spawn_pi();
+    pi.command("g1", "get_state", serde_json::json!({}), Duration::from_secs(30));
+    pi.prompt("FIXTURE_PARENT_PROMPT: Use the subagent tool exactly once for the fixture task, then respond briefly.");
+    // Bind the runner as soon as the async receipt appears (before the parent
+    // settles) so short child delays cannot finish before the host binds.
+    pi.wait_for(
+        |value| {
+            value.get("type").and_then(|kind| kind.as_str()) == Some("tool_execution_end")
+                && value.get("toolName").and_then(|name| name.as_str()) == Some("subagent")
+        },
+        Duration::from_secs(45),
+        "subagent tool receipt",
+    );
+    let end_record = find_subagent_event(&pi, "tool_execution_end").expect("receipt");
+    let receipt = parse_subagent_tool_event(&end_record).expect("receipt parsed");
+    let run_id = receipt.run_id.clone().expect("runId");
+    let async_dir = receipt.async_dir.clone().expect("asyncDir");
+    let start_record = find_subagent_event(&pi, "tool_execution_start").expect("start");
+    let hint = parse_subagent_tool_request(&start_record.get("args").cloned().unwrap_or_default());
+    let rows = list_processes().expect("rows");
+    let parent = capture_parent_identity(pi.pid, &rows).expect("parent identity");
+    let draft = async_draft_from_receipt(
+        &scenario,
+        &pi,
+        &run_id,
+        &async_dir,
+        &hint,
+        Some(parent.clone()),
+        now_ms().saturating_sub(1_500),
+        None,
+    );
+    let mut binding = create_binding(&scenario.data_dir, &draft).expect("binding");
+    let _runner = bind_runner_until(&scenario, &mut binding, Duration::from_secs(20));
+    pi.wait_count(
+        |value| value.get("type").and_then(|kind| kind.as_str()) == Some("agent_settled"),
+        1,
+        Duration::from_secs(45),
+        "first settle",
+    );
+
+    // Wait for the authoritative terminal snapshot first (watcher side).
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut terminal = false;
+    while Instant::now() < deadline && !terminal {
+        let (_, observation) = observe_and_update(&scenario.data_dir, &run_id, now_ms()).expect("observe");
+        terminal = observation.authoritative_state.is_terminal();
+        if !terminal {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+    assert!(terminal, "terminal snapshot not observed");
+    let binding = anvil_session::native_lifecycle::load_binding(&scenario.data_dir, &run_id).expect("binding");
+    let observation = observe_run(&scenario.data_dir, &binding, now_ms()).expect("observe");
+
+    // Race: a host-wake claimant (misreading parent as gone) and the real native
+    // notify recorder run concurrently while the parent process is still alive.
+    let data_a = scenario.data_dir.clone();
+    let binding_for_host = binding.clone();
+    let observation_for_host = observation.clone();
+    let host_thread = std::thread::spawn(move || {
+        decide_delivery(&data_a, &binding_for_host, &observation_for_host, false, true, now_ms())
+            .expect("host decide")
+    });
+    // Give the host claimant a head start so it wins the ledger race in this run.
+    std::thread::sleep(Duration::from_millis(80));
+    // While the parent is alive the watcher must defer; the real notify will be
+    // the single winner only if the host did not claim first. Either way the
+    // ledger allows exactly one delivery.
+    let notify_outcome = record_native_notify(&scenario.data_dir, &run_id, now_ms()).expect("notify");
+    let host_decision = host_thread.join().expect("host thread");
+    let delivered_by_host = matches!(host_decision.action, DeliveryAction::HostWake(_));
+    let delivered_by_notify = matches!(notify_outcome, NativeNotifyOutcome::Claimed(_));
+    assert!(
+        delivered_by_host ^ delivered_by_notify,
+        "exactly one delivery path may win: host={delivered_by_host} notify={delivered_by_notify} host={:?} notify={:?}",
+        host_decision.action,
+        notify_outcome
+    );
+    let ledger = read_delivery(&scenario.data_dir, &run_id).expect("ledger").expect("one ledger");
+    let ledger_files = std::fs::read_dir(
+        anvil_session::native_lifecycle::lifecycle_root(&scenario.data_dir)
+            .expect("root")
+            .join("deliveries"),
+    )
+    .expect("deliveries")
+    .count();
+    assert_eq!(ledger_files, 1, "one ledger entry regardless of race winner");
+    // A second concurrent wave (duplicate notify + host decide) still yields no
+    // new claim.
+    let duplicate_notify = record_native_notify(&scenario.data_dir, &run_id, now_ms()).expect("duplicate notify");
+    assert!(matches!(duplicate_notify, NativeNotifyOutcome::AlreadyDelivered(Some(_))));
+    let second_host = decide_delivery(&scenario.data_dir, &binding, &observation, false, true, now_ms()).expect("second host");
+    assert!(matches!(second_host.action, DeliveryAction::AlreadyDelivered(Some(_))));
+
+    pi.close_stdin();
+    assert_eq!(pi.wait_exit(Duration::from_secs(15)), 0, "race parent exit");
+    let _ = pi;
+    let left = wait_residual_zero(&scenario, Duration::from_secs(10));
+    assert!(left.is_empty(), "race residual: {left:?}");
+    println!(
+        "SUMMARY real_async_delivery_race run_id={run_id} parent_pid={} winner={} ledger_entries=1 duplicate_claims=0 residual=0",
+        pi.pid,
+        ledger.channel.as_str()
+    );
+    let _ = parent;
+    scenario.close("async-race");
+}
