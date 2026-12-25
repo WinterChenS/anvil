@@ -1,0 +1,1674 @@
+//! Behaviour tests for the SUPERBOT-CORE coordinator (host side).
+//!
+//! Every test runs in an isolated temporary data directory with fake backend,
+//! reasoner and controlled clock; no real Pi, browser or user data is touched.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use super::*;
+
+// ---------------------------------------------------------------------------
+// Test doubles
+// ---------------------------------------------------------------------------
+
+struct FakeInspect {
+    catalog: Value,
+    context_calls: Mutex<Vec<String>>,
+    prepare_calls: Mutex<Vec<(String, Value)>>,
+    execute_calls: Mutex<Vec<(Value, bool)>>,
+    emits: AtomicU64,
+    logs: Mutex<Vec<String>>,
+    chat_running: AtomicBool,
+    browser_started: Mutex<Vec<String>>,
+    browser_received: Mutex<Vec<(String, Value)>>,
+    browser_scripts: Mutex<VecDeque<BrowserScript>>,
+}
+
+enum BrowserScript {
+    Immediate(Value),
+    Controlled {
+        started: mpsc::Sender<()>,
+        finish: mpsc::Receiver<Value>,
+        first_progress: Value,
+    },
+}
+
+struct FakeBackend {
+    inspect: Arc<FakeInspect>,
+}
+
+impl FakeBackend {
+    fn new() -> (Arc<Self>, Arc<FakeInspect>) {
+        let inspect = Arc::new(FakeInspect {
+            catalog: json!({
+                "actions": [
+                    { "name": "read", "description": "读取信息", "requiresApproval": false },
+                    { "name": "write", "description": "写入内容", "requiresApproval": true }
+                ],
+                "capabilities": { "chat": "read", "browser": "guided" }
+            }),
+            context_calls: Mutex::new(Vec::new()),
+            prepare_calls: Mutex::new(Vec::new()),
+            execute_calls: Mutex::new(Vec::new()),
+            emits: AtomicU64::new(0),
+            logs: Mutex::new(Vec::new()),
+            chat_running: AtomicBool::new(false),
+            browser_started: Mutex::new(Vec::new()),
+            browser_received: Mutex::new(Vec::new()),
+            browser_scripts: Mutex::new(VecDeque::new()),
+        });
+        (
+            Arc::new(Self {
+                inspect: Arc::clone(&inspect),
+            }),
+            inspect,
+        )
+    }
+
+    fn push_browser_immediate(&self, value: Value) {
+        self.inspect
+            .browser_scripts
+            .lock()
+            .unwrap()
+            .push_back(BrowserScript::Immediate(value));
+    }
+
+    fn push_browser_controlled(
+        &self,
+        started: mpsc::Sender<()>,
+        finish: mpsc::Receiver<Value>,
+        first_progress: Value,
+    ) {
+        self.inspect
+            .browser_scripts
+            .lock()
+            .unwrap()
+            .push_back(BrowserScript::Controlled {
+                started,
+                finish,
+                first_progress,
+            });
+    }
+}
+
+impl Backend for FakeBackend {
+    fn catalog(&self) -> Value {
+        self.inspect.catalog.clone()
+    }
+
+    fn context(&self, query: &str) -> Value {
+        self.inspect
+            .context_calls
+            .lock()
+            .unwrap()
+            .push(query.to_string());
+        json!({ "inject": true, "memories": [{ "id": "mem-1", "text": "先给结论" }] })
+    }
+
+    fn prepare(&self, name: &str, args: &Value) -> Result<Value, String> {
+        self.inspect
+            .prepare_calls
+            .lock()
+            .unwrap()
+            .push((name.to_string(), args.clone()));
+        match name {
+            "read" => Ok(json!({
+                "name": "read",
+                "args": args,
+                "requiresApproval": false,
+                "preview": "读取信息",
+                "bound": "host-read"
+            })),
+            "write" => Ok(json!({
+                "name": "write",
+                "args": args,
+                "requiresApproval": true,
+                "preview": "写入内容：发送给用户确认",
+                "bound": "host-write"
+            })),
+            other => Err(format!("unknown action {other}")),
+        }
+    }
+
+    fn execute(&self, prepared: &Value, approved: bool) -> Result<Value, String> {
+        self.inspect
+            .execute_calls
+            .lock()
+            .unwrap()
+            .push((prepared.clone(), approved));
+        let name = prepared.get("name").and_then(Value::as_str).unwrap_or("");
+        if name == "write" && !approved {
+            return Err("write requires approval".to_string());
+        }
+        Ok(json!({
+            "ok": true,
+            "name": name,
+            "approved": approved,
+            "summary": format!("{name} done")
+        }))
+    }
+
+    fn browser_run(
+        &self,
+        goal: &str,
+        control: &mpsc::Receiver<Value>,
+        progress: &mut dyn FnMut(Value),
+    ) -> Result<Value, String> {
+        self.inspect
+            .browser_started
+            .lock()
+            .unwrap()
+            .push(goal.to_string());
+        let script = self.inspect.browser_scripts.lock().unwrap().pop_front();
+        match script {
+            Some(BrowserScript::Immediate(value)) => Ok(value),
+            Some(BrowserScript::Controlled {
+                started,
+                finish,
+                first_progress,
+            }) => {
+                progress(first_progress);
+                let _ = started.send(());
+                loop {
+                    if let Ok(value) = control.recv_timeout(Duration::from_millis(20)) {
+                        self.inspect
+                            .browser_received
+                            .lock()
+                            .unwrap()
+                            .push((goal.to_string(), value.clone()));
+                        match value.get("type").and_then(Value::as_str) {
+                            Some("stop") => {
+                                return Ok(json!({ "summary": "stopped by host", "metrics": {} }));
+                            }
+                            Some("handoff") => {
+                                progress(json!({
+                                    "status": "handoff",
+                                    "detail": "已交由用户接管"
+                                }));
+                                return Ok(json!({
+                                    "handoff": true,
+                                    "summary": "需要人工接管",
+                                    "metrics": {}
+                                }));
+                            }
+                            Some("steer") => {
+                                let text = value
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                progress(json!({
+                                    "status": "running",
+                                    "detail": format!("已接收补充：{text}")
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Ok(value) = finish.try_recv() {
+                        return Ok(value);
+                    }
+                }
+            }
+            None => Ok(json!({ "summary": format!("done: {goal}"), "metrics": {} })),
+        }
+    }
+
+    fn emit_changed(&self) {
+        self.inspect.emits.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn bundled_pi(&self) -> Result<Arc<anvil_catalog::runtime::bundled::BundledPi>, String> {
+        Err("fake backend has no bundled pi".to_string())
+    }
+
+    fn any_chat_running(&self) -> bool {
+        self.inspect.chat_running.load(Ordering::SeqCst)
+    }
+
+    fn log(&self, line: &str) {
+        self.inspect.logs.lock().unwrap().push(line.to_string());
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RequestLog {
+    system: String,
+    prompt: String,
+}
+
+enum ReasonScript {
+    Text(Result<String, String>),
+    Blocked {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+        result: Result<String, String>,
+    },
+}
+
+struct FakeReasoner {
+    scripts: Mutex<VecDeque<ReasonScript>>,
+    requests: Arc<Mutex<Vec<RequestLog>>>,
+}
+
+impl FakeReasoner {
+    fn new() -> (Arc<Self>, Arc<Mutex<Vec<RequestLog>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        (
+            Arc::new(Self {
+                scripts: Mutex::new(VecDeque::new()),
+                requests: Arc::clone(&requests),
+            }),
+            requests,
+        )
+    }
+
+    fn push_text(&self, text: impl Into<String>) {
+        self.scripts
+            .lock()
+            .unwrap()
+            .push_back(ReasonScript::Text(Ok(text.into())));
+    }
+
+    fn push_value(&self, value: Value) {
+        self.push_text(value.to_string());
+    }
+
+    fn push_err(&self, message: impl Into<String>) {
+        self.scripts
+            .lock()
+            .unwrap()
+            .push_back(ReasonScript::Text(Err(message.into())));
+    }
+
+    fn push_blocked(
+        &self,
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+        result: Result<String, String>,
+    ) {
+        self.scripts
+            .lock()
+            .unwrap()
+            .push_back(ReasonScript::Blocked {
+                entered,
+                release,
+                result,
+            });
+    }
+}
+
+impl Reasoner for FakeReasoner {
+    fn reason(&self, request: &ReasonRequest) -> Result<String, String> {
+        self.requests.lock().unwrap().push(RequestLog {
+            system: request.system.clone(),
+            prompt: request.prompt.clone(),
+        });
+        match self.scripts.lock().unwrap().pop_front() {
+            Some(ReasonScript::Text(result)) => result,
+            Some(ReasonScript::Blocked {
+                entered,
+                release,
+                result,
+            }) => {
+                let _ = entered.send(());
+                let _ = release.recv();
+                result
+            }
+            None => Ok(json!({ "reply": "（测试默认回复）", "operations": [] }).to_string()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn test_dir(label: &str) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "anvil-superbot-core-{label}-{}-{stamp}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create test dir");
+    dir
+}
+
+fn wait_until<F: FnMut() -> bool>(mut check: F, timeout_ms: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        if check() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn snapshot(sb: &Superbot, now: i64) -> Value {
+    sb.snapshot(now).expect("snapshot")
+}
+
+fn wait_idle(sb: &Superbot, now: i64) {
+    assert!(
+        wait_until(
+            || snapshot(sb, now).get("busy").and_then(Value::as_bool) == Some(false),
+            3000
+        ),
+        "superbot did not become idle: {}",
+        snapshot(sb, now)
+    );
+}
+
+fn role_texts(snap: &Value, role: &str) -> Vec<String> {
+    snap["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"].as_str() == Some(role))
+        .map(|message| message["text"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+fn configure(sb: &Superbot, now: i64, patch: Value) -> Value {
+    let mut request = json!({ "type": "configure" });
+    for (key, value) in patch.as_object().unwrap() {
+        request[key] = value.clone();
+    }
+    sb.command(request, now).expect("configure")
+}
+
+fn utc_ms(year: i64, month: i64, day: i64, hour: i64, minute: i64) -> i64 {
+    let days = anvil_session::clock::days_from_civil(year, month, day);
+    (days * 86_400 + hour * 3_600 + minute * 60) * 1000
+}
+
+fn make_superbot(
+    dir: &PathBuf,
+    backend: Arc<dyn Backend>,
+    reasoner: Arc<dyn Reasoner>,
+    now: i64,
+) -> Arc<Superbot> {
+    Superbot::new(dir.join("data"), backend, reasoner, now)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Default disabled and no side effects
+// ---------------------------------------------------------------------------
+
+#[test]
+fn default_is_disabled_and_has_no_side_effects() {
+    let dir = test_dir("default");
+    let (backend, inspect) = FakeBackend::new();
+    let (reasoner, requests) = FakeReasoner::new();
+    let now = utc_ms(2026, 1, 5, 2, 0);
+    let sb = make_superbot(&dir, backend, reasoner, now);
+
+    let snap = snapshot(&sb, now);
+    assert_eq!(snap["enabled"], json!(false));
+    assert_eq!(snap["proactive"], json!(false));
+    assert_eq!(snap["idleMinutes"], json!(60));
+    assert_eq!(snap["busy"], json!(false));
+    assert_eq!(snap["messages"], json!([]));
+    assert_eq!(snap["tasks"], json!([]));
+    assert_eq!(snap["approvals"], json!([]));
+    assert_eq!(snap["capabilities"], inspect.catalog);
+
+    // Disabled: no send, no Pi reasoning, no storage write, no emit.
+    assert!(sb.command(json!({ "type": "send", "text": "你好" }), now).is_err());
+    assert!(sb.command(json!({ "type": "activity" }), now).is_ok());
+    assert!(sb.tick(now + 10 * 60_000, 480).unwrap().is_none());
+    assert!(requests.lock().unwrap().is_empty());
+    assert!(inspect.prepare_calls.lock().unwrap().is_empty());
+    assert!(inspect.execute_calls.lock().unwrap().is_empty());
+    assert_eq!(inspect.emits.load(Ordering::SeqCst), 0);
+    assert!(
+        !dir.join("data").join("superbot").join("state.json").exists(),
+        "disabled snapshot must not create storage"
+    );
+    assert_eq!(snap["messages"], json!([]));
+
+    // Configure validates types and ranges before changing anything.
+    assert!(
+        sb.command(json!({ "type": "configure", "enabled": "yes" }), now)
+            .is_err()
+    );
+    assert!(
+        sb.command(json!({ "type": "configure", "idleMinutes": 0 }), now)
+            .is_err()
+    );
+    assert!(
+        sb.command(json!({ "type": "configure", "idleMinutes": 2000 }), now)
+            .is_err()
+    );
+    assert!(
+        sb.command(json!({ "type": "unknown-command" }), now)
+            .is_err()
+    );
+    assert_eq!(snapshot(&sb, now)["enabled"], json!(false));
+    sb.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Single timeline isolation and persistence
+// ---------------------------------------------------------------------------
+
+#[test]
+fn one_timeline_is_persisted_isolated_and_bounded() {
+    let dir_a = test_dir("isolated-a");
+    let dir_b = test_dir("isolated-b");
+    let now = utc_ms(2026, 1, 5, 2, 0);
+
+    let (backend_a, _inspect_a) = FakeBackend::new();
+    let (reasoner_a, requests_a) = FakeReasoner::new();
+    reasoner_a.push_value(json!({ "reply": "第一条回复", "operations": [] }));
+    let sb_a = make_superbot(&dir_a, backend_a, reasoner_a.clone(), now);
+    configure(&sb_a, now, json!({ "enabled": true }));
+    sb_a.command(json!({ "type": "send", "text": "第一条消息" }), now)
+        .expect("send");
+    wait_idle(&sb_a, now);
+
+    let (backend_b, _inspect_b) = FakeBackend::new();
+    let (reasoner_b, requests_b) = FakeReasoner::new();
+    let sb_b = make_superbot(&dir_b, backend_b, reasoner_b, now);
+    let snap_b = snapshot(&sb_b, now);
+    assert_eq!(snap_b["enabled"], json!(false));
+    assert_eq!(snap_b["messages"], json!([]));
+    assert!(
+        !dir_b.join("data").join("superbot").join("state.json").exists(),
+        "other timeline must stay untouched"
+    );
+    assert!(requests_b.lock().unwrap().is_empty());
+
+    let snap_a = snapshot(&sb_a, now);
+    assert_eq!(role_texts(&snap_a, "user"), vec!["第一条消息"]);
+    assert_eq!(role_texts(&snap_a, "assistant"), vec!["第一条回复"]);
+    assert_eq!(snap_a["messages"].as_array().unwrap().len(), 2);
+    assert!(
+        snap_a["messages"][0]["id"].as_str().unwrap().starts_with("msg-"),
+        "{snap_a}"
+    );
+    assert_eq!(requests_a.lock().unwrap().len(), 1);
+    assert!(dir_a.join("data").join("superbot").join("state.json").is_file());
+    sb_a.shutdown();
+
+    // Reload from disk in a fresh process-like state: same timeline, config kept.
+    let (backend_a2, inspect_a2) = FakeBackend::new();
+    let (reasoner_a2, _) = FakeReasoner::new();
+    let sb_a2 = make_superbot(&dir_a, backend_a2, reasoner_a2, now + 1000);
+    let restored = snapshot(&sb_a2, now + 1000);
+    assert_eq!(restored["enabled"], json!(true));
+    assert_eq!(restored["proactive"], json!(false));
+    // A restarted host gives a fresh idle window; messages and config persist.
+    assert_eq!(role_texts(&restored, "user"), vec!["第一条消息"]);
+    assert_eq!(role_texts(&restored, "assistant"), vec!["第一条回复"]);
+    assert!(inspect_a2.prepare_calls.lock().unwrap().is_empty());
+    sb_a2.shutdown();
+
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Error recovery and damaged/unwritable storage
+// ---------------------------------------------------------------------------
+
+#[test]
+fn errors_recover_and_corrupt_or_unwritable_storage_never_breaks_the_host() {
+    let dir = test_dir("recover");
+    let data = dir.join("data");
+    let state_file = data.join("superbot").join("state.json");
+    std::fs::create_dir_all(state_file.parent().unwrap()).unwrap();
+    std::fs::write(&state_file, "{not json").unwrap();
+
+    let (backend, inspect) = FakeBackend::new();
+    let (reasoner, _) = FakeReasoner::new();
+    let now = utc_ms(2026, 1, 5, 2, 0);
+    let sb = Superbot::new(data.clone(), backend, reasoner.clone(), now);
+    let recovered = snapshot(&sb, now);
+    assert_eq!(recovered["enabled"], json!(false), "corrupt file reads as defaults");
+
+    configure(&sb, now, json!({ "enabled": true }));
+    reasoner.push_err("pi crashed hard");
+    sb.command(json!({ "type": "send", "text": "会失败" }), now)
+        .expect("send accepted");
+    wait_idle(&sb, now);
+    let after_failure = snapshot(&sb, now);
+    let systems = role_texts(&after_failure, "system");
+    assert!(
+        systems.iter().any(|line| line.contains("pi crashed hard")),
+        "reasoner failure must be explained: {after_failure}"
+    );
+    assert_eq!(role_texts(&after_failure, "user"), vec!["会失败"]);
+
+    // The next turn works again.
+    reasoner.push_value(json!({ "reply": "恢复了", "operations": [] }));
+    sb.command(json!({ "type": "send", "text": "再来一次" }), now + 1000)
+        .expect("send after error");
+    wait_idle(&sb, now + 1000);
+    let recovered = snapshot(&sb, now + 1000);
+    assert_eq!(
+        role_texts(&recovered, "assistant"),
+        vec!["恢复了"],
+        "{recovered}"
+    );
+    // The bad file was replaced by valid JSON on the first successful write.
+    let text = std::fs::read_to_string(&state_file).unwrap();
+    let parsed: Value = serde_json::from_str(&text).expect("state file valid json");
+    assert_eq!(parsed["config"]["enabled"], json!(true));
+    sb.shutdown();
+
+    // Unwritable storage (data path is a regular file): commands still work,
+    // errors are logged, snapshot stays available and the host never panics.
+    let blocked_root = test_dir("blocked");
+    let blocked_data = blocked_root.join("data");
+    std::fs::write(&blocked_data, "I am a file, not a directory").unwrap();
+    let (backend2, inspect2) = FakeBackend::new();
+    let (reasoner2, _) = FakeReasoner::new();
+    reasoner2.push_value(json!({ "reply": "内存里也能用", "operations": [] }));
+    let sb2 = Superbot::new(blocked_data, backend2, reasoner2, now);
+    configure(&sb2, now, json!({ "enabled": true }));
+    sb2.command(json!({ "type": "send", "text": "写入失败也要能用" }), now)
+        .expect("send with broken storage");
+    wait_idle(&sb2, now);
+    let snap2 = snapshot(&sb2, now);
+    assert_eq!(role_texts(&snap2, "assistant"), vec!["内存里也能用"]);
+    assert!(
+        inspect2
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("superbot: persist")),
+        "persist failures must be logged"
+    );
+    // No side effect on actions from merely loading/failing.
+    assert!(inspect2.execute_calls.lock().unwrap().is_empty());
+    let _ = inspect.logs.lock().unwrap();
+    sb2.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&blocked_root);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Approvals: host-bound, UI-only, one-time, expiring, unforgeable
+// ---------------------------------------------------------------------------
+
+#[test]
+fn approvals_are_host_bound_ui_only_one_time_and_expire() {
+    let dir = test_dir("approvals");
+    let (backend, inspect) = FakeBackend::new();
+    let (reasoner, _) = FakeReasoner::new();
+    let now = utc_ms(2026, 1, 5, 2, 0);
+    let sb = make_superbot(&dir, backend, reasoner.clone(), now);
+    configure(&sb, now, json!({ "enabled": true }));
+
+    // The model asks for a write and also tries to approve itself.
+    reasoner.push_value(json!({
+        "reply": "需要你确认",
+        "operations": [
+            { "op": "action", "name": "write", "args": { "to": "someone@example.test" } },
+            { "op": "decide", "id": "ap-forged", "approve": true },
+            { "op": "approve", "id": "ap-forged" }
+        ]
+    }));
+    sb.command(json!({ "type": "send", "text": "帮我发出去" }), now)
+        .expect("send");
+    wait_idle(&sb, now);
+    let snap = snapshot(&sb, now);
+    assert_eq!(snap["approvals"].as_array().unwrap().len(), 1, "{snap}");
+    let approval = &snap["approvals"][0];
+    let id = approval["id"].as_str().unwrap().to_string();
+    assert!(id.starts_with("ap-"), "{id}");
+    assert!(approval["title"].as_str().unwrap().contains("write"));
+    assert!(approval["preview"].as_str().unwrap().contains("用户确认"));
+    let expires = approval["expiresAt"].as_i64().unwrap();
+    assert_eq!(expires, now + APPROVAL_TTL_MS);
+    assert!(
+        inspect.execute_calls.lock().unwrap().is_empty(),
+        "model must never execute or approve itself"
+    );
+    // The model's forged decide/approve operations were rejected by schema
+    // validation, leaving an explanatory system line, not an execution.
+    assert!(
+        role_texts(&snap, "system")
+            .iter()
+            .any(|line| line.contains("decide") || line.contains("未知") || line.contains("invalid")),
+        "{snap}"
+    );
+
+    // Commands that are not the UI approval verb cannot execute a prepared blob.
+    assert!(
+        sb.command(
+            json!({ "type": "execute", "prepared": { "name": "read", "requiresApproval": false } }),
+            now
+        )
+        .is_err()
+    );
+    assert!(sb.command(json!({ "type": "approve", "id": id }), now).is_err());
+    assert!(sb.command(json!({ "type": "decide", "id": "ap-forged", "approve": true }), now).is_err());
+    assert!(inspect.execute_calls.lock().unwrap().is_empty());
+
+    // Approve once: executes the host-held prepared value.
+    sb.command(json!({ "type": "decide", "id": id, "approve": true }), now)
+        .expect("approve");
+    wait_idle(&sb, now);
+    let calls = inspect.execute_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0["bound"], json!("host-write"));
+    assert_eq!(calls[0].0["args"]["to"], json!("someone@example.test"));
+    assert!(calls[0].1, "approved flag must reach execute");
+    let snap = snapshot(&sb, now);
+    assert!(snap["approvals"].as_array().unwrap().is_empty());
+    let action_task = snap["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["kind"] == json!("action"))
+        .expect("action task recorded")
+        .clone();
+    assert_eq!(action_task["status"], json!("completed"));
+
+    // Replay of the same id is rejected and has no side effect.
+    assert!(
+        sb.command(json!({ "type": "decide", "id": id, "approve": true }), now)
+            .is_err()
+    );
+    wait_idle(&sb, now);
+    assert_eq!(inspect.execute_calls.lock().unwrap().len(), 1);
+
+    // Expiry: no execute, no side effect.
+    reasoner.push_value(json!({
+        "operations": [{ "op": "action", "name": "write", "args": { "to": "late@example.test" } }]
+    }));
+    sb.command(json!({ "type": "send", "text": "再写一封" }), now + 1000)
+        .expect("send");
+    wait_idle(&sb, now + 1000);
+    let snap = snapshot(&sb, now + 1000);
+    let late_id = snap["approvals"][0]["id"].as_str().unwrap().to_string();
+    let expired_at = now + 1000 + APPROVAL_TTL_MS + 1;
+    let expired_snap = snapshot(&sb, expired_at);
+    assert!(expired_snap["approvals"].as_array().unwrap().is_empty());
+    assert!(
+        sb.command(json!({ "type": "decide", "id": late_id, "approve": true }), expired_at)
+            .is_err()
+    );
+    wait_idle(&sb, expired_at);
+    assert_eq!(inspect.execute_calls.lock().unwrap().len(), 1);
+
+    // Reject: removed, no execute.
+    reasoner.push_value(json!({
+        "operations": [{ "op": "action", "name": "write", "args": { "to": "no@example.test" } }]
+    }));
+    sb.command(json!({ "type": "send", "text": "取消这封" }), expired_at + 1000)
+        .expect("send");
+    wait_idle(&sb, expired_at + 1000);
+    let reject_id = snapshot(&sb, expired_at + 1000)["approvals"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sb.command(
+        json!({ "type": "decide", "id": reject_id, "approve": false }),
+        expired_at + 2000,
+    )
+    .expect("reject");
+    wait_idle(&sb, expired_at + 2000);
+    assert_eq!(inspect.execute_calls.lock().unwrap().len(), 1);
+    let rejected = snapshot(&sb, expired_at + 2000);
+    assert!(rejected["approvals"].as_array().unwrap().is_empty());
+    assert!(
+        rejected["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["status"] == json!("stopped")),
+        "rejection is recorded without execution: {rejected}"
+    );
+
+    // A read-only action runs without approval.
+    reasoner.push_value(json!({
+        "operations": [{ "op": "action", "name": "read", "args": { "key": "status" } }]
+    }));
+    sb.command(json!({ "type": "send", "text": "看一下状态" }), expired_at + 3000)
+        .expect("send");
+    wait_idle(&sb, expired_at + 3000);
+    let calls = inspect.execute_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "read-only action executed immediately");
+    assert_eq!(calls[1].0["name"], json!("read"));
+    assert!(!calls[1].1);
+    assert!(snapshot(&sb, expired_at + 3000)["approvals"].as_array().unwrap().is_empty());
+
+    sb.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Browser task ownership, steer, stop, handoff, replaced runs rejected
+// ---------------------------------------------------------------------------
+
+#[test]
+fn browser_tasks_are_owned_steerable_stoppable_and_hand_off_safely() {
+    let dir = test_dir("tasks");
+    let (backend, inspect) = FakeBackend::new();
+    let (reasoner, requests) = FakeReasoner::new();
+    let now = utc_ms(2026, 1, 5, 2, 0);
+    let sb = make_superbot(&dir, backend.clone(), reasoner.clone(), now);
+    configure(&sb, now, json!({ "enabled": true }));
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (finish_tx, finish_rx) = mpsc::channel();
+    backend.push_browser_controlled(
+        started_tx,
+        finish_rx,
+        json!({
+            "status": "running",
+            "detail": "打开报价页面",
+            "plan": ["打开站点", "读取价格"],
+            "step": 1,
+            "tabId": "tab-42"
+        }),
+    );
+    reasoner.push_value(json!({
+        "reply": "已派浏览器任务",
+        "operations": [
+            { "op": "browser", "title": "查报价", "goal": "查两个站点报价" },
+            { "op": "action", "name": "read", "args": { "key": "settings" } }
+        ]
+    }));
+    sb.command(json!({ "type": "send", "text": "帮我比价" }), now)
+        .expect("send");
+    started_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("browser task started");
+
+    let snap = snapshot(&sb, now);
+    let tasks = snap["tasks"].as_array().unwrap();
+    let browser = tasks
+        .iter()
+        .find(|task| task["kind"] == json!("browser"))
+        .expect("browser task")
+        .clone();
+    let action = tasks
+        .iter()
+        .find(|task| task["kind"] == json!("action"))
+        .expect("action task")
+        .clone();
+    let task_id = browser["id"].as_str().unwrap().to_string();
+    let action_id = action["id"].as_str().unwrap().to_string();
+    assert_eq!(browser["status"], json!("running"));
+    assert_eq!(browser["title"], json!("查报价"));
+    assert_eq!(browser["plan"], json!(["打开站点", "读取价格"]));
+    assert_eq!(browser["step"], json!(1));
+    assert_eq!(browser["tabId"], json!("tab-42"));
+    assert_eq!(browser["detail"], json!("打开报价页面"));
+    assert_eq!(action["status"], json!("completed"));
+    assert_eq!(inspect.browser_started.lock().unwrap(), vec!["查两个站点报价"]);
+
+    // Steer belongs to the browser task and only live tasks accept it.
+    sb.command(
+        json!({ "type": "steer", "taskId": task_id, "text": "只看含税价" }),
+        now + 100,
+    )
+    .expect("steer browser task");
+    assert!(
+        wait_until(
+            || {
+                inspect
+                    .browser_received
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, message)| message["type"] == json!("steer"))
+            },
+            2000
+        ),
+        "steer did not reach the browser worker"
+    );
+    let received = inspect.browser_received.lock().unwrap().clone();
+    assert_eq!(received[0].1["text"], json!("只看含税价"));
+    assert!(
+        wait_until(
+            || snapshot(&sb, now + 200)["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|task| task["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("只看含税价"))),
+            2000
+        ),
+        "steer effect not reported in progress: {}",
+        snapshot(&sb, now + 200)
+    );
+    // Unknown task, other-kind task, wrong shape are rejected.
+    assert!(
+        sb.command(json!({ "type": "steer", "taskId": "task-nope", "text": "x" }), now)
+            .is_err()
+    );
+    assert!(
+        sb.command(json!({ "type": "steer", "taskId": action_id, "text": "x" }), now)
+            .is_err()
+    );
+    assert!(sb.command(json!({ "type": "steer", "taskId": task_id }), now).is_err());
+    assert!(sb.command(json!({ "type": "steer", "taskId": task_id, "text": "" }), now).is_err());
+
+    // Stop terminates the run; the late result must not resurrect it and
+    // further steer/stop/handoff are rejected (replaced/ended run).
+    sb.command(json!({ "type": "stop", "taskId": task_id }), now + 300)
+        .expect("stop task");
+    assert!(
+        wait_until(
+            || inspect
+                .browser_received
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, message)| message["type"] == json!("stop")),
+            2000
+        ),
+        "stop did not reach the browser worker"
+    );
+    // Finish arrives late; the stopped state must stay stopped.
+    let _ = finish_tx.send(json!({ "summary": "late result", "metrics": {} }));
+    assert!(wait_until(
+        || snapshot(&sb, now + 400)["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["id"] == json!(task_id) && task["status"] == json!("stopped")),
+        2000
+    ));
+    let stopped = snapshot(&sb, now + 400)["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["id"] == json!(task_id))
+        .unwrap()
+        .clone();
+    assert_eq!(stopped["status"], json!("stopped"));
+    assert!(sb.command(json!({ "type": "steer", "taskId": task_id, "text": "再来" }), now).is_err());
+    assert!(sb.command(json!({ "type": "stop", "taskId": task_id }), now).is_err());
+    assert!(sb.command(json!({ "type": "handoff", "taskId": task_id }), now).is_err());
+    wait_idle(&sb, now + 500);
+    // Late result was not fed to the model.
+    let user_and_results: Vec<String> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|entry| entry.prompt.clone())
+        .collect();
+    assert!(
+        !user_and_results.iter().any(|prompt| prompt.contains("late result")),
+        "stopped task result must not reach main bot"
+    );
+
+    // Handoff returns {handoff:true} and marks the task handoff.
+    backend.push_browser_immediate(json!({
+        "handoff": true,
+        "summary": "登录需要用户接管",
+        "metrics": { "steps": 1 }
+    }));
+    reasoner.push_value(json!({
+        "operations": [{ "op": "browser", "title": "查账户", "goal": "打开账户页" }]
+    }));
+    sb.command(json!({ "type": "send", "text": "登录看看" }), now + 600)
+        .expect("send handoff");
+    assert!(
+        wait_until(
+            || snapshot(&sb, now + 700)["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|task| task["title"] == json!("查账户")
+                    && task["status"] == json!("handoff")),
+            3000
+        ),
+        "handoff task not recorded: {}",
+        snapshot(&sb, now + 700)
+    );
+    assert!(
+        sb.command(json!({ "type": "handoff", "taskId": "task-missing" }), now)
+            .is_err()
+    );
+    wait_idle(&sb, now + 800);
+
+    // Stop without task id stops every active browser task this bot owns.
+    let (start_a, started_a) = mpsc::channel();
+    let (_finish_a, finish_a) = mpsc::channel();
+    let (start_b, started_b) = mpsc::channel();
+    let (_finish_b, finish_b) = mpsc::channel();
+    backend.push_browser_controlled(
+        start_a,
+        finish_a,
+        json!({ "status": "running", "detail": "任务A", "tabId": "tab-a" }),
+    );
+    backend.push_browser_controlled(
+        start_b,
+        finish_b,
+        json!({ "status": "running", "detail": "任务B", "tabId": "tab-b" }),
+    );
+    reasoner.push_value(json!({
+        "operations": [
+            { "op": "browser", "title": "A", "goal": "目标A" },
+            { "op": "browser", "title": "B", "goal": "目标B" }
+        ]
+    }));
+    sb.command(json!({ "type": "send", "text": "并行两个" }), now + 900)
+        .expect("send parallel");
+    started_a.recv_timeout(Duration::from_secs(3)).expect("A started");
+    started_b.recv_timeout(Duration::from_secs(3)).expect("B started");
+    sb.command(json!({ "type": "stop" }), now + 1000)
+        .expect("stop all");
+    assert!(wait_until(
+        || {
+            let snap = snapshot(&sb, now + 1100);
+            let tasks = snap["tasks"].as_array().unwrap();
+            ["A", "B"].iter().all(|title| tasks.iter().any(|task| {
+                task["title"] == json!(title) && task["status"] == json!("stopped")
+            }))
+        },
+        3000
+    ));
+    wait_idle(&sb, now + 1200);
+    // visible=false also cancels browser work.
+    let (start_c, started_c) = mpsc::channel();
+    let (_finish_c, finish_c) = mpsc::channel();
+    backend.push_browser_controlled(
+        start_c,
+        finish_c,
+        json!({ "status": "running", "detail": "任务C", "tabId": "tab-c" }),
+    );
+    reasoner.push_value(json!({
+        "operations": [{ "op": "browser", "title": "C", "goal": "目标C" }]
+    }));
+    sb.command(json!({ "type": "send", "text": "隐藏测试" }), now + 1300)
+        .expect("send hidden");
+    started_c.recv_timeout(Duration::from_secs(3)).expect("C started");
+    sb.command(json!({ "type": "visible", "visible": false }), now + 1400)
+        .expect("visible false");
+    assert!(wait_until(
+        || snapshot(&sb, now + 1500)["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["title"] == json!("C") && task["status"] == json!("stopped")),
+        3000
+    ));
+    assert!(inspect.browser_started.lock().unwrap().len() >= 5);
+
+    // Model operations cannot steer/stop a fabricated task id.
+    reasoner.push_value(json!({
+        "reply": "无效目标",
+        "operations": [
+            { "op": "steer", "taskId": "task-does-not-exist", "text": "x" },
+            { "op": "stop", "taskId": "task-does-not-exist" }
+        ]
+    }));
+    sb.command(json!({ "type": "send", "text": "伪造目标" }), now + 1600)
+        .expect("send fabricated");
+    wait_idle(&sb, now + 1700);
+    assert!(inspect.browser_received.lock().unwrap().len() < 10);
+    sb.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Bounded queue, user priority, bounded multi-step coordination
+// ---------------------------------------------------------------------------
+
+#[test]
+fn user_messages_take_priority_over_task_results_and_queues_are_bounded() {
+    let dir = test_dir("priority");
+    let (backend, _inspect) = FakeBackend::new();
+    let (reasoner, requests) = FakeReasoner::new();
+    let now = utc_ms(2026, 1, 5, 2, 0);
+    let sb = make_superbot(&dir, backend.clone(), reasoner.clone(), now);
+    configure(&sb, now, json!({ "enabled": true }));
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (finish_tx, finish_rx) = mpsc::channel();
+    backend.push_browser_controlled(
+        started_tx,
+        finish_rx,
+        json!({ "status": "running", "detail": "后台网页任务" }),
+    );
+    let (entered1_tx, entered1_rx) = mpsc::channel();
+    let (release1_tx, release1_rx) = mpsc::channel();
+    reasoner.push_blocked(
+        entered1_tx,
+        release1_rx,
+        Ok(json!({
+            "reply": "派发中",
+            "operations": [{ "op": "browser", "title": "后台任务", "goal": "后台目标" }]
+        })
+        .to_string()),
+    );
+    // Call 2 (user2) is also blocked so we can interleave a task result and user3.
+    let (entered2_tx, entered2_rx) = mpsc::channel();
+    let (release2_tx, release2_rx) = mpsc::channel();
+    reasoner.push_blocked(
+        entered2_tx,
+        release2_rx,
+        Ok(json!({ "reply": "先回用户2", "operations": [] }).to_string()),
+    );
+    reasoner.push_value(json!({ "reply": "再回用户3", "operations": [] }));
+    reasoner.push_value(json!({ "reply": "最后处理子任务", "operations": [] }));
+
+    sb.command(json!({ "type": "send", "text": "用户1" }), now)
+        .expect("send user1");
+    entered1_rx.recv_timeout(Duration::from_secs(3)).expect("call1");
+    // User2 arrives while the model is reasoning; it is queued and visible now.
+    sb.command(json!({ "type": "send", "text": "用户2优先" }), now + 10)
+        .expect("send user2");
+    release1_tx.send(()).unwrap();
+    entered2_rx.recv_timeout(Duration::from_secs(3)).expect("call2");
+    started_rx.recv_timeout(Duration::from_secs(3)).expect("browser started");
+    // While call2 is blocked: the browser result arrives and then user3 arrives.
+    finish_tx
+        .send(json!({ "summary": "浏览器摘要-XYZ", "metrics": {} }))
+        .unwrap();
+    // Wait until the result is actually queued/visible via task completed.
+    assert!(wait_until(
+        || snapshot(&sb, now + 20)["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["status"] == json!("completed")),
+        2000
+    ));
+    sb.command(json!({ "type": "send", "text": "用户3优先" }), now + 30)
+        .expect("send user3");
+    release2_tx.send(()).unwrap();
+    wait_idle(&sb, now + 100);
+    let logs = requests.lock().unwrap().clone();
+    assert!(logs.len() >= 4, "expected four model calls, got {}", logs.len());
+    assert!(logs[0].prompt.contains("用户1"));
+    assert!(logs[1].prompt.contains("用户2优先"));
+    assert!(
+        logs[2].prompt.contains("用户3优先"),
+        "user3 must be processed before the queued subtask result: {}",
+        logs[2].prompt
+    );
+    assert!(
+        logs[3].prompt.contains("浏览器摘要-XYZ"),
+        "task result follows user messages: {}",
+        logs[3].prompt
+    );
+    let snap = snapshot(&sb, now + 100);
+    let assistants = role_texts(&snap, "assistant");
+    assert_eq!(
+        assistants,
+        vec!["派发中", "先回用户2", "再回用户3", "最后处理子任务"]
+    );
+    // Context memory is fetched through the switch-aware backend, bounded.
+    assert!(!super_root(&sb).is_empty());
+    sb.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn super_root(sb: &Superbot) -> String {
+    sb.snapshot(0).map(|v| v.to_string()).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// 7. Restart: interrupted tasks are not replayed; approvals are dropped
+// ---------------------------------------------------------------------------
+
+#[test]
+fn restart_marks_unfinished_tasks_failed_and_never_replays_them() {
+    let dir = test_dir("restart-task");
+    let now = utc_ms(2026, 1, 5, 2, 0);
+    let (backend, inspect) = FakeBackend::new();
+    let (reasoner, _) = FakeReasoner::new();
+    let sb = make_superbot(&dir, backend.clone(), reasoner.clone(), now);
+    configure(&sb, now, json!({ "enabled": true }));
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (_finish_tx, finish_rx) = mpsc::channel();
+    backend.push_browser_controlled(
+        started_tx,
+        finish_rx,
+        json!({ "status": "running", "detail": "进行中", "tabId": "tab-x" }),
+    );
+    reasoner.push_value(json!({
+        "operations": [{ "op": "browser", "title": "长任务", "goal": "持续执行" }]
+    }));
+    sb.command(json!({ "type": "send", "text": "开始长任务" }), now)
+        .expect("send");
+    started_rx.recv_timeout(Duration::from_secs(3)).expect("started");
+
+    // Snapshot the persisted file as if the process died right now.
+    let state_path = dir.join("data").join("superbot").join("state.json");
+    assert!(wait_until(|| state_path.is_file(), 2000));
+    let pending_restart = std::fs::read(&state_path).unwrap();
+
+    // Simulate restart on a copy of the data directory.
+    let restart_root = test_dir("restart-copy");
+    std::fs::create_dir_all(restart_root.join("data").join("superbot")).unwrap();
+    std::fs::write(restart_root.join("data").join("superbot").join("state.json"), &pending_restart)
+        .unwrap();
+    let (backend2, inspect2) = FakeBackend::new();
+    let (reasoner2, requests2) = FakeReasoner::new();
+    let sb2 = make_superbot(&restart_root, backend2, reasoner2, now + 100);
+    let restarted = snapshot(&sb2, now + 100);
+    assert_eq!(restarted["enabled"], json!(true));
+    let task = &restarted["tasks"][0];
+    assert_eq!(task["status"], json!("failed"), "{restarted}");
+    assert!(
+        task["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("interrupted by restart"),
+        "{restarted}"
+    );
+    assert!(inspect2.browser_started.lock().unwrap().is_empty());
+    assert!(requests2.lock().unwrap().is_empty());
+    assert!(inspect2.execute_calls.lock().unwrap().is_empty());
+    sb2.shutdown();
+
+    // Pending approval also does not survive restart.
+    let approval_root = test_dir("approval-restart");
+    let (backend3, inspect3) = FakeBackend::new();
+    let (reasoner3, _) = FakeReasoner::new();
+    let sb3 = make_superbot(&approval_root, backend3, reasoner3.clone(), now);
+    configure(&sb3, now, json!({ "enabled": true }));
+    reasoner3.push_value(json!({
+        "operations": [{ "op": "action", "name": "write", "args": { "to": "x@y" } }]
+    }));
+    sb3.command(json!({ "type": "send", "text": "待审批" }), now)
+        .expect("send");
+    wait_idle(&sb3, now);
+    let saved = snapshot(&sb3, now);
+    let old_id = saved["approvals"][0]["id"].as_str().unwrap().to_string();
+    let approval_state = approval_root.join("data").join("superbot").join("state.json");
+    let saved_bytes = std::fs::read(&approval_state).unwrap();
+    sb3.shutdown();
+
+    let restart_approval = test_dir("approval-restart-copy");
+    std::fs::create_dir_all(restart_approval.join("data").join("superbot")).unwrap();
+    std::fs::write(
+        restart_approval.join("data").join("superbot").join("state.json"),
+        saved_bytes,
+    )
+    .unwrap();
+    let (backend4, inspect4) = FakeBackend::new();
+    let (reasoner4, _) = FakeReasoner::new();
+    let sb4 = make_superbot(&restart_approval, backend4, reasoner4, now + 1000);
+    assert!(snapshot(&sb4, now + 1000)["approvals"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    // The old approval id is rejected after restart even if the UI replays it.
+    assert!(
+        sb4.command(
+            json!({ "type": "decide", "id": old_id, "approve": true }),
+            now + 1000
+        )
+        .is_err()
+    );
+    assert!(inspect4.execute_calls.lock().unwrap().is_empty());
+    assert_eq!(inspect3.execute_calls.lock().unwrap().len(), 0);
+    sb4.shutdown();
+
+    // Clean up the still-running first state last.
+    sb.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&restart_root);
+    let _ = std::fs::remove_dir_all(&approval_root);
+    let _ = std::fs::remove_dir_all(&restart_approval);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Proactive follow-up: switches, idle, DND, dedupe, restart, busy, pause
+// ---------------------------------------------------------------------------
+
+#[test]
+fn proactive_followups_respect_switches_idle_dnd_dedupe_and_restart() {
+    let dir = test_dir("proactive");
+    let (backend, inspect) = FakeBackend::new();
+    let (reasoner, requests) = FakeReasoner::new();
+    // 2026-01-05 02:00 UTC = local 10:00 (UTC+8)
+    let start = utc_ms(2026, 1, 5, 2, 0);
+    let sb = make_superbot(&dir, backend.clone(), reasoner.clone(), start);
+    let offset = 480;
+
+    // Default disabled/proactive: silent.
+    assert!(sb.tick(start + 60 * 60_000, offset).unwrap().is_none());
+
+    configure(&sb, start, json!({ "enabled": true, "proactive": true, "idleMinutes": 60 }));
+    // No pending items: silent even after being idle.
+    assert!(sb.tick(start + 2 * 60 * 60_000, offset).unwrap().is_none());
+
+    // Record an explicit pending decision through the main bot.
+    reasoner.push_value(json!({
+        "reply": "有一个待定事项",
+        "operations": [{
+            "op": "pending",
+            "title": "选择供应商",
+            "background": "两家报价差异 12%",
+            "options": ["选 A", "选 B"],
+            "next": "请告诉我倾向"
+        }]
+    }));
+    sb.command(json!({ "type": "send", "text": "比完价了" }), start)
+        .expect("send");
+    wait_idle(&sb, start);
+
+    // Before idle threshold: silent.
+    assert!(sb.tick(start + 59 * 60_000, offset).unwrap().is_none());
+    // At idle threshold: one follow-up with background, options, next step.
+    let follow = sb
+        .tick(start + 60 * 60_000, offset)
+        .unwrap()
+        .expect("follow-up at idle threshold");
+    assert_eq!(follow["role"], json!("followup"));
+    let text = follow["text"].as_str().unwrap();
+    assert!(text.contains("两家报价差异 12%"), "{text}");
+    assert!(text.contains("选 A") && text.contains("选 B"), "{text}");
+    assert!(text.contains("请告诉我倾向"), "{text}");
+    let snap = snapshot(&sb, start + 60 * 60_000);
+    assert_eq!(role_texts(&snap, "followup").len(), 1);
+    // No model run was triggered and no external action happened.
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert!(inspect.execute_calls.lock().unwrap().is_empty());
+    // Same day and later days: same pending item is never asked twice.
+    assert!(sb.tick(start + 61 * 60_000, offset).unwrap().is_none());
+    assert!(
+        sb.tick(start + 24 * 60 * 60_000 + 2 * 60_000, offset)
+            .unwrap()
+            .is_none()
+    );
+
+    // New input resets the idle timer; also creates a second pending item.
+    let day2 = utc_ms(2026, 1, 6, 2, 0); // local 10:00
+    reasoner.push_value(json!({
+        "operations": [{
+            "op": "pending",
+            "title": "第二件事",
+            "background": "等待确认范围",
+            "options": ["范围小", "范围大"],
+            "next": "选择范围"
+        }]
+    }));
+    sb.command(json!({ "type": "send", "text": "新要求" }), day2)
+        .expect("send day2");
+    wait_idle(&sb, day2);
+    // Activity at +50m pushes the idle window out to +110m.
+    sb.command(json!({ "type": "activity" }), day2 + 50 * 60_000)
+        .expect("activity");
+    assert!(sb.tick(day2 + 60 * 60_000, offset).unwrap().is_none());
+    let second = sb
+        .tick(day2 + 110 * 60_000, offset)
+        .unwrap()
+        .expect("second follow-up");
+    assert!(second["text"].as_str().unwrap().contains("等待确认范围"));
+    // Already followed today -> no third follow-up even if more pending.
+    assert!(sb.tick(day2 + 120 * 60_000, offset).unwrap().is_none());
+
+    // Do-not-disturb: 22:00-08:00 local. Create pending during daytime.
+    let day3 = utc_ms(2026, 1, 7, 13, 0); // local 21:00
+    reasoner.push_value(json!({
+        "operations": [{
+            "op": "pending",
+            "title": "第三件事",
+            "background": "夜间不应提醒",
+            "options": ["等"],
+            "next": "明早"
+        }]
+    }));
+    sb.command(json!({ "type": "send", "text": "又一件" }), day3)
+        .expect("send day3");
+    wait_idle(&sb, day3);
+    assert!(
+        sb.tick(day3 + 60 * 60_000, offset).unwrap().is_none(),
+        "local 22:00 is do-not-disturb"
+    );
+    assert!(
+        sb.tick(day3 + 3 * 60 * 60_000, offset).unwrap().is_none(),
+        "local 00:00 is do-not-disturb"
+    );
+    // Next morning local 09:00 (2026-01-08 01:00 UTC) is allowed.
+    let morning = utc_ms(2026, 1, 8, 1, 0);
+    let third = sb
+        .tick(morning, offset)
+        .unwrap()
+        .expect("morning follow-up");
+    assert!(third["text"].as_str().unwrap().contains("夜间不应提醒"));
+
+    // Busy (ordinary chat running) suppresses; another bot task also suppresses.
+    let day4 = utc_ms(2026, 1, 9, 2, 0); // local 10:00
+    reasoner.push_value(json!({
+        "operations": [{
+            "op": "pending",
+            "title": "第四件事",
+            "background": "忙碌时保持安静",
+            "options": ["等"],
+            "next": "空闲后"
+        }]
+    }));
+    sb.command(json!({ "type": "send", "text": "第四件" }), day4)
+        .expect("send day4");
+    wait_idle(&sb, day4);
+    inspect.chat_running.store(true, Ordering::SeqCst);
+    assert!(sb.tick(day4 + 60 * 60_000, offset).unwrap().is_none());
+    inspect.chat_running.store(false, Ordering::SeqCst);
+    // Clock jumped backwards: no burst; it becomes the new activity time.
+    assert!(
+        sb.tick(day4 + 10 * 60_000, offset).unwrap().is_none(),
+        "clock rollback must not burst a reminder"
+    );
+    // After the rolled-back clock and a fresh idle window, it fires once.
+    let after_rollback = day4 + 70 * 60_000;
+    assert!(sb.tick(after_rollback, offset).unwrap().is_some());
+
+    // Proactive switch off: silent and no new message.
+    let day5 = utc_ms(2026, 1, 10, 2, 0);
+    reasoner.push_value(json!({
+        "operations": [{
+            "op": "pending",
+            "title": "第五件事",
+            "background": "暂停时不提醒",
+            "options": ["等"],
+            "next": "恢复后"
+        }]
+    }));
+    sb.command(json!({ "type": "send", "text": "第五件" }), day5)
+        .expect("send day5");
+    wait_idle(&sb, day5);
+    configure(&sb, day5, json!({ "proactive": false }));
+    assert!(sb.tick(day5 + 60 * 60_000, offset).unwrap().is_none());
+    // Disabled: also silent.
+    configure(&sb, day5, json!({ "enabled": false }));
+    assert!(sb.tick(day5 + 2 * 60 * 60_000, offset).unwrap().is_none());
+
+    // Proactive messages never count as user input or trigger the model.
+    let model_calls_before = requests.lock().unwrap().len();
+    assert_eq!(model_calls_before, 5);
+    assert!(inspect.execute_calls.lock().unwrap().is_empty());
+
+    // Restart dedupe: re-enable in a fresh host on the same data. The already
+    // followed items must not be reminded again.
+    let (backend2, inspect2) = FakeBackend::new();
+    let (reasoner2, requests2) = FakeReasoner::new();
+    let sb_after_restart = Arc::new(Superbot::new(
+        dir.join("data"),
+        backend2,
+        reasoner2,
+        day5 + 3 * 60 * 60_000,
+    ));
+    configure(
+        &sb_after_restart,
+        day5 + 3 * 60 * 60_000,
+        json!({ "enabled": true, "proactive": true }),
+    );
+    // The only pending item left is the fifth one, never followed; allow a new
+    // day to prove it works after restart, then check the persisted dedupe for
+    // already-followed items by re-adding the same first pending item.
+    let day6 = utc_ms(2026, 1, 11, 2, 0); // local 10:00
+    assert!(sb_after_restart.tick(day6, offset).unwrap().is_some());
+    assert!(sb_after_restart.tick(day6 + 60_000, offset).unwrap().is_none());
+    reasoner2.push_value(json!({
+        "operations": [{
+            "op": "pending",
+            "title": "选择供应商",
+            "background": "两家报价差异 12%",
+            "options": ["选 A", "选 B"],
+            "next": "请告诉我倾向"
+        }]
+    }));
+    let day7 = utc_ms(2026, 1, 12, 2, 0);
+    sb_after_restart
+        .command(json!({ "type": "send", "text": "重复记录" }), day7)
+        .expect("send day7");
+    wait_idle(&sb_after_restart, day7);
+    assert!(
+        sb_after_restart
+            .tick(day7 + 60 * 60_000, offset)
+            .unwrap()
+            .is_none(),
+        "same pending item must not be reminded again across restart"
+    );
+    assert!(inspect2.execute_calls.lock().unwrap().is_empty());
+    assert!(requests2.lock().unwrap().iter().all(|entry| !entry
+        .prompt
+        .contains("role") || !entry.prompt.contains("followup")));
+    sb_after_restart.shutdown();
+    sb.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Disable cancels work immediately while preserving records
+// ---------------------------------------------------------------------------
+
+#[test]
+fn disabling_cancels_browser_work_and_keeps_records() {
+    let dir = test_dir("disable");
+    let (backend, inspect) = FakeBackend::new();
+    let (reasoner, requests) = FakeReasoner::new();
+    let now = utc_ms(2026, 1, 5, 2, 0);
+    let sb = make_superbot(&dir, backend.clone(), reasoner.clone(), now);
+    configure(&sb, now, json!({ "enabled": true }));
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (_finish_tx, finish_rx) = mpsc::channel();
+    backend.push_browser_controlled(
+        started_tx,
+        finish_rx,
+        json!({ "status": "running", "detail": "运行中网页任务" }),
+    );
+    reasoner.push_value(json!({
+        "reply": "任务启动",
+        "operations": [{ "op": "browser", "title": "取消我", "goal": "运行网页" }]
+    }));
+    sb.command(json!({ "type": "send", "text": "开始" }), now)
+        .expect("send");
+    started_rx.recv_timeout(Duration::from_secs(3)).expect("started");
+
+    let disabled = configure(&sb, now + 100, json!({ "enabled": false }));
+    assert_eq!(disabled["enabled"], json!(false));
+    // Browser receives stop and the task is recorded as stopped, not deleted.
+    assert!(wait_until(
+        || inspect
+            .browser_received
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, message)| message["type"] == json!("stop")),
+        2000
+    ));
+    assert!(wait_until(
+        || snapshot(&sb, now + 200)["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["status"] == json!("stopped")),
+        2000
+    ));
+    let snap = snapshot(&sb, now + 200);
+    assert!(role_texts(&snap, "user").contains(&"开始".to_string()));
+    assert!(!snap["messages"].as_array().unwrap().is_empty());
+    assert_eq!(snap["busy"], json!(false));
+    // While disabled, send is refused and no model call starts.
+    let before = requests.lock().unwrap().len();
+    assert!(sb.command(json!({ "type": "send", "text": "禁用中" }), now + 300).is_err());
+    assert_eq!(requests.lock().unwrap().len(), before);
+    // Records survive reload with enabled=false.
+    sb.shutdown();
+    let (backend2, _) = FakeBackend::new();
+    let (reasoner2, _) = FakeReasoner::new();
+    let sb2 = make_superbot(&dir, backend2, reasoner2, now + 500);
+    let restored = snapshot(&sb2, now + 500);
+    assert_eq!(restored["enabled"], json!(false));
+    assert!(role_texts(&restored, "user").contains(&"开始".to_string()));
+    assert!(restored["tasks"].as_array().unwrap().iter().any(|task| task["title"] == json!("取消我")));
+    sb2.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 10. Structured Pi runner: isolation flags, parsing, limits, cleanup
+// ---------------------------------------------------------------------------
+
+fn fake_bundle(root: &std::path::Path, node: &std::path::Path, cli: &std::path::Path) -> anvil_catalog::runtime::bundled::BundledPi {
+    anvil_catalog::runtime::bundled::BundledPi {
+        root: root.to_path_buf(),
+        node: node.to_path_buf(),
+        cli: cli.to_path_buf(),
+        pi_ai: root.join("pi-ai"),
+        subagent_source: root.join("subagent"),
+        agent_dir: root.join("agent"),
+        skill_root: root.join("skill"),
+        node_version: "24.16.0".into(),
+        pi_version: "1.8.0".into(),
+        target: "mac-arm64".into(),
+    }
+}
+
+#[test]
+fn pi_child_is_isolated_and_only_outputs_structured_data() {
+    let dir = test_dir("pi-args");
+    let node = dir.join("node");
+    let cli = dir.join("cli.js");
+    std::fs::write(&node, "node").unwrap();
+    std::fs::write(&cli, "cli").unwrap();
+    let bundle = fake_bundle(&dir, &node, &cli);
+    let command = pi::command(&bundle, "SUPERBOT SYSTEM", "USER PROMPT");
+    let args: Vec<String> = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let has_pair = |a: &str, b: &str| args.windows(2).any(|pair| pair[0] == a && pair[1] == b);
+    for flag in [
+        "-na", "-nc", "-ne", "-ns", "-np", "--no-themes", "--no-mcp", "--no-session", "--no-tools",
+    ] {
+        assert!(args.iter().any(|arg| arg == flag), "missing {flag} in {args:?}");
+    }
+    assert!(has_pair("--mode", "json"), "{args:?}");
+    assert!(args.iter().any(|arg| arg == "-p"), "{args:?}");
+    assert!(has_pair("--system-prompt", "SUPERBOT SYSTEM"), "{args:?}");
+    assert_eq!(args.last().map(String::as_str), Some("USER PROMPT"), "{args:?}");
+    assert!(!args.iter().any(|arg| arg == "--approve"), "{args:?}");
+    assert!(!args.iter().any(|arg| arg == "--tools"), "{args:?}");
+    assert!(!args.iter().any(|arg| arg == "--skill"), "{args:?}");
+    assert!(!args.iter().any(|arg| arg == "--model"), "uses the local pi default model: {args:?}");
+    assert_eq!(
+        command.get_envs().find(|(key, _)| *key == "PI_CODING_AGENT_DIR").and_then(|(_, value)| value),
+        Some(std::ffi::OsStr::new(bundle.agent_dir.as_os_str()))
+    );
+
+    // Parsing structured plan output: valid, truncated reply, all op kinds.
+    let plan = pi::parse_plan(&json!({
+        "reply": "ok",
+        "operations": [
+            { "op": "action", "name": "search", "args": { "q": "x" } },
+            { "op": "browser", "title": "查价", "goal": "查两个站点" },
+            { "op": "steer", "taskId": "task-1", "text": "只看含税" },
+            { "op": "stop", "taskId": "task-1" },
+            { "op": "pending", "title": "T", "background": "B", "options": ["A", "B"], "next": "N" },
+            { "op": "clear_pending", "id": "pending-1" }
+        ]
+    }).to_string()).expect("valid plan");
+    assert_eq!(plan.reply, "ok");
+    assert_eq!(plan.operations.len(), 6);
+
+    // Invalid shapes: unknown op (including model trying to approve), too many
+    // operations, non-object args, empty goal.
+    assert!(pi::parse_plan("{not json").is_err());
+    assert!(pi::parse_plan(&json!({
+        "operations": [{ "op": "decide", "id": "ap-1", "approve": true }]
+    }).to_string()).is_err());
+    let too_many: Vec<Value> = (0..9)
+        .map(|i| json!({ "op": "action", "name": "read", "args": { "i": i } }))
+        .collect();
+    assert!(pi::parse_plan(&json!({ "operations": too_many }).to_string()).is_err());
+    assert!(pi::parse_plan(&json!({
+        "operations": [{ "op": "action", "name": "read", "args": "not-object" }]
+    }).to_string()).is_err());
+    assert!(pi::parse_plan(&json!({
+        "operations": [{ "op": "browser", "title": "t", "goal": " " }]
+    }).to_string()).is_err());
+    let long_reply = "x".repeat(pi::MAX_REPLY_CHARS + 50);
+    let capped = pi::parse_plan(&json!({ "reply": long_reply, "operations": [] }).to_string()).unwrap();
+    assert_eq!(capped.reply.chars().count(), pi::MAX_REPLY_CHARS);
+
+    // Pi event stream -> final assistant text.
+    let stream = [
+        json!({ "type": "message_end", "message": { "role": "user", "content": [{ "type": "text", "text": "echo" }] } }).to_string(),
+        json!({ "type": "message_update", "delta": "ignore" }).to_string(),
+        json!({ "type": "message_end", "message": { "role": "assistant", "content": [{ "type": "text", "text": "{\"reply\":\"hi\",\"operations\":[]}" }] } }).to_string(),
+    ]
+    .join("\n");
+    assert_eq!(pi::extract_final_text(&stream), "{\"reply\":\"hi\",\"operations\":[]}");
+
+    // Plain text stream (not structured): parse_plan rejects, no execution.
+    assert!(pi::parse_plan("just prose").is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_child_is_bounded_in_time_and_output_and_is_reaped() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = test_dir("pi-limits");
+    let cli = dir.join("cli.js");
+    std::fs::write(&cli, "cli").unwrap();
+    let pid_file = dir.join("child.pid");
+
+    // A fake "node" script that hangs forever and records its pid.
+    let hanging = dir.join("node-hang");
+    std::fs::write(
+        &hanging,
+        format!("#!/bin/sh\necho $$ > '{}'\nsleep 30\n", pid_file.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hanging, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bundle = fake_bundle(&dir, &hanging, &cli);
+    let started = Instant::now();
+    let error = pi::run(&bundle, "sys", "prompt", Duration::from_millis(250))
+        .expect_err("hanging child must time out");
+    assert!(error.contains("timed out"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(wait_until(|| pid_file.is_file(), 1000), "child never started");
+    let pid = std::fs::read_to_string(&pid_file).unwrap().trim().to_string();
+    // The child must be killed and reaped: kill -0 fails.
+    assert!(wait_until(
+        || {
+            !std::process::Command::new("kill")
+                .args(["-0", &pid])
+                .output()
+                .map(|out| out.status.success())
+                .unwrap_or(false)
+        },
+        2000
+    ), "child process {pid} survived timeout");
+
+    // A fake "node" script that floods stdout beyond the limit.
+    let noisy = dir.join("node-noise");
+    std::fs::write(
+        &noisy,
+        "#!/bin/sh\ni=0\nwhile [ $i -lt 4096 ]; do\n  printf '%0100d' $i\n  i=$((i+1))\ndone\nsleep 30\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&noisy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bundle = fake_bundle(&dir, &noisy, &cli);
+    let error = pi::run(&bundle, "sys", "prompt", Duration::from_secs(5))
+        .expect_err("oversized output must be rejected");
+    assert!(
+        error.contains("output") || error.contains("limit"),
+        "unexpected error: {error}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

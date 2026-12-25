@@ -1,0 +1,1700 @@
+//! Host-side execution of the main Bot's restricted action surface.
+//!
+//! Every action is prepared first: arguments are validated strictly, host
+//! preconditions are captured from the live stores, and a one-time token is
+//! recorded. `execute` consumes that token, checks the user's approval decision
+//! for writes, and revalidates every bound precondition immediately before
+//! touching a service. The model never receives a generic invoke, a path, a
+//! shell or an approval flag it can set.
+
+use std::collections::HashSet;
+
+use anvil_catalog::Store;
+use anvil_catalog::channel::{ChannelPeerRecord, ChannelRecord};
+use anvil_catalog::connector;
+use anvil_catalog::model::{AgentDraft, AgentRecord, ModelRecord};
+use anvil_session::memory::PROMPT_BUDGET;
+use anvil_session::model::{SessionStatus, THINKING_LEVELS};
+use anvil_session::schedule::{self, ScheduleDraft, ScheduleTarget};
+use anvil_session::SessionQuery;
+use serde_json::{Map, Value, json};
+use tauri::AppHandle;
+
+use crate::session::{SendReport, SessionState};
+
+use super::pending::{self, ACTION_TTL_MS, Pending};
+use super::schema::{
+    self, bounded_params, only_keys, optional_i64, optional_limit, optional_text, object_args,
+    preview_json, redact_text, redact_value, required_prompt, required_text, truncate,
+};
+
+/// The only host side effects the action layer cannot do directly from a
+/// `SessionState`/SQLite path. Production binds these to the existing services
+/// (which keep credentials inside the host); unit tests use a recorder.
+pub(super) trait External {
+    fn call_connector(&self, connector_id: &str, tool: &str, params: &Value) -> Value;
+    fn push_channel(&self, channel_id: &str, peer_key: &str, text: &str) -> Result<usize, String>;
+}
+
+/// Production bridge into the existing connector and channel services.
+pub(super) struct AppExternal<'a> {
+    pub app: &'a AppHandle,
+}
+
+impl External for AppExternal<'_> {
+    fn call_connector(&self, connector_id: &str, tool: &str, params: &Value) -> Value {
+        crate::connectors::call_tool(self.app, connector_id, tool, params)
+    }
+
+    fn push_channel(&self, channel_id: &str, peer_key: &str, text: &str) -> Result<usize, String> {
+        crate::channels::push::push_text(self.app, channel_id, peer_key, text, &[])
+    }
+}
+
+/// Fixed policy: a delegated/new turn never inherits a higher tool permission.
+pub(super) fn delegated_permission(_agent_permission: &str) -> &'static str {
+    "readonly"
+}
+
+fn catalog_store(session: &SessionState) -> Result<Store, String> {
+    let path = session.catalog_database();
+    if !path.exists() {
+        return Err("catalog is not ready: no model/Bot inventory has been created yet".to_string());
+    }
+    Store::open(path).map_err(|error| format!("catalog: {error}"))
+}
+
+fn agents_of(store: &Store) -> Result<Vec<AgentRecord>, String> {
+    store
+        .agents()
+        .map_err(|error| format!("catalog agents: {}", error.to_wire()))
+}
+
+fn models_of(store: &Store) -> Result<Vec<ModelRecord>, String> {
+    store
+        .models()
+        .map_err(|error| format!("catalog models: {}", error.to_wire()))
+}
+
+fn find_model(
+    store: &Store,
+    runtime_id: &str,
+    model_id: &str,
+) -> Result<ModelRecord, String> {
+    models_of(store)?
+        .into_iter()
+        .find(|row| row.runtime_id == runtime_id && row.model_id == model_id)
+        .ok_or_else(|| format!("model {runtime_id}/{model_id} is not in the catalog"))
+}
+
+fn find_agent(store: &Store, selector: &str) -> Result<AgentRecord, String> {
+    let needle = selector.trim();
+    if needle.is_empty() {
+        return Err("a Bot selector is required".to_string());
+    }
+    let mut matches: Vec<AgentRecord> = agents_of(store)?
+        .into_iter()
+        .filter(|agent| {
+            agent.id.eq_ignore_ascii_case(needle)
+                || agent.slug.eq_ignore_ascii_case(needle)
+                || agent.name.eq_ignore_ascii_case(needle)
+        })
+        .collect();
+    match matches.len() {
+        1 => Ok(matches.remove(0)),
+        0 => Err(format!("no Bot matches {needle:?}")),
+        _ => Err(format!(
+            "Bot selector {needle:?} is ambiguous; use the Bot id"
+        )),
+    }
+}
+
+fn find_agent_id(store: &Store, id: &str) -> Result<AgentRecord, String> {
+    agents_of(store)?
+        .into_iter()
+        .find(|agent| agent.id == id)
+        .ok_or_else(|| format!("Bot {id} no longer exists"))
+}
+
+fn bot_view(agent: &AgentRecord) -> Value {
+    json!({
+        "id": agent.id,
+        "name": agent.name,
+        "slug": agent.slug,
+        "description": redact_text(&agent.description, 300),
+        "runtimeId": agent.runtime_id,
+        "modelId": agent.model_id,
+        "permission": agent.permission,
+        "thinking": agent.thinking,
+        "enabled": agent.enabled,
+        "groupKind": agent.group_kind,
+        "delegationPolicy": agent.delegation_policy,
+        "concurrency": agent.concurrency,
+    })
+}
+
+fn model_view(model: &ModelRecord) -> Value {
+    json!({
+        "runtimeId": model.runtime_id,
+        "modelId": model.model_id,
+        "displayName": model.display_name,
+        "enabled": model.enabled,
+        "isDefault": model.is_default,
+        "verified": model.verified,
+        "contextWindow": model.context_window,
+        "maxTokens": model.max_tokens,
+        "updatedAt": model.updated_at,
+    })
+}
+
+fn session_view(summary: &anvil_session::SessionSummary) -> Value {
+    json!({
+        "id": summary.id,
+        "title": summary.title,
+        "status": summary.status.as_str(),
+        "runtimeId": summary.runtime_id,
+        "model": summary.model,
+        "agentId": summary.agent_id,
+        "messageCount": summary.message_count,
+        "pinned": summary.pinned,
+        "archived": summary.archived,
+        "updatedAt": summary.updated_at,
+    })
+}
+
+fn is_write_tool(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("create") || lower.contains("send") || lower.contains("append")
+}
+
+fn validate_slug(slug: &str) -> Result<(), String> {
+    if slug.is_empty() {
+        return Ok(());
+    }
+    if slug.chars().count() > 64 {
+        return Err("slug exceeds 64 characters".to_string());
+    }
+    if !slug
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("slug may only contain ASCII letters, digits, '-' and '_'".to_string());
+    }
+    Ok(())
+}
+
+fn present_slugs(agents: &[AgentRecord]) -> HashSet<String> {
+    agents.iter().map(|agent| agent.slug.clone()).collect()
+}
+
+fn derive_slug(name: &str, taken: &HashSet<String>) -> String {
+    let mut base = String::new();
+    for c in name.trim().chars() {
+        if c.is_ascii_alphanumeric() {
+            base.push(c.to_ascii_lowercase());
+        } else if (c.is_whitespace() || c == '-' || c == '_') && !base.ends_with('-') && !base.is_empty() {
+            base.push('-');
+        }
+        if base.len() >= 40 {
+            break;
+        }
+    }
+    let base = base.trim_matches('-').to_string();
+    let base = if base.is_empty() { "bot".to_string() } else { base };
+    if !taken.contains(&base) {
+        return base;
+    }
+    for index in 2..1000 {
+        let candidate = format!("{base}-{index}");
+        if !taken.contains(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{base}-{}", pending::now_ms())
+}
+
+struct Draft {
+    args: Value,
+    public_args: Value,
+    preconditions: Value,
+    preview: String,
+}
+
+fn draft(
+    args: Value,
+    preconditions: Value,
+    preview: String,
+) -> Draft {
+    let public_args = redact_value(&args);
+    Draft {
+        args,
+        public_args,
+        preconditions,
+        preview: truncate(&redact_text(&preview, 1200), 1200),
+    }
+}
+
+/// Prepare one action against the given session state and clock.
+pub(super) fn prepare_with(
+    session: &SessionState,
+    name: &str,
+    args: &Value,
+    now_ms: i64,
+    ttl_ms: i64,
+) -> Result<Value, String> {
+    let def = schema::action(name).ok_or_else(|| format!("unknown action: {name}"))?;
+    let map = object_args(args)?;
+    only_keys(&map, def.allowed_keys)?;
+    let draft = match name {
+        "list_bots" => prepare_list_bots(&map)?,
+        "create_bot" => prepare_create_bot(session, &map)?,
+        "delegate_to_bot" => prepare_delegate_to_bot(session, &map)?,
+        "list_models" => prepare_list_models(session, &map)?,
+        "search_sessions" => prepare_search_sessions(&map)?,
+        "read_session" => prepare_read_session(session, &map)?,
+        "create_session" => prepare_create_session(session, &map)?,
+        "send_existing_session" => prepare_send_existing(session, &map)?,
+        "search_memory" => prepare_search_memory(&map)?,
+        "list_connectors" => prepare_list_connectors(&map)?,
+        "read_connector" | "write_connector" => prepare_connector(session, name, &map)?,
+        "list_schedules" => prepare_list_schedules(&map)?,
+        "create_schedule" => prepare_create_schedule(session, &map)?,
+        "list_channels" => prepare_list_channels(&map)?,
+        "send_channel" => prepare_send_channel(session, &map)?,
+        other => return Err(format!("unknown action: {other}")),
+    };
+    let expires_at_ms = now_ms.saturating_add(ttl_ms);
+    let token = pending::insert(Pending {
+        name: name.to_string(),
+        args: draft.args.clone(),
+        public_args: draft.public_args.clone(),
+        preconditions: draft.preconditions.clone(),
+        requires_approval: def.requires_approval,
+        preview: draft.preview.clone(),
+        expires_at_ms,
+    })?;
+    Ok(json!({
+        "name": name,
+        "args": draft.public_args,
+        "requiresApproval": def.requires_approval,
+        "permission": def.permission,
+        "preview": draft.preview,
+        "preconditions": draft.preconditions,
+        "expiresAt": expires_at_ms,
+        "token": token,
+    }))
+}
+
+/// Validate and execute one host-held prepared action.
+pub(super) fn execute_with(
+    session: &SessionState,
+    external: &dyn External,
+    prepared: &Value,
+    approved: bool,
+    now_ms: i64,
+) -> Result<Value, String> {
+    let object = prepared
+        .as_object()
+        .ok_or_else(|| "prepared action must be a JSON object".to_string())?;
+    let token = object
+        .get("token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "prepared action is missing its host token".to_string())?;
+    let record = pending::take(token, now_ms)?;
+    if object.get("name").and_then(Value::as_str) != Some(record.name.as_str())
+        || object.get("args") != Some(&record.public_args)
+    {
+        return Err(
+            "superbot actions: prepared action does not match the host-issued payload; prepare again"
+                .to_string(),
+        );
+    }
+    if record.requires_approval && !approved {
+        return Err(format!(
+            "superbot actions: {} requires explicit approval from the local UI",
+            record.name
+        ));
+    }
+    let args = record
+        .args
+        .as_object()
+        .ok_or_else(|| "prepared action arguments are not an object".to_string())?;
+    match record.name.as_str() {
+        "list_bots" => execute_list_bots(session, args),
+        "create_bot" => execute_create_bot(session, args, &record.preconditions),
+        "delegate_to_bot" => execute_delegate_to_bot(session, args, &record.preconditions),
+        "list_models" => execute_list_models(session, args),
+        "search_sessions" => execute_search_sessions(session, args),
+        "read_session" => execute_read_session(session, args),
+        "create_session" => execute_create_session(session, args, &record.preconditions),
+        "send_existing_session" => {
+            execute_send_existing(session, args, &record.preconditions)
+        }
+        "search_memory" => execute_search_memory(session, args),
+        "list_connectors" => execute_list_connectors(session),
+        "read_connector" | "write_connector" => execute_connector(
+            session,
+            external,
+            &record.name,
+            args,
+            &record.preconditions,
+        ),
+        "list_schedules" => execute_list_schedules(session),
+        "create_schedule" => execute_create_schedule(session, args, &record.preconditions),
+        "list_channels" => execute_list_channels(session),
+        "send_channel" => {
+            execute_send_channel(session, external, args, &record.preconditions)
+        }
+        other => Err(format!("unknown action: {other}")),
+    }
+}
+
+// ---- prepare: read actions ------------------------------------------------
+
+fn prepare_list_bots(map: &Map<String, Value>) -> Result<Draft, String> {
+    let query = optional_text(map, "query", 120)?.unwrap_or_default();
+    let limit = optional_limit(map, "limit", 20, 1, 50)?;
+    let args = json!({ "query": query, "limit": limit });
+    Ok(draft(
+        args.clone(),
+        json!({ "action": "list_bots" }),
+        format!("只读列出 Bot（关键字：{}，最多 {limit} 个）。", if query.is_empty() { "全部" } else { &query }),
+    ))
+}
+
+fn prepare_list_models(
+    session: &SessionState,
+    map: &Map<String, Value>,
+) -> Result<Draft, String> {
+    let runtime_id = optional_text(map, "runtimeId", 64)?.unwrap_or_default();
+    let query = optional_text(map, "query", 120)?.unwrap_or_default();
+    let limit = optional_limit(map, "limit", 20, 1, 50)?;
+    // Fail at prepare if the catalog is not readable; a model action must not
+    // look accepted when the list is empty because the store is missing.
+    let store = catalog_store(session)?;
+    let _ = models_of(&store)?;
+    let args = json!({ "runtimeId": runtime_id, "query": query, "limit": limit });
+    Ok(draft(
+        args,
+        json!({ "action": "list_models" }),
+        format!("只读列出模型（运行时：{}，关键字：{}，最多 {limit} 个）。", if runtime_id.is_empty() { "全部" } else { &runtime_id }, if query.is_empty() { "无" } else { &query }),
+    ))
+}
+
+fn prepare_search_sessions(map: &Map<String, Value>) -> Result<Draft, String> {
+    let query = required_text(map, "query", 200)?;
+    let limit = optional_limit(map, "limit", 10, 1, 20)?;
+    let args = json!({ "query": query, "limit": limit });
+    Ok(draft(
+        args,
+        json!({ "action": "search_sessions" }),
+        format!("只读检索历史会话，关键字“{}”，最多 {limit} 条。", truncate(&query, 60)),
+    ))
+}
+
+fn prepare_read_session(session: &SessionState, map: &Map<String, Value>) -> Result<Draft, String> {
+    let session_id = required_text(map, "sessionId", 160)?;
+    let limit = optional_limit(map, "limit", 20, 1, 50)?;
+    // Confirm the target exists before issuing a token, but do not bind a seq:
+    // this is a bounded read, not a dispatch.
+    session.with_reader(|store| {
+        store
+            .session(&session_id)
+            .map(|_| ())
+            .map_err(|error| error.to_wire().to_string())
+    })?;
+    let args = json!({ "sessionId": session_id, "limit": limit });
+    Ok(draft(
+        args,
+        json!({ "action": "read_session", "sessionId": session_id }),
+        format!("只读读取会话 {session_id} 的最近 {limit} 条消息（已截断/脱敏）。"),
+    ))
+}
+
+fn prepare_search_memory(map: &Map<String, Value>) -> Result<Draft, String> {
+    let query = optional_text(map, "query", 120)?.unwrap_or_default();
+    let limit = optional_limit(map, "limit", 5, 1, 20)?;
+    let args = json!({ "query": query, "limit": limit });
+    Ok(draft(
+        args,
+        json!({ "action": "search_memory" }),
+        format!("只读检索用户长期记忆（关键字：{}，最多 {limit} 条，遵守注入开关）。", if query.is_empty() { "全部" } else { &query }),
+    ))
+}
+
+fn prepare_list_connectors(_map: &Map<String, Value>) -> Result<Draft, String> {
+    Ok(draft(
+        json!({}),
+        json!({ "action": "list_connectors" }),
+        "只读列出已配置连接器及可用工具（不含凭据）。".to_string(),
+    ))
+}
+
+fn prepare_list_schedules(_map: &Map<String, Value>) -> Result<Draft, String> {
+    Ok(draft(
+        json!({}),
+        json!({ "action": "list_schedules" }),
+        "只读列出定时任务及状态。".to_string(),
+    ))
+}
+
+fn prepare_list_channels(_map: &Map<String, Value>) -> Result<Draft, String> {
+    Ok(draft(
+        json!({}),
+        json!({ "action": "list_channels" }),
+        "只读列出渠道及已知会话（不含凭据）。".to_string(),
+    ))
+}
+
+// ---- prepare: confirmed writes -------------------------------------------
+
+fn prepare_create_bot(session: &SessionState, map: &Map<String, Value>) -> Result<Draft, String> {
+    let name = required_text(map, "name", 80)?;
+    let description = optional_text(map, "description", 400)?.unwrap_or_default();
+    let store = catalog_store(session)?;
+    let agents = agents_of(&store)?;
+    let taken = present_slugs(&agents);
+    let slug = match optional_text(map, "slug", 64)? {
+        Some(slug) => {
+            validate_slug(&slug)?;
+            if taken.contains(&slug) {
+                return Err(format!("Bot slug {slug:?} is already in use; creation never overwrites an existing Bot"));
+            }
+            slug
+        }
+        None => derive_slug(&name, &taken),
+    };
+    if let Some(permission) = optional_text(map, "permission", 32)? {
+        if !permission.eq_ignore_ascii_case("readonly") {
+            return Err(format!(
+                "superbot can only create readonly Bots (got permission {permission:?}); raise permissions in Bot settings"
+            ));
+        }
+    }
+    let runtime_id = required_text(map, "runtimeId", 64)?;
+    let model_id = required_text(map, "modelId", 160)?;
+    let model = find_model(&store, &runtime_id, &model_id)?;
+    if !model.enabled {
+        return Err(format!("model {runtime_id}/{model_id} is disabled in the catalog"));
+    }
+    let thinking = optional_text(map, "thinking", 32)?.unwrap_or_else(|| "medium".to_string());
+    if !THINKING_LEVELS.contains(&thinking.as_str()) {
+        return Err(format!("unknown thinking level {thinking:?}"));
+    }
+    let system_prompt = optional_text(map, "systemPrompt", 8000)?.unwrap_or_default();
+    let skills = match map.get("skills") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            if items.len() > 20 {
+                return Err("skills may contain at most 20 entries".to_string());
+            }
+            let available: HashSet<String> = store
+                .skills()
+                .map_err(|error| format!("catalog skills: {}", error.to_wire()))?
+                .into_iter()
+                .filter(|row| row.runtime_id == runtime_id)
+                .map(|row| row.name)
+                .collect();
+            let mut out = Vec::new();
+            for item in items {
+                let skill = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty() && value.chars().count() <= 80)
+                    .ok_or_else(|| "each skill must be a non-empty string".to_string())?;
+                if !available.contains(skill) {
+                    return Err(format!("skill {skill:?} is not installed for {runtime_id}"));
+                }
+                if !out.iter().any(|existing: &String| existing == skill) {
+                    out.push(skill.to_string());
+                }
+            }
+            out
+        }
+        Some(_) => return Err("skills must be an array of strings".to_string()),
+    };
+    let args = json!({
+        "name": name,
+        "description": description,
+        "slug": slug,
+        "runtimeId": runtime_id,
+        "modelId": model_id,
+        "thinking": thinking,
+        "systemPrompt": system_prompt,
+        "skills": skills,
+        "permission": "readonly",
+    });
+    let preconditions = json!({
+        "action": "create_bot",
+        "slug": slug,
+        "runtimeId": runtime_id,
+        "modelId": model_id,
+        "modelUpdatedAt": model.updated_at,
+        "skillsHash": redact_value(&args["skills"]),
+    });
+    let preview = format!(
+        "创建新的只读 Bot“{name}”（slug: {slug}），绑定 {runtime_id}/{model_id}；不会覆盖已有 Bot，权限固定为只读。技能：{}。",
+        if skills.is_empty() { "无".to_string() } else { skills.join(", ") },
+    );
+    Ok(draft(args, preconditions, preview))
+}
+
+fn resolve_bot_selector_for_delegate(
+    store: &Store,
+    map: &Map<String, Value>,
+) -> Result<(AgentRecord, ModelRecord), String> {
+    let target = required_text(map, "target", 120)?;
+    let agent = find_agent(store, &target)?;
+    if !agent.enabled {
+        return Err(format!("Bot {} is disabled", agent.name));
+    }
+    if agent.group_kind == "sub" {
+        return Err(format!(
+            "Bot {} is a sub-agent; delegate only to a main Bot",
+            agent.name
+        ));
+    }
+    if agent.runtime_id.trim().is_empty() || agent.model_id.trim().is_empty() {
+        return Err(format!("Bot {} has no runtime/model binding", agent.name));
+    }
+    let model = find_model(store, &agent.runtime_id, &agent.model_id)?;
+    Ok((agent, model))
+}
+
+fn prepare_delegate_to_bot(
+    session: &SessionState,
+    map: &Map<String, Value>,
+) -> Result<Draft, String> {
+    let task = required_prompt(map, "task", 4000)?;
+    let store = catalog_store(session)?;
+    let (agent, model) = resolve_bot_selector_for_delegate(&store, map)?;
+    let permission = delegated_permission(&agent.permission).to_string();
+    let args = json!({ "target": agent.id, "task": task });
+    let preconditions = json!({
+        "action": "delegate_to_bot",
+        "agentId": agent.id,
+        "agentUpdatedAt": agent.updated_at,
+        "runtimeId": agent.runtime_id,
+        "modelId": agent.model_id,
+        "modelUpdatedAt": model.updated_at,
+        "delegatedPermission": permission,
+    });
+    let preview = format!(
+        "委派给 Bot“{}”({}) 的新独立会话，使用只读工具集（不继承更高权限），任务：{}",
+        agent.name,
+        agent.id,
+        truncate(&redact_text(&task, 400), 400),
+    );
+    Ok(draft(args, preconditions, preview))
+}
+
+fn prepare_create_session(
+    session: &SessionState,
+    map: &Map<String, Value>,
+) -> Result<Draft, String> {
+    let agent_id = optional_text(map, "agentId", 160)?;
+    let runtime_id = optional_text(map, "runtimeId", 64)?;
+    let model_id = optional_text(map, "modelId", 160)?;
+    let title = optional_text(map, "title", 120)?;
+    let store = catalog_store(session)?;
+    if agent_id.is_some() && (runtime_id.is_some() || model_id.is_some()) {
+        return Err("specify either agentId or runtimeId+modelId, not both".to_string());
+    }
+    if agent_id.is_none() && (runtime_id.is_none() || model_id.is_none()) {
+        return Err("create_session requires agentId or both runtimeId and modelId".to_string());
+    }
+    if let Some(selector) = &agent_id {
+        let agent = find_agent(&store, selector)?;
+        if !agent.enabled {
+            return Err(format!("Bot {} is disabled", agent.name));
+        }
+        if agent.group_kind == "sub" {
+            return Err("a sub-agent cannot open a normal conversation".to_string());
+        }
+        let model = find_model(&store, &agent.runtime_id, &agent.model_id)?;
+        if !model.enabled {
+            return Err(format!(
+                "model {}/{} is disabled in the catalog",
+                agent.runtime_id, agent.model_id
+            ));
+        }
+        let args = json!({ "agentId": agent.id, "title": title });
+        let preconditions = json!({
+            "action": "create_session",
+            "targetKind": "agent",
+            "agentId": agent.id,
+            "agentUpdatedAt": agent.updated_at,
+            "runtimeId": agent.runtime_id,
+            "modelId": agent.model_id,
+            "modelUpdatedAt": model.updated_at,
+        });
+        let preview = format!(
+            "按 Bot“{}”({}) 的现有配置新建一条普通对话{}（权限：{}，需确认；不发送消息）。",
+            agent.name,
+            agent.id,
+            title.as_deref().map(|v| format!("，标题“{v}”")).unwrap_or_default(),
+            agent.permission,
+        );
+        Ok(draft(args, preconditions, preview))
+    } else {
+        let runtime_id = runtime_id.expect("checked above");
+        let model_id = model_id.expect("checked above");
+        let model = find_model(&store, &runtime_id, &model_id)?;
+        if !model.enabled {
+            return Err(format!("model {runtime_id}/{model_id} is disabled in the catalog"));
+        }
+        let args = json!({ "runtimeId": runtime_id, "modelId": model_id, "title": title });
+        let preconditions = json!({
+            "action": "create_session",
+            "targetKind": "model",
+            "runtimeId": runtime_id,
+            "modelId": model_id,
+            "modelUpdatedAt": model.updated_at,
+        });
+        let preview = format!(
+            "按运行时/模型 {runtime_id}/{model_id} 新建一条普通对话{}（需确认；不发送消息）。",
+            title.as_deref().map(|v| format!("，标题“{v}”")).unwrap_or_default(),
+        );
+        Ok(draft(args, preconditions, preview))
+    }
+}
+
+fn prepare_send_existing(
+    session: &SessionState,
+    map: &Map<String, Value>,
+) -> Result<Draft, String> {
+    let session_id = required_text(map, "sessionId", 160)?;
+    let text = required_prompt(map, "text", 4000)?;
+    let (latest_seq, title) = session.with_reader(|store| {
+        let summary = store
+            .session(&session_id)
+            .map_err(|error| error.to_wire().to_string())?;
+        if summary.archived {
+            return Err(format!("session {session_id:?} is archived"));
+        }
+        if summary.status == SessionStatus::Running {
+            return Err(format!(
+                "session {session_id:?} is busy with a run; user input has priority"
+            ));
+        }
+        let seq = store
+            .latest_seq(&session_id)
+            .map_err(|error| error.to_wire().to_string())?;
+        Ok((seq, summary.title))
+    })?;
+    let args = json!({ "sessionId": session_id, "text": text });
+    let preconditions = json!({
+        "action": "send_existing_session",
+        "sessionId": session_id,
+        "latestSeq": latest_seq,
+        "sessionTitle": title,
+    });
+    let preview = format!(
+        "向既有对话“{title}”({session_id}) 的最新版本 seq={latest_seq} 发送任务：{}。仅只读工具集；若用户抢先输入或会话运行中则拒绝并需重新确认，有效期 5 分钟。",
+        truncate(&redact_text(&text, 500), 500),
+    );
+    Ok(draft(args, preconditions, preview))
+}
+
+fn prepare_connector(
+    session: &SessionState,
+    action_name: &str,
+    map: &Map<String, Value>,
+) -> Result<Draft, String> {
+    let connector_id = required_text(map, "connectorId", 120)?;
+    let tool = required_text(map, "tool", 80)?;
+    let params = bounded_params(map.get("params"))?;
+    let store = catalog_store(session)?;
+    let row = store
+        .connector(&connector_id)
+        .map_err(|error| error.to_wire().to_string())?
+        .ok_or_else(|| format!("no connector with id {connector_id}"))?;
+    if !row.enabled {
+        return Err(format!("connector {connector_id} is disabled"));
+    }
+    let kind = connector::descriptor(&row.kind)
+        .ok_or_else(|| format!("unsupported connector type {}", row.kind))?;
+    if !kind.tools.iter().any(|(name, _)| *name == tool) {
+        let names: Vec<&str> = kind.tools.iter().map(|(name, _)| *name).collect();
+        return Err(format!(
+            "{tool} is not a tool of connector {} (available: {})",
+            connector_id,
+            names.join(", ")
+        ));
+    }
+    let write = is_write_tool(&tool);
+    if action_name == "read_connector" && write {
+        return Err(format!(
+            "{tool} writes/sends externally; use write_connector with explicit approval"
+        ));
+    }
+    if action_name == "write_connector" && !write {
+        return Err(format!("{tool} is read-only; use read_connector"));
+    }
+    if write
+        && row
+            .config
+            .get("allowWrite")
+            .and_then(Value::as_str)
+            .is_some_and(|value| value.eq_ignore_ascii_case("false"))
+    {
+        return Err(format!(
+            "connector {connector_id} has allowWrite disabled in settings"
+        ));
+    }
+    let args = json!({ "connectorId": row.id, "tool": tool, "params": params });
+    let preconditions = json!({
+        "action": action_name,
+        "connectorId": row.id,
+        "kind": row.kind,
+        "tool": tool,
+        "updatedAt": row.updated_at,
+        "requiresWrite": write,
+    });
+    let verb = if write { "写入/外发" } else { "只读" };
+    let preview = format!(
+        "通过连接器“{}”({}) 执行{verb}工具 {tool}，参数（已脱敏）：{}。{}",
+        row.name,
+        row.id,
+        preview_json(&params, 500),
+        if write { "该操作会写入或外发，需用户明确确认。" } else { "" },
+    );
+    Ok(draft(args, preconditions, preview))
+}
+
+fn prepare_create_schedule(
+    session: &SessionState,
+    map: &Map<String, Value>,
+) -> Result<Draft, String> {
+    let name = required_text(map, "name", 80)?;
+    let cron = required_text(map, "cron", 120)?;
+    let prompt = required_prompt(map, "prompt", 4000)?;
+    if let Some(permission) = optional_text(map, "permission", 32)? {
+        if !permission.eq_ignore_ascii_case("readonly") {
+            return Err(format!(
+                "superbot can only create readonly schedules (got permission {permission:?})"
+            ));
+        }
+    }
+    let time_zone = optional_text(map, "timeZone", 80)?.unwrap_or_default();
+    let offset = optional_i64(map, "utcOffsetMinutes", 0, -840, 840)?;
+    let store = catalog_store(session)?;
+    let agent = match optional_text(map, "agentId", 160)? {
+        Some(id) => find_agent_id(&store, &id)?,
+        None => {
+            let agents = agents_of(&store)?;
+            agents
+                .iter()
+                .find(|agent| agent.is_default && agent.enabled)
+                .or_else(|| {
+                    agents
+                        .iter()
+                        .find(|agent| agent.enabled && agent.group_kind != "sub")
+                })
+                .cloned()
+                .ok_or_else(|| "no enabled Bot for the schedule".to_string())?
+        }
+    };
+    if !agent.enabled || agent.group_kind == "sub" {
+        return Err(format!("Bot {} cannot run a schedule", agent.name));
+    }
+    let model = find_model(&store, &agent.runtime_id, &agent.model_id)?;
+    if !model.enabled {
+        return Err(format!(
+            "model {}/{} is disabled in the catalog",
+            agent.runtime_id, agent.model_id
+        ));
+    }
+    let args = json!({
+        "name": name,
+        "cron": cron,
+        "agentId": agent.id,
+        "prompt": prompt,
+        "timeZone": time_zone,
+        "utcOffsetMinutes": offset,
+        "permission": "readonly",
+    });
+    let preconditions = json!({
+        "action": "create_schedule",
+        "agentId": agent.id,
+        "agentUpdatedAt": agent.updated_at,
+        "runtimeId": agent.runtime_id,
+        "modelId": agent.model_id,
+        "modelUpdatedAt": model.updated_at,
+    });
+    let preview = format!(
+        "创建只读定时任务“{name}”：cron `{cron}`（时区 {}，UTC 偏移 {offset} 分钟），由 Bot“{}”({}) 执行，任务：{}（仅只读权限，不配置外部通知目标）。",
+        if time_zone.is_empty() { "默认" } else { &time_zone },
+        agent.name,
+        agent.id,
+        truncate(&redact_text(&prompt, 400), 400),
+    );
+    Ok(draft(args, preconditions, preview))
+}
+
+fn prepare_send_channel(
+    session: &SessionState,
+    map: &Map<String, Value>,
+) -> Result<Draft, String> {
+    let channel_selector = required_text(map, "channel", 120)?;
+    let peer_selector = required_text(map, "peer", 120)?;
+    let text = required_prompt(map, "text", 4000)?;
+    let store = catalog_store(session)?;
+    let channels = store
+        .channels()
+        .map_err(|error| error.to_wire().to_string())?;
+    let channel = crate::channels::push::resolve_channel(&channels, &channel_selector)?;
+    let peer_rows = store
+        .channel_peers(&channel.id)
+        .map_err(|error| error.to_wire().to_string())?;
+    let peer = resolve_channel_peer(&channel, &peer_rows, &peer_selector)?;
+    let args = json!({
+        "channel": channel.id,
+        "peer": peer.peer_key,
+        "text": text,
+    });
+    let preconditions = json!({
+        "action": "send_channel",
+        "channelId": channel.id,
+        "channelUpdatedAt": channel.updated_at,
+        "peerKey": peer.peer_key,
+        "peerKind": peer.peer_kind,
+    });
+    let preview = format!(
+        "向渠道“{}”({}) 的会话 {} 发送外发消息：{}（需用户明确确认）。",
+        channel.name,
+        channel.id,
+        peer.peer_key,
+        truncate(&redact_text(&text, 500), 500),
+    );
+    Ok(draft(args, preconditions, preview))
+}
+
+fn resolve_channel_peer(
+    channel: &ChannelRecord,
+    peers: &[ChannelPeerRecord],
+    selector: &str,
+) -> Result<ChannelPeerRecord, String> {
+    match crate::channels::push::resolve_peer(peers, selector) {
+        Ok(peer) => Ok(peer),
+        Err(error) => {
+            let needle = selector.trim();
+            if channel
+                .allowed_staff_ids()
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(needle))
+            {
+                Ok(ChannelPeerRecord {
+                    channel_id: channel.id.clone(),
+                    peer_key: needle.to_string(),
+                    peer_kind: "direct".to_string(),
+                    peer_name: String::new(),
+                    session_id: String::new(),
+                    last_active_at: String::new(),
+                    created_at: String::new(),
+                })
+            } else if channel
+                .allowed_group_ids()
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(needle))
+            {
+                Ok(ChannelPeerRecord {
+                    channel_id: channel.id.clone(),
+                    peer_key: needle.to_string(),
+                    peer_kind: "group".to_string(),
+                    peer_name: String::new(),
+                    session_id: String::new(),
+                    last_active_at: String::new(),
+                    created_at: String::new(),
+                })
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+// ---- execute: read actions ------------------------------------------------
+
+fn execute_list_bots(session: &SessionState, args: &Map<String, Value>) -> Result<Value, String> {
+    let query = optional_text(args, "query", 120)?
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let limit = optional_limit(args, "limit", 20, 1, 50)?;
+    let store = catalog_store(session)?;
+    let agents = agents_of(&store)?;
+    let total_found = agents.len();
+    let bots: Vec<Value> = agents
+        .into_iter()
+        .filter(|agent| {
+            query.is_empty()
+                || agent.name.to_ascii_lowercase().contains(&query)
+                || agent.slug.to_ascii_lowercase().contains(&query)
+                || agent.id.to_ascii_lowercase().contains(&query)
+                || agent.description.to_ascii_lowercase().contains(&query)
+        })
+        .take(limit)
+        .map(|agent| bot_view(&agent))
+        .collect();
+    Ok(json!({
+        "ok": true,
+        "action": "list_bots",
+        "bots": bots,
+        "total": total_found,
+        "truncated": total_found > bots.len(),
+    }))
+}
+
+fn execute_list_models(
+    session: &SessionState,
+    args: &Map<String, Value>,
+) -> Result<Value, String> {
+    let runtime_id = optional_text(args, "runtimeId", 64)?.unwrap_or_default();
+    let query = optional_text(args, "query", 120)?
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let limit = optional_limit(args, "limit", 20, 1, 50)?;
+    let store = catalog_store(session)?;
+    let models = models_of(&store)?;
+    let total_found = models.len();
+    let list: Vec<Value> = models
+        .into_iter()
+        .filter(|model| runtime_id.is_empty() || model.runtime_id == runtime_id)
+        .filter(|model| {
+            query.is_empty()
+                || model.model_id.to_ascii_lowercase().contains(&query)
+                || model.display_name.to_ascii_lowercase().contains(&query)
+        })
+        .take(limit)
+        .map(|model| model_view(&model))
+        .collect();
+    Ok(json!({
+        "ok": true,
+        "action": "list_models",
+        "models": list,
+        "total": total_found,
+        "truncated": total_found > list.len(),
+    }))
+}
+
+fn execute_search_sessions(
+    session: &SessionState,
+    args: &Map<String, Value>,
+) -> Result<Value, String> {
+    let query = required_text(args, "query", 200)?;
+    let limit = optional_limit(args, "limit", 10, 1, 20)?;
+    let page = session.with_reader(|store| {
+        store
+            .sessions(&SessionQuery {
+                search: Some(query.clone()),
+                limit: Some(limit),
+                ..Default::default()
+            })
+            .map_err(|error| error.to_wire().to_string())
+    })?;
+    let sessions: Vec<Value> = page
+        .sessions
+        .into_iter()
+        .map(|summary| {
+            json!({
+                "id": summary.id,
+                "title": truncate(&redact_text(&summary.title, 200), 200),
+                "status": summary.status.as_str(),
+                "agentId": summary.agent_id,
+                "runtimeId": summary.runtime_id,
+                "preview": truncate(&redact_text(&summary.preview, 300), 300),
+                "messageCount": summary.message_count,
+                "updatedAt": summary.updated_at,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "ok": true,
+        "action": "search_sessions",
+        "sessions": sessions,
+        "total": page.total,
+        "truncated": page.next_cursor.is_some(),
+    }))
+}
+
+fn execute_read_session(
+    session: &SessionState,
+    args: &Map<String, Value>,
+) -> Result<Value, String> {
+    let session_id = required_text(args, "sessionId", 160)?;
+    let limit = optional_limit(args, "limit", 20, 1, 50)?;
+    let (summary, messages) = session.with_reader(|store| {
+        let summary = store
+            .session(&session_id)
+            .map_err(|error| error.to_wire().to_string())?;
+        let messages = store
+            .messages(&session_id)
+            .map_err(|error| error.to_wire().to_string())?;
+        Ok((summary, messages))
+    })?;
+    let start = messages.len().saturating_sub(limit);
+    let mut total_chars = 0usize;
+    let mut truncated = start > 0;
+    let mut out = Vec::new();
+    for message in messages.into_iter().skip(start) {
+        if total_chars >= 12_000 {
+            truncated = true;
+            break;
+        }
+        let remaining = 12_000usize.saturating_sub(total_chars);
+        let budget = remaining.min(1500);
+        let text = truncate(&redact_text(&message.text, budget), budget);
+        total_chars += text.chars().count();
+        out.push(json!({
+            "role": message.role.as_str(),
+            "seq": message.seq,
+            "at": message.created_at,
+            "text": text,
+        }));
+    }
+    Ok(json!({
+        "ok": true,
+        "action": "read_session",
+        "session": session_view(&summary),
+        "messages": out,
+        "truncated": truncated,
+    }))
+}
+
+fn execute_search_memory(
+    session: &SessionState,
+    args: &Map<String, Value>,
+) -> Result<Value, String> {
+    let query = optional_text(args, "query", 120)?;
+    let limit = optional_limit(args, "limit", 5, 1, 20)?;
+    let (settings, rows) = session.with_reader(|store| {
+        let settings = store
+            .memory_settings()
+            .map_err(|error| error.to_wire().to_string())?;
+        let rows = store
+            .memories(Some("user"), query.as_deref())
+            .map_err(|error| error.to_wire().to_string())?;
+        Ok((settings, rows))
+    })?;
+    if !settings.inject {
+        return Ok(json!({
+            "ok": true,
+            "action": "search_memory",
+            "inject": false,
+            "memories": [],
+            "truncated": false,
+            "notice": "memory injection is disabled in settings",
+        }));
+    }
+    let enabled: Vec<_> = rows
+        .into_iter()
+        .filter(|row| row.scope == "user" && row.enabled)
+        .collect();
+    let total = enabled.len();
+    let memories: Vec<Value> = enabled
+        .into_iter()
+        .take(limit)
+        .map(|row| {
+            json!({
+                "id": row.id,
+                "kind": row.kind,
+                "text": truncate(&redact_text(&row.text, 800), 800),
+                "pinned": row.pinned,
+                "updatedAt": row.updated_at,
+                "source": "user_memory",
+            })
+        })
+        .collect();
+    Ok(json!({
+        "ok": true,
+        "action": "search_memory",
+        "inject": true,
+        "memories": memories,
+        "truncated": total > limit,
+    }))
+}
+
+fn execute_list_connectors(session: &SessionState) -> Result<Value, String> {
+    let store = catalog_store(session)?;
+    let rows = store
+        .connectors()
+        .map_err(|error| error.to_wire().to_string())?;
+    let connectors: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            let kind = connector::descriptor(&row.kind);
+            let tools: Vec<Value> = kind
+                .as_ref()
+                .map(|kind| {
+                    kind.tools
+                        .iter()
+                        .map(|(name, description)| {
+                            json!({
+                                "name": name,
+                                "description": description,
+                                "requiresApproval": is_write_tool(name),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            json!({
+                "id": row.id,
+                "name": row.name,
+                "kind": row.kind,
+                "typeName": kind.as_ref().map(|kind| kind.name).unwrap_or(""),
+                "enabled": row.enabled,
+                "state": row.state,
+                "tools": tools,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "ok": true,
+        "action": "list_connectors",
+        "connectors": connectors,
+    }))
+}
+
+fn execute_list_schedules(session: &SessionState) -> Result<Value, String> {
+    let rows = session.with_reader(|store| {
+        schedule::list(store.raw()).map_err(|error| error.to_wire().to_string())
+    })?;
+    let total = rows.len();
+    let schedules: Vec<Value> = rows
+        .into_iter()
+        .take(100)
+        .map(|row| {
+            json!({
+                "id": row.id,
+                "name": row.name,
+                "cron": row.cron,
+                "timeZone": row.time_zone,
+                "enabled": row.enabled,
+                "agentId": row.agent_id,
+                "agentName": row.agent_name,
+                "permission": row.permission,
+                "outputTarget": row.output_target,
+                "lastStatus": row.last_status,
+                "nextRunAt": row.next_run_at,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "ok": true,
+        "action": "list_schedules",
+        "schedules": schedules,
+        "total": total,
+        "truncated": total > schedules.len(),
+    }))
+}
+
+fn execute_list_channels(session: &SessionState) -> Result<Value, String> {
+    let store = catalog_store(session)?;
+    let rows = store
+        .channels()
+        .map_err(|error| error.to_wire().to_string())?;
+    let mut channels = Vec::new();
+    for row in rows {
+        let peers = store
+            .channel_peers(&row.id)
+            .map_err(|error| error.to_wire().to_string())?;
+        channels.push(json!({
+            "id": row.id,
+            "name": row.name,
+            "kind": row.kind,
+            "enabled": row.enabled,
+            "status": row.status,
+            "agentId": row.agent_id,
+            "permission": row.permission(),
+            "peers": peers
+                .into_iter()
+                .map(|peer| json!({
+                    "peerKey": peer.peer_key,
+                    "peerKind": peer.peer_kind,
+                    "peerName": peer.peer_name,
+                    "sessionId": peer.session_id,
+                }))
+                .collect::<Vec<_>>(),
+        }));
+    }
+    Ok(json!({
+        "ok": true,
+        "action": "list_channels",
+        "channels": channels,
+    }))
+}
+
+// ---- execute: confirmed writes -------------------------------------------
+
+fn execute_create_bot(
+    session: &SessionState,
+    args: &Map<String, Value>,
+    preconditions: &Value,
+) -> Result<Value, String> {
+    let name = required_text(args, "name", 80)?;
+    let description = optional_text(args, "description", 400)?.unwrap_or_default();
+    let slug = required_text(args, "slug", 64)?;
+    validate_slug(&slug)?;
+    let runtime_id = required_text(args, "runtimeId", 64)?;
+    let model_id = required_text(args, "modelId", 160)?;
+    let store = catalog_store(session)?;
+    let model = find_model(&store, &runtime_id, &model_id)?;
+    if !model.enabled || preconditions["modelUpdatedAt"] != json!(model.updated_at) {
+        return Err("model binding changed since preparation; confirm again".to_string());
+    }
+    let agents = agents_of(&store)?;
+    if agents.iter().any(|agent| agent.slug == slug) {
+        return Err(format!(
+            "Bot slug {slug:?} is already in use; creation never overwrites an existing Bot"
+        ));
+    }
+    let skills: Vec<String> = args
+        .get("skills")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let thinking = optional_text(args, "thinking", 32)?.unwrap_or_else(|| "medium".to_string());
+    let system_prompt = optional_text(args, "systemPrompt", 8000)?.unwrap_or_default();
+    let draft = AgentDraft {
+        id: None,
+        name,
+        avatar: "bot-1".to_string(),
+        slug,
+        description,
+        runtime_id: runtime_id.clone(),
+        model_id: model_id.clone(),
+        thinking,
+        context_window: "400K".to_string(),
+        memory: false,
+        auto_compact: true,
+        system_prompt,
+        tools: Vec::new(),
+        skills,
+        permission: "readonly".to_string(),
+        writable_dirs: String::new(),
+        command_allowlist: String::new(),
+        network: false,
+        confirm_dangerous: true,
+        group_kind: "main".to_string(),
+        delegated_from: String::new(),
+        delegation_policy: "never".to_string(),
+        concurrency: 1,
+        enabled: true,
+    };
+    let stored = store
+        .save_agent(&draft, &anvil_session::clock::now_rfc3339())
+        .map_err(|error| error.to_wire().to_string())?;
+    Ok(json!({
+        "ok": true,
+        "action": "create_bot",
+        "bot": bot_view(&stored),
+        "permission": "readonly",
+    }))
+}
+
+fn run_result(
+    action: &str,
+    session_id: &str,
+    report: SendReport,
+) -> Result<Value, String> {
+    let text = report
+        .message
+        .as_ref()
+        .map(|message| truncate(&redact_text(&message.text, 4000), 4000))
+        .unwrap_or_default();
+    let error = report
+        .error
+        .as_deref()
+        .map(|error| truncate(&redact_text(error, 1000), 1000));
+    Ok(json!({
+        "ok": true,
+        "action": action,
+        "sessionId": session_id,
+        "runId": report.run_id,
+        "status": report.status,
+        "text": text,
+        "error": error,
+        "eventCount": report.event_count,
+    }))
+}
+
+fn execute_delegate_to_bot(
+    session: &SessionState,
+    args: &Map<String, Value>,
+    preconditions: &Value,
+) -> Result<Value, String> {
+    let agent_id = preconditions["agentId"]
+        .as_str()
+        .ok_or_else(|| "prepared delegation is missing its Bot binding".to_string())?;
+    let task = required_prompt(args, "task", 4000)?;
+    let store = catalog_store(session)?;
+    let agent = find_agent_id(&store, agent_id)?;
+    if !agent.enabled {
+        return Err(format!("Bot {} is disabled", agent.name));
+    }
+    if preconditions["agentUpdatedAt"] != json!(agent.updated_at)
+        || preconditions["runtimeId"] != json!(agent.runtime_id)
+        || preconditions["modelId"] != json!(agent.model_id)
+    {
+        return Err("Bot configuration changed since preparation; confirm again".to_string());
+    }
+    let model = find_model(&store, &agent.runtime_id, &agent.model_id)?;
+    if preconditions["modelUpdatedAt"] != json!(model.updated_at) {
+        return Err("Bot model binding changed since preparation; confirm again".to_string());
+    }
+    let opened = session.open_for_agent(&agent.id, String::new(), None)?;
+    let permission = delegated_permission(&agent.permission).to_string();
+    let report = session.send(
+        &opened.id,
+        &task,
+        Vec::new(),
+        Some(permission),
+        None,
+    )?;
+    run_result("delegate_to_bot", &opened.id, report)
+}
+
+fn execute_create_session(
+    session: &SessionState,
+    args: &Map<String, Value>,
+    preconditions: &Value,
+) -> Result<Value, String> {
+    let store = catalog_store(session)?;
+    let title = optional_text(args, "title", 120)?;
+    let opened = match preconditions["targetKind"].as_str() {
+        Some("agent") => {
+            let agent_id = preconditions["agentId"]
+                .as_str()
+                .ok_or_else(|| "prepared session is missing its Bot binding".to_string())?;
+            let agent = find_agent_id(&store, agent_id)?;
+            if !agent.enabled || agent.group_kind == "sub" {
+                return Err(format!("Bot {} cannot open a conversation", agent.name));
+            }
+            if preconditions["agentUpdatedAt"] != json!(agent.updated_at)
+                || preconditions["runtimeId"] != json!(agent.runtime_id)
+                || preconditions["modelId"] != json!(agent.model_id)
+            {
+                return Err("Bot configuration changed since preparation; confirm again".to_string());
+            }
+            let model = find_model(&store, &agent.runtime_id, &agent.model_id)?;
+            if !model.enabled || preconditions["modelUpdatedAt"] != json!(model.updated_at) {
+                return Err("model binding changed since preparation; confirm again".to_string());
+            }
+            session.open_for_agent(&agent.id, String::new(), title)?
+        }
+        Some("model") => {
+            let runtime_id = preconditions["runtimeId"]
+                .as_str()
+                .ok_or_else(|| "prepared session is missing its runtime binding".to_string())?;
+            let model_id = preconditions["modelId"]
+                .as_str()
+                .ok_or_else(|| "prepared session is missing its model binding".to_string())?;
+            let model = find_model(&store, runtime_id, model_id)?;
+            if !model.enabled || preconditions["modelUpdatedAt"] != json!(model.updated_at) {
+                return Err("model binding changed since preparation; confirm again".to_string());
+            }
+            session.open_for_task(
+                runtime_id.to_string(),
+                model_id.to_string(),
+                String::new(),
+                title,
+            )?
+        }
+        _ => return Err("prepared session has an unknown target binding".to_string()),
+    };
+    Ok(json!({
+        "ok": true,
+        "action": "create_session",
+        "session": session_view(&opened),
+    }))
+}
+
+fn execute_send_existing(
+    session: &SessionState,
+    args: &Map<String, Value>,
+    preconditions: &Value,
+) -> Result<Value, String> {
+    let session_id = preconditions["sessionId"]
+        .as_str()
+        .ok_or_else(|| "prepared dispatch is missing its session binding".to_string())?;
+    let expected_seq = preconditions["latestSeq"]
+        .as_i64()
+        .ok_or_else(|| "prepared dispatch is missing its latest seq binding".to_string())?;
+    let text = required_prompt(args, "text", 4000)?;
+    // Revalidate before claiming, then dispatch_existing_guarded claims the
+    // in-flight slot and rechecks the sequence inside that critical section.
+    let current_seq = session.with_reader(|store| {
+        let summary = store
+            .session(session_id)
+            .map_err(|error| error.to_wire().to_string())?;
+        if summary.archived {
+            return Err(format!("session {session_id:?} is archived"));
+        }
+        if summary.status == SessionStatus::Running {
+            return Err(format!(
+                "session {session_id:?} is busy with a run; user input has priority"
+            ));
+        }
+        store
+            .latest_seq(session_id)
+            .map_err(|error| error.to_wire().to_string())
+    })?;
+    if current_seq != expected_seq {
+        return Err(format!(
+            "session {session_id:?} changed since preparation (expected seq {expected_seq}, current seq {current_seq}); confirm again"
+        ));
+    }
+    let report = session.dispatch_existing_guarded(session_id, &text, expected_seq)?;
+    run_result("send_existing_session", session_id, report)
+}
+
+fn execute_connector(
+    session: &SessionState,
+    external: &dyn External,
+    action_name: &str,
+    args: &Map<String, Value>,
+    preconditions: &Value,
+) -> Result<Value, String> {
+    let connector_id = required_text(args, "connectorId", 120)?;
+    let tool = required_text(args, "tool", 80)?;
+    let params = bounded_params(args.get("params"))?;
+    let store = catalog_store(session)?;
+    let row = store
+        .connector(&connector_id)
+        .map_err(|error| error.to_wire().to_string())?
+        .ok_or_else(|| format!("no connector with id {connector_id}"))?;
+    if !row.enabled {
+        return Err(format!("connector {connector_id} is disabled"));
+    }
+    if preconditions["updatedAt"] != json!(row.updated_at)
+        || preconditions["kind"] != json!(row.kind)
+    {
+        return Err("connector configuration changed since preparation; confirm again".to_string());
+    }
+    let kind = connector::descriptor(&row.kind)
+        .ok_or_else(|| format!("unsupported connector type {}", row.kind))?;
+    if !kind.tools.iter().any(|(name, _)| *name == tool) {
+        return Err(format!("{tool} is not a tool of connector {connector_id}"));
+    }
+    let write = is_write_tool(&tool);
+    let expected_write = action_name == "write_connector";
+    if write != expected_write || preconditions["requiresWrite"].as_bool() != Some(write) {
+        return Err("connector tool classification changed since preparation; prepare again".to_string());
+    }
+    if write
+        && row
+            .config
+            .get("allowWrite")
+            .and_then(Value::as_str)
+            .is_some_and(|value| value.eq_ignore_ascii_case("false"))
+    {
+        return Err(format!(
+            "connector {connector_id} has allowWrite disabled in settings"
+        ));
+    }
+    let reply = external.call_connector(&connector_id, &tool, &params);
+    let sanitized = redact_value(&reply);
+    match sanitized.get("ok").and_then(Value::as_bool) {
+        Some(true) => Ok(json!({
+            "ok": true,
+            "action": action_name,
+            "connectorId": connector_id,
+            "tool": tool,
+            "result": sanitized.get("value").cloned().unwrap_or(Value::Null),
+        })),
+        _ => {
+            let error = sanitized
+                .get("error")
+                .and_then(Value::as_str)
+                .map(|error| truncate(&redact_text(error, 800), 800))
+                .unwrap_or_else(|| "connector call failed".to_string());
+            Err(error)
+        }
+    }
+}
+
+fn execute_create_schedule(
+    session: &SessionState,
+    args: &Map<String, Value>,
+    preconditions: &Value,
+) -> Result<Value, String> {
+    let name = required_text(args, "name", 80)?;
+    let cron = required_text(args, "cron", 120)?;
+    let prompt = required_prompt(args, "prompt", 4000)?;
+    let time_zone = optional_text(args, "timeZone", 80)?.unwrap_or_default();
+    let offset = optional_i64(args, "utcOffsetMinutes", 0, -840, 840)?;
+    let agent_id = preconditions["agentId"]
+        .as_str()
+        .ok_or_else(|| "prepared schedule is missing its Bot binding".to_string())?;
+    let store = catalog_store(session)?;
+    let agent = find_agent_id(&store, agent_id)?;
+    if !agent.enabled || agent.group_kind == "sub" {
+        return Err(format!("Bot {} cannot run a schedule", agent.name));
+    }
+    if preconditions["agentUpdatedAt"] != json!(agent.updated_at)
+        || preconditions["runtimeId"] != json!(agent.runtime_id)
+        || preconditions["modelId"] != json!(agent.model_id)
+    {
+        return Err("Bot configuration changed since preparation; confirm again".to_string());
+    }
+    let model = find_model(&store, &agent.runtime_id, &agent.model_id)?;
+    if !model.enabled || preconditions["modelUpdatedAt"] != json!(model.updated_at) {
+        return Err("model binding changed since preparation; confirm again".to_string());
+    }
+    let draft = ScheduleDraft {
+        id: None,
+        name,
+        cron,
+        time_zone,
+        utc_offset_minutes: offset,
+        agent_id: agent.id.clone(),
+        prompt,
+        permission: "readonly".to_string(),
+        output_target: String::new(),
+        channel_id: String::new(),
+        channel_peer_key: String::new(),
+        notify_channel_id: String::new(),
+        notify_channel_peer_key: String::new(),
+        enabled: true,
+    };
+    let target = ScheduleTarget {
+        agent_id: agent.id.clone(),
+        agent_name: agent.name.clone(),
+        runtime_id: agent.runtime_id.clone(),
+        model: agent.model_id.clone(),
+    };
+    let record = session.with_reader(|store| {
+        schedule::save(store.raw(), &draft, &target).map_err(|error| error.to_wire().to_string())
+    })?;
+    Ok(json!({
+        "ok": true,
+        "action": "create_schedule",
+        "schedule": {
+            "id": record.id,
+            "name": record.name,
+            "cron": record.cron,
+            "timeZone": record.time_zone,
+            "utcOffsetMinutes": record.utc_offset_minutes,
+            "enabled": record.enabled,
+            "permission": record.permission,
+            "agentId": record.agent_id,
+            "nextRunAt": record.next_run_at,
+        }
+    }))
+}
+
+fn execute_send_channel(
+    session: &SessionState,
+    external: &dyn External,
+    args: &Map<String, Value>,
+    preconditions: &Value,
+) -> Result<Value, String> {
+    let channel_id = preconditions["channelId"]
+        .as_str()
+        .ok_or_else(|| "prepared channel send is missing its channel binding".to_string())?;
+    let peer_key = preconditions["peerKey"]
+        .as_str()
+        .ok_or_else(|| "prepared channel send is missing its peer binding".to_string())?;
+    let text = required_prompt(args, "text", 4000)?;
+    let store = catalog_store(session)?;
+    let channels = store
+        .channels()
+        .map_err(|error| error.to_wire().to_string())?;
+    let channel = crate::channels::push::resolve_channel(&channels, channel_id)?;
+    if channel.id != channel_id
+        || preconditions["channelUpdatedAt"] != json!(channel.updated_at)
+        || channel.enabled != true
+    {
+        return Err("channel changed since preparation; confirm again".to_string());
+    }
+    let peer_rows = store
+        .channel_peers(&channel.id)
+        .map_err(|error| error.to_wire().to_string())?;
+    let peer = resolve_channel_peer(&channel, &peer_rows, peer_key)?;
+    if peer.peer_key != peer_key {
+        return Err("channel peer changed since preparation; confirm again".to_string());
+    }
+    let sent = external.push_channel(&channel.id, &peer.peer_key, &text)?;
+    Ok(json!({
+        "ok": true,
+        "action": "send_channel",
+        "channelId": channel.id,
+        "peerKey": peer.peer_key,
+        "sent": sent,
+    }))
+}
+
+// ---- context for the main Bot --------------------------------------------
+
+/// Relevant user memories for one main-Bot turn, obeying the user's injection
+/// switch and bounded by the ledger's prompt budget.
+pub(super) fn context_with(session: &SessionState, query: &str) -> Value {
+    let query = truncate(&redact_text(query.trim(), 120), 120);
+    let outcome = session.with_reader(|store| {
+        let settings = store
+            .memory_settings()
+            .map_err(|error| error.to_wire().to_string())?;
+        if !settings.inject {
+            return Ok(json!({
+                "ok": true,
+                "inject": false,
+                "memories": [],
+                "truncated": false,
+                "notice": "memory injection is disabled in settings",
+            }));
+        }
+        let needle = (!query.is_empty()).then_some(query.as_str());
+        let rows = store
+            .memories(Some("user"), needle)
+            .map_err(|error| error.to_wire().to_string())?;
+        let total = rows.iter().filter(|row| row.scope == "user" && row.enabled).count();
+        let mut used = 0usize;
+        let mut memories = Vec::new();
+        for row in rows.into_iter().filter(|row| row.scope == "user" && row.enabled) {
+            if memories.len() >= 5 {
+                break;
+            }
+            let text = redact_text(&row.text, 800);
+            let cost = text.chars().count();
+            if used + cost > PROMPT_BUDGET {
+                break;
+            }
+            used += cost;
+            memories.push(json!({
+                "id": row.id,
+                "kind": row.kind,
+                "text": text,
+                "pinned": row.pinned,
+                "updatedAt": row.updated_at,
+                "source": "user_memory",
+            }));
+        }
+        Ok(json!({
+            "ok": true,
+            "inject": true,
+            "memories": memories,
+            "truncated": total > memories.len(),
+        }))
+    });
+    match outcome {
+        Ok(value) => value,
+        Err(error) => json!({
+            "ok": false,
+            "inject": false,
+            "memories": [],
+            "truncated": false,
+            "error": error,
+        }),
+    }
+}
+
+/// Default TTL used by the public `prepare` wrapper (visible to CORE/tests).
+#[allow(dead_code)]
+pub(super) const DEFAULT_TTL_MS: i64 = ACTION_TTL_MS;

@@ -55,6 +55,7 @@ pub mod schedules;
 pub mod updater;
 pub mod skills;
 pub mod subagents;
+pub mod superbot;
 pub mod system_theme;
 pub mod tray;
 pub mod workbench;

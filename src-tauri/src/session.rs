@@ -777,6 +777,87 @@ pub(crate) fn open_for_agent(
         result
     }
 
+    /// SUPERBOT-APP: guarded dispatch into an existing conversation.
+    ///
+    /// The caller binds the session's latest `seq` at preparation time. This
+    /// method claims the session's in-flight slot first, then checks the live
+    /// status and sequence inside that claim, and finally sends with the
+    /// read-only permission plan. A user message that landed after preparation
+    /// (or a run already in flight) is refused so the caller can ask again;
+    /// no implicit prompt text is prepended or altered. Existing send paths
+    /// keep their original semantics.
+    pub(crate) fn dispatch_existing_guarded(
+        &self,
+        session_id: &str,
+        text: &str,
+        expected_seq: i64,
+    ) -> Result<SendReport, String> {
+        let started = std::time::Instant::now();
+        let result = self.dispatch_existing_guarded_turn(session_id, text, expected_seq);
+        self.log_turn(session_id, &result, started.elapsed());
+        result
+    }
+
+    fn dispatch_existing_guarded_turn(
+        &self,
+        session_id: &str,
+        text: &str,
+        expected_seq: i64,
+    ) -> Result<SendReport, String> {
+        if expected_seq < 0 {
+            return Err("superbot: expected session sequence is invalid".to_string());
+        }
+        if text.trim().is_empty() {
+            return Err("superbot: an empty task cannot be sent".to_string());
+        }
+        let _inflight = self.claim_turn(session_id)?;
+        let current_seq = self.with_reader(|store| {
+            let summary = store
+                .session(session_id)
+                .map_err(|error| error.to_wire().to_string())?;
+            if summary.archived {
+                return Err(format!("session {session_id:?} is archived"));
+            }
+            if summary.status == anvil_session::model::SessionStatus::Running {
+                return Err(anvil_session::Error::Rejected(format!(
+                    "session {session_id:?} already has a run in flight"
+                ))
+                .to_wire()
+                .to_string());
+            }
+            store
+                .latest_seq(session_id)
+                .map_err(|error| error.to_wire().to_string())
+        })?;
+        if current_seq != expected_seq {
+            return Err(format!(
+                "session {session_id:?} changed since it was prepared (expected seq {expected_seq}, current seq {current_seq}); confirm again"
+            ));
+        }
+        let roots = self.skill_roots();
+        let mut service = self.turn_service()?;
+        service.set_skill_roots(roots);
+        let outcome = service
+            .send_with(
+                session_id,
+                &SessionInput {
+                    prompt: text.to_string(),
+                    context: Vec::new(),
+                    permission: Some("readonly".to_string()),
+                    thinking: None,
+                    wake: None,
+                },
+            )
+            .map_err(|error| error.to_wire().to_string())?;
+        Ok(SendReport {
+            run_id: outcome.run.id,
+            status: outcome.run.status.as_str().to_string(),
+            error: outcome.run.error,
+            message: outcome.message,
+            event_count: outcome.event_count,
+        })
+    }
+
     fn send_turn(
         &self,
         session_id: &str,
@@ -2036,6 +2117,195 @@ mod tests {
         );
         // Missing catalog must not break observability.
         assert!(catalog_agent_names(&dir.join("missing.sqlite")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- SUPERBOT-APP: guarded dispatch into an existing conversation ----
+
+    fn superbot_guard_state(label: &str) -> (SessionState, PathBuf, PathBuf) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join(".tmp")
+            .join("test")
+            .join(format!(
+                "superbot-session-{label}-{}-{stamp}",
+                std::process::id()
+            ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        let database = dir.join("sessions.sqlite");
+        let state = SessionState::new(
+            database.clone(),
+            dir.join("state"),
+            dir.join("catalog.sqlite"),
+        );
+        // Never resolve or spawn any `pi` from PATH in these tests: the
+        // adapter refuses every turn immediately.
+        state.set_pi(&Err(
+            "test: bundled Pi is unavailable; no process may start".to_string(),
+        ));
+        (state, dir, database)
+    }
+
+    fn superbot_seed_session(database: &Path, id: &str, project: &Path) -> i64 {
+        let mut store = Store::open(database).expect("open ledger");
+        store
+            .create_session(&anvil_session::store::NewSession {
+                id,
+                runtime_id: "pi",
+                title: "superbot guarded dispatch test",
+                model: "test-model",
+                project_path: project.to_str().unwrap_or_default(),
+                parent_id: "",
+                branch_at: 0,
+                allow_tools: false,
+                tools: &[],
+                agent_id: "",
+                thinking: "",
+                system_prompt: "",
+                append_prompt: "",
+                skills: &[],
+                at: "2026-01-01T00:00:00Z",
+            })
+            .expect("create session");
+        let store = Store::open(database).expect("open ledger");
+        store.latest_seq(id).expect("latest seq")
+    }
+
+    #[test]
+    fn guarded_dispatch_refuses_invalid_input_and_unknown_session_without_writing() {
+        let (state, dir, database) = superbot_guard_state("invalid");
+        let id = "sb-guard-invalid";
+        assert_eq!(superbot_seed_session(&database, id, &dir), 0);
+
+        let error = state
+            .dispatch_existing_guarded(id, "任务", -1)
+            .expect_err("negative expected seq must be refused");
+        assert!(error.contains("expected session sequence is invalid"), "{error}");
+        let error = state
+            .dispatch_existing_guarded(id, "   \n", 0)
+            .expect_err("empty task must be refused");
+        assert!(error.contains("empty task"), "{error}");
+        let error = state
+            .dispatch_existing_guarded("sb-missing", "任务", 0)
+            .expect_err("unknown session must be refused");
+        assert!(!error.is_empty());
+
+        // Refusals never retained the in-flight claim or wrote a message.
+        let held = state.claim_turn(id).expect("session is still free");
+        drop(held);
+        let rows = state
+            .with_reader(|store| {
+                store
+                    .messages(id)
+                    .map_err(|error| error.to_wire().to_string())
+            })
+            .expect("messages");
+        assert!(rows.is_empty(), "{rows:?}");
+        state.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guarded_dispatch_refuses_stale_seq_running_and_in_flight() {
+        let (state, dir, database) = superbot_guard_state("stale");
+        let id = "sb-guard-stale";
+        assert_eq!(superbot_seed_session(&database, id, &dir), 0);
+        let mut store = Store::open(&database).expect("open ledger");
+        store
+            .append_event(
+                id,
+                "",
+                anvil_session::model::EventKind::UserSteer,
+                &serde_json::json!({ "text": "新的用户输入" }),
+            )
+            .expect("append event");
+        let seq = store.latest_seq(id).expect("latest seq");
+        assert_eq!(seq, 1);
+
+        // A user input landed after preparation: stale seq is refused.
+        let error = state
+            .dispatch_existing_guarded(id, "旧任务", 0)
+            .expect_err("stale seq must be refused");
+        assert!(error.contains("changed since it was prepared"), "{error}");
+
+        // The host's in-flight claim refuses a concurrent send.
+        let held = state.claim_turn(id).expect("claim");
+        let error = state
+            .dispatch_existing_guarded(id, "并发任务", seq)
+            .expect_err("in-flight session must be refused");
+        assert!(error.contains("already has a run in flight"), "{error}");
+        drop(held);
+
+        // A run already reported as running by the ledger is refused too.
+        let mut store = Store::open(&database).expect("open ledger");
+        store
+            .set_status(
+                id,
+                anvil_session::model::SessionStatus::Running,
+                "2026-01-01T00:00:00Z",
+            )
+            .expect("mark running");
+        let error = state
+            .dispatch_existing_guarded(id, "运行中任务", seq)
+            .expect_err("running session must be refused");
+        assert!(error.contains("already has a run in flight"), "{error}");
+
+        let rows = state
+            .with_reader(|store| {
+                store
+                    .messages(id)
+                    .map_err(|error| error.to_wire().to_string())
+            })
+            .expect("messages");
+        assert!(rows.is_empty(), "{rows:?}");
+        state.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guarded_dispatch_keeps_exact_prompt_uses_readonly_and_releases_claim() {
+        let (state, dir, database) = superbot_guard_state("exact");
+        let id = "sb-guard-exact";
+        assert_eq!(superbot_seed_session(&database, id, &dir), 0);
+        let exact = "  第一行\n第二行  ";
+        let report = state
+            .dispatch_existing_guarded(id, exact, 0)
+            .expect("guarded dispatch reaches the send path");
+        // The bundled runtime is deliberately unavailable, so the turn fails
+        // honestly; nothing was spawned from PATH.
+        assert_eq!(report.status, "failed", "{report:?}");
+        assert!(
+            report
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("bundled Pi is unavailable"),
+            "{report:?}"
+        );
+        let rows = state
+            .with_reader(|store| {
+                store
+                    .messages(id)
+                    .map_err(|error| error.to_wire().to_string())
+            })
+            .expect("messages");
+        let user: Vec<&Message> = rows
+            .iter()
+            .filter(|message| message.role == anvil_session::model::Role::User)
+            .collect();
+        assert_eq!(user.len(), 1, "{rows:?}");
+        assert_eq!(
+            user[0].text, exact,
+            "guarded dispatch must not trim or prepend implicit prompt text"
+        );
+        let again = state.claim_turn(id).expect("claim released on return");
+        drop(again);
+        state.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

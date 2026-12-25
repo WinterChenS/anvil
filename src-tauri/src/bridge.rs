@@ -196,7 +196,11 @@ fn outcome_json(result: Result<CallReply, BrowserError>) -> String {
 }
 
 /// A runtime's tool call.
-fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> String {
+///
+/// SUPERBOT-WEB: raised from private to `pub(crate)` so the dedicated browser
+/// sub-agent can reuse the same URL policy, risk confirmation, audit and
+/// screenshot chain. The body is unchanged; no new HTTP entry is exposed.
+pub(crate) fn dispatch(app: &AppHandle, browser: &Arc<Browser>, body: &str) -> String {
     let parsed: Value = match serde_json::from_str(body) {
         Ok(value) => value,
         Err(error) => return error_response("bad_json", format!("bad json: {error}")),
