@@ -37,6 +37,7 @@ import { EMPTY_QUEUE, loadQueueMap, saveQueueMap, type QueuedTurn, type QueueMap
 import {
   isTauriHost,
   listenHost,
+  RUN_STARTED_EVENT,
   TRAY_NEW_SESSION_EVENT,
   TRAY_OPEN_SETTINGS_EVENT,
 } from '../host/tauri'
@@ -464,10 +465,16 @@ export function ChatHistoryProvider({ children }: { children: ReactNode }) {
     [navigate, setActive],
   )
 
-  // Tray / menu-bar actions: the host hides the window instead of quitting, so
-  // these events are the native controls' way back into the page.
+  // Tray / menu-bar actions and host-originated runs. The host hides the
+  // window instead of quitting, so tray events are the native controls' way
+  // back into the page. `run-started` announces a turn the page did not send
+  // (a scheduled fire, a DingTalk message, a worker report): the conversation
+  // may be brand new, so refresh the shared ledger list to put it in the
+  // sidebar without waiting for a manual reload or remount.
   useEffect(() => {
-    if (!isTauriHost()) return
+    // Sample data is self-contained: never touch the host bridge there, not
+    // even to subscribe to events.
+    if (!isTauriHost() || sample) return
     let disposed = false
     const stops: Array<() => void> = []
     const on = (event: string, handler: () => void) => {
@@ -489,11 +496,15 @@ export function ChatHistoryProvider({ children }: { children: ReactNode }) {
       if (sample) return
       navigate('/settings#general')
     })
+    on(RUN_STARTED_EVENT, () => {
+      if (sample) return
+      void refresh()
+    })
     return () => {
       disposed = true
       for (const stop of stops) stop()
     }
-  }, [navigate, sample, startNew])
+  }, [navigate, refresh, sample, startNew])
 
   /**
    * Run one row action and say what happened.
