@@ -4426,6 +4426,7 @@ pub fn lifecycle_gate(bundle: &BundledPi, data_dir: &Path) -> Result<LifecycleGa
                 .to_string(),
         );
     }
+    native_subagents::ensure_native_platform_supported()?;
     let preflight = preflight_native_policy(bundle, data_dir)?;
     let state: NativePolicyState = prepare_native_state(data_dir)?;
     if state.policy.get("lifecycleEnabled") != Some(&Value::Bool(true))
@@ -7561,6 +7562,13 @@ mod tests {
         let error = lifecycle_gate(&bundle, &data).expect_err("legacy refused");
         assert!(error.contains("legacy"), "{error}");
         write_mode(&data, SubagentRuntimeMode::Native).expect("switch");
+        if !native_subagents::native_platform_supported() {
+            let error = lifecycle_gate(&bundle, &data)
+                .expect_err("unsupported platform must fail closed");
+            assert!(error.contains("disabled on this platform"), "{error}");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
         let gate = lifecycle_gate(&bundle, &data).expect("gate");
         assert_eq!(gate.policy_version, native_subagents::POLICY_VERSION);
         assert_eq!(gate.pi_version, "1.11.0");

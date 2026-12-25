@@ -629,6 +629,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             if anvil_session::native_subagents::read_mode(&native_data_dir)
                 == anvil_session::native_subagents::SubagentRuntimeMode::Native
                 && anvil_session::native_subagents::native_execution_enabled()
+                && anvil_session::native_subagents::native_platform_supported()
             {
                 crate::session::spawn_native_observer(app.handle().clone());
             }

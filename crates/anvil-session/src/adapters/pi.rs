@@ -391,6 +391,7 @@ impl PiAdapter {
         bundle: &anvil_catalog::runtime::bundled::BundledPi,
         native: &NativeAdapterConfig,
     ) -> Result<Command> {
+        crate::native_subagents::ensure_native_platform_supported().map_err(Error::Failed)?;
         let args = crate::native_subagents::native_extension_args(bundle, &native.data_dir)
             .map_err(Error::Failed)?;
         let mounted = crate::native_subagents::mount_native_provider_state(&native.data_dir)

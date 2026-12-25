@@ -102,14 +102,47 @@ pub const APPROVAL_MAX_TTL_MS: u64 = 10 * 60 * 1000;
 ///
 /// PI-SUBAGENT-03 (permission hardening), PI-SUBAGENT-04 (host-owned lifecycle
 /// and supervisor), PI-SUBAGENT-05 (adapter event/model normalization and
-/// layered evidence) and PI-SUBAGENT-06 (UI, trusted controls and automatic
-/// wiring) are implemented and covered by tests, but the explicit native
+/// layered evidence), PI-SUBAGENT-06 (UI, trusted controls and automatic
+/// wiring), PI-SUBAGENT-07 (explicit opt-in advanced orchestration; workflow
+/// scripts still refused) and PI-SUBAGENT-09 (macOS arm64 automated full
+/// regression) are implemented and covered by tests, but the explicit native
 /// execution gate stays closed: the macOS GUI session is not safely launchable
-/// for real isolated desktop acceptance, and PI-SUBAGENT-09 full regression and
-/// cross-platform gates remain open. PI-SUBAGENT-07 advanced orchestration,
-/// steer and upstream resume also remain open. The default runtime switch
-/// stays `legacy`.
-pub const EXECUTION_BLOCKED_REASON: &str = "native Pi subagents chat execution remains disabled: PI-SUBAGENT-05 adapter/model normalization, PI-SUBAGENT-06 UI/controls/wiring and PI-SUBAGENT-07 advanced orchestration capabilities (explicit opt-in switches default off; host-trusted steer/targeted stop/explicit resume behind switches; workflow scripts still refused) are implemented, but real isolated desktop acceptance is blocked by the unavailable macOS GUI session and PI-SUBAGENT-08 and PI-SUBAGENT-09 full regression and cross-platform gates remain open; keep the runtime switch at legacy";
+/// for real isolated desktop acceptance, PI-SUBAGENT-08 superbot integration
+/// is pending a user decision, and Windows/Linux cross-platform acceptance is
+/// unverified. The default runtime switch stays `legacy`.
+pub const EXECUTION_BLOCKED_REASON: &str = "native Pi subagents chat execution remains disabled: PI-SUBAGENT-05 adapter/model normalization, PI-SUBAGENT-06 UI/controls/wiring, PI-SUBAGENT-07 advanced orchestration capabilities (explicit opt-in switches default off; host-trusted steer/targeted stop/explicit resume behind switches; workflow scripts still refused) and PI-SUBAGENT-09 macOS-arm64 automated regression are implemented, but real isolated desktop acceptance is blocked by the unavailable macOS GUI session, PI-SUBAGENT-08 superbot integration is pending a user decision, and Windows/Linux cross-platform acceptance remains unverified; keep the runtime switch at legacy and native execution disabled";
+
+/// Reason native execution fails closed on platforms where host-supervised
+/// runner ownership and cleanup are not implemented and verified.
+///
+/// PI-SUBAGENT-04/06/07 real-process evidence covers macOS arm64 only.
+/// Windows has no Job Object implementation, and Linux, macOS x64 and every
+/// other platform are unverified; those platforms must stay on the legacy
+/// runtime instead of falling back to unsafe PID-only supervision.
+pub const NATIVE_PLATFORM_BLOCKED_REASON: &str = "native Pi subagents execution is disabled on this platform: host-supervised runner ownership and cleanup are verified only on macOS arm64; Windows has no Job Object implementation and Linux/other platforms are unverified; the legacy runtime remains active";
+
+/// Whether this build targets the verified native platform (macOS arm64).
+#[must_use]
+pub const fn native_platform_supported() -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+}
+
+/// Platform admission policy for host-supervised native execution. Accepts
+/// only the verified macOS arm64 target and fails closed everywhere else.
+pub fn native_platform_policy(host_os: &str, host_arch: &str) -> Result<(), String> {
+    if host_os == "macos" && matches!(host_arch, "aarch64" | "arm64") {
+        Ok(())
+    } else {
+        Err(format!(
+            "{NATIVE_PLATFORM_BLOCKED_REASON} (detected {host_os}/{host_arch})"
+        ))
+    }
+}
+
+/// Fail-closed platform check for the actual host this process runs on.
+pub fn ensure_native_platform_supported() -> Result<(), String> {
+    native_platform_policy(std::env::consts::OS, std::env::consts::ARCH)
+}
 
 /// All feature groups `pi-subagents 0.91.0` accepts that this policy disables.
 pub const DISABLED_FEATURES: [&str; 16] = [
@@ -327,9 +360,15 @@ pub const fn native_execution_enabled() -> bool {
 /// Reason real conversations fail closed when native mode is selected.
 #[must_use]
 pub fn execution_block_reason(data_dir: &Path) -> String {
+    let platform_note = match ensure_native_platform_supported() {
+        Ok(()) => String::new(),
+        Err(error) => format!("; {error}"),
+    };
     match load_config(data_dir) {
-        Ok(_) => EXECUTION_BLOCKED_REASON.to_string(),
-        Err(error) => format!("{EXECUTION_BLOCKED_REASON}; native policy is invalid: {error}"),
+        Ok(_) => format!("{EXECUTION_BLOCKED_REASON}{platform_note}"),
+        Err(error) => format!(
+            "{EXECUTION_BLOCKED_REASON}{platform_note}; native policy is invalid: {error}"
+        ),
     }
 }
 
@@ -2957,6 +2996,46 @@ mod tests {
         leaked_cmd.push("subagents_enable".to_string());
         let error = assert_native_commands(&leaked_cmd).expect_err("legacy command");
         assert!(error.contains("subagents_enable"), "{error}");
+    }
+
+    #[test]
+    fn platform_policy_allows_only_verified_macos_arm64_and_fails_closed_elsewhere() {
+        assert!(native_platform_policy("macos", "aarch64").is_ok());
+        for (os, arch) in [
+            ("windows", "x86_64"),
+            ("windows", "aarch64"),
+            ("linux", "x86_64"),
+            ("linux", "aarch64"),
+            ("macos", "x86_64"),
+            ("freebsd", "x86_64"),
+        ] {
+            let error =
+                native_platform_policy(os, arch).expect_err("unsupported platform must fail closed");
+            assert!(
+                error.contains("disabled on this platform"),
+                "{os}/{arch}: {error}"
+            );
+            if os == "windows" {
+                assert!(error.contains("Job Object"), "{os}/{arch}: {error}");
+            }
+        }
+        assert_eq!(
+            native_platform_supported(),
+            cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        );
+        if native_platform_supported() {
+            ensure_native_platform_supported().expect("verified platform");
+            let root = scratch("platform-reason");
+            let data = root.join("data");
+            prepare_native_state(&data).expect("state");
+            let reason = execution_block_reason(&data);
+            assert!(!reason.contains("disabled on this platform"), "{reason}");
+            let _ = std::fs::remove_dir_all(&root);
+        } else {
+            let error = ensure_native_platform_supported()
+                .expect_err("unsupported host must fail closed");
+            assert!(error.contains("disabled on this platform"), "{error}");
+        }
     }
 
     #[test]

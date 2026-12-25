@@ -459,7 +459,9 @@ impl SessionState {
             // gate is closed the session registry is an `unavailable` adapter
             // with the documented reason, exactly like PI-SUBAGENT-02..05.
             let reason = anvil_session::native_subagents::execution_block_reason(&data_dir);
-            if anvil_session::native_subagents::native_execution_enabled() {
+            if anvil_session::native_subagents::native_execution_enabled()
+                && anvil_session::native_subagents::native_platform_supported()
+            {
                 match self.bundled_pi() {
                     Some(bundle) => {
                         match anvil_session::native_lifecycle::lifecycle_gate(
@@ -2087,6 +2089,9 @@ pub(crate) fn spawn_native_observer(handle: AppHandle) {
                 continue;
             }
             if !anvil_session::native_subagents::native_execution_enabled() {
+                continue;
+            }
+            if !anvil_session::native_subagents::native_platform_supported() {
                 continue;
             }
             match state.native_lifecycle_tick() {
