@@ -2,6 +2,15 @@
 
 2026-12-25 · SUPERBOT-WEB-GUARD · 仅在隔离分支实施，承接 [WEB 任务](2026-12-25-superbot.md) 与[用户对稳定性的要求](../specs/2026-12-25-superbot-design.md)。用户允许按需增强浏览器。保留现有右侧 WebView 和所有普通对话的行为、权限与协议。
 
+> **未启动，队列已取消。** 浏览器子代理 WEB 仅留下五个子模块。用户另行安排后先恢复 WEB 主循环，随后再验证本计划。禁止根据旧的 .status 文件自动触发。
+
+## 已观察到的交接风险
+
+1. browser/host.rs 从新建后的 activeId 反推标签归属。宿主 new_tab_with_profile 在建表临界区之后才返回整个标签列表。创建时必须拿到创建者自己的 ID，清理时只允许关闭该任务拥有的标签。
+2. 调用时携带 tabId 仍然不足。现有通用 DOM 调用在 browser.rs 的 call_with_timeout 内另取 active_tab，且错误 post_state 可能取到当前页。要把读、写、错误和等待全程约束到同一份有效目标。
+3. 当前 WEB 代码调用的 bridge::dispatch 仍是私有函数。接入时保留同等风险检查、审计和 URL 策略，不能仅改函数可见性就视为完成。窗口状态读取失败时暂停，不允许默认可见。
+4. 交接包中 TC-SB-TAB、TC-SB-REF、TC-SB-COMPAT、TC-SB-SPEED 为关键回归场景，均未执行。
+
 ## 代码依据与变更边界
 
 基线 1995baf 中，bridge.rs 的 dispatch_open_url 能识别 tabId，浏览器通用 call_with_timeout 则从 active_tab 取目标。只在调用之前检查一次 ID，用户仍有机会在两次读取之间切换标签。切走再切回时，ID 相等也不能说明操作仍有效。browser_runtime.js 中 buildSnapshot 重新分配 @1 等引用。click、fill、press 分别先等 180、120、90 毫秒，目标在此期间可能变化。这些是源码观察，整体耗时需另测。
