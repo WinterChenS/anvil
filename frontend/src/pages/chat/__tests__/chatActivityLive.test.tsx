@@ -32,11 +32,12 @@ function call(
   args = '',
   ok: boolean | null = true,
   output = '',
+  durationMs?: number | null,
 ): TurnPart {
   return {
     kind: 'tool',
     key: `${RUN}:${seq}`,
-    tool: { id: `${RUN}:${seq}`, name, args, ok, output },
+    tool: { id: `${RUN}:${seq}`, name, args, ok, output, ...(durationMs !== undefined ? { durationMs } : {}) },
   }
 }
 
@@ -148,7 +149,7 @@ describe('a live turn folds adjacent calls', () => {
     const parts = [
       call(1, 'read', '{"path":"a.md"}', true, 'a'),
       call(2, 'read', '{"path":"b.md"}', true, 'b'),
-      call(3, 'bash', 'cargo build', false, 'error: missing crate'),
+      call(3, 'bash', 'cargo build', false, 'error: missing crate', 20),
       call(4, 'read', '{"path":"c.md"}', true, 'c'),
     ]
     render(wrap(<TurnPartsList live parts={parts} />))
@@ -160,7 +161,10 @@ describe('a live turn folds adjacent calls', () => {
     // The failure is readable without opening anything.
     const failed = screen.getAllByTestId('chat-live-tool').find((row) => row.dataset.status === 'failed')
     expect(failed).not.toBeUndefined()
-    expect(within(failed as HTMLElement).getByTestId('chat-tool-status')).toHaveTextContent('工具失败')
+    const failedStatus = within(failed as HTMLElement).getByTestId('chat-tool-status')
+    expect(failedStatus).toHaveTextContent('20ms')
+    expect(failedStatus.querySelector('[data-icon]')).toHaveAttribute('data-icon', 'xCircle')
+    expect(failedStatus).not.toHaveTextContent('工具失败')
     expect(within(failed as HTMLElement).getByText('cargo build')).toBeInTheDocument()
 
     await userEvent.click(head(group))

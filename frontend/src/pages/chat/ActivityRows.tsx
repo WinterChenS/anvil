@@ -15,7 +15,7 @@
 import { useId, type ComponentProps, type ReactElement, type ReactNode } from 'react'
 import Icon from '../../shell/Icon'
 import type { Language, MessageKey } from '../../i18n/catalogue'
-import type { ActivityCounts, ToolCategory, ToolStatus } from './turnActivity'
+import { formatToolDuration, type ActivityCounts, type ToolCategory, type ToolStatus } from './turnActivity'
 
 /**
  * The icon names the shell knows.
@@ -174,9 +174,9 @@ export function ActivitySteps({ children }: { children: ReactNode }): ReactEleme
 }
 
 /** Each state carries its own icon, so a row can be read without the colour. */
-const STATUS_ICON: Readonly<Record<ToolStatus, IconName>> = {
+export const TOOL_STATUS_ICON: Readonly<Record<ToolStatus, IconName>> = {
   ok: 'check',
-  failed: 'alert',
+  failed: 'xCircle',
   pending: 'clock',
   unknown: 'help',
 }
@@ -193,7 +193,7 @@ export function ActivityStep({
   action,
   target,
   status,
-  statusLabel,
+  durationMs,
   note,
   open,
   onToggle,
@@ -213,7 +213,8 @@ export function ActivityStep({
    * mark next to words that were never a tool result.
    */
   status?: ToolStatus
-  statusLabel?: string
+  /** Elapsed wall time of the call; omitted when it was never measured. */
+  durationMs?: number | null
   /** A trailing count that has its own source, e.g. a reasoning burst's size. */
   note?: string
   open: boolean
@@ -247,10 +248,17 @@ export function ActivityStep({
       ) : null}
       {note ? <span className="chat-activity-note">{note}</span> : null}
       {trailing ? <span className="chat-activity-step-trailing">{trailing}</span> : null}
-      {status && statusLabel ? (
+      {status ? (
         <span className="chat-activity-step-status" data-testid="chat-tool-status">
-          <Icon name={STATUS_ICON[status]} size={12} />
-          <span>{statusLabel}</span>
+          {formatToolDuration(durationMs) ? (
+            <span className="chat-activity-step-duration">{formatToolDuration(durationMs)}</span>
+          ) : null}
+          <span
+            className="chat-activity-step-status-icon"
+            data-icon={TOOL_STATUS_ICON[status]}
+          >
+            <Icon name={TOOL_STATUS_ICON[status]} size={12} />
+          </span>
         </span>
       ) : null}
       {expandable ? (

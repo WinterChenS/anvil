@@ -1,9 +1,9 @@
 // The rows a turn's process is drawn in, and the sentence a folded row says.
 //
 // Two contracts are pinned here. First the copy: only numbers the runtime can
-// vouch for — calls, categories, states — never a duration, a token count or a
-// diff, in both languages. Second the disclosure: a collapsed row keeps no body
-// in the DOM at all, so a copy control inside an invisible panel cannot be
+// vouch for — calls, categories, states and elapsed time — never a token count
+// or a diff, in both languages. Second the disclosure: a collapsed row keeps no
+// body in the DOM at all, so a copy control inside an invisible panel cannot be
 // reached with Tab.
 
 import { readFileSync } from 'node:fs'
@@ -244,7 +244,7 @@ function PanelHarness() {
           action="读取"
           target="mt06-package.md"
           status="ok"
-          statusLabel="完成"
+          durationMs={487}
           open={false}
           onToggle={() => {}}
           testId="step"
@@ -284,7 +284,7 @@ function StepHarness({ status, expandable = true }: { status: ToolStatus; expand
         action="运行"
         target="cargo test"
         status={status}
-        statusLabel="执行中"
+        durationMs={487}
         open={open}
         expandable={expandable}
         onToggle={() => setOpen(!open)}
@@ -297,8 +297,14 @@ function StepHarness({ status, expandable = true }: { status: ToolStatus; expand
 }
 
 describe('ActivityStep', () => {
-  it('exposes all four states on the row', () => {
+  it('exposes all four states on the row with their icons', () => {
     const states: ToolStatus[] = ['ok', 'failed', 'pending', 'unknown']
+    const icons: Record<ToolStatus, string> = {
+      ok: 'check',
+      failed: 'xCircle',
+      pending: 'clock',
+      unknown: 'help',
+    }
     render(
       <ActivitySteps>
         {states.map((status) => (
@@ -307,7 +313,7 @@ describe('ActivityStep', () => {
             icon="terminal"
             action="运行"
             status={status}
-            statusLabel={status}
+            durationMs={status === 'ok' ? 487 : status === 'failed' ? 20 : undefined}
             open={false}
             onToggle={() => {}}
             testId={`step-${status}`}
@@ -316,6 +322,16 @@ describe('ActivityStep', () => {
       </ActivitySteps>,
     )
     expect(screen.getAllByRole('listitem').map((item) => item.dataset.status)).toEqual(states)
+    for (const status of states) {
+      const row = screen.getByTestId(`step-${status}`)
+      const badge = within(row).getByTestId('chat-tool-status')
+      expect(badge.querySelector('[data-icon]')).toHaveAttribute('data-icon', icons[status])
+      expect(badge).not.toHaveTextContent(/完成|工具失败|执行中|结果未知/)
+    }
+    expect(within(screen.getByTestId('step-ok')).getByTestId('chat-tool-status')).toHaveTextContent('487ms')
+    expect(within(screen.getByTestId('step-failed')).getByTestId('chat-tool-status')).toHaveTextContent('20ms')
+    expect(within(screen.getByTestId('step-pending')).getByTestId('chat-tool-status')).toHaveTextContent('')
+    expect(within(screen.getByTestId('step-unknown')).getByTestId('chat-tool-status')).toHaveTextContent('')
   })
 
   it('shows the second layer only after the call is opened', async () => {
@@ -338,7 +354,7 @@ describe('ActivityStep', () => {
 })
 
 describe('what the rows may never say', () => {
-  it('keeps durations, tokens and diffs out of the rendered transcript', () => {
+  it('allows elapsed time but keeps tokens and diffs out of the rendered transcript', () => {
     render(
       <ActivityPanel icon="terminal" label="读取文件 2 次，执行了 3 条命令" open onToggle={() => {}}>
         <ActivitySteps>
@@ -347,7 +363,7 @@ describe('what the rows may never say', () => {
             action="运行"
             target="cargo build"
             status="ok"
-            statusLabel="完成"
+            durationMs={487}
             open
             onToggle={() => {}}
           >
@@ -357,9 +373,10 @@ describe('what the rows may never say', () => {
       </ActivityPanel>,
     )
     const text = document.body.textContent ?? ''
-    expect(text).not.toContain('秒')
+    expect(text).toContain('487ms')
     expect(text).not.toMatch(/token/i)
     expect(text).not.toMatch(/[+−-]\s?\d/)
+    expect(text).not.toMatch(/完成|工具失败|执行中|结果未知/)
   })
 })
 

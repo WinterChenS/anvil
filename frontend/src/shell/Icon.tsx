@@ -83,6 +83,7 @@ const ICONS: Record<string, ReactNode> = {
   refresh: <><path d="M20 11a8 8 0 0 0-14-4L4 9M4 4v5h5M4 13a8 8 0 0 0 14 4l2-2M20 20v-5h-5" /></>,
   loader: <path d="M20.5 12a8.5 8.5 0 1 1-2.6-6.1" />,
   x: <path d="M6 6l12 12M18 6L6 18" />,
+  xCircle: <><circle cx="12" cy="12" r="8.5" /><path d="M9 9l6 6M15 9l-6 6" /></>,
   check: <path d="M5 12l4 4L19 6" />,
   trash: <><path d="M4 7h16M9 7V4.5h6V7M6.5 7l1 13h9l1-13M10 11v5M14 11v5" /></>,
   grip: (

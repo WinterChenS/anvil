@@ -28,7 +28,16 @@ function rule(selector: string): string {
 const LONG_ARGS =
   'D:/project/anvil-wt/live-wt-01/frontend/src/pages/chat/ChatPage.tsx --mode=inspect --output=D:/anvil-temp/live/report.json --verbose'
 
-function tool(overrides: Partial<{ id: string; name: string; args: string; ok: boolean | null; output: string }> = {}): TurnPart {
+function tool(
+  overrides: Partial<{
+    id: string
+    name: string
+    args: string
+    ok: boolean | null
+    output: string
+    durationMs: number | null
+  }> = {},
+): TurnPart {
   return {
     kind: 'tool',
     key: `tool-${overrides.id ?? 'one'}`,
@@ -38,6 +47,7 @@ function tool(overrides: Partial<{ id: string; name: string; args: string; ok: b
       args: overrides.args ?? LONG_ARGS,
       ok: overrides.ok === undefined ? true : overrides.ok,
       output: overrides.output ?? 'line one\nline two',
+      ...(overrides.durationMs !== undefined ? { durationMs: overrides.durationMs } : {}),
     },
   }
 }
@@ -85,14 +95,14 @@ describe('the live tool card', () => {
     expect(rule('.chat-tool-arg')).toContain('text-overflow: ellipsis')
   })
 
-  it('tells waiting, failed, unknown and done apart in words and tone', async () => {
+  it('tells waiting, failed, unknown and done apart with elapsed time and an icon', async () => {
     wrap(
       <TurnPartsList
         live
         parts={[
-          tool({ id: 'done', name: 'read', ok: true }),
+          tool({ id: 'done', name: 'read', ok: true, durationMs: 487 }),
           tool({ id: 'running', name: 'bash', ok: null }),
-          tool({ id: 'failed', name: 'grep', ok: false }),
+          tool({ id: 'failed', name: 'grep', ok: false, durationMs: 20 }),
         ]}
       />,
     )
@@ -101,24 +111,36 @@ describe('the live tool card', () => {
     // stays a card of its own.
     const failedCard = screen.getByTestId('chat-live-tool')
     expect(failedCard.dataset.status).toBe('failed')
-    expect(within(failedCard).getByTestId('chat-tool-status')).toHaveTextContent('工具失败')
-    expect(within(failedCard).getByTestId('chat-tool-status').className).toContain('is-failed')
+    const failedStatus = within(failedCard).getByTestId('chat-tool-status')
+    expect(failedStatus).toHaveTextContent('20ms')
+    expect(failedStatus.className).toContain('is-failed')
+    expect(failedStatus.querySelector('[data-icon]')).toHaveAttribute('data-icon', 'xCircle')
+    expect(failedStatus).not.toHaveTextContent('工具失败')
 
     // Inside the group each call keeps its own state, `data-status` included:
     // that attribute is what paints the row.
     await userEvent.click(within(screen.getByTestId('chat-activity-group')).getByRole('button'))
     const steps = within(screen.getByTestId('chat-activity-group')).getAllByTestId('chat-live-tool')
     expect(steps.map((step) => step.dataset.status)).toEqual(['ok', 'pending'])
-    expect(within(steps[0]).getByTestId('chat-tool-status')).toHaveTextContent('完成')
-    expect(within(steps[1]).getByTestId('chat-tool-status')).toHaveTextContent('执行中')
+    const doneStatus = within(steps[0]).getByTestId('chat-tool-status')
+    expect(doneStatus).toHaveTextContent('487ms')
+    expect(doneStatus.querySelector('[data-icon]')).toHaveAttribute('data-icon', 'check')
+    expect(doneStatus).not.toHaveTextContent('完成')
+    const pendingStatus = within(steps[1]).getByTestId('chat-tool-status')
+    expect(pendingStatus).toHaveTextContent('')
+    expect(pendingStatus.querySelector('[data-icon]')).toHaveAttribute('data-icon', 'clock')
+    expect(pendingStatus).not.toHaveTextContent('执行中')
 
     cleanup()
     // The same missing result after the turn ended is not "running": the call
     // will never get a result, and saying so is the honest state.
     wrap(<TurnPartsList parts={[tool({ id: 'lost', ok: null })]} />)
     expect(screen.getByTestId('chat-live-tool').dataset.status).toBe('unknown')
-    expect(screen.getByTestId('chat-tool-status')).toHaveTextContent('结果未知')
-    expect(screen.getByTestId('chat-tool-status').className).toContain('is-unknown')
+    const unknownStatus = screen.getByTestId('chat-tool-status')
+    expect(unknownStatus).toHaveTextContent('')
+    expect(unknownStatus.querySelector('[data-icon]')).toHaveAttribute('data-icon', 'help')
+    expect(unknownStatus.className).toContain('is-unknown')
+    expect(unknownStatus).not.toHaveTextContent('结果未知')
   })
 
   it('keeps the complete output and copies it from the details', async () => {

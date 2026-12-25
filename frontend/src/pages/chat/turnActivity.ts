@@ -119,6 +119,23 @@ export function toolCategory(name: string): ToolCategory {
  * still running; once the turn is over it will never get a result, and showing
  * it as running is how a crashed run ends up with a spinner on screen forever.
  */
+/**
+ * How long a call took, in the compact form a row can carry.
+ *
+ * Sub-second calls stay in whole milliseconds (`487ms`); longer ones keep one
+ * decimal of a second (`1.4s`) and minutes are split (`1m 2s`). A missing or
+ * invalid measurement is an empty string, never a made-up zero.
+ */
+export function formatToolDuration(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return ''
+  const safe = Math.max(0, ms)
+  if (safe < 1000) return `${Math.round(safe)}ms`
+  if (safe < 60_000) return `${(safe / 1000).toFixed(1)}s`
+  const minutes = Math.floor(safe / 60_000)
+  const seconds = Math.floor((safe % 60_000) / 1000)
+  return `${minutes}m ${seconds}s`
+}
+
 export function toolStatus(tool: Pick<LiveTool, 'ok'>, phase: ActivityPhase): ToolStatus {
   if (tool.ok === true) return 'ok'
   if (tool.ok === false) return 'failed'

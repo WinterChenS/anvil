@@ -134,6 +134,7 @@ import {
   ActivityRow,
   ActivityStep,
   ActivitySteps,
+  TOOL_STATUS_ICON,
   activityIcon,
   describeActivity,
   stepAction,
@@ -143,6 +144,7 @@ import {
   countParts,
   projectActivity,
   runPhase,
+  formatToolDuration,
   toolCategory,
   toolStatus,
   toolTarget,
@@ -150,7 +152,6 @@ import {
   type DisplayNode,
   type ProcessPart,
   type ToolCategory,
-  type ToolStatus,
 } from './turnActivity'
 import { useActivityDisclosure, type DisclosureApi } from './useActivityDisclosure'
 import {
@@ -557,17 +558,6 @@ function UsageLine({ usage }: { usage: TurnUsage }) {
   )
 }
 
-/** The four states in one place, so a step row and a card never disagree. */
-function toolStateLabel(status: ToolStatus, t: (key: MessageKey) => string): string {
-  return status === 'pending'
-    ? t('chat.tool.pending')
-    : status === 'failed'
-      ? t('chat.tool.failed')
-      : status === 'unknown'
-        ? t('chat.tool.unknown')
-        : t('chat.tool.done')
-}
-
 /** Each category keeps one shape in a list of steps. */
 const STEP_ICON: Readonly<Record<ToolCategory, IconName>> = {
   command: 'terminal',
@@ -863,7 +853,7 @@ export function TurnPartsList({
         // A tool with no readable argument still says what it is.
         target={callTitle(part.tool)}
         status={status}
-        statusLabel={toolStateLabel(status, t)}
+        durationMs={part.tool.durationMs}
         open={gate.stepOpen(part.key)}
         onToggle={() => gate.toggleStep(part.key)}
         standalone={standalone}
@@ -6484,6 +6474,7 @@ type ToolRecord = {
   ok: boolean | null
   output: string
   images?: PiImage[]
+  durationMs?: number | null
 }
 
 /** The pictures a tool returned: the answer itself, so they never hide. */
@@ -6589,9 +6580,8 @@ function LiveToolCard({
   // runs and *unknown* once the turn is over. Both used to read as "running",
   // so a crashed run left a spinner on a call that had already ended.
   const status = toolStatus(tool, settled ? 'completed' : 'live')
-  const statusLabel = toolStateLabel(status, t)
-  const statusIcon =
-    status === 'pending' ? 'clock' : status === 'failed' ? 'alert' : status === 'unknown' ? 'help' : 'check'
+  const statusIcon = TOOL_STATUS_ICON[status]
+  const duration = formatToolDuration(tool.durationMs)
   // What the row says about the call: the target when the caller has one, the
   // arguments otherwise. The hover title is the same text, never the full JSON
   // the detail holds.
@@ -6616,8 +6606,10 @@ function LiveToolCard({
           {title}
         </span>
         <span className={`chat-tool-status is-${status}`} data-testid="chat-tool-status">
-          <Icon name={statusIcon} size={10} />
-          <span>{statusLabel}</span>
+          {duration ? <span className="chat-tool-status-duration">{duration}</span> : null}
+          <span className="chat-tool-status-icon" data-icon={statusIcon}>
+            <Icon name={statusIcon} size={10} />
+          </span>
         </span>
         <span className="chat-tool-caret" aria-hidden="true">
           <Icon name="chevDown" size={10} />

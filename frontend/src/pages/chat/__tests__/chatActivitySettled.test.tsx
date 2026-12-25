@@ -76,11 +76,20 @@ function call(
   ok: boolean | null = true,
   output = '',
   images?: { data: string; mimeType: string }[],
+  durationMs?: number | null,
 ): TurnPart {
   return {
     kind: 'tool',
     key: `${RUN}:${seq}`,
-    tool: { id: `${RUN}:${seq}`, name, args, ok, output, ...(images ? { images } : {}) },
+    tool: {
+      id: `${RUN}:${seq}`,
+      name,
+      args,
+      ok,
+      output,
+      ...(images ? { images } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+    },
   }
 }
 
@@ -174,12 +183,12 @@ describe('a settled turn folds into one summary (A01)', () => {
     expect(summaries[1]).toHaveTextContent('执行了 3 条命令')
 
     await userEvent.click(head(summaries[0]))
-    // Nothing here was measured: no duration, no tokens, no diff, no file count.
+    // Elapsed time is allowed; tokens, diffs and file counts are not.
     const text = screen.getByTestId('scroller').textContent ?? ''
-    expect(text).not.toMatch(/秒/)
     expect(text).not.toMatch(/token/i)
     expect(text).not.toMatch(/[+−]\s?\d/)
     expect(text).not.toMatch(/个文件/)
+    expect(text).not.toMatch(/工具失败|执行中|结果未知/)
   })
 
   it('keeps text out of the summary and between the groups', async () => {
@@ -216,7 +225,7 @@ describe('a call that has to stay visible', () => {
     const parts = [
       call(1, 'read', '{"path":"a.md"}', true, 'a'),
       call(2, 'read', '{"path":"b.md"}', true, 'b'),
-      call(3, 'bash', 'cargo build', false, 'error: missing crate'),
+      call(3, 'bash', 'cargo build', false, 'error: missing crate', undefined, 20),
     ]
     render(<Turn parts={parts} status="completed" />)
 
@@ -232,7 +241,10 @@ describe('a call that has to stay visible', () => {
       .getAllByTestId('chat-activity-tool')
       .find((row) => row.dataset.activityKey === `${RUN}:3`) as HTMLElement
     expect(failed.dataset.status).toBe('failed')
-    expect(within(failed).getByTestId('chat-tool-status')).toHaveTextContent('工具失败')
+    const failedStatus = within(failed).getByTestId('chat-tool-status')
+    expect(failedStatus).toHaveTextContent('20ms')
+    expect(failedStatus.querySelector('[data-icon]')).toHaveAttribute('data-icon', 'xCircle')
+    expect(failedStatus).not.toHaveTextContent('工具失败')
   })
 
   it('keeps the pictures of an image result visible while the text is folded', () => {
@@ -392,16 +404,25 @@ describe('a turn that did not succeed', () => {
   })
 
   it('leaves an unresolved call out of the row and shows it as a card', () => {
-    const parts = [call(1, 'read', '{"path":"a.md"}', true, 'a'), call(2, 'bash', 'sleep 900', null)]
+    const parts = [
+      call(1, 'read', '{"path":"a.md"}', true, 'a', undefined, 487),
+      call(2, 'bash', 'sleep 900', null),
+    ]
     render(<Turn parts={parts} status="aborted" />)
     // No result, and the turn is over: the call is unknown, not running.
     const card = screen.getByTestId('chat-live-tool')
     expect(card.dataset.status).toBe('unknown')
-    expect(within(card).getByTestId('chat-tool-status')).toHaveTextContent('结果未知')
+    const unknownStatus = within(card).getByTestId('chat-tool-status')
+    expect(unknownStatus).toHaveTextContent('')
+    expect(unknownStatus.querySelector('[data-icon]')).toHaveAttribute('data-icon', 'help')
+    expect(unknownStatus).not.toHaveTextContent('结果未知')
     // The read before it is a step of its own, and says nothing about running.
     const step = screen.getByTestId('chat-activity-tool')
     expect(step.dataset.status).toBe('ok')
-    expect(within(step).getByTestId('chat-tool-status')).toHaveTextContent('完成')
+    const stepStatus = within(step).getByTestId('chat-tool-status')
+    expect(stepStatus).toHaveTextContent('487ms')
+    expect(stepStatus.querySelector('[data-icon]')).toHaveAttribute('data-icon', 'check')
+    expect(stepStatus).not.toHaveTextContent('完成')
   })
 })
 

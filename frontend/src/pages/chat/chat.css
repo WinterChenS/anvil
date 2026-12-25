@@ -911,41 +911,44 @@ button.chat-badge:hover {
   min-width: 0;
 }
 
-/* Waiting, failed, unknown and done each carry their own icon, word and tone;
-   a reader can tell them apart without opening the card. */
+/* Waiting, failed, unknown and done each carry their own icon and tone; the
+   elapsed time stays muted so the state reads at a glance without a word. */
 .chat-tool-status {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
   height: 18px;
-  padding: 0 var(--space-2);
-  border: 1px solid var(--border);
-  border-radius: var(--r-xs);
-  background: var(--surface-2);
   color: var(--muted);
   font-size: var(--text-2xs);
   line-height: 1;
   white-space: nowrap;
 }
 
+.chat-tool-status-duration {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-tool-status-icon {
+  display: inline-flex;
+  align-items: center;
+  color: inherit;
+}
+
 .chat-tool-status.is-ok {
-  color: var(--fg-2);
+  color: var(--success);
 }
 
 .chat-tool-status.is-pending {
-  border-color: color-mix(in oklab, var(--warn) 26%, var(--border));
-  background: var(--warn-soft);
   color: var(--warn);
 }
 
 .chat-tool-status.is-failed {
-  border-color: color-mix(in oklab, var(--danger) 24%, var(--border));
-  background: var(--danger-soft);
   color: var(--danger);
 }
 
 .chat-tool-status.is-unknown {
-  border-style: dashed;
   color: var(--muted);
 }
 
@@ -7004,7 +7007,7 @@ button.chat-activity-step-row {
 }
 
 /* One width for the state column so the rows line up like a table without
-   being one; the label is never the reason a target gets cut. */
+   being one; the elapsed time and icon are never the reason a target gets cut. */
 .chat-activity-step-status {
   display: inline-flex;
   align-items: center;
@@ -7016,6 +7019,19 @@ button.chat-activity-step-row {
   font-size: var(--text-sm);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.chat-activity-step-duration {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-activity-step-status-icon {
+  display: inline-flex;
+  align-items: center;
+  color: inherit;
 }
 
 .chat-activity-step-trailing {

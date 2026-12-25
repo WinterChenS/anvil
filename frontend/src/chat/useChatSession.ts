@@ -115,6 +115,8 @@ export interface LiveTool {
   output: string
   /** Pictures the tool returned; drawn where the tool ran. */
   images?: PiImage[]
+  /** Elapsed wall time between call and result, when both timestamps are valid. */
+  durationMs?: number | null
 }
 
 /** One piece of a delegated agent's own transcript, in order. */
@@ -577,6 +579,9 @@ export function buildTurnParts(
   }
 
   const ordered = [...events].sort((left, right) => left.seq - right.seq)
+  // Wall-clock start of each open call, keyed by its part key. Kept beside the
+  // parts so the tool shape stays what the transcript renders.
+  const toolStartedAt = new Map<string, number | null>()
   for (const event of ordered) {
     if (runId !== undefined && event.runId !== runId) continue
     if (event.kind === 'thinking') {
@@ -600,16 +605,20 @@ export function buildTurnParts(
       flushReasoning()
       flushAnswer()
       const args = event.payload.args ?? event.payload.command ?? ''
+      const key = `${event.runId}:${event.seq}`
+      const startedAt = Date.parse(event.at)
+      toolStartedAt.set(key, Number.isFinite(startedAt) ? startedAt : null)
       parts.push({
         kind: 'tool',
-        key: `${event.runId}:${event.seq}`,
+        key,
         tool: {
-          id: `${event.runId}:${event.seq}`,
+          id: key,
           name: String(event.payload.tool ?? 'tool'),
           args: typeof args === 'string' ? args : JSON.stringify(args),
           ok: null,
           output: '',
           images: [],
+          durationMs: null,
         },
       })
       continue
@@ -622,6 +631,12 @@ export function buildTurnParts(
       open.tool.output = typeof output === 'string' ? output : JSON.stringify(output)
       const images = imagesOf(event.payload as Record<string, unknown>)
       if (images.length > 0) open.tool.images = images
+      const startedAt = toolStartedAt.get(open.key)
+      const endedAt = Date.parse(event.at)
+      open.tool.durationMs =
+        startedAt !== null && startedAt !== undefined && Number.isFinite(endedAt)
+          ? Math.max(0, endedAt - startedAt)
+          : null
       continue
     }
     if (event.kind === 'user_steer') {
