@@ -154,6 +154,8 @@ impl Observation {
         }
         if let Some(Value::Array(items)) = reply.get("value") {
             self.from_snapshot_items(items, limits);
+        } else if let Some(Value::String(text)) = reply.get("value") {
+            self.text_summary = sanitize_page_text(text, 400);
         }
     }
 
@@ -163,14 +165,14 @@ impl Observation {
 
     pub(super) fn summary_line(&self) -> String {
         let title = if self.title.is_empty() {
-            self.url.clone()
+            self.url.as_str()
         } else {
-            self.title.clone()
+            self.title.as_str()
         };
-        let mut line = title;
+        let mut line = sanitize_page_text(title, 160);
         if !self.text_summary.is_empty() {
             line.push_str(" · ");
-            line.push_str(&self.text_summary);
+            line.push_str(&sanitize_page_text(&self.text_summary, 400));
         }
         line.chars().take(160).collect()
     }
@@ -200,21 +202,24 @@ impl Observation {
         let mut refs = self.refs.clone();
         let mut text_summary = self.text_summary.clone();
         loop {
+            // Re-sanitize every field here as defense in depth: even an
+            // observation built or updated outside `from_reply` can never
+            // escape the untrusted page fence or inject control characters.
             let value = json!({
                 "source": "untrusted_page_data",
-                "url": self.url,
-                "title": self.title,
-                "focused": self.focused,
-                "textSummary": text_summary,
+                "url": sanitize_page_text(&self.url, 512),
+                "title": sanitize_page_text(&self.title, 160),
+                "focused": sanitize_page_text(&self.focused, 120),
+                "textSummary": sanitize_page_text(&text_summary, 400),
                 "passwordField": self.has_password,
                 "captcha": self.has_captcha,
                 "refs": refs.iter().map(|entry| json!({
-                    "ref": entry.id,
-                    "tag": entry.tag,
-                    "role": entry.role,
-                    "name": entry.name,
-                    "text": entry.text,
-                    "type": entry.kind,
+                    "ref": sanitize_page_text(&entry.id, 24),
+                    "tag": sanitize_page_text(&entry.tag, 20),
+                    "role": sanitize_page_text(&entry.role, 30),
+                    "name": sanitize_page_text(&entry.name, 80),
+                    "text": sanitize_page_text(&entry.text, 160),
+                    "type": sanitize_page_text(&entry.kind, 24),
                 })).collect::<Vec<_>>(),
             });
             let text = value.to_string();
@@ -232,8 +237,8 @@ impl Observation {
             }
             let minimal = json!({
                 "source": "untrusted_page_data",
-                "url": self.url.chars().take(200).collect::<String>(),
-                "title": self.title.chars().take(80).collect::<String>(),
+                "url": sanitize_page_text(&self.url, 200),
+                "title": sanitize_page_text(&self.title, 80),
                 "truncated": true,
             });
             let mut text = minimal.to_string();

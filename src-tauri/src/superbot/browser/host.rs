@@ -156,6 +156,8 @@ pub(super) fn should_close_tab(owned_tab_id: &str, tab_id: &str, keep_open: bool
 }
 
 pub(super) trait Host {
+    /// The exact tab this task owns. Every check/observe/execute is pinned to it.
+    fn tab_id(&self) -> &str;
     fn check(&mut self, tab_id: &str) -> TabState;
     fn execute(&mut self, step: &Step) -> Value;
     fn observe(&mut self, tab_id: &str, limits: &Limits) -> Result<Observation, String>;
@@ -212,6 +214,10 @@ impl AppHost {
 }
 
 impl Host for AppHost {
+    fn tab_id(&self) -> &str {
+        &self.tab_id
+    }
+
     fn check(&mut self, tab_id: &str) -> TabState {
         let payload = self.browser.tabs_payload();
         if let Err(state) = tab_gate(&payload, &self.tab_id, tab_id) {

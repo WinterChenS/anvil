@@ -235,6 +235,7 @@ pub(super) struct PiPlanner {
     stdin: Option<ChildStdin>,
     lines: Receiver<String>,
     diagnostics: Arc<Mutex<String>>,
+    readers: Vec<std::thread::JoinHandle<()>>,
     next_id: u64,
     started: bool,
 }
@@ -260,7 +261,7 @@ impl PiPlanner {
             .take()
             .ok_or_else(|| "浏览器子代理 Pi stderr 未管道化".to_string())?;
         let (sender, lines) = mpsc::channel();
-        std::thread::spawn(move || {
+        let stdout_reader = std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if sender.send(line).is_err() {
                     break;
@@ -269,7 +270,7 @@ impl PiPlanner {
         });
         let diagnostics = Arc::new(Mutex::new(String::new()));
         let drain = Arc::clone(&diagnostics);
-        std::thread::spawn(move || {
+        let stderr_reader = std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 if let Ok(mut text) = drain.lock() {
                     text.push_str(&line);
@@ -287,6 +288,7 @@ impl PiPlanner {
             stdin: Some(stdin),
             lines,
             diagnostics,
+            readers: vec![stdout_reader, stderr_reader],
             next_id: 0,
             started: true,
         })
@@ -328,6 +330,18 @@ impl PiPlanner {
                         break;
                     }
                 }
+            }
+        }
+        // Reap the pipe readers without risking a hang on a stray descendant:
+        // after the child is gone, pipes close and both threads finish; wait a
+        // bounded grace window, join finished handles, detach anything later.
+        let join_deadline = Instant::now() + Duration::from_millis(300);
+        for handle in self.readers.drain(..) {
+            while !handle.is_finished() && Instant::now() < join_deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
             }
         }
     }
