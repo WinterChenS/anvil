@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { NavLink, useLocation } from 'react-router-dom'
 import { useI18n } from '../i18n/LanguageProvider'
+import { PREF_NAV_RESTORE_LEGACY, useBoolPreference } from '../preferences/flags'
 import Icon from './Icon'
-import { TOOL_ROUTES, routeIcon } from './routes'
+import { routeIcon, toolRoutes } from './routes'
 import type { MessageKey } from '../i18n/catalogue'
 import { SHELL_SAMPLE_FIXTURE } from './sampleNavigation'
 
@@ -16,6 +17,8 @@ const TOOL_META_KEYS: Record<string, MessageKey | undefined> = {
 
 export default function ToolsMenu({ sample = false }: { sample?: boolean }) {
   const { t } = useI18n()
+  const [restoreLegacy, setRestoreLegacy] = useBoolPreference(PREF_NAV_RESTORE_LEGACY, false)
+  const routes = toolRoutes(restoreLegacy)
   const [open, setOpen] = useState(false)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
@@ -97,7 +100,7 @@ export default function ToolsMenu({ sample = false }: { sample?: boolean }) {
         onKeyDown={onMenuKeyDown}
       >
         <div className="nav-flyout-head">{t('nav.tools')}</div>
-        {TOOL_ROUTES.map((route) => {
+        {routes.map((route) => {
           const count = sample ? SHELL_SAMPLE_FIXTURE.toolCounts[route.id] : undefined
           const metaKey = TOOL_META_KEYS[route.id]
           const meta = count === undefined || !metaKey ? null : t(metaKey, { count })
@@ -133,6 +136,18 @@ export default function ToolsMenu({ sample = false }: { sample?: boolean }) {
             </NavLink>
           )
         })}
+        <button
+          type="button"
+          id="nav-restore-legacy"
+          className="nav-flyout-toggle"
+          data-testid="nav-restore-legacy"
+          onClick={() => {
+            setRestoreLegacy(!restoreLegacy)
+            setOpen(false)
+          }}
+        >
+          {restoreLegacy ? t('nav.restoreSuperbot') : t('nav.restoreLegacy')}
+        </button>
       </div>
     </div>
   )

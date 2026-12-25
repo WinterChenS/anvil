@@ -6,6 +6,9 @@
   var port = __ANVIL_PORT__;
   var tabId = __ANVIL_TAB_ID__;
   var token = __ANVIL_TOKEN__;
+  // Per-document identity: a navigation installs a fresh runtime, so a guard
+  // captured from the previous document cannot match this one.
+  var documentId = 'doc-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
   function setPort(value) {
     if (typeof value === 'number' && value > 0) port = value;
   }
@@ -419,7 +422,185 @@
   var refMap = new Map();
   var elementRefs = new WeakMap();
   var nextRef = 1;
+  // Monotonic snapshot identity. Rebuilding refs bumps it so a step planned
+  // against an earlier snapshot cannot resolve a reused @N to a substitute;
+  // identical observations reuse the previous refs (dedupe).
+  var snapshotSeq = 0;
+  var lastSnapshotCache = null;
 
+  function guardFrom(params) {
+    var raw = params && params.__guard;
+    if (!raw || typeof raw !== 'object') return null;
+    var documentIdValue = raw.documentId == null ? '' : String(raw.documentId);
+    var snapshotIdValue = raw.snapshotId == null ? '' : String(raw.snapshotId);
+    var waitMs = Number(raw.waitMs);
+    if (!isFinite(waitMs) || waitMs < 0) waitMs = 250;
+    waitMs = Math.min(waitMs, 1000);
+    return {
+      documentId: documentIdValue,
+      snapshotId: snapshotIdValue,
+      fast: raw.fast === true,
+      waitMs: waitMs
+    };
+  }
+  function isAnvilOwnedNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    try { if (node.hasAttribute && node.hasAttribute('data-anvil-ui')) return true; } catch (error) {}
+    var id = '';
+    try { id = node.id || (node.getAttribute && node.getAttribute('id')) || ''; } catch (error) { id = ''; }
+    return String(id).indexOf('__anvil_') === 0;
+  }
+  function targetSignature(el) {
+    if (!el) return '';
+    var password = isPasswordField(el);
+    var name = '';
+    var href = '';
+    try {
+      name = el.getAttribute ? (el.getAttribute('name') || '') : '';
+      href = el.getAttribute ? (el.getAttribute('href') || '') : '';
+    } catch (error) {}
+    return [
+      tagOf(el),
+      roleOf(el),
+      password ? 'password' : '',
+      password ? '' : ariaName(el),
+      password ? '' : textOf(el),
+      inputType(el),
+      name,
+      href
+    ].join('|').slice(0, 512);
+  }
+  function rectOfEntry(entry) {
+    var r = topRect(entry);
+    return { x: round2(r.x), y: round2(r.y), w: round2(r.w), h: round2(r.h) };
+  }
+  function rectsStable(a, b) {
+    return !!a && !!b &&
+      Math.abs(a.x - b.x) <= 0.5 && Math.abs(a.y - b.y) <= 0.5 &&
+      Math.abs(a.w - b.w) <= 0.5 && Math.abs(a.h - b.h) <= 0.5;
+  }
+  function isCoveredAtCenter(entry) {
+    var el = entry && entry.el;
+    var doc = (entry && entry.doc) || (el && el.ownerDocument) || (typeof document !== 'undefined' ? document : null);
+    if (!el || !doc || typeof doc.elementFromPoint !== 'function') return false;
+    var r;
+    try { r = el.getBoundingClientRect(); } catch (error) { return false; }
+    if (!r || r.width <= 0 || r.height <= 0) return false;
+    var hit = null;
+    try { hit = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); } catch (error) { return false; }
+    if (!hit || hit === el) return false;
+    if (hit === doc.body || hit === doc.documentElement) return false;
+    if (hit.nodeType === 1 && hit.contains && hit.contains(el)) return false;
+    if (hit.nodeType === 1 && el.contains && el.contains(hit)) return false;
+    if (isAnvilOwnedNode(hit)) return false;
+    return true;
+  }
+  function targetStateProblem(entry) {
+    var el = entry && entry.el;
+    if (!el || !el.isConnected) return 'target is detached';
+    if (!isVisibleElement(el)) return 'target is hidden or has no render box';
+    try {
+      if (el.disabled === true || (el.getAttribute && el.getAttribute('aria-disabled') === 'true')) {
+        return 'target is disabled';
+      }
+    } catch (error) {}
+    if (isCoveredAtCenter(entry)) return 'target is covered by another element';
+    return null;
+  }
+  function failGuarded(code, message) {
+    fail(code, message, 'not_delivered', 'safe');
+  }
+  function checkGuardDocumentSnapshot(guard, requireSnapshot) {
+    if (!guard) return;
+    if (!guard.documentId || guard.documentId !== documentId) {
+      failGuarded('stale_ref', 'page document changed since the observation; take a new snapshot');
+    }
+    if (requireSnapshot) {
+      if (!guard.snapshotId || String(snapshotSeq) !== guard.snapshotId) {
+        failGuarded('stale_ref', 'snapshot references changed or were reassigned; take a new snapshot');
+      }
+    }
+  }
+  function checkGuardedTarget(entry, guard) {
+    if (!guard) return;
+    checkGuardDocumentSnapshot(guard, true);
+    if (!entry || !entry.el) failGuarded('target_not_found', 'no target for guarded action');
+    var el = entry.el;
+    if (!el.isConnected) failGuarded('stale_ref', 'target is detached; take a new snapshot');
+    for (var i = 0; i < (entry.frames || []).length; i++) {
+      var f = entry.frames[i];
+      if (!f.el || !f.el.isConnected) {
+        failGuarded('stale_ref', 'target frame is detached; take a new snapshot');
+      }
+    }
+    var ref = elementRefs.get(el);
+    var snapshotEntry = ref ? refMap.get(ref) : null;
+    if (!snapshotEntry || snapshotEntry.el !== el) {
+      failGuarded('stale_ref', 'target is not part of the current snapshot; take a new snapshot');
+    }
+    if (String(snapshotEntry.snapshotId) !== guard.snapshotId || snapshotEntry.documentId !== documentId) {
+      failGuarded('stale_ref', 'ref belongs to an older snapshot or document; take a new snapshot');
+    }
+    if (snapshotEntry.signature !== targetSignature(el)) {
+      failGuarded('stale_ref', 'target identity changed since snapshot; take a new snapshot');
+    }
+  }
+  function waitGuardedReady(entry, guard) {
+    var waitMs = guard && guard.waitMs != null ? guard.waitMs : 250;
+    var deadline = Date.now() + waitMs;
+    return new Promise(function (resolve, reject) {
+      function rejectWith(code, message) {
+        reject(new ToolError(code, message, 'not_delivered', 'safe'));
+      }
+      function checkOrReject() {
+        try { checkGuardedTarget(entry, guard); } catch (error) { reject(error); return false; }
+        return true;
+      }
+      function readyProblemOrReject() {
+        var problem = targetStateProblem(entry);
+        if (problem) return problem;
+        return null;
+      }
+      function attempt() {
+        if (!checkOrReject()) return;
+        var problem = readyProblemOrReject();
+        if (problem) {
+          if (Date.now() >= deadline) { rejectWith('target_not_ready', problem); return; }
+          setTimeout(attempt, 16);
+          return;
+        }
+        var first = rectOfEntry(entry);
+        function stableCheck() {
+          if (!checkOrReject()) return;
+          var nextProblem = readyProblemOrReject();
+          if (nextProblem) {
+            if (Date.now() >= deadline) { rejectWith('target_not_ready', nextProblem); return; }
+            setTimeout(attempt, 16);
+            return;
+          }
+          var second = rectOfEntry(entry);
+          if (rectsStable(first, second)) { resolve(); return; }
+          if (Date.now() >= deadline) {
+            rejectWith('target_unstable', 'target position did not stabilize within ' + waitMs + 'ms');
+            return;
+          }
+          first = second;
+          raf().then(stableCheck, function () {
+            rejectWith('target_unstable', 'animation frame failed while checking target stability');
+          });
+        }
+        raf().then(stableCheck, function () {
+          rejectWith('target_unstable', 'animation frame failed while checking target stability');
+        });
+      }
+      attempt();
+    });
+  }
+  function revalidateGuardedTarget(entry, guard) {
+    checkGuardedTarget(entry, guard);
+    var problem = targetStateProblem(entry);
+    if (problem) failGuarded('target_not_ready', problem);
+  }
   function lookupRef(refValue) {
     var ref = normalizeRef(refValue);
     if (!ref) return { error: 'stale_ref', message: 'invalid ref: ' + String(refValue) };
@@ -672,36 +853,77 @@
       if (a.priority !== b.priority) return a.priority - b.priority;
       return a.order - b.order;
     });
+    var selected = candidates.slice(0, max);
+    var keys = [];
+    var elements = [];
+    for (var k = 0; k < selected.length; k++) {
+      var item = selected[k];
+      var node = item.entry.el;
+      var rect = topRect(item.entry);
+      elements.push(node);
+      keys.push([
+        tagOf(node), roleOf(node), ariaName(node), textOf(node), valueOf(node),
+        round2(rect.x), round2(rect.y), round2(rect.w), round2(rect.h),
+        item.visible ? 1 : 0, item.unsup || '',
+        (node.disabled || (node.getAttribute && node.getAttribute('aria-disabled') === 'true')) ? 1 : 0,
+        (node.checked || (node.getAttribute && node.getAttribute('aria-checked') === 'true')) ? 1 : 0,
+        isFocusedNode(node) ? 1 : 0,
+        item.entry.path, item.entry.shadow ? 1 : 0, item.entry.frames.length,
+        includeBounds ? 1 : 0
+      ].join('|'));
+    }
+    if (lastSnapshotCache &&
+        lastSnapshotCache.limit === max &&
+        lastSnapshotCache.includeBounds === !!includeBounds &&
+        lastSnapshotCache.elements.length === elements.length &&
+        lastSnapshotCache.keys.length === keys.length) {
+      var same = true;
+      for (var d = 0; d < elements.length; d++) {
+        if (lastSnapshotCache.elements[d] !== elements[d] || lastSnapshotCache.keys[d] !== keys[d]) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return lastSnapshotCache.rows;
+    }
+    snapshotSeq += 1;
+    var currentSnapshotId = String(snapshotSeq);
     refMap.clear();
     elementRefs = new WeakMap();
     nextRef = 1;
     var rows = [];
-    for (var c = 0; c < candidates.length && rows.length < max; c++) {
-      var item = candidates[c];
-      var e = item.entry;
-      var node = e.el;
-      var t = tagOf(node);
+    for (var c = 0; c < selected.length; c++) {
+      var item2 = selected[c];
+      var e = item2.entry;
+      var rowNode = e.el;
+      var t = tagOf(rowNode);
       var ref = '@' + nextRef;
       nextRef += 1;
-      refMap.set(ref, e);
-      elementRefs.set(node, ref);
-      var rect = topRect(e);
-      var bbox = { x: round2(rect.x), y: round2(rect.y), w: round2(rect.w), h: round2(rect.h) };
+      var storedEntry = {
+        el: e.el, doc: e.doc, win: e.win, frames: e.frames, path: e.path, shadow: e.shadow,
+        snapshotId: currentSnapshotId,
+        documentId: documentId,
+        signature: targetSignature(rowNode)
+      };
+      refMap.set(ref, storedEntry);
+      elementRefs.set(rowNode, ref);
+      var rect2 = topRect(e);
+      var bbox = { x: round2(rect2.x), y: round2(rect2.y), w: round2(rect2.w), h: round2(rect2.h) };
       var row = {
         ref: ref,
         tag: t,
-        role: roleOf(node),
-        name: ariaName(node),
-        type: t === 'input' ? inputType(node) : (node.getAttribute('type') || ''),
-        text: isPasswordField(node) ? '' : clip(textOf(node), 120),
-        value: valueOf(node),
-        href: node.getAttribute ? (node.getAttribute('href') || '') : '',
-        nameAttr: node.getAttribute ? (node.getAttribute('name') || '') : '',
+        role: roleOf(rowNode),
+        name: ariaName(rowNode),
+        type: t === 'input' ? inputType(rowNode) : (rowNode.getAttribute('type') || ''),
+        text: isPasswordField(rowNode) ? '' : clip(textOf(rowNode), 120),
+        value: valueOf(rowNode),
+        href: rowNode.getAttribute ? (rowNode.getAttribute('href') || '') : '',
+        nameAttr: rowNode.getAttribute ? (rowNode.getAttribute('name') || '') : '',
         bbox: bbox,
-        visible: item.visible,
-        disabled: !!(node.disabled || node.getAttribute('aria-disabled') === 'true'),
-        checked: !!(node.checked || node.getAttribute('aria-checked') === 'true'),
-        focused: isFocusedNode(node),
+        visible: item2.visible,
+        disabled: !!(rowNode.disabled || rowNode.getAttribute('aria-disabled') === 'true'),
+        checked: !!(rowNode.checked || rowNode.getAttribute('aria-checked') === 'true'),
+        focused: isFocusedNode(rowNode),
         context: e.path,
         shadow: !!e.shadow,
         frame: e.frames.length > 0
@@ -710,26 +932,33 @@
       // but never drop the accessible name derived above.
       if (row.nameAttr && !row.name) row.name = row.nameAttr;
       if (includeBounds) {
-        row.center = { x: round2(rect.x + rect.w / 2), y: round2(rect.y + rect.h / 2) };
-        row.pageBBox = { x: round2(rect.x + window.scrollX), y: round2(rect.y + window.scrollY), w: round2(rect.w), h: round2(rect.h) };
+        row.center = { x: round2(rect2.x + rect2.w / 2), y: round2(rect2.y + rect2.h / 2) };
+        row.pageBBox = { x: round2(rect2.x + window.scrollX), y: round2(rect2.y + window.scrollY), w: round2(rect2.w), h: round2(rect2.h) };
       }
       if (t === 'canvas') {
         row.placeholder = true;
         row.unsupported = 'canvas-content-not-readable';
         row.hint = 'canvas pixels are not DOM; use its bbox/center for pointer actions or take a screenshot';
-      } else if (item.unsup) {
+      } else if (item2.unsup) {
         row.placeholder = true;
-        row.unsupported = item.unsup;
-        row.hint = item.unsup === 'cross-origin-iframe'
+        row.unsupported = item2.unsup;
+        row.hint = item2.unsup === 'cross-origin-iframe'
           ? 'cross-origin iframe content is not accessible; interact via top-level coordinates or a screenshot'
           : 'frame content is not accessible yet';
-      } else if (t.indexOf('-') !== -1 && !node.shadowRoot && !node.children.length && !textOf(node)) {
+      } else if (t.indexOf('-') !== -1 && !rowNode.shadowRoot && !rowNode.children.length && !textOf(rowNode)) {
         row.placeholder = true;
         row.unsupported = 'closed-shadow-or-empty-custom-element';
         row.hint = 'closed shadow roots cannot be read from outside; this host has no accessible light DOM';
       }
       rows.push(row);
     }
+    lastSnapshotCache = {
+      limit: max,
+      includeBounds: !!includeBounds,
+      elements: elements,
+      keys: keys,
+      rows: rows
+    };
     return rows;
   }
   function isFocusedNode(node) {
@@ -1809,7 +2038,9 @@
       title: document.title,
       focused: focusedInfo(),
       textSummary: summary,
-      refs: refMap.size
+      refs: refMap.size,
+      documentId: documentId,
+      snapshotId: String(snapshotSeq)
     };
   }
   function errorPayload(error) {
@@ -2127,6 +2358,23 @@
       } else {
         clicked = resolveTarget(params);
       }
+      var clickGuard = guardFrom(params);
+      if (clickGuard) {
+        // Dedicated path: bind to the observed document/snapshot, wait boundedly
+        // for interactability and a stable position, re-validate, then execute
+        // without the fixed 180 ms hint sleep. Feedback stays visible.
+        checkGuardedTarget(clicked, clickGuard);
+        try { clicked.el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (error) {}
+        var clickTop = topRect(clicked);
+        showAction(clickTop.x + clickTop.w / 2, clickTop.y + clickTop.h / 2, '点击「' + shortOf(clicked.el) + '」', { ripple: true });
+        return waitGuardedReady(clicked, clickGuard).then(function () {
+          revalidateGuardedTarget(clicked, clickGuard);
+          var clickCenter = localCenter(clicked);
+          return dispatchClickSequence(clicked, clickCenter.x, clickCenter.y, { detail: 1 }).then(function () {
+            return describe(clicked.el);
+          });
+        });
+      }
       try { clicked.el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (error) {}
       var center = localCenter(clicked);
       var top = topRect(clicked);
@@ -2143,10 +2391,25 @@
       if (!isEditable(field.el)) {
         fail('not_editable', 'target ' + describe(field.el) + ' is not an editable field');
       }
-      try { field.el.focus({ preventScroll: true }); } catch (error) {}
-      var fieldBox = topRect(field);
+      var fillGuard = guardFrom(params);
       var text = params.value == null ? '' : String(params.value);
       var fillLabel = isPasswordField(field.el) ? '输入密码' : '输入「' + clip(text, 20) + '」';
+      if (fillGuard) {
+        checkGuardedTarget(field, fillGuard);
+        var guardedFieldBox = topRect(field);
+        showAction(guardedFieldBox.x + guardedFieldBox.w / 2, guardedFieldBox.y + guardedFieldBox.h / 2, fillLabel);
+        return waitGuardedReady(field, fillGuard).then(function () {
+          revalidateGuardedTarget(field, fillGuard);
+          if (!isEditable(field.el)) {
+            fail('not_editable', 'target ' + describe(field.el) + ' is not an editable field');
+          }
+          try { field.el.focus({ preventScroll: true }); } catch (error) {}
+          setValue(field.el, text);
+          return describe(field.el);
+        });
+      }
+      try { field.el.focus({ preventScroll: true }); } catch (error) {}
+      var fieldBox = topRect(field);
       showAction(fieldBox.x + fieldBox.w / 2, fieldBox.y + fieldBox.h / 2, fillLabel);
       return sleep(120).then(function () {
         setValue(field.el, text);
@@ -2158,6 +2421,16 @@
       var target = activeTargetFor(params);
       var keyBox = topRect(target);
       showAction(keyBox.x + keyBox.w / 2, keyBox.y + keyBox.h / 2, '按下 ' + key, { ripple: true });
+      var pressGuard = guardFrom(params);
+      if (pressGuard) {
+        checkGuardedTarget(target, pressGuard);
+        return waitGuardedReady(target, pressGuard).then(function () {
+          revalidateGuardedTarget(target, pressGuard);
+          focusIfPossible(target.el);
+          pressKey(target.el, key, params);
+          return key;
+        });
+      }
       return sleep(90).then(function () {
         focusIfPossible(target.el);
         pressKey(target.el, key, params);
@@ -2323,6 +2596,18 @@
     }
     if (method === 'hover') {
       var hoverPos = pointOrTarget(params);
+      var hoverGuard = guardFrom(params);
+      if (hoverGuard) {
+        if (!hoverPos.entry) failGuarded('target_not_found', 'hover requires an observed target');
+        checkGuardedTarget(hoverPos.entry, hoverGuard);
+        return waitGuardedReady(hoverPos.entry, hoverGuard).then(function () {
+          revalidateGuardedTarget(hoverPos.entry, hoverGuard);
+          var currentHover = topRect(hoverPos.entry);
+          moveHoverTo({ el: hoverPos.entry.el, x: currentHover.x + currentHover.w / 2, y: currentHover.y + currentHover.h / 2, win: hoverPos.win });
+          moveToPoint(currentHover.x + currentHover.w / 2, currentHover.y + currentHover.h / 2, cursor.buttons, 0);
+          return { x: currentHover.x + currentHover.w / 2, y: currentHover.y + currentHover.h / 2, target: describe(hoverPos.entry.el) };
+        });
+      }
       moveHoverTo({ el: hoverPos.entry ? hoverPos.entry.el : null, x: hoverPos.x, y: hoverPos.y, win: hoverPos.win });
       moveToPoint(hoverPos.topX, hoverPos.topY, cursor.buttons, 0);
       return { x: hoverPos.topX, y: hoverPos.topY, target: hoverPos.entry ? describe(hoverPos.entry.el) : null };
@@ -2355,7 +2640,16 @@
     }
     if (method === 'scroll') {
       var dy = Number(params.dy || 600);
+      var scrollGuard = guardFrom(params);
       showAction(window.innerWidth / 2, window.innerHeight / 2, (dy < 0 ? '向上滚动 ' : '向下滚动 ') + Math.abs(dy) + 'px');
+      if (scrollGuard) {
+        checkGuardDocumentSnapshot(scrollGuard, true);
+        return raf().then(function () {
+          checkGuardDocumentSnapshot(scrollGuard, true);
+          window.scrollBy(0, dy);
+          return Math.round(window.scrollY);
+        });
+      }
       return sleep(60).then(function () {
         window.scrollBy(0, dy);
         return Math.round(window.scrollY);
@@ -2371,8 +2665,15 @@
       var navUrl = String(params.url || '');
       var shown = navUrl;
       try { shown = new URL(navUrl).host || navUrl; } catch (error) { shown = navUrl; }
+      var navGuard = guardFrom(params);
+      if (navGuard) checkGuardDocumentSnapshot(navGuard, true);
       showAction(window.innerWidth / 2, 56, '打开 ' + shown, { hold: 2400 });
-      window.setTimeout(function () { try { location.href = navUrl; } catch (error) {} }, 380);
+      window.setTimeout(function () {
+        try {
+          if (navGuard) checkGuardDocumentSnapshot(navGuard, true);
+          location.href = navUrl;
+        } catch (error) {}
+      }, 380);
       return { url: navUrl };
     }
     if (method === 'act') {

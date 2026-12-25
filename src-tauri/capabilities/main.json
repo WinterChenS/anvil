@@ -199,6 +199,8 @@
     "allow-meeting-cancel-transcription",
     "allow-meeting-prepare-chat",
     "allow-meeting-export-audio",
-    "allow-meeting-install-skill"
+    "allow-meeting-install-skill",
+    "allow-superbot-snapshot",
+    "allow-superbot-command"
   ]
 }

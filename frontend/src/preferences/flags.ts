@@ -21,6 +21,11 @@ export const PREF_AUTO_SYNC = 'anvil.catalog.autoSync'
 export const PREF_SEND_SHORTCUT = 'anvil.chat.sendShortcut'
 /** Mask secret-looking arguments in exported audit CSVs. On by default. */
 export const PREF_AUDIT_MASK = 'anvil.settings.auditMask'
+/**
+ * Restore the sidebar/menu navigation from before Super Bot took the Bot slot.
+ * One-click fallback in the tools menu; off by default.
+ */
+export const PREF_NAV_RESTORE_LEGACY = 'anvil.nav.restoreLegacy'
 export type SendShortcut = 'enter' | 'ctrl-enter'
 
 const EVENT = 'anvil:preference'

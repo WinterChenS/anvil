@@ -60,6 +60,7 @@ export const ROUTE_ICONS: Record<string, string> = {
   settings: 'settings',
   meetings: 'mic',
   channels: 'link',
+  superbot: 'sparkle',
 }
 
 /** The icon for a route, never the same guess for every unlisted id. */
@@ -116,34 +117,97 @@ export const CHANNELS_ROUTE: ShellRoute = {
   marker: 'DINGTALK-IM channels · /channels',
 }
 
+/**
+ * Super Bot: a persistent coordinator with its own independent timeline and
+ * route. Off by default. It sits in the primary sidebar at the Bot position; the
+ * old Bot settings page keeps `/agents` and moves into the tools menu.
+ */
+export const SUPERBOT_ROUTE: ShellRoute = {
+  id: 'superbot',
+  path: '/superbot',
+  source: '',
+  role: 'product',
+  title: '超级 Bot',
+  navLabel: '超级 Bot',
+  navKey: 'nav.superbot',
+  titleKey: 'page.superbot.title',
+  breadcrumbKey: 'crumb.superbot',
+  group: 'primary',
+  breadcrumbParent: '智能体',
+  topbarActions: [],
+  chrome: 'shell',
+  futureTask: 'SUPERBOT-UI',
+  marker: 'SUPERBOT timeline · /superbot',
+}
+
 /** Routes the product adds on top of the prototype, prefix-matched. */
-export const PRODUCT_ROUTES: readonly ShellRoute[] = [MEETINGS_ROUTE, CHANNELS_ROUTE]
+export const PRODUCT_ROUTES: readonly ShellRoute[] = [MEETINGS_ROUTE, CHANNELS_ROUTE, SUPERBOT_ROUTE]
+
+export const ROUTES_BY_PATH = new Map(SHELL_ROUTES.map((route) => [route.path, route]))
+export const ROUTES_BY_ID = new Map(SHELL_ROUTES.map((route) => [route.id, route]))
+
+const AGENTS_ROUTE = ROUTES_BY_ID.get('agents') as ShellRoute
 
 /**
- * The primary sidebar list: the prototype's own order, with meetings after
- * the conversation it is a sibling of. Channels is a tool, not a primary
- * entry, so it only appears in the tools menu below.
+ * The old Bot settings page, still at `/agents`, now reachable from the tools
+ * menu. It is a navigation entry only; route resolution continues to use the
+ * original prototype descriptor for `/agents`.
+ */
+export const AGENTS_TOOL_ROUTE: ShellRoute = {
+  ...AGENTS_ROUTE,
+  id: 'agents',
+  navLabel: 'Bot 设置',
+  navKey: 'nav.botSettings',
+  role: 'product',
+  source: '',
+  group: 'tools',
+}
+
+const PRIMARY_WITHOUT_AGENTS = PRIMARY_ROUTES.filter((route) => route.id !== 'agents')
+
+/**
+ * The default primary sidebar list: the prototype's order, with meetings after
+ * the conversation and Super Bot at the Bot position. The old Bot page is not
+ * removed: it moves into the tools menu below.
  */
 export const SIDE_NAV_ROUTES: readonly ShellRoute[] = [
-  ...PRIMARY_ROUTES.slice(0, 2),
+  ...PRIMARY_WITHOUT_AGENTS.slice(0, 2),
   MEETINGS_ROUTE,
-  ...PRIMARY_ROUTES.slice(2),
+  SUPERBOT_ROUTE,
+  ...PRIMARY_WITHOUT_AGENTS.slice(2),
 ]
 
 /**
  * The tools menu: the prototype's tool screens in their own order, with
- * channels inserted after schedules and before settings so settings stays
- * last. Defined here because it depends on CHANNELS_ROUTE.
+ * channels and the old Bot settings before settings so settings stays last.
  */
 const PROTOTYPE_TOOL_ROUTES = SHELL_ROUTES.filter((route) => route.group === 'tools')
 export const TOOL_ROUTES: readonly ShellRoute[] = [
   ...PROTOTYPE_TOOL_ROUTES.slice(0, -1),
   CHANNELS_ROUTE,
+  AGENTS_TOOL_ROUTE,
   ...PROTOTYPE_TOOL_ROUTES.slice(-1),
 ]
 
-export const ROUTES_BY_PATH = new Map(SHELL_ROUTES.map((route) => [route.path, route]))
-export const ROUTES_BY_ID = new Map(SHELL_ROUTES.map((route) => [route.id, route]))
+/** The navigation before Super Bot was added, kept for the one-click fallback. */
+export const LEGACY_SIDE_NAV_ROUTES: readonly ShellRoute[] = [
+  ...PRIMARY_ROUTES.slice(0, 2),
+  MEETINGS_ROUTE,
+  ...PRIMARY_ROUTES.slice(2),
+]
+export const LEGACY_TOOL_ROUTES: readonly ShellRoute[] = [
+  ...PROTOTYPE_TOOL_ROUTES.slice(0, -1),
+  CHANNELS_ROUTE,
+  ...PROTOTYPE_TOOL_ROUTES.slice(-1),
+]
+
+export function sideNavRoutes(restoreLegacy: boolean): readonly ShellRoute[] {
+  return restoreLegacy ? LEGACY_SIDE_NAV_ROUTES : SIDE_NAV_ROUTES
+}
+
+export function toolRoutes(restoreLegacy: boolean): readonly ShellRoute[] {
+  return restoreLegacy ? LEGACY_TOOL_ROUTES : TOOL_ROUTES
+}
 
 export const VIEWPORTS: readonly Viewport[] = [
   { name: 'mobile-compact', width: 360, height: 800, category: 'mobile', mustAvoidHorizontalScroll: true },

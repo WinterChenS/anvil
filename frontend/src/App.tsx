@@ -1,6 +1,6 @@
 import { BrowserRouter, Route, Routes, useLocation } from 'react-router-dom'
-import { useEffect, type ReactNode } from 'react'
-import { LanguageProvider } from './i18n/LanguageProvider'
+import { lazy, Suspense, useEffect, type ReactNode } from 'react'
+import { LanguageProvider, useI18n } from './i18n/LanguageProvider'
 import SettingsPage from './pages/settings/SettingsPage'
 import WorkbenchPage from './pages/workbench/WorkbenchPage'
 import ChatPage from './pages/chat/ChatPage'
@@ -20,6 +20,19 @@ import Shell from './shell/Shell'
 import { SHELL_ROUTES, WORKBENCH_ROUTE } from './shell/routes'
 import { installInputSanitizer } from './shell/inputSanitizer'
 import { GlobalTextContextMenu } from './shell/GlobalTextContextMenu'
+
+// Super Bot has its own lazy-loaded page, separate from the normal chat and
+// Bot pages, so visiting it does not bundle its timeline into the normal chat.
+const SuperbotPage = lazy(() => import('./pages/superbot/SuperbotPage'))
+
+function PageLoading() {
+  const { t } = useI18n()
+  return (
+    <div className="sb-route-loading" role="status" data-testid="superbot-route-loading">
+      {t('superbot.loading')}
+    </div>
+  )
+}
 
 function FallbackPage() {
   const { pathname } = useLocation()
@@ -85,6 +98,15 @@ function RoutesTree() {
         <Route path="/meetings/:meetingId" element={<MeetingDetailPage />} />
         {/* IM channels: inbound DingTalk bot conversations feed real chats. */}
         <Route path="/channels" element={<ChannelsPage />} />
+        {/* Super Bot: an independent timeline, lazily loaded, at its own URL. */}
+        <Route
+          path="/superbot"
+          element={
+            <Suspense fallback={<PageLoading />}>
+              <SuperbotPage />
+            </Suspense>
+          }
+        />
         <Route path="/__sample/workbench" element={<WorkbenchPage />} />
         <Route path="/__sample/chat" element={<ChatPage />} />
         <Route path="/__sample/agents" element={<AgentsPage />} />

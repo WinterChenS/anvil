@@ -974,3 +974,15 @@ commands.allow = ["meeting_export_audio"]
 identifier = "allow-meeting-install-skill"
 description = "Allows writing the bundled meeting-notes Skill into the runtime's skill folder, unless a copy is already there."
 commands.allow = ["meeting_install_skill"]
+
+# SUPERBOT-CORE: the trusted main window reads the isolated super Bot timeline
+# and sends one validated command. No other window or webview is granted these.
+[[permission]]
+identifier = "allow-superbot-snapshot"
+description = "Allows reading the isolated super Bot snapshot; disabled by default with no side effects."
+commands.allow = ["superbot_snapshot"]
+
+[[permission]]
+identifier = "allow-superbot-command"
+description = "Allows sending one validated super Bot command from the trusted main window (configure/send/steer/stop/handoff/decide/activity/visible)."
+commands.allow = ["superbot_command"]

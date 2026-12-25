@@ -1101,6 +1101,97 @@ struct TabTable {
     tabs: Vec<Tab>,
     active: Option<String>,
     next: u64,
+    /// Bumped every time the active tab changes (activate, switch, close-active,
+    /// close all). A dedicated browser task captures this with its created tab
+    /// so switching A -> B -> A cannot look like the original target again.
+    active_generation: u64,
+}
+
+impl TabTable {
+    /// Change the active tab and bump the activity generation when it changes.
+    fn set_active(&mut self, next: Option<String>) -> Option<String> {
+        let old = self.active.clone();
+        if old != next {
+            self.active = next;
+            self.active_generation = self.active_generation.saturating_add(1);
+        }
+        old
+    }
+
+    /// Insert one tab record, optionally making it active. Creation returns the
+    /// exact tab id and activity generation from the same critical section.
+    fn create_tab_record(
+        &mut self,
+        target: String,
+        activate: bool,
+        profile: BrowserProfile,
+    ) -> Result<(String, u64, Option<Tab>), String> {
+        if self.tabs.len() >= MAX_TABS {
+            return Err(format!("too many browser tabs (limit {MAX_TABS})"));
+        }
+        let number = self.next;
+        self.next += 1;
+        let id = format!("t{number}");
+        let label = format!("anvil-browser-t{number}");
+        let token = new_token();
+        self.tabs.push(Tab {
+            id: id.clone(),
+            label,
+            token,
+            webview: None,
+            pending_url: Some(target.clone()),
+            last_load: None,
+            url: target,
+            title: String::new(),
+            profile,
+            placed: None,
+            #[cfg(target_os = "macos")]
+            views: None,
+        });
+        let old_active = if activate {
+            let old = self.active.clone();
+            self.set_active(Some(id.clone()));
+            old.and_then(|old_id| self.tabs.iter().find(|tab| tab.id == old_id).cloned())
+        } else {
+            None
+        };
+        Ok((id, self.active_generation, old_active))
+    }
+
+    /// Remove one tab record and select its neighbour when the active tab went
+    /// away, bumping the activity generation on any active-tab change.
+    fn remove_tab(&mut self, id: &str) -> Option<(Tab, bool)> {
+        let position = self.tabs.iter().position(|tab| tab.id == id)?;
+        let was_active = self.active.as_deref() == Some(id);
+        let removed = self.tabs.remove(position);
+        if was_active {
+            let next = if self.tabs.is_empty() {
+                None
+            } else {
+                let index = if position < self.tabs.len() {
+                    position
+                } else {
+                    self.tabs.len() - 1
+                };
+                Some(self.tabs[index].id.clone())
+            };
+            self.set_active(next);
+        }
+        Some((removed, was_active))
+    }
+}
+
+/// Exact browser target owned by one dedicated task: the created tab id, the
+/// active-tab generation at creation, and the profile the task requested.
+///
+/// Every dedicated bridge call re-validates this binding in the same critical
+/// section that clones the exact WebView handle; it never falls back to
+/// `active_tab()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BrowserTarget {
+    pub(crate) tab_id: String,
+    pub(crate) active_generation: u64,
+    pub(crate) profile: BrowserProfile,
 }
 
 #[derive(Default)]
@@ -1527,6 +1618,13 @@ impl Drop for SpawnGuard<'_> {
     }
 }
 
+/// A view counts as open for the dedicated browser target only when the pane
+/// reported a real rect. Closing/hiding the pane parks the view at 0x0, and a
+/// parked (or unplaced) view must not be treated as a visible target.
+fn view_placed(placed: Option<(f64, f64, f64, f64)>) -> bool {
+    placed.is_some_and(|(_, _, w, h)| w > 1.0 && h > 1.0)
+}
+
 impl Browser {
     pub fn new() -> Self {
         Self {
@@ -1534,6 +1632,7 @@ impl Browser {
                 tabs: Vec::new(),
                 active: None,
                 next: 1,
+                active_generation: 0,
             }),
             spawning: Mutex::new(HashSet::new()),
             pending_replies: Mutex::new(HashMap::new()),
@@ -1575,10 +1674,7 @@ impl Browser {
         self.app.lock().ok().and_then(|slot| slot.clone())
     }
 
-    fn current_url_title(&self) -> (Option<String>, Option<String>) {
-        let Some(tab) = self.active_tab() else {
-            return (None, None);
-        };
+    fn url_title_for_tab(tab: &Tab) -> (Option<String>, Option<String>) {
         let url = tab
             .webview
             .as_ref()
@@ -1589,8 +1685,8 @@ impl Browser {
         (url, title)
     }
 
-    pub(crate) fn current_post_state(&self) -> Option<Value> {
-        let (url, title) = self.current_url_title();
+    fn post_state_for_tab(tab: &Tab) -> Option<Value> {
+        let (url, title) = Self::url_title_for_tab(tab);
         match (url, title) {
             (None, None) => None,
             (url, title) => Some(json!({
@@ -1598,6 +1694,134 @@ impl Browser {
                 "title": title.unwrap_or_default(),
             })),
         }
+    }
+
+    fn current_url_title(&self) -> (Option<String>, Option<String>) {
+        let Some(tab) = self.active_tab() else {
+            return (None, None);
+        };
+        Self::url_title_for_tab(&tab)
+    }
+
+    pub(crate) fn current_post_state(&self) -> Option<Value> {
+        let Some(tab) = self.active_tab() else {
+            return None;
+        };
+        Self::post_state_for_tab(&tab)
+    }
+
+    /// Page state pinned to one bound target tab. Never falls back to the
+    /// active tab: if the target tab is gone there is no post_state.
+    pub(crate) fn target_post_state(&self, target: &BrowserTarget) -> Option<Value> {
+        let table = self.tabs.lock().ok()?;
+        let tab = table.tabs.iter().find(|tab| tab.id == target.tab_id)?;
+        Self::post_state_for_tab(tab)
+    }
+
+    /// Pinned URL/title for wait polling on a bound target.
+    fn target_url_title(
+        &self,
+        target: &BrowserTarget,
+    ) -> Result<(Option<String>, Option<String>), BrowserError> {
+        let table = self
+            .tabs
+            .lock()
+            .map_err(|_| BrowserError::new("host_error", "browser tabs"))?;
+        if let Err(message) = Self::binding_error_locked(&table, target) {
+            drop(table);
+            return Err(self.target_lost_error(target, message));
+        }
+        let Some(tab) = table.tabs.iter().find(|tab| tab.id == target.tab_id) else {
+            drop(table);
+            return Err(self.target_lost_error(
+                target,
+                format!("专属标签 {} 已关闭", target.tab_id),
+            ));
+        };
+        Ok(Self::url_title_for_tab(tab))
+    }
+
+    fn binding_error_locked(table: &TabTable, target: &BrowserTarget) -> Result<(), String> {
+        let Some(tab) = table.tabs.iter().find(|tab| tab.id == target.tab_id) else {
+            return Err(format!("专属标签 {} 已关闭，后续计划失效", target.tab_id));
+        };
+        if tab.profile != target.profile {
+            return Err(format!(
+                "标签 {} 不是本任务要求的浏览器配置，后续计划失效",
+                target.tab_id
+            ));
+        }
+        if table.active_generation != target.active_generation
+            || table.active.as_deref() != Some(target.tab_id.as_str())
+        {
+            return Err(format!(
+                "专属标签 {} 已被切换、接管或活动代次已变化，后续计划失效",
+                target.tab_id
+            ));
+        }
+        Ok(())
+    }
+
+    fn target_lost_error(&self, target: &BrowserTarget, message: impl Into<String>) -> BrowserError {
+        let mut error = BrowserError::new("target_lost", message);
+        error.post_state = self.target_post_state(target);
+        error
+    }
+
+    /// Validate a dedicated target binding without touching the active tab.
+    pub(crate) fn check_target_binding(&self, target: &BrowserTarget) -> Result<(), BrowserError> {
+        let table = match self.tabs.lock() {
+            Ok(table) => table,
+            Err(_) => return Err(BrowserError::new("host_error", "browser tabs")),
+        };
+        let result = Self::binding_error_locked(&table, target);
+        drop(table);
+        result.map_err(|message| self.target_lost_error(target, message))
+    }
+
+    /// Whether the bound target still owns a live WebView handle.
+    pub(crate) fn target_is_open(&self, target: &BrowserTarget) -> bool {
+        let Ok(table) = self.tabs.lock() else {
+            return false;
+        };
+        if Self::binding_error_locked(&table, target).is_err() {
+            return false;
+        }
+        table
+            .tabs
+            .iter()
+            .find(|tab| tab.id == target.tab_id)
+            .map(|tab| tab.webview.is_some() && view_placed(tab.placed))
+            .unwrap_or(false)
+    }
+
+    /// Validate the target binding and clone its exact WebView handle in one
+    /// critical section; locks are released before any page wait or eval.
+    fn resolve_target_webview(
+        &self,
+        target: &BrowserTarget,
+    ) -> Result<(String, Webview<tauri::Wry>), BrowserError> {
+        let table = match self.tabs.lock() {
+            Ok(table) => table,
+            Err(_) => return Err(BrowserError::new("host_error", "browser tabs")),
+        };
+        if let Err(message) = Self::binding_error_locked(&table, target) {
+            drop(table);
+            return Err(self.target_lost_error(target, message));
+        }
+        let Some(tab) = table.tabs.iter().find(|tab| tab.id == target.tab_id) else {
+            drop(table);
+            return Err(self.target_lost_error(
+                target,
+                format!("专属标签 {} 已关闭", target.tab_id),
+            ));
+        };
+        let Some(webview) = tab.webview.clone() else {
+            let mut error = BrowserError::new("browser_closed", "the browser pane is not open");
+            error.post_state = Self::post_state_for_tab(tab);
+            return Err(error);
+        };
+        Ok((tab.id.clone(), webview))
     }
 
     fn active_tab(&self) -> Option<Tab> {
@@ -2178,6 +2402,17 @@ impl Browser {
     }
 
     pub fn check_confirmation(&self, method: &str, params: &Value) -> Result<(), BrowserError> {
+        self.check_confirmation_with(method, params, self.current_post_state())
+    }
+
+    /// Confirmation policy with a caller-provided post_state fallback so the
+    /// dedicated path can pin errors to the bound target instead of active_tab.
+    pub(crate) fn check_confirmation_with(
+        &self,
+        method: &str,
+        params: &Value,
+        post_state: Option<Value>,
+    ) -> Result<(), BrowserError> {
         if let Some(confirm) = params.get("confirm")
             && !confirm.is_null()
             && !confirm.is_boolean()
@@ -2201,11 +2436,19 @@ impl Browser {
                     "dangerous action `{action}` requires explicit confirm:true after user confirmation (ask the user or use handOff)"
                 ),
             )
-            .with_post_state(self.current_post_state()),
+            .with_post_state(post_state),
         )
     }
 
     pub fn check_url_policy(&self, url: &tauri::Url) -> Result<(), BrowserError> {
+        self.check_url_policy_with(url, self.current_post_state())
+    }
+
+    pub(crate) fn check_url_policy_with(
+        &self,
+        url: &tauri::Url,
+        post_state: Option<Value>,
+    ) -> Result<(), BrowserError> {
         let policy = self.policy_snapshot();
         if policy_allows_url(&policy.allowed_domains, url) {
             return Ok(());
@@ -2217,7 +2460,7 @@ impl Browser {
                 url, policy.allowed_domains
             ),
         )
-        .with_post_state(self.current_post_state()))
+        .with_post_state(post_state))
     }
 
     fn handoff_reason(&self, tab_id: &str) -> Option<String> {
@@ -3087,6 +3330,60 @@ impl Browser {
         self.navigate_tab_state(app, tab, parsed, target)
     }
 
+    /// Navigate a bound dedicated target: validate the target binding and clone
+    /// the exact tab in one critical section, then navigate only that target.
+    /// Never falls back to the active tab when the binding is stale.
+    pub(crate) fn navigate_bound(
+        &self,
+        app: &AppHandle,
+        target: &BrowserTarget,
+        parsed: tauri::Url,
+        target_url: String,
+    ) -> Result<(), BrowserError> {
+        if !NATIVE_PANE {
+            return Err(self
+                .scope_bound_error(
+                    target,
+                    "host_error",
+                    "this platform cannot place an embedded webview; open the address with the system browser",
+                ));
+        }
+        self.check_url_policy_with(&parsed, self.target_post_state(target))?;
+        let tab = {
+            let table = self
+                .tabs
+                .lock()
+                .map_err(|_| self.scope_bound_error(target, "host_error", "browser tabs"))?;
+            if let Err(message) = Self::binding_error_locked(&table, target) {
+                drop(table);
+                return Err(self.target_lost_error(target, message));
+            }
+            let Some(tab) = table.tabs.iter().find(|tab| tab.id == target.tab_id).cloned() else {
+                drop(table);
+                return Err(self.target_lost_error(
+                    target,
+                    format!("专属标签 {} 已关闭", target.tab_id),
+                ));
+            };
+            tab
+        };
+        self.navigate_tab_state(app, tab, parsed, target_url)
+            .map_err(|error| {
+                self.scope_bound_error(target, "host_error", format!("navigate: {error}"))
+            })
+    }
+
+    pub(crate) fn scope_bound_error(
+        &self,
+        target: &BrowserTarget,
+        code: &str,
+        message: impl Into<String>,
+    ) -> BrowserError {
+        let mut error = BrowserError::new(code, message);
+        error.post_state = self.target_post_state(target);
+        error
+    }
+
     fn navigate_tab_state(
         &self,
         app: &AppHandle,
@@ -3168,56 +3465,85 @@ impl Browser {
         let parsed = parse_url(&raw)?;
         self.check_url_policy(&parsed).map_err(|error| error.message)?;
         let target = parsed.to_string();
-        let (id, old_active) = {
-            let mut table = self
-                .tabs
-                .lock()
-                .map_err(|_| "browser tabs".to_string())?;
-            if table.tabs.len() >= MAX_TABS {
-                return Err(format!("too many browser tabs (limit {MAX_TABS})"));
-            }
-            let number = table.next;
-            table.next += 1;
-            let id = format!("t{number}");
-            let label = format!("anvil-browser-t{number}");
-            let token = new_token();
-            let old_active = if activate {
-                table.active.clone().and_then(|active| {
-                    table.tabs.iter().find(|tab| tab.id == active).cloned()
-                })
-            } else {
-                None
-            };
-            table.tabs.push(Tab {
-                id: id.clone(),
-                label,
-                token,
-                webview: None,
-                pending_url: Some(target.clone()),
-                last_load: None,
-                url: target.clone(),
-                title: String::new(),
+        let (created, old_active) = self.create_tab_record(target, activate, profile)?;
+        self.finish_created_tab(app, &created.tab_id, old_active)?;
+        Ok(self.tabs_payload())
+    }
+
+    /// Create a tab record without native views; the same critical section
+    /// returns the exact created id and activity generation.
+    fn create_tab_record(
+        &self,
+        target: String,
+        activate: bool,
+        profile: BrowserProfile,
+    ) -> Result<(BrowserTarget, Option<Tab>), String> {
+        let mut table = self
+            .tabs
+            .lock()
+            .map_err(|_| "browser tabs".to_string())?;
+        let (tab_id, active_generation, old_active) =
+            table.create_tab_record(target, activate, profile)?;
+        Ok((
+            BrowserTarget {
+                tab_id,
+                active_generation,
                 profile,
-                placed: None,
-                #[cfg(target_os = "macos")]
-                views: None,
-            });
-            if activate {
-                table.active = Some(id.clone());
-            }
-            (id, old_active)
-        };
-        if let Some(old) = old_active {
-            if old.id != id && old.webview.is_some() {
-                self.park_tab(app, &old);
-            }
+            },
+            old_active,
+        ))
+    }
+
+    fn finish_created_tab(
+        &self,
+        app: &AppHandle,
+        id: &str,
+        old_active: Option<Tab>,
+    ) -> Result<(), String> {
+        if let Some(old) = old_active
+            && old.id != id
+            && old.webview.is_some()
+        {
+            self.park_tab(app, &old);
         }
         self.emit_tabs();
         let bounds = self.bounds_now()?;
         if bounds.2 > 1.0 && bounds.3 > 1.0 {
-            self.spawn_tab(app, &id)?;
+            self.spawn_tab(app, id)?;
         }
-        Ok(self.tabs_payload())
+        Ok(())
+    }
+
+    /// SUPERBOT dedicated-tab creation: the creator receives the exact id and
+    /// activity generation from the creation critical section instead of
+    /// inferring ownership from a later `activeId` snapshot.
+    pub(crate) fn new_dedicated_tab(
+        &self,
+        app: &AppHandle,
+        url: Option<String>,
+        profile: BrowserProfile,
+    ) -> Result<BrowserTarget, String> {
+        if !NATIVE_PANE {
+            return Err(
+                "this platform cannot place an embedded webview; open the address with the system browser"
+                    .to_string(),
+            );
+        }
+        let raw = url.unwrap_or_else(|| "about:blank".to_string());
+        let parsed = parse_url(&raw)?;
+        self.check_url_policy(&parsed).map_err(|error| error.message)?;
+        let target = parsed.to_string();
+        let (created, old_active) = self.create_tab_record(target, true, profile)?;
+        if let Err(error) = self.finish_created_tab(app, &created.tab_id, old_active) {
+            let _ = self.remove_tab_record(&created.tab_id);
+            return Err(error);
+        }
+        Ok(created)
+    }
+
+    fn remove_tab_record(&self, id: &str) -> Option<(Tab, bool)> {
+        let mut table = self.tabs.lock().ok()?;
+        table.remove_tab(id)
     }
 
     /// Create a new active tab on `url` (or about:blank).
@@ -3399,7 +3725,7 @@ impl Browser {
             if old_id.as_deref() == Some(id) {
                 (None, selected)
             } else {
-                table.active = Some(id.to_string());
+                table.set_active(Some(id.to_string()));
                 let old = old_id.and_then(|old_id| {
                     table.tabs.iter().find(|tab| tab.id == old_id).cloned()
                 });
@@ -3438,28 +3764,14 @@ impl Browser {
                 .tabs
                 .lock()
                 .map_err(|_| "browser tabs".to_string())?;
-            let Some(position) = table.tabs.iter().position(|tab| tab.id == id) else {
+            let Some(removed) = table.remove_tab(id) else {
                 // Drop the table lock before reading the public snapshot: the
                 // snapshot takes the same lock, and re-entering it deadlocked
                 // every later browser command on a stale tab id.
                 drop(table);
                 return Ok(self.tabs_payload());
             };
-            let was_active = table.active.as_deref() == Some(id);
-            let removed = table.tabs.remove(position);
-            if was_active {
-                if table.tabs.is_empty() {
-                    table.active = None;
-                } else {
-                    let next = if position < table.tabs.len() {
-                        position
-                    } else {
-                        table.tabs.len() - 1
-                    };
-                    table.active = Some(table.tabs[next].id.clone());
-                }
-            }
-            (removed, was_active)
+            removed
         };
         if let Some(webview) = removed.webview.as_ref() {
             let _ = webview.close();
@@ -3592,7 +3904,7 @@ impl Browser {
                 .tabs
                 .lock()
                 .map_err(|_| "browser tabs".to_string())?;
-            table.active = None;
+            table.set_active(None);
             std::mem::take(&mut table.tabs)
         };
         for tab in tabs {
@@ -3674,30 +3986,85 @@ impl Browser {
         self.call_with_timeout(method, params, timeout)
     }
 
-    /// Run one command with an explicit host wait bound.
+    /// Run one command with an explicit host wait bound (ordinary path: active
+    /// tab semantics unchanged, including `wait` not requiring an open pane).
     pub fn call_with_timeout(&self, method: &str, params: &Value, timeout: Duration) -> Reply {
+        self.call_in_scope(None, method, params, timeout)
+    }
+
+    /// Run one page command pinned to an owned dedicated target. The binding
+    /// is re-validated and the exact WebView handle cloned in the same critical
+    /// section; locks are never held across the page wait. `wait` validates
+    /// before and after sleeping. Timeout/error/success fallbacks use only the
+    /// target's post_state, never active_tab.
+    pub(crate) fn call_on_target_with_timeout(
+        &self,
+        target: &BrowserTarget,
+        method: &str,
+        params: &Value,
+        timeout: Duration,
+    ) -> Reply {
+        self.call_in_scope(Some(target), method, params, timeout)
+    }
+
+    pub(crate) fn call_on_target(
+        &self,
+        target: &BrowserTarget,
+        method: &str,
+        params: &Value,
+    ) -> Reply {
+        let timeout = timeout_for(method, params);
+        self.call_on_target_with_timeout(target, method, params, timeout)
+    }
+
+    fn bound_post_state(&self, target: Option<&BrowserTarget>) -> Option<Value> {
+        match target {
+            Some(target) => self.target_post_state(target),
+            None => self.current_post_state(),
+        }
+    }
+
+    fn call_in_scope(
+        &self,
+        target: Option<&BrowserTarget>,
+        method: &str,
+        params: &Value,
+        timeout: Duration,
+    ) -> Reply {
         // A pause is the host's promise, not the page's: an agent that runs
         // `back` and then `wait` navigates away inside the 380 ms hint window,
         // and a timer owned by the departing document would never report back.
         if method == "wait" {
             let ms = wait_ms(params);
+            if let Some(target) = target {
+                self.check_target_binding(target)?;
+                std::thread::sleep(Duration::from_millis(ms));
+                self.check_target_binding(target)?;
+                let post_state = self.target_post_state(target);
+                return Ok(CallReply::new(json!(ms), post_state));
+            }
             std::thread::sleep(Duration::from_millis(ms));
             return Ok(CallReply::value(json!(ms)));
         }
-        let Some(tab) = self.active_tab() else {
-            return Err(BrowserError::new(
-                "browser_closed",
-                "the browser pane is not open",
-            ));
-        };
-        let Some(webview) = tab.webview.clone() else {
-            return Err(BrowserError::new(
-                "browser_closed",
-                "the browser pane is not open",
-            ));
+        let (tab_id, webview) = if let Some(target) = target {
+            self.resolve_target_webview(target)?
+        } else {
+            let Some(tab) = self.active_tab() else {
+                return Err(BrowserError::new(
+                    "browser_closed",
+                    "the browser pane is not open",
+                ));
+            };
+            let Some(webview) = tab.webview.clone() else {
+                return Err(BrowserError::new(
+                    "browser_closed",
+                    "the browser pane is not open",
+                ));
+            };
+            (tab.id, webview)
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let key = (tab.id.clone(), id);
+        let key = (tab_id.clone(), id);
         let (tx, rx) = channel();
         if let Err(error) = self
             .pending_replies
@@ -3707,7 +4074,11 @@ impl Browser {
                 pending.insert(key.clone(), tx);
             })
         {
-            return Err(BrowserError::new("browser_pending", error));
+            let mut failure = BrowserError::new("browser_pending", error);
+            if target.is_some() {
+                failure.post_state = self.bound_post_state(target);
+            }
+            return Err(failure);
         }
         let script = format!(
             "window.__anvilBrowser && window.__anvilBrowser.run({id}, {}, {}, {});",
@@ -3720,10 +4091,33 @@ impl Browser {
                 .lock()
                 .map(|mut pending| pending.remove(&key))
                 .ok();
-            return Err(BrowserError::new("eval_failed", format!("eval: {error}")));
+            let mut failure = BrowserError::new("eval_failed", format!("eval: {error}"));
+            if target.is_some() {
+                failure.post_state = self.bound_post_state(target);
+            }
+            return Err(failure);
         }
         match rx.recv_timeout(timeout) {
-            Ok(reply) => reply,
+            Ok(reply) => {
+                if target.is_some() {
+                    match reply {
+                        Ok(mut call) => {
+                            if call.post_state.is_none() {
+                                call.post_state = self.bound_post_state(target);
+                            }
+                            Ok(call)
+                        }
+                        Err(mut error) => {
+                            if error.post_state.is_none() {
+                                error.post_state = self.bound_post_state(target);
+                            }
+                            Err(error)
+                        }
+                    }
+                } else {
+                    reply
+                }
+            }
             Err(_) => {
                 self.pending_replies
                     .lock()
@@ -3733,7 +4127,7 @@ impl Browser {
                     .url()
                     .map(|url| url.to_string())
                     .unwrap_or_else(|_| "unreadable".to_string());
-                let reason = self.silence(&tab.id, &page);
+                let reason = self.silence(&tab_id, &page);
                 let (delivered, retry) = timeout_disposition(method, params);
                 Err(BrowserError {
                     code: "timeout".to_string(),
@@ -3742,7 +4136,7 @@ impl Browser {
                     ),
                     delivered: delivered.to_string(),
                     retry: retry.to_string(),
-                    post_state: self.current_post_state(),
+                    post_state: self.bound_post_state(target),
                 })
             }
         }
@@ -3865,6 +4259,14 @@ impl Browser {
     /// Evaluate an expression/function body in the page and return bounded,
     /// JSON-serialisable data.
     pub fn evaluate(&self, params: &Value) -> Reply {
+        self.evaluate_in_scope(None, params)
+    }
+
+    pub(crate) fn evaluate_on_target(&self, target: &BrowserTarget, params: &Value) -> Reply {
+        self.evaluate_in_scope(Some(target), params)
+    }
+
+    fn evaluate_in_scope(&self, target: Option<&BrowserTarget>, params: &Value) -> Reply {
         if params.get("expression").is_none() && params.get("functionBody").is_none() {
             return Err(BrowserError::new(
                 "param_error",
@@ -3875,17 +4277,80 @@ impl Browser {
         if effective.get("timeoutMs").is_none() {
             effective["timeoutMs"] = json!(10_000);
         }
-        self.call("evaluate", &effective)
+        match target {
+            Some(target) => self.call_on_target(target, "evaluate", &effective),
+            None => self.call("evaluate", &effective),
+        }
     }
 
     pub fn bounding_box(&self, params: &Value) -> Reply {
         self.call("boundingBox", params)
     }
 
+    fn scope_error(
+        &self,
+        target: Option<&BrowserTarget>,
+        code: &str,
+        message: impl Into<String>,
+    ) -> BrowserError {
+        let mut error = BrowserError::new(code, message);
+        if target.is_some() {
+            error.post_state = self.bound_post_state(target);
+        }
+        error
+    }
+
+    fn scope_check_open(&self, target: Option<&BrowserTarget>) -> Result<(), BrowserError> {
+        if let Some(target) = target {
+            self.check_target_binding(target)?;
+            if !self.target_is_open(target) {
+                self.check_target_binding(target)?;
+                let mut error = BrowserError::new(
+                    "browser_closed",
+                    "the browser pane is not open",
+                );
+                error.post_state = self.target_post_state(target);
+                return Err(error);
+            }
+            Ok(())
+        } else if self.is_open() {
+            Ok(())
+        } else {
+            Err(BrowserError::new(
+                "browser_closed",
+                "the browser pane is not open",
+            ))
+        }
+    }
+
+    fn scope_call_with_timeout(
+        &self,
+        target: Option<&BrowserTarget>,
+        method: &str,
+        params: &Value,
+        timeout: Duration,
+    ) -> Reply {
+        match target {
+            Some(target) => self.call_on_target_with_timeout(target, method, params, timeout),
+            None => self.call_with_timeout(method, params, timeout),
+        }
+    }
+
     /// Poll the page from the host until a condition matches or the timeout
     /// expires. Polling on a worker thread keeps the webview's main thread
     /// free while the page navigates or settles.
     pub fn wait_for(&self, params: &Value) -> Reply {
+        self.wait_for_scope(None, params)
+    }
+
+    /// `waitFor` pinned to an owned dedicated target: every poll reads the
+    /// target tab, every probe runs against its exact WebView, and errors carry
+    /// only the target's post_state (never active_tab).
+    pub(crate) fn wait_for_on_target(&self, target: &BrowserTarget, params: &Value) -> Reply {
+        self.wait_for_scope(Some(target), params)
+    }
+
+    fn wait_for_scope(&self, target: Option<&BrowserTarget>, params: &Value) -> Reply {
         let start = Instant::now();
         let timeout_ms = params
             .get("timeoutMs")
@@ -3903,7 +4368,8 @@ impl Browser {
             .unwrap_or("visible")
             .to_lowercase();
         if !["visible", "hidden", "attached", "detached"].contains(&state.as_str()) {
-            return Err(BrowserError::new(
+            return Err(self.scope_error(
+                target,
                 "param_error",
                 "state must be visible, hidden, attached or detached",
             ));
@@ -3926,7 +4392,8 @@ impl Browser {
             .and_then(Value::as_str)
             .is_some_and(|s| !s.is_empty());
         if !has_selector && !has_text && wanted_url.is_none() && !has_condition {
-            return Err(BrowserError::new(
+            return Err(self.scope_error(
+                target,
                 "param_error",
                 "waitFor requires selector, text, url or condition",
             ));
@@ -3936,13 +4403,11 @@ impl Browser {
         let mut last_error: Option<BrowserError> = None;
         let needs_page = has_selector || has_text || has_condition;
         loop {
-            if !self.is_open() {
-                return Err(BrowserError::new(
-                    "browser_closed",
-                    "the browser pane is not open",
-                ));
-            }
-            let (current_url, current_title) = self.current_url_title();
+            self.scope_check_open(target)?;
+            let (current_url, current_title) = match target {
+                Some(target) => self.target_url_title(target)?,
+                None => self.current_url_title(),
+            };
             let mut url_ok = true;
             if let Some(wanted) = &wanted_url {
                 url_ok = current_url
@@ -3964,7 +4429,7 @@ impl Browser {
                 let probe_timeout = remaining
                     .min(Duration::from_millis(900))
                     .max(Duration::from_millis(150));
-                match self.call_with_timeout("probe", &probe, probe_timeout) {
+                match self.scope_call_with_timeout(target, "probe", &probe, probe_timeout) {
                     Ok(reply) => {
                         last_post_state = reply.post_state.clone();
                         detail = reply.value.clone();
@@ -3978,7 +4443,7 @@ impl Browser {
                             || error.code == "readonly_violation" =>
                     {
                         return Err(error.with_post_state(
-                            last_post_state.or_else(|| self.current_post_state()),
+                            last_post_state.or_else(|| self.bound_post_state(target)),
                         ));
                     }
                     Err(error) if error.code == "browser_closed" => return Err(error),
@@ -3992,12 +4457,16 @@ impl Browser {
             if matched {
                 let mut post_state = last_post_state.clone();
                 if post_state.is_none()
-                    && let Ok(reply) =
-                        self.call_with_timeout("metrics", &json!({}), Duration::from_millis(800))
+                    && let Ok(reply) = self.scope_call_with_timeout(
+                        target,
+                        "metrics",
+                        &json!({}),
+                        Duration::from_millis(800),
+                    )
                 {
                     post_state = reply.post_state;
                 }
-                let post_state = post_state.or_else(|| self.current_post_state());
+                let post_state = post_state.or_else(|| self.bound_post_state(target));
                 let value = json!({
                     "matched": true,
                     "state": state,
@@ -4022,12 +4491,25 @@ impl Browser {
         if let Some(last) = last_error {
             error.message = format!("{}; last page error: {}: {}", error.message, last.code, last.message);
         }
-        error.post_state = last_post_state.or_else(|| self.current_post_state());
+        error.post_state = last_post_state.or_else(|| self.bound_post_state(target));
         Err(error)
     }
 
     /// Read-only expression polling until the result is truthy.
     pub fn wait_for_function(&self, params: &Value) -> Reply {
+        self.wait_for_function_scope(None, params)
+    }
+
+    /// `waitForFunction` pinned to an owned dedicated target.
+    pub(crate) fn wait_for_function_on_target(
+        &self,
+        target: &BrowserTarget,
+        params: &Value,
+    ) -> Reply {
+        self.wait_for_function_scope(Some(target), params)
+    }
+
+    fn wait_for_function_scope(&self, target: Option<&BrowserTarget>, params: &Value) -> Reply {
         let has_source = params
             .get("expression")
             .and_then(Value::as_str)
@@ -4037,7 +4519,8 @@ impl Browser {
                 .and_then(Value::as_str)
                 .is_some();
         if !has_source {
-            return Err(BrowserError::new(
+            return Err(self.scope_error(
+                target,
                 "param_error",
                 "waitForFunction requires expression or functionBody",
             ));
@@ -4058,12 +4541,7 @@ impl Browser {
         let mut last_error: Option<BrowserError> = None;
         let mut last_value = Value::Null;
         loop {
-            if !self.is_open() {
-                return Err(BrowserError::new(
-                    "browser_closed",
-                    "the browser pane is not open",
-                ));
-            }
+            self.scope_check_open(target)?;
             let remaining = deadline.saturating_duration_since(Instant::now());
             let probe_timeout = remaining
                 .min(Duration::from_millis(2_500))
@@ -4076,7 +4554,7 @@ impl Browser {
                 "readOnly": true,
                 "timeoutMs": timeout_ms,
             });
-            match self.call_with_timeout("evaluate", &probe, probe_timeout) {
+            match self.scope_call_with_timeout(target, "evaluate", &probe, probe_timeout) {
                 Ok(reply) => {
                     last_post_state = reply.post_state.clone();
                     if json_truthy(&reply.value) {
@@ -4104,7 +4582,7 @@ impl Browser {
                 .min(deadline.saturating_duration_since(Instant::now()));
             std::thread::sleep(sleep_for);
         }
-        let post_state = last_post_state.or_else(|| self.current_post_state());
+        let post_state = last_post_state.or_else(|| self.bound_post_state(target));
         let mut error = if let Some(last) = last_error {
             BrowserError::new(
                 if last.code == "timeout" {
@@ -6639,6 +7117,10 @@ mod platform {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "superbot/browser/browser_guard_tests.rs"]
+mod browser_guard_tests;
 
 #[cfg(test)]
 mod placement_tests {

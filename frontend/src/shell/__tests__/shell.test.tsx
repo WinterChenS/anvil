@@ -2,7 +2,7 @@ import { cleanup, render, screen, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it } from 'vitest'
 import { AppRoutes } from '../../App'
-import { PRIMARY_ROUTES, PRODUCT_ROUTES, SHELL_ROUTES, SIDE_NAV_ROUTES, TOOL_ROUTES } from '../routes'
+import { PRODUCT_ROUTES, SHELL_ROUTES, SIDE_NAV_ROUTES, TOOL_ROUTES } from '../routes'
 
 function renderAt(path: string) {
   return render(
@@ -21,14 +21,17 @@ describe('shared shell', () => {
     // Primary links first, then the tools menu: the order the shell draws.
     const expected = [...SIDE_NAV_ROUTES, ...TOOL_ROUTES]
     expect(entries).toHaveLength(expected.length)
-    // The prototype's nine are still all there, in the prototype's order: the
-    // product screens are an addition, never a replacement.
+    // The prototype's nine are still all reachable; the Bot page moved to the
+    // tools menu while Super Bot took the primary slot at the same position.
+    const prototypePaths = SHELL_ROUTES.map((route) => route.path)
     const prototype = entries.filter((entry) =>
-      SHELL_ROUTES.some((route) => route.path === entry.getAttribute('href')),
+      prototypePaths.includes(entry.getAttribute('data-route-path') ?? ''),
     )
-    expect(prototype.map((entry) => entry.getAttribute('aria-label'))).toEqual(
-      SHELL_ROUTES.map((route) => route.navLabel),
+    expect(new Set(prototype.map((entry) => entry.getAttribute('data-route-path')))).toEqual(
+      new Set(prototypePaths),
     )
+    expect(entries.find((entry) => entry.id === 'nav-agents')?.getAttribute('data-group')).toBe('tools')
+    expect(entries.find((entry) => entry.id === 'nav-superbot')?.getAttribute('data-group')).toBe('primary')
     expect(entries.map((entry) => entry.getAttribute('aria-label'))).toEqual(
       expected.map((route) => route.navLabel),
     )
@@ -170,17 +173,25 @@ describe('shared shell', () => {
     const { container } = renderAt('/')
     const primary = Array.from(container.querySelectorAll('[data-nav-entry][data-group="primary"]'))
     const tools = Array.from(container.querySelectorAll('[data-nav-entry][data-group="tools"]'))
-    // Product screens split by group: meetings is primary, channels is a tool.
-    // Primary is the prototype's three plus primary product routes; the tool
-    // list is the prototype's tool screens plus the tools product routes.
-    const primaryProducts = PRODUCT_ROUTES.filter((route) => route.group === 'primary')
-    const toolProducts = PRODUCT_ROUTES.filter((route) => route.group === 'tools')
-    expect(primary).toHaveLength(PRIMARY_ROUTES.length + primaryProducts.length)
-    expect(tools).toHaveLength(TOOL_ROUTES.length)
-    expect(TOOL_ROUTES).toHaveLength(
-      SHELL_ROUTES.filter((route) => route.group === 'tools').length + toolProducts.length,
+    // Primary is the product navigation order (Super Bot replaces the Bot
+    // slot); the tools list holds the old Bot settings plus product tools.
+    expect(primary.map((entry) => entry.getAttribute('data-group'))).toEqual(
+      SIDE_NAV_ROUTES.map((route) => route.group),
     )
-    expect([...primary, ...tools]).toHaveLength(SHELL_ROUTES.length + PRODUCT_ROUTES.length)
+    expect(primary.map((entry) => entry.getAttribute('data-route-path'))).toEqual(
+      SIDE_NAV_ROUTES.map((route) => route.path),
+    )
+    expect(tools.map((entry) => entry.getAttribute('data-route-path'))).toEqual(
+      TOOL_ROUTES.map((route) => route.path),
+    )
+    // Every prototype screen and product screen remains reachable exactly once.
+    const reachable = new Set(
+      [...primary, ...tools].map((entry) => entry.getAttribute('data-route-path')),
+    )
+    expect(reachable).toEqual(
+      new Set([...SHELL_ROUTES.map((route) => route.path), ...PRODUCT_ROUTES.map((route) => route.path)]),
+    )
+    expect([...primary, ...tools]).toHaveLength(reachable.size)
   })
 
   it('falls back to the workbench with a diagnosable status for unknown paths', () => {
