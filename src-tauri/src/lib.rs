@@ -72,6 +72,7 @@ pub const APP_COMMANDS: &[&str] = &[
     "open_external",
     "read_image_preview",
     "save_pasted_image",
+    "read_clipboard_text",
     "catalog_snapshot",
     "catalog_refresh",
     "catalog_sync",

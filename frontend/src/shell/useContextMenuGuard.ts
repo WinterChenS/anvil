@@ -11,7 +11,10 @@ import { useEffect } from 'react'
 // and its own menu, so it is deliberately out of reach here.
 //
 // The composer supplies its own editing menu (TextContextMenu) and handles
-// `contextmenu` explicitly; every other surface still has no native menu.
+// `contextmenu` explicitly; every other surface still has no native menu. The
+// composer menu reads clipboard text through the Tauri host's native clipboard
+// rather than `navigator.clipboard.readText()`, which would make WKWebView show
+// a system "Paste" authorization bubble on top of the menu.
 export function useContextMenuGuard(): void {
   useEffect(() => {
     const swallow = (event: MouseEvent) => {

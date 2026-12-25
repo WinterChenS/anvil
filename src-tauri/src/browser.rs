@@ -5561,6 +5561,15 @@ fn png_size(bytes: &[u8]) -> (u32, u32) {
     (read(16), read(20))
 }
 
+/// Read the system clipboard's plain text through the platform's own pasteboard.
+///
+/// The desktop page uses this instead of `navigator.clipboard.readText()`,
+/// because WKWebView answers the Web Clipboard read with a system "Paste"
+/// authorization bubble. `None` means the clipboard holds no text.
+pub fn clipboard_read_text(app: Option<&AppHandle>) -> Result<Option<String>, String> {
+    platform::clipboard_read_text(app)
+}
+
 #[cfg(windows)]
 mod platform {
     use std::sync::mpsc;
@@ -5920,6 +5929,10 @@ mod platform {
             Some(text),
         )?;
         Ok(())
+    }
+
+    pub fn clipboard_read_text(app: Option<&AppHandle>) -> Result<Option<String>, String> {
+        clipboard_backup(app).map(|backup| backup.text)
     }
 
     pub fn clipboard_restore(
@@ -6376,6 +6389,18 @@ mod platform {
         on_main(app, read_backup)
     }
 
+    pub fn clipboard_read_text(app: Option<&AppHandle>) -> Result<Option<String>, String> {
+        on_main(app, || {
+            let pasteboard = NSPasteboard::generalPasteboard();
+            // SAFETY: AppKit pasteboard type constant.
+            let kind = unsafe { NSPasteboardTypeString };
+            Ok(pasteboard
+                .stringForType(kind)
+                .map(|text| text.to_string())
+                .filter(|text| !text.is_empty()))
+        })
+    }
+
     pub fn clipboard_write_text(app: Option<&AppHandle>, text: &str) -> Result<(), String> {
         let text = text.to_string();
         on_main(app, move || {
@@ -6547,6 +6572,10 @@ mod platform {
 
     pub fn clipboard_backup(_app: Option<&AppHandle>) -> Result<ClipboardBackup, String> {
         Ok(ClipboardBackup { text: read_text()? })
+    }
+
+    pub fn clipboard_read_text(_app: Option<&AppHandle>) -> Result<Option<String>, String> {
+        read_text()
     }
 
     pub fn clipboard_write_text(_app: Option<&AppHandle>, text: &str) -> Result<(), String> {

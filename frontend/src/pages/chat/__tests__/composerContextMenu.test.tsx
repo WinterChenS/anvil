@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppRoutes } from '../../../App'
+import type { TauriInternals } from '../../../host/tauri'
 
 function renderSampleChat() {
   return render(
@@ -43,7 +44,21 @@ function openMenu(field: HTMLTextAreaElement = composerField(), x = 120, y = 140
   return screen.findByTestId('chat-composer-menu')
 }
 
+function installTauriHost(invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown>) {
+  const mock = vi.fn(invoke)
+  Object.defineProperty(window, '__TAURI_INTERNALS__', {
+    configurable: true,
+    value: { invoke: mock } as unknown as TauriInternals,
+  })
+  return mock
+}
+
+function removeTauriHost() {
+  delete (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__
+}
+
 beforeEach(() => {
+  removeTauriHost()
   window.localStorage.clear()
   document.documentElement.lang = 'zh-CN'
   installClipboard()
@@ -56,6 +71,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  removeTauriHost()
   window.localStorage.clear()
 })
 
@@ -242,6 +258,74 @@ describe('composer right-click menu', () => {
     await userEvent.click(screen.getByTestId('chat-composer-menu-paste'))
     await waitFor(() => expect(screen.queryByTestId('chat-composer-menu')).toBeNull())
     expect(execCommand).toHaveBeenCalledWith('paste')
+    expect(screen.getByTestId('chat-notice')).toHaveTextContent('无法读取剪贴板')
+    expect(field.value).toBe('hello')
+  })
+
+  it('reads clipboard text through the Tauri host and pastes it without touching navigator', async () => {
+    const { readText } = installClipboard({
+      readText: async () => {
+        throw new Error('navigator.clipboard.readText must not be called under Tauri')
+      },
+    })
+    const invoke = installTauriHost(async (command) =>
+      command === 'read_clipboard_text' ? '宿主文本' : null,
+    )
+    renderSampleChat()
+    const field = setComposerValue('hello world')
+    selectRange(field, 6, 11)
+    await openMenu(field)
+    await waitFor(() => expect(screen.getByTestId('chat-composer-menu-paste')).toBeEnabled())
+    expect(invoke).toHaveBeenCalledWith('read_clipboard_text', undefined)
+    expect(readText).not.toHaveBeenCalled()
+
+    await userEvent.click(screen.getByTestId('chat-composer-menu-paste'))
+    await waitFor(() => expect(field.value).toBe('hello 宿主文本'))
+    expect(field.selectionStart).toBe(10)
+    expect(screen.queryByTestId('chat-composer-menu')).toBeNull()
+    expect(readText).not.toHaveBeenCalled()
+  })
+
+  it('disables paste when the Tauri host reports an empty clipboard', async () => {
+    const { readText } = installClipboard({
+      readText: async () => {
+        throw new Error('navigator.clipboard.readText must not be called under Tauri')
+      },
+    })
+    const invoke = installTauriHost(async (command) => (command === 'read_clipboard_text' ? null : null))
+    renderSampleChat()
+    const field = setComposerValue('hello')
+    await openMenu(field)
+    await waitFor(() => expect(screen.getByTestId('chat-composer-menu-paste')).toBeDisabled())
+    expect(invoke).toHaveBeenCalledWith('read_clipboard_text', undefined)
+    expect(readText).not.toHaveBeenCalled()
+  })
+
+  it('reports a Tauri host clipboard failure without execCommand fallback', async () => {
+    const { readText } = installClipboard({
+      readText: async () => {
+        throw new Error('navigator.clipboard.readText must not be called under Tauri')
+      },
+    })
+    const invoke = installTauriHost(async (command) => {
+      if (command === 'read_clipboard_text') throw new Error('host clipboard unavailable')
+      return null
+    })
+    const execCommand = vi.fn(() => true)
+    Object.defineProperty(document, 'execCommand', {
+      value: execCommand,
+      configurable: true,
+      writable: true,
+    })
+    renderSampleChat()
+    const field = setComposerValue('hello')
+    await openMenu(field)
+    await waitFor(() => expect(screen.getByTestId('chat-composer-menu-paste')).toBeEnabled())
+    await userEvent.click(screen.getByTestId('chat-composer-menu-paste'))
+    await waitFor(() => expect(screen.queryByTestId('chat-composer-menu')).toBeNull())
+    expect(invoke.mock.calls.filter(([command]) => command === 'read_clipboard_text')).toHaveLength(2)
+    expect(execCommand).not.toHaveBeenCalled()
+    expect(readText).not.toHaveBeenCalled()
     expect(screen.getByTestId('chat-notice')).toHaveTextContent('无法读取剪贴板')
     expect(field.value).toBe('hello')
   })

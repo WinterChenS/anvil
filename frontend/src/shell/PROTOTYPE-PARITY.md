@@ -428,7 +428,10 @@ entry; they must not be reintroduced outside isolated sample fixtures.
   the pointer.
 - The composer textarea is the one deliberate exception: it opens its own
   editing menu (剪切 / 复制 / 粘贴 / 删除 / 全选) on right-click. Every other
-  surface still has no native menu.
+  surface still has no native menu. Under the Tauri host the paste item reads
+  clipboard text through the host's native OS clipboard (`read_clipboard_text`),
+  not `navigator.clipboard.readText()`, so WKWebView does not draw a system
+  "Paste" authorization bubble over the menu.
 - The built-in browser pane is a child webview with its own document and keeps
   its own menu (返回 / 前进 / 重新加载 / 复制页面地址), drawn inside the page so it
   sits above the native view.

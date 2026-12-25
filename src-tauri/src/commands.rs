@@ -3,7 +3,7 @@
 //! Only the main-window capability lists the matching permissions
 //! (`capabilities/main.json` + `permissions/anvil.toml`).
 
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use crate::state::{HostState, PreferencesResponse};
 
@@ -47,6 +47,16 @@ pub async fn read_image_preview(path: String) -> Result<String, String> {
     })
     .await
     .map_err(|error| format!("image preview: the read ended unexpectedly: {error}"))?
+}
+
+/// Read the system clipboard's plain text for the composer's paste action.
+///
+/// The desktop page calls this instead of `navigator.clipboard.readText()`:
+/// WKWebView answers the Web Clipboard read with a system "Paste"
+/// authorization bubble over the custom menu. `None` means no text is present.
+#[tauri::command]
+pub fn read_clipboard_text(app: AppHandle) -> Result<Option<String>, String> {
+    crate::browser::clipboard_read_text(Some(&app))
 }
 
 /// Store a picture the reader pasted into the composer, and return its path.

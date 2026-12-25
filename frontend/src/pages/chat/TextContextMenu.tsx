@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { useI18n } from '../../i18n/LanguageProvider'
+import { readClipboardText } from '../../host/clipboard'
 import { copyText } from './copyText'
 
 /** What the composer recorded when its context menu opened. */
@@ -19,7 +20,7 @@ type ClipboardState =
   | { status: 'pending' }
   | { status: 'empty' }
   | { status: 'text'; text: string }
-  | { status: 'unavailable' }
+  | { status: 'unavailable'; host: boolean }
 
 const MENU_WIDTH = 188
 const MENU_HEIGHT = 232
@@ -128,24 +129,23 @@ export function TextContextMenu({
     }
   }, [menu, fieldRef])
 
-  // Read the clipboard when the menu opens. A failed read is not an empty
-  // clipboard: the paste item stays clickable and retries on activation.
+  // Read the clipboard when the menu opens. Under Tauri that goes through the
+  // host's native OS clipboard, never `navigator.clipboard.readText()`: WKWebView
+  // answers the Web Clipboard read with a system "Paste" authorization bubble.
+  // A failed read is not an empty clipboard: the paste item stays clickable and
+  // retries on activation.
   useEffect(() => {
     if (!menu) return
     let cancelled = false
     setClipboard({ status: 'pending' })
     const read = async () => {
-      try {
-        if (!navigator.clipboard?.readText) {
-          if (!cancelled) setClipboard({ status: 'unavailable' })
-          return
-        }
-        const text = await navigator.clipboard.readText()
-        if (cancelled) return
-        setClipboard(text ? { status: 'text', text } : { status: 'empty' })
-      } catch {
-        if (!cancelled) setClipboard({ status: 'unavailable' })
+      const result = await readClipboardText()
+      if (cancelled) return
+      if (!result.ok) {
+        setClipboard({ status: 'unavailable', host: result.host })
+        return
       }
+      setClipboard(result.text ? { status: 'text', text: result.text } : { status: 'empty' })
     }
     void read()
     return () => {
@@ -243,13 +243,13 @@ export function TextContextMenu({
   const paste = async () => {
     if (pasteDisabled) return
     let text: string | null = clipboard.status === 'text' ? clipboard.text : null
+    let host = clipboard.status === 'unavailable' ? clipboard.host : false
     if (text === null) {
-      try {
-        if (navigator.clipboard?.readText) {
-          text = await navigator.clipboard.readText()
-        }
-      } catch {
-        text = null
+      const result = await readClipboardText()
+      if (result.ok) {
+        text = result.text
+      } else {
+        host = result.host
       }
     }
     if (text !== null) {
@@ -263,8 +263,18 @@ export function TextContextMenu({
       onClose()
       return
     }
-    // Clipboard read failed or is unavailable: try the legacy paste command,
-    // and if that is refused too, say so instead of closing silently.
+    // Under Tauri the read already used the native OS clipboard. Never fall back
+    // to `document.execCommand('paste')` there: it would reopen the system Paste
+    // authorization bubble the host path exists to avoid.
+    if (host) {
+      onNotice?.(t('chat.composer.menu.pasteFailed'))
+      restoreFocus()
+      onClose()
+      return
+    }
+    // Browser-only fallback when the async read failed or is unavailable: try
+    // the legacy paste command, and if that is refused too, say so instead of
+    // closing silently.
     let ok = false
     try {
       ok = typeof document.execCommand === 'function' && document.execCommand('paste')

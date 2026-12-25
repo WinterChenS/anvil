@@ -86,6 +86,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::commands::open_external,
             crate::commands::read_image_preview,
             crate::commands::save_pasted_image,
+            crate::commands::read_clipboard_text,
             crate::catalog::catalog_snapshot,
             crate::catalog::catalog_refresh,
             crate::catalog::catalog_sync,
