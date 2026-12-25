@@ -20,6 +20,7 @@ import {
   type Meeting,
 } from '../../meetings/client'
 import './meetings.css'
+import { meetingDisplayTitle } from './title'
 
 const AUDIO_STATE_KEYS: Record<string, MessageKey> = {
   ready: 'meetings.state.ready',
@@ -216,7 +217,7 @@ export default function MeetingsPage() {
 
   const needle = query.trim().toLowerCase()
   const rows = page.items.filter((meeting) =>
-    needle === '' ? true : (meeting.title || t('meetings.untitled')).toLowerCase().includes(needle),
+    needle === '' ? true : meetingDisplayTitle(meeting.title, t).toLowerCase().includes(needle),
   )
 
   return (
@@ -310,7 +311,7 @@ export default function MeetingsPage() {
                   className="mtg-row-main"
                   onClick={() => navigate(`/meetings/${meeting.id}`)}
                 >
-                  <span className="mtg-row-title">{meeting.title || t('meetings.untitled')}</span>
+                  <span className="mtg-row-title">{meetingDisplayTitle(meeting.title, t)}</span>
                   <span className="mtg-row-meta">
                     {meeting.source === 'imported'
                       ? t('meetings.source.imported')
@@ -340,7 +341,7 @@ export default function MeetingsPage() {
                     className="mtg-icon-btn"
                     onClick={() => setPendingDelete(meeting)}
                     aria-label={t('meetings.delete', {
-                      title: meeting.title || t('meetings.untitled'),
+                      title: meetingDisplayTitle(meeting.title, t),
                     })}
                   >
                     <Icon name="trash" size={14} />
@@ -350,7 +351,7 @@ export default function MeetingsPage() {
                     className="mtg-icon-btn"
                     onClick={() => navigate(`/meetings/${meeting.id}`)}
                     aria-label={t('meetings.open', {
-                      title: meeting.title || t('meetings.untitled'),
+                      title: meetingDisplayTitle(meeting.title, t),
                     })}
                   >
                     <Icon name="chevron" size={14} />
@@ -382,7 +383,7 @@ export default function MeetingsPage() {
           >
             <h2 id="mtg-delete-title" className="mtg-dialog-head">
               {t('meetings.delete', {
-                title: pendingDelete.title || t('meetings.untitled'),
+                title: meetingDisplayTitle(pendingDelete.title, t),
               })}
             </h2>
             <p id="mtg-delete-body" className="mtg-dialog-body">

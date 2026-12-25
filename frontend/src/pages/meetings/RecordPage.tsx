@@ -57,9 +57,6 @@ function clockOf(epochMs: number): string {
   return `${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}`
 }
 
-/** The placeholder a blank name becomes, so the agent knows to choose one. */
-const UNTITLED = '未命名'
-
 /** Which source a recording takes. */
 type Mode = 'dual' | 'mic'
 
@@ -408,11 +405,9 @@ export default function RecordPage() {
       const meeting = await recording.stop()
       if (!meeting) return
       setFinished({ meeting, activeJob: null, transcriptVersions: [] })
-      // A name is optional. Blank is not "no title" but "you name it": the marker
-      // tells the agent to read the meeting and choose one, and the host adopts
-      // whatever it wrote into the notes.
-      const wanted = saveTitle.trim()
-      const title = wanted === '' ? UNTITLED : wanted
+      // A name is optional. A blank field stays blank so the host treats the
+      // meeting as unnamed in every UI language and can adopt the notes title.
+      const title = saveTitle.trim()
       if (title !== meeting.title) {
         try {
           await renameMeeting(meeting.id, title)

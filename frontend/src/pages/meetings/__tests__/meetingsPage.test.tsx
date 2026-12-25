@@ -69,6 +69,8 @@ function installHost(
     fresh?: boolean
     /** What the rolling pass has produced so far. */
     liveLines?: Array<{ atMs: number; text: string }>
+    /** Explicit archive rows, for title/state tests. */
+    items?: typeof recorded[]
   } = {},
 ): Call[] {
   const calls: Call[] = []
@@ -76,8 +78,10 @@ function installHost(
     invoke: async (command: string, args?: Record<string, unknown>) => {
       calls.push({ command, args })
       switch (command) {
-        case 'meeting_list':
-          return { items: [recorded, imported], total: 2 }
+        case 'meeting_list': {
+          const items = options.items ?? [recorded, imported]
+          return { items, total: items.length }
+        }
         case 'meeting_detail':
           return {
             meeting: recorded,
@@ -152,6 +156,8 @@ function renderAt(path: string) {
 
 afterEach(() => {
   cleanup()
+  window.localStorage.clear()
+  document.documentElement.lang = 'zh-CN'
   // The archive remembers its own filter and scroll for the session; every test
   // window starts from a fresh one.
   resetArchiveMemory()
@@ -174,6 +180,24 @@ describe('the archive', () => {
     expect(screen.getByText('转写 v1')).toBeInTheDocument()
     expect(container.querySelectorAll('[data-meeting]')).toHaveLength(2)
     expect(calls.map((call) => call.command)).toContain('meeting_list')
+  })
+
+  it('shows legacy untitled titles localized in English', async () => {
+    window.localStorage.setItem('anvil.language', 'en-US')
+    installHost({
+      items: [
+        { ...recorded, title: '' },
+        { ...imported, title: '未命名' },
+        { ...imported, id: 'mtg-0000000000003-0000', title: 'Untitled meeting' },
+      ],
+    })
+    renderAt('/meetings/history')
+    await waitFor(() => expect(document.documentElement.lang).toBe('en-US'))
+    await waitFor(() => expect(document.querySelectorAll('[data-meeting]')).toHaveLength(3))
+    expect(screen.getAllByText('Untitled meeting')).toHaveLength(3)
+    expect(screen.queryByText('未命名')).toBeNull()
+    expect(screen.getAllByRole('button', { name: 'Delete Untitled meeting' })).toHaveLength(3)
+    expect(screen.getAllByRole('button', { name: 'Open Untitled meeting' })).toHaveLength(3)
   })
 
   it('filters by name as the search is typed', async () => {

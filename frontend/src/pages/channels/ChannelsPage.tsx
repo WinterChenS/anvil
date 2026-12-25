@@ -51,6 +51,15 @@ const FIELD_HINT_KEYS: Record<string, MessageKey> = {
   permission: 'channels.fields.permission.hint',
 }
 
+const CHANNEL_KIND_KEYS: Record<string, MessageKey> = {
+  DINGTALK_BOT: 'channels.type.dingtalkBot',
+}
+
+function channelKindLabel(kind: string, fallback: string, t: (key: MessageKey) => string): string {
+  const key = CHANNEL_KIND_KEYS[kind.trim().toUpperCase()]
+  return key ? t(key) : fallback || kind
+}
+
 function statusKey(status: string): MessageKey {
   return STATUS_KEYS[status as ChannelStatus] ?? 'channels.status.stopped'
 }
@@ -228,7 +237,7 @@ export default function ChannelsPage() {
                       {t(statusKey(channel.status))}
                     </span>
                   </div>
-                  <div className="ch-card-kind">{channel.kindName}</div>
+                  <div className="ch-card-kind">{channelKindLabel(channel.kind, channel.kindName, t)}</div>
                 </div>
               </div>
 
@@ -482,7 +491,7 @@ function ChannelFormDialog({
         <div className="ch-dialog-head">
           <div>
             <h2>{title}</h2>
-            <p className="mono">{type.name}</p>
+            <p className="mono">{channelKindLabel(type.id, type.name, t)}</p>
           </div>
           <button
             type="button"

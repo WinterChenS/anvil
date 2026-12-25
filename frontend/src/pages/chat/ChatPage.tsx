@@ -27,7 +27,7 @@ import { turnUsage, type TurnUsage } from '../../chat/usage'
 import { formatTokenAmount } from '../../format/tokens'
 import type { QueuedTurn } from '../../chat/queue'
 import { useI18n } from '../../i18n/LanguageProvider'
-import type { MessageKey } from '../../i18n/catalogue'
+import type { Language, MessageKey } from '../../i18n/catalogue'
 import Icon from '../../shell/Icon'
 import AgentAvatar from '../../shell/AgentAvatar'
 import { ROUTES_BY_ID } from '../../shell/routes'
@@ -4967,7 +4967,7 @@ function Composer({
 }: {
   sample: boolean
   live: LiveComposer | null
-  language: string
+  language: Language
   pickedAgent: string
   setPickedAgent: (id: string) => void
   /** Which conversation's draft/attachment bucket the composer is editing. */
@@ -5454,7 +5454,7 @@ function Composer({
         // not drop the size a mention already knew about.
         const existing = next[index]
         if (!existing.alias) {
-          const alias = nextAttachmentAlias({ name, kind, path }, next)
+          const alias = nextAttachmentAlias({ name, kind, path }, next, language)
           next[index] = { ...existing, alias }
           tokens.push(alias)
         } else {
@@ -5463,7 +5463,7 @@ function Composer({
         continue
       }
       const base = { id: `picked:${path}`, name, kind, path }
-      const alias = nextAttachmentAlias(base, next)
+      const alias = nextAttachmentAlias(base, next, language)
       next.push({ ...base, alias })
       tokens.push(alias)
     }
@@ -5584,7 +5584,7 @@ function Composer({
       size: hit.bytes ? `${Math.max(1, Math.round(hit.bytes / 1024))} KB` : undefined,
     }
     const existing = attachments.find((item) => item.path === hit.path)
-    const alias = existing?.alias ?? nextAttachmentAlias(base, attachments)
+    const alias = existing?.alias ?? nextAttachmentAlias(base, attachments, language)
     const chip = { ...base, alias }
     setAttachments([...attachments.filter((item) => item.path !== hit.path), chip])
     const match = /@[^\s]*$/.exec(text)

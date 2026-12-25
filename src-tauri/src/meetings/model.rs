@@ -256,6 +256,17 @@ pub fn normalize_language(value: &str) -> &'static str {
 /// Control characters are removed because the title is rendered in one line and
 /// written into the Markdown snapshot handed to a chat.
 #[must_use]
+/// A title nobody chose, in any UI language this product has shipped.
+#[must_use]
+pub fn unnamed_title(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.is_empty()
+        || matches!(
+            trimmed,
+            "未命名" | "未命名会议" | "Untitled" | "Untitled meeting"
+        )
+}
+
 pub fn clean_title(value: &str, fallback: &str) -> String {
     let cleaned: String = value
         .chars()
@@ -310,5 +321,15 @@ mod tests {
     fn titles_lose_control_characters_but_keep_a_fallback() {
         assert_eq!(clean_title("  周会\n纪要  ", "会议"), "周会纪要");
         assert_eq!(clean_title("\u{7}\u{1}", "会议"), "会议");
+    }
+
+    #[test]
+    fn legacy_untitled_placeholders_count_as_unnamed() {
+        for title in ["", "  ", "未命名", "未命名会议", "Untitled", "Untitled meeting"] {
+            assert!(unnamed_title(title), "{title:?} should be unnamed");
+        }
+        for title in ["产品周会", "Untitled draft review", "未命名方案"] {
+            assert!(!unnamed_title(title), "{title:?} is a real name");
+        }
     }
 }

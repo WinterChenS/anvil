@@ -5,6 +5,7 @@
 
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
+import { LanguageProvider } from '../i18n/LanguageProvider'
 import Overlay from './Overlay'
 import './overlay.css'
 
@@ -12,6 +13,8 @@ const host = document.getElementById('root')
 if (!host) throw new Error('overlay: no #root')
 createRoot(host).render(
   <StrictMode>
-    <Overlay />
+    <LanguageProvider>
+      <Overlay />
+    </LanguageProvider>
   </StrictMode>,
 )

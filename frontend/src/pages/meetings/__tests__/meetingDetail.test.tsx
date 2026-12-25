@@ -71,6 +71,8 @@ interface HostOptions {
   exportPath?: string
   /** Refuse a folder reveal, as a file manager that refuses the path would. */
   revealFail?: boolean
+  /** Override the meeting title, e.g. a legacy unnamed placeholder. */
+  meetingTitle?: string
 }
 
 /**
@@ -92,7 +94,11 @@ function installHost(options: HostOptions = {}): Call[] {
       switch (command) {
         case 'meeting_detail':
           return {
-            meeting: { ...meeting, recordingMode: options.mode ?? meeting.recordingMode },
+            meeting: {
+              ...meeting,
+              title: options.meetingTitle ?? meeting.title,
+              recordingMode: options.mode ?? meeting.recordingMode,
+            },
             activeJob: null,
             transcriptVersions: versions.map((version) => ({
               meetingId: MEETING_ID,
@@ -189,6 +195,8 @@ const segmentsShown = (container: HTMLElement) =>
 
 afterEach(() => {
   cleanup()
+  window.localStorage.clear()
+  document.documentElement.lang = 'zh-CN'
   delete (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__
 })
 
@@ -210,6 +218,19 @@ describe('leaving a meeting', () => {
       'href',
       '/meetings/history',
     )
+  })
+})
+
+describe('meeting title', () => {
+  it('shows a legacy untitled placeholder localized in English', async () => {
+    window.localStorage.setItem('anvil.language', 'en-US')
+    installHost({ meetingTitle: '未命名' })
+    renderAt(`/meetings/${MEETING_ID}`)
+    await waitFor(() => expect(document.documentElement.lang).toBe('en-US'))
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'Untitled meeting' }),
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { level: 1, name: '未命名' })).toBeNull()
   })
 })
 

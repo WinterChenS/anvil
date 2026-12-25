@@ -610,6 +610,8 @@ describe('channels page', () => {
     await waitFor(() => expect(document.documentElement.lang).toBe('en-US'))
     expect(screen.getByRole('heading', { level: 1, name: 'Channels' })).toBeInTheDocument()
     await waitFor(() => expect(screen.getByText('Running')).toBeInTheDocument())
+    expect(screen.getAllByText('DingTalk bot')).toHaveLength(2)
+    expect(screen.queryByText('钉钉机器人')).toBeNull()
     await user.click(screen.getByTestId('channel-peers-ch_1'))
     const dialog = await screen.findByTestId('channel-peers-dialog')
     await waitFor(() => expect(within(dialog).getByText('Direct')).toBeInTheDocument())

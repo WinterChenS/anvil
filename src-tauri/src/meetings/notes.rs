@@ -175,7 +175,7 @@ fn send_turn(app: &AppHandle, service: &MeetingService, meeting_id: &str) -> Res
     let _ = super::handoff::install_skill(&crate::skills::skills_root());
 
     // A meeting with no name of its own gets one from the notes.
-    let prompt = if title.trim().is_empty() || title.trim() == "未命名" {
+    let prompt = if super::model::unnamed_title(&title) {
         format!(
             "{}\n\n这场会议还没有名字。请根据内容给它起一个不超过 15 个字的名字，写在纪要第一行的 <title>…</title> 里。",
             handoff.prompt

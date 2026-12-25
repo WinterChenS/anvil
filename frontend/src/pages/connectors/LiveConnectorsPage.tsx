@@ -16,6 +16,7 @@ import {
   type ConnectorType,
 } from './client'
 import { LiveConnectorDialog } from './LiveConnectorDialog'
+import { connectorAccountOf, connectorKindLabel, connectorTypeDescription, connectorTypeLabel, localizeProbeText } from './localize'
 import './connectors.css'
 
 const TYPE_ICONS: Record<string, string> = {
@@ -59,18 +60,6 @@ function statusOf(connector: ConnectorRecord): string {
   return 'declared'
 }
 
-/** The one line under the card title: the account this connector acts as. */
-function accountOf(connector: ConnectorRecord): string {
-  const config = connector.config
-  if (connector.kind === 'MAIL') {
-    return [config.email, config.imapHost].filter(Boolean).join(' · ')
-  }
-  if (connector.kind === 'NOTION') {
-    return config.workspaceName || 'Notion'
-  }
-  return config.operatorId ? `operator · ${config.operatorId}` : '钉钉文档'
-}
-
 /**
  * What the card's last line says, and whether it is bad news.
  *
@@ -83,7 +72,9 @@ function footOf(
   t: (key: MessageKey, values?: Record<string, string | number>) => string,
   language: string,
 ): { text: string; warn: boolean } {
-  if (connector.lastError && state === 'failed') return { text: connector.lastError, warn: true }
+  if (connector.lastError && state === 'failed') {
+    return { text: localizeProbeText(connector.lastError, t, language as 'zh-CN' | 'en-US'), warn: true }
+  }
   if (connector.calls > 0) {
     return {
       text: t('connectors.foot.calls', { count: connector.calls, time: shortTime(connector.lastCallAt, language) }),
@@ -142,13 +133,13 @@ export default function LiveConnectorsPage() {
       const state = statusOf(connector)
       if (status !== 'all' && status !== state) return false
       if (!query) return true
-      return `${connector.name} ${connector.kindName} ${accountOf(connector)} ${connector.tools
+      return `${connector.name} ${connectorKindLabel(connector.kind, connector.kindName, t)} ${connectorAccountOf(connector, t)} ${connector.tools
         .map((tool) => tool.name)
         .join(' ')}`
         .toLowerCase()
         .includes(query)
     })
-  }, [connectors, search, status])
+  }, [connectors, search, status, t])
 
   const latestProbe = useMemo(() => {
     const stamps = connectors
@@ -388,11 +379,11 @@ export default function LiveConnectorsPage() {
                           {t(STATUS_KEYS[state])}
                         </span>
                       </div>
-                      <div className="cx-card-desc">{connector.kindName}</div>
+                      <div className="cx-card-desc">{connectorKindLabel(connector.kind, connector.kindName, t)}</div>
                     </div>
                   </div>
                   <div className="cx-card-body">
-                    <div className="cx-account mono" title={accountOf(connector)}>{accountOf(connector)}</div>
+                    <div className="cx-account mono" title={connectorAccountOf(connector, t)}>{connectorAccountOf(connector, t)}</div>
                     <div className="cx-scopes">
                       {connector.capabilities.map((capability) => (
                         <span key={capability} className="cx-tag">
@@ -444,8 +435,8 @@ export default function LiveConnectorsPage() {
                 <article key={kind.id} className="cx-type-card">
                   <span className="cx-logo"><Icon name={TYPE_ICONS[kind.id] ?? 'plug'} size={16} /></span>
                   <div>
-                    <h3>{kind.name}</h3>
-                    <p>{kind.description}</p>
+                    <h3>{connectorTypeLabel(kind, t)}</h3>
+                    <p>{connectorTypeDescription(kind, t)}</p>
                     <div className="cx-scopes">
                       {kind.tools.map((tool) => (
                         <span key={tool.name} className="cx-tag mono">{tool.name}</span>

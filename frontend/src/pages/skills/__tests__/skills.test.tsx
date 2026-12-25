@@ -221,6 +221,10 @@ describe('skills i18n', () => {
     expect(screen.getByRole('tab', { name: 'Drafts 2' })).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Open 代码审查' }))
     const dialog = screen.getByRole('dialog', { name: 'Create reusable capability' })
+    await user.click(within(dialog).getByRole('button', { name: /Triggers & resources/ }))
+    expect(within(dialog).getByLabelText('Trigger conditions')).toHaveValue(
+      'When the user asks for "代码审查"',
+    )
     await user.click(within(dialog).getByRole('button', { name: /Test & publish/ }))
     expect(within(dialog).getByText('SKILL.md structure is valid')).toBeInTheDocument()
     expect(within(dialog).getByText('Dependencies are authorized')).toBeInTheDocument()

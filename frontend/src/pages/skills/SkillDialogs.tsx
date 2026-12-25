@@ -57,7 +57,7 @@ export default function SkillDialogs({
     setSlug(initial?.id ?? '')
     setVersion(initial?.version ?? '')
     setDescription(initial?.description ?? '')
-    setTrigger(initial ? `用户要求「${initial.name}」时` : '')
+    setTrigger(initial ? t('skills.builder.triggerTemplate', { name: initial.name }) : '')
     setError('')
     setWorkflowOpen({})
     setTestStatus('idle')

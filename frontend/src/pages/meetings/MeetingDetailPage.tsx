@@ -45,6 +45,7 @@ import { useElapsedMs, useRecording } from '../../meetings/RecordingProvider'
 import { parkHandoff } from '../../meetings/handoff'
 import StopMeetingDialog from './StopMeetingDialog'
 import { errorText, formatWhen } from './MeetingsPage'
+import { isUntitledMeetingTitle, meetingDisplayTitle } from './title'
 import './meetings.css'
 
 /** How often the player's own position is read back while it runs. */
@@ -151,7 +152,7 @@ export default function MeetingDetailPage() {
       const listed = await meetingArtifacts(id)
       setArtifacts(Array.isArray(listed) ? listed : [])
       // An unnamed meeting takes its name from the notes, once, when they exist.
-      if (listed.length > 0 && (detail?.meeting.title ?? '').trim() === '未命名') {
+      if (listed.length > 0 && isUntitledMeetingTitle(detail?.meeting.title)) {
         const adopted = await meetingAdoptTitle(id)
         if (adopted) setFailure(null)
       }
@@ -507,7 +508,7 @@ export default function MeetingDetailPage() {
               }}
             />
           ) : (
-            <h1>{meeting.title || t('meetings.untitled')}</h1>
+            <h1>{meetingDisplayTitle(meeting.title, t)}</h1>
           )}
           <div className="mtg-meta-row">
             {meta.map((part, index) => (
@@ -574,7 +575,7 @@ export default function MeetingDetailPage() {
             type="button"
             className="mtg-btn"
             onClick={() => {
-              setDraftTitle(meeting.title)
+              setDraftTitle(isUntitledMeetingTitle(meeting.title) ? '' : meeting.title)
               setRenaming(true)
             }}
           >

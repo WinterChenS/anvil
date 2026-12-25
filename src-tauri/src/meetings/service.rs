@@ -101,13 +101,6 @@ fn removed_span(original: &[char], kept: &[char]) -> (usize, usize) {
     (prefix, original.len() - suffix)
 }
 
-/// A title nobody chose. The page writes this when the user left the name blank,
-/// and the notes are allowed to replace it.
-fn unnamed(title: &str) -> bool {
-    let trimmed = title.trim();
-    trimmed.is_empty() || trimmed == "未命名" || trimmed == "Untitled"
-}
-
 /// Whether the floating recorder stays on screen when the app is in front.
 const OVERLAY_KEY: &str = "overlay.pinned";
 
@@ -909,7 +902,7 @@ impl MeetingService {
             let store = self.open(&mut inner)?;
             store.meeting(meeting_id)?.title
         };
-        if !unnamed(&current) {
+        if !model::unnamed_title(&current) {
             return Ok(None);
         }
         let notes = super::artifacts::list(&self.layout(), meeting_id)?;

@@ -179,6 +179,8 @@ const levelOf = (container: HTMLElement, channel: 'mic' | 'system') => {
 
 afterEach(() => {
   cleanup()
+  window.localStorage.clear()
+  document.documentElement.lang = 'zh-CN'
   vi.useRealTimers()
   delete (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__
 })
@@ -456,6 +458,20 @@ describe('ending a recording', () => {
       host.releaseStop()
       await Promise.resolve()
     })
+  })
+
+  it('saves a blank name as blank instead of a language-specific placeholder', async () => {
+    window.localStorage.setItem('anvil.language', 'en-US')
+    const host = installHost({ recording })
+    renderAt('/meetings')
+    await waitFor(() => expect(document.documentElement.lang).toBe('en-US'))
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Stop recording' }))
+    const dialog = await screen.findByRole('dialog')
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Stop and save' }))
+
+    await waitFor(() => expect(of(host.calls, 'meeting_rename')).toHaveLength(1))
+    expect(of(host.calls, 'meeting_rename')[0].args?.title).toBe('')
   })
 
   it('reports a failed rename without suggesting the audio was lost', async () => {

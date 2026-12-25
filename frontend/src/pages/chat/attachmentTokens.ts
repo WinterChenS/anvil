@@ -1,7 +1,7 @@
 // Attachment placeholders inside the composer draft.
 //
 // A pasted picture or picked file is not just a chip above the field: it gets a
-// short, referencable token in the text itself (`[图片1]`, `[文件1]`), so the
+// short, referencable token in the text itself (`[图片1]` / `[Image1]`), so the
 // reader can write "compare [图片1] with [文件2]". The token is the display
 // name; the host replaces it with the real absolute path when folding the
 // prompt for the agent. Keeping this logic out of the component makes the
@@ -31,9 +31,16 @@ export function isImageAttachment(attachment: Pick<TokenAttachment, 'path' | 'na
   return IMAGE_EXTENSIONS.has(extensionOf(attachment.name))
 }
 
-function prefixFor(attachment: Pick<TokenAttachment, 'path' | 'name' | 'kind'>): string {
-  if (attachment.kind === 'dir') return '文件夹'
-  return isImageAttachment(attachment) ? '图片' : '文件'
+export type AttachmentLanguage = 'zh-CN' | 'en-US'
+
+function prefixFor(
+  attachment: Pick<TokenAttachment, 'path' | 'name' | 'kind'>,
+  language: AttachmentLanguage,
+): string {
+  const english = language === 'en-US'
+  if (attachment.kind === 'dir') return english ? 'Folder' : '文件夹'
+  if (isImageAttachment(attachment)) return english ? 'Image' : '图片'
+  return english ? 'File' : '文件'
 }
 
 /**
@@ -43,8 +50,9 @@ function prefixFor(attachment: Pick<TokenAttachment, 'path' | 'name' | 'kind'>):
 export function nextAttachmentAlias(
   attachment: Pick<TokenAttachment, 'path' | 'name' | 'kind'>,
   existing: Pick<TokenAttachment, 'alias'>[],
+  language: AttachmentLanguage = 'zh-CN',
 ): string {
-  const prefix = prefixFor(attachment)
+  const prefix = prefixFor(attachment, language)
   const used = new Set(existing.map((item) => item.alias).filter(Boolean))
   let index = 1
   while (used.has(`[${prefix}${index}]`)) index += 1

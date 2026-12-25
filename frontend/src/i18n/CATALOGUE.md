@@ -1000,3 +1000,145 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `memory.notice.cleared` | 已清空这个分类。 | Cleared this list. |
 | `memory.notice.promoted` | 已提升为长期记忆，原会话记录已移除。 | Promoted to long-term memory; the session record is gone. |
 | `memory.notice.switched` | 已切换。 | Switched. |
+| `overlay.status.paused` | 已暂停 | Paused |
+| `overlay.status.recording` | 录音中 | Recording |
+| `overlay.resume` | 继续录音 | Resume recording |
+| `overlay.pause` | 暂停录音 | Pause recording |
+| `overlay.resumeShort` | 继续 | Resume |
+| `overlay.pauseShort` | 暂停 | Pause |
+| `overlay.stop` | 结束录音 | Stop recording |
+| `overlay.stopShort` | 结束 | Stop |
+| `overlay.backToMain` | 回到主窗口 | Back to main window |
+| `overlay.stopAndSave` | 结束并保存 | Stop and save |
+| `overlay.openMeeting` | 双击打开会议 | Double-click to open meeting |
+| `overlay.expand` | 放大 | Expand |
+| `overlay.collapse` | 缩小 | Collapse |
+| `overlay.transcriptError` | 转写暂时不可用（{error}） | Transcription is unavailable ({error}) |
+| `overlay.listening` | 正在听，第一段文字稍后出现… | Listening; the first line will appear shortly… |
+| `overlay.preview.line1` | 华东区的迁移原计划周五完成，现在卡在对方防火墙策略上。 | The East region migration was due Friday, but the other side's firewall policy is blocking it. |
+| `overlay.preview.line2` | 那先顺延到下周二，负责人还是李工。 | Let's move it to next Tuesday; Li is still the owner. |
+| `skills.builder.triggerTemplate` | 用户要求「{name}」时 | When the user asks for "{name}" |
+| `connectors.type.mailLive` | 邮件 | Mail |
+| `connectors.type.notionLive` | Notion | Notion |
+| `connectors.type.dingtalkDoc` | 钉钉文档 | DingTalk Docs |
+| `connectors.typeDesc.mail` | 让 Agent 读取、搜索你的邮箱并代你发信（IMAP 收信 + SMTP 发信） | Let an agent read and search your mailbox and send mail for you (IMAP receive + SMTP send) |
+| `connectors.typeDesc.notion` | 让 Agent 搜索、读取、新建你的 Notion 页面（按你的权限访问） | Let an agent search, read and create your Notion pages (within your permissions) |
+| `connectors.typeDesc.dingtalkDoc` | 让 Agent 只读搜索、读取你的钉钉文档 / 知识库（复用已启用的钉钉机器人渠道凭据，以最近直聊或手动指定的钉钉身份操作） | Let an agent search and read your DingTalk docs and knowledge bases read-only (reusing credentials from an enabled DingTalk bot channel, acting as the latest direct chat or manually specified operator) |
+| `connectors.field.mail.email.label` | 邮箱地址 | Email address |
+| `connectors.field.mail.email.hint` | 要连接的邮箱账号；发信时也用它作为发件人 | Mailbox account to connect; also used as the sender address when sending |
+| `connectors.field.mail.displayName.label` | 发件人显示名 | Sender display name |
+| `connectors.field.mail.displayName.hint` | 留空则用邮箱地址 | Leave blank to use the email address |
+| `connectors.field.mail.imapHost.label` | IMAP 服务器 | IMAP server |
+| `connectors.field.mail.imapHost.hint` | 收信服务器，例如 imap.qq.com | Incoming mail server, e.g. imap.qq.com |
+| `connectors.field.mail.imapPort.label` | IMAP 端口 | IMAP port |
+| `connectors.field.mail.imapPort.hint` | SSL 一般是 993；STARTTLS 是 143 | Usually 993 with SSL; 143 with STARTTLS |
+| `connectors.field.mail.imapSsl.label` | IMAP 使用 SSL | Use SSL for IMAP |
+| `connectors.field.mail.imapSsl.hint` | 993 端口选「是」；143 端口选「否」（自动 STARTTLS） | Choose Yes for port 993; No for port 143 (automatic STARTTLS) |
+| `connectors.field.mail.smtpHost.label` | SMTP 服务器 | SMTP server |
+| `connectors.field.mail.smtpHost.hint` | 发信服务器，例如 smtp.qq.com | Outgoing mail server, e.g. smtp.qq.com |
+| `connectors.field.mail.smtpPort.label` | SMTP 端口 | SMTP port |
+| `connectors.field.mail.smtpPort.hint` | SSL 一般 465；STARTTLS 是 587 | Usually 465 with SSL; 587 with STARTTLS |
+| `connectors.field.mail.smtpSsl.label` | SMTP 使用 SSL | Use SSL for SMTP |
+| `connectors.field.mail.smtpSsl.hint` | 465 端口选「是」；587 端口选「否」（自动 STARTTLS） | Choose Yes for port 465; No for port 587 (automatic STARTTLS) |
+| `connectors.field.mail.username.label` | 登录账号 | Login account |
+| `connectors.field.mail.username.hint` | 通常就是邮箱地址（企业邮箱可能不同） | Usually the email address (a corporate account may differ) |
+| `connectors.field.mail.password.label` | 密码 / 授权码 | Password / app password |
+| `connectors.field.mail.password.hint` | QQ / 163 / Gmail 需要「授权码」而不是登录密码；修改时留空表示不改 | QQ / 163 / Gmail need an app password rather than the login password; leave blank when editing to keep the stored value |
+| `connectors.field.mail.allowSend.label` | 允许发信 | Allow sending |
+| `connectors.field.mail.allowSend.hint` | 选「否」后 Agent 只能读、不能发 | When No, the agent can only read and cannot send |
+| `connectors.field.mail.allowedRecipients.label` | 发信白名单（可选） | Sending allowlist (optional) |
+| `connectors.field.mail.allowedRecipients.hint` | 留空 = 不限制收件人；可填邮箱地址，或用 @company.com 允许整个域 | Leave blank for no recipient restriction; enter email addresses, or a domain like @company.com |
+| `connectors.field.notion.token.label` | 集成令牌 / 个人访问令牌 | Integration token / personal access token |
+| `connectors.field.notion.token.hint` | Notion → Settings → Connections 创建集成令牌（需把页面「添加连接」给它），修改时留空表示不改 | Create an integration token in Notion → Settings → Connections and share the page with it; leave blank when editing to keep the stored value |
+| `connectors.field.notion.workspaceName.label` | 工作区名称（备注） | Workspace name (note) |
+| `connectors.field.notion.workspaceName.hint` | 仅用于界面显示 | Shown in the UI only |
+| `connectors.field.notion.defaultPageId.label` | 默认写入页面（可选） | Default parent page (optional) |
+| `connectors.field.notion.defaultPageId.hint` | 新建页面时的默认父页面；可粘贴完整链接 | Default parent when creating pages; a full link can be pasted |
+| `connectors.field.notion.maxBlocksPerPage.label` | 单页最多读取多少块 | Maximum blocks read per page |
+| `connectors.field.notion.maxBlocksPerPage.hint` | 默认 200；超大页面会截断，防止一次读爆上下文 | Default 200; larger pages are truncated to avoid overflowing the context |
+| `connectors.field.notion.allowWrite.label` | 允许写入 | Allow writing |
+| `connectors.field.notion.allowWrite.hint` | 关闭后 Agent 只能读 | When off, the agent can only read |
+| `connectors.field.notion.allowedPageIds.label` | 页面白名单（可选） | Page allowlist (optional) |
+| `connectors.field.notion.allowedPageIds.hint` | 留空 = 不限；填了就只允许读写这些页面 | Leave blank for unrestricted access; when set, only these pages can be read or written |
+| `connectors.field.dingtalk.appKey.label` | AppKey（可选） | AppKey (optional) |
+| `connectors.field.dingtalk.appKey.hint` | 留空 = 复用已启用的钉钉机器人渠道凭据；手动填写时优先使用这里的值 | Leave blank to reuse credentials from an enabled DingTalk bot channel; a value here takes precedence |
+| `connectors.field.dingtalk.appSecret.label` | AppSecret（可选） | AppSecret (optional) |
+| `connectors.field.dingtalk.appSecret.hint` | 留空 = 复用已启用的钉钉机器人渠道凭据；修改时留空表示不改 | Leave blank to reuse credentials from an enabled DingTalk bot channel; leave blank when editing to keep the stored value |
+| `connectors.field.dingtalk.operatorId.label` | 操作人 unionId / staffId（可选） | Operator unionId / staffId (optional) |
+| `connectors.field.dingtalk.operatorId.hint` | 留空 = 自动使用已启用钉钉机器人渠道最近直聊用户（staffId 会自动换算 unionId）；手动填写优先 | Leave blank to use the latest direct-chat user from an enabled DingTalk bot channel (staffId is converted to unionId automatically); a value here takes precedence |
+| `connectors.field.dingtalk.defaultWorkspaceId.label` | 默认知识库（可选） | Default knowledge base (optional) |
+| `connectors.field.dingtalk.defaultWorkspaceId.hint` | 新建文档时的默认落点；可粘贴知识库链接 | Default location for new documents; a knowledge-base link can be pasted |
+| `connectors.field.dingtalk.maxBlocks.label` | 单篇最多读取多少块 | Maximum blocks read per document |
+| `connectors.field.dingtalk.maxBlocks.hint` | 默认 300；超大文档会截断 | Default 300; larger documents are truncated |
+| `connectors.field.dingtalk.allowWrite.label` | 允许写入 | Allow writing |
+| `connectors.field.dingtalk.allowWrite.hint` | 关闭后只能读 | When off, only reading is allowed |
+| `connectors.option.yes` | 是 | Yes |
+| `connectors.option.no` | 否 | No |
+| `connectors.option.allow` | 允许 | Allow |
+| `connectors.option.denyReadOnly` | 禁止（只能读） | Block (read only) |
+| `connectors.tool.mailList` | 列出最近收到的邮件（发件人、主题、时间、uid） | List recent mail (sender, subject, time, uid) |
+| `connectors.tool.mailRead` | 按 uid 读取一封邮件的正文 | Read the body of one message by uid |
+| `connectors.tool.mailSend` | 以你的身份发送一封纯文本邮件 | Send a plain-text message as you |
+| `connectors.tool.notionSearch` | 搜索可访问的页面与数据库 | Search accessible pages and databases |
+| `connectors.tool.notionReadPage` | 读取一个页面的标题与正文块 | Read a page's title and content blocks |
+| `connectors.tool.notionCreatePage` | 在指定父页面下新建一页（可选带正文） | Create a page under a parent page (optional body) |
+| `connectors.tool.dingtalkSearchDocs` | 按关键词搜索可访问的文档（返回 docKey、标题、知识库与链接） | Search accessible documents by keyword (returns docKey, title, knowledge base and link) |
+| `connectors.tool.dingtalkReadDoc` | 按 docKey 或钉钉链接读取文档正文（转成 Markdown） | Read a document as Markdown by docKey or DingTalk link |
+| `connectors.tool.dingtalkListWorkspaces` | 列出可访问的知识库 / 我的空间 | List accessible knowledge bases / My Space |
+| `connectors.tool.dingtalkGetDocByUrl` | 按钉钉文档链接查节点并尝试读取正文，受平台限制时说明原因 | Resolve a DingTalk document link and try to read its body, explaining platform restrictions |
+| `connectors.probe.connected` | 连接正常 | Connection OK |
+| `connectors.probe.noReason` | 服务器没有说明原因 | The server gave no reason |
+| `connectors.probe.noStderr` | 没有错误输出 | No error output |
+| `connectors.probe.invalidJson` | {what} 返回的不是预期 JSON：{detail} | {what} did not return the expected JSON: {detail} |
+| `connectors.probe.mail.imapFolders` | IMAP 登录成功，看到 {count} 个文件夹 | IMAP login succeeded; {count} folders found |
+| `connectors.probe.mail.imapListFailed` | IMAP 没有返回邮箱列表：{detail} | IMAP did not return a mailbox list: {detail} |
+| `connectors.probe.mail.imapError` | IMAP：{detail} | IMAP: {detail} |
+| `connectors.probe.mail.smtpAuthFailed` | SMTP 没有接受认证：{detail} | SMTP did not accept authentication: {detail} |
+| `connectors.probe.mail.smtpError` | SMTP：{detail} | SMTP: {detail} |
+| `connectors.probe.mail.smtpOk` | SMTP 认证成功（只握手，没有发信） | SMTP authentication succeeded (handshake only, no message sent) |
+| `connectors.probe.mail.account` | 账号：{email}（{imap} / {smtp}） | Account: {email} ({imap} / {smtp}) |
+| `connectors.probe.notion.ownerPersonal` | 个人访问令牌（以本人权限工作） | Personal access token (works with your own permissions) |
+| `connectors.probe.notion.ownerIntegration` | 集成令牌（需要把页面添加给这个连接） | Integration token (pages must be shared with this integration) |
+| `connectors.probe.notion.tokenValid` | 令牌有效：{name} · {owner} | Token valid: {name} · {owner} |
+| `connectors.probe.notion.searchCount` | 可访问的页面 / 数据库（前 10 条）中拿到 {count} 项 | Found {count} accessible pages / databases (first 10) |
+| `connectors.probe.notion.noSearchResults` | 一条都搜不到通常是没授权：集成令牌要在页面「…」→「添加连接」里选中 | No results usually means it is not authorized: select the integration in the page's “…” → “Add connection” menu |
+| `connectors.probe.notion.tokenSuffix` | （令牌无效或已撤销） |  (invalid or revoked token) |
+| `connectors.probe.notion.noAccessSuffix` | （页面没有授权给这个连接：在页面右上角「…」→「添加连接」里选中它） |  (the page is not shared with this connection: select it in the page's top-right “…” → “Add connection” menu) |
+| `connectors.probe.dingtalk.tokenValid` | AppKey / AppSecret 有效，已换取 accessToken | AppKey / AppSecret valid; accessToken acquired |
+| `connectors.probe.dingtalk.operatorConverted` | 已把操作人 staffId 换算为 unionId | Converted operator staffId to unionId |
+| `connectors.probe.dingtalk.noWorkspaces` | 以操作人身份访问成功，但这个身份没有加入任何知识库（仍可按关键词搜索文档） | Signed in as the operator, but this identity has not joined any knowledge base (keyword document search still works) |
+| `connectors.probe.dingtalk.workspaces` | 以操作人身份访问知识库成功（看到 {count} 个知识库） | Knowledge bases accessible as the operator ({count} found) |
+| `connectors.probe.dingtalk.docAccessFailed` | 以操作人身份访问文档失败：{detail} | Could not access documents as the operator: {detail} |
+| `connectors.probe.dingtalk.invalidCredentials` | 钉钉应用凭据无效或 accessToken 已过期：{detail} | DingTalk app credentials are invalid or the accessToken expired: {detail} |
+| `connectors.probe.dingtalk.permissionDenied` | 钉钉应用或操作人没有访问权限（请确认应用已开通文档/知识库权限、操作人在应用可见范围内且本人有该文档权限）：{detail} | The DingTalk app or operator lacks permission (check that the app has docs/knowledge-base permissions, the operator is in the app's visible scope and has access to this document): {detail} |
+| `connectors.probe.dingtalk.notFound` | 文档不存在或已被删除（可能进了回收站）：{detail} | The document does not exist or was deleted (it may be in the recycle bin): {detail} |
+| `connectors.probe.dingtalk.rateLimited` | 触发钉钉接口限流，请稍后重试：{detail} | DingTalk rate-limited the request; try again later: {detail} |
+| `connectors.probe.dingtalk.badRequest` | 钉钉拒绝了请求参数（请检查操作人 unionId/staffId、文档 ID 与关键词）：{detail} | DingTalk rejected the request parameters (check operator unionId/staffId, document ID and keyword): {detail} |
+| `connectors.probe.dingtalk.oapiTokenFailed` | 获取钉钉 oapi token 失败（errcode {code}）：{detail} | Could not get a DingTalk oapi token (errcode {code}): {detail} |
+| `connectors.probe.dingtalk.contactQueryFailed` | 钉钉通讯录用户查询失败（errcode {code}）：{detail} | DingTalk contact lookup failed (errcode {code}): {detail} |
+| `connectors.probe.dingtalk.invalidJson` | 钉钉文档接口返回的不是预期 JSON：{detail} | The DingTalk document API did not return the expected JSON: {detail} |
+| `connectors.probe.dingtalk.staffIdHint` | 。若操作人填写的是 staffId，需要应用具备通讯录成员信息读权限（qyapi_get_member）才能换算 unionId，也可以直接填写 unionId | . If the operator is a staffId, the app needs the contact member read permission (qyapi_get_member) to convert it to unionId; you can also enter the unionId directly |
+| `connectors.probe.dingtalk.missingAppCredentials` | 缺少 AppKey / AppSecret（可在连接器留空，复用已启用的钉钉机器人渠道凭据） | Missing AppKey / AppSecret (leave blank in the connector to reuse an enabled DingTalk bot channel's credentials) |
+| `connectors.probe.dingtalk.missingAppCredentialsUnion` | 缺少 AppKey / AppSecret，无法换算操作人 unionId | Missing AppKey / AppSecret; cannot convert the operator to unionId |
+| `connectors.probe.dingtalk.missingOperator` | 缺少操作人：请在连接器里填写 unionId / staffId，或启用钉钉机器人渠道并先与机器人单聊一次（会自动取最近直聊用户） | Missing operator: enter a unionId / staffId in the connector, or enable a DingTalk bot channel and send the bot a direct message first (the latest direct-chat user is used automatically) |
+| `connectors.probe.dingtalk.missingOperatorProbe` | 还没有可用的操作人：请在连接器填写 operatorId，或在已启用的钉钉机器人渠道与机器人单聊一次（会自动取最近直聊用户） | No operator is available yet: enter an operatorId in the connector, or send an enabled DingTalk bot channel a direct message (the latest direct-chat user is used automatically) |
+| `connectors.probe.http.dns` | （域名解析失败，检查服务器地址） |  (could not resolve the host; check the server address) |
+| `connectors.probe.http.connect` | （连不上服务器，检查地址、端口和网络） |  (could not connect; check the address, port and network) |
+| `connectors.probe.http.timeout` | （连接超时） |  (connection timed out) |
+| `connectors.probe.http.tls` | （TLS 握手失败，检查端口是否对应该加密方式） |  (TLS handshake failed; check that the port matches the encryption mode) |
+| `connectors.probe.http.certificate` | （证书校验失败） |  (certificate verification failed) |
+| `connectors.probe.http.credentials` | （账号或密码 / 授权码不正确） |  (incorrect account or password / app password) |
+| `connectors.probe.http.rejected` | （服务器拒绝了这次请求） |  (the server rejected this request) |
+| `connectors.probe.http.writeBodyFailed` | 写临时请求体失败：{detail} | Could not write the temporary request body: {detail} |
+| `connectors.probe.http.runCurlFailed` | 无法运行 curl（{curl}）：{detail} | Could not run curl ({curl}): {detail} |
+| `connectors.probe.http.sendCurlFailed` | 无法把请求交给 curl：{detail} | Could not pass the request to curl: {detail} |
+| `connectors.probe.http.curlNoReturn` | curl 没有返回：{detail} | curl did not return: {detail} |
+| `connectors.probe.what.tokenInfo` | 读取令牌信息 | Reading token info |
+| `connectors.probe.what.searchPages` | 搜索页面 | Searching pages |
+| `connectors.probe.what.dingtalkAccessToken` | 获取钉钉 accessToken | Fetching DingTalk accessToken |
+| `connectors.probe.what.dingtalkOapiToken` | 获取钉钉 oapi token | Fetching DingTalk oapi token |
+| `connectors.probe.what.dingtalkContactQuery` | 钉钉通讯录用户查询 | DingTalk contact lookup |
+| `connectors.probe.what.readPage` | 读取页面 | Reading the page |
+| `connectors.probe.what.readPageBody` | 读取页面正文 | Reading the page body |
+| `connectors.probe.what.createPage` | 新建页面 | Creating the page |
+| `channels.type.dingtalkBot` | 钉钉机器人 | DingTalk bot |

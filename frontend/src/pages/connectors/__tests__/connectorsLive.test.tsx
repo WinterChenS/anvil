@@ -1,11 +1,12 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { AppRoutes } from '../../../App'
 import type { TauriInternals } from '../../../host/tauri'
-import type { ConnectorOverview, ConnectorRecord } from '../client'
+import type { ConnectorOverview, ConnectorProbeOutcome, ConnectorRecord, ConnectorType } from '../client'
 
 const LONG_NAME = '值班群工作邮箱（华东一区主账号，含共享收件箱）'
 const LONG_ERROR = 'SMTP 535 认证失败：应用专用密码已于 2026-11-01 过期，请重新生成'
@@ -52,10 +53,14 @@ const view: ConnectorOverview = {
   updatedAt: '2026-11-15T00:00:00Z',
 }
 
-function installHost(run: () => Promise<unknown> = async () => view) {
+function installHost(
+  run: () => Promise<unknown> = async () => view,
+  probe?: ConnectorProbeOutcome,
+) {
   const internals = {
     invoke: async (command: string) => {
       if (command === 'connectors_overview') return run()
+      if (command === 'connector_probe') return probe ?? { ok: true, message: '连接正常', steps: [] }
       if (command === 'session_list') return { sessions: [], total: 0 }
       if (command === 'session_projects') return []
       return null
@@ -155,5 +160,162 @@ describe('the sample connector page keeps its own layout', () => {
     // The shared rule stays as it was: the sample page still wraps its names.
     const base = css.slice(css.indexOf('.cx-card-name-row {'))
     expect(base.slice(0, base.indexOf('}'))).toContain('flex-wrap: wrap')
+  })
+})
+
+describe('live connector localization', () => {
+  const docsType: ConnectorType = {
+    id: 'DINGTALK_DOC',
+    name: '钉钉文档',
+    description:
+      '让 Agent 只读搜索、读取你的钉钉文档 / 知识库（复用已启用的钉钉机器人渠道凭据，以最近直聊或手动指定的钉钉身份操作）',
+    capabilities: ['read', 'search'],
+    fields: [
+      {
+        key: 'operatorId',
+        label: '操作人 unionId / staffId（可选）',
+        hint: '留空 = 自动使用已启用钉钉机器人渠道最近直聊用户（staffId 会自动换算 unionId）；手动填写优先',
+        placeholder: '',
+        kind: 'text',
+        secret: false,
+        required: false,
+        options: [],
+      },
+      {
+        key: 'allowWrite',
+        label: '允许写入',
+        hint: '关闭后只能读',
+        placeholder: '',
+        kind: 'select',
+        secret: false,
+        required: false,
+        options: [
+          { value: 'true', label: '允许' },
+          { value: 'false', label: '禁止（只能读）' },
+        ],
+      },
+    ],
+    tools: [
+      {
+        name: 'dingtalk_search_docs',
+        description: '按关键词搜索可访问的文档（返回 docKey、标题、知识库与链接）',
+        write: false,
+        calls: 2,
+        failures: 0,
+      },
+    ],
+    count: 1,
+  }
+  const mailType: ConnectorType = {
+    ...docsType,
+    id: 'MAIL',
+    name: '邮件',
+    description: '让 Agent 读取、搜索你的邮箱并代你发信（IMAP 收信 + SMTP 发信）',
+    capabilities: ['read', 'search', 'send', 'attachment'],
+    fields: [],
+    tools: [{ name: 'mail_list', description: '列出最近收到的邮件（发件人、主题、时间、uid）', write: false, calls: 0, failures: 0 }],
+  }
+  const notionType: ConnectorType = {
+    ...docsType,
+    id: 'NOTION',
+    name: 'Notion',
+    description: '让 Agent 搜索、读取、新建你的 Notion 页面（按你的权限访问）',
+    capabilities: ['read', 'search', 'write'],
+    fields: [],
+    tools: [{ name: 'notion_search', description: '搜索可访问的页面与数据库', write: false, calls: 0, failures: 0 }],
+  }
+
+  function overview(types: ConnectorType[], connectors: ConnectorRecord[]): ConnectorOverview {
+    return {
+      types,
+      connectors,
+      stats: {
+        total: connectors.length,
+        connected: 0,
+        unverified: connectors.length,
+        failed: 0,
+        calls: 0,
+        failures: 0,
+        tools: types.length,
+      },
+      activity: [],
+      updatedAt: '2026-11-15T00:00:00Z',
+    }
+  }
+
+  it('translates type names and descriptions on the empty type strip', async () => {
+    window.localStorage.setItem('anvil.language', 'en-US')
+    installHost(async () => overview([mailType, notionType, docsType], []))
+    renderPage()
+    await waitFor(() => expect(document.documentElement.lang).toBe('en-US'))
+    const strip = await screen.findByTestId('connector-types')
+    expect(within(strip).getByRole('heading', { name: 'Mail' })).toBeInTheDocument()
+    expect(within(strip).getByRole('heading', { name: 'Notion' })).toBeInTheDocument()
+    expect(within(strip).getByRole('heading', { name: 'DingTalk Docs' })).toBeInTheDocument()
+    expect(strip).toHaveTextContent('Let an agent read and search your mailbox')
+    expect(strip).toHaveTextContent('Let an agent search and read your DingTalk docs')
+    expect(strip.textContent).not.toMatch(/[\u4e00-\u9fff]/)
+  })
+
+  it('translates cards, detail fields, tools and probe sentences into English', async () => {
+    const user = userEvent.setup()
+    window.localStorage.setItem('anvil.language', 'en-US')
+    const docs = record({
+      id: 'cn-doc',
+      kind: 'DINGTALK_DOC',
+      kindName: '钉钉文档',
+      name: 'Team docs',
+      state: 'declared',
+      probedAt: null,
+      config: {},
+      capabilities: ['read', 'search'],
+      tools: docsType.tools,
+      calls: 0,
+      failures: 0,
+      lastCallAt: null,
+    })
+    const probe: ConnectorProbeOutcome = {
+      ok: true,
+      message: '连接正常',
+      steps: [
+        'AppKey / AppSecret 有效，已换取 accessToken',
+        '以操作人身份访问知识库成功（看到 2 个知识库）',
+      ],
+    }
+    installHost(async () => overview([docsType], [docs]), probe)
+    renderPage()
+    await waitFor(() => expect(document.documentElement.lang).toBe('en-US'))
+    await waitFor(() => expect(screen.getAllByTestId('connector-card')).toHaveLength(1))
+    const card = screen.getAllByTestId('connector-card')[0]
+    expect(card).toHaveTextContent('DingTalk Docs')
+    expect(card).not.toHaveTextContent('钉钉文档')
+    expect(card.textContent).not.toMatch(/[\u4e00-\u9fff]/)
+
+    await user.click(within(card).getByTestId('connector-action-cn-doc'))
+    const dialog = await screen.findByTestId('connector-dialog')
+    expect(dialog).toHaveTextContent('DingTalk Docs')
+    expect(dialog).toHaveTextContent('Search accessible documents by keyword')
+    expect(dialog.textContent).not.toMatch(/[\u4e00-\u9fff]/)
+
+    await user.click(within(dialog).getByTestId('connector-probe'))
+    const result = await screen.findByTestId('connector-probe-result')
+    expect(result).toHaveTextContent('Connection OK')
+    expect(result).toHaveTextContent('AppKey / AppSecret valid; accessToken acquired')
+    expect(result).toHaveTextContent('Knowledge bases accessible as the operator (2 found)')
+    expect(result.textContent).not.toMatch(/[\u4e00-\u9fff]/)
+
+    await user.click(within(dialog).getByTestId('connector-edit'))
+    const form = await screen.findByTestId('connector-dialog')
+    expect(within(form).getByText('Operator unionId / staffId (optional)')).toBeInTheDocument()
+    expect(
+      within(form).getByText(
+        'Leave blank to use the latest direct-chat user from an enabled DingTalk bot channel',
+        { exact: false },
+      ),
+    ).toBeInTheDocument()
+    const select = within(form).getByTestId('connector-field-allowWrite') as HTMLSelectElement
+    expect(within(select).getByRole('option', { name: 'Allow' })).toBeInTheDocument()
+    expect(within(select).getByRole('option', { name: 'Block (read only)' })).toBeInTheDocument()
+    expect(form.textContent).not.toMatch(/[\u4e00-\u9fff]/)
   })
 })

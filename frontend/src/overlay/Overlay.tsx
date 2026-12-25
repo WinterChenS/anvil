@@ -15,6 +15,7 @@
 // are drag handles except the buttons.
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { useI18n } from '../i18n/LanguageProvider'
 import { invokeHost, isTauriHost } from '../host/tauri'
 import {
   errorCode,
@@ -60,6 +61,7 @@ interface Preferences {
 }
 
 export default function Overlay() {
+  const { t } = useI18n()
   const params = new URLSearchParams(window.location.search)
   const preview = params.get('preview') === '1'
 
@@ -68,18 +70,16 @@ export default function Overlay() {
       ? { ...IDLE, recordingId: 'preview', meetingId: 'preview', state: 'recording', activeMs: 252_000, revision: 1 }
       : IDLE,
   )
-  const [live, setLive] = useState<LiveView>(
-    preview
-      ? {
-          lines: [
-            { atMs: 212_000, text: '华东区的迁移原计划周五完成，现在卡在对方防火墙策略上。' },
-            { atMs: 240_000, text: '那先顺延到下周二，负责人还是李工。' },
-          ],
-          coveredMs: 240_000,
-          lagging: false,
-        }
-      : EMPTY_LIVE,
-  )
+  const [live, setLive] = useState<LiveView>(EMPTY_LIVE)
+  const previewLive: LiveView = {
+    lines: [
+      { atMs: 212_000, text: t('overlay.preview.line1') },
+      { atMs: 240_000, text: t('overlay.preview.line2') },
+    ],
+    coveredMs: 240_000,
+    lagging: false,
+  }
+  const liveView = preview ? previewLive : live
   const [collapsed, setCollapsed] = useState(params.get('shape') === 'square')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -256,7 +256,7 @@ export default function Overlay() {
   }
 
   const clock = formatDuration(snapshot.activeMs)
-  const status = error ? error : paused ? '已暂停' : '录音中'
+  const status = error ? error : paused ? t('overlay.status.paused') : t('overlay.status.recording')
 
   const pauseButton = (label: string) => (
     <button
@@ -264,8 +264,8 @@ export default function Overlay() {
       className="ov-btn"
       onClick={() => void toggle()}
       disabled={busy}
-      aria-label={paused ? '继续录音' : '暂停录音'}
-      title={`${paused ? '继续' : '暂停'} · ${label}`}
+      aria-label={paused ? t('overlay.resume') : t('overlay.pause')}
+      title={`${paused ? t('overlay.resumeShort') : t('overlay.pauseShort')} · ${label}`}
     >
       {paused ? (
         <svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true">
@@ -286,8 +286,8 @@ export default function Overlay() {
       className="ov-btn ov-stop"
       onClick={() => void stop()}
       disabled={busy}
-      aria-label="结束录音"
-      title={`结束 · ${label}`}
+      aria-label={t('overlay.stop')}
+      title={`${t('overlay.stopShort')} · ${label}`}
     >
       <svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true">
         <rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor" />
@@ -310,7 +310,7 @@ export default function Overlay() {
         }}
       >
         <button type="button" role="menuitem" onClick={back}>
-          回到主窗口
+          {t('overlay.backToMain')}
         </button>
         <button
           type="button"
@@ -318,7 +318,7 @@ export default function Overlay() {
           onClick={() => void toggle()}
           disabled={busy}
         >
-          {paused ? '继续录音' : '暂停录音'}
+          {paused ? t('overlay.resume') : t('overlay.pause')}
         </button>
         <button
           type="button"
@@ -327,7 +327,7 @@ export default function Overlay() {
           onClick={() => void stop()}
           disabled={busy}
         >
-          结束并保存
+          {t('overlay.stopAndSave')}
         </button>
       </div>
     )
@@ -346,7 +346,7 @@ export default function Overlay() {
           event.preventDefault()
           setMenu({ x: event.clientX, y: event.clientY })
         }}
-        title="双击打开会议"
+        title={t('overlay.openMeeting')}
       >
         <div className="ov-square" data-paused={paused}>
           <button
@@ -354,8 +354,8 @@ export default function Overlay() {
             className="ov-expand"
             onClick={() => reshape(false)}
             onPointerDown={(event) => event.stopPropagation()}
-            aria-label="放大"
-            title="放大"
+            aria-label={t('overlay.expand')}
+            title={t('overlay.expand')}
           >
             <svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true">
               <path
@@ -383,7 +383,7 @@ export default function Overlay() {
     )
   }
 
-  const recent = live.lines.slice(-2)
+  const recent = liveView.lines.slice(-2)
 
   return (
     <div
@@ -397,7 +397,7 @@ export default function Overlay() {
         event.preventDefault()
         setMenu({ x: event.clientX, y: event.clientY })
       }}
-      title="双击打开会议"
+      title={t('overlay.openMeeting')}
     >
       <div className="ov-row">
         <span className={paused ? 'ov-dot ov-dot-paused' : 'ov-dot'} aria-hidden="true" />
@@ -410,8 +410,8 @@ export default function Overlay() {
             type="button"
             className="ov-btn ov-quiet"
             onClick={() => reshape(true)}
-            aria-label="缩小"
-            title="缩小"
+            aria-label={t('overlay.collapse')}
+            title={t('overlay.collapse')}
           >
             <svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true">
               <path
@@ -430,7 +430,9 @@ export default function Overlay() {
       <div className="ov-lines" aria-live="off">
         {recent.length === 0 ? (
           <p className="ov-line ov-line-muted">
-            {live.error ? `转写暂时不可用（${live.error}）` : '正在听，第一段文字稍后出现…'}
+            {liveView.error
+              ? t('overlay.transcriptError', { error: liveView.error })
+              : t('overlay.listening')}
           </p>
         ) : (
           recent.map((line, index) => (

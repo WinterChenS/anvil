@@ -10,6 +10,16 @@ import type {
   ConnectorRecord,
   ConnectorType,
 } from './client'
+import {
+  connectorFieldHint,
+  connectorFieldLabel,
+  connectorKindLabel,
+  connectorOptionLabel,
+  connectorToolDescription,
+  connectorTypeLabel,
+  localizeProbeOutcome,
+  localizeProbeText,
+} from './localize'
 
 type Props = {
   mode: 'form' | 'detail'
@@ -48,7 +58,7 @@ export function LiveConnectorDialog({
   onToggle,
   onDelete,
 }: Props) {
-  const { t } = useI18n()
+  const { t, language } = useI18n()
   const [selected, setSelected] = useState(kind)
   const type = useMemo(
     () => types.find((entry) => entry.id === selected) ?? types[0] ?? null,
@@ -68,6 +78,8 @@ export function LiveConnectorDialog({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [onClose])
 
+  const localizedProbe = probe ? localizeProbeOutcome(probe, t, language) : null
+
   const title =
     mode === 'detail'
       ? connector?.name ?? t('connectors.title')
@@ -86,7 +98,11 @@ export function LiveConnectorDialog({
       const value = (values[field.key] ?? '').trim()
       const stored = connector?.secretsSet.includes(field.key) && field.secret
       if (field.required && !value && !stored) {
-        setError(t('connectors.validation.required', { field: field.label }))
+        setError(
+          t('connectors.validation.required', {
+            field: connectorFieldLabel(type.id, field, t),
+          }),
+        )
         return
       }
       // A blank secret on an edit means "leave what is stored"; the host keeps
@@ -121,7 +137,15 @@ export function LiveConnectorDialog({
         <div className="cx-dialog-head">
           <div>
             <h2>{title}</h2>
-            <p className="mono">{mode === 'detail' ? connector?.kindName : type?.name ?? ''}</p>
+            <p className="mono">
+              {mode === 'detail'
+                ? connector
+                  ? connectorKindLabel(connector.kind, connector.kindName, t)
+                  : ''
+                : type
+                  ? connectorTypeLabel(type, t)
+                  : ''}
+            </p>
           </div>
           <button type="button" className="cx-iconbtn" aria-label={t('connectors.dialog.close')} onClick={onClose}>
             <Icon name="x" size={15} />
@@ -143,7 +167,7 @@ export function LiveConnectorDialog({
                     }}
                   >
                     {types.map((entry) => (
-                      <option key={entry.id} value={entry.id}>{entry.name}</option>
+                      <option key={entry.id} value={entry.id}>{connectorTypeLabel(entry, t)}</option>
                     ))}
                   </select>
                 </label>
@@ -160,6 +184,7 @@ export function LiveConnectorDialog({
               {type?.fields.map((field) => (
                 <FieldInput
                   key={`${type.id}-${field.key}`}
+                  typeId={type.id}
                   field={field}
                   value={values[field.key] ?? ''}
                   stored={Boolean(connector?.secretsSet.includes(field.key))}
@@ -188,7 +213,7 @@ export function LiveConnectorDialog({
             <div className="cx-dialog-body">
               <dl className="cx-dl">
                 <dt>{t('connectors.dialog.type')}</dt>
-                <dd>{connector?.kindName ?? '—'}</dd>
+                <dd>{connector ? connectorKindLabel(connector.kind, connector.kindName, t) : '—'}</dd>
                 <dt>{t('connectors.dialog.state')}</dt>
                 <dd>
                   <span className={`cx-status is-${connector && !connector.enabled ? 'disabled' : connector?.state ?? 'declared'}`}>
@@ -203,7 +228,9 @@ export function LiveConnectorDialog({
                 {connector?.lastError ? (
                   <>
                     <dt>{t('connectors.dialog.lastError')}</dt>
-                    <dd className="cx-warn-text">{connector.lastError}</dd>
+                    <dd className="cx-warn-text">
+                      {localizeProbeText(connector.lastError, t, language)}
+                    </dd>
                   </>
                 ) : null}
               </dl>
@@ -215,7 +242,7 @@ export function LiveConnectorDialog({
                     <div key={tool.name} className="cx-tool-row">
                       <div>
                         <div className="cx-row-title mono">{tool.name}</div>
-                        <div className="cx-row-sub">{tool.description}</div>
+                        <div className="cx-row-sub">{connectorToolDescription(tool, t)}</div>
                       </div>
                       <span className={`cx-badge${tool.write ? ' is-warn' : ''}`}>
                         {tool.write ? t('connectors.policy.write') : t('connectors.policy.read')}
@@ -228,15 +255,15 @@ export function LiveConnectorDialog({
                 <p className="cx-muted">{t('connectors.dialog.noTools')}</p>
               )}
 
-              {probe ? (
+              {localizedProbe ? (
                 <div className="cx-probe" data-testid="connector-probe-result">
-                  <div className={`cx-probe-head${probe.ok ? ' is-ok' : ' is-bad'}`}>
-                    <Icon name={probe.ok ? 'check' : 'alert'} size={13} />
-                    <span>{probe.message}</span>
+                  <div className={`cx-probe-head${localizedProbe.ok ? ' is-ok' : ' is-bad'}`}>
+                    <Icon name={localizedProbe.ok ? 'check' : 'alert'} size={13} />
+                    <span>{localizedProbe.message}</span>
                   </div>
-                  {probe.steps.length > 0 ? (
+                  {localizedProbe.steps.length > 0 ? (
                     <ol className="cx-probe-steps">
-                      {probe.steps.map((step) => <li key={step}>{step}</li>)}
+                      {localizedProbe.steps.map((step) => <li key={step}>{step}</li>)}
                     </ol>
                   ) : null}
                 </div>
@@ -293,18 +320,21 @@ export function LiveConnectorDialog({
 }
 
 function FieldInput({
+  typeId,
   field,
   value,
   stored,
   onChange,
 }: {
+  typeId: string
   field: ConnectorField
   value: string
   stored: boolean
   onChange: (value: string) => void
 }) {
   const { t } = useI18n()
-  const hint = field.hint || undefined
+  const label = connectorFieldLabel(typeId, field, t)
+  const hint = connectorFieldHint(typeId, field, t) || undefined
   const common = {
     value,
     'data-testid': `connector-field-${field.key}`,
@@ -316,14 +346,16 @@ function FieldInput({
   return (
     <label className="cx-field">
       <span>
-        {field.label}
+        {label}
         {field.required ? <i className="cx-required" aria-hidden="true">*</i> : null}
         {field.secret && stored ? <span className="cx-chip-stored">{t('connectors.form.stored')}</span> : null}
       </span>
       {field.kind === 'select' ? (
         <select {...common}>
           {field.options.map((option) => (
-            <option key={option.value} value={option.value}>{option.label}</option>
+            <option key={option.value} value={option.value}>
+              {connectorOptionLabel(field, option, t)}
+            </option>
           ))}
         </select>
       ) : field.kind === 'password' ? (
