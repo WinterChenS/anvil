@@ -744,3 +744,370 @@
   }
 }
 
+
+/* first-load skeleton */
+
+.wb-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-9);
+}
+
+.wb-skel {
+  display: block;
+  flex: none;
+  border-radius: var(--r-sm);
+  background: linear-gradient(
+    90deg,
+    var(--surface-3) 0%,
+    var(--surface-2) 45%,
+    var(--surface-3) 100%
+  );
+  background-size: 200% 100%;
+  animation: wb-shimmer 1.4s var(--ease-standard) infinite;
+}
+
+.wb-skel-title {
+  width: 180px;
+  height: 22px;
+}
+
+.wb-skel-line {
+  width: 100%;
+  height: 10px;
+}
+
+.wb-skel-line.is-medium {
+  width: 74%;
+}
+
+.wb-skel-line.is-short {
+  width: 46%;
+}
+
+.wb-skel-line.is-tiny {
+  width: 56px;
+}
+
+.wb-skel-label {
+  width: 88px;
+  height: 10px;
+}
+
+.wb-skel-value {
+  width: 104px;
+  height: 28px;
+}
+
+.wb-skel-button {
+  width: 88px;
+  height: 32px;
+}
+
+.wb-skel-pill {
+  width: 72px;
+  height: 22px;
+  border-radius: 99px;
+}
+
+.wb-skel-select {
+  width: 104px;
+  height: 28px;
+}
+
+.wb-skeleton-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-8);
+}
+
+.wb-skeleton-head-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.wb-skeleton-actions {
+  display: flex;
+  gap: var(--space-3);
+  flex: none;
+}
+
+.wb-skeleton-stats,
+.wb-skeleton-card {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.wb-skeleton-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.wb-skeleton-stat {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-7) var(--space-8);
+  border-right: 1px solid var(--wb-hairline);
+  min-width: 0;
+}
+
+.wb-skeleton-stat:last-child {
+  border-right: 0;
+}
+
+.wb-skeleton-card-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-5);
+  padding: var(--space-6) var(--space-8);
+  border-bottom: 1px solid var(--wb-hairline);
+}
+
+.wb-skeleton-head-action {
+  margin-left: auto;
+}
+
+.wb-skeleton-card-body {
+  padding: var(--space-8);
+}
+
+.wb-skeleton-summary {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: var(--space-8);
+  margin-bottom: var(--space-8);
+}
+
+.wb-skeleton-summary-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.wb-skeleton-metrics {
+  display: flex;
+  gap: var(--space-8);
+  flex: none;
+}
+
+.wb-skeleton-metric {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--space-2);
+}
+
+.wb-skel-metric-value {
+  width: 42px;
+  height: 16px;
+}
+
+.wb-skeleton-heatmap-scroll {
+  overflow: hidden;
+  padding-bottom: var(--space-3);
+}
+
+.wb-skeleton-heatmap {
+  display: grid;
+  grid-auto-flow: column;
+  grid-template-rows: repeat(7, 10px);
+  grid-auto-columns: 10px;
+  gap: 3px;
+  width: max-content;
+  margin-left: 24px;
+}
+
+.wb-skeleton-cell {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  background: var(--surface-3);
+}
+
+.wb-skeleton-legend {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-5);
+}
+
+.wb-skeleton-legend-cell {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  background: var(--surface-3);
+}
+
+.wb-skeleton-rows {
+  display: flex;
+  flex-direction: column;
+}
+
+.wb-skeleton-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-5);
+  padding: var(--space-5) var(--space-8);
+  border-bottom: 1px solid var(--wb-hairline);
+  min-width: 0;
+}
+
+.wb-skeleton-row:last-child {
+  border-bottom: 0;
+}
+
+.wb-skeleton-row-icon {
+  width: var(--space-12);
+  height: var(--space-12);
+  border-radius: 50%;
+}
+
+.wb-skeleton-row-icon.is-file {
+  border-radius: var(--r-sm);
+}
+
+.wb-skeleton-row-icon.is-agent {
+  border-radius: var(--r-sm);
+}
+
+.wb-skeleton-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.wb-skeleton-row-badge {
+  width: 48px;
+  height: 20px;
+  border-radius: var(--r-xs);
+}
+
+.wb-skeleton-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-7);
+}
+
+.wb-skeleton-timeline-row {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr);
+  gap: var(--space-5);
+}
+
+.wb-skeleton-status {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.wb-skeleton-status-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.wb-skeleton-status-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--surface-3);
+}
+
+.wb-skeleton-status-value {
+  margin-left: auto;
+}
+
+@keyframes wb-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@media (max-width: 1180px) {
+  .wb-skeleton-head {
+    align-items: stretch;
+  }
+}
+
+@media (max-width: 900px) {
+  .wb-skeleton-stat-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .wb-skeleton-stat:nth-child(2) {
+    border-right: 0;
+  }
+
+  .wb-skeleton-stat:nth-child(-n + 2) {
+    border-bottom: 1px solid var(--wb-hairline);
+  }
+
+  .wb-skeleton-summary {
+    flex-direction: column;
+    gap: var(--space-5);
+  }
+
+  .wb-skeleton-metrics {
+    width: 100%;
+    justify-content: space-between;
+  }
+}
+
+@media (max-width: 620px) {
+  .wb-skeleton-head {
+    flex-direction: column;
+    gap: var(--space-5);
+  }
+
+  .wb-skeleton-actions {
+    width: 100%;
+  }
+
+  .wb-skeleton-actions .wb-skel-button {
+    flex: 1;
+    width: auto;
+  }
+
+  .wb-skeleton-stat-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .wb-skeleton-stat {
+    border-right: 0;
+    border-bottom: 1px solid var(--wb-hairline);
+  }
+
+  .wb-skeleton-stat:last-child {
+    border-bottom: 0;
+  }
+
+  .wb-skeleton-card-body,
+  .wb-skeleton-row {
+    padding-left: var(--space-5);
+    padding-right: var(--space-5);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wb-skel {
+    animation: none;
+  }
+}

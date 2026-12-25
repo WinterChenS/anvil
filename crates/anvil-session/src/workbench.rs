@@ -211,6 +211,20 @@ struct SessionRow {
     turns: u64,
 }
 
+/// Event kinds the workbench aggregates. The query uses a half-open UTC stamp
+/// range so SQLite can walk `events_kind_at` (kind, at) instead of evaluating
+/// `substr(at, 1, 10)` over every event in the ledger.
+const WORKBENCH_EVENTS_SQL: &str = "SELECT e.session_id, e.run_id, e.seq, e.kind, e.at, e.payload
+     FROM events e
+     WHERE e.kind IN ('usage', 'tool_call', 'tool_result',
+                      'approval_request', 'approval_resolved')
+       AND e.at >= ?1 AND e.at < ?2
+     ORDER BY e.seq";
+
+/// Completed-run scan over `runs_started`; same half-open UTC range as events.
+const WORKBENCH_RUNS_SQL: &str = "SELECT started_at, ended_at, status FROM runs
+     WHERE started_at >= ?1 AND started_at < ?2";
+
 /// Build the whole overview from committed ledger rows.
 pub fn report(connection: &Connection, input: &WorkbenchInput) -> Result<WorkbenchOverview> {
     let today = input.today.clone();
@@ -291,21 +305,18 @@ pub fn report(connection: &Connection, input: &WorkbenchInput) -> Result<Workben
     // local date is decided per row with `local_date`.
     let lower_utc = shift_date(&grid_start, -2).unwrap_or_else(|| grid_start.clone());
     let upper_utc = shift_date(&today, 2).unwrap_or_else(|| today.clone());
+    // The old predicate compared `substr(at, 1, 10)` inclusively between the
+    // two dates. On ISO stamps that is exactly `at >= lower AND at < next_day`:
+    // every timestamp on `upper_utc` sorts before the following midnight.
+    let upper_exclusive = shift_date(&upper_utc, 1).unwrap_or_else(|| upper_utc.clone());
     let mut days: BTreeMap<String, DayBucket> = BTreeMap::new();
     let mut approvals: HashMap<String, (u64, u64)> = HashMap::new();
     // A thread-level usage snapshot is a running total, not a new measurement.
     let mut snapshots: HashMap<String, (i64, u64, u64, String)> = HashMap::new();
     let mut tokens_reported = false;
     {
-        let mut statement = connection.prepare(
-            "SELECT e.session_id, e.run_id, e.seq, e.kind, e.at, e.payload
-             FROM events e
-             WHERE e.kind IN ('usage', 'tool_call', 'tool_result',
-                              'approval_request', 'approval_resolved')
-               AND substr(e.at, 1, 10) BETWEEN ?1 AND ?2
-             ORDER BY e.seq",
-        )?;
-        let rows = statement.query_map(params![lower_utc, upper_utc], |row| {
+        let mut statement = connection.prepare(WORKBENCH_EVENTS_SQL)?;
+        let rows = statement.query_map(params![lower_utc, upper_exclusive], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -391,11 +402,8 @@ pub fn report(connection: &Connection, input: &WorkbenchInput) -> Result<Workben
 
     // ---- completed runs --------------------------------------------------
     {
-        let mut statement = connection.prepare(
-            "SELECT started_at, ended_at, status FROM runs
-             WHERE substr(started_at, 1, 10) BETWEEN ?1 AND ?2",
-        )?;
-        let rows = statement.query_map(params![lower_utc, upper_utc], |row| {
+        let mut statement = connection.prepare(WORKBENCH_RUNS_SQL)?;
+        let rows = statement.query_map(params![lower_utc, upper_exclusive], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, Option<String>>(1)?,
@@ -801,6 +809,64 @@ mod tests {
         assert_eq!(view.activity.cells.first().unwrap().date, "2026-08-30");
         assert_eq!(view.activity.cells.last().unwrap().date, "2026-11-21");
         assert!(view.activity.cells.iter().all(|cell| !cell.future));
+    }
+
+    fn plan(connection: &Connection, sql: &str) -> Vec<String> {
+        let mut statement = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("prepare plan");
+        let rows = statement
+            .query_map(params!["2026-08-28", "2026-11-24"], |row| {
+                row.get::<_, String>(3)
+            })
+            .expect("plan rows");
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .expect("collect plan")
+    }
+
+    #[test]
+    fn workbench_queries_use_indexes_instead_of_scanning_events_and_runs() {
+        let store = Store::open_in_memory().unwrap();
+        for (sql, index) in [
+            (WORKBENCH_EVENTS_SQL, "events_kind_at"),
+            (WORKBENCH_RUNS_SQL, "runs_started"),
+        ] {
+            let details = plan(store.raw(), sql);
+            assert!(
+                details.iter().any(|detail| detail.contains(index)),
+                "{sql} should use {index}: {details:?}"
+            );
+            assert!(
+                !details.iter().any(|detail| detail.starts_with("SCAN ")
+                    || detail.contains("SCAN e ")
+                    || detail.contains("SCAN runs ")),
+                "{sql} must not full-scan: {details:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_utc_window_keeps_the_inclusive_upper_date_and_excludes_the_next_day() {
+        let store = Store::open_in_memory().unwrap();
+        let connection = store.raw();
+        seed(connection, "s1", "2026-08-28T00:00:00Z", "idle");
+        let lower = "2026-08-28";
+        let upper = "2026-11-23";
+        let upper_exclusive = shift_date(upper, 1).unwrap();
+        for (seq, at) in [
+            (1, "2026-08-28T00:00:00Z"),
+            (2, "2026-11-23T23:59:59Z"),
+            (3, "2026-11-24T00:00:00Z"),
+        ] {
+            event(connection, "s1", "r1", seq, "tool_call", at, "{}");
+        }
+        let mut statement = connection.prepare(WORKBENCH_EVENTS_SQL).unwrap();
+        let rows = statement
+            .query_map(params![lower, upper_exclusive], |row| row.get::<_, i64>(2))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![1, 2]);
     }
 
     #[test]

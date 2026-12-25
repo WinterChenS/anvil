@@ -234,11 +234,14 @@ impl Store {
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS sessions_project ON sessions (project_path, updated_at DESC);
              -- Observability reads filter events by kind and time, aggregate one
-             -- run's events by kind, and list recent runs by start time. These
-             -- indexes are created on every open so older ledgers get them too
-             -- without a destructive migration.
+             -- run's events by kind, and list recent runs by start time. The
+             -- workbench's recent-artifact read asks for one session's latest
+             -- tool calls, which uses the session/kind/seq index. These indexes
+             -- are created on every open so older ledgers get them too without a
+             -- destructive migration.
              CREATE INDEX IF NOT EXISTS events_kind_at ON events (kind, at);
              CREATE INDEX IF NOT EXISTS events_run_kind ON events (run_id, kind);
+             CREATE INDEX IF NOT EXISTS events_session_kind ON events (session_id, kind, seq);
              CREATE INDEX IF NOT EXISTS runs_started ON runs (started_at DESC);",
         )?;
         Ok(Self { connection })
@@ -1913,7 +1916,7 @@ mod index_tests {
             .prepare(
                 "SELECT name FROM sqlite_master
                  WHERE type = 'index'
-                   AND name IN ('events_kind_at', 'events_run_kind', 'runs_started')
+                   AND name IN ('events_kind_at', 'events_run_kind', 'events_session_kind', 'runs_started')
                  ORDER BY name",
             )
             .expect("prepare index query");
@@ -1937,7 +1940,12 @@ mod index_tests {
             let store = Store::open(&db).expect("store");
             assert_eq!(
                 audit_indexes(&store),
-                vec!["events_kind_at", "events_run_kind", "runs_started"]
+                vec![
+                    "events_kind_at",
+                    "events_run_kind",
+                    "events_session_kind",
+                    "runs_started"
+                ]
             );
             // Simulate a ledger written by the previous build: it had none of
             // the observability indexes.
@@ -1946,6 +1954,7 @@ mod index_tests {
                 .execute_batch(
                     "DROP INDEX events_kind_at;
                      DROP INDEX events_run_kind;
+                     DROP INDEX events_session_kind;
                      DROP INDEX runs_started;",
                 )
                 .expect("drop indexes");
@@ -1954,7 +1963,12 @@ mod index_tests {
         let reopened = Store::open(&db).expect("reopen store");
         assert_eq!(
             audit_indexes(&reopened),
-            vec!["events_kind_at", "events_run_kind", "runs_started"]
+            vec![
+                "events_kind_at",
+                "events_run_kind",
+                "events_session_kind",
+                "runs_started"
+            ]
         );
         drop(reopened);
         let _ = std::fs::remove_dir_all(&root);

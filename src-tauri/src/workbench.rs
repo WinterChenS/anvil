@@ -16,7 +16,7 @@ use anvil_session::workbench::{
 };
 use anvil_session::{EventKind, RunEvent};
 use rusqlite::{Connection, params};
-use tauri::State;
+use tauri::{AppHandle, Manager};
 
 use crate::session::SessionState;
 
@@ -27,82 +27,91 @@ use crate::session::SessionState;
 /// offset to put a UTC evening run on the right day.
 #[tauri::command]
 pub async fn workbench_overview(
-    state: State<'_, SessionState>,
+    app: AppHandle,
     weeks: Option<u32>,
     utc_offset_minutes: Option<i64>,
 ) -> Result<WorkbenchOverview, String> {
     let offset = utc_offset_minutes.unwrap_or(0).clamp(-840, 840);
     let today = anvil_session::clock::local_today(offset);
     let weeks = weeks.unwrap_or(53).clamp(1, 53);
-    // Opening a missing path would create an empty catalog and make the page
-    // claim it had read one. Only an existing database counts as a source.
-    let catalog = state
-        .catalog_database()
-        .exists()
-        .then(|| anvil_catalog::Store::open(state.catalog_database()).ok())
-        .flatten();
+    // The ledger scan, artifact filesystem checks and catalog reads are all
+    // blocking work. Run them off the async runtime so the window and other IPC
+    // commands stay responsive while the home page loads; the reader lock is
+    // taken inside the blocking closure and never held across an await.
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<SessionState>();
+        // Opening a missing path would create an empty catalog and make the page
+        // claim it had read one. Only an existing database counts as a source.
+        let catalog = state
+            .catalog_database()
+            .exists()
+            .then(|| anvil_catalog::Store::open(state.catalog_database()).ok())
+            .flatten();
 
-    state.with_reader(|store| {
-        let connection = store.raw();
-        let (agents, mut status, catalog_ok) = catalog
-            .as_ref()
-            .map(|catalog| read_catalog(catalog, connection))
-            .unwrap_or_else(|| (Vec::new(), WorkbenchStatus::default(), false));
-        let (artifacts, filesystem_ok) = recent_artifacts(connection);
-        // Schedules are rows in this same ledger, so the home page can show the
-        // next fire instead of "no scheduler in this build".
-        let schedule_view = anvil_session::schedule::view(connection, offset)
-            .map_err(|error| error.to_wire().to_string())?;
-        let schedules: Vec<WorkbenchSchedule> = schedule_view
-            .schedules
-            .iter()
-            .map(|row| WorkbenchSchedule {
-                id: row.id.clone(),
-                name: row.name.clone(),
-                agent: row.agent_name.clone(),
-                next_run_at: row.next_run_at.clone(),
-                last_run_at: row.last_run_at.clone(),
-                last_status: row.last_status.clone(),
-                enabled: row.enabled,
-            })
-            .collect();
-        // Connectors are rows in the catalog, so their count is real even when
-        // the page has never been opened.
-        if let Some(catalog) = catalog.as_ref() {
-            if let Ok(rows) = catalog.connectors() {
-                status.connector_total = rows.len() as u64;
-                status.connector_connected = rows
-                    .iter()
-                    .filter(|row| row.enabled && row.state == "connected")
-                    .count() as u64;
+        state.with_reader(|store| {
+            let connection = store.raw();
+            let (agents, mut status, catalog_ok) = catalog
+                .as_ref()
+                .map(|catalog| read_catalog(catalog, connection))
+                .unwrap_or_else(|| (Vec::new(), WorkbenchStatus::default(), false));
+            let (artifacts, filesystem_ok) = recent_artifacts(connection);
+            // Schedules are rows in this same ledger, so the home page can show
+            // the next fire instead of "no scheduler in this build".
+            let schedule_view = anvil_session::schedule::view(connection, offset)
+                .map_err(|error| error.to_wire().to_string())?;
+            let schedules: Vec<WorkbenchSchedule> = schedule_view
+                .schedules
+                .iter()
+                .map(|row| WorkbenchSchedule {
+                    id: row.id.clone(),
+                    name: row.name.clone(),
+                    agent: row.agent_name.clone(),
+                    next_run_at: row.next_run_at.clone(),
+                    last_run_at: row.last_run_at.clone(),
+                    last_status: row.last_status.clone(),
+                    enabled: row.enabled,
+                })
+                .collect();
+            // Connectors are rows in the catalog, so their count is real even
+            // when the page has never been opened.
+            if let Some(catalog) = catalog.as_ref() {
+                if let Ok(rows) = catalog.connectors() {
+                    status.connector_total = rows.len() as u64;
+                    status.connector_connected = rows
+                        .iter()
+                        .filter(|row| row.enabled && row.state == "connected")
+                        .count() as u64;
+                }
             }
-        }
-        status.schedules_enabled = schedule_view.stats.enabled;
-        status.schedules_today = schedule_view.stats.today_runs;
-        status.connectors_available = catalog_ok;
-        let input = WorkbenchInput {
-            today,
-            utc_offset_minutes: offset,
-            weeks,
-            agents,
-            artifacts,
-            schedules,
-            status,
-            sources: WorkbenchSources {
-                ledger: true,
-                catalog: catalog_ok,
-                filesystem: filesystem_ok,
-                schedules: true,
-                // Connectors are the catalog's MCP rows; without a catalog there
-                // is nothing to count.
-                connectors: catalog_ok,
-                // No quota service exists in this build.
-                quota: false,
-            },
-        };
-        anvil_session::workbench::report(connection, &input)
-            .map_err(|error| error.to_wire().to_string())
+            status.schedules_enabled = schedule_view.stats.enabled;
+            status.schedules_today = schedule_view.stats.today_runs;
+            status.connectors_available = catalog_ok;
+            let input = WorkbenchInput {
+                today,
+                utc_offset_minutes: offset,
+                weeks,
+                agents,
+                artifacts,
+                schedules,
+                status,
+                sources: WorkbenchSources {
+                    ledger: true,
+                    catalog: catalog_ok,
+                    filesystem: filesystem_ok,
+                    schedules: true,
+                    // Connectors are the catalog's MCP rows; without a catalog
+                    // there is nothing to count.
+                    connectors: catalog_ok,
+                    // No quota service exists in this build.
+                    quota: false,
+                },
+            };
+            anvil_session::workbench::report(connection, &input)
+                .map_err(|error| error.to_wire().to_string())
+        })
     })
+    .await
+    .map_err(|error| format!("workbench: the overview task ended unexpectedly: {error}"))?
 }
 
 /// Agents and the machine's runtime/MCP state.
@@ -120,6 +129,26 @@ fn read_catalog(
             return (Vec::new(), WorkbenchStatus::default(), false);
         }
     };
+    // One grouped pass replaces one `SELECT COUNT(*) ... WHERE agent_id = ?`
+    // per catalog entry. A missing slug (including the legacy empty slug) is 0,
+    // exactly as before.
+    let session_counts: BTreeMap<String, u64> = match connection
+        .prepare("SELECT agent_id, COUNT(*) FROM sessions GROUP BY agent_id")
+        .and_then(|mut statement| {
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?.max(0) as u64,
+                ))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+        }) {
+        Ok(rows) => rows.into_iter().collect(),
+        Err(error) => {
+            eprintln!("anvil: workbench: agent session counts: {error}");
+            BTreeMap::new()
+        }
+    };
     let mut rows: Vec<WorkbenchAgent> = agents
         .iter()
         .map(|agent| WorkbenchAgent {
@@ -134,14 +163,7 @@ fn read_catalog(
             model: agent.model_id.clone(),
             runtime_id: agent.runtime_id.clone(),
             skills: agent.skills.len() as u64,
-            runs: connection
-                .query_row(
-                    "SELECT COUNT(*) FROM sessions WHERE agent_id = ?1",
-                    params![agent.id],
-                    |row| row.get::<_, i64>(0),
-                )
-                .unwrap_or(0)
-                .max(0) as u64,
+            runs: session_counts.get(&agent.id).copied().unwrap_or(0),
             enabled: agent.enabled,
             is_default: agent.is_default,
         })
@@ -186,6 +208,12 @@ fn read_catalog(
     (rows, status, true)
 }
 
+/// Latest tool calls for one session, served by `events_session_kind`
+/// (session_id, kind, seq) instead of scanning that session's event history.
+const RECENT_ARTIFACT_EVENTS_SQL: &str = "SELECT run_id, seq, at, payload FROM events
+     WHERE session_id = ?1 AND kind = 'tool_call'
+     ORDER BY seq DESC LIMIT 200";
+
 /// Files recent sessions wrote, using the right rail's exact rules.
 ///
 /// Only `tool_call` events of the last few sessions are examined, every path is
@@ -217,41 +245,38 @@ fn recent_artifacts(connection: &Connection) -> (Vec<WorkbenchArtifact>, bool) {
     };
 
     for (session_id, title, project_path) in sessions {
-        let events: Vec<RunEvent> = match connection
-            .prepare(
-                "SELECT run_id, seq, at, payload FROM events
-                 WHERE session_id = ?1 AND kind = 'tool_call'
-                 ORDER BY seq DESC LIMIT 200",
-            )
-            .and_then(|mut statement| {
-                let rows = statement.query_map(params![session_id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                })?;
-                let collected: rusqlite::Result<Vec<(String, i64, String, String)>> =
-                    rows.collect();
-                collected
-            }) {
-            Ok(rows) => rows
-                .into_iter()
-                .map(|(run_id, seq, at, payload)| RunEvent {
-                    session_id: session_id.clone(),
-                    run_id,
-                    seq,
-                    kind: EventKind::ToolCall,
-                    at,
-                    payload: serde_json::from_str(&payload).unwrap_or_default(),
-                })
-                .collect(),
-            Err(error) => {
-                eprintln!("anvil: workbench: tool calls: {error}");
-                continue;
-            }
-        };
+        let events: Vec<RunEvent> =
+            match connection
+                .prepare(RECENT_ARTIFACT_EVENTS_SQL)
+                .and_then(|mut statement| {
+                    let rows = statement.query_map(params![session_id], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                        ))
+                    })?;
+                    let collected: rusqlite::Result<Vec<(String, i64, String, String)>> =
+                        rows.collect();
+                    collected
+                }) {
+                Ok(rows) => rows
+                    .into_iter()
+                    .map(|(run_id, seq, at, payload)| RunEvent {
+                        session_id: session_id.clone(),
+                        run_id,
+                        seq,
+                        kind: EventKind::ToolCall,
+                        at,
+                        payload: serde_json::from_str(&payload).unwrap_or_default(),
+                    })
+                    .collect(),
+                Err(error) => {
+                    eprintln!("anvil: workbench: tool calls: {error}");
+                    continue;
+                }
+            };
         for artifact in anvil_session::rail::artifact_files(&project_path, &events) {
             let path = Path::new(&artifact.path);
             let at = file_stamp(path);
@@ -298,4 +323,34 @@ fn file_stamp(path: &Path) -> String {
             anvil_session::clock::rfc3339(i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::params;
+
+    #[test]
+    fn recent_artifact_query_uses_the_session_kind_index() {
+        let store = anvil_session::Store::open_in_memory().expect("store");
+        let mut statement = store
+            .raw()
+            .prepare(&format!("EXPLAIN QUERY PLAN {RECENT_ARTIFACT_EVENTS_SQL}"))
+            .expect("prepare plan");
+        let details = statement
+            .query_map(params!["s1"], |row| row.get::<_, String>(3))
+            .expect("plan rows")
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("collect plan");
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail.contains("events_session_kind")),
+            "query should use the session/kind/seq index: {details:?}"
+        );
+        assert!(
+            !details.iter().any(|detail| detail.starts_with("SCAN ")),
+            "query must not full-scan events: {details:?}"
+        );
+    }
 }

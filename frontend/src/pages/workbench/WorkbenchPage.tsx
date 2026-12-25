@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FocusEvent, type MouseEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type FocusEvent, type MouseEvent, type ReactNode } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { WORKBENCH_ROUTE } from '../../shell/routes'
 import { useI18n } from '../../i18n/LanguageProvider'
@@ -841,6 +841,184 @@ function StatusCard({ view }: { view: WorkbenchView | null }) {
   )
 }
 
+function SkeletonCardHead({
+  action = 'button',
+  subtitle = true,
+}: {
+  action?: 'button' | 'select' | 'none'
+  subtitle?: boolean
+}) {
+  return (
+    <div className="wb-skeleton-card-head">
+      <span className="wb-skel wb-skel-title" />
+      {subtitle ? <span className="wb-skel wb-skel-label" /> : null}
+      {action === 'button' ? <span className="wb-skel wb-skel-pill wb-skeleton-head-action" /> : null}
+      {action === 'select' ? <span className="wb-skel wb-skel-select" /> : null}
+    </div>
+  )
+}
+
+function SkeletonRows({ rows, variant = 'row' }: { rows: number; variant?: 'row' | 'file' | 'agent' }) {
+  return (
+    <div className="wb-skeleton-rows">
+      {Array.from({ length: rows }, (_, index) => (
+        <div className="wb-skeleton-row" key={index}>
+          <span className={`wb-skel wb-skeleton-row-icon is-${variant}`} />
+          <div className="wb-skeleton-row-main">
+            <span className="wb-skel wb-skel-line" />
+            <span className="wb-skel wb-skel-line is-short" />
+          </div>
+          <span className="wb-skel wb-skeleton-row-badge" />
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function SkeletonCard({
+  kind,
+  children,
+}: {
+  kind: 'chats' | 'artifacts' | 'agents' | 'schedules' | 'status'
+  children: ReactNode
+}) {
+  return (
+    <section className="wb-skeleton-card" data-skeleton-card={kind} aria-hidden="true">
+      {children}
+    </section>
+  )
+}
+
+/** First-load placeholder with the same blocks and rhythm as the real page. */
+function WorkbenchSkeleton() {
+  const { t } = useI18n()
+  const loadingLabel = t('workbench.loading')
+  return (
+    <div
+      className="wb-skeleton"
+      data-testid="workbench-skeleton"
+      role="status"
+      aria-busy="true"
+      aria-label={loadingLabel}
+    >
+      <span className="sr-only" data-testid="workbench-loading">
+        {loadingLabel}
+      </span>
+      <div className="wb-skeleton-head" aria-hidden="true">
+        <div className="wb-skeleton-head-copy">
+          <span className="wb-skel wb-skel-title" />
+          <span className="wb-skel wb-skel-line" />
+          <span className="wb-skel wb-skel-line is-short" />
+        </div>
+        <div className="wb-skeleton-actions">
+          <span className="wb-skel wb-skel-button" />
+          <span className="wb-skel wb-skel-button" />
+        </div>
+      </div>
+
+      <section className="wb-skeleton-stats" aria-hidden="true">
+        <div className="wb-skeleton-stat-grid">
+          {(Object.keys(STAT_LABELS) as StatKey[]).map((key) => (
+            <div className="wb-skeleton-stat" key={key}>
+              <span className="wb-skel wb-skel-label" />
+              <span className="wb-skel wb-skel-value" />
+              <span className="wb-skel wb-skel-line is-short" />
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <section className="wb-skeleton-card wb-skeleton-activity" aria-hidden="true">
+        <SkeletonCardHead action="select" />
+        <div className="wb-skeleton-card-body">
+          <div className="wb-skeleton-summary">
+            <div className="wb-skeleton-summary-copy">
+              <span className="wb-skel wb-skel-line is-medium" />
+              <span className="wb-skel wb-skel-line is-short" />
+            </div>
+            <div className="wb-skeleton-metrics">
+              {[0, 1, 2].map((index) => (
+                <div className="wb-skeleton-metric" key={index}>
+                  <span className="wb-skel wb-skel-metric-value" />
+                  <span className="wb-skel wb-skel-label" />
+                </div>
+              ))}
+            </div>
+          </div>
+          <div className="wb-skeleton-heatmap-scroll">
+            <div className="wb-skeleton-heatmap">
+              {Array.from({ length: 53 * 7 }, (_, index) => (
+                <span className="wb-skeleton-cell" key={index} />
+              ))}
+            </div>
+          </div>
+          <div className="wb-skeleton-legend">
+            <span className="wb-skel wb-skel-line is-tiny" />
+            {[0, 1, 2, 3, 4].map((level) => (
+              <span className="wb-skeleton-legend-cell" key={level} />
+            ))}
+            <span className="wb-skel wb-skel-line is-tiny" />
+          </div>
+        </div>
+      </section>
+
+      <div className="wb-split" aria-hidden="true">
+        <div className="wb-stack">
+          <SkeletonCard kind="chats">
+            <SkeletonCardHead />
+            <SkeletonRows rows={5} />
+          </SkeletonCard>
+          <SkeletonCard kind="artifacts">
+            <SkeletonCardHead />
+            <SkeletonRows rows={3} variant="file" />
+          </SkeletonCard>
+        </div>
+        <div className="wb-stack">
+          <SkeletonCard kind="agents">
+            <SkeletonCardHead action="button" subtitle={false} />
+            <SkeletonRows rows={3} variant="agent" />
+          </SkeletonCard>
+          <SkeletonCard kind="schedules">
+            <SkeletonCardHead action="button" subtitle={false} />
+            <div className="wb-skeleton-card-body">
+              <div className="wb-skeleton-timeline">
+                {[0, 1].map((index) => (
+                  <div className="wb-skeleton-timeline-row" key={index}>
+                    <span className="wb-skel wb-skel-line is-tiny" />
+                    <div className="wb-skeleton-row-main">
+                      <span className="wb-skel wb-skel-line" />
+                      <span className="wb-skel wb-skel-line is-short" />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </SkeletonCard>
+          <SkeletonCard kind="status">
+            <SkeletonCardHead action="none" subtitle={false} />
+            <div className="wb-skeleton-card-body">
+              <div className="wb-skeleton-status">
+                {[0, 1, 2].map((index) => (
+                  <div className="wb-skeleton-status-row" key={index}>
+                    <span className="wb-skeleton-status-dot" />
+                    <span className="wb-skel wb-skel-line is-short" />
+                    <span className="wb-skel wb-skel-line is-tiny wb-skeleton-status-value" />
+                  </div>
+                ))}
+                <span className="wb-hairline" />
+                <div className="wb-skeleton-status-row">
+                  <span className="wb-skel wb-skel-line is-short" />
+                  <span className="wb-skel wb-skel-line is-tiny wb-skeleton-status-value" />
+                </div>
+              </div>
+            </div>
+          </SkeletonCard>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 export default function WorkbenchPage() {
   const { t, language } = useI18n()
   const navigate = useNavigate()
@@ -904,6 +1082,7 @@ export default function WorkbenchPage() {
 
   const greeting = t(greetingKey())
   const greetingText = view?.greetingName ? `${t('workbench.greeting.afternoon')}，${view.greetingName}` : greeting
+  const initialLoading = host && !sample && loading && !overview
   const refreshing = host && !sample && loading && Boolean(overview)
 
   return (
@@ -913,68 +1092,69 @@ export default function WorkbenchPage() {
           {t('workbench.sampleBanner')}
         </div>
       ) : null}
-      <header className="wb-page-head">
-        <div>
-          <h1>{greetingText}</h1>
-          <p className="wb-page-desc">
-            {view ? view.subtitle || t('workbench.subtitle.sample') : t('workbench.subtitle.empty')}
-          </p>
-        </div>
-        <div className="wb-page-actions">
-          <ActionButton
-            labelKey="workbench.action.configureAgent"
-            mode={actions.mode}
-            onAction={() =>
-              actions.mode === 'sample'
-                ? actions.notice(t('workbench.action.sampleNotice'))
-                : actions.go('/agents')
-            }
-          />
-          <ActionButton
-            labelKey="workbench.action.newChat"
-            mode={actions.mode}
-            primary
-            onAction={() =>
-              actions.mode === 'sample' ? actions.notice(t('workbench.action.sampleNotice')) : actions.newChat()
-            }
-          />
-        </div>
-      </header>
-      {notice ? (
-        <p className="wb-notice" role="status" data-testid="workbench-notice">
-          {notice}
-        </p>
-      ) : null}
-      {host && !sample && loading && !overview ? (
-        <p className="wb-notice" role="status" data-testid="workbench-loading">
-          {t('workbench.loading')}
-        </p>
-      ) : null}
-      {failed ? (
-        <p className="wb-notice wb-notice-error" role="alert" data-testid="workbench-failed">
-          {t('workbench.failed', { detail: failed })}
-        </p>
-      ) : null}
+      {initialLoading ? (
+        <WorkbenchSkeleton />
+      ) : (
+        <>
+          <header className="wb-page-head">
+            <div>
+              <h1>{greetingText}</h1>
+              <p className="wb-page-desc">
+                {view ? view.subtitle || t('workbench.subtitle.sample') : t('workbench.subtitle.empty')}
+              </p>
+            </div>
+            <div className="wb-page-actions">
+              <ActionButton
+                labelKey="workbench.action.configureAgent"
+                mode={actions.mode}
+                onAction={() =>
+                  actions.mode === 'sample'
+                    ? actions.notice(t('workbench.action.sampleNotice'))
+                    : actions.go('/agents')
+                }
+              />
+              <ActionButton
+                labelKey="workbench.action.newChat"
+                mode={actions.mode}
+                primary
+                onAction={() =>
+                  actions.mode === 'sample' ? actions.notice(t('workbench.action.sampleNotice')) : actions.newChat()
+                }
+              />
+            </div>
+          </header>
+          {notice ? (
+            <p className="wb-notice" role="status" data-testid="workbench-notice">
+              {notice}
+            </p>
+          ) : null}
+          {failed ? (
+            <p className="wb-notice wb-notice-error" role="alert" data-testid="workbench-failed">
+              {t('workbench.failed', { detail: failed })}
+            </p>
+          ) : null}
 
-      <WorkbenchStats view={view} />
-      <ActivityHeatmap
-        view={view}
-        weeks={weeks}
-        onWeeks={setWeeks}
-        refreshing={refreshing}
-      />
+          <WorkbenchStats view={view} />
+          <ActivityHeatmap
+            view={view}
+            weeks={weeks}
+            onWeeks={setWeeks}
+            refreshing={refreshing}
+          />
 
-      <div className="wb-split">
-        <div className="wb-stack">
-          <ChatsCard view={view} actions={actions} />
-          <ArtifactsCard view={view} actions={actions} />
-        </div>
-        <div className="wb-stack">
-          <AgentsCard view={view} actions={actions} />
-          <SchedulesCard view={view} actions={actions} />
-          <StatusCard view={view} />
-        </div>
-      </div>
+          <div className="wb-split">
+            <div className="wb-stack">
+              <ChatsCard view={view} actions={actions} />
+              <ArtifactsCard view={view} actions={actions} />
+            </div>
+            <div className="wb-stack">
+              <AgentsCard view={view} actions={actions} />
+              <SchedulesCard view={view} actions={actions} />
+              <StatusCard view={view} />
+            </div>
+          </div>
+        </>
+      )}
       {/* Same treatment as the other nine screens: the marker stays in the
           document (and the accessibility tree) for route diagnostics, but it
           is not part of the page a reader sees. */}
