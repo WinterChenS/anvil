@@ -271,6 +271,12 @@ function modelKey(choice: ModelChoice): string {
   return `${choice.runtimeId}::${choice.modelId}`
 }
 
+/** The catalog's declared window for a model; 0 means nobody declared one. */
+function declaredWindow(choice: ModelChoice | null | undefined): number {
+  const window = choice?.contextWindow
+  return typeof window === 'number' && Number.isFinite(window) && window > 0 ? window : 0
+}
+
 /** A byte count as the reader thinks of it. */
 function prettySize(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
@@ -1107,6 +1113,16 @@ export default function ChatPage() {
     permission,
     thinking,
   })
+  // The async model-switch flow below finishes after the reader may have moved
+  // to a session, so it reads the latest hook state rather than a stale render.
+  const liveRef = useRef(live)
+  liveRef.current = live
+  /** One sequence per session: a newer pick supersedes an older switch's UI. */
+  const modelSwitchSeq = useRef(new Map<string, number>())
+  /** Saves for one session run in pick order, never out of order. */
+  const modelSwitchChains = useRef(new Map<string, Promise<void>>())
+  /** Last model the host accepted for a session, for rollback of a later pick. */
+  const committedModels = useRef(new Map<string, string>())
   // One value decides which conversation is on screen: the shared history's
   // `activeId`. The sidebar sets it, the page follows; a turn that creates a
   // session publishes its id back so the list can highlight it.
@@ -2184,12 +2200,36 @@ export default function ChatPage() {
   const pickedModel = pickedAgent
     ? live.agents.find((agent) => agent.id === pickedAgent)
     : undefined
-  // Models do not carry a window label; saved agents do. The runtime's own
-  // number wins once a session has been measured, but a blank page still needs
-  // to say what window the next turn will have.
+  const pickedModelChoice = pickedModel
+    ? live.models.find(
+        (choice) =>
+          choice.runtimeId === pickedModel.runtimeId && choice.modelId === pickedModel.modelId,
+      )
+    : undefined
+  // An existing conversation's binding is what actually runs the next turn;
+  // the picker is only a choice until a switch saves (and a running turn is
+  // never retargeted). A blank page follows the picker (or its named Bot).
+  const boundModel = liveSession
+    ? live.models.find(
+        (choice) =>
+          choice.runtimeId === liveSession.runtimeId && choice.modelId === liveSession.model,
+      )
+    : undefined
+  const windowModel = liveSession
+    ? boundModel
+    : pickedModel
+      ? pickedModelChoice ?? live.model
+      : live.model
+  // Models carry the true catalog window; saved agents keep an older preset
+  // label that is only a last resort when no catalog model resolves at all.
   const windowAgent =
     pickedModel ?? (pickedAgent ? undefined : live.agents.find((agent) => agent.isDefault))
-  const contextWindow = live.context?.contextWindow || parseWindowSize(windowAgent?.contextWindow)
+  const catalogWindow = declaredWindow(windowModel)
+  const fallbackWindow =
+    windowModel === null || windowModel === undefined
+      ? parseWindowSize(windowAgent?.contextWindow)
+      : 0
+  const contextWindow = live.context?.contextWindow || catalogWindow || fallbackWindow
   const contextUsed = live.context?.tokens ?? null
   // A steer is stored as a user message *and* as an event of the running turn.
   // The event is what the transcript renders (it sits between the steps it
@@ -3343,23 +3383,69 @@ export default function ChatPage() {
   // The picker now retargets the open conversation: the next turn is spawned
   // with the new model, but the transcript, id and native session stay put.
   // A running turn is left alone — its model was decided when it started.
-  const chooseModel = useCallback((choice: ModelChoice) => {
-    const session = live.current?.session
-    live.chooseModel(choice)
-    if (!session || live.running || choice.runtimeId !== session.runtimeId) return
-    void setSessionModel(session.id, choice.modelId)
-      .then(() => {
-        void live.refresh()
+  const chooseModel = useCallback(
+    (choice: ModelChoice) => {
+      const currentLive = liveRef.current
+      const session = currentLive.current?.session
+      currentLive.chooseModel(choice)
+      if (!session || currentLive.running || choice.runtimeId !== session.runtimeId) return
+      const sessionId = session.id
+      const seq = (modelSwitchSeq.current.get(sessionId) ?? 0) + 1
+      modelSwitchSeq.current.set(sessionId, seq)
+      const run = async () => {
+        // A newer click while this one waited supersedes it entirely.
+        if (modelSwitchSeq.current.get(sessionId) !== seq) return
+        let failure: unknown = null
+        try {
+          await setSessionModel(sessionId, choice.modelId)
+        } catch (cause) {
+          failure = cause
+        }
+        const latest = modelSwitchSeq.current.get(sessionId) === seq
+        if (failure) {
+          if (!latest) return
+          const now = liveRef.current
+          const shown = now.current?.session
+          if (!shown || shown.id !== sessionId) return
+          const boundModelId = committedModels.current.get(sessionId) ?? shown.model
+          const bound = now.models.find(
+            (item) => item.runtimeId === shown.runtimeId && item.modelId === boundModelId,
+          )
+          if (bound) now.chooseModel(bound)
+          const boundAgent = shown.agentId
+            ? now.agents.find((agent) => agent.slug === shown.agentId)
+            : undefined
+          setPickedAgent(boundAgent?.id ?? '')
+          showToast(
+            t('chat.live.modelChangedFailed', {
+              message: failure instanceof Error ? failure.message : String(failure),
+            }),
+          )
+          return
+        }
+        committedModels.current.set(sessionId, choice.modelId)
+        // The host accepted the new binding. Update the view/cache now so the
+        // gauge uses the new model's window immediately, then take one bounded
+        // reading for the new model; stale readings are dropped by identity.
+        liveRef.current.applySessionModel(sessionId, choice.modelId)
+        if (!latest) return
+        const now = liveRef.current
+        if (now.current?.session.id !== sessionId) return
         showToast(t('chat.live.modelChanged'))
+        void now.refresh()
+        void now.refreshContext(sessionId, choice.modelId)
+      }
+      const previous = modelSwitchChains.current.get(sessionId) ?? Promise.resolve()
+      const tail = previous.then(run).catch(() => undefined)
+      modelSwitchChains.current.set(sessionId, tail)
+      void tail.then(() => {
+        if (modelSwitchChains.current.get(sessionId) === tail) {
+          modelSwitchChains.current.delete(sessionId)
+        }
       })
-      .catch((cause: unknown) =>
-        showToast(
-          t('chat.live.modelChangedFailed', {
-            message: cause instanceof Error ? cause.message : String(cause),
-          }),
-        ),
-      )
-  }, [live.current?.session, live.running, live.chooseModel, live.refresh, showToast, t])
+    },
+    [showToast, t],
+  )
 
   // The chip's remove button belongs to the blank page, where the workspace is
   // still a pending choice: dropping it only forgets that choice. A
@@ -3430,7 +3516,7 @@ export default function ChatPage() {
         // the row's preview is now stale. Re-read both: the gauge and the list
         // above it.
         void refreshHistory()
-        return live.refreshContext(liveSession.id)
+        return live.refreshContext(liveSession.id, liveSession.model)
       })
       .finally(() => {
         history.setCompacting(liveSession.id, false)
