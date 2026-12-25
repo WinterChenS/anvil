@@ -3143,8 +3143,12 @@ export default function ChatPage() {
     onNativeReattach: (runId: string) => {
       void nativeSubagents.reattach(runId)
     },
-    onNativeControl: (runId: string, action: 'stop' | 'interrupt' | 'resume' | 'steer') => {
-      void nativeSubagents.control(runId, action)
+    onNativeControl: (
+      runId: string,
+      action: 'stop' | 'interrupt' | 'resume' | 'steer',
+      input?: { mode?: string; message?: string; targetIndex?: number; childId?: string },
+    ) => {
+      void nativeSubagents.control(runId, action, input)
     },
   }
 

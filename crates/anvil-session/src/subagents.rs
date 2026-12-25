@@ -871,6 +871,40 @@ pub struct RunIdentity {
     pub workflow_receipt_run_id_equals_tool_call_id: bool,
 }
 
+/// Bounded streamed child progress metadata (PI-SUBAGENT-07). Only bounded
+/// counters, tool names and activity labels are kept; prompt, child output,
+/// tool arguments and thinking text are never captured here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ChildProgress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at_ms: Option<u64>,
+}
+
+impl ChildProgress {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tool_count.is_none()
+            && self.turn_count.is_none()
+            && self.tokens.is_none()
+            && self.current_tool.is_none()
+            && self.activity_state.is_none()
+            && self.recent_tools.is_empty()
+    }
+}
+
 /// One child result from foreground progress/terminal details or async receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -909,6 +943,8 @@ pub struct NormalizedChildResult {
     pub usage: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ChildProgress>,
 }
 
 /// Normalized tool update/terminal/receipt outcome.
@@ -1049,6 +1085,105 @@ pub fn status_from_text(status: &str) -> &'static str {
         "failed" | "error" | "errored" => "failed",
         "running" | "active" | "in_progress" | "pending" | "queued" => "running",
         _ => "unknown",
+    }
+}
+
+fn clipped_name(value: &str, max: usize) -> String {
+    value.chars().take(max).collect()
+}
+
+fn progress_number(value: Option<&Value>) -> Option<u64> {
+    value.and_then(|value| {
+        value
+            .as_u64()
+            .or_else(|| value.as_f64().filter(|n| n.is_finite() && *n >= 0.0).map(|n| n as u64))
+    })
+}
+
+/// Extract bounded progress metadata from one real 0.91.0 result/step item
+/// (and the matching `details.progress[index]` snapshot when present). Text,
+/// recent output, tool arguments and thinking are deliberately ignored.
+#[must_use]
+pub fn normalize_child_progress(item: &Value, fallback: Option<&Value>) -> Option<ChildProgress> {
+    let progress = item
+        .get("progress")
+        .filter(|value| value.is_object())
+        .or_else(|| fallback.filter(|value| value.is_object()));
+    let summary = item.get("progressSummary").filter(|value| value.is_object());
+    let source = progress.unwrap_or(item);
+    let tool_count = progress_number(source.get("toolCount"))
+        .or_else(|| summary.and_then(|value| progress_number(value.get("toolCount"))))
+        .or_else(|| progress_number(item.get("toolCount")));
+    let turn_count = progress_number(source.get("turnCount"))
+        .or_else(|| progress_number(item.get("turnCount")));
+    let tokens = progress_number(source.get("tokens"))
+        .or_else(|| summary.and_then(|value| progress_number(value.get("tokens"))))
+        .or_else(|| item.pointer("/usage/totalTokens").and_then(|value| progress_number(Some(value))));
+    let current_tool = source
+        .get("currentTool")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| {
+            item.get("currentTool")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+        })
+        .map(|text| clipped_name(text.trim(), 64));
+    let activity_state = source
+        .get("activityState")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| clipped_name(text.trim(), 64));
+    let mut recent_tools: Vec<String> = Vec::new();
+    if let Some(rows) = source.get("recentTools").and_then(Value::as_array) {
+        for row in rows.iter().rev().take(MAX_PROGRESS_RECENT_TOOLS) {
+            let name = row
+                .as_str()
+                .or_else(|| row.get("tool").and_then(Value::as_str))
+                .or_else(|| row.get("name").and_then(Value::as_str))
+                .or_else(|| row.get("toolName").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            if let Some(name) = name {
+                recent_tools.push(clipped_name(name, 64));
+            }
+        }
+        recent_tools.reverse();
+    }
+    let progress = ChildProgress {
+        tool_count,
+        turn_count,
+        tokens,
+        current_tool,
+        activity_state,
+        recent_tools,
+        observed_at_ms: None,
+    };
+    (!progress.is_empty()).then_some(progress)
+}
+
+const MAX_PROGRESS_RECENT_TOOLS: usize = 16;
+
+/// Apply host capability limits to streamed progress metadata. When the
+/// `streamingProgress` switch is disabled every progress field is stripped so
+/// the default evidence/rail shape is unchanged.
+pub fn apply_progress_capability_limits(
+    outcome: &mut NormalizedToolOutcome,
+    enabled: bool,
+    max_children: usize,
+    max_recent_tools: usize,
+) {
+    for child in &mut outcome.children {
+        if !enabled || child.index >= max_children {
+            child.progress = None;
+            continue;
+        }
+        if let Some(progress) = &mut child.progress {
+            if progress.recent_tools.len() > max_recent_tools {
+                let keep = progress.recent_tools.len().saturating_sub(max_recent_tools);
+                progress.recent_tools.drain(0..keep);
+            }
+        }
     }
 }
 
@@ -1333,6 +1468,11 @@ pub fn normalize_tool_outcome(record: &Value) -> Option<NormalizedToolOutcome> {
                 child.session_file = Some(session_file.to_string());
             }
             child.usage = item.get("usage").filter(|value| !value.is_null()).cloned();
+            let fallback_progress = details
+                .get("progress")
+                .and_then(Value::as_array)
+                .and_then(|list| list.get(index));
+            child.progress = normalize_child_progress(item, fallback_progress);
             outcome.children.push(child);
         }
     }
@@ -1496,6 +1636,8 @@ pub struct ChildModelEvidence {
     pub thinking_vs_requested: String,
     #[serde(default)]
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ChildProgress>,
 }
 
 /// Incremental read offsets keyed by artifact; the next tick reads only new bytes.
@@ -2004,6 +2146,11 @@ impl ModelEvidenceDocument {
                 resolved.observed_at_ms = Some(now_ms);
                 add_resolved_model(child, resolved);
             }
+            if let Some(progress) = &result.progress {
+                let mut progress = progress.clone();
+                progress.observed_at_ms = Some(now_ms);
+                child.progress = Some(progress);
+            }
             if late {
                 child.late = true;
             }
@@ -2331,6 +2478,7 @@ pub fn normalize_snapshot_item(item: &Value, index: usize, source: &str) -> Norm
         child.session_file = Some(session_file.to_string());
     }
     child.usage = item.get("usage").filter(|value| !value.is_null()).cloned();
+    child.progress = normalize_child_progress(item, None);
     child
 }
 

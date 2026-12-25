@@ -12,6 +12,7 @@ import {
   nativeSubagentControl,
   nativeSubagentStatus,
   type NativeControlAction,
+  type NativeControlInput,
   type NativeControlReceipt,
   type NativeRunView,
 } from '../../chat/client'
@@ -30,7 +31,7 @@ export interface NativeSubagentsClient {
     approvalId: string
     confirm: boolean
     newRunId?: string
-  }) => Promise<NativeControlReceipt>
+  } & NativeControlInput) => Promise<NativeControlReceipt>
 }
 
 const defaultClient: NativeSubagentsClient = {
@@ -68,7 +69,11 @@ export interface NativeSubagentsState {
   receipt: NativeControlReceipt | null
   refresh: (force?: boolean) => Promise<void>
   reattach: (runId: string) => Promise<void>
-  control: (runId: string, action: NativeControlAction) => Promise<NativeControlReceipt | null>
+  control: (
+    runId: string,
+    action: NativeControlAction,
+    input?: NativeControlInput,
+  ) => Promise<NativeControlReceipt | null>
   clearReceipt: () => void
 }
 
@@ -171,7 +176,11 @@ export function useNativeSubagents({
   }, [])
 
   const control = useCallback(
-    async (runId: string, action: NativeControlAction): Promise<NativeControlReceipt | null> => {
+    async (
+      runId: string,
+      action: NativeControlAction,
+      input?: NativeControlInput,
+    ): Promise<NativeControlReceipt | null> => {
       const current = sessionRef.current
       if (!current) return null
       if (busyRef.current) return null
@@ -187,6 +196,11 @@ export function useNativeSubagents({
           action,
           approvalId: nextApprovalId(),
           confirm: true,
+          ...(input?.mode ? { mode: input.mode } : {}),
+          ...(input?.message ? { message: input.message } : {}),
+          ...(typeof input?.targetIndex === 'number' ? { targetIndex: input.targetIndex } : {}),
+          ...(input?.childId ? { childId: input.childId } : {}),
+          ...(input?.newRunId ? { newRunId: input.newRunId } : {}),
         })
         if (generation !== generationRef.current) return null
         setReceipt(result)

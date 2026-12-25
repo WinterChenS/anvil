@@ -454,6 +454,141 @@ describe('native run controls', () => {
     )
   })
 
+  it('enables live steer only with explicit host support and sends the chosen mode and message', () => {
+    const onControl = vi.fn()
+    render(
+      wrap(
+        <SubAgentDrawer
+          agent={agent}
+          nativeRun={nativeRun({
+            supportedControls: ['interrupt', 'stop'],
+            steerSupported: true,
+            steerModes: ['steer', 'follow_up', 'auto'],
+          })}
+          onNativeControl={onControl}
+          onClose={() => undefined}
+          onArchive={() => undefined}
+        />,
+      ),
+    )
+    const controls = screen.getByTestId('chat-native-controls')
+    const steer = within(controls).getByTestId('chat-native-control-steer')
+    expect(steer).toBeEnabled()
+    expect(steer).toHaveAttribute('data-supported', 'true')
+    fireEvent.click(steer)
+    expect(onControl).not.toHaveBeenCalled()
+    const confirm = within(controls).getByTestId('chat-native-confirm')
+    const ok = within(confirm).getByTestId('chat-native-confirm-ok')
+    expect(ok).toBeDisabled()
+    fireEvent.change(within(confirm).getByTestId('chat-native-steer-mode'), {
+      target: { value: 'auto' },
+    })
+    fireEvent.change(within(confirm).getByTestId('chat-native-steer-message'), {
+      target: { value: 'focus on src' },
+    })
+    expect(ok).toBeEnabled()
+    fireEvent.click(ok)
+    expect(onControl).toHaveBeenCalledWith('run-1', 'steer', { mode: 'auto', message: 'focus on src' })
+  })
+
+  it('shows steer delivery separately from runtime state and never claims model compliance', () => {
+    render(
+      wrap(
+        <SubAgentDrawer
+          agent={agent}
+          nativeRun={nativeRun({
+            steerSupported: true,
+            supportedControls: ['interrupt', 'stop'],
+          })}
+          nativeReceipt={{
+            action: 'steer',
+            runId: 'run-1',
+            phase: 'applied',
+            state: 'running',
+            started: false,
+            detail: 'host applied steer',
+            deliveryStatus: 'queued',
+            steer: {
+              requestId: 'steer-1',
+              mode: 'follow_up',
+              modeSource: 'request',
+              deliveryStatus: 'queued',
+              targetStates: [{ index: 0, state: 'queued' }],
+              runtimeState: 'running',
+              receiptIsCompliance: false,
+              observedAtMs: 1000,
+            },
+          }}
+          onNativeControl={() => undefined}
+          onClose={() => undefined}
+          onArchive={() => undefined}
+        />,
+      ),
+    )
+    const receipt = screen.getByTestId('chat-native-steer-receipt')
+    expect(receipt).toHaveAttribute('data-delivery', 'queued')
+    expect(receipt).toHaveTextContent('已排队')
+    expect(receipt).toHaveTextContent('运行态：running')
+    expect(screen.getByTestId('chat-native-receipt-not-compliance')).toHaveTextContent(
+      '回执不代表模型遵从',
+    )
+  })
+
+  it('requires a follow-up message only when explicit resume is enabled', () => {
+    const onControl = vi.fn()
+    render(
+      wrap(
+        <SubAgentDrawer
+          agent={agent}
+          nativeRun={nativeRun({
+            state: 'interrupted',
+            supportedControls: ['resume'],
+            explicitResumeSupported: true,
+          })}
+          onNativeControl={onControl}
+          onClose={() => undefined}
+          onArchive={() => undefined}
+        />,
+      ),
+    )
+    const controls = screen.getByTestId('chat-native-controls')
+    fireEvent.click(within(controls).getByTestId('chat-native-control-resume'))
+    const ok = within(controls).getByTestId('chat-native-confirm-ok')
+    expect(ok).toBeDisabled()
+    fireEvent.change(within(controls).getByTestId('chat-native-resume-message'), {
+      target: { value: 'continue with the fix' },
+    })
+    expect(ok).toBeEnabled()
+    fireEvent.click(ok)
+    expect(onControl).toHaveBeenCalledWith('run-1', 'resume', { message: 'continue with the fix' })
+  })
+
+  it('renders bounded streamed progress metadata without prompt or child text', () => {
+    const agentWithProgress = subAgentFromLive(
+      live({
+        id: 'sync-progress',
+        name: 'scout',
+        mode: 'sync',
+        status: 'running',
+        progress: {
+          toolCount: 2,
+          turnCount: 1,
+          currentTool: 'bash',
+          recentTools: ['bash', 'read'],
+          activityState: 'active_long_running',
+        },
+      }),
+    )
+    render(
+      wrap(<SubAgentDrawer agent={agentWithProgress} onClose={() => undefined} onArchive={() => undefined} />),
+    )
+    const progress = screen.getByTestId('chat-subagent-progress')
+    expect(progress).toHaveTextContent('工具 2')
+    expect(progress).toHaveTextContent('轮次 1')
+    expect(progress).toHaveTextContent('当前工具 bash')
+    expect(progress).toHaveTextContent('最近工具: bash, read')
+  })
+
   it('is English-first capable and never needs hardcoded Chinese copy', () => {
     const agent = subAgentFromLive(
       live({

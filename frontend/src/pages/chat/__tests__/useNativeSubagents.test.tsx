@@ -167,6 +167,39 @@ describe('useNativeSubagents', () => {
     expect(probe.current?.error).toBe('rejected: run belongs to another session')
   })
 
+  it('forwards explicit steer mode/message and resume message inputs to the host client', async () => {
+    vi.useFakeTimers()
+    const status = vi.fn(async () => [run({ steerSupported: true, steerModes: ['steer', 'follow_up', 'auto'] })])
+    const control = vi.fn(async (input: { action: string }) =>
+      receipt({ action: input.action, phase: 'applied', started: input.action === 'resume' }),
+    )
+    const client: NativeSubagentsClient = { status, control }
+    const probe: { current: Probe } = { current: null }
+    render(<Harness client={client} sessionId="s1" active probe={probe} />)
+    await act(async () => {})
+    await act(async () => {
+      await probe.current?.control('run-1', 'steer', { mode: 'follow_up', message: 'nudge' })
+    })
+    expect(control.mock.calls[0]![0]).toMatchObject({
+      runId: 'run-1',
+      action: 'steer',
+      mode: 'follow_up',
+      message: 'nudge',
+      confirm: true,
+    })
+    await act(async () => {
+      await probe.current?.control('run-1', 'resume', { message: 'continue' })
+    })
+    expect(control.mock.calls[1]![0]).toMatchObject({
+      action: 'resume',
+      message: 'continue',
+      confirm: true,
+    })
+    const first = control.mock.calls[0]![0] as Record<string, unknown>
+    const second = control.mock.calls[1]![0] as Record<string, unknown>
+    expect(first.approvalId).not.toBe(second.approvalId)
+  })
+
   it('drops stale session responses and resets state when the conversation changes', async () => {
     vi.useFakeTimers()
     let resolveFirst: ((rows: NativeRunView[]) => void) | null = null

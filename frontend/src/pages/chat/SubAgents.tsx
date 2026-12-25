@@ -23,7 +23,9 @@ import type {
   ChildModelEvidenceView,
   ModelEvidenceView,
   ModelValueView,
+  ChildProgressView,
   NativeControlAction,
+  NativeControlInput,
   NativeControlReceipt,
   NativeRunView,
   RailSubAgent,
@@ -67,6 +69,7 @@ export interface SubAgentView {
   terminalReason: string
   timedOut: boolean
   asyncReceipt: boolean
+  progress?: ChildProgressView
 }
 
 export function isRunningStatus(status: string): boolean {
@@ -98,6 +101,7 @@ function fromRail(agent: RailSubAgent): SubAgentView {
     terminalReason: agent.terminalReason ?? '',
     timedOut: agent.timedOut === true,
     asyncReceipt: agent.asyncReceipt === true,
+    progress: agent.progress,
   }
 }
 
@@ -128,6 +132,7 @@ export function subAgentFromLive(agent: LiveSubAgent): SubAgentView {
     terminalReason: agent.terminalReason ?? '',
     timedOut: agent.timedOut === true,
     asyncReceipt: agent.asyncReceipt === true,
+    progress: agent.progress,
   }
 }
 
@@ -179,6 +184,7 @@ export function mergeSubAgents(
       terminalReason: next.terminalReason || current.terminalReason,
       timedOut: next.timedOut || current.timedOut,
       asyncReceipt: next.asyncReceipt || current.asyncReceipt,
+      progress: next.progress ?? current.progress,
     }
   }
   // Chronological, with the unfinished ones first: a running child is the thing
@@ -356,6 +362,7 @@ interface ResolvedEvidence {
   status?: string
   requestedVsReported?: string
   thinkingVsRequested?: string
+  progress?: ChildProgressView
 }
 
 function resolveEvidence(agent: SubAgentView, hostRun?: NativeRunView | null): ResolvedEvidence {
@@ -398,6 +405,7 @@ function resolveEvidence(agent: SubAgentView, hostRun?: NativeRunView | null): R
     status: child?.status ?? evidenceStatusOf(evidence),
     requestedVsReported: child?.requestedVsReported,
     thinkingVsRequested: child?.thinkingVsRequested,
+    progress: child?.progress ?? evidence?.children?.[0]?.progress ?? agent.progress,
   }
 }
 
@@ -462,6 +470,7 @@ function viewFromNativeRun(run: NativeRunView): SubAgentView {
     terminalReason: run.stateReason ?? '',
     timedOut: run.state === 'timed_out',
     asyncReceipt: run.mode === 'async',
+    progress: run.modelEvidence?.children?.[0]?.progress,
   }
 }
 
@@ -475,7 +484,7 @@ export interface NativeControlProps {
   nativeError?: string | null
   nativeReceipt?: NativeControlReceipt | null
   onNativeReattach?: (runId: string) => void
-  onNativeControl?: (runId: string, action: NativeControlAction) => void
+  onNativeControl?: (runId: string, action: NativeControlAction, input?: NativeControlInput) => void
 }
 
 export interface AgentActivityButtonProps extends NativeControlProps {
@@ -897,7 +906,7 @@ function NativeRunRow({
   error: string | null
   receipt: NativeControlReceipt | null
   onReattach?: (runId: string) => void
-  onControl?: (runId: string, action: NativeControlAction) => void
+  onControl?: (runId: string, action: NativeControlAction, input?: NativeControlInput) => void
 }) {
   const { t } = useI18n()
   const view = viewFromNativeRun(run)
@@ -966,13 +975,28 @@ const CONFIRM_MESSAGE: Record<string, MessageKey> = {
   stop: 'chat.native.confirm.stop',
   interrupt: 'chat.native.confirm.interrupt',
   resume: 'chat.native.confirm.resume',
-  steer: 'chat.native.control.steerUnsupported',
+  steer: 'chat.native.confirm.steer',
 }
 
 const CONTROL_LABEL: Record<string, MessageKey> = {
   stop: 'chat.native.control.stop',
   interrupt: 'chat.native.control.interrupt',
   resume: 'chat.native.control.resume',
+  steer: 'chat.native.control.steer',
+}
+
+const STEER_MODE_LABEL: Record<string, MessageKey> = {
+  steer: 'chat.native.steer.mode.steer',
+  follow_up: 'chat.native.steer.mode.followUp',
+  auto: 'chat.native.steer.mode.auto',
+}
+
+const DELIVERY_LABEL: Record<string, MessageKey> = {
+  delivered: 'chat.native.receipt.delivered',
+  queued: 'chat.native.receipt.queued',
+  failed: 'chat.native.receipt.failed',
+  pending: 'chat.native.receipt.pending',
+  unknown: 'chat.native.receipt.unknown',
 }
 
 export function NativeRunControls({
@@ -988,12 +1012,17 @@ export function NativeRunControls({
   error?: string | null
   receipt?: NativeControlReceipt | null
   onReattach?: (runId: string) => void
-  onControl?: (runId: string, action: NativeControlAction) => void
+  onControl?: (runId: string, action: NativeControlAction, input?: NativeControlInput) => void
 }) {
   const { t } = useI18n()
   const [confirming, setConfirming] = useState<NativeControlAction | null>(null)
+  const [steerMode, setSteerMode] = useState('steer')
+  const [steerMessage, setSteerMessage] = useState('')
+  const [resumeMessage, setResumeMessage] = useState('')
   useEffect(() => {
     setConfirming(null)
+    setSteerMessage('')
+    setResumeMessage('')
   }, [run.runId])
   const runBusy =
     busy !== null &&
@@ -1003,6 +1032,13 @@ export function NativeRunControls({
   if (supported.has('interrupt')) actions.push('interrupt')
   if (supported.has('stop')) actions.push('stop')
   if (supported.has('resume')) actions.push('resume')
+  const steerEnabled = run.steerSupported === true
+  const steerModes = run.steerModes && run.steerModes.length > 0 ? run.steerModes : ['steer', 'follow_up', 'auto']
+  const needsResumeMessage = confirming === 'resume' && run.explicitResumeSupported === true
+  const confirmDisabled =
+    runBusy ||
+    (confirming === 'steer' && steerMessage.trim() === '') ||
+    (needsResumeMessage && resumeMessage.trim() === '')
   return (
     <div className="chat-native-controls" data-testid="chat-native-controls">
       <div className="chat-native-control-buttons">
@@ -1031,10 +1067,15 @@ export function NativeRunControls({
           type="button"
           className="chat-btn chat-btn-sm"
           data-testid="chat-native-control-steer"
-          data-supported="false"
-          disabled
-          title={t('chat.native.control.steerUnsupported')}
-          aria-label={`${t('chat.native.control.steer')}: ${t('chat.native.control.steerUnsupported')}`}
+          data-supported={steerEnabled ? 'true' : 'false'}
+          disabled={runBusy || !onControl || !steerEnabled}
+          title={steerEnabled ? t('chat.native.steer.title') : t('chat.native.control.steerUnsupported')}
+          aria-label={`${t('chat.native.control.steer')}: ${
+            steerEnabled ? t('chat.native.steer.title') : t('chat.native.control.steerUnsupported')
+          }`}
+          onClick={() => {
+            if (steerEnabled) setConfirming('steer')
+          }}
         >
           {t('chat.native.control.steer')}
         </button>
@@ -1047,6 +1088,41 @@ export function NativeRunControls({
       {confirming ? (
         <div className="chat-native-confirm" data-testid="chat-native-confirm" role="group">
           <span>{t(CONFIRM_MESSAGE[confirming] ?? 'chat.native.control.steerUnsupported')}</span>
+          {confirming === 'steer' ? (
+            <div className="chat-native-steer-fields">
+              <label>
+                {t('chat.native.steer.mode.label')}
+                <select
+                  data-testid="chat-native-steer-mode"
+                  value={steerMode}
+                  disabled={runBusy}
+                  onChange={(event) => setSteerMode(event.target.value)}
+                >
+                  {steerModes.map((mode) => (
+                    <option key={mode} value={mode}>
+                      {t(STEER_MODE_LABEL[mode] ?? 'chat.native.steer.mode.steer')}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <textarea
+                data-testid="chat-native-steer-message"
+                value={steerMessage}
+                disabled={runBusy}
+                placeholder={t('chat.native.steer.message.label')}
+                onChange={(event) => setSteerMessage(event.target.value)}
+              />
+            </div>
+          ) : null}
+          {needsResumeMessage ? (
+            <textarea
+              data-testid="chat-native-resume-message"
+              value={resumeMessage}
+              disabled={runBusy}
+              placeholder={t('chat.native.resume.message.label')}
+              onChange={(event) => setResumeMessage(event.target.value)}
+            />
+          ) : null}
           <button
             type="button"
             className="chat-btn chat-btn-sm"
@@ -1059,11 +1135,26 @@ export function NativeRunControls({
             type="button"
             className="chat-btn chat-btn-sm"
             data-testid="chat-native-confirm-ok"
-            disabled={runBusy}
+            disabled={confirmDisabled}
             onClick={() => {
               const action = confirming
               setConfirming(null)
-              if (action && action !== 'steer') onControl?.(run.runId, action)
+              if (!action) return
+              if (action === 'steer') {
+                const message = steerMessage.trim()
+                if (message === '') return
+                setSteerMessage('')
+                onControl?.(run.runId, 'steer', { mode: steerMode, message })
+                return
+              }
+              if (action === 'resume' && run.explicitResumeSupported === true) {
+                const message = resumeMessage.trim()
+                if (message === '') return
+                setResumeMessage('')
+                onControl?.(run.runId, 'resume', { message })
+                return
+              }
+              onControl?.(run.runId, action)
             }}
           >
             {t('chat.native.control.confirm')}
@@ -1077,11 +1168,26 @@ export function NativeRunControls({
           data-phase={receipt.phase}
           data-started={String(receipt.started)}
           data-state={receipt.state}
+          data-delivery={receipt.deliveryStatus ?? ''}
         >
           <b>{t('chat.native.receipt.title')}</b>{' '}
           {receipt.phase === 'planned'
             ? t('chat.native.receipt.planned')
             : t('chat.native.receipt.applied')}
+          {receipt.steer ? (
+            <div
+              className="chat-native-steer-receipt"
+              data-testid="chat-native-steer-receipt"
+              data-delivery={receipt.steer.deliveryStatus}
+            >
+              {t('chat.native.receipt.delivery')}:{' '}
+              {t(DELIVERY_LABEL[receipt.steer.deliveryStatus] ?? 'chat.native.receipt.unknown')} ·{' '}
+              {t('chat.native.receipt.runtimeState', { state: receipt.steer.runtimeState })}{' '}
+              <span data-testid="chat-native-receipt-not-compliance">
+                {t('chat.native.receipt.notCompliance')}
+              </span>
+            </div>
+          ) : null}
         </div>
       ) : null}
       {error ? (
@@ -1240,6 +1346,27 @@ function ModelEvidencePanel({
           </ul>
         )}
       </div>
+      {resolved.progress ? (
+        <div className="chat-subagent-evidence-row" data-testid="chat-subagent-progress">
+          <span className="chat-subagent-evidence-label">
+            {t('chat.subagent.progress.label')}
+          </span>
+          <span>
+            {resolved.progress.toolCount !== undefined
+              ? `${t('chat.subagent.progress.tools', { count: resolved.progress.toolCount })} · `
+              : ''}
+            {resolved.progress.turnCount !== undefined
+              ? `${t('chat.subagent.progress.turns', { count: resolved.progress.turnCount })} · `
+              : ''}
+            {resolved.progress.currentTool
+              ? t('chat.subagent.progress.current', { tool: resolved.progress.currentTool })
+              : ''}
+            {resolved.progress.recentTools && resolved.progress.recentTools.length > 0
+              ? ` · ${t('chat.subagent.progress.recent')}: ${resolved.progress.recentTools.join(', ')}`
+              : ''}
+          </span>
+        </div>
+      ) : null}
       <EvidenceValue
         testId="chat-subagent-requested-thinking"
         label={t('chat.subagent.thinking.requested')}
@@ -1373,7 +1500,7 @@ export function SubAgentDrawer({
   nativeError?: string | null
   nativeReceipt?: NativeControlReceipt | null
   onNativeReattach?: (runId: string) => void
-  onNativeControl?: (runId: string, action: NativeControlAction) => void
+  onNativeControl?: (runId: string, action: NativeControlAction, input?: NativeControlInput) => void
 }) {
   const { t } = useI18n()
   const body = useRef<HTMLDivElement | null>(null)

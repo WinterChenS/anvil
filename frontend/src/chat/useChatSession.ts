@@ -65,6 +65,7 @@ import {
   type ThinkingLevel,
   type AssistantObservationView,
   type ChildModelEvidenceView,
+  type ChildProgressView,
   type ModelEvidenceView,
   type ModelValueView,
   type ReportedModelView,
@@ -170,6 +171,7 @@ export interface LiveSubAgent {
   terminalReason?: string
   timedOut?: boolean
   asyncReceipt?: boolean
+  progress?: ChildProgressView
 }
 
 export interface ChatSessionView {
@@ -560,6 +562,38 @@ function mergeUniqueStrings(base: string[] | undefined, next: string[] | undefin
   return merged.length > 0 ? merged : undefined
 }
 
+function boundedCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : undefined
+}
+
+function asChildProgress(value: unknown): ChildProgressView | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const item = value as Record<string, unknown>
+  const progress: ChildProgressView = {}
+  const toolCount = boundedCount(item.toolCount)
+  if (toolCount !== undefined) progress.toolCount = toolCount
+  const turnCount = boundedCount(item.turnCount)
+  if (turnCount !== undefined) progress.turnCount = turnCount
+  const tokens = boundedCount(item.tokens)
+  if (tokens !== undefined) progress.tokens = tokens
+  const currentTool = asText(item.currentTool)
+  if (currentTool !== '') progress.currentTool = clipped(currentTool, 64)
+  const activityState = asText(item.activityState)
+  if (activityState !== '') progress.activityState = clipped(activityState, 64)
+  if (Array.isArray(item.recentTools)) {
+    const rows = item.recentTools
+      .filter((entry): entry is string => typeof entry === 'string' && entry.trim() !== '')
+      .slice(-16)
+      .map((entry) => clipped(entry.trim(), 64))
+    if (rows.length > 0) progress.recentTools = rows
+  }
+  const observedAtMs = boundedCount(item.observedAtMs)
+  if (observedAtMs !== undefined) progress.observedAtMs = observedAtMs
+  return Object.keys(progress).length > 0 ? progress : undefined
+}
+
 function mergeChildEvidence(
   base: ChildModelEvidenceView,
   next: ChildModelEvidenceView,
@@ -573,6 +607,7 @@ function mergeChildEvidence(
     requestedThinking: next.requestedThinking?.source ? next.requestedThinking : base.requestedThinking,
     observedAssistant: mergeObservations(base.observedAssistant, next.observedAssistant),
     conflicts: mergeUniqueStrings(base.conflicts, next.conflicts),
+    progress: next.progress ?? base.progress,
   }
 }
 
@@ -703,6 +738,8 @@ export function modelEvidenceOf(value: unknown): ModelEvidenceView | undefined {
       if (thinkingVsRequested !== '') row.thinkingVsRequested = thinkingVsRequested
       const childStatus = asText(child.status)
       if (childStatus !== '') row.status = childStatus
+      const childProgress = asChildProgress(child.progress)
+      if (childProgress) row.progress = childProgress
       children.push(row)
     }
     if (children.length > 0) evidence.children = children
@@ -733,6 +770,8 @@ function applySubAgentEvent(agent: LiveSubAgent, payload: Record<string, unknown
   if (requestedThinking) agent.requestedThinking = requestedThinking
   const evidence = modelEvidenceOf(payload.modelEvidence)
   if (evidence) agent.modelEvidence = mergeModelEvidence(agent.modelEvidence, evidence)
+  const progress = asChildProgress(payload.progress)
+  if (progress) agent.progress = progress
   const name = asText(payload.name)
   if (name !== '') agent.name = name
   const model = asText(payload.model)

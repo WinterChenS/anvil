@@ -240,6 +240,11 @@ pub struct RailSubAgent {
     pub timed_out: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub async_receipt: Option<bool>,
+    /// Bounded streamed progress metadata (tool/turn counters, recent tool
+    /// names, current tool/activity); only present when the opt-in
+    /// `streamingProgress` capability is enabled and upstream reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<serde_json::Value>,
 }
 
 /// The four panes in one read.
@@ -426,6 +431,9 @@ fn collect_subagents(events: &[RunEvent], turn_for: &dyn Fn(&str) -> i64) -> Vec
         }
         if payload.get("asyncReceipt").and_then(serde_json::Value::as_bool) == Some(true) {
             agent.async_receipt = Some(true);
+        }
+        if let Some(progress) = payload.get("progress").filter(|value| value.is_object()) {
+            agent.progress = Some(progress.clone());
         }
         if let Some(step) = payload.get("step").and_then(serde_json::Value::as_i64) {
             agent.step = Some(step);

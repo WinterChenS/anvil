@@ -84,6 +84,16 @@ pub struct SessionState {
     host: Mutex<Option<AppHandle>>,
 }
 
+/// Optional trusted-UI values for PI-SUBAGENT-07 controls (steer mode/message,
+/// targeted child stop). Empty by default; the lifecycle layer checks switches.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NativeControlUiInput {
+    pub mode: Option<String>,
+    pub message: Option<String>,
+    pub target_index: Option<u32>,
+    pub child_id: Option<String>,
+}
+
 /// Releases a session's in-flight claim on every exit path (return, `?`, or
 /// panic) so a failed or aborted turn never wedges the conversation.
 struct TurnInFlight<'a> {
@@ -179,6 +189,7 @@ impl SessionState {
     /// is built here from the UI's one-shot id; model/web/child output has no
     /// path to this command, and the lifecycle layer re-validates owner,
     /// state, deadline, quota and the confirmation flag.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn native_control(
         &self,
         session_id: &str,
@@ -188,7 +199,39 @@ impl SessionState {
         confirm: bool,
         new_run_id: Option<&str>,
     ) -> Result<NativeControlReceipt, String> {
+        self.native_control_with(
+            session_id,
+            run_id,
+            action,
+            approval_id,
+            confirm,
+            new_run_id,
+            NativeControlUiInput::default(),
+        )
+    }
+
+    /// Trusted-UI control with the PI-SUBAGENT-07 optional steer/targeted-stop
+    /// inputs. All capability switches remain default off in the lifecycle
+    /// layer; this method only forwards explicit UI values.
+    pub(crate) fn native_control_with(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        action: &str,
+        approval_id: &str,
+        confirm: bool,
+        new_run_id: Option<&str>,
+        input: NativeControlUiInput,
+    ) -> Result<NativeControlReceipt, String> {
         self.require_session(session_id)?;
+        let session_model = self
+            .with_reader(|store| {
+                store
+                    .session(session_id)
+                    .map(|summary| summary.model)
+                    .map_err(|_| format!("session {session_id:?} does not exist"))
+            })
+            .unwrap_or_default();
         let control_action = match action {
             "stop" => ControlAction::Stop,
             "interrupt" => ControlAction::Interrupt,
@@ -230,13 +273,23 @@ impl SessionState {
             new_run_id: new_run_id.map(str::to_string),
             requested_agents: None,
             requested_timeout_ms: None,
+            mode: input.mode,
+            message: input.message,
+            target_index: input.target_index,
+            child_id: input.child_id,
         };
         let data_dir = self.data_dir();
+        let bundle = self.bundled_pi();
+        let host = anvil_session::native_lifecycle::NativeControlHost {
+            bundle: bundle.as_deref(),
+            parent_model: (!session_model.trim().is_empty()).then_some(session_model),
+            catalog: native_model_catalog(&self.catalog_database),
+        };
         let mut ledger = self
             .native_approvals
             .lock()
             .map_err(|_| "session: native approval lock poisoned".to_string())?;
-        anvil_session::native_lifecycle::control_session_run(
+        anvil_session::native_lifecycle::control_session_run_with(
             &data_dir,
             session_id,
             &request,
@@ -246,6 +299,7 @@ impl SessionState {
                 anvil_session::native_lifecycle::DEFAULT_TERMINATION_GRACE_MS,
             ),
             &mut ledger,
+            &host,
         )
     }
 
@@ -1738,16 +1792,26 @@ pub async fn native_subagents_control(
     approval_id: String,
     confirm: Option<bool>,
     new_run_id: Option<String>,
+    mode: Option<String>,
+    message: Option<String>,
+    target_index: Option<u32>,
+    child_id: Option<String>,
 ) -> Result<NativeControlReceipt, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<SessionState>();
-        state.native_control(
+        state.native_control_with(
             &session_id,
             &run_id,
             &action,
             &approval_id,
             confirm.unwrap_or(false),
             new_run_id.as_deref(),
+            NativeControlUiInput {
+                mode,
+                message,
+                target_index,
+                child_id,
+            },
         )
     })
     .await

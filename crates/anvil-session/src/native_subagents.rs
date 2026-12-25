@@ -37,7 +37,7 @@ pub const POLICY_EXTENSION_FILE: &str = "anvil-native-policy.mjs";
 pub const HOME_DIR: &str = "home";
 /// Policy revision; bumping it requires an explicit migration, never a silent
 /// overwrite of an existing config.
-pub const POLICY_VERSION: &str = "2026-12-26.5";
+pub const POLICY_VERSION: &str = "2026-12-26.6";
 pub const EXPECTED_PI_VERSION: &str = "1.11.0";
 pub const EXPECTED_PI_SUBAGENTS_VERSION: &str = "0.91.0";
 
@@ -109,7 +109,7 @@ pub const APPROVAL_MAX_TTL_MS: u64 = 10 * 60 * 1000;
 /// cross-platform gates remain open. PI-SUBAGENT-07 advanced orchestration,
 /// steer and upstream resume also remain open. The default runtime switch
 /// stays `legacy`.
-pub const EXECUTION_BLOCKED_REASON: &str = "native Pi subagents chat execution remains disabled: PI-SUBAGENT-05 adapter/model normalization and PI-SUBAGENT-06 UI/controls/automatic wiring are implemented, but real isolated desktop acceptance is blocked by the unavailable macOS GUI session and PI-SUBAGENT-09 full regression/cross-platform gates remain open; PI-SUBAGENT-07 advanced orchestration/steer/resume remains open; keep the runtime switch at legacy";
+pub const EXECUTION_BLOCKED_REASON: &str = "native Pi subagents chat execution remains disabled: PI-SUBAGENT-05 adapter/model normalization, PI-SUBAGENT-06 UI/controls/wiring and PI-SUBAGENT-07 advanced orchestration capabilities (explicit opt-in switches default off; host-trusted steer/targeted stop/explicit resume behind switches; workflow scripts still refused) are implemented, but real isolated desktop acceptance is blocked by the unavailable macOS GUI session and PI-SUBAGENT-08 and PI-SUBAGENT-09 full regression and cross-platform gates remain open; keep the runtime switch at legacy";
 
 /// All feature groups `pi-subagents 0.91.0` accepts that this policy disables.
 pub const DISABLED_FEATURES: [&str; 16] = [
@@ -787,7 +787,7 @@ pub fn native_policy_extension_source(ceiling: &NativeCapabilityCeiling) -> Resu
         serde_json::to_string(&NATIVE_ALLOWED_PARENT_TOOLS).map_err(|error| error.to_string())?;
     let forbidden_options = serde_json::to_string(&NATIVE_FORBIDDEN_OPTION_KEYS)
         .map_err(|error| error.to_string())?;
-    Ok(format!(
+    let source = format!(
         r#"// Anvil native pi-subagents policy extension (generated; do not edit).
 // Registers the host capability ceiling via pi-subagents/capability-ceiling and
 // blocks out-of-policy parent tools / launch options at call time.
@@ -847,16 +847,28 @@ function workflowLaunchReason(params) {{
   return undefined;
 }}
 
-function subagentPolicyReason(name, params) {{
+function subagentPolicyReason(name, params, capabilities) {{
   if (!params || typeof params !== "object") return undefined;
   if (name !== "subagent" && name !== "subagent_resume") return undefined;
   if (params.context === "fork") return "Anvil native policy disables fork context by default.";
   if (params.worktree === true) return "Anvil native policy disables worktree by default.";
-  const isComposite =
-    (Array.isArray(params.tasks) && params.tasks.length > 0) ||
-    (params.options && typeof params.options === "object" && Array.isArray(params.options.chain) && params.options.chain.length > 0);
+  const taskCount = Array.isArray(params.tasks) ? params.tasks.length : 0;
+  const chainCount =
+    params.options && typeof params.options === "object" && Array.isArray(params.options.chain)
+      ? params.options.chain.length
+      : 0;
+  const isComposite = taskCount > 0 || chainCount > 0;
   if (isComposite && params.async !== false) {{
-    return "Anvil native policy blocks async composite/workflow runs: explicit async:false is required until PI-SUBAGENT-07 provides safe workflow child ownership.";
+    return "Anvil native policy blocks async composite/workflow runs: workflow-script child ownership/deadline is not proven, so explicit async:false is required.";
+  }}
+  if (isComposite && capabilities.boundedFanout !== true) {{
+    return "Anvil native policy blocks multi-child fanout: enable the explicit boundedFanout capability switch (default off).";
+  }}
+  if (isComposite && taskCount + chainCount > capabilities.maxFanoutChildren) {{
+    return "Anvil native policy blocks fanout of " + (taskCount + chainCount) + " children; bounded fanout limit is " + capabilities.maxFanoutChildren + ".";
+  }}
+  if (taskCount > capabilities.maxFanoutConcurrency) {{
+    return "Anvil native policy blocks parallel fanout of " + taskCount + " children; bounded concurrency limit is " + capabilities.maxFanoutConcurrency + ".";
   }}
   const topAgentReason = agentReason(params.agent);
   if (topAgentReason) return topAgentReason;
@@ -899,6 +911,7 @@ export default function (pi) {{
   let registration;
   let failure;
   const block = (reason) => ({{ block: true, reason }});
+  installHostControlBridge(pi);
   pi.on("session_start", async (_event, ctx) => {{
     try {{
       const packageRoot = process.env.PI_SUBAGENTS_PI_CODING_AGENT_PACKAGE_ROOT;
@@ -952,14 +965,210 @@ export default function (pi) {{
     if (name === "subagent_resume") {{
       return block("Anvil native policy blocks model-initiated resume; resume requires explicit trusted user authorization.");
     }}
-    const reason = subagentPolicyReason(name, event?.input);
+    if (name === "subagent_steer" || name === "subagent_stop") {{
+      return block("Anvil native policy requires a host-trusted UI action for steer/stop; model-initiated controls are refused.");
+    }}
+    const reason = subagentPolicyReason(name, event?.input, loadNativeCapabilities());
     if (reason) return block(reason);
     return undefined;
   }});
 }}
 "#
-    ))
+    ) + POLICY_EXTENSION_CAPABILITIES_JS;
+    Ok(source)
 }
+
+/// Capability-aware policy helpers appended to the generated host policy
+/// extension. Kept as a raw string so braces stay literal JavaScript.
+const POLICY_EXTENSION_CAPABILITIES_JS: &str = r#"
+
+const CAPABILITY_FILE_ENV = "PI_SUBAGENTS_HOST_CAPABILITY_FILE";
+const HOST_CONTROL_REQUEST_ENV = "PI_SUBAGENTS_HOST_CONTROL_REQUEST";
+const CAPABILITY_DEFAULTS = Object.freeze({
+  boundedFanout: false,
+  maxFanoutChildren: 16,
+  maxFanoutConcurrency: 4,
+});
+const CAPABILITY_SWITCH_KEYS = new Set([
+  "streamingProgress",
+  "steer",
+  "targetedStop",
+  "explicitResume",
+  "boundedFanout",
+  "workflowScripts",
+]);
+const CAPABILITY_LIMIT_KEYS = new Set([
+  "streamingMaxChildren",
+  "streamingMaxRecentTools",
+  "steerMaxMessageBytes",
+  "steerReceiptTimeoutMs",
+  "steerMaxPendingPerRun",
+  "controlGraceMs",
+  "resumeMaxMessageBytes",
+  "resumeBridgeTimeoutMs",
+  "resumeMaxAttemptsPerRun",
+  "fanoutMaxDepth",
+  "fanoutMaxSpawnsPerRun",
+  "fanoutMaxSpawnsPerSession",
+  "fanoutMaxConcurrency",
+]);
+
+function loadNativeCapabilities() {
+  const file = process.env[CAPABILITY_FILE_ENV];
+  if (typeof file !== "string" || !path.isAbsolute(file)) return CAPABILITY_DEFAULTS;
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 65536) return CAPABILITY_DEFAULTS;
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return CAPABILITY_DEFAULTS;
+    for (const key of Object.keys(raw)) {
+      if (key !== "schema" && key !== "limits" && !CAPABILITY_SWITCH_KEYS.has(key)) {
+        return CAPABILITY_DEFAULTS;
+      }
+    }
+    if (raw.schema !== 1) return CAPABILITY_DEFAULTS;
+    for (const key of CAPABILITY_SWITCH_KEYS) {
+      if (raw[key] !== undefined && typeof raw[key] !== "boolean") return CAPABILITY_DEFAULTS;
+    }
+    if (raw.workflowScripts === true) return CAPABILITY_DEFAULTS;
+    let maxFanoutChildren = CAPABILITY_DEFAULTS.maxFanoutChildren;
+    let maxFanoutConcurrency = CAPABILITY_DEFAULTS.maxFanoutConcurrency;
+    if (raw.limits !== undefined) {
+      if (!raw.limits || typeof raw.limits !== "object" || Array.isArray(raw.limits)) return CAPABILITY_DEFAULTS;
+      for (const key of Object.keys(raw.limits)) {
+        if (!CAPABILITY_LIMIT_KEYS.has(key)) return CAPABILITY_DEFAULTS;
+        if (!Number.isInteger(raw.limits[key])) return CAPABILITY_DEFAULTS;
+      }
+      if (raw.limits.fanoutMaxSpawnsPerRun !== undefined) {
+        const value = raw.limits.fanoutMaxSpawnsPerRun;
+        if (value < 1 || value > 16) return CAPABILITY_DEFAULTS;
+        maxFanoutChildren = value;
+      }
+      if (raw.limits.fanoutMaxConcurrency !== undefined) {
+        const value = raw.limits.fanoutMaxConcurrency;
+        if (value < 1 || value > 4) return CAPABILITY_DEFAULTS;
+        maxFanoutConcurrency = value;
+      }
+    }
+    return {
+      boundedFanout: raw.boundedFanout === true,
+      maxFanoutChildren,
+      maxFanoutConcurrency,
+    };
+  } catch {
+    return CAPABILITY_DEFAULTS;
+  }
+}
+
+function readHostControlRequestDescriptor() {
+  const requestPath = process.env[HOST_CONTROL_REQUEST_ENV];
+  if (typeof requestPath !== "string" || !path.isAbsolute(requestPath)) return undefined;
+  try {
+    const stat = fs.lstatSync(requestPath);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 65536) return undefined;
+    const request = JSON.parse(fs.readFileSync(requestPath, "utf8"));
+    if (!request || typeof request !== "object" || Array.isArray(request)) return undefined;
+    if (request.version !== 1) return undefined;
+    if (typeof request.requestId !== "string" || !/^[A-Za-z0-9_-]{1,120}$/.test(request.requestId)) return undefined;
+    if (request.method !== "resume") return undefined;
+    const params = request.params;
+    if (!params || typeof params !== "object" || Array.isArray(params)) return undefined;
+    const target = typeof params.id === "string" ? params.id : params.runId;
+    if (typeof target !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(target)) return undefined;
+    if (typeof params.message !== "string" || !params.message.trim() || Buffer.byteLength(params.message, "utf8") > 65536) {
+      return undefined;
+    }
+    return {
+      requestPath,
+      request: {
+        version: 1,
+        requestId: request.requestId,
+        method: "resume",
+        params: { id: target, message: params.message.trim() },
+      },
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function writeHostControlReply(requestPath, reply) {
+  const outputPath = requestPath + ".reply.json";
+  const temporaryPath = outputPath + ".tmp";
+  fs.writeFileSync(temporaryPath, JSON.stringify(reply), { mode: 384 });
+  fs.renameSync(temporaryPath, outputPath);
+}
+
+function normalizeHostControlReply(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { version: 1, success: false, error: { code: "bad_reply", message: "subagents RPC reply was missing" } };
+  }
+  if (raw.success !== true) {
+    const error = raw.error && typeof raw.error === "object" ? raw.error : {};
+    return {
+      version: 1,
+      success: false,
+      error: {
+        code: typeof error.code === "string" ? error.code.slice(0, 64) : "rpc_error",
+        message: typeof error.message === "string" ? error.message.slice(0, 512) : "subagents RPC request failed",
+      },
+    };
+  }
+  const data = raw.data && typeof raw.data === "object" ? raw.data : {};
+  const details = data.details && typeof data.details === "object" ? data.details : {};
+  const runId = details.runId ?? data.runId ?? details.asyncId ?? data.asyncId;
+  const asyncId = details.asyncId ?? data.asyncId ?? details.runId ?? data.runId;
+  const asyncDir = details.asyncDir ?? data.asyncDir;
+  const mode = details.mode ?? data.mode;
+  const results = Array.isArray(details.results)
+    ? details.results.slice(0, 16).map((item) => ({
+        agent: typeof item?.agent === "string" ? item.agent.slice(0, 96) : undefined,
+        success: item?.success === true,
+        exitCode: typeof item?.exitCode === "number" ? item.exitCode : undefined,
+        sessionName: typeof item?.sessionName === "string" ? item.sessionName.slice(0, 96) : undefined,
+      }))
+    : [];
+  return {
+    version: 1,
+    success: true,
+    data: {
+      runId: typeof runId === "string" ? runId.slice(0, 128) : undefined,
+      asyncId: typeof asyncId === "string" ? asyncId.slice(0, 128) : undefined,
+      asyncDir: typeof asyncDir === "string" ? asyncDir.slice(0, 2048) : undefined,
+      mode: typeof mode === "string" ? mode.slice(0, 32) : undefined,
+      results,
+    },
+  };
+}
+
+function installHostControlBridge(pi) {
+  const descriptor = readHostControlRequestDescriptor();
+  if (!descriptor) return;
+  const { requestPath, request } = descriptor;
+  let sent = false;
+  const send = () => {
+    if (sent) return;
+    sent = true;
+    pi.events.emit("subagents:rpc:v1:request", request);
+  };
+  pi.events.on("subagents:rpc:v1:ready", send);
+  pi.events.on("subagents:rpc:v1:reply:" + request.requestId, (reply) => {
+    try {
+      writeHostControlReply(requestPath, normalizeHostControlReply(reply));
+    } catch (error) {
+      try {
+        writeHostControlReply(requestPath, {
+          version: 1,
+          success: false,
+          error: { code: "reply_write_failed", message: String(error instanceof Error ? error.message : error).slice(0, 512) },
+        });
+      } catch {
+        // Host timeout remains the final fail-closed boundary.
+      }
+    }
+  });
+}
+"#;
 
 /// Validate a generated policy extension source matches the pinned ceiling and
 /// carries the real registration + hook mechanism (not just inert JSON).
@@ -983,6 +1192,13 @@ pub fn validate_policy_extension_source(
         "workflowLaunchReason",
         "isComposite",
         "ALLOWED_PARENT_TOOLS",
+        "loadNativeCapabilities",
+        "PI_SUBAGENTS_HOST_CAPABILITY_FILE",
+        "PI_SUBAGENTS_HOST_CONTROL_REQUEST",
+        "boundedFanout",
+        "subagent_steer",
+        "subagent_stop",
+        "installHostControlBridge",
     ] {
         if !source.contains(needle) {
             return Err(format!(
@@ -1713,11 +1929,11 @@ pub fn validate_config_value(value: &Value, data_dir: &Path) -> Result<(), Strin
         }
         Ok(number)
     };
-    bounded("globalConcurrencyLimit", 1, 16)?;
-    bounded("maxSubagentDepth", 0, 1)?;
-    bounded("maxSubagentSpawnsPerRun", 1, 64)?;
-    bounded("maxSubagentSpawnsPerSession", 1, 100)?;
-    bounded("maxActiveAsyncRunsPerSession", 1, 4)?;
+    bounded("globalConcurrencyLimit", 1, crate::native_capabilities::MAX_FANOUT_MAX_CONCURRENCY as u64)?;
+    bounded("maxSubagentDepth", 0, crate::native_capabilities::MAX_FANOUT_MAX_DEPTH as u64)?;
+    bounded("maxSubagentSpawnsPerRun", 1, crate::native_capabilities::MAX_FANOUT_MAX_SPAWNS_PER_RUN as u64)?;
+    bounded("maxSubagentSpawnsPerSession", 1, crate::native_capabilities::MAX_FANOUT_MAX_SPAWNS_PER_SESSION as u64)?;
+    bounded("maxActiveAsyncRunsPerSession", 1, 2)?;
     let timeout = bounded("timeoutMs", 1, 86_400_000)?;
     let tool_timeout = bounded("toolTimeoutMs", 1, 86_400_000)?;
     if tool_timeout > timeout {
@@ -1912,6 +2128,7 @@ pub fn prepare_native_state(data_dir: &Path) -> Result<NativePolicyState, String
         "policyVersion": POLICY_VERSION,
         "mode": SubagentRuntimeMode::Native.as_str(),
         "executionEnabled": native_execution_enabled(),
+        "advancedCapabilities": crate::native_capabilities::advanced_capabilities_policy_metadata(),
         "lifecycleEnabled": true,
         "lifecycleVersion": 1,
         "adapterNormalizationEnabled": true,
@@ -1922,7 +2139,12 @@ pub fn prepare_native_state(data_dir: &Path) -> Result<NativePolicyState, String
         "hostControlCommands": ["native_subagents_status", "native_subagents_control"],
         "automaticWiringEnabled": true,
         "automaticWiringVersion": 1,
-        "blockedBy": ["PI-SUBAGENT-06-desktop-acceptance", "PI-SUBAGENT-09"],
+        "blockedBy": [
+            "PI-SUBAGENT-06-desktop-acceptance",
+            "PI-SUBAGENT-07-desktop-acceptance",
+            "PI-SUBAGENT-08",
+            "PI-SUBAGENT-09",
+        ],
         "piVersion": EXPECTED_PI_VERSION,
         "piSubagentsVersion": EXPECTED_PI_SUBAGENTS_VERSION,
         "autoResume": false,
@@ -2120,7 +2342,7 @@ pub fn native_environment(
     data_dir: &Path,
 ) -> Result<Vec<(String, String)>, String> {
     validate_bundle_versions(bundle)?;
-    let (roots, _root) = roots(data_dir)?;
+    let (roots, root) = roots(data_dir)?;
     for dir in [
         PathBuf::from(&roots.temp_dir),
         PathBuf::from(&roots.home_dir),
@@ -2152,6 +2374,10 @@ pub fn native_environment(
         ("XDG_DATA_HOME".to_string(), format!("{home}/.local/share")),
         ("XDG_STATE_HOME".to_string(), format!("{home}/.local/state")),
         ("PI_OFFLINE".to_string(), "1".to_string()),
+        (
+            "PI_SUBAGENTS_HOST_CAPABILITY_FILE".to_string(),
+            display_path(&root.join(crate::native_capabilities::ADVANCED_CAPABILITIES_FILE)),
+        ),
     ])
 }
 
@@ -2238,6 +2464,12 @@ pub fn preflight_native_policy(
     {
         return Err("policy.json capability ceiling does not match the fixed host ceiling".to_string());
     }
+    if state.policy.get("advancedCapabilities")
+        != Some(&crate::native_capabilities::advanced_capabilities_policy_metadata())
+    {
+        return Err("policy.json advanced capability metadata does not match the fixed PI-SUBAGENT-07 defaults".to_string());
+    }
+    crate::native_capabilities::advanced_capabilities(data_dir)?;
     let tools: Vec<String> = EXPECTED_NATIVE_TOOLS.iter().map(|name| name.to_string()).collect();
     assert_native_tool_surface(&tools)?;
     let fields: Vec<String> = EXPECTED_SUBAGENT_FIELDS.iter().map(|field| field.to_string()).collect();
@@ -2581,9 +2813,14 @@ mod tests {
         for (key, value) in [
             ("globalConcurrencyLimit", json!(0)),
             ("globalConcurrencyLimit", json!(64)),
+            ("globalConcurrencyLimit", json!(5)),
             ("maxSubagentDepth", json!(5)),
+            ("maxSubagentDepth", json!(2)),
             ("maxSubagentSpawnsPerRun", json!(0)),
+            ("maxSubagentSpawnsPerRun", json!(17)),
+            ("maxSubagentSpawnsPerSession", json!(33)),
             ("maxActiveAsyncRunsPerSession", json!(20)),
+            ("maxActiveAsyncRunsPerSession", json!(3)),
             ("timeoutMs", json!(0)),
             ("timeoutMs", json!(u32::MAX as u64 + 1)),
         ] {
@@ -2730,7 +2967,7 @@ mod tests {
         assert!(!native_execution_enabled());
         assert_eq!(
             state.policy["blockedBy"],
-            json!(["PI-SUBAGENT-06-desktop-acceptance", "PI-SUBAGENT-09"])
+            json!(["PI-SUBAGENT-06-desktop-acceptance", "PI-SUBAGENT-07-desktop-acceptance", "PI-SUBAGENT-08", "PI-SUBAGENT-09"])
         );
         assert_eq!(state.policy["adapterNormalizationEnabled"], Value::Bool(true));
         assert_eq!(state.policy["adapterNormalizationVersion"], Value::from(1));
@@ -2747,7 +2984,16 @@ mod tests {
             json!(["native_subagents_status", "native_subagents_control"])
         );
         assert_eq!(state.policy["executionEnabled"], Value::Bool(false));
+        assert_eq!(state.policy["advancedCapabilities"]["defaultsDisabled"], Value::Bool(true));
+        assert_eq!(state.policy["advancedCapabilities"]["workflowScriptsSupported"], Value::Bool(false));
+        assert!(state.policy["advancedCapabilities"]["banned"]
+            .as_array()
+            .expect("banned")
+            .iter()
+            .any(|value| value.as_str() == Some("worktreeCreateCleanup")));
         let reason = execution_block_reason(&data);
+        assert!(reason.contains("PI-SUBAGENT-07"), "{reason}");
+        assert!(reason.contains("PI-SUBAGENT-08"), "{reason}");
         assert!(reason.contains("PI-SUBAGENT-05"), "{reason}");
         assert!(reason.contains("PI-SUBAGENT-06"), "{reason}");
         assert!(reason.contains("PI-SUBAGENT-07"), "{reason}");
@@ -3503,13 +3749,30 @@ mod tests {
         assert_eq!(state.policy["executionEnabled"], Value::Bool(false));
         assert_eq!(state.policy["uiEnabled"], Value::Bool(true));
         assert_eq!(state.policy["automaticWiringEnabled"], Value::Bool(true));
-        assert_eq!(state.policy["blockedBy"], json!(["PI-SUBAGENT-06-desktop-acceptance", "PI-SUBAGENT-09"]));
+        assert_eq!(state.policy["blockedBy"], json!(["PI-SUBAGENT-06-desktop-acceptance", "PI-SUBAGENT-07-desktop-acceptance", "PI-SUBAGENT-08", "PI-SUBAGENT-09"]));
         assert_eq!(state.policy["intercomBridge"], "off");
         assert_eq!(state.policy["projectTrust"], "untrusted");
         assert_eq!(state.policy["policyExtensionSha256"], preflight.policy_extension_sha256);
         assert_eq!(state.policy["capabilityCeiling"]["denyExtensions"], Value::Bool(true));
         let reason = execution_block_reason(&data);
         assert!(reason.contains("PI-SUBAGENT-05") && reason.contains("PI-SUBAGENT-06"), "{reason}");
+        // PI-SUBAGENT-07: an unsupported workflow capability switch and an
+        // unknown/invalid capability file fail closed at preflight.
+        let capabilities_path = crate::native_capabilities::capabilities_path(&data);
+        for body in [
+            json!({"schema": 1, "workflowScripts": true}).to_string(),
+            json!({"schema": 1, "steer": "yes"}).to_string(),
+            json!({"schema": 1, "forkContext": true}).to_string(),
+            "not json".to_string(),
+        ] {
+            std::fs::write(&capabilities_path, &body).expect("capabilities write");
+            let error = preflight_native_policy(&bundle, &data).expect_err("invalid capabilities fail closed");
+            assert!(
+                error.contains("workflowScripts") || error.contains("capabilities") || error.contains("capability"),
+                "{body}: {error}"
+            );
+        }
+        std::fs::remove_file(&capabilities_path).expect("cleanup caps");
         // Missing capability-ceiling module in the bundle fails closed.
         std::fs::remove_file(bundle.subagents.join("bundle/capability-ceiling.js")).expect("remove");
         let error = preflight_native_policy(&bundle, &data).expect_err("missing capability module");

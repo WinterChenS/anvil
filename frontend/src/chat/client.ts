@@ -223,6 +223,17 @@ export interface AssistantObservationView {
   firstObserved?: boolean
 }
 
+/** Bounded streamed child progress metadata (PI-SUBAGENT-07 opt-in capability). */
+export interface ChildProgressView {
+  toolCount?: number
+  turnCount?: number
+  tokens?: number
+  currentTool?: string
+  activityState?: string
+  recentTools?: string[]
+  observedAtMs?: number
+}
+
 /** Layered model/thinking evidence for one child. */
 export interface ChildModelEvidenceView {
   index: number
@@ -240,6 +251,7 @@ export interface ChildModelEvidenceView {
   requestedVsReported?: string
   thinkingVsRequested?: string
   status?: string
+  progress?: ChildProgressView
 }
 
 /** Layered model/thinking evidence for a run, from events or the host status read. */
@@ -287,9 +299,33 @@ export interface NativeRunView {
   statusSource: string
   supportedControls: string[]
   steerSupported: boolean
+  steerModes?: string[]
+  explicitResumeSupported?: boolean
 }
 
 export type NativeControlAction = 'stop' | 'interrupt' | 'resume' | 'steer'
+
+/** Optional trusted-UI input for steer/targeted stop/explicit resume. */
+export interface NativeControlInput {
+  mode?: string
+  message?: string
+  targetIndex?: number
+  childId?: string
+  newRunId?: string
+}
+
+/** Steer receipt: host applied + observed upstream delivery, never compliance. */
+export interface NativeSteerReceiptView {
+  requestId: string
+  mode: string
+  modeSource: string
+  requestedTargetIndex?: number
+  deliveryStatus: 'delivered' | 'queued' | 'failed' | 'pending' | 'unknown' | string
+  targetStates?: { index: number; state: string }[]
+  runtimeState: string
+  receiptIsCompliance: boolean
+  observedAtMs: number
+}
 
 /** Receipt for one trusted-UI native run control. */
 export interface NativeControlReceipt {
@@ -300,6 +336,11 @@ export interface NativeControlReceipt {
   state: string
   started: boolean
   detail: string
+  deliveryStatus?: string
+  steer?: NativeSteerReceiptView
+  upstreamControl?: string
+  targetIndex?: number
+  childId?: string
   termination?: {
     verifiedBeforeSignal: boolean
     alreadyGone: boolean
@@ -361,6 +402,7 @@ export interface RailSubAgent {
   terminalReason?: string
   timedOut?: boolean
   asyncReceipt?: boolean
+  progress?: ChildProgressView
 }
 
 export interface RailView {
@@ -886,6 +928,10 @@ export function nativeSubagentControl(input: {
   approvalId: string
   confirm: boolean
   newRunId?: string
+  mode?: string
+  message?: string
+  targetIndex?: number
+  childId?: string
 }): Promise<NativeControlReceipt> {
   const args: Record<string, unknown> = {
     sessionId: input.sessionId,
@@ -895,6 +941,10 @@ export function nativeSubagentControl(input: {
     confirm: input.confirm,
   }
   if (input.newRunId) args.newRunId = input.newRunId
+  if (input.mode) args.mode = input.mode
+  if (input.message) args.message = input.message
+  if (typeof input.targetIndex === 'number') args.targetIndex = input.targetIndex
+  if (input.childId) args.childId = input.childId
   return hostCall<NativeControlReceipt>('native_subagents_control', args)
 }
 

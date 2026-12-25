@@ -216,6 +216,15 @@ pub struct NativeRunBinding {
     pub deadline_source: String,
     pub parent: Option<ProcessIdentity>,
     pub runner: Option<ProcessIdentity>,
+    /// Upstream parent Pi session id observed from the run's `status.json`;
+    /// used only to re-open the same isolated parent session for explicit
+    /// resume. Never inferred from task text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_session_id: Option<String>,
+    /// Previous run id when this binding was created by an explicit trusted-UI
+    /// resume (new child). Used for resume-attempt limiting and lineage only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_from: Option<String>,
     pub state: NativeRunState,
     pub state_reason: Option<String>,
     pub requires_user_action: bool,
@@ -286,6 +295,46 @@ fn validate_owner_session(owner: &str) -> Result<(), String> {
         return Err(format!("invalid native run owner session {owner:?}"));
     }
     Ok(())
+}
+
+fn validate_upstream_session_id(id: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > 4096
+        || id.chars().any(|c| c.is_control())
+    {
+        return Err("upstream session id is empty or invalid".to_string());
+    }
+    // Upstream's `resolveCurrentSessionId` returns the parent Pi session file
+    // path when the parent persists a session, and the session id otherwise.
+    // A path must be absolute with no traversal; confinement under the
+    // isolated native root is checked where the reference is used.
+    if id.contains('/') || id.contains('\\') {
+        let path = Path::new(id);
+        if !path.is_absolute()
+            || id
+                .split(['/', '\\'])
+                .any(|segment| segment == ".." || segment == ".")
+        {
+            return Err(format!(
+                "upstream session path {id:?} must be absolute without traversal"
+            ));
+        }
+        return Ok(());
+    }
+    if id.len() > 128
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(format!(
+            "upstream session id {id:?} must be a path-safe identifier"
+        ));
+    }
+    Ok(())
+}
+
+fn upstream_session_is_path(value: &str) -> bool {
+    value.contains('/') || value.contains('\\') || Path::new(value).is_absolute()
 }
 
 fn validate_optional_model(model: &Option<String>) -> Result<(), String> {
@@ -431,6 +480,12 @@ fn validate_binding(binding: &NativeRunBinding) -> Result<(), String> {
             return Err("bound runner identity is invalid".to_string());
         }
     }
+    if let Some(session_id) = &binding.upstream_session_id {
+        validate_upstream_session_id(session_id)?;
+    }
+    if let Some(resumed_from) = &binding.resumed_from {
+        validate_run_id(resumed_from)?;
+    }
     Ok(())
 }
 
@@ -446,6 +501,8 @@ pub fn create_binding(data_dir: &Path, draft: &NativeRunDraft) -> Result<NativeR
     }
     let config = load_config(data_dir)?;
     crate::native_subagents::assert_auto_resume_disabled(&config, false)?;
+    let capabilities = crate::native_capabilities::advanced_capabilities(data_dir)?;
+    let fanout = crate::native_capabilities::effective_fanout_bounds(&capabilities, &config)?;
     validate_run_id(&draft.run_id)?;
     validate_owner_session(&draft.owner_session)?;
     if draft.agents.is_empty() {
@@ -456,9 +513,77 @@ pub fn create_binding(data_dir: &Path, draft: &NativeRunDraft) -> Result<NativeR
     }
     if draft.mode == NativeRunMode::Async && draft.operation != NativeRunOperation::Single {
         return Err(
-            "async composite/workflow native runs are blocked in PI-SUBAGENT-04: upstream launches a non-detached workflow-script child without a unique per-run runner token (and has unbounded composite async defaults), so host deadline/ownership cannot be enforced safely until PI-SUBAGENT-07"
+            "async composite/workflow native runs are blocked in PI-SUBAGENT-04/07: upstream launches a non-detached workflow-script child without a unique per-run runner token (and has unbounded composite async defaults), so host deadline/ownership cannot be enforced safely until a separate workflow ownership design is approved"
                 .to_string(),
         );
+    }
+    if draft.operation != NativeRunOperation::Single {
+        crate::native_capabilities::require_switch(
+            "boundedFanout",
+            capabilities.bounded_fanout,
+            "multi-child parallel/chain fanout",
+        )?;
+        if fanout.max_depth == 0 {
+            return Err(format!(
+                "fanout depth 0 refuses multi-child operation {}; bounded fanout depth limit is 0",
+                draft.operation.as_str()
+            ));
+        }
+        if draft.agents.len() > fanout.max_spawns_per_run as usize {
+            return Err(format!(
+                "fanout refused: {} children requested, bounded maxSubagentSpawnsPerRun is {}",
+                draft.agents.len(),
+                fanout.max_spawns_per_run
+            ));
+        }
+        if draft.operation == NativeRunOperation::Parallel
+            && draft.agents.len() as u32 > fanout.max_concurrency
+        {
+            return Err(format!(
+                "fanout refused: parallel group of {} exceeds bounded concurrency limit {}",
+                draft.agents.len(),
+                fanout.max_concurrency
+            ));
+        }
+    }
+    // Host-side spawn/concurrency quotas are part of the opt-in bounded
+    // fanout capability (stricter host ceilings, never inherited from upstream
+    // defaults). Idempotent re-create of the same run id is left to the store.
+    let existing = list_bindings(data_dir).unwrap_or_default();
+    if capabilities.bounded_fanout
+        && !existing.iter().any(|binding| binding.run_id == draft.run_id)
+    {
+        let owned: Vec<&NativeRunBinding> = existing
+            .iter()
+            .filter(|binding| binding.owner_session == draft.owner_session)
+            .collect();
+        if owned.len() >= fanout.max_spawns_per_session as usize {
+            return Err(format!(
+                "spawn quota exhausted: session already has {} run(s), bounded maxSubagentSpawnsPerSession is {}",
+                owned.len(),
+                fanout.max_spawns_per_session
+            ));
+        }
+        if draft.mode == NativeRunMode::Async {
+            let active_async = owned
+                .iter()
+                .filter(|binding| {
+                    binding.mode == NativeRunMode::Async
+                        && matches!(
+                            binding.state,
+                            NativeRunState::Pending
+                                | NativeRunState::Running
+                                | NativeRunState::Unknown
+                        )
+                })
+                .count();
+            if active_async >= fanout.max_active_async_runs as usize {
+                return Err(format!(
+                    "async concurrency quota exhausted: session already has {} active async run(s), bounded maxActiveAsyncRunsPerSession is {}",
+                    active_async, fanout.max_active_async_runs
+                ));
+            }
+        }
     }
     for agent in &draft.agents {
         validate_native_role(agent)?;
@@ -517,6 +642,8 @@ pub fn create_binding(data_dir: &Path, draft: &NativeRunDraft) -> Result<NativeR
         deadline_source,
         parent: draft.parent.clone(),
         runner: None,
+        upstream_session_id: None,
+        resumed_from: None,
         state: NativeRunState::Pending,
         state_reason: None,
         requires_user_action: false,
@@ -1564,6 +1691,21 @@ pub fn observe_and_update(
     }
     updated.last_observed_at_ms = Some(now_ms);
     updated.updated_at_ms = now_ms;
+    if updated.upstream_session_id.is_none() && updated.mode == NativeRunMode::Async {
+        if let Ok(Some(status)) = run_status_snapshot(data_dir, &updated) {
+            if let Some(session_id) = status.get("sessionId").and_then(Value::as_str) {
+                let allowed = if upstream_session_is_path(session_id) {
+                    let (_, root) = native_subagents::roots(data_dir).map(|(_, root)| ((), root))?;
+                    path_is_isolated(&root, session_id)
+                } else {
+                    true
+                };
+                if allowed && validate_upstream_session_id(session_id).is_ok() {
+                    updated.upstream_session_id = Some(session_id.to_string());
+                }
+            }
+        }
+    }
     save_binding(data_dir, &updated)?;
     if crate::subagents::load_model_evidence(data_dir, &updated.run_id)?.is_some() {
         let session_files: Vec<(usize, Option<String>)> = observation
@@ -1679,7 +1821,8 @@ pub fn refresh_model_evidence(
                 NativeRunOperation::Parallel => crate::subagents::NormalizedOperation::Parallel,
                 NativeRunOperation::Chain => crate::subagents::NormalizedOperation::Chain,
             };
-            let outcome = crate::subagents::NormalizedToolOutcome {
+            let capabilities = progress_capabilities(data_dir);
+            let mut outcome = crate::subagents::NormalizedToolOutcome {
                 kind: "snapshot".to_string(),
                 mode: Some(mode),
                 mode_source: Some("binding".to_string()),
@@ -1692,6 +1835,21 @@ pub fn refresh_model_evidence(
                 conflicts: obs.conflicts.clone(),
                 ..crate::subagents::NormalizedToolOutcome::default()
             };
+            let (enabled, max_children, max_recent) = if capabilities.streaming_progress {
+                (
+                    true,
+                    capabilities.limits.streaming_max_children as usize,
+                    capabilities.limits.streaming_max_recent_tools as usize,
+                )
+            } else {
+                (false, 0, 0)
+            };
+            crate::subagents::apply_progress_capability_limits(
+                &mut outcome,
+                enabled,
+                max_children,
+                max_recent,
+            );
             document.apply_outcome(&outcome, now_ms, late);
         }
     }
@@ -1868,6 +2026,19 @@ impl NativeProjectionContext {
     }
 }
 
+/// One bounded streamed progress snapshot for one child (PI-SUBAGENT-07).
+/// Kept separate from model/thinking evidence and never includes prompt, child
+/// output, tool arguments or thinking text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeProgressView {
+    pub index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    pub status: String,
+    pub progress: crate::subagents::ChildProgress,
+}
+
 /// One outcome from projecting a normalized adapter record into the host
 /// lifecycle/evidence layer.
 #[derive(Debug, Clone, PartialEq)]
@@ -1882,6 +2053,8 @@ pub struct NativeProjection {
     pub observation: Option<UpstreamObservation>,
     pub reason: Option<String>,
     pub late: bool,
+    /// Bounded streamed progress views (only with the opt-in switch).
+    pub progress: Option<Vec<NativeProgressView>>,
 }
 
 impl NativeProjection {
@@ -1895,8 +2068,60 @@ impl NativeProjection {
             observation: None,
             reason,
             late: false,
+            progress: None,
         }
     }
+}
+
+fn progress_capabilities(data_dir: &Path) -> crate::native_capabilities::AdvancedCapabilitiesConfig {
+    crate::native_capabilities::advanced_capabilities(data_dir)
+        .unwrap_or_default()
+}
+
+fn progress_views(
+    outcome: &crate::subagents::NormalizedToolOutcome,
+    capabilities: &crate::native_capabilities::AdvancedCapabilitiesConfig,
+) -> Vec<NativeProgressView> {
+    if !capabilities.streaming_progress {
+        return Vec::new();
+    }
+    let max_children = capabilities.limits.streaming_max_children as usize;
+    outcome
+        .children
+        .iter()
+        .filter(|child| child.index < max_children)
+        .filter_map(|child| {
+            child.progress.as_ref().map(|progress| NativeProgressView {
+                index: child.index,
+                agent: child.agent.clone(),
+                status: child.status.clone(),
+                progress: progress.clone(),
+            })
+        })
+        .collect()
+}
+
+fn prepare_outcome_for_progress(
+    outcome: &crate::subagents::NormalizedToolOutcome,
+    capabilities: &crate::native_capabilities::AdvancedCapabilitiesConfig,
+) -> crate::subagents::NormalizedToolOutcome {
+    let mut stored = outcome.clone();
+    let (enabled, max_children, max_recent) = if capabilities.streaming_progress {
+        (
+            true,
+            capabilities.limits.streaming_max_children as usize,
+            capabilities.limits.streaming_max_recent_tools as usize,
+        )
+    } else {
+        (false, 0, 0)
+    };
+    crate::subagents::apply_progress_capability_limits(
+        &mut stored,
+        enabled,
+        max_children,
+        max_recent,
+    );
+    stored
 }
 
 #[derive(Debug, Clone)]
@@ -2024,6 +2249,9 @@ impl NativeEventProjector {
                 let Some(outcome) = crate::subagents::normalize_tool_outcome(record) else {
                     return Ok(vec![NativeProjection::simple("ignored", None)]);
                 };
+                let capabilities = progress_capabilities(data_dir);
+                let stored = prepare_outcome_for_progress(&outcome, &capabilities);
+                let views = progress_views(&stored, &capabilities);
                 let tool_call_id = record
                     .get("toolCallId")
                     .and_then(Value::as_str)
@@ -2032,12 +2260,24 @@ impl NativeEventProjector {
                 if let Some(key) = tool_call_id.as_deref()
                     && let Some(pending) = self.pending.get_mut(key)
                 {
-                    pending.updates.push((outcome, now_ms));
-                    return Ok(vec![NativeProjection {
+                    pending.updates.push((stored, now_ms));
+                    let recorded = NativeProjection {
                         kind: "request_recorded".to_string(),
                         tool_call_id: tool_call_id.clone(),
                         ..NativeProjection::simple("request_recorded", None)
-                    }]);
+                    };
+                    if views.is_empty() {
+                        return Ok(vec![recorded]);
+                    }
+                    return Ok(vec![
+                        recorded,
+                        NativeProjection {
+                            kind: "progress".to_string(),
+                            tool_call_id: tool_call_id.clone(),
+                            progress: Some(views),
+                            ..NativeProjection::simple("progress", None)
+                        },
+                    ]);
                 }
                 if let Some(run_id) = outcome.identity.run_id.clone() {
                     let late = load_binding(data_dir, &run_id).is_ok_and(|binding| {
@@ -2051,7 +2291,7 @@ impl NativeEventProjector {
                     let evidence = crate::subagents::record_evidence_outcome(
                         data_dir,
                         &run_id,
-                        &outcome,
+                        &stored,
                         now_ms,
                         late,
                     )?;
@@ -2061,6 +2301,7 @@ impl NativeEventProjector {
                         tool_call_id,
                         evidence,
                         late,
+                        progress: (!views.is_empty()).then_some(views),
                         ..NativeProjection::simple("observed", None)
                     }]);
                 }
@@ -2075,14 +2316,21 @@ impl NativeEventProjector {
                 let Some(outcome) = crate::subagents::normalize_tool_outcome(record) else {
                     return Ok(vec![NativeProjection::simple("ignored", None)]);
                 };
-                Ok(vec![self.project_end(
+                let capabilities = progress_capabilities(data_dir);
+                let stored = prepare_outcome_for_progress(&outcome, &capabilities);
+                let views = progress_views(&stored, &capabilities);
+                let mut projection = self.project_end(
                     data_dir,
                     owner_session,
                     record,
-                    &outcome,
+                    &stored,
                     context,
                     now_ms,
-                )?])
+                )?;
+                if !views.is_empty() {
+                    projection.progress = Some(views);
+                }
+                Ok(vec![projection])
             }
             "message_start" | "message_end" => {
                 let runs = crate::subagents::normalize_notify_record(record);
@@ -2213,6 +2461,7 @@ impl NativeEventProjector {
             evidence,
             observation: None,
             late: false,
+            progress: None,
             reason: Some(format!(
                 "subagent-notify status={} delivery_state={}",
                 run.status,
@@ -2633,6 +2882,7 @@ impl NativeEventProjector {
             observation,
             reason: None,
             late: existing_late,
+            progress: None,
         })
     }
 }
@@ -3771,6 +4021,42 @@ pub struct NativeControlRequest {
     pub new_run_id: Option<String>,
     pub requested_agents: Option<Vec<String>>,
     pub requested_timeout_ms: Option<u64>,
+    /// Steer mode (`steer` | `follow_up` | `auto`); omitted defaults to the
+    /// upstream `steer` mode and is recorded with its source, never silently
+    /// switched.
+    pub mode: Option<String>,
+    /// Steer message or explicit-resume follow-up message. Never persisted in
+    /// bindings, receipts or evidence logs.
+    pub message: Option<String>,
+    /// Targeted child stop: exact child index or child id from authoritative
+    /// status (requires the opt-in `targetedStop` switch).
+    pub target_index: Option<u32>,
+    pub child_id: Option<String>,
+}
+
+impl Default for NativeControlRequest {
+    fn default() -> Self {
+        Self {
+            approval: ApprovalRequest {
+                id: String::new(),
+                session_id: String::new(),
+                action: ApprovalAction::StopRun,
+                target: String::new(),
+                issued_at_ms: 0,
+                expires_at_ms: 0,
+                source: ApprovalSource::UserUi,
+            },
+            action: ControlAction::Stop,
+            run_id: String::new(),
+            new_run_id: None,
+            requested_agents: None,
+            requested_timeout_ms: None,
+            mode: None,
+            message: None,
+            target_index: None,
+            child_id: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3778,8 +4064,25 @@ pub struct NativeControlContext<'a> {
     pub approval: ApprovalContext,
     pub binding: &'a NativeRunBinding,
     pub config: &'a Value,
+    pub capabilities: &'a crate::native_capabilities::AdvancedCapabilitiesConfig,
     pub active_async_for_session: usize,
     pub spawns_for_session: usize,
+}
+
+/// Validated live-steer plan. The message itself is never stored in the plan
+/// or receipt; only its length/digest and the exact requested mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SteerPlan {
+    pub run_id: String,
+    pub request_id: String,
+    pub mode: String,
+    pub mode_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_index: Option<u32>,
+    pub message_bytes: usize,
+    pub message_digest: String,
+    pub approval_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3799,6 +4102,7 @@ pub enum ControlDecision {
     Stop { run_id: String, terminate: bool },
     Interrupt { run_id: String, terminate: bool },
     Resume(ResumePlan),
+    Steer(SteerPlan),
 }
 
 /// Evaluate a host-trusted control request. A model request, child result,
@@ -3845,6 +4149,34 @@ pub fn evaluate_control(
                     context.binding.state.as_str(),
                     request.action.as_str()
                 ));
+            }
+            let targeted = request.target_index.is_some() || request.child_id.is_some();
+            if targeted {
+                crate::native_capabilities::require_switch(
+                    "targetedStop",
+                    context.capabilities.targeted_stop,
+                    "targeted child stop",
+                )?;
+                if request.action != ControlAction::Stop {
+                    return Err("targeted child interrupt is not supported by the upstream control inbox; interrupt pauses the whole async run (targeted child stop is supported)".to_string());
+                }
+                if context.binding.mode != NativeRunMode::Async || context.binding.async_dir.is_none() {
+                    return Err("targeted child stop requires a host-bound async run with a verified asyncDir; foreground/sync children cannot be addressed".to_string());
+                }
+                if let Some(index) = request.target_index {
+                    if index > 1_000_000 {
+                        return Err(format!("target child index {index} is outside the bounded range"));
+                    }
+                }
+                if let Some(child_id) = &request.child_id {
+                    if child_id.trim().is_empty()
+                        || child_id.trim() != child_id
+                        || child_id.len() > 256
+                        || child_id.chars().any(char::is_control)
+                    {
+                        return Err("target child id must be a bounded printable identifier".to_string());
+                    }
+                }
             }
             let terminate = context.binding.runner.is_some();
             Ok(if request.action == ControlAction::Stop {
@@ -3935,11 +4267,78 @@ pub fn evaluate_control(
                 approval_id: request.approval.id.clone(),
             }))
         }
-        ControlAction::Steer => Err(
-            "live steer is not supported by this host for native runs; no upstream control was sent and the run was not changed"
-                .to_string(),
-        ),
+        ControlAction::Steer => {
+            crate::native_capabilities::require_switch(
+                "steer",
+                context.capabilities.steer,
+                "live steer",
+            )?;
+            if context.binding.mode != NativeRunMode::Async || context.binding.async_dir.is_none() {
+                return Err("live steer requires a host-bound async run with a verified asyncDir; foreground/sync runs are not addressable".to_string());
+            }
+            if !matches!(
+                context.binding.state,
+                NativeRunState::Pending | NativeRunState::Running | NativeRunState::Unknown
+            ) {
+                return Err(format!(
+                    "run {} is terminal ({}); steer is refused for a terminal target",
+                    context.binding.run_id,
+                    context.binding.state.as_str()
+                ));
+            }
+            if request.child_id.is_some() {
+                return Err("steer accepts an optional child index only; child id selection is not part of the upstream steer request".to_string());
+            }
+            if let Some(index) = request.target_index {
+                if index > 1_000_000 {
+                    return Err(format!("steer target index {index} is outside the bounded range"));
+                }
+            }
+            let (mode, mode_source) = match request.mode.as_deref() {
+                Some(mode) => {
+                    if !matches!(mode, "steer" | "follow_up" | "auto") {
+                        return Err(format!(
+                            "steer mode {mode:?} must be one of steer, follow_up or auto; no mode switch is applied"
+                        ));
+                    }
+                    (mode.to_string(), "request".to_string())
+                }
+                None => ("steer".to_string(), "default".to_string()),
+            };
+            let message = request
+                .message
+                .as_deref()
+                .map(str::trim)
+                .filter(|message| !message.is_empty())
+                .ok_or_else(|| "steer requires a non-empty message".to_string())?;
+            if message.chars().any(|c| c == '\0') {
+                return Err("steer message must not contain NUL".to_string());
+            }
+            let bytes = message.len();
+            if bytes > context.capabilities.limits.steer_max_message_bytes as usize {
+                return Err(format!(
+                    "steer message is {bytes} bytes; the bounded steerMaxMessageBytes limit is {}",
+                    context.capabilities.limits.steer_max_message_bytes
+                ));
+            }
+            let request_id = steer_request_id(&context.binding.run_id, &request.approval.id);
+            Ok(ControlDecision::Steer(SteerPlan {
+                run_id: context.binding.run_id.clone(),
+                request_id,
+                mode,
+                mode_source,
+                target_index: request.target_index,
+                message_bytes: bytes,
+                message_digest: sha256_hex(message.as_bytes()),
+                approval_id: request.approval.id.clone(),
+            }))
+        }
     }
+}
+
+fn steer_request_id(run_id: &str, approval_id: &str) -> String {
+    let digest = sha256_hex(format!("anvil-steer:{run_id}:{approval_id}").as_bytes());
+    format!("steer-{}-{}", &digest[..16], &digest[16..24])
 }
 
 /// Execute a host-approved stop/interrupt against the verified owned runner.
@@ -4115,6 +4514,8 @@ pub struct NativeChildEvidenceView {
     pub requested_vs_reported: String,
     pub thinking_vs_requested: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<crate::subagents::ChildProgress>,
 }
 
 /// Sanitized evidence document carried by the host status view.
@@ -4182,15 +4583,56 @@ pub struct NativeRunStatusView {
     pub model_evidence: Option<NativeEvidenceView>,
     /// Stable source layer for the state shown: `host_binding`.
     pub status_source: String,
-    /// Host-supported controls for this state. Steer is deliberately absent:
-    /// the host does not implement live upstream steer in this build.
+    /// Host-supported controls for this state (`interrupt`/`stop`/`resume`);
+    /// steer is reported separately through `steerSupported`/`steerModes`.
     pub supported_controls: Vec<String>,
     pub steer_supported: bool,
+    /// Exact steer modes exposed by the host when `steerSupported` is true;
+    /// empty otherwise. Never inferred from the UI copy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steer_modes: Vec<String>,
+    /// True only when the opt-in `explicitResume` switch is enabled; the UI
+    /// then collects a follow-up message and the host starts a new upstream
+    /// child after revalidation.
+    #[serde(default)]
+    pub explicit_resume_supported: bool,
+}
+
+/// One steer target's observed upstream delivery state. `delivered` means the
+/// child consumed the input (a user message matched), not that the model
+/// complied with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SteerTargetView {
+    pub index: u32,
+    pub state: String,
+}
+
+/// Host-side steer receipt: `applied` is the host's committed request write;
+/// `delivery` is observed from the upstream `status.json` steering record.
+/// This is never model compliance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeSteerReceiptView {
+    pub request_id: String,
+    pub mode: String,
+    pub mode_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_target_index: Option<u32>,
+    /// `delivered` | `queued` | `failed` | `pending` | `unknown`.
+    pub delivery_status: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_states: Vec<SteerTargetView>,
+    pub runtime_state: String,
+    /// Always false: an acknowledgement or consumption is not compliance.
+    pub receipt_is_compliance: bool,
+    pub observed_at_ms: u64,
 }
 
 /// Receipt for one trusted-UI control action. `phase` distinguishes a host
 /// receipt (`applied`) from a validated resume plan (`planned`); `started`
-/// says whether the host actually applied/started something (resume is false).
+/// says whether the host actually applied/started something (resume is false
+/// in plan mode and true after an explicit opt-in upstream resume).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeControlReceipt {
@@ -4206,6 +4648,22 @@ pub struct NativeControlReceipt {
     pub termination: Option<TerminationOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_plan: Option<ResumePlan>,
+    /// Host-observed delivery status for steer (`delivered`/`queued`/...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_status: Option<String>,
+    /// Detailed steer receipt separating host application, upstream delivery
+    /// and runtime state; explicitly not model compliance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer: Option<NativeSteerReceiptView>,
+    /// Which upstream control mechanism applied the action (`upstream-steer-inbox`,
+    /// `upstream-stop-inbox`, `upstream-interrupt-inbox`, `upstream-resume-rpc`,
+    /// `verified-termination`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_control: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_id: Option<String>,
     pub detail: String,
 }
 
@@ -4234,6 +4692,7 @@ fn evidence_view(document: &crate::subagents::ModelEvidenceDocument) -> NativeEv
             requested_vs_reported: child.requested_vs_reported.clone(),
             thinking_vs_requested: child.thinking_vs_requested.clone(),
             status: child.status.clone(),
+            progress: child.progress.clone(),
         })
         .collect();
     let first = document.children.first();
@@ -4284,7 +4743,25 @@ fn supported_controls(state: NativeRunState) -> Vec<String> {
 fn run_status_view(
     binding: &NativeRunBinding,
     evidence: Option<&crate::subagents::ModelEvidenceDocument>,
+    capabilities: &crate::native_capabilities::AdvancedCapabilitiesConfig,
 ) -> NativeRunStatusView {
+    let live = matches!(
+        binding.state,
+        NativeRunState::Pending | NativeRunState::Running | NativeRunState::Unknown
+    );
+    let steer_supported = capabilities.steer
+        && binding.mode == NativeRunMode::Async
+        && binding.async_dir.is_some()
+        && live;
+    let steer_modes = if steer_supported {
+        vec![
+            "steer".to_string(),
+            "follow_up".to_string(),
+            "auto".to_string(),
+        ]
+    } else {
+        Vec::new()
+    };
     NativeRunStatusView {
         run_id: binding.run_id.clone(),
         tool_call_id: evidence.and_then(|document| document.identity.tool_call_id.clone()),
@@ -4308,7 +4785,9 @@ fn run_status_view(
         model_evidence: evidence.map(evidence_view),
         status_source: "host_binding".to_string(),
         supported_controls: supported_controls(binding.state),
-        steer_supported: false,
+        steer_supported,
+        steer_modes,
+        explicit_resume_supported: capabilities.explicit_resume,
     }
 }
 
@@ -4351,13 +4830,14 @@ pub fn session_run_statuses(
     }
     let config = load_config(data_dir)?;
     crate::native_subagents::assert_auto_resume_disabled(&config, false)?;
+    let capabilities = crate::native_capabilities::advanced_capabilities(data_dir)?;
     let mut out = Vec::new();
     for binding in list_bindings(data_dir)? {
         if binding.owner_session != owner_session {
             continue;
         }
         let evidence = crate::subagents::load_model_evidence(data_dir, &binding.run_id)?;
-        out.push(run_status_view(&binding, evidence.as_ref()));
+        out.push(run_status_view(&binding, evidence.as_ref(), &capabilities));
     }
     Ok(out)
 }
@@ -4372,9 +4852,10 @@ pub fn session_run_status(
     ensure_native_mode_for_control(data_dir)?;
     let config = load_config(data_dir)?;
     crate::native_subagents::assert_auto_resume_disabled(&config, false)?;
+    let capabilities = crate::native_capabilities::advanced_capabilities(data_dir)?;
     let binding = load_owned_binding(data_dir, owner_session, run_id)?;
     let evidence = crate::subagents::load_model_evidence(data_dir, &binding.run_id)?;
-    Ok(run_status_view(&binding, evidence.as_ref()))
+    Ok(run_status_view(&binding, evidence.as_ref(), &capabilities))
 }
 
 /// Reattach to a native run: validate ownership and, only for a live binding,
@@ -4390,6 +4871,7 @@ pub fn reattach_session_run(
     ensure_native_mode_for_control(data_dir)?;
     let config = load_config(data_dir)?;
     crate::native_subagents::assert_auto_resume_disabled(&config, false)?;
+    let capabilities = crate::native_capabilities::advanced_capabilities(data_dir)?;
     let mut binding = load_owned_binding(data_dir, owner_session, run_id)?;
     if matches!(
         binding.state,
@@ -4404,7 +4886,7 @@ pub fn reattach_session_run(
         binding = updated;
     }
     let evidence = crate::subagents::load_model_evidence(data_dir, &binding.run_id)?;
-    Ok(run_status_view(&binding, evidence.as_ref()))
+    Ok(run_status_view(&binding, evidence.as_ref(), &capabilities))
 }
 
 fn generate_resume_run_id(
@@ -4432,6 +4914,1064 @@ fn generate_resume_run_id(
     Err("could not allocate a unique resume run id".to_string())
 }
 
+
+// ---------------------------------------------------------------------------
+// PI-SUBAGENT-07 upstream control inbox + explicit resume bridge
+// ---------------------------------------------------------------------------
+
+/// Host context for explicit resume (bundled runtime + validated model data).
+#[derive(Debug, Clone, Default)]
+pub struct NativeControlHost<'a> {
+    pub bundle: Option<&'a BundledPi>,
+    pub parent_model: Option<String>,
+    pub catalog: Vec<crate::subagents::ModelCatalogEntry>,
+}
+
+fn run_status_snapshot(
+    data_dir: &Path,
+    binding: &NativeRunBinding,
+) -> Result<Option<Value>, String> {
+    let Some(artifacts) = run_artifact_paths(data_dir, binding)? else {
+        return Ok(None);
+    };
+    match read_bounded(&artifacts.status, MAX_ARTIFACT_BYTES)? {
+        None => Ok(None),
+        Some(bytes) => {
+            let value: Value = serde_json::from_slice(&bytes)
+                .map_err(|error| format!("status.json is not valid JSON: {error}"))?;
+            if let Some(found) = run_id_of(&value) {
+                if found != binding.run_id {
+                    return Err(format!(
+                        "status.json belongs to run {found}, not {}",
+                        binding.run_id
+                    ));
+                }
+            }
+            Ok(Some(value))
+        }
+    }
+}
+
+fn raw_status_state(status: &Value) -> String {
+    status
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+fn status_is_live_state(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "running" | "queued" | "pending" | "starting" | "active"
+    )
+}
+
+fn status_is_terminal_state(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "complete" | "completed" | "done" | "success" | "succeeded" | "failed" | "error"
+            | "errored" | "cancelled" | "canceled" | "stopped" | "aborted" | "timed_out"
+            | "timedout" | "timeout" | "deadline_exceeded" | "paused" | "interrupted"
+    )
+}
+
+fn control_inbox_dir(data_dir: &Path, binding: &NativeRunBinding) -> Result<PathBuf, String> {
+    let async_dir = binding.async_dir.as_deref().ok_or_else(|| {
+        "upstream control inbox requires a host-bound async run with a verified asyncDir".to_string()
+    })?;
+    validate_async_dir(data_dir, &binding.run_id, async_dir)?;
+    let async_path = PathBuf::from(async_dir);
+    if !async_path.is_dir() {
+        return Err(format!(
+            "async run directory {} is not live; upstream control inbox is unavailable",
+            async_path.display()
+        ));
+    }
+    let control = async_path.join("control");
+    match std::fs::symlink_metadata(&control) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("upstream control inbox path is not a regular directory".to_string());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            ensure_private_dir(&control)?;
+        }
+        Err(error) => return Err(format!("stat control inbox: {error}")),
+    }
+    Ok(control)
+}
+
+fn ensure_control_subdir(control: &Path, name: &str) -> Result<PathBuf, String> {
+    let dir = control.join(name);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!("control inbox subdirectory {name} is invalid"));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            ensure_private_dir(&dir)?;
+        }
+        Err(error) => return Err(format!("stat control inbox subdirectory {name}: {error}")),
+    }
+    Ok(dir)
+}
+
+fn write_control_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
+    if path.exists() {
+        return Err(format!(
+            "control request {} already exists (duplicate request id rejected)",
+            path.display()
+        ));
+    }
+    let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "control request path has no file name".to_string())?;
+    let temporary = path.with_file_name(format!("{file_name}.tmp"));
+    write_private_file(&temporary, &bytes)?;
+    std::fs::rename(&temporary, path)
+        .map_err(|error| format!("commit control request {}: {error}", path.display()))?;
+    Ok(())
+}
+
+fn steering_observation_from_status(
+    status: &Value,
+    request_id: &str,
+) -> Option<(String, Vec<SteerTargetView>)> {
+    let recent = status.pointer("/steering/recent")?.as_array()?;
+    let entry = recent
+        .iter()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(request_id))?;
+    let mut targets = Vec::new();
+    if let Some(list) = entry.get("targets").and_then(Value::as_array) {
+        for target in list {
+            targets.push(SteerTargetView {
+                index: target.get("index").and_then(Value::as_u64).unwrap_or(0) as u32,
+                state: target
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string(),
+            });
+        }
+    }
+    let states: Vec<&str> = targets.iter().map(|target| target.state.as_str()).collect();
+    let delivery_status = if !states.is_empty()
+        && states
+            .iter()
+            .all(|state| matches!(*state, "delivered" | "recovered"))
+    {
+        "delivered"
+    } else if !states.is_empty()
+        && states
+            .iter()
+            .all(|state| matches!(*state, "failed" | "late"))
+    {
+        "failed"
+    } else if states
+        .iter()
+        .any(|state| matches!(*state, "queued" | "routed" | "scheduled" | "pending"))
+    {
+        "queued"
+    } else if states.is_empty() {
+        "unknown"
+    } else {
+        "failed"
+    };
+    Some((delivery_status.to_string(), targets))
+}
+
+fn wait_steer_delivery(
+    data_dir: &Path,
+    binding: &NativeRunBinding,
+    request_id: &str,
+    timeout_ms: u64,
+) -> Result<(Option<(String, Vec<SteerTargetView>)>, u64), String> {
+    let started = Instant::now();
+    let mut last = None;
+    loop {
+        if let Some(status) = run_status_snapshot(data_dir, binding)? {
+            if let Some(observed) = steering_observation_from_status(&status, request_id) {
+                if matches!(observed.0.as_str(), "delivered" | "failed") {
+                    return Ok((Some(observed), started.elapsed().as_millis() as u64));
+                }
+                last = Some(observed);
+            }
+        }
+        let elapsed = started.elapsed().as_millis() as u64;
+        if elapsed >= timeout_ms {
+            if last.is_none() {
+                if let Some(status) = run_status_snapshot(data_dir, binding)? {
+                    last = steering_observation_from_status(&status, request_id);
+                }
+            }
+            return Ok((last, elapsed));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn child_target_from_status(
+    status: &Value,
+    target_index: Option<u32>,
+    child_id: Option<&str>,
+) -> Result<(u32, String, String), String> {
+    let steps = status
+        .get("steps")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if steps.is_empty() {
+        return Err("authoritative status has no child steps to target".to_string());
+    }
+    if let Some(child_id) = child_id {
+        let mut matches: Vec<(usize, String, String)> = Vec::new();
+        for (index, step) in steps.iter().enumerate() {
+            let mut candidates: Vec<String> = Vec::new();
+            for key in ["childId", "workflowKey", "runId"] {
+                if let Some(value) = step.get(key).and_then(Value::as_str) {
+                    candidates.push(value.to_string());
+                }
+            }
+            candidates.push(format!("step:{index}"));
+            if candidates.iter().any(|candidate| candidate == child_id) {
+                let canonical = candidates
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| format!("step:{index}"));
+                let status = step
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                matches.push((index, canonical, status));
+            }
+        }
+        if matches.len() > 1 {
+            return Err(format!(
+                "child id {child_id:?} is ambiguous in the authoritative status"
+            ));
+        }
+        let (index, canonical, step_status) = matches
+            .pop()
+            .ok_or_else(|| format!("child id {child_id:?} was not found in the run status"))?;
+        if let Some(explicit) = target_index {
+            if explicit as usize != index {
+                return Err(format!(
+                    "child id {child_id:?} resolves to index {index}, not requested index {explicit}"
+                ));
+            }
+        }
+        return Ok((index as u32, canonical, step_status));
+    }
+    let index = target_index.ok_or_else(|| "missing child target".to_string())? as usize;
+    let step = steps
+        .get(index)
+        .ok_or_else(|| format!("child index {index} is out of range ({} children)", steps.len()))?;
+    let canonical = step
+        .get("childId")
+        .or_else(|| step.get("workflowKey"))
+        .or_else(|| step.get("runId"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("step:{index}"));
+    let status = step
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    Ok((index as u32, canonical, status))
+}
+
+fn step_status_from_status(status: &Value, index: u32) -> Option<String> {
+    status
+        .get("steps")
+        .and_then(Value::as_array)
+        .and_then(|steps| steps.get(index as usize))
+        .and_then(|step| step.get("status"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn runner_gone_for_binding(_data_dir: &Path, binding: &NativeRunBinding) -> Result<bool, String> {
+    if let Some(runner) = &binding.runner {
+        let rows = list_processes()?;
+        return Ok(!process_is_alive(runner, &rows));
+    }
+    if binding.mode == NativeRunMode::Async {
+        let rows = list_processes()?;
+        return Ok(find_runner_row(&rows, &binding.run_id).is_none());
+    }
+    Ok(true)
+}
+
+fn wait_for_predicate(
+    timeout: Duration,
+    mut check: impl FnMut() -> Result<bool, String>,
+) -> Result<bool, String> {
+    let started = Instant::now();
+    loop {
+        if check()? {
+            return Ok(true);
+        }
+        if started.elapsed() >= timeout {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn execute_steer_control(
+    data_dir: &Path,
+    binding: &mut NativeRunBinding,
+    request: &NativeControlRequest,
+    plan: &SteerPlan,
+    capabilities: &crate::native_capabilities::AdvancedCapabilitiesConfig,
+    now_ms: u64,
+) -> Result<NativeControlReceipt, String> {
+    let message = request
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .ok_or_else(|| "steer requires a non-empty message".to_string())?;
+    let status = run_status_snapshot(data_dir, binding)?
+        .ok_or_else(|| "steer requires a live authoritative status.json; no request was sent".to_string())?;
+    let raw_state = raw_status_state(&status);
+    if !status_is_live_state(&raw_state) {
+        if status_is_terminal_state(&raw_state) {
+            let (updated, _) = observe_and_update(data_dir, &binding.run_id, now_ms)?;
+            let _ = updated.requires_user_action;
+            return Err(format!(
+                "upstream target is already terminal ({raw_state}); steer refused"
+            ));
+        }
+        return Err(format!(
+            "upstream run state {raw_state:?} is not steerable (running/queued required); no request was sent"
+        ));
+    }
+    let control = control_inbox_dir(data_dir, binding)?;
+    let steer_dir = ensure_control_subdir(&control, "steer-requests")?;
+    if control.join("steer-inbox-closed.json").exists() {
+        return Err("upstream steer inbox is closed; the run stopped accepting steering and no request was sent".to_string());
+    }
+    let pending = std::fs::read_dir(&steer_dir)
+        .map_err(|error| format!("read steer inbox: {error}"))?
+        .filter_map(std::result::Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".json"))
+        .count();
+    if pending >= capabilities.limits.steer_max_pending_per_run as usize {
+        return Err(format!(
+            "steer queue bound reached: {pending} pending request(s), bounded steerMaxPendingPerRun is {}",
+            capabilities.limits.steer_max_pending_per_run
+        ));
+    }
+    let file_name = format!("{:013}-{}.json", now_ms, plan.request_id);
+    let request_path = steer_dir.join(file_name);
+    let mut body = json!({
+        "type": "steer",
+        "id": plan.request_id,
+        "ts": now_ms,
+        "message": message,
+        "mode": plan.mode,
+        "source": "anvil-host-ui",
+    });
+    if let Some(index) = plan.target_index {
+        body["targetIndex"] = json!(index);
+    }
+    write_control_json_atomic(&request_path, &body)?;
+    let (observed, waited_ms) = wait_steer_delivery(
+        data_dir,
+        binding,
+        &plan.request_id,
+        capabilities.limits.steer_receipt_timeout_ms as u64,
+    )?;
+    let observed_at_ms = now_ms.saturating_add(waited_ms);
+    let updated = observe_and_update(data_dir, &binding.run_id, observed_at_ms)
+        .map(|(binding, _)| binding)
+        .unwrap_or_else(|_| binding.clone());
+    *binding = updated;
+    let (delivery_status, target_states) =
+        observed.unwrap_or_else(|| ("pending".to_string(), Vec::new()));
+    let runtime_state = run_status_snapshot(data_dir, binding)
+        .ok()
+        .flatten()
+        .map(|status| raw_status_state(&status))
+        .unwrap_or_else(|| binding.state.as_str().to_string());
+    let steer = NativeSteerReceiptView {
+        request_id: plan.request_id.clone(),
+        mode: plan.mode.clone(),
+        mode_source: plan.mode_source.clone(),
+        requested_target_index: plan.target_index,
+        delivery_status: delivery_status.clone(),
+        target_states,
+        runtime_state: runtime_state.clone(),
+        receipt_is_compliance: false,
+        observed_at_ms,
+    };
+    Ok(NativeControlReceipt {
+        action: "steer".to_string(),
+        run_id: plan.run_id.clone(),
+        new_run_id: None,
+        phase: "applied".to_string(),
+        state: binding.state.as_str().to_string(),
+        started: false,
+        termination: None,
+        resume_plan: None,
+        delivery_status: Some(delivery_status.clone()),
+        steer: Some(steer),
+        upstream_control: Some("upstream-steer-inbox".to_string()),
+        target_index: plan.target_index,
+        child_id: None,
+        detail: format!(
+            "host applied steer request {} (mode {} from {}); upstream delivery status is {delivery_status} for runtime state {runtime_state}; an acknowledgement/consumption is not model compliance",
+            plan.request_id, plan.mode, plan.mode_source
+        ),
+    })
+}
+
+fn execute_upstream_stop_or_interrupt(
+    data_dir: &Path,
+    binding: &mut NativeRunBinding,
+    action: ControlAction,
+    request: &NativeControlRequest,
+    capabilities: &crate::native_capabilities::AdvancedCapabilitiesConfig,
+    now_ms: u64,
+    grace: Duration,
+) -> Result<(TerminationOutcome, String, Option<u32>, Option<String>), String> {
+    let timeout = Duration::from_millis(capabilities.limits.control_grace_ms as u64);
+    let status = run_status_snapshot(data_dir, binding)?;
+    let Some(status) = status else {
+        return Err("upstream control requires an authoritative status.json; no request was sent".to_string());
+    };
+    let raw_state = raw_status_state(&status);
+    if status_is_terminal_state(&raw_state) {
+        let (updated, _) = observe_and_update(data_dir, &binding.run_id, now_ms)?;
+        let _ = updated;
+        return Err(format!(
+            "upstream target is already terminal ({raw_state}); {} refused",
+            action.as_str()
+        ));
+    }
+    if !status_is_live_state(&raw_state) {
+        return Err(format!(
+            "upstream run state {raw_state:?} is not stoppable/interruptible"
+        ));
+    }
+    if binding.runner.is_none() && binding.mode == NativeRunMode::Async {
+        let rows = list_processes()?;
+        let _ = bind_runner_identity(data_dir, binding, &rows, now_ms);
+    }
+    let control = control_inbox_dir(data_dir, binding)?;
+    match action {
+        ControlAction::Stop => {
+            if request.target_index.is_some() || request.child_id.is_some() {
+                let (index, canonical, step_status) = child_target_from_status(
+                    &status,
+                    request.target_index,
+                    request.child_id.as_deref(),
+                )?;
+                if !matches!(step_status.as_str(), "pending" | "running") {
+                    return Err(format!(
+                        "target child {} in state {step_status} is already terminal; targeted stop refused",
+                        index
+                    ));
+                }
+                let stop_dir = ensure_control_subdir(&control, "stop-requests")?;
+                if control.join("stop-inbox-closed.json").exists() {
+                    return Err("upstream stop inbox is closed; retry after the runner is observed to exit".to_string());
+                }
+                let file_name = format!("{:013}-{}.json", now_ms, sha256_hex(format!("stop:{}:{}", binding.run_id, request.approval.id).as_bytes()));
+                let request_path = stop_dir.join(file_name);
+                let body = json!({
+                    "type": "stop",
+                    "ts": now_ms,
+                    "source": "anvil-host-ui-targeted-child",
+                    "targetIndex": index,
+                    "childId": canonical,
+                });
+                write_control_json_atomic(&request_path, &body)?;
+                let stopped_child = wait_for_predicate(timeout, || {
+                    let current = run_status_snapshot(data_dir, binding)?;
+                    Ok(match current {
+                        Some(current) => {
+                            let state = raw_status_state(&current);
+                            let step = step_status_from_status(&current, index);
+                            let step_stopped = step.as_deref() == Some("stopped");
+                            let other_active = current
+                                .get("steps")
+                                .and_then(Value::as_array)
+                                .map(|steps| {
+                                    steps.iter().enumerate().any(|(other_index, step)| {
+                                        other_index != index as usize
+                                            && matches!(
+                                                step.get("status").and_then(Value::as_str),
+                                                Some("pending" | "running" | "paused")
+                                            )
+                                    })
+                                })
+                                .unwrap_or(false);
+                            if !step_stopped {
+                                false
+                            } else if other_active {
+                                true
+                            } else {
+                                // The stopped child was the last active step: wait
+                                // for the runner terminal state/process exit so the
+                                // receipt does not race a half-published stop.
+                                status_is_terminal_state(&state)
+                                    && runner_gone_for_binding(data_dir, binding)?
+                            }
+                        }
+                        None => true,
+                    })
+                })?;
+                if stopped_child {
+                    let (updated, _) = observe_and_update(data_dir, &binding.run_id, now_ms)?;
+                    *binding = updated;
+                    let gone = runner_gone_for_binding(data_dir, binding)?;
+                    let other_active = run_status_snapshot(data_dir, binding)
+                        .ok()
+                        .flatten()
+                        .map(|current| {
+                            current
+                                .get("steps")
+                                .and_then(Value::as_array)
+                                .map(|steps| {
+                                    steps.iter().enumerate().any(|(other_index, step)| {
+                                        other_index != index as usize
+                                            && matches!(
+                                                step.get("status").and_then(Value::as_str),
+                                                Some("pending" | "running" | "paused")
+                                            )
+                                    })
+                                })
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(false);
+                    // A single targeted stop that leaves no active child makes
+                    // upstream publish `failed` (the child was aborted); the
+                    // trusted user stop owns this terminal state, so classify it
+                    // as cancelled without wake/retry instead of a failure.
+                    if !other_active
+                        && matches!(
+                            binding.state,
+                            NativeRunState::Failed | NativeRunState::Completed | NativeRunState::Cancelled
+                        )
+                    {
+                        update_binding(data_dir, &binding.run_id, now_ms, |binding| {
+                            binding.state = NativeRunState::Cancelled;
+                            binding.requires_user_action = true;
+                            binding.state_reason = Some(
+                                "targeted child stopped by trusted UI user action (last active child); no retry or wake".to_string(),
+                            );
+                        })?;
+                        *binding = load_binding(data_dir, &binding.run_id)?;
+                    }
+                    return Ok((
+                        TerminationOutcome {
+                            verified_before_signal: false,
+                            already_gone: gone,
+                            signaled: false,
+                            gone,
+                            used_sigkill: false,
+                            detail: format!(
+                                "upstream targeted child stop acknowledged for child {} (index {})",
+                                canonical, index
+                            ),
+                        },
+                        "upstream-stop-inbox-targeted".to_string(),
+                        Some(index),
+                        Some(canonical),
+                    ));
+                }
+                // Targeted child stop was not observed within the grace bound:
+                // fall back to the verified owned-runner termination so no
+                // orphan remains, and record the wider fallback explicitly.
+                let outcome = execute_stop_or_interrupt(data_dir, binding, ControlAction::Stop, now_ms, grace)?;
+                return Ok((
+                    outcome,
+                    "verified-termination-fallback".to_string(),
+                    Some(index),
+                    Some(canonical),
+                ));
+            }
+            let stop_dir = ensure_control_subdir(&control, "stop-requests")?;
+            if control.join("stop-inbox-closed.json").exists() {
+                return Err("upstream stop inbox is closed; retry after the runner is observed to exit".to_string());
+            }
+            let file_name = format!("{:013}-{}.json", now_ms, sha256_hex(format!("stop:{}:{}", binding.run_id, request.approval.id).as_bytes()));
+            let request_path = stop_dir.join(file_name);
+            write_control_json_atomic(
+                &request_path,
+                &json!({"type": "stop", "ts": now_ms, "source": "anvil-host-ui"}),
+            )?;
+            let finished = wait_for_predicate(timeout, || {
+                let current = run_status_snapshot(data_dir, binding)?;
+                let state = current.as_ref().map(raw_status_state).unwrap_or_else(|| "unknown".to_string());
+                Ok(status_is_terminal_state(&state) && runner_gone_for_binding(data_dir, binding)?)
+            })?;
+            if finished {
+                let (updated, _) = observe_and_update(data_dir, &binding.run_id, now_ms)?;
+                *binding = updated;
+                update_binding(data_dir, &binding.run_id, now_ms, |binding| {
+                    if binding.state == NativeRunState::Cancelled
+                        || binding.state == NativeRunState::Completed
+                        || binding.state == NativeRunState::Failed
+                    {
+                        if binding.state == NativeRunState::Completed {
+                            binding.state = NativeRunState::Cancelled;
+                        }
+                    } else {
+                        binding.state = NativeRunState::Cancelled;
+                    }
+                    binding.requires_user_action = true;
+                    binding.state_reason = Some("stopped by trusted UI user action (upstream stop inbox); no retry".to_string());
+                })?;
+                *binding = load_binding(data_dir, &binding.run_id)?;
+                let gone = runner_gone_for_binding(data_dir, binding)?;
+                return Ok((
+                    TerminationOutcome {
+                        verified_before_signal: false,
+                        already_gone: gone,
+                        signaled: false,
+                        gone,
+                        used_sigkill: false,
+                        detail: "upstream stop request acknowledged and runner exited".to_string(),
+                    },
+                    "upstream-stop-inbox".to_string(),
+                    None,
+                    None,
+                ));
+            }
+            let outcome = execute_stop_or_interrupt(data_dir, binding, ControlAction::Stop, now_ms, grace)?;
+            Ok((outcome, "verified-termination-fallback".to_string(), None, None))
+        }
+        ControlAction::Interrupt => {
+            if request.target_index.is_some() || request.child_id.is_some() {
+                return Err("targeted child interrupt is not supported; interrupt pauses the whole async run".to_string());
+            }
+            if control.join("stop-inbox-closed.json").exists() {
+                return Err("upstream interrupt inbox is closed; retry after the runner is observed to exit".to_string());
+            }
+            let request_path = control.join("interrupt.json");
+            let temporary = control.join("interrupt.json.tmp");
+            write_private_file(
+                &temporary,
+                &serde_json::to_vec(&json!({"type": "interrupt", "ts": now_ms, "source": "anvil-host-ui"}))
+                    .map_err(|error| error.to_string())?,
+            )?;
+            std::fs::rename(&temporary, &request_path)
+                .map_err(|error| format!("commit interrupt request: {error}"))?;
+            let paused = wait_for_predicate(timeout, || {
+                let current = run_status_snapshot(data_dir, binding)?;
+                let state = current.as_ref().map(raw_status_state).unwrap_or_else(|| "unknown".to_string());
+                Ok(state == "paused" && runner_gone_for_binding(data_dir, binding)?)
+            })?;
+            if paused {
+                let (updated, _) = observe_and_update(data_dir, &binding.run_id, now_ms)?;
+                *binding = updated;
+                update_binding(data_dir, &binding.run_id, now_ms, |binding| {
+                    binding.state = NativeRunState::Interrupted;
+                    binding.requires_user_action = true;
+                    binding.state_reason = Some(
+                        "interrupted (paused) by trusted UI user action via upstream interrupt inbox; requires an explicit new child to resume"
+                            .to_string(),
+                    );
+                })?;
+                *binding = load_binding(data_dir, &binding.run_id)?;
+                let gone = runner_gone_for_binding(data_dir, binding)?;
+                return Ok((
+                    TerminationOutcome {
+                        verified_before_signal: false,
+                        already_gone: gone,
+                        signaled: false,
+                        gone,
+                        used_sigkill: false,
+                        detail: "upstream interrupt paused the run and the runner exited".to_string(),
+                    },
+                    "upstream-interrupt-inbox".to_string(),
+                    None,
+                    None,
+                ));
+            }
+            let outcome = execute_stop_or_interrupt(data_dir, binding, ControlAction::Interrupt, now_ms, grace)?;
+            Ok((outcome, "verified-termination-fallback".to_string(), None, None))
+        }
+        _ => Err("execute_upstream_stop_or_interrupt accepts stop or interrupt".to_string()),
+    }
+}
+
+fn validate_resume_model(
+    binding: &NativeRunBinding,
+    host: &NativeControlHost<'_>,
+) -> Result<String, String> {
+    let model = host
+        .parent_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_string)
+        .or_else(|| binding.requested.model.clone())
+        .ok_or_else(|| "explicit resume requires a validated parent or child model; none is configured".to_string())?;
+    let parent_pair = crate::subagents::split_provider_id(&model);
+    let parent_model = parent_pair
+        .0
+        .as_ref()
+        .filter(|provider| !provider.is_empty())
+        .map(|provider| (provider.clone(), parent_pair.1.clone()));
+    if host.parent_model.is_some() && parent_model.is_none() {
+        return Err(format!(
+            "explicit resume parent model {model:?} has no provider/id; model revalidation fails closed"
+        ));
+    }
+    let (requested_model, requested_thinking) = match binding.requested.model.as_deref() {
+        Some(raw) => {
+            let (value, suffix) = crate::subagents::model_value_from_raw(
+                raw,
+                crate::subagents::SOURCE_EXPLICIT_TOOL_ARG,
+            );
+            let thinking = match binding.requested.thinking.as_deref() {
+                Some(level) => crate::subagents::ModelValue::known(
+                    level,
+                    crate::subagents::SOURCE_MODEL_SUFFIX,
+                    Some(level.to_string()),
+                ),
+                None => match suffix {
+                    Some(level) => crate::subagents::ModelValue::known(
+                        &level,
+                        crate::subagents::SOURCE_MODEL_SUFFIX,
+                        Some(format!(":{level}")),
+                    ),
+                    None => crate::subagents::ModelValue::default(),
+                },
+            };
+            (value, thinking)
+        }
+        None => (
+            crate::subagents::ModelValue {
+                value: None,
+                source: crate::subagents::SOURCE_PARENT_INHERITANCE.to_string(),
+                raw: Some("inherit".to_string()),
+            },
+            match binding.requested.thinking.as_deref() {
+                Some(level) => crate::subagents::ModelValue::known(
+                    level,
+                    crate::subagents::SOURCE_MODEL_SUFFIX,
+                    Some(level.to_string()),
+                ),
+                None => crate::subagents::ModelValue::default(),
+            },
+        ),
+    };
+    crate::subagents::validate_requested_model(
+        &requested_model,
+        &requested_thinking,
+        parent_model.as_ref(),
+        &host.catalog,
+    )
+    .map_err(|error| format!("explicit resume model/permission revalidation failed: {error}"))?;
+    Ok(model)
+}
+
+fn read_bounded_text(path: &Path, max_bytes: u64) -> Result<Option<String>, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!("{} must be a regular file", path.display()));
+            }
+            if meta.len() > max_bytes {
+                return Err(format!("{} exceeds the bounded read limit", path.display()));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("stat {}: {error}", path.display())),
+    }
+    std::fs::read_to_string(path)
+        .map(Some)
+        .map_err(|error| format!("read {}: {error}", path.display()))
+}
+
+fn kill_direct_child(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn execute_explicit_resume(
+    data_dir: &Path,
+    binding: &NativeRunBinding,
+    request: &NativeControlRequest,
+    plan: &ResumePlan,
+    capabilities: &crate::native_capabilities::AdvancedCapabilitiesConfig,
+    host: &NativeControlHost<'_>,
+    now_ms: u64,
+) -> Result<NativeControlReceipt, String> {
+    if binding.mode != NativeRunMode::Async || binding.async_dir.is_none() {
+        return Err("explicit resume is limited to host-bound async runs; sync/foreground runs cannot be resumed".to_string());
+    }
+    let message = request
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .ok_or_else(|| "explicit resume requires a non-empty trusted-UI follow-up message".to_string())?;
+    if message.chars().any(|c| c == '\0') {
+        return Err("resume follow-up message must not contain NUL".to_string());
+    }
+    if message.len() > capabilities.limits.resume_max_message_bytes as usize {
+        return Err(format!(
+            "resume follow-up message is {} bytes; bounded resumeMaxMessageBytes is {}",
+            message.len(),
+            capabilities.limits.resume_max_message_bytes
+        ));
+    }
+    let bundle = host
+        .bundle
+        .ok_or_else(|| "explicit resume requires the bundled Pi runtime; host control bridge is unavailable".to_string())?;
+    let model = validate_resume_model(binding, host)?;
+    if let Some(parent) = &binding.parent {
+        let rows = list_processes()?;
+        if process_is_alive(parent, &rows) {
+            return Err("explicit resume requires the original parent Pi session to be closed; a live parent keeps ownership and may hold the session".to_string());
+        }
+    }
+    // Resume attempt bound and lineage.
+    let existing = list_bindings(data_dir)?;
+    let attempted = existing
+        .iter()
+        .filter(|entry| entry.resumed_from.as_deref() == Some(binding.run_id.as_str()))
+        .count();
+    if attempted >= capabilities.limits.resume_max_attempts_per_run as usize {
+        return Err(format!(
+            "explicit resume rejected: previous run already has {attempted} resumed child(ren), bounded resumeMaxAttemptsPerRun is {}",
+            capabilities.limits.resume_max_attempts_per_run
+        ));
+    }
+    // Authoritative state + upstream parent session identity.
+    let status = run_status_snapshot(data_dir, binding)?
+        .ok_or_else(|| "explicit resume requires an authoritative status.json".to_string())?;
+    let raw_state = raw_status_state(&status);
+    if raw_state == "stopped" || raw_state == "cancelled" || raw_state == "canceled" {
+        return Err(format!(
+            "upstream run state {raw_state} cannot be resumed (stopped runs require a new run, not a resume)"
+        ));
+    }
+    if !matches!(raw_state.as_str(), "paused" | "failed" | "complete" | "completed" | "interrupted") {
+        return Err(format!(
+            "upstream run state {raw_state:?} cannot be resumed by the host; paused/failed/completed children only"
+        ));
+    }
+    let upstream_session_id = match binding.upstream_session_id.clone() {
+        Some(id) => {
+            validate_upstream_session_id(&id)?;
+            id
+        }
+        None => {
+            let id = status
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| "status.json does not carry a parent sessionId; explicit resume cannot verify ownership".to_string())?;
+            validate_upstream_session_id(&id)?;
+            update_binding(data_dir, &binding.run_id, now_ms, |binding| {
+                binding.upstream_session_id = Some(id.clone());
+            })?;
+            id
+        }
+    };
+    // Host-controlled bridge request under the isolated lifecycle root.
+    let control_root = lifecycle_root(data_dir)?.join("control");
+    let request_dir = control_root.join("requests");
+    ensure_private_dir(&control_root)?;
+    ensure_private_dir(&request_dir)?;
+    let request_id = format!(
+        "resume-{}",
+        &sha256_hex(format!("anvil-resume:{}:{}", binding.run_id, request.approval.id).as_bytes())[..16]
+    );
+    let request_path = request_dir.join(format!("request-{request_id}.json"));
+    let reply_path = request_dir.join(format!("request-{request_id}.json.reply.json"));
+    let request_body = json!({
+        "version": 1,
+        "requestId": request_id,
+        "method": "resume",
+        "params": { "id": binding.run_id, "message": message },
+    });
+    write_control_json_atomic(&request_path, &request_body)?;
+    // Spawn the dedicated host control Pi with the same isolated agent/session
+    // roots and an explicit host-only bridge env var. No model prompt is sent.
+    let _mounted = crate::native_subagents::mount_native_provider_state(data_dir)?;
+    let args = crate::native_subagents::native_extension_args(bundle, data_dir)?;
+    let env = crate::native_subagents::native_child_environment(bundle, data_dir, &[], &[])?;
+    let upstream_is_path = upstream_session_is_path(&upstream_session_id);
+    if upstream_is_path {
+        let (_, native_root) = native_subagents::roots(data_dir).map(|(_, root)| ((), root))?;
+        let session_path = PathBuf::from(&upstream_session_id);
+        if !path_is_isolated(&native_root, &upstream_session_id)
+            || !session_path.is_file()
+        {
+            let _ = std::fs::remove_file(&request_path);
+            return Err("explicit resume parent session file is outside the isolated native root or missing".to_string());
+        }
+    }
+    let cwd = PathBuf::from(&binding.cwd);
+    if !cwd.is_dir() {
+        let _ = std::fs::remove_file(&request_path);
+        return Err(format!("resume cwd {} no longer exists", cwd.display()));
+    }
+    let mut command = std::process::Command::new(&bundle.node);
+    command
+        .arg(&bundle.cli)
+        .arg("--mode")
+        .arg("rpc");
+    if upstream_is_path {
+        command.arg("--session").arg(&upstream_session_id);
+    } else {
+        // The original parent used an ephemeral session id; open a control
+        // Pi with the exact same id and no session file so the upstream
+        // ownership check matches without creating a second transcript.
+        command
+            .arg("--no-session")
+            .arg("--session-id")
+            .arg(&upstream_session_id);
+    }
+    command
+        .arg("--model")
+        .arg(&model)
+        .current_dir(&cwd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .env_clear();
+    for (key, value) in &env {
+        command.env(key, value);
+    }
+    command.env("PI_SUBAGENTS_HOST_CONTROL_REQUEST", &request_path);
+    for arg in &args {
+        command.arg(arg);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("spawn host control Pi: {error}"))?;
+    // Capture the host-owned control Pi identity (liveness only) before any
+    // upstream work can start.
+    let mut parent_identity = None;
+    for _ in 0..20 {
+        if let Ok(rows) = list_processes() {
+            if let Ok(identity) = capture_parent_identity(child.id(), &rows) {
+                parent_identity = Some(identity);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if parent_identity.is_none() {
+        kill_direct_child(&mut child);
+        let _ = std::fs::remove_file(&request_path);
+        return Err("could not capture the host control Pi identity; explicit resume failed closed".to_string());
+    }
+    let timeout = Duration::from_millis(capabilities.limits.resume_bridge_timeout_ms as u64);
+    let started = Instant::now();
+    let reply_text = loop {
+        if let Some(text) = read_bounded_text(&reply_path, 128 * 1024)? {
+            break Some(text);
+        }
+        if let Ok(Some(_status)) = child.try_wait() {
+            // One last read in case the reply landed just before exit.
+            break read_bounded_text(&reply_path, 128 * 1024)?;
+        }
+        if started.elapsed() >= timeout {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // Always clean up the host-owned control process and bridge files.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&request_path);
+    let _ = std::fs::remove_file(&reply_path);
+    let Some(reply_text) = reply_text else {
+        return Err("explicit resume failed closed: the host control bridge timed out without a reply".to_string());
+    };
+    let reply: Value = serde_json::from_str(&reply_text)
+        .map_err(|error| format!("explicit resume reply was not valid JSON: {error}"))?;
+    if reply.get("success").and_then(Value::as_bool) != Some(true) {
+        let code = reply.pointer("/error/code").and_then(Value::as_str).unwrap_or("rpc_error");
+        let message = reply.pointer("/error/message").and_then(Value::as_str).unwrap_or("upstream resume failed");
+        let clipped: String = message.chars().take(300).collect();
+        return Err(format!("upstream resume refused ({code}): {clipped}"));
+    }
+    let data = reply.get("data").cloned().unwrap_or(Value::Null);
+    let actual_run_id = data
+        .get("asyncId")
+        .or_else(|| data.get("runId"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "upstream resume reply did not name a new run id".to_string())?
+        .to_string();
+    validate_run_id(&actual_run_id)?;
+    if actual_run_id == binding.run_id {
+        return Err("upstream resume reply reused the old run id; refused".to_string());
+    }
+    if load_binding(data_dir, &actual_run_id).is_ok() {
+        return Err(format!("upstream resume produced run id {actual_run_id} that already has a host binding"));
+    }
+    let async_dir = data
+        .get("asyncDir")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "upstream resume reply did not include an isolated asyncDir".to_string())?
+        .to_string();
+    validate_async_dir(data_dir, &actual_run_id, &async_dir)?;
+    let draft = NativeRunDraft {
+        run_id: actual_run_id.clone(),
+        owner_session: binding.owner_session.clone(),
+        mode: NativeRunMode::Async,
+        operation: NativeRunOperation::Single,
+        agents: plan.agents.clone(),
+        requested_model: binding.requested.model.clone(),
+        requested_thinking: binding.requested.thinking.clone(),
+        requested_timeout_ms: request.requested_timeout_ms,
+        cwd: binding.cwd.clone(),
+        label: binding.label.clone(),
+        task_digest: binding.task_digest.clone(),
+        async_dir: Some(async_dir.clone()),
+        parent: parent_identity,
+        created_at_ms: now_ms,
+        host_deadline_cap_ms: None,
+    };
+    let new_binding = create_binding(data_dir, &draft)?;
+    update_binding(data_dir, &actual_run_id, now_ms, |entry| {
+        entry.upstream_session_id = Some(upstream_session_id.clone());
+        entry.resumed_from = Some(binding.run_id.clone());
+    })
+    .map_err(|error| format!("record resume lineage: {error}"))?;
+    let _ = new_binding;
+    let mut actual_plan = plan.clone();
+    actual_plan.new_run_id = actual_run_id.clone();
+    Ok(NativeControlReceipt {
+        action: "resume".to_string(),
+        run_id: plan.previous_run_id.clone(),
+        new_run_id: Some(actual_run_id.clone()),
+        phase: "applied".to_string(),
+        state: binding.state.as_str().to_string(),
+        started: true,
+        termination: None,
+        resume_plan: Some(actual_plan),
+        delivery_status: None,
+        steer: None,
+        upstream_control: Some("upstream-resume-rpc".to_string()),
+        target_index: None,
+        child_id: None,
+        detail: format!(
+            "explicit trusted-UI resume created a new upstream child run {} from {}; the previous run id is never reused and autoResume stays false",
+            actual_run_id, binding.run_id
+        ),
+    })
+}
+
 /// Execute one trusted-UI control for a native run. The caller must supply the
 /// explicit confirmation from the trusted UI; the approval ledger enforces a
 /// one-shot id, same-session ownership, freshness and expiry. Model output,
@@ -4449,6 +5989,30 @@ pub fn control_session_run(
     grace: Duration,
     ledger: &mut ApprovalLedger,
 ) -> Result<NativeControlReceipt, String> {
+    control_session_run_with(
+        data_dir,
+        owner_session,
+        request,
+        confirm,
+        now_ms,
+        grace,
+        ledger,
+        &NativeControlHost::default(),
+    )
+}
+
+/// Same as [`control_session_run`], with an explicit host context for the
+/// opt-in explicit resume bridge (bundled runtime and validated model catalog).
+pub fn control_session_run_with(
+    data_dir: &Path,
+    owner_session: &str,
+    request: &NativeControlRequest,
+    confirm: bool,
+    now_ms: u64,
+    grace: Duration,
+    ledger: &mut ApprovalLedger,
+    host: &NativeControlHost<'_>,
+) -> Result<NativeControlReceipt, String> {
     ensure_native_mode_for_control(data_dir)?;
     if !confirm {
         return Err(format!(
@@ -4458,6 +6022,7 @@ pub fn control_session_run(
     }
     let config = load_config(data_dir)?;
     crate::native_subagents::assert_auto_resume_disabled(&config, false)?;
+    let capabilities = crate::native_capabilities::advanced_capabilities(data_dir)?;
     let mut binding = load_owned_binding(data_dir, owner_session, &request.run_id)?;
     if request.approval.session_id != owner_session {
         return Err("cross-session control rejected: the approval names another session".to_string());
@@ -4491,7 +6056,22 @@ pub fn control_session_run(
         .count();
     let spawns = owned.len();
     let mut request = request.clone();
-    if request.action == ControlAction::Resume && request.new_run_id.is_none() {
+    if request.action == ControlAction::Resume
+        && request.new_run_id.is_none()
+        && !capabilities.explicit_resume
+    {
+        request.new_run_id = Some(generate_resume_run_id(
+            data_dir,
+            &binding.run_id,
+            &request.approval.id,
+            now_ms,
+        )?);
+    } else if request.action == ControlAction::Resume
+        && request.new_run_id.is_none()
+        && capabilities.explicit_resume
+    {
+        // Plan-mode validation still requires a non-reused prospective id even
+        // when upstream will assign the authoritative new run id.
         request.new_run_id = Some(generate_resume_run_id(
             data_dir,
             &binding.run_id,
@@ -4505,19 +6085,61 @@ pub fn control_session_run(
             approval: context,
             binding: &binding,
             config: &config,
+            capabilities: &capabilities,
             active_async_for_session: active_async,
             spawns_for_session: spawns,
         },
     )?;
     match decision {
         ControlDecision::Stop { run_id, .. } | ControlDecision::Interrupt { run_id, .. } => {
-            let outcome =
-                execute_stop_or_interrupt(data_dir, &mut binding, request.action, now_ms, grace)?;
+            let targeted_request =
+                request.target_index.is_some() || request.child_id.is_some();
+            let use_upstream = capabilities.targeted_stop
+                && binding.mode == NativeRunMode::Async
+                && binding.async_dir.is_some();
+            let (outcome, upstream_control, target_index, child_id) = if use_upstream {
+                execute_upstream_stop_or_interrupt(
+                    data_dir,
+                    &mut binding,
+                    request.action,
+                    &request,
+                    &capabilities,
+                    now_ms,
+                    grace,
+                )?
+            } else {
+                let outcome = execute_stop_or_interrupt(
+                    data_dir,
+                    &mut binding,
+                    request.action,
+                    now_ms,
+                    grace,
+                )?;
+                let control = if targeted_request {
+                    "verified-termination".to_string()
+                } else {
+                    "verified-termination".to_string()
+                };
+                (
+                    outcome,
+                    control,
+                    request.target_index,
+                    request.child_id.clone(),
+                )
+            };
+            let delivery_status = match (request.action, binding.state) {
+                (ControlAction::Interrupt, _) => "interrupted",
+                (ControlAction::Stop, NativeRunState::Cancelled) => "stopped",
+                (ControlAction::Stop, _) if targeted_request => "child_stopping",
+                (ControlAction::Stop, _) => "stopping",
+                _ => "applied",
+            };
             let detail = format!(
-                "{}; host receipt recorded for run {}; state={}",
+                "{}; host receipt recorded for run {}; state={}; upstream_control={}",
                 outcome.detail,
                 run_id,
-                binding.state.as_str()
+                binding.state.as_str(),
+                upstream_control
             );
             Ok(NativeControlReceipt {
                 action: request.action.as_str().to_string(),
@@ -4528,21 +6150,53 @@ pub fn control_session_run(
                 started: true,
                 termination: Some(outcome),
                 resume_plan: None,
+                delivery_status: Some(delivery_status.to_string()),
+                steer: None,
+                upstream_control: Some(upstream_control),
+                target_index,
+                child_id,
                 detail,
             })
         }
-        ControlDecision::Resume(plan) => Ok(NativeControlReceipt {
-            action: request.action.as_str().to_string(),
-            run_id: plan.previous_run_id.clone(),
-            new_run_id: Some(plan.new_run_id.clone()),
-            phase: "planned".to_string(),
-            state: binding.state.as_str().to_string(),
-            started: false,
-            termination: None,
-            resume_plan: Some(plan),
-            detail: "resume plan validated; no new child was started by this host and the previous run is unchanged"
-                .to_string(),
-        }),
+        ControlDecision::Resume(plan) => {
+            if capabilities.explicit_resume {
+                execute_explicit_resume(
+                    data_dir,
+                    &binding,
+                    &request,
+                    &plan,
+                    &capabilities,
+                    host,
+                    now_ms,
+                )
+            } else {
+                Ok(NativeControlReceipt {
+                    action: request.action.as_str().to_string(),
+                    run_id: plan.previous_run_id.clone(),
+                    new_run_id: Some(plan.new_run_id.clone()),
+                    phase: "planned".to_string(),
+                    state: binding.state.as_str().to_string(),
+                    started: false,
+                    termination: None,
+                    resume_plan: Some(plan),
+                    delivery_status: None,
+                    steer: None,
+                    upstream_control: Some("host-plan-only".to_string()),
+                    target_index: None,
+                    child_id: None,
+                    detail: "resume plan validated; no new child was started by this host and the previous run is unchanged"
+                        .to_string(),
+                })
+            }
+        }
+        ControlDecision::Steer(plan) => execute_steer_control(
+            data_dir,
+            &mut binding,
+            &request,
+            &plan,
+            &capabilities,
+            now_ms,
+        ),
     }
 }
 
@@ -4992,20 +6646,58 @@ mod tests {
         async_chain.operation = NativeRunOperation::Chain;
         async_chain.agents = vec!["scout".into(), "reviewer".into()];
         assert!(create_binding(&data, &async_chain).is_err());
-        // Explicit sync composite is allowed and still capped by the host
-        // deadline when upstream omitted a timeout.
+        // Explicit sync composite is opt-in (boundedFanout=true): default off
+        // refuses it, and enabling it still applies bounded fanout limits.
         let mut defaulted = draft(&data, &test_run_id(7), NativeRunMode::Sync);
         defaulted.requested_timeout_ms = None;
         defaulted.operation = NativeRunOperation::Parallel;
         defaulted.agents = vec!["scout".into(), "reviewer".into()];
-        let binding = create_binding(&data, &defaulted).expect("defaulted sync parallel");
-        assert_eq!(binding.deadline_source, "host-default");
-        assert_eq!(binding.host_deadline_at_ms, defaulted.created_at_ms + HOST_DEADLINE_MAX_MS);
+        let error = create_binding(&data, &defaulted).expect_err("default fanout off");
+        assert!(error.contains("boundedFanout"), "{error}");
         let mut async_defaulted = draft(&data, &test_run_id(15), NativeRunMode::Async);
         async_defaulted.requested_timeout_ms = None;
+        async_defaulted.owner_session = "session-owner-2".to_string();
         let binding = create_binding(&data, &async_defaulted).expect("async defaulted");
         assert_eq!(binding.deadline_source, "host-default");
         assert_eq!(binding.host_deadline_at_ms, async_defaulted.created_at_ms + HOST_DEADLINE_MAX_MS);
+        let mut capabilities = crate::native_capabilities::AdvancedCapabilitiesConfig::default();
+        capabilities.bounded_fanout = true;
+        crate::native_capabilities::write_advanced_capabilities(&data, &capabilities)
+            .expect("enable bounded fanout");
+        let binding = create_binding(&data, &defaulted).expect("defaulted sync parallel");
+        assert_eq!(binding.deadline_source, "host-default");
+        assert_eq!(binding.host_deadline_at_ms, defaulted.created_at_ms + HOST_DEADLINE_MAX_MS);
+        // Fanout limits refuse beyond the bounded per-run spawn and parallel
+        // concurrency ceilings before persistence.
+        let mut too_many = draft(&data, &test_run_id(16), NativeRunMode::Sync);
+        too_many.owner_session = "session-owner-3".to_string();
+        too_many.operation = NativeRunOperation::Chain;
+        too_many.agents = (0..17).map(|_| "scout".to_string()).collect();
+        let error = create_binding(&data, &too_many).expect_err("spawn bound");
+        assert!(error.contains("maxSubagentSpawnsPerRun"), "{error}");
+        let mut too_parallel = draft(&data, &test_run_id(17), NativeRunMode::Sync);
+        too_parallel.owner_session = "session-owner-3".to_string();
+        too_parallel.operation = NativeRunOperation::Parallel;
+        too_parallel.agents = (0..5).map(|_| "scout".to_string()).collect();
+        let error = create_binding(&data, &too_parallel).expect_err("concurrency bound");
+        assert!(error.contains("concurrency"), "{error}");
+        // Session spawn quota and active async quota also enforce when the
+        // bounded fanout capability is enabled.
+        let root_quota = scratch("binding-quota");
+        let quota_data = root_quota.join("data");
+        std::fs::create_dir_all(&quota_data).expect("data");
+        crate::native_subagents::write_mode(&quota_data, SubagentRuntimeMode::Native).expect("native");
+        crate::native_subagents::prepare_native_state(&quota_data).expect("state");
+        crate::native_capabilities::write_advanced_capabilities(&quota_data, &capabilities)
+            .expect("enable fanout");
+        let first_async = draft(&quota_data, &test_run_id(20), NativeRunMode::Async);
+        create_binding(&quota_data, &first_async).expect("first async");
+        let second_async = draft(&quota_data, &test_run_id(21), NativeRunMode::Async);
+        create_binding(&quota_data, &second_async).expect("second async");
+        let third_async = draft(&quota_data, &test_run_id(22), NativeRunMode::Async);
+        let error = create_binding(&quota_data, &third_async).expect_err("async quota");
+        assert!(error.contains("maxActiveAsyncRunsPerSession"), "{error}");
+        let _ = std::fs::remove_dir_all(&root_quota);
         let mut zero = draft(&data, &test_run_id(8), NativeRunMode::Sync);
         zero.host_deadline_cap_ms = Some(0);
         assert!(create_binding(&data, &zero).is_err());
@@ -5711,6 +7403,7 @@ mod tests {
                 approval: approval_ctx(now_ms),
                 binding,
                 config,
+                capabilities: test_default_capabilities(),
                 active_async_for_session: active,
                 spawns_for_session: spawns,
             }
@@ -5731,6 +7424,10 @@ mod tests {
                 new_run_id: None,
                 requested_agents: None,
                 requested_timeout_ms: None,
+                mode: None,
+                message: None,
+                target_index: None,
+                child_id: None,
             }
         };
         // Trusted UI stop arrives while the run is live.
@@ -6468,6 +8165,10 @@ mod tests {
     #[test]
     fn projector_workflow_sync_receipt_and_async_composite_policy_are_distinct() {
         let (root, data) = native_data("project-workflow");
+        let mut capabilities = crate::native_capabilities::AdvancedCapabilitiesConfig::default();
+        capabilities.bounded_fanout = true;
+        crate::native_capabilities::write_advanced_capabilities(&data, &capabilities)
+            .expect("enable bounded fanout");
         let context = projection_context(&root, &data);
         let mut projector = NativeEventProjector::new();
         projector
@@ -6631,7 +8332,16 @@ mod tests {
             new_run_id: new_run_id.map(str::to_string),
             requested_agents: agents.map(|list| list.into_iter().map(str::to_string).collect()),
             requested_timeout_ms: None,
+            mode: None,
+            message: None,
+            target_index: None,
+            child_id: None,
         }
+    }
+
+    fn test_default_capabilities() -> &'static crate::native_capabilities::AdvancedCapabilitiesConfig {
+        static CAPS: OnceLock<crate::native_capabilities::AdvancedCapabilitiesConfig> = OnceLock::new();
+        CAPS.get_or_init(crate::native_capabilities::AdvancedCapabilitiesConfig::default)
     }
 
     fn seed_evidence(data: &Path, run_id: &str, owner: &str) {
@@ -6706,6 +8416,7 @@ mod tests {
             requested_vs_reported: "match".into(),
             thinking_vs_requested: "match".into(),
             status: "reported".into(),
+            progress: None,
         });
         document.refresh_status();
         crate::subagents::save_model_evidence(data, &document).expect("save evidence");
@@ -6946,8 +8657,8 @@ mod tests {
             grace,
             &mut ledger,
         )
-        .expect_err("steer unsupported");
-        assert!(error.contains("steer is not supported"), "{error}");
+        .expect_err("steer default off");
+        assert!(error.contains("steer") && error.contains("disabled"), "{error}");
         assert_eq!(load_binding(&data, &run_id).expect("binding").state, NativeRunState::Pending);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -7197,6 +8908,660 @@ mod tests {
         let foreign = tick_session_lifecycle(&data, "session-owner-2", now + 3_000, true, grace).expect("foreign tick");
         assert!(foreign.wakes.is_empty());
         assert!(foreign.observed_runs.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn write_status_value(data: &Path, run_id: &str, value: &Value) {
+        let dir = async_dir_for(data, run_id);
+        ensure_private_dir(&dir).expect("async dir");
+        let path = dir.join("status.json");
+        let tmp = path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec(value).expect("json");
+        write_private_file(&tmp, &bytes).expect("tmp");
+        std::fs::rename(&tmp, &path).expect("rename status");
+    }
+
+    fn live_async_status(run_id: &str, state: &str, steps: Value) -> Value {
+        json!({
+            "runId": run_id,
+            "sessionId": "fixture-parent-session-1",
+            "state": state,
+            "mode": "single",
+            "steps": steps,
+        })
+    }
+
+    fn capability_config(
+        configure: impl FnOnce(&mut crate::native_capabilities::AdvancedCapabilitiesConfig),
+    ) -> crate::native_capabilities::AdvancedCapabilitiesConfig {
+        let mut config = crate::native_capabilities::AdvancedCapabilitiesConfig::default();
+        configure(&mut config);
+        config
+    }
+
+    fn approved(
+        id: &str,
+        action: ApprovalAction,
+        target: &str,
+        now: u64,
+    ) -> ApprovalRequest {
+        trusted_approval(id, "session-owner-1", action, target, now - 1_000, now + 60_000)
+    }
+
+    #[test]
+    fn pi_07_control_switches_default_off_and_explicit_controls_fail_closed() {
+        let (root, data) = native_data("pi07-off");
+        let now = 1_790_000_010_000u64;
+        let run_id = test_run_id(80);
+        create_binding(&data, &draft(&data, &run_id, NativeRunMode::Async)).expect("binding");
+        write_status_value(
+            &data,
+            &run_id,
+            &live_async_status(
+                &run_id,
+                "running",
+                json!([{"agent": "scout", "status": "running", "childId": "child-0"}]),
+            ),
+        );
+        // Default caps file is absent: steer and targetedStop are disabled.
+        let statuses = session_run_statuses(&data, "session-owner-1").expect("statuses");
+        let view = statuses.iter().find(|run| run.run_id == run_id).expect("run view");
+        assert!(!view.steer_supported);
+        assert!(view.steer_modes.is_empty());
+        assert!(!view.explicit_resume_supported);
+        let mut ledger = ApprovalLedger::default();
+        let steer = NativeControlRequest {
+            approval: approved("ui-off-steer", ApprovalAction::SteerRun, &run_id, now),
+            action: ControlAction::Steer,
+            run_id: run_id.clone(),
+            message: Some("FIXTURE_STEER_SECRET_OFF".into()),
+            mode: Some("follow_up".into()),
+            ..NativeControlRequest::default()
+        };
+        let error = control_session_run(&data, "session-owner-1", &steer, true, now, Duration::from_millis(100), &mut ledger)
+            .expect_err("steer default off");
+        assert!(error.contains("steer") && error.contains("disabled"), "{error}");
+        assert!(async_dir_for(&data, &run_id).join("control").exists() == false, "no inbox created when off");
+
+        let mut ledger = ApprovalLedger::default();
+        let targeted = NativeControlRequest {
+            approval: approved("ui-off-target", ApprovalAction::StopRun, &run_id, now),
+            action: ControlAction::Stop,
+            run_id: run_id.clone(),
+            target_index: Some(0),
+            ..NativeControlRequest::default()
+        };
+        let error = control_session_run(&data, "session-owner-1", &targeted, true, now, Duration::from_millis(100), &mut ledger)
+            .expect_err("targeted stop default off");
+        assert!(error.contains("targetedStop") && error.contains("disabled"), "{error}");
+        assert_eq!(load_binding(&data, &run_id).expect("binding").state, NativeRunState::Pending);
+        // Whole-run baseline stop still works with the verified termination path.
+        let mut ledger = ApprovalLedger::default();
+        let stop = NativeControlRequest {
+            approval: approved("ui-off-stop", ApprovalAction::StopRun, &run_id, now),
+            action: ControlAction::Stop,
+            run_id: run_id.clone(),
+            ..NativeControlRequest::default()
+        };
+        let receipt = control_session_run(&data, "session-owner-1", &stop, true, now, Duration::from_millis(100), &mut ledger)
+            .expect("baseline stop");
+        assert_eq!(receipt.upstream_control.as_deref(), Some("verified-termination"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_07_steer_enabled_writes_bounded_request_receipt_distinguishes_delivery_and_is_not_compliance() {
+        let (root, data) = native_data("pi07-steer");
+        let now = 1_790_000_010_000u64;
+        let caps = capability_config(|config| {
+            config.steer = true;
+            config.limits.steer_receipt_timeout_ms = 0;
+        });
+        crate::native_capabilities::write_advanced_capabilities(&data, &caps).expect("caps");
+        let run_id = test_run_id(81);
+        create_binding(&data, &draft(&data, &run_id, NativeRunMode::Async)).expect("binding");
+        write_status_value(
+            &data,
+            &run_id,
+            &live_async_status(
+                &run_id,
+                "running",
+                json!([{"agent": "scout", "status": "running", "childId": "child-0"}]),
+            ),
+        );
+        let statuses = session_run_statuses(&data, "session-owner-1").expect("statuses");
+        let view = statuses.iter().find(|run| run.run_id == run_id).expect("run view");
+        assert!(view.steer_supported, "steer switch must surface in host status");
+        assert_eq!(view.steer_modes, vec!["steer".to_string(), "follow_up".to_string(), "auto".to_string()]);
+        assert!(!view.explicit_resume_supported, "explicit resume stays default off");
+        let approval = approved("ui-steer-1", ApprovalAction::SteerRun, &run_id, now);
+        let request = NativeControlRequest {
+            approval: approval.clone(),
+            action: ControlAction::Steer,
+            run_id: run_id.clone(),
+            message: Some("FIXTURE_STEER_SECRET focus".into()),
+            mode: Some("follow_up".into()),
+            ..NativeControlRequest::default()
+        };
+        let mut ledger = ApprovalLedger::default();
+        let receipt = control_session_run(&data, "session-owner-1", &request, true, now, Duration::from_millis(100), &mut ledger)
+            .expect("steer applied");
+        assert_eq!(receipt.action, "steer");
+        assert_eq!(receipt.phase, "applied");
+        assert!(!receipt.started);
+        assert_eq!(receipt.upstream_control.as_deref(), Some("upstream-steer-inbox"));
+        assert_eq!(receipt.delivery_status.as_deref(), Some("pending"));
+        let steer = receipt.steer.as_ref().expect("steer receipt");
+        assert_eq!(steer.mode, "follow_up");
+        assert_eq!(steer.mode_source, "request");
+        assert_eq!(steer.delivery_status, "pending");
+        assert_eq!(steer.runtime_state, "running");
+        assert!(!steer.receipt_is_compliance);
+        assert_eq!(steer.request_id, steer_request_id(&run_id, &approval.id));
+        assert!(receipt.detail.contains("not model compliance"), "{}", receipt.detail);
+        let receipt_json = serde_json::to_string(&receipt).expect("json");
+        assert!(!receipt_json.contains("FIXTURE_STEER_SECRET"), "receipt must not persist message text");
+        let binding_json = serde_json::to_string(&load_binding(&data, &run_id).expect("binding")).expect("json");
+        assert!(!binding_json.contains("FIXTURE_STEER_SECRET"));
+
+        // The upstream-format request file was written into the isolated inbox.
+        let steer_dir = async_dir_for(&data, &run_id).join("control").join("steer-requests");
+        let entries: Vec<_> = std::fs::read_dir(&steer_dir).expect("steer dir").filter_map(|e| e.ok()).collect();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(entries[0].path()).expect("read")).expect("json");
+        assert_eq!(written["type"], "steer");
+        assert_eq!(written["id"], steer.request_id.as_str());
+        assert_eq!(written["mode"], "follow_up");
+        assert_eq!(written["source"], "anvil-host-ui");
+        assert_eq!(written["message"], "FIXTURE_STEER_SECRET focus");
+
+        // Upstream delivery status is observed from the authoritative status.json.
+        let run2 = test_run_id(82);
+        create_binding(&data, &draft(&data, &run2, NativeRunMode::Async)).expect("binding2");
+        let approval2 = approved("ui-steer-2", ApprovalAction::SteerRun, &run2, now);
+        let request_id2 = steer_request_id(&run2, &approval2.id);
+        write_status_value(
+            &data,
+            &run2,
+            &json!({
+                "runId": run2,
+                "sessionId": "fixture-parent-session-1",
+                "state": "running",
+                "mode": "single",
+                "steps": [{"agent": "scout", "status": "running"}],
+                "steering": {"recent": [{
+                    "id": request_id2,
+                    "targets": [{"index": 0, "state": "delivered"}]
+                }]},
+            }),
+        );
+        let mut ledger = ApprovalLedger::default();
+        let request2 = NativeControlRequest {
+            approval: approval2,
+            action: ControlAction::Steer,
+            run_id: run2.clone(),
+            message: Some("continue".into()),
+            mode: Some("auto".into()),
+            ..NativeControlRequest::default()
+        };
+        let receipt2 = control_session_run(&data, "session-owner-1", &request2, true, now, Duration::from_millis(100), &mut ledger)
+            .expect("steer delivered");
+        let steer2 = receipt2.steer.as_ref().expect("steer2");
+        assert_eq!(steer2.delivery_status, "delivered");
+        assert_eq!(steer2.mode, "auto");
+        assert_eq!(steer2.target_states, vec![SteerTargetView { index: 0, state: "delivered".into() }]);
+        assert!(!steer2.receipt_is_compliance);
+
+        // Default mode is recorded explicitly with its source, never silently switched.
+        let run3 = test_run_id(83);
+        create_binding(&data, &draft(&data, &run3, NativeRunMode::Async)).expect("binding3");
+        write_status_value(&data, &run3, &live_async_status(&run3, "running", json!([{"agent":"scout","status":"running"}])));
+        let mut ledger = ApprovalLedger::default();
+        let default_mode = NativeControlRequest {
+            approval: approved("ui-steer-default", ApprovalAction::SteerRun, &run3, now),
+            action: ControlAction::Steer,
+            run_id: run3.clone(),
+            message: Some("default mode".into()),
+            ..NativeControlRequest::default()
+        };
+        let receipt3 = control_session_run(&data, "session-owner-1", &default_mode, true, now, Duration::from_millis(100), &mut ledger)
+            .expect("default mode steer");
+        let steer3 = receipt3.steer.as_ref().expect("steer3");
+        assert_eq!(steer3.mode, "steer");
+        assert_eq!(steer3.mode_source, "default");
+
+        // Rejections: invalid mode, too long, queue bound, forged source, cross-session, terminal target.
+        let fresh = |id: &str| NativeControlRequest {
+            approval: approved(id, ApprovalAction::SteerRun, &run_id, now),
+            action: ControlAction::Steer,
+            run_id: run_id.clone(),
+            message: Some("ok".into()),
+            mode: Some("steer".into()),
+            ..NativeControlRequest::default()
+        };
+        let mut ledger = ApprovalLedger::default();
+        let mut invalid_mode = fresh("ui-steer-bad-mode");
+        invalid_mode.mode = Some("switch_mode".into());
+        let error = control_session_run(&data, "session-owner-1", &invalid_mode, true, now, Duration::from_millis(100), &mut ledger).expect_err("bad mode");
+        assert!(error.contains("must be one of steer, follow_up or auto"), "{error}");
+        let mut ledger = ApprovalLedger::default();
+        let mut forged = fresh("ui-steer-forged");
+        forged.approval.source = ApprovalSource::Model;
+        let error = control_session_run(&data, "session-owner-1", &forged, true, now, Duration::from_millis(100), &mut ledger).expect_err("forged");
+        assert!(error.contains("not user authorization"), "{error}");
+        let mut ledger = ApprovalLedger::default();
+        let mut cross = fresh("ui-steer-cross");
+        cross.approval.session_id = "other-session".into();
+        let error = control_session_run(&data, "session-owner-1", &cross, true, now, Duration::from_millis(100), &mut ledger).expect_err("cross");
+        assert!(error.contains("cross-session"), "{error}");
+        let mut ledger = ApprovalLedger::default();
+        let mut empty = fresh("ui-steer-empty");
+        empty.message = Some("   ".into());
+        let error = control_session_run(&data, "session-owner-1", &empty, true, now, Duration::from_millis(100), &mut ledger).expect_err("empty");
+        assert!(error.contains("non-empty message"), "{error}");
+
+        let tight = capability_config(|config| {
+            config.steer = true;
+            config.limits.steer_receipt_timeout_ms = 0;
+            config.limits.steer_max_message_bytes = 8;
+            config.limits.steer_max_pending_per_run = 1;
+        });
+        crate::native_capabilities::write_advanced_capabilities(&data, &tight).expect("tight caps");
+        let mut ledger = ApprovalLedger::default();
+        let mut large = fresh("ui-steer-large");
+        large.message = Some("more than eight bytes".into());
+        let error = control_session_run(&data, "session-owner-1", &large, true, now, Duration::from_millis(100), &mut ledger).expect_err("too large");
+        assert!(error.contains("steerMaxMessageBytes"), "{error}");
+        // Run 81 already has one pending request file; the limit of 1 refuses a second before writing.
+        let mut ledger = ApprovalLedger::default();
+        let error = control_session_run(&data, "session-owner-1", &fresh("ui-steer-queue"), true, now, Duration::from_millis(100), &mut ledger).expect_err("queue bound");
+        assert!(error.contains("steer queue bound"), "{error}");
+
+        // Terminal target rejection (binding Completed).
+        crate::native_capabilities::write_advanced_capabilities(&data, &caps).expect("caps");
+        update_binding(&data, &run_id, now + 1, |binding| binding.state = NativeRunState::Completed).expect("complete");
+        let mut ledger = ApprovalLedger::default();
+        let error = control_session_run(&data, "session-owner-1", &fresh("ui-steer-terminal"), true, now + 2, Duration::from_millis(100), &mut ledger).expect_err("terminal");
+        assert!(error.contains("terminal") || error.contains("resumed") || error.contains("cannot be"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_07_targeted_stop_and_interrupt_use_upstream_inbox_with_bounded_fallback() {
+        let (root, data) = native_data("pi07-stop");
+        let now = 1_790_000_010_000u64;
+        let caps = capability_config(|config| {
+            config.targeted_stop = true;
+            config.limits.control_grace_ms = 100;
+        });
+        crate::native_capabilities::write_advanced_capabilities(&data, &caps).expect("caps");
+
+        // Targeted child stop writes the upstream stop request; on timeout it
+        // falls back to the identity-verified termination and says so.
+        let target_run = test_run_id(84);
+        create_binding(&data, &draft(&data, &target_run, NativeRunMode::Async)).expect("binding");
+        write_status_value(
+            &data,
+            &target_run,
+            &live_async_status(
+                &target_run,
+                "running",
+                json!([{"agent": "scout", "status": "running", "childId": "child-0"}]),
+            ),
+        );
+        let mut ledger = ApprovalLedger::default();
+        let stop = NativeControlRequest {
+            approval: approved("ui-target-stop", ApprovalAction::StopRun, &target_run, now),
+            action: ControlAction::Stop,
+            run_id: target_run.clone(),
+            target_index: Some(0),
+            ..NativeControlRequest::default()
+        };
+        let receipt = control_session_run(&data, "session-owner-1", &stop, true, now, Duration::from_millis(100), &mut ledger)
+            .expect("targeted stop");
+        assert_eq!(receipt.target_index, Some(0));
+        assert_eq!(receipt.child_id.as_deref(), Some("child-0"));
+        assert_eq!(receipt.upstream_control.as_deref(), Some("verified-termination-fallback"));
+        assert!(receipt.detail.contains("upstream targeted child stop acknowledged") || receipt.detail.contains("verified"), "{}", receipt.detail);
+        let binding = load_binding(&data, &target_run).expect("binding");
+        assert_eq!(binding.state, NativeRunState::Cancelled);
+        assert!(binding.requires_user_action);
+        let stop_dir = async_dir_for(&data, &target_run).join("control").join("stop-requests");
+        let entry = std::fs::read_dir(&stop_dir).expect("stop dir").next().expect("one stop request").expect("entry");
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(entry.path()).expect("read")).expect("json");
+        assert_eq!(written["type"], "stop");
+        assert_eq!(written["targetIndex"], 0);
+        assert_eq!(written["childId"], "child-0");
+
+        // Whole-run stop: a real runner change is observed in the fake status
+        // and reported as the upstream stop inbox path.
+        let graceful = capability_config(|config| {
+            config.targeted_stop = true;
+            config.limits.control_grace_ms = 1_000;
+        });
+        crate::native_capabilities::write_advanced_capabilities(&data, &graceful).expect("graceful");
+        let stop_run = test_run_id(85);
+        create_binding(&data, &draft(&data, &stop_run, NativeRunMode::Async)).expect("binding2");
+        write_status_value(&data, &stop_run, &live_async_status(&stop_run, "running", json!([{"agent":"scout","status":"running"}])));
+        let status_path = async_dir_for(&data, &stop_run).join("status.json");
+        let stopped_status = live_async_status(&stop_run, "stopped", json!([{"agent":"scout","status":"stopped"}]));
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            let tmp = status_path.with_extension("json.tmp");
+            write_private_file(&tmp, &serde_json::to_vec(&stopped_status).expect("json")).expect("write");
+            std::fs::rename(&tmp, &status_path).expect("rename");
+        });
+        let mut ledger = ApprovalLedger::default();
+        let stop = NativeControlRequest {
+            approval: approved("ui-stop-graceful", ApprovalAction::StopRun, &stop_run, now),
+            action: ControlAction::Stop,
+            run_id: stop_run.clone(),
+            ..NativeControlRequest::default()
+        };
+        let receipt = control_session_run(&data, "session-owner-1", &stop, true, now, Duration::from_millis(1000), &mut ledger)
+            .expect("graceful stop");
+        writer.join().expect("writer");
+        assert_eq!(receipt.upstream_control.as_deref(), Some("upstream-stop-inbox"));
+        assert_eq!(receipt.state, "cancelled");
+        let binding = load_binding(&data, &stop_run).expect("binding");
+        assert_eq!(binding.state, NativeRunState::Cancelled);
+        assert!(binding.requires_user_action);
+        assert!(binding.state_reason.as_deref().unwrap_or("").contains("upstream stop inbox"));
+
+        // Interrupt pauses the upstream run through interrupt.json and marks
+        // the binding interrupted + requires user action.
+        let interrupt_run = test_run_id(86);
+        create_binding(&data, &draft(&data, &interrupt_run, NativeRunMode::Async)).expect("binding3");
+        write_status_value(&data, &interrupt_run, &live_async_status(&interrupt_run, "running", json!([{"agent":"scout","status":"running"}])));
+        let status_path = async_dir_for(&data, &interrupt_run).join("status.json");
+        let paused_status = live_async_status(&interrupt_run, "paused", json!([{"agent":"scout","status":"paused"}]));
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            let tmp = status_path.with_extension("json.tmp");
+            write_private_file(&tmp, &serde_json::to_vec(&paused_status).expect("json")).expect("write");
+            std::fs::rename(&tmp, &status_path).expect("rename");
+        });
+        let mut ledger = ApprovalLedger::default();
+        let interrupt = NativeControlRequest {
+            approval: approved("ui-interrupt-graceful", ApprovalAction::StopRun, &interrupt_run, now),
+            action: ControlAction::Interrupt,
+            run_id: interrupt_run.clone(),
+            ..NativeControlRequest::default()
+        };
+        let receipt = control_session_run(&data, "session-owner-1", &interrupt, true, now, Duration::from_millis(1000), &mut ledger)
+            .expect("graceful interrupt");
+        writer.join().expect("writer");
+        assert_eq!(receipt.upstream_control.as_deref(), Some("upstream-interrupt-inbox"));
+        assert_eq!(receipt.delivery_status.as_deref(), Some("interrupted"));
+        let binding = load_binding(&data, &interrupt_run).expect("binding");
+        assert_eq!(binding.state, NativeRunState::Interrupted);
+        assert!(binding.requires_user_action);
+        assert!(async_dir_for(&data, &interrupt_run).join("control").join("interrupt.json").is_file());
+
+        // Terminal targets are rejected before any control request is written.
+        let terminal_run = test_run_id(87);
+        create_binding(&data, &draft(&data, &terminal_run, NativeRunMode::Async)).expect("binding4");
+        write_status_value(&data, &terminal_run, &live_async_status(&terminal_run, "stopped", json!([{"agent":"scout","status":"stopped"}])));
+        let mut ledger = ApprovalLedger::default();
+        let stop = NativeControlRequest {
+            approval: approved("ui-stop-terminal", ApprovalAction::StopRun, &terminal_run, now),
+            action: ControlAction::Stop,
+            run_id: terminal_run.clone(),
+            ..NativeControlRequest::default()
+        };
+        let error = control_session_run(&data, "session-owner-1", &stop, true, now, Duration::from_millis(100), &mut ledger)
+            .expect_err("terminal stop");
+        assert!(error.contains("already terminal"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_07_explicit_resume_fails_closed_without_bundle_or_message_and_enforces_limits() {
+        let (root, data) = native_data("pi07-resume");
+        let now = 1_790_000_010_000u64;
+        let caps = capability_config(|config| {
+            config.explicit_resume = true;
+            config.limits.resume_max_attempts_per_run = 1;
+            config.limits.resume_max_message_bytes = 8;
+        });
+        crate::native_capabilities::write_advanced_capabilities(&data, &caps).expect("caps");
+        let run_id = test_run_id(88);
+        create_binding(&data, &draft(&data, &run_id, NativeRunMode::Async)).expect("binding");
+        update_binding(&data, &run_id, now, |binding| {
+            binding.state = NativeRunState::Interrupted;
+            binding.requires_user_action = true;
+        })
+        .expect("interrupt");
+        write_status_value(&data, &run_id, &live_async_status(&run_id, "paused", json!([{"agent":"scout","status":"paused"}])));
+        // Missing message fails closed before spawning.
+        let mut ledger = ApprovalLedger::default();
+        let request = NativeControlRequest {
+            approval: approved("ui-resume-1", ApprovalAction::ResumeRun, &run_id, now),
+            action: ControlAction::Resume,
+            run_id: run_id.clone(),
+            new_run_id: Some(test_run_id(89)),
+            ..NativeControlRequest::default()
+        };
+        let error = control_session_run(&data, "session-owner-1", &request, true, now, Duration::from_millis(100), &mut ledger)
+            .expect_err("missing message");
+        assert!(error.contains("follow-up message") || error.contains("non-empty"), "{error}");
+        // Missing bundle (default host context) fails closed.
+        let mut ledger = ApprovalLedger::default();
+        let request = NativeControlRequest {
+            approval: approved("ui-resume-2", ApprovalAction::ResumeRun, &run_id, now),
+            action: ControlAction::Resume,
+            run_id: run_id.clone(),
+            new_run_id: Some(test_run_id(89)),
+            message: Some("continue".into()),
+            ..NativeControlRequest::default()
+        };
+        let error = control_session_run(&data, "session-owner-1", &request, true, now, Duration::from_millis(100), &mut ledger)
+            .expect_err("missing bundle");
+        assert!(error.contains("bundled Pi runtime"), "{error}");
+        // Too-large message fails closed.
+        let mut ledger = ApprovalLedger::default();
+        let mut large = request.clone();
+        large.approval = approved("ui-resume-3", ApprovalAction::ResumeRun, &run_id, now);
+        large.message = Some("more than eight bytes".into());
+        let error = control_session_run(&data, "session-owner-1", &large, true, now, Duration::from_millis(100), &mut ledger)
+            .expect_err("message bound");
+        assert!(error.contains("resumeMaxMessageBytes"), "{error}");
+        // Default off keeps the plan-only receipt with no new binding.
+        crate::native_capabilities::write_advanced_capabilities(&data, &crate::native_capabilities::AdvancedCapabilitiesConfig::default()).expect("defaults");
+        let mut ledger = ApprovalLedger::default();
+        let plan_only = NativeControlRequest {
+            approval: approved("ui-resume-4", ApprovalAction::ResumeRun, &run_id, now),
+            action: ControlAction::Resume,
+            run_id: run_id.clone(),
+            new_run_id: Some(test_run_id(89)),
+            ..NativeControlRequest::default()
+        };
+        let receipt = control_session_run(&data, "session-owner-1", &plan_only, true, now, Duration::from_millis(100), &mut ledger)
+            .expect("plan only");
+        assert_eq!(receipt.phase, "planned");
+        assert!(!receipt.started);
+        assert_eq!(receipt.upstream_control.as_deref(), Some("host-plan-only"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_07_streaming_progress_is_opt_in_bounded_and_preserves_multi_child_identity() {
+        let (root, data) = native_data("pi07-progress");
+        let context = projection_context(&root, &data);
+        // Default off (boundedFanout only for sync parallel binding): no
+        // progress projections or evidence progress fields are emitted.
+        let mut fanout = capability_config(|config| config.bounded_fanout = true);
+        crate::native_capabilities::write_advanced_capabilities(&data, &fanout).expect("fanout");
+        let update_record = json!({
+            "type": "tool_execution_update",
+            "toolCallId": "call_progress_1",
+            "toolName": "subagent",
+            "partialResult": { "details": {
+                "mode": "workflow",
+                "results": [
+                    {
+                        "agent": "scout", "status": "running",
+                        "progressSummary": {"toolCount": 2},
+                        "progress": {
+                            "status": "running", "toolCount": 2, "turnCount": 1, "tokens": 120,
+                            "currentTool": "bash", "activityState": "active_long_running",
+                            "recentTools": [
+                                {"tool": "bash", "args": {"command": "SECRET_PROGRESS_TOOL_ARG"}},
+                                {"tool": "read", "args": {"path": "SECRET_PROGRESS_PATH"}}
+                            ],
+                            "recentOutput": ["SECRET_PROGRESS_OUTPUT"],
+                            "progressText": "SECRET_PROGRESS_TEXT"
+                        }
+                    },
+                    {
+                        "agent": "reviewer", "status": "running",
+                        "progress": {
+                            "status": "running", "toolCount": 1, "turnCount": 1,
+                            "currentTool": "grep",
+                            "recentTools": [{"tool": "grep", "args": {"pattern": "SECRET_PROGRESS_PATTERN"}}],
+                            "recentOutput": ["SECRET_PROGRESS_OUTPUT_B"]
+                        }
+                    }
+                ],
+                "progress": [
+                    {"status": "running", "toolCount": 2, "turnCount": 1, "currentTool": "bash", "activityState": "active_long_running", "recentTools": [{"tool": "bash", "args": {"command": "SECRET_PROGRESS_TOOL_ARG"}}], "recentOutput": ["SECRET_PROGRESS_OUTPUT"]},
+                    {"status": "running", "toolCount": 1, "turnCount": 1, "currentTool": "grep", "recentTools": [{"tool": "grep", "args": {"pattern": "SECRET_PROGRESS_PATTERN"}}], "recentOutput": ["SECRET_PROGRESS_OUTPUT_B"]}
+                ]
+            }}
+        });
+        let start = json!({
+            "type": "tool_execution_start",
+            "toolCallId": "call_progress_1",
+            "toolName": "subagent",
+            "args": {"async": false, "tasks": [
+                {"agent": "scout", "task": "FIXTURE_CHILD_TASK: a"},
+                {"agent": "reviewer", "task": "FIXTURE_CHILD_TASK: b"}
+            ]}
+        });
+        let end = json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call_progress_1",
+            "toolName": "subagent",
+            "isError": false,
+            "result": { "details": {
+                "mode": "workflow", "runId": "call_progress_1", "toolCallId": "call_progress_1",
+                "timeoutMs": 20000,
+                "results": [
+                    {"agent": "scout", "exitCode": 0, "status": "completed", "success": true, "progress": {"status": "completed", "toolCount": 2, "turnCount": 1, "currentTool": "bash", "recentTools": [{"tool": "bash", "args": {"command": "SECRET_PROGRESS_TOOL_ARG"}}]}},
+                    {"agent": "reviewer", "exitCode": 0, "status": "completed", "success": true, "progress": {"status": "completed", "toolCount": 1, "turnCount": 1, "currentTool": "grep", "recentTools": [{"tool": "grep", "args": {"pattern": "SECRET_PROGRESS_PATTERN"}}]}}
+                ],
+                "progress": [
+                    {"status": "completed", "toolCount": 2, "turnCount": 1, "currentTool": "bash"},
+                    {"status": "completed", "toolCount": 1, "turnCount": 1, "currentTool": "grep"}
+                ]
+            }}
+        });
+        let mut projector = NativeEventProjector::new();
+        projector.project(&data, "session-owner-fixture", &start, &context, 1_000).expect("start");
+        let default_update = projector.project(&data, "session-owner-fixture", &update_record, &context, 1_500).expect("update off");
+        assert_eq!(default_update.len(), 1);
+        assert!(default_update[0].progress.is_none());
+        let default_end = projector.project(&data, "session-owner-fixture", &end, &context, 2_000).expect("end off");
+        let default_evidence = default_end[0].evidence.as_ref().expect("evidence");
+        assert_eq!(default_evidence.children.len(), 2);
+        assert!(default_evidence.children.iter().all(|child| child.progress.is_none()));
+        let raw_evidence = serde_json::to_string(default_evidence).expect("json");
+        for secret in ["SECRET_PROGRESS_TOOL_ARG", "SECRET_PROGRESS_OUTPUT", "SECRET_PROGRESS_TEXT"] {
+            assert!(!raw_evidence.contains(secret), "{secret}");
+        }
+
+        // Enabled: bounded metadata per child index/agent, no text or args.
+        fanout.streaming_progress = true;
+        fanout.limits.streaming_max_recent_tools = 1;
+        crate::native_capabilities::write_advanced_capabilities(&data, &fanout).expect("progress");
+        let run_id = test_run_id(91);
+        let enabled_start = json!({
+            "type": "tool_execution_start",
+            "toolCallId": "call_progress_2",
+            "toolName": "subagent",
+            "args": {"async": false, "tasks": [
+                {"agent": "scout", "task": "FIXTURE_CHILD_TASK: a"},
+                {"agent": "reviewer", "task": "FIXTURE_CHILD_TASK: b"}
+            ]}
+        });
+        let enabled_end = json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call_progress_2",
+            "toolName": "subagent",
+            "isError": false,
+            "result": { "details": {
+                "mode": "workflow", "runId": run_id, "toolCallId": "call_progress_2",
+                "timeoutMs": 20000,
+                "results": [
+                    {"agent": "scout", "exitCode": 0, "status": "completed", "success": true, "progress": {"status": "completed", "toolCount": 2, "turnCount": 1, "currentTool": "bash", "activityState": "active_long_running", "recentTools": [{"tool": "bash", "args": {"command": "SECRET_PROGRESS_TOOL_ARG"}}, {"tool": "read", "args": {"path": "SECRET_PROGRESS_PATH"}}], "recentOutput": ["SECRET_PROGRESS_OUTPUT"]}},
+                    {"agent": "reviewer", "exitCode": 0, "status": "completed", "success": true, "progress": {"status": "completed", "toolCount": 1, "turnCount": 1, "currentTool": "grep", "recentTools": [{"tool": "grep", "args": {"pattern": "SECRET_PROGRESS_PATTERN"}}]}}
+                ]
+            }}
+        });
+        let mut projector2 = NativeEventProjector::new();
+        projector2.project(&data, "session-owner-fixture", &enabled_start, &context, 3_000).expect("start2");
+        let mut enabled_update_record = update_record.clone();
+        enabled_update_record["toolCallId"] = json!("call_progress_2");
+        let enabled_update = projector2.project(&data, "session-owner-fixture", &enabled_update_record, &context, 3_500).expect("update on");
+        assert_eq!(enabled_update.len(), 2, "{enabled_update:?}");
+        assert_eq!(enabled_update[0].kind, "request_recorded");
+        assert_eq!(enabled_update[1].kind, "progress");
+        let views = enabled_update[1].progress.as_ref().expect("progress views");
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].index, 0);
+        assert_eq!(views[0].agent.as_deref(), Some("scout"));
+        assert_eq!(views[0].status, "running");
+        assert_eq!(views[0].progress.tool_count, Some(2));
+        assert_eq!(views[0].progress.turn_count, Some(1));
+        assert_eq!(views[0].progress.current_tool.as_deref(), Some("bash"));
+        assert_eq!(views[0].progress.recent_tools, vec!["read".to_string()], "last recent tool only; no args");
+        assert_eq!(views[1].index, 1);
+        assert_eq!(views[1].agent.as_deref(), Some("reviewer"));
+        assert_eq!(views[1].progress.recent_tools, vec!["grep".to_string()]);
+        let projection_json = serde_json::to_string(views).expect("json");
+        for secret in ["SECRET_PROGRESS_TOOL_ARG", "SECRET_PROGRESS_PATH", "SECRET_PROGRESS_OUTPUT", "SECRET_PROGRESS_TEXT", "SECRET_PROGRESS_PATTERN"] {
+            assert!(!projection_json.contains(secret), "progress projection leaked {secret}");
+        }
+        let end_record = serde_json::from_value(enabled_end).expect("end2");
+        let enabled_end = projector2.project(&data, "session-owner-fixture", &end_record, &context, 4_000).expect("end on");
+        let evidence = enabled_end[0].evidence.as_ref().expect("evidence on");
+        assert_eq!(evidence.children.len(), 2, "multi-child identity preserved");
+        assert_eq!(evidence.children[0].agent.as_deref(), Some("scout"));
+        assert_eq!(evidence.children[1].agent.as_deref(), Some("reviewer"));
+        let progress0 = evidence.children[0].progress.as_ref().expect("progress0");
+        assert_eq!(progress0.tool_count, Some(2));
+        assert_eq!(progress0.recent_tools, vec!["read".to_string()]);
+        assert!(evidence.children[1].progress.is_some());
+        let evidence_json = serde_json::to_string(evidence).expect("json");
+        for secret in ["SECRET_PROGRESS_TOOL_ARG", "SECRET_PROGRESS_PATH", "SECRET_PROGRESS_OUTPUT", "SECRET_PROGRESS_TEXT", "SECRET_PROGRESS_PATTERN"] {
+            assert!(!evidence_json.contains(secret), "evidence leaked {secret}");
+        }
+        // Child cap: limit 1 keeps only the first child's progress, never drops identity/evidence.
+        fanout.limits.streaming_max_children = 1;
+        crate::native_capabilities::write_advanced_capabilities(&data, &fanout).expect("cap1");
+        let run_id2 = test_run_id(92);
+        let start3 = json!({
+            "type": "tool_execution_start", "toolCallId": "call_progress_3", "toolName": "subagent",
+            "args": {"async": false, "tasks": [{"agent":"scout","task":"a"},{"agent":"reviewer","task":"b"}]}
+        });
+        let end3 = json!({
+            "type": "tool_execution_end", "toolCallId": "call_progress_3", "toolName": "subagent", "isError": false,
+            "result": { "details": {
+                "mode": "workflow", "runId": run_id2, "toolCallId": "call_progress_3", "timeoutMs": 20000,
+                "results": [
+                    {"agent":"scout","exitCode":0,"status":"completed","success":true,"progress":{"status":"completed","toolCount":1}},
+                    {"agent":"reviewer","exitCode":0,"status":"completed","success":true,"progress":{"status":"completed","toolCount":1}}
+                ]
+            }}
+        });
+        let mut projector3 = NativeEventProjector::new();
+        projector3.project(&data, "session-owner-fixture", &start3, &context, 5_000).expect("start3");
+        let capped = projector3.project(&data, "session-owner-fixture", &end3, &context, 6_000).expect("end cap");
+        let capped_evidence = capped[0].evidence.as_ref().expect("evidence cap");
+        assert_eq!(capped_evidence.children.len(), 2);
+        assert!(capped_evidence.children[0].progress.is_some());
+        assert!(capped_evidence.children[1].progress.is_none());
+        assert_eq!(capped_evidence.children[1].agent.as_deref(), Some("reviewer"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

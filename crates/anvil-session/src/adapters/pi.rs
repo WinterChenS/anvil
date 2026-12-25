@@ -729,6 +729,13 @@ impl SessionAdapter for PiAdapter {
             }
         });
         let mut native_projected_runs: Vec<String> = Vec::new();
+        // PI-SUBAGENT-07: bounded streamed progress is opt-in and default off.
+        let native_progress_limits = native_bridge.as_ref().and_then(|(_, native)| {
+            crate::native_capabilities::advanced_capabilities(&native.data_dir)
+                .ok()
+                .filter(|capabilities| capabilities.streaming_progress)
+                .map(|capabilities| capabilities.limits)
+        });
 
         // No deadline by default. A turn ends when pi finishes, fails, or the
         // user stops it; `run_timeout` is only set by tests and the report
@@ -881,7 +888,7 @@ impl SessionAdapter for PiAdapter {
                             }
                         }
                     }
-                    for event in translate(&value) {
+                    for event in translate_with_capabilities(&value, native_progress_limits.as_ref()) {
                         if event.kind == EventKind::TextDelta
                             && let Some(delta) = event.payload.get("delta").and_then(Value::as_str)
                         {
@@ -1598,7 +1605,20 @@ fn prompt_refused(value: &Value) -> bool {
 ///
 /// Unknown shapes are kept as `Unknown` with their payload: the contract says an
 /// event this build does not model must still be recorded, not dropped.
-fn translate(value: &Value) -> Vec<AdapterEvent> {    let mut events = Vec::new();
+#[cfg_attr(not(test), allow(dead_code))]
+fn translate(value: &Value) -> Vec<AdapterEvent> {
+    translate_with_capabilities(value, None)
+}
+
+/// Translate one RPC record with explicit opt-in capability limits. Passing
+/// `None` (legacy mode or every switch off) keeps the default shape unchanged;
+/// `Some(limits)` is only used by the native adapter when `streamingProgress`
+/// is explicitly enabled and the host policy validated the limits.
+fn translate_with_capabilities(
+    value: &Value,
+    progress_limits: Option<&crate::native_capabilities::AdvancedCapabilityLimits>,
+) -> Vec<AdapterEvent> {
+    let mut events = Vec::new();
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
     match kind {
         "message_update" => {
@@ -1728,13 +1748,13 @@ fn translate(value: &Value) -> Vec<AdapterEvent> {    let mut events = Vec::new(
         "tool_execution_update" => {
             let tool = value.get("toolName").and_then(Value::as_str).unwrap_or("");
             if is_subagent_tool(tool) {
-                events.extend(subagent_snapshot(value));
+                events.extend(subagent_snapshot(value, progress_limits));
             }
         }
         "tool_execution_end" => {
             let tool = value.get("toolName").and_then(Value::as_str).unwrap_or("");
             if is_subagent_tool(tool) {
-                events.extend(subagent_finished(value));
+                events.extend(subagent_finished(value, progress_limits));
             } else {
                 // Keep the tool's output and pictures on the *result* event:
                 // that is where the turn produced them, so the page can draw
@@ -2231,7 +2251,34 @@ fn snapshot_steps_for_new_shape(result: &Value, details: Option<&Value>, index: 
     Value::Array(steps)
 }
 
-fn subagent_snapshot(value: &Value) -> Vec<AdapterEvent> {
+fn apply_progress_payload(
+    payload: &mut Value,
+    child: Option<&crate::subagents::NormalizedChildResult>,
+    limits: Option<&crate::native_capabilities::AdvancedCapabilityLimits>,
+) {
+    let Some(limits) = limits else { return };
+    let Some(child) = child else { return };
+    if child.index as u32 >= limits.streaming_max_children {
+        return;
+    }
+    let Some(progress) = &child.progress else { return };
+    let mut progress = progress.clone();
+    let keep_tools = limits.streaming_max_recent_tools as usize;
+    if progress.recent_tools.len() > keep_tools {
+        let drop = progress.recent_tools.len() - keep_tools;
+        progress.recent_tools.drain(0..drop);
+    }
+    if let Ok(value) = serde_json::to_value(&progress) {
+        if let Some(map) = payload.as_object_mut() {
+            map.insert("progress".to_string(), value);
+        }
+    }
+}
+
+fn subagent_snapshot(
+    value: &Value,
+    progress_limits: Option<&crate::native_capabilities::AdvancedCapabilityLimits>,
+) -> Vec<AdapterEvent> {
     let call = tool_call_id(value);
     let outcome = crate::subagents::normalize_tool_outcome(value);
     let details = progress_details_of(value);
@@ -2268,6 +2315,7 @@ fn subagent_snapshot(value: &Value) -> Vec<AdapterEvent> {
         if let Some(outcome) = &outcome {
             apply_outcome_payload(&mut payload, outcome, child_outcome);
         }
+        apply_progress_payload(&mut payload, child_outcome, progress_limits);
         if let Some(map) = payload.as_object_mut() {
             if map.get("mode").is_none() {
                 map.insert(
@@ -2298,7 +2346,10 @@ fn status_from_normalized(status: &str) -> SubAgentStatus {
     }
 }
 
-fn subagent_finished(value: &Value) -> Vec<AdapterEvent> {
+fn subagent_finished(
+    value: &Value,
+    progress_limits: Option<&crate::native_capabilities::AdvancedCapabilityLimits>,
+) -> Vec<AdapterEvent> {
     let call = tool_call_id(value);
     let Some(outcome) = crate::subagents::normalize_tool_outcome(value) else {
         return Vec::new();
@@ -2383,6 +2434,7 @@ fn subagent_finished(value: &Value) -> Vec<AdapterEvent> {
         }
         let mut payload = report.to_payload();
         apply_outcome_payload(&mut payload, &outcome, Some(child));
+        apply_progress_payload(&mut payload, Some(child), progress_limits);
         if legacy {
             if let Some(map) = payload.as_object_mut() {
                 map.insert(
@@ -4020,6 +4072,63 @@ mod tests {
         assert!(!envs.contains_key("ANVIL_WORKER_DIR"));
         assert!(!envs.contains_key("ANVIL_SKILL_ROOT"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// PI-SUBAGENT-07: real 0.91.0 streamed progress stays bounded, opt-in and
+    /// keeps multi-child identity; text/args/output never enter the payload.
+    #[test]
+    fn real_0_91_progress_payload_is_opt_in_bounded_and_keeps_child_identity() {
+        let value = serde_json::json!({
+            "type": "tool_execution_update",
+            "toolCallId": "call_progress",
+            "toolName": "subagent",
+            "partialResult": { "details": {
+                "mode": "workflow",
+                "results": [
+                    {"agent": "scout", "status": "running", "progressSummary": {"toolCount": 2},
+                     "progress": {"status": "running", "toolCount": 2, "turnCount": 1, "currentTool": "bash",
+                                  "activityState": "active_long_running",
+                                  "recentTools": [{"tool": "bash", "args": {"command": "SECRET_ARG"}}, {"tool": "read", "args": {"path": "SECRET_PATH"}}],
+                                  "recentOutput": ["SECRET_OUTPUT"], "progressText": "SECRET_TEXT"}},
+                    {"agent": "reviewer", "status": "running",
+                     "progress": {"status": "running", "toolCount": 1, "currentTool": "grep",
+                                  "recentTools": [{"tool": "grep", "args": {"pattern": "SECRET_PATTERN"}}],
+                                  "recentOutput": ["SECRET_OUTPUT_B"]}}
+                ],
+                "progress": [
+                    {"status": "running", "toolCount": 2, "currentTool": "bash"},
+                    {"status": "running", "toolCount": 1, "currentTool": "grep"}
+                ]
+            }}
+        });
+        let default_events = translate(&value);
+        assert_eq!(default_events.len(), 2);
+        assert!(default_events.iter().all(|event| event.payload.get("progress").is_none()));
+        assert_eq!(default_events[0].payload["toolCallId"], "call_progress");
+        assert_eq!(default_events[1].payload["agentId"], "call_progress#1");
+
+        let limits = crate::native_capabilities::AdvancedCapabilityLimits {
+            streaming_max_children: 1,
+            streaming_max_recent_tools: 1,
+            ..crate::native_capabilities::AdvancedCapabilityLimits::default()
+        };
+        let events = translate_with_capabilities(&value, Some(&limits));
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].payload["agentId"], "call_progress#0");
+        assert_eq!(events[1].payload["agentId"], "call_progress#1");
+        assert_eq!(events[0].payload["toolCallId"], "call_progress");
+        assert_eq!(events[1].payload["toolCallId"], "call_progress");
+        let progress = &events[0].payload["progress"];
+        assert_eq!(progress["toolCount"], 2);
+        assert_eq!(progress["turnCount"], 1);
+        assert_eq!(progress["currentTool"], "bash");
+        assert_eq!(progress["activityState"], "active_long_running");
+        assert_eq!(progress["recentTools"], serde_json::json!(["read"]));
+        assert!(events[1].payload.get("progress").is_none(), "child cap hides progress only");
+        let progress_json = serde_json::to_string(progress).expect("progress json");
+        for secret in ["SECRET_ARG", "SECRET_PATH", "SECRET_OUTPUT", "SECRET_TEXT", "SECRET_PATTERN", "SECRET_OUTPUT_B"] {
+            assert!(!progress_json.contains(secret), "progress payload leaked {secret}");
+        }
     }
 
 }

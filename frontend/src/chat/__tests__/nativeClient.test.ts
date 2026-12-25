@@ -68,4 +68,50 @@ describe('native sub-agent host commands', () => {
       }),
     ).rejects.toMatchObject({ name: 'SessionUnavailable' })
   })
+
+  it('passes optional steer/resume/targeted-stop inputs through the same typed command', async () => {
+    const invoke = vi.fn(async () => ({
+      action: 'steer',
+      runId: 'run-1',
+      phase: 'applied',
+      state: 'running',
+      started: false,
+      detail: 'applied',
+    }))
+    ;(window as TauriWindow).__TAURI_INTERNALS__ = { invoke }
+    await nativeSubagentControl({
+      sessionId: 's1',
+      runId: 'run-1',
+      action: 'steer',
+      approvalId: 'ui-steer',
+      confirm: true,
+      mode: 'follow_up',
+      message: 'nudge',
+    })
+    expect(invoke).toHaveBeenLastCalledWith('native_subagents_control', {
+      sessionId: 's1',
+      runId: 'run-1',
+      action: 'steer',
+      approvalId: 'ui-steer',
+      confirm: true,
+      mode: 'follow_up',
+      message: 'nudge',
+    })
+    await nativeSubagentControl({
+      sessionId: 's1',
+      runId: 'run-1',
+      action: 'stop',
+      approvalId: 'ui-target',
+      confirm: true,
+      targetIndex: 0,
+    })
+    expect(invoke).toHaveBeenLastCalledWith('native_subagents_control', {
+      sessionId: 's1',
+      runId: 'run-1',
+      action: 'stop',
+      approvalId: 'ui-target',
+      confirm: true,
+      targetIndex: 0,
+    })
+  })
 })
