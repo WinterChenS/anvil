@@ -20,7 +20,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -30,18 +30,21 @@ use std::time::{Duration, Instant};
 use anvil_catalog::runtime::bundled::BundledPi;
 use anvil_session::native_lifecycle::{
     apply_foreground_receipt, bind_runner_identity, build_wake_report, capture_parent_identity,
-    create_binding, decide_delivery, enforce_deadlines, lifecycle_gate, list_processes,
+    create_binding, decide_delivery, enforce_deadlines, lifecycle_gate, list_bindings,
+    list_processes,
     observe_and_update, observe_run, parse_subagent_tool_event,
     parse_subagent_tool_request, process_is_alive, read_delivery, reconcile_after_restart,
     record_native_notify, record_native_notify_event, runner_command_token,
     shutdown_owned_runs_for, terminate_owned_runner, verify_owned_runner, DeadlineOutcome,
-    DeliveryAction, NativeNotifyOutcome, NativeRunDraft, NativeRunMode, NativeRunOperation,
-    NativeRunState, ProcessRow,
+    DeliveryAction, NativeEventProjector, NativeNotifyOutcome, NativeProjection,
+    NativeProjectionContext, NativeRunDraft, NativeRunMode, NativeRunOperation, NativeRunState,
+    ProcessRow,
 };
 use anvil_session::native_subagents::{
     native_child_environment, native_extension_args, prepare_native_state, write_mode,
     ProcessIdentity, SubagentRuntimeMode,
 };
+use anvil_session::subagents::{evidence_root, load_model_evidence, ModelCatalogEntry};
 
 fn scratch(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -98,6 +101,7 @@ struct FixtureRequest {
     started_ms: u64,
     finished_ms: Option<u64>,
     model: Option<String>,
+    reasoning_effort: Option<String>,
     tool_names_count: usize,
     has_subagent_tool: bool,
 }
@@ -344,6 +348,10 @@ fn handle_connection(
             started_ms: t0.elapsed().as_millis() as u64,
             finished_ms: None,
             model: body.get("model").and_then(|model| model.as_str()).map(str::to_string),
+            reasoning_effort: body
+                .get("reasoning_effort")
+                .and_then(|value| value.as_str())
+                .map(str::to_string),
             tool_names_count,
             has_subagent_tool,
         });
@@ -464,12 +472,12 @@ struct RpcSession {
 }
 
 impl RpcSession {
-    fn spawn(node: &Path, cli: &Path, args: &[String], cwd: &Path, env: &BTreeMap<String, String>, t0: Arc<Instant>) -> Self {
+    fn spawn(node: &Path, cli: &Path, args: &[String], cwd: &Path, env: &BTreeMap<String, String>, t0: Arc<Instant>, model: &str) -> Self {
         let mut command = Command::new(node);
         command
             .arg(cli)
             .args(args)
-            .args(["--mode", "rpc", "--no-session", "--model", "fixture/deterministic-1"])
+            .args(["--mode", "rpc", "--no-session", "--model", model])
             .current_dir(cwd)
             .env_clear();
         for (key, value) in env {
@@ -690,10 +698,15 @@ struct Scenario {
     bundle: BundledPi,
     t0: Arc<Instant>,
     server: FixtureServer,
+    parent_model: String,
 }
 
 impl Scenario {
     fn prepare(tag: &str, behavior: FixtureBehavior) -> Self {
+        Self::prepare_with_model(tag, behavior, "fixture/deterministic-1")
+    }
+
+    fn prepare_with_model(tag: &str, behavior: FixtureBehavior, parent_model: &str) -> Self {
         let root = scratch(tag);
         let t0 = Arc::new(Instant::now());
         let data_dir = root.join("data");
@@ -717,13 +730,47 @@ impl Scenario {
                         "baseUrl": format!("http://127.0.0.1:{}/v1", server.port),
                         "api": "openai-completions",
                         "apiKey": "fixture-dummy-key",
+                        "models": [
+                            {
+                                "id": "deterministic-1",
+                                "name": "Deterministic Fixture",
+                                "reasoning": false,
+                                "input": ["text"],
+                                "contextWindow": 128000,
+                                "maxTokens": 4096,
+                                "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+                            },
+                            {
+                                "id": "family/model-a",
+                                "name": "Fixture Family A",
+                                "reasoning": true,
+                                "input": ["text"],
+                                "contextWindow": 128000,
+                                "maxTokens": 4096,
+                                "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+                            },
+                            {
+                                "id": "family/model-b",
+                                "name": "Fixture Family B",
+                                "reasoning": true,
+                                "input": ["text"],
+                                "contextWindow": 128000,
+                                "maxTokens": 4096,
+                                "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+                            }
+                        ]
+                    },
+                    "magpie": {
+                        "baseUrl": "http://127.0.0.1:3425/v1",
+                        "api": "openai-completions",
+                        "apiKey": "local-dummy-key",
                         "models": [{
-                            "id": "deterministic-1",
-                            "name": "Deterministic Fixture",
-                            "reasoning": false,
+                            "id": "auto/deepseek-v4.1-flash",
+                            "name": "DeepSeek V4.1 Flash",
+                            "reasoning": true,
                             "input": ["text"],
-                            "contextWindow": 128000,
-                            "maxTokens": 4096,
+                            "contextWindow": 1048576,
+                            "maxTokens": 384000,
                             "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
                         }]
                     }
@@ -741,6 +788,7 @@ impl Scenario {
             bundle,
             t0,
             server,
+            parent_model: parent_model.to_string(),
         }
     }
 
@@ -759,6 +807,7 @@ impl Scenario {
             &self.workspace,
             &env,
             Arc::clone(&self.t0),
+            &self.parent_model,
         )
     }
 
@@ -2148,4 +2197,542 @@ fn real_parallel_async_host_watcher_and_notify_race_has_one_delivery() {
     );
     let _ = parent;
     scenario.close("async-race");
+}
+
+// ---------------------------------------------------------------------------
+// PI-SUBAGENT-05 real-process event normalization + model evidence proofs
+// ---------------------------------------------------------------------------
+
+fn fixture_events_catalog(parent_model: Option<(&str, &str)>) -> NativeProjectionContext {
+    NativeProjectionContext {
+        cwd: String::new(),
+        parent_model: parent_model.map(|(provider, model)| (provider.to_string(), model.to_string())),
+        catalog: vec![
+            ModelCatalogEntry {
+                provider: "fixture".into(),
+                id: "deterministic-1".into(),
+                thinking_levels: vec!["off".into(), "low".into(), "medium".into(), "high".into()],
+            },
+            ModelCatalogEntry {
+                provider: "fixture".into(),
+                id: "family/model-a".into(),
+                thinking_levels: vec!["off".into(), "minimal".into(), "low".into(), "medium".into(), "high".into()],
+            },
+            ModelCatalogEntry {
+                provider: "fixture".into(),
+                id: "family/model-b".into(),
+                thinking_levels: vec!["off".into(), "high".into()],
+            },
+            ModelCatalogEntry {
+                provider: "magpie".into(),
+                id: "auto/deepseek-v4.1-flash".into(),
+                thinking_levels: vec![
+                    "off".into(),
+                    "minimal".into(),
+                    "low".into(),
+                    "medium".into(),
+                    "high".into(),
+                ],
+            },
+        ],
+        parent: None,
+        host_deadline_cap_ms: None,
+    }
+}
+
+fn fixture_projector_context(scenario: &Scenario) -> NativeProjectionContext {
+    let mut context = fixture_events_catalog(None);
+    context.cwd = scenario.workspace.to_string_lossy().into_owned();
+    if scenario.parent_model.starts_with("magpie/") {
+        context.parent_model = Some(("magpie".into(), "auto/deepseek-v4.1-flash".into()));
+    } else if scenario.parent_model.starts_with("fixture/") {
+        context.parent_model = Some((
+            "fixture".into(),
+            scenario
+                .parent_model
+                .trim_start_matches("fixture/")
+                .to_string(),
+        ));
+    }
+    context
+}
+
+fn project_05_records(
+    projector: &mut NativeEventProjector,
+    scenario: &Scenario,
+    records: &[(u64, serde_json::Value)],
+    context: &NativeProjectionContext,
+) -> Vec<NativeProjection> {
+    let mut projections = Vec::new();
+    for (_ms, record) in records {
+        match record.get("type").and_then(|kind| kind.as_str()).unwrap_or("") {
+            "tool_execution_start" | "tool_execution_update" | "tool_execution_end" | "message_start" | "message_end" => {
+                let mut batch = projector
+                    .project(
+                        &scenario.data_dir,
+                        "session-owner-fixture",
+                        record,
+                        context,
+                        now_ms(),
+                    )
+                    .expect("project record");
+                projections.append(&mut batch);
+            }
+            _ => {}
+        }
+    }
+    projections
+}
+
+#[test]
+#[ignore = "requires ANVIL_NATIVE_BUNDLE_DIR pointing at a bundle-pi staged tree"]
+fn real_fixture_events_bind_explicit_and_inherited_model_evidence() {
+    // Parent A (fixture/family/model-a) + explicit B (fixture/family/model-b:high).
+    let scenario = Scenario::prepare_with_model(
+        "events-explicit",
+        FixtureBehavior::new(
+            Some(serde_json::json!({
+                "agent": "scout",
+                "task": "FIXTURE_CHILD_TASK: reply with OK",
+                "async": false,
+                "model": "fixture/family/model-b:high",
+                "timeoutMs": 15000,
+                "label": "fixture-events-explicit"
+            })),
+            250,
+        ),
+        "fixture/family/model-a",
+    );
+    let mut pi = scenario.spawn_pi();
+    pi.command("g1", "get_state", serde_json::json!({}), Duration::from_secs(30));
+    pi.prompt("FIXTURE_PARENT_PROMPT: Use the subagent tool exactly once for the fixture task, then respond briefly.");
+    let settle_ms = pi.wait_count(
+        |value| value.get("type").and_then(|kind| kind.as_str()) == Some("agent_settled"),
+        1,
+        Duration::from_secs(60),
+        "explicit settle",
+    );
+    let records = pi.records_matching(|_| true);
+    let context = fixture_projector_context(&scenario);
+    let mut projector = NativeEventProjector::new();
+    let projections = project_05_records(&mut projector, &scenario, &records, &context);
+    let binding_projection = projections
+        .iter()
+        .rev()
+        .find(|projection| projection.kind == "binding_created")
+        .expect("explicit binding");
+    let binding = binding_projection.binding.as_ref().expect("binding");
+    let run_id = binding.run_id.clone();
+    assert_eq!(binding.mode, NativeRunMode::Sync);
+    assert_eq!(binding.operation, NativeRunOperation::Single);
+    assert_eq!(binding.state, NativeRunState::Completed, "state={:?} reason={:?}", binding.state, binding.state_reason);
+    assert_eq!(binding.requested.model.as_deref(), Some("fixture/family/model-b"));
+    assert_eq!(binding.requested.thinking.as_deref(), Some("high"));
+    let evidence = binding_projection.evidence.as_ref().expect("explicit evidence");
+    assert_eq!(evidence.status, anvil_session::subagents::EVIDENCE_STATUS_REPORTED, "{:?}", evidence.conflicts);
+    assert_eq!(evidence.requested_model.source, anvil_session::subagents::SOURCE_EXPLICIT_TOOL_ARG);
+    assert_eq!(evidence.requested_model.value.as_deref(), Some("fixture/family/model-b"));
+    assert_eq!(evidence.requested_thinking.source, anvil_session::subagents::SOURCE_MODEL_SUFFIX);
+    assert_eq!(evidence.requested_thinking.value.as_deref(), Some("high"));
+    let child = &evidence.children[0];
+    assert_eq!(child.agent.as_deref(), Some("scout"));
+    assert_eq!(child.requested_vs_reported, "match");
+    assert_eq!(child.thinking_vs_requested, "match");
+    assert_eq!(child.effective_model.as_ref().map(|m| m.full_id()), Some("fixture/family/model-b".to_string()));
+    assert_eq!(child.effective_thinking.as_ref().and_then(|v| v.value.as_deref()), Some("high"));
+    assert!(child.conflicts.is_empty(), "{:?}", child.conflicts);
+    let child_requests = scenario
+        .server
+        .requests
+        .lock()
+        .expect("requests")
+        .iter()
+        .filter(|request| request.kind == "child")
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(child_requests.len(), 1, "exactly one child request");
+    let child_model = child_requests[0].model.clone().unwrap_or_default();
+    assert!(child_model.ends_with("family/model-b"), "child request model: {child_model}");
+    println!(
+        "SUMMARY real_fixture_explicit run_id={run_id} parent_pid={} settle_ms={settle_ms} child_request_model={child_model} child_reasoning_effort={:?} requested_source={} effective_provider={} effective_model={} observed_assistant={} conflicts=0",
+        pi.pid,
+        child_requests[0].reasoning_effort,
+        evidence.requested_model.source,
+        child.effective_model.as_ref().map(|m| m.provider.as_str()).unwrap_or(""),
+        child.effective_model.as_ref().map(|m| m.model.as_str()).unwrap_or(""),
+        child.observed_assistant.len()
+    );
+    pi.close_stdin();
+    assert_eq!(pi.wait_exit(Duration::from_secs(15)), 0, "explicit parent exit");
+    let left = wait_residual_zero(&scenario, Duration::from_secs(10));
+    assert!(left.is_empty(), "explicit residual: {left:?}");
+    scenario.close("events-explicit");
+
+    // Parent A + inherited child A (no model/thinking override).
+    let scenario = Scenario::prepare_with_model(
+        "events-inherited",
+        FixtureBehavior::new(
+            Some(serde_json::json!({
+                "agent": "scout",
+                "task": "FIXTURE_CHILD_TASK: reply with OK",
+                "async": false,
+                "timeoutMs": 15000,
+                "label": "fixture-events-inherited"
+            })),
+            250,
+        ),
+        "fixture/family/model-a",
+    );
+    let mut pi = scenario.spawn_pi();
+    pi.command("g1", "get_state", serde_json::json!({}), Duration::from_secs(30));
+    pi.prompt("FIXTURE_PARENT_PROMPT: Use the subagent tool exactly once for the fixture task, then respond briefly.");
+    let settle_ms = pi.wait_count(
+        |value| value.get("type").and_then(|kind| kind.as_str()) == Some("agent_settled"),
+        1,
+        Duration::from_secs(60),
+        "inherited settle",
+    );
+    let records = pi.records_matching(|_| true);
+    let context = fixture_projector_context(&scenario);
+    let mut projector = NativeEventProjector::new();
+    let projections = project_05_records(&mut projector, &scenario, &records, &context);
+    let binding_projection = projections
+        .iter()
+        .rev()
+        .find(|projection| projection.kind == "binding_created")
+        .expect("inherited binding");
+    let binding = binding_projection.binding.as_ref().expect("binding");
+    let run_id = binding.run_id.clone();
+    assert_eq!(binding.mode, NativeRunMode::Sync);
+    assert_eq!(binding.state, NativeRunState::Completed, "state={:?} reason={:?}", binding.state, binding.state_reason);
+    assert_eq!(binding.requested.model, None);
+    let evidence = binding_projection.evidence.as_ref().expect("inherited evidence");
+    assert_eq!(evidence.status, anvil_session::subagents::EVIDENCE_STATUS_REPORTED, "{:?}", evidence.conflicts);
+    assert_eq!(evidence.requested_model.source, anvil_session::subagents::SOURCE_PARENT_INHERITANCE);
+    assert_eq!(evidence.requested_model.value, None);
+    let child = &evidence.children[0];
+    assert_eq!(child.requested_model.source, anvil_session::subagents::SOURCE_PARENT_INHERITANCE);
+    assert_eq!(child.effective_model.as_ref().map(|m| m.full_id()), Some("fixture/family/model-a".to_string()));
+    assert!(child.conflicts.is_empty(), "{:?}", child.conflicts);
+    let child_requests = scenario
+        .server
+        .requests
+        .lock()
+        .expect("requests")
+        .iter()
+        .filter(|request| request.kind == "child")
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(child_requests.len(), 1);
+    let child_model = child_requests[0].model.clone().unwrap_or_default();
+    assert!(child_model.ends_with("family/model-a"), "child request model: {child_model}");
+    println!(
+        "SUMMARY real_fixture_inherited run_id={run_id} parent_pid={} settle_ms={settle_ms} child_request_model={child_model} requested_source={} effective_provider={} effective_model={} effective_thinking={:?} observed_assistant={} conflicts=0",
+        pi.pid,
+        evidence.requested_model.source,
+        child.effective_model.as_ref().map(|m| m.provider.as_str()).unwrap_or(""),
+        child.effective_model.as_ref().map(|m| m.model.as_str()).unwrap_or(""),
+        child.effective_thinking.as_ref().and_then(|v| v.value.as_deref()),
+        child.observed_assistant.len()
+    );
+    pi.close_stdin();
+    assert_eq!(pi.wait_exit(Duration::from_secs(15)), 0, "inherited parent exit");
+    let left = wait_residual_zero(&scenario, Duration::from_secs(10));
+    assert!(left.is_empty(), "inherited residual: {left:?}");
+    scenario.close("events-inherited");
+}
+
+#[test]
+#[ignore = "requires ANVIL_NATIVE_BUNDLE_DIR pointing at a bundle-pi staged tree"]
+fn real_fixture_async_event_flow_binds_and_observes_evidence() {
+    let scenario = Scenario::prepare_with_model(
+        "events-async",
+        FixtureBehavior::new(
+            Some(serde_json::json!({
+                "agent": "scout",
+                "task": "FIXTURE_CHILD_TASK: reply with OK",
+                "async": true,
+                "model": "fixture/family/model-a:low",
+                "timeoutMs": 30000,
+                "label": "fixture-events-async"
+            })),
+            800,
+        ),
+        "fixture/family/model-a",
+    );
+    let mut pi = scenario.spawn_pi();
+    pi.command("g1", "get_state", serde_json::json!({}), Duration::from_secs(30));
+    pi.prompt("FIXTURE_PARENT_PROMPT: Use the subagent tool exactly once for the fixture task, then respond briefly.");
+    let first_settle = pi.wait_count(
+        |value| value.get("type").and_then(|kind| kind.as_str()) == Some("agent_settled"),
+        1,
+        Duration::from_secs(60),
+        "first settle",
+    );
+    let context = fixture_projector_context(&scenario);
+    let mut projector = NativeEventProjector::new();
+    // Project tool start + receipt as soon as they are observed.
+    let early_records = pi.records_matching(|value| {
+        matches!(
+            value.get("type").and_then(|kind| kind.as_str()),
+            Some("tool_execution_start") | Some("tool_execution_end")
+        )
+    });
+    let early_projections = project_05_records(&mut projector, &scenario, &early_records, &context);
+    let receipt_projection = early_projections
+        .iter()
+        .find(|projection| projection.kind == "binding_created")
+        .expect("async binding created from receipt");
+    let binding = receipt_projection.binding.as_ref().expect("async binding");
+    let run_id = binding.run_id.clone();
+    assert_eq!(binding.mode, NativeRunMode::Async);
+    assert_eq!(binding.operation, NativeRunOperation::Single);
+    assert_eq!(binding.requested.model.as_deref(), Some("fixture/family/model-a"));
+    assert_eq!(binding.requested.thinking.as_deref(), Some("low"));
+    assert!(binding.host_deadline_at_ms > binding.created_at_ms);
+    let early_evidence = receipt_projection.evidence.as_ref().expect("receipt evidence");
+    assert_eq!(early_evidence.requested_model.source, anvil_session::subagents::SOURCE_EXPLICIT_TOOL_ARG);
+    assert_eq!(early_evidence.requested_thinking.source, anvil_session::subagents::SOURCE_MODEL_SUFFIX);
+
+    // Host observation reads bounded authoritative status/events artifacts.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut binding_state = binding.state;
+    while Instant::now() < deadline {
+        let (current, _observation) = observe_and_update(&scenario.data_dir, &run_id, now_ms()).expect("observe async");
+        binding_state = current.state;
+        if current.state.is_terminal() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    assert_eq!(binding_state, NativeRunState::Completed, "async run should complete via authoritative status");
+    let evidence = load_model_evidence(&scenario.data_dir, &run_id)
+        .expect("load evidence")
+        .expect("async evidence");
+    assert_eq!(evidence.status, anvil_session::subagents::EVIDENCE_STATUS_REPORTED, "{:?}", evidence.conflicts);
+    let child = &evidence.children[0];
+    assert_eq!(child.requested_vs_reported, "match");
+    assert_eq!(child.thinking_vs_requested, "match");
+    assert_eq!(child.effective_model.as_ref().map(|m| m.provider.as_str()), Some("fixture"));
+    assert_eq!(child.effective_model.as_ref().map(|m| m.model.as_str()), Some("family/model-a"));
+    assert_eq!(child.resolved_model.as_ref().map(|m| m.full_id()), Some("fixture/family/model-a".to_string()));
+    assert_eq!(child.effective_thinking.as_ref().and_then(|v| v.value.as_deref()), Some("low"));
+    assert!(child.observed_assistant.iter().any(|row| row.provider == "fixture" && row.model == "family/model-a"), "observed assistant metadata missing: {:?}", child.observed_assistant);
+    assert!(child.observed_assistant.iter().all(|row| row.source == anvil_session::subagents::SOURCE_CHILD_ASSISTANT));
+    assert!(child.conflicts.is_empty(), "{:?}", child.conflicts);
+
+    // Project every real message_start/message_end subagent-notify record; the
+    // ledger claims exactly one delivery and duplicate hints are idempotent.
+    pi.wait_for(is_subagent_notify, Duration::from_secs(45), "subagent-notify");
+    let notify_records = pi.records_matching(is_subagent_notify);
+    let notify_projections = project_05_records(&mut projector, &scenario, &notify_records, &context);
+    assert!(!notify_projections.is_empty(), "notify records projected");
+    assert!(notify_projections.iter().all(|projection| projection.kind == "notify"));
+    let ledger = read_delivery(&scenario.data_dir, &run_id)
+        .expect("ledger")
+        .expect("delivery claimed");
+    assert_eq!(ledger.channel, anvil_session::native_lifecycle::DeliveryChannel::ParentNativeNotify);
+    pi.wait_count(
+        |value| value.get("type").and_then(|kind| kind.as_str()) == Some("agent_settled"),
+        2,
+        Duration::from_secs(30),
+        "second settle after notify",
+    );
+    let evidence_after = load_model_evidence(&scenario.data_dir, &run_id)
+        .expect("load evidence after notify")
+        .expect("evidence after notify");
+    assert!(evidence_after.conflicts.is_empty(), "{:?}", evidence_after.conflicts);
+    assert_eq!(evidence_after.children[0].observed_assistant.len(), child.observed_assistant.len(), "notify must not duplicate evidence rows");
+    let raw_evidence = std::fs::read_to_string(evidence_root(&scenario.data_dir).expect("root").join(format!("{run_id}.json"))).expect("raw evidence");
+    assert!(!raw_evidence.contains("FIXTURE_CHILD_TASK"));
+    assert!(!raw_evidence.contains("FIXTURE_CHILD_OK"));
+    pi.close_stdin();
+    assert_eq!(pi.wait_exit(Duration::from_secs(15)), 0, "async parent exit");
+    let left = wait_residual_zero(&scenario, Duration::from_secs(10));
+    assert!(left.is_empty(), "async residual: {left:?}");
+    println!(
+        "SUMMARY real_fixture_async_events run_id={run_id} parent_pid={} first_settle_ms={first_settle} binding_state={} delivery_channel={} notify_records={} observed_assistant={} offsets_events_bytes={} conflicts=0",
+        pi.pid,
+        binding_state.as_str(),
+        ledger.channel.as_str(),
+        notify_records.len(),
+        child.observed_assistant.len(),
+        evidence_offsets_events(&evidence_after)
+    );
+    scenario.close("events-async");
+}
+
+fn evidence_offsets_events(evidence: &anvil_session::subagents::ModelEvidenceDocument) -> u64 {
+    evidence.offsets.events_bytes.unwrap_or(0)
+}
+
+#[test]
+#[ignore = "requires ANVIL_NATIVE_BUNDLE_DIR pointing at a bundle-pi staged tree"]
+fn real_fixture_invalid_thinking_and_unavailable_model_reject_before_spawn() {
+    for (label, args, expected_reason) in [
+        (
+            "invalid-thinking",
+            serde_json::json!({"agent":"scout","task":"FIXTURE_CHILD_TASK: reply with OK","async":false,"thinking":"turbo","timeoutMs":5000}),
+            "invalid requested thinking",
+        ),
+        (
+            "unavailable-model",
+            serde_json::json!({"agent":"scout","task":"FIXTURE_CHILD_TASK: reply with OK","async":false,"model":"missing/provider","timeoutMs":5000}),
+            "unavailable",
+        ),
+    ] {
+        let scenario = Scenario::prepare_with_model(
+            &format!("events-{label}"),
+            FixtureBehavior::new(Some(args), 0),
+            "fixture/family/model-a",
+        );
+        let mut pi = scenario.spawn_pi();
+        pi.command("g1", "get_state", serde_json::json!({}), Duration::from_secs(30));
+        pi.prompt("FIXTURE_PARENT_PROMPT: Use the subagent tool exactly once for the fixture task, then respond briefly.");
+        let settle_ms = pi.wait_count(
+            |value| value.get("type").and_then(|kind| kind.as_str()) == Some("agent_settled"),
+            1,
+            Duration::from_secs(45),
+            "reject settle",
+        );
+        let start_records = pi.records_matching(|value| {
+            value.get("type").and_then(|kind| kind.as_str()) == Some("tool_execution_start")
+                && value.get("toolName").and_then(|name| name.as_str()) == Some("subagent")
+        });
+        assert!(!start_records.is_empty(), "{label}: tool start record must exist");
+        let context = fixture_projector_context(&scenario);
+        let mut projector = NativeEventProjector::new();
+        let mut projections = Vec::new();
+        for (_ms, record) in &start_records {
+            projections.extend(
+                projector
+                    .project(
+                        &scenario.data_dir,
+                        "session-owner-fixture",
+                        record,
+                        &context,
+                        now_ms(),
+                    )
+                    .expect("project start"),
+            );
+        }
+        assert!(projections.iter().any(|projection| {
+            projection.kind == "rejected"
+                && projection
+                    .reason
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains(expected_reason)
+        }), "{label}: projections: {projections:?}");
+        assert_eq!(projector.pending_count(), 0, "{label}: rejected request must not stay pending");
+        assert!(list_bindings(&scenario.data_dir).expect("bindings").is_empty(), "{label}: no binding");
+        let evidence_dir = evidence_root(&scenario.data_dir).expect("evidence root");
+        assert!(!evidence_dir.exists() || std::fs::read_dir(&evidence_dir).expect("dir").next().is_none(), "{label}: no evidence");
+        assert_eq!(scenario.server.child_requests(), 0, "{label}: no child spawn");
+        pi.close_stdin();
+        assert_eq!(pi.wait_exit(Duration::from_secs(15)), 0, "{label}: parent exit");
+        let left = wait_residual_zero(&scenario, Duration::from_secs(10));
+        assert!(left.is_empty(), "{label}: residual: {left:?}");
+        println!(
+            "SUMMARY real_fixture_reject label={label} parent_pid={} settle_ms={settle_ms} projection_kind=rejected reason_class={expected_reason} child_requests=0 bindings=0 evidence=0 residual=0",
+            pi.pid
+        );
+        scenario.close(&format!("events-{label}"));
+    }
+}
+
+#[test]
+#[ignore = "requires ANVIL_NATIVE_BUNDLE_DIR pointing at a bundle-pi staged tree"]
+fn real_magpie_model_evidence_layers_without_content() {
+    let address = SocketAddr::from(([127, 0, 0, 1], 3425));
+    if TcpStream::connect_timeout(&address, Duration::from_secs(2)).is_err() {
+        println!("REAL_MAGPIE_UNAVAILABLE endpoint=http://127.0.0.1:3425/v1 reason=connect_failed");
+        return;
+    }
+    let scenario = Scenario::prepare_with_model(
+        "real-magpie-evidence",
+        FixtureBehavior::new(
+            Some(serde_json::json!({
+                "agent": "scout",
+                "task": "Reply with the single word OK and do not use tools.",
+                "async": false,
+                "model": "magpie/auto/deepseek-v4.1-flash:low",
+                "timeoutMs": 90000,
+                "label": "real-magpie-evidence"
+            })),
+            0,
+        ),
+        "magpie/auto/deepseek-v4.1-flash",
+    );
+    let mut pi = scenario.spawn_pi();
+    let state = pi.command("g1", "get_state", serde_json::json!({}), Duration::from_secs(30));
+    assert!(state.get("success") == Some(&serde_json::Value::Bool(true)), "magpie get_state failed");
+    let prompt = pi.prompt("FIXTURE_PARENT_PROMPT: Use the subagent tool exactly once for the task, then respond briefly.");
+    assert!(prompt.get("success") == Some(&serde_json::Value::Bool(true)), "magpie prompt failed");
+    let settle_ms = pi.wait_count(
+        |value| value.get("type").and_then(|kind| kind.as_str()) == Some("agent_settled"),
+        1,
+        Duration::from_secs(150),
+        "magpie settle",
+    );
+    let records = pi.records_matching(|_| true);
+    let context = fixture_projector_context(&scenario);
+    let mut projector = NativeEventProjector::new();
+    let projections = project_05_records(&mut projector, &scenario, &records, &context);
+    let binding_projection = projections
+        .iter()
+        .rev()
+        .find(|projection| projection.kind == "binding_created")
+        .expect("magpie binding");
+    let binding = binding_projection.binding.as_ref().expect("binding");
+    let run_id = binding.run_id.clone();
+    assert_eq!(binding.mode, NativeRunMode::Sync);
+    assert_eq!(binding.state, NativeRunState::Completed, "magpie run state: {:?}", binding.state_reason);
+    let evidence = binding_projection.evidence.as_ref().expect("magpie evidence");
+    assert_eq!(evidence.status, anvil_session::subagents::EVIDENCE_STATUS_REPORTED, "{:?}", evidence.conflicts);
+    assert_eq!(evidence.requested_model.source, anvil_session::subagents::SOURCE_PARENT_INHERITANCE);
+    assert_eq!(evidence.requested_model.value, None);
+    assert_eq!(evidence.requested_thinking.source, anvil_session::subagents::SOURCE_UNKNOWN);
+    assert_eq!(evidence.requested_thinking.value, None);
+    let child = &evidence.children[0];
+    assert_eq!(child.effective_model.as_ref().map(|m| m.provider.as_str()), Some("magpie"));
+    assert_eq!(child.effective_model.as_ref().map(|m| m.model.as_str()), Some("auto/deepseek-v4.1-flash"));
+    assert_eq!(child.effective_thinking.as_ref().and_then(|v| v.value.as_deref()), Some("low"));
+    assert_eq!(child.requested_vs_reported, "unknown");
+    assert_eq!(child.thinking_vs_requested, "unknown");
+    assert!(child.conflicts.is_empty(), "{:?}", child.conflicts);
+    assert!(
+        child
+            .observed_assistant
+            .iter()
+            .all(|row| row.provider == "magpie" && row.model == "auto/deepseek-v4.1-flash"),
+        "real magpie child assistant metadata: {:?}",
+        child.observed_assistant
+    );
+    assert!(child.observed_assistant.iter().any(|row| row.source == anvil_session::subagents::SOURCE_CHILD_SESSION));
+    let raw_evidence = std::fs::read_to_string(
+        evidence_root(&scenario.data_dir)
+            .expect("root")
+            .join(format!("{run_id}.json")),
+    )
+    .expect("magpie raw evidence");
+    assert!(!raw_evidence.contains("Reply with the single word"));
+    assert!(!raw_evidence.contains("\"content\""));
+    pi.close_stdin();
+    let exit_code = pi.wait_exit(Duration::from_secs(15));
+    assert_eq!(exit_code, 0, "magpie parent exit");
+    let left = wait_residual_zero(&scenario, Duration::from_secs(10));
+    assert!(left.is_empty(), "magpie residual: {left:?}");
+    println!(
+        "SUMMARY real_magpie_evidence run_id={run_id} parent_pid={} settle_ms={settle_ms} provider={} model={} effective_thinking={:?} requested_thinking={:?} resolved_model={:?} observed_assistant={} stderr_bytes={} conflicts=0",
+        pi.pid,
+        child.effective_model.as_ref().map(|m| m.provider.as_str()).unwrap_or(""),
+        child.effective_model.as_ref().map(|m| m.model.as_str()).unwrap_or(""),
+        child.effective_thinking.as_ref().and_then(|v| v.value.as_deref()),
+        child.requested_thinking.value.as_deref(),
+        child.resolved_model.as_ref().map(|m| m.full_id()),
+        child.observed_assistant.len(),
+        pi.stderr_text().len()
+    );
+    scenario.close("real-magpie-evidence");
 }

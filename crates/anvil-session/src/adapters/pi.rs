@@ -1571,8 +1571,50 @@ fn translate(value: &Value) -> Vec<AdapterEvent> {    let mut events = Vec::new(
                 events.push(AdapterEvent::new(EventKind::ToolResult, payload));
             }
         }
-        "agent_start" | "turn_start" | "message_start" | "message_end" | "agent_end"
-        | "agent_settled" => {}
+        // A custom `subagent-notify` message is an async completion observation:
+        // it becomes a bound SubAgent row, never an ordinary user bubble or
+        // transcript row. `message_start` parses the same hint but emits nothing
+        // (the delivery ledger and the single `message_end` row dedupe). Other
+        // ordinary message boundaries are protocol frames and stay ignored.
+        "message_start" | "message_end" => {
+            if kind == "message_end" {
+                for run in crate::subagents::normalize_notify_record(value) {
+                    let status = match run.status.as_str() {
+                        "completed" => SubAgentStatus::Completed,
+                        "failed" => SubAgentStatus::Failed,
+                        "interrupted" => SubAgentStatus::Interrupted,
+                        _ => SubAgentStatus::Running,
+                    };
+                    let report = SubAgentReport::status(&run.run_id, status)
+                        .with_name(run.agent.as_deref().unwrap_or(""));
+                    let mut payload = report.to_payload();
+                    if let Some(map) = payload.as_object_mut() {
+                        map.insert("notification".to_string(), serde_json::json!(true));
+                        map.insert("source".to_string(), serde_json::json!(run.source));
+                        map.insert("runId".to_string(), serde_json::json!(run.run_id));
+                        map.insert("mode".to_string(), serde_json::json!("async"));
+                        map.insert("modeSource".to_string(), serde_json::json!("subagent_notify"));
+                        if let Some(raw) = &run.raw_status {
+                            map.insert("rawStatus".to_string(), serde_json::json!(raw));
+                        }
+                        if let Some(agent) = &run.agent {
+                            map.insert("name".to_string(), serde_json::json!(agent));
+                        }
+                        if let Some(async_dir) = &run.async_dir {
+                            map.insert("asyncDir".to_string(), serde_json::json!(async_dir));
+                        }
+                        if let Some(duration) = run.duration_ms {
+                            map.insert("durationMs".to_string(), serde_json::json!(duration));
+                        }
+                        if let Some(session) = &run.session_value {
+                            map.insert("sessionValue".to_string(), serde_json::json!(session));
+                        }
+                    }
+                    events.push(AdapterEvent::new(EventKind::SubAgent, payload));
+                }
+            }
+        }
+        "agent_start" | "turn_start" | "agent_end" | "agent_settled" => {}
         // The receipt of an RPC command. It is protocol bookkeeping, not
         // something the reader said or did, so it stays out of the transcript.
         // A failed command is the exception: its reason is the only place the
@@ -1681,7 +1723,11 @@ fn subagent_dispatch(args: &Value) -> Vec<(usize, String, String, Option<i64>)> 
             .map(|(index, item)| read(item, index, None))
             .collect();
     }
-    if let Some(chain) = args.get("chain").and_then(Value::as_array) {
+    let chain = args
+        .pointer("/options/chain")
+        .and_then(Value::as_array)
+        .or_else(|| args.get("chain").and_then(Value::as_array));
+    if let Some(chain) = chain {
         return chain
             .iter()
             .enumerate()
@@ -1694,21 +1740,226 @@ fn subagent_dispatch(args: &Value) -> Vec<(usize, String, String, Option<i64>)> 
     Vec::new()
 }
 
+fn child_request_for<'a>(
+    request: &'a crate::subagents::NormalizedRequest,
+    index: usize,
+) -> Option<&'a crate::subagents::NormalizedChildRequest> {
+    request.children.iter().find(|child| child.index == index)
+}
+
+fn model_evidence_payload(child: &crate::subagents::NormalizedChildResult) -> Value {
+    let requested = child
+        .requested_model
+        .clone()
+        .unwrap_or_default();
+    let requested_thinking = child
+        .requested_thinking
+        .clone()
+        .unwrap_or_default();
+    let mut evidence = serde_json::json!({
+        "requestedModel": requested,
+        "requestedThinking": requested_thinking,
+        "observedAssistant": [],
+    });
+    if let Some(model) = &child.effective_model {
+        evidence["effectiveModel"] = serde_json::to_value(model).unwrap_or(Value::Null);
+    }
+    if let Some(thinking) = &child.effective_thinking {
+        evidence["effectiveThinking"] = serde_json::to_value(thinking).unwrap_or(Value::Null);
+    }
+    if let Some(model) = &child.resolved_model {
+        evidence["resolvedModel"] = serde_json::to_value(model).unwrap_or(Value::Null);
+    }
+    if let Some(launch) = &child.launch_model {
+        evidence["launchModel"] = serde_json::json!(launch);
+    }
+    if let Some(launch) = &child.launch_thinking {
+        evidence["launchThinking"] = serde_json::json!(launch);
+    }
+    let has_reported = child.effective_model.is_some() || child.resolved_model.is_some();
+    let has_requested = child
+        .requested_model
+        .as_ref()
+        .is_some_and(|value| value.value.is_some())
+        || child
+            .requested_thinking
+            .as_ref()
+            .is_some_and(|value| value.value.is_some());
+    evidence["modelStatus"] = serde_json::json!(if has_reported {
+        "reported"
+    } else if has_requested {
+        "requested_only"
+    } else {
+        "unknown"
+    });
+    evidence
+}
+
+fn apply_request_payload(
+    payload: &mut Value,
+    request: &crate::subagents::NormalizedRequest,
+    child_request: Option<&crate::subagents::NormalizedChildRequest>,
+) {
+    let Some(map) = payload.as_object_mut() else {
+        return;
+    };
+    map.insert("mode".to_string(), serde_json::json!(request.mode.as_str()));
+    map.insert(
+        "operation".to_string(),
+        serde_json::json!(request.operation.as_str()),
+    );
+    let requested_model = child_request
+        .map(|child| child.requested_model.clone())
+        .unwrap_or_else(|| request.requested_model.clone());
+    let requested_thinking = child_request
+        .map(|child| child.requested_thinking.clone())
+        .unwrap_or_else(|| request.requested_thinking.clone());
+    map.insert(
+        "requestedModel".to_string(),
+        serde_json::to_value(&requested_model).unwrap_or(Value::Null),
+    );
+    map.insert(
+        "requestedThinking".to_string(),
+        serde_json::to_value(&requested_thinking).unwrap_or(Value::Null),
+    );
+    if let Some(timeout) = request.timeout_ms {
+        map.insert("timeoutMs".to_string(), serde_json::json!(timeout));
+    }
+    if let Some(shape) = &request.legacy_shape {
+        map.insert("legacyShape".to_string(), serde_json::json!(shape));
+    }
+}
+
+fn apply_outcome_payload(
+    payload: &mut Value,
+    outcome: &crate::subagents::NormalizedToolOutcome,
+    child: Option<&crate::subagents::NormalizedChildResult>,
+) {
+    let Some(map) = payload.as_object_mut() else {
+        return;
+    };
+    if let Some(mode) = outcome.mode {
+        map.insert("mode".to_string(), serde_json::json!(mode.as_str()));
+    }
+    if let Some(source) = &outcome.mode_source {
+        map.insert("modeSource".to_string(), serde_json::json!(source));
+    }
+    if let Some(operation) = outcome.operation {
+        map.insert(
+            "operation".to_string(),
+            serde_json::json!(operation.as_str()),
+        );
+    }
+    if let Some(run_id) = &outcome.identity.run_id {
+        map.insert("runId".to_string(), serde_json::json!(run_id));
+    }
+    if let Some(tool_call_id) = &outcome.identity.tool_call_id {
+        map.insert("toolCallId".to_string(), serde_json::json!(tool_call_id));
+    }
+    if let Some(async_id) = &outcome.identity.async_id {
+        map.insert("asyncId".to_string(), serde_json::json!(async_id));
+    }
+    if let Some(async_dir) = &outcome.identity.async_dir {
+        map.insert("asyncDir".to_string(), serde_json::json!(async_dir));
+    }
+    if let Some(deadline) = outcome.deadline_at_ms {
+        map.insert("deadlineAt".to_string(), serde_json::json!(deadline));
+    }
+    if let Some(timeout) = outcome.timeout_ms {
+        map.insert("timeoutMs".to_string(), serde_json::json!(timeout));
+    }
+    if outcome.is_receipt_only {
+        map.insert("asyncReceipt".to_string(), serde_json::json!(true));
+    }
+    if outcome.timed_out {
+        map.insert("timedOut".to_string(), serde_json::json!(true));
+    }
+    if outcome.cancelled || outcome.stopped || outcome.interrupted {
+        map.insert("cancelled".to_string(), serde_json::json!(true));
+    }
+    if outcome.is_error {
+        map.insert("isError".to_string(), serde_json::json!(true));
+    }
+    if let Some(kind) = &outcome.identity.identity_kind {
+        map.insert("identityKind".to_string(), serde_json::json!(kind));
+    }
+    if outcome.identity.workflow_receipt_run_id_equals_tool_call_id {
+        map.insert(
+            "workflowReceiptRunIdEqualsToolCallId".to_string(),
+            serde_json::json!(true),
+        );
+    }
+    if let Some(child) = child {
+        map.insert("modelEvidence".to_string(), model_evidence_payload(child));
+        if let Some(reason) = &child.status_reason {
+            map.insert("terminalReason".to_string(), serde_json::json!(reason));
+        }
+    }
+}
+
 fn subagent_started(value: &Value) -> Vec<AdapterEvent> {
     let call = tool_call_id(value);
     let args = value.get("args").cloned().unwrap_or(Value::Null);
-    let model = args.get("model").and_then(Value::as_str).unwrap_or("");
+    let request = crate::subagents::normalize_request(&args);
+    let dispatch = subagent_dispatch(&args);
+    let dispatch = if dispatch.is_empty()
+        && (request.operation != crate::subagents::NormalizedOperation::Unspecified
+            || request.legacy_shape.is_some())
+    {
+        vec![(
+            0usize,
+            args.get("agent")
+                .and_then(Value::as_str)
+                .unwrap_or(if request.operation == crate::subagents::NormalizedOperation::Workflow {
+                    "workflow"
+                } else {
+                    "subagent"
+                })
+                .to_string(),
+            String::new(),
+            None,
+        )]
+    } else {
+        dispatch
+    };
 
-    subagent_dispatch(&args)
+    dispatch
         .into_iter()
         .map(|(index, name, task, step)| {
+            let child_request = child_request_for(&request, index);
+            let requested_model = child_request
+                .map(|child| child.requested_model.clone())
+                .unwrap_or_else(|| request.requested_model.clone());
+            let requested_thinking = child_request
+                .map(|child| child.requested_thinking.clone())
+                .unwrap_or_else(|| request.requested_thinking.clone());
+            let model = requested_model
+                .raw
+                .clone()
+                .or_else(|| requested_model.value.clone())
+                .unwrap_or_default();
             let mut report = SubAgentReport::started(&agent_key(&call, index), &name)
                 .with_task(&task)
-                .with_model(model);
+                .with_model(&model);
             if let Some(step) = step {
                 report = report.with_step(step);
             }
-            AdapterEvent::new(EventKind::SubAgent, report.to_payload())
+            let mut payload = report.to_payload();
+            apply_request_payload(&mut payload, &request, child_request);
+            let mut child_evidence = crate::subagents::NormalizedChildResult {
+                index,
+                agent: Some(name),
+                requested_model: Some(requested_model),
+                requested_thinking: Some(requested_thinking),
+                step,
+                ..crate::subagents::NormalizedChildResult::default()
+            };
+            child_evidence.status = "running".to_string();
+            payload["modelEvidence"] = model_evidence_payload(&child_evidence);
+            if let Some(map) = payload.as_object_mut() {
+                map.insert("toolCallId".to_string(), serde_json::json!(call));
+            }
+            AdapterEvent::new(EventKind::SubAgent, payload)
         })
         .collect()
 }
@@ -1723,54 +1974,257 @@ fn results_of(value: &Value) -> &[Value] {
         .unwrap_or(&[])
 }
 
+fn progress_details_of(value: &Value) -> Option<&Value> {
+    value
+        .pointer("/partialResult/details")
+        .or_else(|| value.pointer("/result/details"))
+}
+
+fn snapshot_steps_for_new_shape(result: &Value, details: Option<&Value>, index: usize) -> Value {
+    let mut steps: Vec<Value> = Vec::new();
+    let mut budget = STEPS_TOTAL_CHARS.min(20_000);
+    let mut push_text = |steps: &mut Vec<Value>, text: &str, channel: Option<&str>| {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || budget == 0 {
+            return;
+        }
+        let text = clip(trimmed, budget.min(STEP_TEXT_CHARS));
+        budget = budget.saturating_sub(text.chars().count());
+        let mut step = serde_json::json!({ "kind": "text", "text": text });
+        if let Some(channel) = channel {
+            step["channel"] = serde_json::json!(channel);
+        }
+        steps.push(step);
+    };
+
+    let tool_rows = result
+        .get("toolCalls")
+        .and_then(Value::as_array)
+        .or_else(|| result.pointer("/progress/recentTools").and_then(Value::as_array))
+        .or_else(|| details.and_then(|d| d.pointer(&format!("/progress/{index}/recentTools"))).and_then(Value::as_array));
+    if let Some(rows) = tool_rows {
+        for row in rows {
+            if steps.len() >= MAX_STEPS {
+                break;
+            }
+            let name = row
+                .get("tool")
+                .or_else(|| row.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool");
+            let args = row
+                .get("args")
+                .cloned()
+                .map(|value| {
+                    let text = value.to_string();
+                    Value::String(clip(&text, 240))
+                })
+                .unwrap_or(Value::Null);
+            steps.push(serde_json::json!({
+                "kind": "tool",
+                "name": name,
+                "args": args,
+                "ok": Value::Null,
+                "output": "",
+            }));
+        }
+    }
+    let progress = result.get("progress").or_else(|| {
+        details
+            .and_then(|d| d.get("progress"))
+            .and_then(Value::as_array)
+            .and_then(|list| list.get(index))
+    });
+    if let Some(progress) = progress {
+        if let Some(recent) = progress.get("recentOutput").and_then(Value::as_array) {
+            let lines: Vec<&str> = recent.iter().filter_map(Value::as_str).collect();
+            if !lines.is_empty() {
+                push_text(&mut steps, &lines.join("\n"), None);
+            }
+        } else if let Some(text) = progress.get("progressText").and_then(Value::as_str) {
+            push_text(&mut steps, text, None);
+        }
+    }
+    Value::Array(steps)
+}
+
 fn subagent_snapshot(value: &Value) -> Vec<AdapterEvent> {
     let call = tool_call_id(value);
+    let outcome = crate::subagents::normalize_tool_outcome(value);
+    let details = progress_details_of(value);
     let mut events = Vec::new();
     for (index, result) in results_of(value).iter().enumerate() {
+        let legacy = result.get("messages").is_some() || !outcome.as_ref().is_some_and(|o| !o.legacy);
         let name = result.get("agent").and_then(Value::as_str).unwrap_or("");
-        let steps = messages_to_steps(result.get("messages"));
+        let steps = if legacy {
+            messages_to_steps(result.get("messages"))
+        } else {
+            snapshot_steps_for_new_shape(result, details, index)
+        };
         let empty = steps.as_array().is_none_or(Vec::is_empty);
-        let mut report = SubAgentReport::status(&agent_key(&call, index), SubAgentStatus::Running)
-            .with_name(name);
+        let child_outcome = outcome
+            .as_ref()
+            .and_then(|outcome| outcome.children.iter().find(|child| child.index == index));
+        let status = if legacy {
+            SubAgentStatus::Running
+        } else {
+            match child_outcome.map(|child| child.status.as_str()) {
+                Some("failed") => SubAgentStatus::Failed,
+                Some("interrupted") => SubAgentStatus::Interrupted,
+                _ => SubAgentStatus::Running,
+            }
+        };
+        let mut report = SubAgentReport::status(&agent_key(&call, index), status).with_name(name);
         if let Some(step) = result.get("step").and_then(Value::as_i64) {
             report = report.with_step(step);
         }
         if !empty {
             report = report.with_steps(steps);
         }
-        events.push(AdapterEvent::new(EventKind::SubAgent, report.to_payload()));
+        let mut payload = report.to_payload();
+        if let Some(outcome) = &outcome {
+            apply_outcome_payload(&mut payload, outcome, child_outcome);
+        }
+        if let Some(map) = payload.as_object_mut() {
+            if map.get("mode").is_none() {
+                map.insert(
+                    "mode".to_string(),
+                    serde_json::json!(crate::subagents::NormalizedMode::Unspecified.as_str()),
+                );
+            }
+            if map.get("operation").is_none() {
+                map.insert(
+                    "operation".to_string(),
+                    serde_json::json!(crate::subagents::NormalizedOperation::Unspecified.as_str()),
+                );
+            }
+            map.insert("toolCallId".to_string(), serde_json::json!(call));
+        }
+        events.push(AdapterEvent::new(EventKind::SubAgent, payload));
     }
     events
 }
 
+fn status_from_normalized(status: &str) -> SubAgentStatus {
+    match status {
+        "completed" => SubAgentStatus::Completed,
+        "failed" => SubAgentStatus::Failed,
+        "interrupted" => SubAgentStatus::Interrupted,
+        "running" => SubAgentStatus::Running,
+        _ => SubAgentStatus::Failed,
+    }
+}
+
 fn subagent_finished(value: &Value) -> Vec<AdapterEvent> {
     let call = tool_call_id(value);
+    let Some(outcome) = crate::subagents::normalize_tool_outcome(value) else {
+        return Vec::new();
+    };
     let mut events = Vec::new();
-    for (index, result) in results_of(value).iter().enumerate() {
-        let name = result.get("agent").and_then(Value::as_str).unwrap_or("");
-        let exit = result.get("exitCode").and_then(Value::as_i64).unwrap_or(1);
-        let message = result
-            .get("errorMessage")
-            .and_then(Value::as_str)
+    if outcome.is_receipt_only {
+        let run_id = outcome
+            .identity
+            .run_id
+            .clone()
+            .unwrap_or_else(|| call.clone());
+        let report = SubAgentReport::status(&run_id, SubAgentStatus::Running);
+        let mut payload = report.to_payload();
+        if let Some(map) = payload.as_object_mut() {
+            map.insert("phase".to_string(), serde_json::json!("status"));
+            map.insert("status".to_string(), serde_json::json!("running"));
+        }
+        apply_outcome_payload(&mut payload, &outcome, None);
+        if let Some(map) = payload.as_object_mut() {
+            if map.get("mode").is_none() {
+                map.insert("mode".to_string(), serde_json::json!("async"));
+            }
+        }
+        events.push(AdapterEvent::new(EventKind::SubAgent, payload));
+        return events;
+    }
+    let raw_results = results_of(value);
+    let legacy = outcome.legacy;
+    for child in &outcome.children {
+        let raw = raw_results.get(child.index);
+        let name = child
+            .agent
+            .as_deref()
+            .or_else(|| raw.and_then(|item| item.get("agent")).and_then(Value::as_str))
             .unwrap_or("");
-        let stderr = result.get("stderr").and_then(Value::as_str).unwrap_or("");
-        let ok = exit == 0 && message.is_empty();
-        let status = if ok {
-            SubAgentStatus::Completed
+        let status = status_from_normalized(&child.status);
+        let result_text = if legacy {
+            raw.map(|item| last_assistant_text(item.get("messages")))
+                .unwrap_or_default()
         } else {
-            SubAgentStatus::Failed
+            raw.and_then(|item| {
+                item.get("finalOutput")
+                    .or_else(|| item.get("output"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .filter(|text| text != "<omitted>")
+            .map(|text| clip(&text, STEP_TEXT_CHARS))
+            .unwrap_or_default()
         };
-        let mut report = SubAgentReport::status(&agent_key(&call, index), status)
+        let usage = child
+            .usage
+            .clone()
+            .or_else(|| raw.and_then(|item| item.get("usage").cloned()))
+            .unwrap_or(Value::Null);
+        let mut report = SubAgentReport::status(&agent_key(&call, child.index), status)
             .with_name(name)
-            .with_result(&last_assistant_text(result.get("messages")))
-            .with_usage(result.get("usage").cloned().unwrap_or(Value::Null));
-        if let Some(step) = result.get("step").and_then(Value::as_i64) {
+            .with_result(&result_text)
+            .with_usage(usage);
+        if let Some(step) = child
+            .step
+            .or_else(|| raw.and_then(|item| item.get("step")).and_then(Value::as_i64))
+        {
             report = report.with_step(step);
         }
-        if !ok {
-            report = report.with_error(if message.is_empty() { stderr } else { message });
+        if status != SubAgentStatus::Completed {
+            let error = child
+                .error
+                .clone()
+                .or_else(|| {
+                    raw.and_then(|item| {
+                        item.get("error")
+                            .or_else(|| item.get("errorMessage"))
+                            .or_else(|| item.get("stderr"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                })
+                .or_else(|| outcome.error_text.clone())
+                .unwrap_or_else(|| "the child did not complete".to_string());
+            report = report.with_error(&clip(&error, 2_000));
         }
-        events.push(AdapterEvent::new(EventKind::SubAgent, report.to_payload()));
+        let mut payload = report.to_payload();
+        apply_outcome_payload(&mut payload, &outcome, Some(child));
+        if legacy {
+            if let Some(map) = payload.as_object_mut() {
+                map.insert(
+                    "mode".to_string(),
+                    serde_json::json!(crate::subagents::NormalizedMode::Sync.as_str()),
+                );
+                map.insert("modeSource".to_string(), serde_json::json!("legacy_foreground_receipt"));
+            }
+        }
+        if let Some(map) = payload.as_object_mut() {
+            map.insert("toolCallId".to_string(), serde_json::json!(call));
+            if map.get("mode").is_none() {
+                map.insert(
+                    "mode".to_string(),
+                    serde_json::json!(crate::subagents::NormalizedMode::Unspecified.as_str()),
+                );
+            }
+            if map.get("operation").is_none() {
+                map.insert(
+                    "operation".to_string(),
+                    serde_json::json!(crate::subagents::NormalizedOperation::Unspecified.as_str()),
+                );
+            }
+        }
+        events.push(AdapterEvent::new(EventKind::SubAgent, payload));
     }
     events
 }
@@ -2498,6 +2952,229 @@ mod tests {
         assert_eq!(events[0].payload["phase"], "failed");
         assert_eq!(events[0].payload["status"], "failed");
         assert_eq!(events[0].payload["error"], "model quota exhausted");
+    }
+
+    /// PI-SUBAGENT-05 red baseline: the real 0.91.0 foreground/async shapes
+    /// carry explicit mode, run identity and layered model/thinking evidence,
+    /// and `subagent-notify` becomes a bound observation instead of silence.
+    #[test]
+    fn a_real_0_91_foreground_async_and_notify_shape_is_normalized() {
+        let start = serde_json::json!({
+            "type": "tool_execution_start",
+            "toolCallId": "call_fixture_1",
+            "toolName": "subagent",
+            "args": {
+                "agent": "scout",
+                "task": "fixture task",
+                "async": false,
+                "model": "fixture/family/deterministic-1:high",
+                "thinking": "medium",
+                "timeoutMs": 30000
+            }
+        });
+        let events = translate(&start);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].payload["mode"], "sync");
+        assert_eq!(events[0].payload["operation"], "single");
+        assert_eq!(events[0].payload["requestedModel"]["value"], "fixture/family/deterministic-1");
+        assert_eq!(events[0].payload["requestedModel"]["source"], "explicit_tool_arg");
+        assert_eq!(events[0].payload["requestedThinking"]["value"], "medium");
+
+        let end = serde_json::json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call_fixture_1",
+            "toolName": "subagent",
+            "isError": false,
+            "result": { "content": [{ "type": "text", "text": "done" }], "details": {
+                "mode": "single", "runId": "00000000-0000-4000-8000-000000000001",
+                "timeoutMs": 30000,
+                "results": [{
+                    "agent": "scout", "exitCode": 0,
+                    "model": "fixture/deterministic-1:low", "thinking": "low"
+                }]
+            }}
+        });
+        let events = translate(&end);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].payload["phase"], "completed");
+        assert_eq!(events[0].payload["mode"], "sync");
+        assert_eq!(events[0].payload["runId"], "00000000-0000-4000-8000-000000000001");
+        assert_eq!(events[0].payload["modelEvidence"]["effectiveModel"]["provider"], "fixture");
+        assert_eq!(events[0].payload["modelEvidence"]["effectiveModel"]["model"], "deterministic-1");
+
+        let receipt = serde_json::json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call_fixture_2",
+            "toolName": "subagent",
+            "isError": false,
+            "result": { "details": {
+                "asyncDir": "/tmp/isolated/async-subagent-runs/00000000-0000-4000-8000-000000000002",
+                "asyncId": "00000000-0000-4000-8000-000000000002",
+                "runId": "00000000-0000-4000-8000-000000000002",
+                "toolCallId": "call_fixture_2", "mode": "single", "results": [],
+                "deadlineAt": 1790000090000u64, "timeoutMs": 90000
+            }}
+        });
+        let events = translate(&receipt);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].payload["mode"], "async");
+        assert_eq!(events[0].payload["status"], "running");
+        assert_eq!(events[0].payload["asyncDir"], "/tmp/isolated/async-subagent-runs/00000000-0000-4000-8000-000000000002");
+        assert_eq!(events[0].payload["runId"], "00000000-0000-4000-8000-000000000002");
+
+        let notify = serde_json::json!({
+            "type": "message_end",
+            "message": {
+                "role": "custom", "customType": "subagent-notify", "content": "notice",
+                "details": { "runs": [{
+                    "agent": "scout", "status": "completed",
+                    "runId": "00000000-0000-4000-8000-000000000002",
+                    "asyncDir": "/tmp/isolated/async-subagent-runs/00000000-0000-4000-8000-000000000002",
+                    "durationMs": 3106
+                }]}
+            }
+        });
+        let events = translate(&notify);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, EventKind::SubAgent);
+        assert_eq!(events[0].payload["notification"], true);
+        assert_eq!(events[0].payload["runId"], "00000000-0000-4000-8000-000000000002");
+        assert_eq!(events[0].payload["status"], "completed");
+        // message_start of the same custom message is a hint, not a second row.
+        let mut start_notify = notify.clone();
+        start_notify["type"] = serde_json::json!("message_start");
+        assert!(translate(&start_notify).is_empty());
+
+        // Empty `details` with isError is a timeout receipt, not a silent card.
+        let timeout = serde_json::json!({
+            "type": "tool_execution_end", "toolCallId": "call_fixture_3", "toolName": "subagent", "isError": true,
+            "result": { "content": [{ "type": "text", "text": "Subagent timed out after 800ms (run 00000000-0000-4000-8000-000000000003)" }], "details": {} }
+        });
+        let events = translate(&timeout);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].payload["status"], "failed");
+        assert_eq!(events[0].payload["timedOut"], true);
+        assert_eq!(events[0].payload["runId"], "00000000-0000-4000-8000-000000000003");
+    }
+
+    /// 0.91.0 foreground progress details arrive without the legacy `messages`
+    /// transcript; the snapshot is built from bounded progress fields while
+    /// preserving layered model evidence.
+    #[test]
+    fn a_real_0_91_foreground_progress_shape_is_a_bounded_snapshot() {
+        let value = serde_json::json!({
+            "type": "tool_execution_update",
+            "toolCallId": "call_fixture_1",
+            "toolName": "subagent",
+            "partialResult": { "details": {
+                "mode": "single",
+                "results": [{
+                    "agent": "scout",
+                    "model": "fixture/deterministic-1:low",
+                    "thinking": "low",
+                    "toolCalls": [{"tool": "bash", "args": {"command": "ls"}}],
+                    "progress": {"status": "running", "recentOutput": ["counting files"]}
+                }]
+            }}
+        });
+        let events = translate(&value);
+        assert_eq!(events.len(), 1);
+        let payload = &events[0].payload;
+        assert_eq!(payload["phase"], "snapshot");
+        assert_eq!(payload["status"], "running");
+        let steps = payload["steps"].as_array().expect("steps");
+        assert_eq!(steps[0]["kind"], "tool");
+        assert_eq!(steps[0]["name"], "bash");
+        assert_eq!(steps[1]["kind"], "text");
+        assert_eq!(steps[1]["text"], "counting files");
+        assert_eq!(payload["modelEvidence"]["effectiveModel"]["provider"], "fixture");
+        assert_eq!(payload["modelEvidence"]["effectiveModel"]["model"], "deterministic-1");
+        assert_eq!(payload["modelEvidence"]["effectiveThinking"]["value"], "low");
+    }
+
+    /// Mode is explicit: request args decide sync/async/unspecified; a receipt
+    /// reports its own shape; terminal failure/cancel/timeout/stop never map to
+    /// completed.
+    #[test]
+    fn mode_and_failure_cancel_timeout_stop_are_never_conflated() {
+        let omitted = translate(&serde_json::json!({
+            "type": "tool_execution_start", "toolCallId": "call_1", "toolName": "subagent",
+            "args": {"agent": "scout", "task": "x"}
+        }));
+        assert_eq!(omitted[0].payload["mode"], "unspecified");
+        let parallel = translate(&serde_json::json!({
+            "type": "tool_execution_start", "toolCallId": "call_1", "toolName": "subagent",
+            "args": {"agent": "scout", "task": "x", "async": false,
+                "tasks": [{"agent": "scout", "task": "a"}, {"agent": "reviewer", "task": "b"}]}
+        }));
+        assert!(parallel.iter().all(|event| event.payload["mode"] == "sync" && event.payload["operation"] == "parallel"));
+        for (label, item) in [
+            ("cancelled", serde_json::json!({"agent": "scout", "status": "cancelled", "exitCode": 0})),
+            ("stopped", serde_json::json!({"agent": "scout", "stopped": true, "exitCode": 0})),
+            ("failed", serde_json::json!({"agent": "scout", "status": "failed", "exitCode": 1})),
+            ("timed_out", serde_json::json!({"agent": "scout", "status": "timed_out", "exitCode": 0})),
+        ] {
+            let events = translate(&serde_json::json!({
+                "type": "tool_execution_end", "toolCallId": "call_1", "toolName": "subagent", "isError": false,
+                "result": { "details": {
+                    "mode": "single", "runId": "00000000-0000-4000-8000-000000000010",
+                    "results": [item]
+                }}
+            }));
+            assert_eq!(events.len(), 1, "{label}");
+            assert_ne!(events[0].payload["status"], "completed", "{label}");
+            assert_ne!(events[0].payload["phase"], "completed", "{label}");
+        }
+    }
+
+    /// Legacy 1.8.0 example shapes still translate with their old fields and no
+    /// new-shape pollution; notifies/unknown custom messages never become
+    /// ordinary transcript rows.
+    #[test]
+    fn legacy_shapes_and_non_transcript_custom_messages_stay_clean() {
+        let legacy_start = translate(&serde_json::json!({
+            "type": "tool_execution_start", "toolCallId": "call_9", "toolName": "subagent",
+            "args": {"chain": [{"agent": "scout", "task": "look"}, {"agent": "reviewer", "task": "review"}]}
+        }));
+        assert_eq!(legacy_start.len(), 2);
+        assert_eq!(legacy_start[0].payload["agentId"], "call_9#0");
+        assert_eq!(legacy_start[0].payload["step"], 1);
+        assert_eq!(legacy_start[0].payload["phase"], "started");
+        assert_eq!(legacy_start[0].payload["mode"], "unspecified");
+        assert_eq!(legacy_start[0].payload["operation"], "chain");
+        let legacy_end = translate(&serde_json::json!({
+            "type": "tool_execution_end", "toolCallId": "call_9", "toolName": "subagent",
+            "result": { "details": { "results": [{
+                "agent": "scout", "exitCode": 0,
+                "messages": [{"role": "assistant", "content": [{"type": "text", "text": "legacy ok"}]}],
+                "usage": {"turns": 1}
+            }] }}
+        }));
+        assert_eq!(legacy_end.len(), 1);
+        assert_eq!(legacy_end[0].kind, EventKind::SubAgent);
+        assert_eq!(legacy_end[0].payload["status"], "completed");
+        assert_eq!(legacy_end[0].payload["result"], "legacy ok");
+        assert_eq!(legacy_end[0].payload["usage"]["turns"], 1);
+
+        // An unrelated custom message and ordinary message boundaries stay out
+        // of the transcript; unknown upstream events remain Unknown only.
+        assert!(translate(&serde_json::json!({
+            "type": "message_end", "message": {"role": "custom", "customType": "future-notify", "details": {}}
+        }))
+        .is_empty());
+        assert!(translate(&serde_json::json!({"type": "message_start", "message": {"role": "user", "content": "hi"}})).is_empty());
+        let unknown = translate(&serde_json::json!({"type": "brand_new_upstream_event", "payload": {"x": 1}}));
+        assert_eq!(unknown.len(), 1);
+        assert_eq!(unknown[0].kind, EventKind::Unknown);
+        let notify = translate(&serde_json::json!({
+            "type": "message_end", "message": {
+                "role": "custom", "customType": "subagent-notify", "content": "notice",
+                "details": {"runs": [{"agent": "scout", "status": "failed", "runId": "00000000-0000-4000-8000-000000000012", "durationMs": 12}]}
+            }
+        }));
+        assert!(notify.iter().all(|event| event.kind == EventKind::SubAgent));
+        assert_eq!(notify[0].payload["status"], "failed");
+        assert_eq!(notify[0].payload["notification"], true);
     }
 
     /// Other tools keep the plain tool card: only the delegation tool is

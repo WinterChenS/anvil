@@ -37,7 +37,7 @@ pub const POLICY_EXTENSION_FILE: &str = "anvil-native-policy.mjs";
 pub const HOME_DIR: &str = "home";
 /// Policy revision; bumping it requires an explicit migration, never a silent
 /// overwrite of an existing config.
-pub const POLICY_VERSION: &str = "2026-12-26.3";
+pub const POLICY_VERSION: &str = "2026-12-26.4";
 pub const EXPECTED_PI_VERSION: &str = "1.11.0";
 pub const EXPECTED_PI_SUBAGENTS_VERSION: &str = "0.91.0";
 
@@ -100,11 +100,11 @@ pub const APPROVAL_MAX_TTL_MS: u64 = 10 * 60 * 1000;
 
 /// Reason real conversations fail closed when the native switch is selected.
 ///
-/// PI-SUBAGENT-03 (permission hardening) and PI-SUBAGENT-04 (host-owned
-/// lifecycle and supervisor) have passed; adapter event/model normalization
-/// (PI-SUBAGENT-05) and the native UI (PI-SUBAGENT-06) are still required
-/// before a real chat turn may launch in native mode.
-pub const EXECUTION_BLOCKED_REASON: &str = "native Pi subagents chat execution remains disabled until PI-SUBAGENT-05 (adapter event/model normalization) and PI-SUBAGENT-06 (UI) pass; keep the runtime switch at legacy";
+/// PI-SUBAGENT-03 (permission hardening), PI-SUBAGENT-04 (host-owned lifecycle
+/// and supervisor) and PI-SUBAGENT-05 (adapter event/model normalization and
+/// layered evidence) have passed; the native UI (PI-SUBAGENT-06) is still
+/// required before a real chat turn may launch in native mode.
+pub const EXECUTION_BLOCKED_REASON: &str = "native Pi subagents chat execution remains disabled until PI-SUBAGENT-06 (UI) passes; PI-SUBAGENT-05 adapter/model normalization is implemented but native chat stays fail-closed; keep the runtime switch at legacy";
 
 /// All feature groups `pi-subagents 0.91.0` accepts that this policy disables.
 pub const DISABLED_FEATURES: [&str; 16] = [
@@ -1909,7 +1909,10 @@ pub fn prepare_native_state(data_dir: &Path) -> Result<NativePolicyState, String
         "executionEnabled": native_execution_enabled(),
         "lifecycleEnabled": true,
         "lifecycleVersion": 1,
-        "blockedBy": ["PI-SUBAGENT-05", "PI-SUBAGENT-06"],
+        "adapterNormalizationEnabled": true,
+        "adapterNormalizationVersion": 1,
+        "modelEvidenceSchema": crate::subagents::MODEL_EVIDENCE_SCHEMA,
+        "blockedBy": ["PI-SUBAGENT-06"],
         "piVersion": EXPECTED_PI_VERSION,
         "piSubagentsVersion": EXPECTED_PI_SUBAGENTS_VERSION,
         "autoResume": false,
@@ -2139,12 +2142,18 @@ pub fn preflight_native_policy(
         return Err("native launch args do not load the host policy extension".to_string());
     }
     if state.policy.get("executionEnabled") != Some(&Value::Bool(false)) {
-        return Err("native policy must keep executionEnabled=false until PI-SUBAGENT-05/06 pass".to_string());
+        return Err("native policy must keep executionEnabled=false until PI-SUBAGENT-06 passes (PI-SUBAGENT-05 normalization is recorded)".to_string());
     }
     if state.policy.get("lifecycleEnabled") != Some(&Value::Bool(true))
         || state.policy.get("lifecycleVersion") != Some(&Value::from(1))
     {
         return Err("native policy must record the PI-SUBAGENT-04 host lifecycle gate".to_string());
+    }
+    if state.policy.get("adapterNormalizationEnabled") != Some(&Value::Bool(true))
+        || state.policy.get("adapterNormalizationVersion") != Some(&Value::from(1))
+        || state.policy.get("modelEvidenceSchema") != Some(&Value::from(crate::subagents::MODEL_EVIDENCE_SCHEMA))
+    {
+        return Err("native policy must record the PI-SUBAGENT-05 adapter normalization and model evidence schema".to_string());
     }
     if state.policy.get("capabilityCeiling") != Some(&serde_json::to_value(&ceiling).map_err(|e| e.to_string())?)
     {
@@ -2638,8 +2647,16 @@ mod tests {
     fn native_execution_stays_blocked_even_with_a_valid_policy() {
         let root = scratch("blocked");
         let data = root.join("data");
-        prepare_native_state(&data).expect("state");
+        let state = prepare_native_state(&data).expect("state");
         assert!(!native_execution_enabled());
+        assert_eq!(state.policy["blockedBy"], json!(["PI-SUBAGENT-06"]));
+        assert_eq!(state.policy["adapterNormalizationEnabled"], Value::Bool(true));
+        assert_eq!(state.policy["adapterNormalizationVersion"], Value::from(1));
+        assert_eq!(
+            state.policy["modelEvidenceSchema"],
+            Value::from(crate::subagents::MODEL_EVIDENCE_SCHEMA)
+        );
+        assert_eq!(state.policy["executionEnabled"], Value::Bool(false));
         let reason = execution_block_reason(&data);
         assert!(reason.contains("PI-SUBAGENT-05"), "{reason}");
         assert!(reason.contains("PI-SUBAGENT-06"), "{reason}");

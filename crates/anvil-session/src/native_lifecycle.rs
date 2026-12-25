@@ -25,7 +25,7 @@
 //! never launches Pi itself, never reads user `~/.pi` or external installs, and
 //! only reads artifacts inside the isolated native temp root.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -627,17 +627,6 @@ pub struct SubagentRequestHint {
     pub task_digest: Option<String>,
 }
 
-fn collect_agents_from_steps(steps: &Value) -> Vec<String> {
-    steps
-        .as_array()
-        .map(|list| {
-            list.iter()
-                .filter_map(|step| step.get("agent").and_then(Value::as_str).map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 fn split_model_thinking(model: &str) -> (String, Option<String>) {
     if let Some((base, suffix)) = model.rsplit_once(':') {
         if ALLOWED_THINKING.contains(&suffix) && !base.is_empty() {
@@ -648,63 +637,60 @@ fn split_model_thinking(model: &str) -> (String, Option<String>) {
 }
 
 /// Parse the `subagent` tool input into a request hint. Mode is only returned
-/// when `async` was explicitly present.
+/// when `async` was explicitly present. The detailed layered evidence lives in
+/// [`crate::subagents::normalize_request`]; this hint stays the compact
+/// lifecycle binding input.
 #[must_use]
 pub fn parse_subagent_tool_request(args: &Value) -> SubagentRequestHint {
-    let mut hint = SubagentRequestHint::default();
-    if let Some(async_flag) = args.get("async").and_then(Value::as_bool) {
-        hint.mode = Some(if async_flag {
-            NativeRunMode::Async
-        } else {
-            NativeRunMode::Sync
-        });
-    }
-    let chain = args.pointer("/options/chain");
-    let tasks = args.get("tasks");
-    let mut task_texts: Vec<String> = Vec::new();
-    if let Some(chain) = chain.and_then(Value::as_array).filter(|list| !list.is_empty()) {
-        hint.operation = Some(NativeRunOperation::Chain);
-        hint.agents = chain
+    let request = crate::subagents::normalize_request(args);
+    let mut hint = SubagentRequestHint {
+        mode: match request.mode {
+            crate::subagents::NormalizedMode::Sync => Some(NativeRunMode::Sync),
+            crate::subagents::NormalizedMode::Async => Some(NativeRunMode::Async),
+            crate::subagents::NormalizedMode::Unspecified => None,
+        },
+        operation: match request.operation {
+            crate::subagents::NormalizedOperation::Single => Some(NativeRunOperation::Single),
+            crate::subagents::NormalizedOperation::Parallel => Some(NativeRunOperation::Parallel),
+            crate::subagents::NormalizedOperation::Chain => Some(NativeRunOperation::Chain),
+            _ => None,
+        },
+        agents: request
+            .children
             .iter()
-            .filter_map(|step| step.get("agent").and_then(Value::as_str).map(str::to_string))
-            .collect();
-        task_texts = chain
-            .iter()
-            .filter_map(|step| step.get("task").and_then(Value::as_str).map(str::to_string))
-            .collect();
-    } else if let Some(tasks) = tasks.and_then(Value::as_array).filter(|list| !list.is_empty()) {
-        hint.operation = Some(NativeRunOperation::Parallel);
-        hint.agents = tasks
-            .iter()
-            .filter_map(|task| task.get("agent").and_then(Value::as_str).map(str::to_string))
-            .collect();
-        task_texts = tasks
-            .iter()
-            .filter_map(|task| task.get("task").and_then(Value::as_str).map(str::to_string))
-            .collect();
-    } else if let Some(agent) = args.get("agent").and_then(Value::as_str) {
-        hint.operation = Some(NativeRunOperation::Single);
-        hint.agents = vec![agent.to_string()];
-        if let Some(task) = args.get("task").and_then(Value::as_str) {
-            task_texts.push(task.to_string());
-        }
-    }
+            .filter_map(|child| child.agent.clone())
+            .collect(),
+        model: request
+            .children
+            .first()
+            .and_then(|child| {
+                child
+                    .requested_model
+                    .raw
+                    .clone()
+                    .or_else(|| child.requested_model.value.clone())
+            })
+            .or_else(|| {
+                request
+                    .requested_model
+                    .raw
+                    .clone()
+                    .or_else(|| request.requested_model.value.clone())
+            }),
+        thinking: request.requested_thinking.value.clone(),
+        timeout_ms: request.timeout_ms,
+        label: request.label.clone(),
+        cwd: request.cwd.clone(),
+        task_digest: request.task_digest.clone(),
+    };
     if let Some(model) = args.get("model").and_then(Value::as_str) {
-        let (model, thinking) = split_model_thinking(model);
-        hint.model = Some(model);
-        hint.thinking = thinking;
-    }
-    hint.timeout_ms = args.get("timeoutMs").and_then(Value::as_u64);
-    hint.label = args
-        .get("label")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    hint.cwd = args
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    if !task_texts.is_empty() {
-        hint.task_digest = Some(sha256_hex(task_texts.join("\n").as_bytes()));
+        // Keep the raw request (including any thinking suffix) on the hint for
+        // existing binding callers; the source-layered value lives in evidence.
+        let (raw, suffix) = split_model_thinking(model);
+        hint.model = Some(raw);
+        if hint.thinking.is_none() {
+            hint.thinking = suffix;
+        }
     }
     hint
 }
@@ -721,6 +707,7 @@ pub struct SubagentToolEvent {
     pub kind: ToolEventKind,
     pub is_error: Option<bool>,
     pub run_id: Option<String>,
+    pub tool_call_id: Option<String>,
     pub async_id: Option<String>,
     pub async_dir: Option<String>,
     pub deadline_at_ms: Option<u64>,
@@ -730,163 +717,71 @@ pub struct SubagentToolEvent {
     pub exit_codes: Vec<i32>,
     pub results_success: Option<bool>,
     pub timed_out: bool,
+    pub cancelled: bool,
+    pub workflow_receipt_run_id_equals_tool_call_id: bool,
 }
 
-fn is_subagent_tool_name(name: &str) -> bool {
-    name == "subagent" || name.starts_with("subagent:") || name == "spawn_subagent"
-}
-
-/// Parse a real `tool_execution_update|end` record for the `subagent` tool.
+/// Parse a real `tool_execution_update|end` record for the `subagent` tool
+/// through the shared PI-SUBAGENT-05 normalization layer.
 #[must_use]
 pub fn parse_subagent_tool_event(record: &Value) -> Option<SubagentToolEvent> {
-    let kind = match record.get("type").and_then(Value::as_str) {
-        Some("tool_execution_update") => ToolEventKind::Update,
-        Some("tool_execution_end") => ToolEventKind::End,
-        _ => return None,
-    };
-    let name = record.get("toolName").and_then(Value::as_str)?;
-    if !is_subagent_tool_name(name) {
-        return None;
-    }
-    let payload = match kind {
-        ToolEventKind::Update => record
-            .get("partialResult")
-            .or_else(|| record.get("result")),
-        ToolEventKind::End => record.get("result"),
-    };
-    let details = payload
-        .and_then(|payload| payload.get("details"))
-        .or_else(|| record.get("details"))?;
-    let is_error = record
-        .get("isError")
-        .and_then(Value::as_bool)
-        .or_else(|| payload.and_then(|p| p.get("isError")).and_then(Value::as_bool));
-    // Foreground timeout receipts carry `details: {}` and only mention the run
-    // id inside the error text/artifact paths; extract it as a hint from there.
-    let content_text: String = payload
-        .and_then(|payload| payload.get("content"))
-        .and_then(Value::as_array)
-        .map(|parts| {
-            parts
-                .iter()
-                .filter_map(|part| part.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
-    let run_id = details
-        .get("runId")
-        .and_then(Value::as_str)
-        .or_else(|| details.get("asyncId").and_then(Value::as_str))
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
-        .or_else(|| extract_run_id_from_text(&content_text));
-    let async_id = details
-        .get("asyncId")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let async_dir = details
-        .get("asyncDir")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let deadline_at_ms = details.get("deadlineAt").and_then(Value::as_u64);
-    let timeout_ms = details.get("timeoutMs").and_then(Value::as_u64);
-    let operation = details
-        .get("mode")
-        .and_then(Value::as_str)
-        .and_then(NativeRunOperation::from_upstream);
-    let mut agents = Vec::new();
-    let mut exit_codes = Vec::new();
-    let mut all_ok = true;
-    let mut saw_result = false;
-    let mut timed_out = false;
-    if let Some(results) = details.get("results").and_then(Value::as_array) {
-        for result in results {
-            saw_result = true;
-            if let Some(agent) = result.get("agent").and_then(Value::as_str) {
-                agents.push(agent.to_string());
-            }
-            if let Some(code) = result.get("exitCode").and_then(Value::as_i64) {
-                exit_codes.push(code as i32);
-                if code != 0 {
-                    all_ok = false;
-                }
-            }
-            if result.get("success") == Some(&Value::Bool(false)) {
-                all_ok = false;
-            }
-            if result.get("timedOut") == Some(&Value::Bool(true))
-                || result
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .is_some_and(|status| status.contains("timeout") || status.contains("timed_out"))
-            {
-                timed_out = true;
-            }
-            if let Some(output) = result.get("output").and_then(Value::as_str) {
-                if output.to_ascii_lowercase().contains("timed out") {
-                    timed_out = true;
-                }
-            }
-        }
-    }
-    if agents.is_empty() {
-        if let Some(steps) = details.get("steps") {
-            agents = collect_agents_from_steps(steps);
-        }
-    }
-    let lower_text = content_text.to_ascii_lowercase();
-    if lower_text.contains("timed out") || lower_text.contains("timed-out") || lower_text.contains("timed_out") {
-        timed_out = true;
-    }
-    let results_success = if saw_result && !exit_codes.is_empty() && agents.is_empty() {
-        Some(all_ok)
-    } else if saw_result {
-        Some(all_ok)
+    let outcome = crate::subagents::normalize_tool_outcome(record)?;
+    let kind = if outcome.kind == "update" {
+        ToolEventKind::Update
     } else {
-        None
+        ToolEventKind::End
     };
-    let results_success = results_success.map(|ok| ok && !timed_out);
+    let operation = match outcome.operation {
+        Some(crate::subagents::NormalizedOperation::Single) => Some(NativeRunOperation::Single),
+        Some(crate::subagents::NormalizedOperation::Parallel) => Some(NativeRunOperation::Parallel),
+        Some(crate::subagents::NormalizedOperation::Chain) => Some(NativeRunOperation::Chain),
+        _ => None,
+    };
+    let agents: Vec<String> = outcome
+        .children
+        .iter()
+        .filter_map(|child| child.agent.clone())
+        .collect();
+    let exit_codes: Vec<i32> = outcome
+        .children
+        .iter()
+        .filter_map(|child| child.exit_code.map(|code| code as i32))
+        .collect();
+    let results_success = if outcome.children.is_empty() {
+        None
+    } else {
+        let all_ok = outcome
+            .children
+            .iter()
+            .all(|child| child.status == "completed")
+            && !outcome.timed_out
+            && !outcome.cancelled
+            && !outcome.is_error;
+        Some(all_ok)
+    };
     Some(SubagentToolEvent {
         kind,
-        is_error,
-        run_id,
-        async_id,
-        async_dir,
-        deadline_at_ms,
-        timeout_ms,
+        is_error: if outcome.is_error {
+            Some(true)
+        } else {
+            record.get("isError").and_then(Value::as_bool)
+        },
+        run_id: outcome.identity.run_id.clone(),
+        tool_call_id: outcome.identity.tool_call_id.clone(),
+        async_id: outcome.identity.async_id.clone(),
+        async_dir: outcome.identity.async_dir.clone(),
+        deadline_at_ms: outcome.deadline_at_ms,
+        timeout_ms: outcome.timeout_ms,
         operation,
         agents,
         exit_codes,
         results_success,
-        timed_out,
+        timed_out: outcome.timed_out,
+        cancelled: outcome.cancelled || outcome.stopped || outcome.interrupted,
+        workflow_receipt_run_id_equals_tool_call_id: outcome
+            .identity
+            .workflow_receipt_run_id_equals_tool_call_id,
     })
-}
-
-fn extract_run_id_from_text(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    if bytes.len() < 36 {
-        return None;
-    }
-    let is_hex = |byte: u8| byte.is_ascii_hexdigit();
-    for start in 0..=bytes.len() - 36 {
-        let window = &bytes[start..start + 36];
-        let dashes_ok = window[8] == b'-' && window[13] == b'-' && window[18] == b'-' && window[23] == b'-';
-        if !dashes_ok {
-            continue;
-        }
-        if window
-            .iter()
-            .enumerate()
-            .all(|(index, byte)| matches!(index, 8 | 13 | 18 | 23) || is_hex(*byte))
-        {
-            let candidate = String::from_utf8_lossy(window).into_owned();
-            if validate_run_id(&candidate).is_ok() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
 }
 
 fn truncate_chars(value: &str, max: usize) -> String {
@@ -1104,6 +999,9 @@ pub struct UpstreamObservation {
     /// Transient child output for the wake report. Never persisted in bindings
     /// or the ledger; truncated.
     pub deliverable_text: Option<String>,
+    /// Model/thinking metadata extracted from status/result/replay snapshots,
+    /// normalized for the layered evidence store (PI-SUBAGENT-05).
+    pub model_children: Vec<crate::subagents::NormalizedChildResult>,
     pub conflicts: Vec<String>,
     pub hints: Vec<String>,
     pub observed_at_ms: u64,
@@ -1128,6 +1026,7 @@ impl UpstreamObservation {
             exit_codes: Vec::new(),
             agents: Vec::new(),
             deliverable_text: None,
+            model_children: Vec::new(),
             conflicts: Vec::new(),
             hints: Vec::new(),
             observed_at_ms: now_ms,
@@ -1263,6 +1162,22 @@ pub fn observe_run(
                             let (agents, exit_codes, success, outputs) = inspect_items(
                                 value.get("results").unwrap_or(&Value::Null),
                             );
+                            for (index, item) in value
+                                .get("results")
+                                .and_then(Value::as_array)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[])
+                                .iter()
+                                .enumerate()
+                            {
+                                observation.model_children.push(
+                                    crate::subagents::normalize_snapshot_item(
+                                        item,
+                                        index,
+                                        crate::subagents::SOURCE_UPSTREAM_RESULT,
+                                    ),
+                                );
+                            }
                             merge_agents(&mut observation.agents, agents);
                             merge_exit_codes(&mut observation.exit_codes, exit_codes);
                             let success = value
@@ -1333,6 +1248,22 @@ pub fn observe_run(
                             .unwrap_or(NativeRunState::Unknown);
                         let (agents, exit_codes, success, outputs) =
                             inspect_items(completion.get("results").unwrap_or(&Value::Null));
+                        for (index, item) in completion
+                            .get("results")
+                            .and_then(Value::as_array)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[])
+                            .iter()
+                            .enumerate()
+                        {
+                            observation.model_children.push(
+                                crate::subagents::normalize_snapshot_item(
+                                    item,
+                                    index,
+                                    crate::subagents::SOURCE_UPSTREAM_RESULT,
+                                ),
+                            );
+                        }
                         merge_agents(&mut observation.agents, agents);
                         merge_exit_codes(&mut observation.exit_codes, exit_codes);
                         let success = completion
@@ -1524,6 +1455,26 @@ fn extract_status_snapshot(
                 success = Some(false);
             }
         }
+        for (index, step) in steps.iter().enumerate() {
+            observation.model_children.push(
+                crate::subagents::normalize_snapshot_item(
+                    step,
+                    index,
+                    crate::subagents::SOURCE_UPSTREAM_STATUS,
+                ),
+            );
+        }
+    }
+    if let Some(results) = value.get("results").and_then(Value::as_array) {
+        for (index, item) in results.iter().enumerate() {
+            observation.model_children.push(
+                crate::subagents::normalize_snapshot_item(
+                    item,
+                    index,
+                    crate::subagents::SOURCE_UPSTREAM_STATUS,
+                ),
+            );
+        }
     }
     state = adjust_state(state, success);
     merge_agents(&mut observation.agents, agents);
@@ -1614,6 +1565,19 @@ pub fn observe_and_update(
     updated.last_observed_at_ms = Some(now_ms);
     updated.updated_at_ms = now_ms;
     save_binding(data_dir, &updated)?;
+    if crate::subagents::load_model_evidence(data_dir, &updated.run_id)?.is_some() {
+        let session_files: Vec<(usize, Option<String>)> = observation
+            .model_children
+            .iter()
+            .filter_map(|child| {
+                child
+                    .session_file
+                    .clone()
+                    .map(|path| (child.index, Some(path)))
+            })
+            .collect();
+        refresh_model_evidence(data_dir, &updated, Some(&observation), &session_files, now_ms)?;
+    }
     Ok((updated, observation))
 }
 
@@ -1638,18 +1602,21 @@ pub fn apply_foreground_receipt(
         }
         let failed = receipt.is_error == Some(true)
             || receipt.timed_out
+            || receipt.cancelled
             || receipt.results_success == Some(false)
             || receipt.exit_codes.iter().any(|code| *code != 0);
         binding.state = if receipt.timed_out {
             NativeRunState::TimedOut
+        } else if receipt.cancelled {
+            NativeRunState::Cancelled
         } else if failed {
             NativeRunState::Failed
         } else {
             NativeRunState::Completed
         };
         let mut reason = format!(
-            "foreground receipt: isError={:?}, timedOut={}, exitCodes={:?}",
-            receipt.is_error, receipt.timed_out, receipt.exit_codes
+            "foreground receipt: isError={:?}, timedOut={}, cancelled={}, exitCodes={:?}",
+            receipt.is_error, receipt.timed_out, receipt.cancelled, receipt.exit_codes
         );
         if binding.agents.is_empty() && !receipt.agents.is_empty() {
             binding.agents = receipt.agents.clone();
@@ -1662,6 +1629,1012 @@ pub fn apply_foreground_receipt(
         binding.state_reason = Some(reason);
         binding.last_observed_at_ms = Some(now_ms);
     })
+}
+
+// ---------------------------------------------------------------------------
+// Adapter event ingestion -> lifecycle binding + layered model evidence
+// (PI-SUBAGENT-05)
+// ---------------------------------------------------------------------------
+
+/// Refresh the persisted model/thinking evidence for one bound run from the
+/// bounded observation snapshot, the incremental `events.jsonl` tail and any
+/// child `session.jsonl` files inside the isolated native root. Reads are capped
+/// at [`crate::subagents::MAX_EVIDENCE_SCAN_BYTES`] per file per tick and only
+/// new bytes after the stored offsets; no prompt, child output or thinking text
+/// is stored.
+pub fn refresh_model_evidence(
+    data_dir: &Path,
+    binding: &NativeRunBinding,
+    observation: Option<&UpstreamObservation>,
+    extra_session_files: &[(usize, Option<String>)],
+    now_ms: u64,
+) -> Result<Option<crate::subagents::ModelEvidenceDocument>, String> {
+    let Some(mut document) =
+        crate::subagents::load_model_evidence(data_dir, &binding.run_id)?
+    else {
+        return Ok(None);
+    };
+    let late = matches!(
+        binding.state,
+        NativeRunState::Interrupted | NativeRunState::TimedOut | NativeRunState::Cancelled
+    ) && observation.is_some_and(|obs| {
+        obs.authoritative_state.is_terminal() && obs.authoritative_state != binding.state
+    });
+    fn push_doc_conflict(
+        document: &mut crate::subagents::ModelEvidenceDocument,
+        message: String,
+    ) {
+        if !document.conflicts.iter().any(|existing| existing == &message) {
+            document.conflicts.push(message);
+        }
+    }
+    if let Some(obs) = observation {
+        if !obs.model_children.is_empty() || !obs.conflicts.is_empty() {
+            let mode = match binding.mode {
+                NativeRunMode::Sync => crate::subagents::NormalizedMode::Sync,
+                NativeRunMode::Async => crate::subagents::NormalizedMode::Async,
+            };
+            let operation = match binding.operation {
+                NativeRunOperation::Single => crate::subagents::NormalizedOperation::Single,
+                NativeRunOperation::Parallel => crate::subagents::NormalizedOperation::Parallel,
+                NativeRunOperation::Chain => crate::subagents::NormalizedOperation::Chain,
+            };
+            let outcome = crate::subagents::NormalizedToolOutcome {
+                kind: "snapshot".to_string(),
+                mode: Some(mode),
+                mode_source: Some("binding".to_string()),
+                operation: Some(operation),
+                identity: crate::subagents::RunIdentity {
+                    run_id: Some(binding.run_id.clone()),
+                    ..crate::subagents::RunIdentity::default()
+                },
+                children: obs.model_children.clone(),
+                conflicts: obs.conflicts.clone(),
+                ..crate::subagents::NormalizedToolOutcome::default()
+            };
+            document.apply_outcome(&outcome, now_ms, late);
+        }
+    }
+    // Incremental async events scan (child assistant metadata only).
+    let mut async_events_present = false;
+    if let Ok(Some(artifacts)) = run_artifact_paths(data_dir, binding) {
+        async_events_present = binding.mode == NativeRunMode::Async && artifacts.events.is_file();
+        let offset = document.offsets.events_bytes.unwrap_or(0);
+        let (rows, new_offset, truncated) = crate::subagents::scan_events_for_child_assistant(
+            &artifacts.events,
+            &binding.run_id,
+            offset,
+        )?;
+        document.offsets.events_bytes = Some(new_offset);
+        if truncated {
+            push_doc_conflict(
+                &mut document,
+                "events.jsonl evidence scan hit the bounded chunk limit; remaining bytes will be read incrementally"
+                    .to_string(),
+            );
+        }
+        for row in rows {
+            let existing_count = document
+                .children
+                .iter()
+                .find(|child| child.index == row.step_index)
+                .map(|child| {
+                    child
+                        .observed_assistant
+                        .iter()
+                        .filter(|item| item.source == crate::subagents::SOURCE_CHILD_ASSISTANT)
+                        .count()
+                })
+                .unwrap_or(0) as u64;
+            let observation_row = crate::subagents::AssistantModelObservation {
+                provider: row.provider,
+                model: row.model,
+                thinking: row.thinking,
+                assistant_turn: existing_count + 1,
+                source: crate::subagents::SOURCE_CHILD_ASSISTANT.to_string(),
+                observed_at_ms: None,
+                first_observed: false,
+            };
+            document.record_child_assistant_at(
+                row.step_index,
+                row.agent.as_deref(),
+                observation_row,
+                now_ms,
+                late,
+            );
+        }
+    }
+    // Child session files: only inside the isolated native root, regular files,
+    // scanned incrementally by digest-keyed offset.
+    let (_, isolated_root) = native_subagents::roots(data_dir)?;
+    let mut session_files: Vec<(usize, Option<String>, String)> = Vec::new();
+    for child in observation
+        .map(|obs| obs.model_children.as_slice())
+        .unwrap_or(&[])
+    {
+        if let Some(path) = &child.session_file {
+            session_files.push((child.index, child.agent.clone(), path.clone()));
+        }
+    }
+    for (index, path) in extra_session_files {
+        if let Some(path) = path {
+            session_files.push((*index, None, path.clone()));
+        }
+    }
+    if async_events_present {
+        // Async `events.jsonl` is run-attributed and bounded; scanning the
+        // child's raw session file as well would duplicate every assistant
+        // observation, so only fall back to session files when no events file
+        // exists (or for foreground sync receipts).
+        session_files.clear();
+    }
+    let mut seen: BTreeSet<(usize, String)> = BTreeSet::new();
+    for (index, agent, raw) in session_files {
+        if !seen.insert((index, raw.clone())) {
+            continue;
+        }
+        let path = Path::new(&raw);
+        if !path.is_absolute() || !path.exists() {
+            continue;
+        }
+        if !native_subagents::path_is_isolated(&isolated_root, &raw) {
+            push_doc_conflict(
+                &mut document,
+                format!(
+                    "child {index} session file is outside the isolated native root; evidence scan refused"
+                ),
+            );
+            continue;
+        }
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            _ => continue,
+        };
+        if metadata.len() > 0 {
+            // `path_is_isolated` already canonicalized the existing path; the
+            // scan itself remains bounded by `MAX_EVIDENCE_SCAN_BYTES`.
+        }
+        let key = sha256_hex(raw.as_bytes());
+        let offset = *document.offsets.session_files.get(&key).unwrap_or(&0);
+        let existing_count = document
+            .children
+            .iter()
+            .find(|child| child.index == index)
+            .map(|child| {
+                child
+                    .observed_assistant
+                    .iter()
+                    .filter(|item| item.source == crate::subagents::SOURCE_CHILD_SESSION)
+                    .count()
+            })
+            .unwrap_or(0) as u64;
+        let (rows, new_offset, truncated) = crate::subagents::scan_session_for_child_assistant(
+            path,
+            offset,
+            existing_count,
+        )?;
+        document.offsets.session_files.insert(key, new_offset);
+        if truncated {
+            push_doc_conflict(
+                &mut document,
+                format!(
+                    "child {index} session evidence scan hit the bounded chunk limit; remaining bytes will be read incrementally"
+                ),
+            );
+        }
+        for (turn, row) in rows {
+            let observation_row = crate::subagents::AssistantModelObservation {
+                provider: row.provider,
+                model: row.model,
+                thinking: row.thinking,
+                assistant_turn: turn,
+                source: crate::subagents::SOURCE_CHILD_SESSION.to_string(),
+                observed_at_ms: None,
+                first_observed: false,
+            };
+            document.record_child_assistant_at(
+                index,
+                agent.as_deref().or(row.agent.as_deref()),
+                observation_row,
+                now_ms,
+                late,
+            );
+        }
+    }
+    document.refresh_status();
+    crate::subagents::save_model_evidence(data_dir, &document)?;
+    Ok(Some(document))
+}
+
+/// Context the host supplies to the native event projector. The model catalog
+/// is the host catalog; it is only used to validate explicit requests before
+/// a binding/spawn and never supplies a reported model value.
+#[derive(Debug, Clone, Default)]
+pub struct NativeProjectionContext {
+    pub cwd: String,
+    pub parent_model: Option<(String, String)>,
+    pub catalog: Vec<crate::subagents::ModelCatalogEntry>,
+    pub parent: Option<ProcessIdentity>,
+    pub host_deadline_cap_ms: Option<u64>,
+}
+
+impl NativeProjectionContext {
+    #[must_use]
+    pub fn new(cwd: &str) -> Self {
+        Self {
+            cwd: cwd.to_string(),
+            ..Self::default()
+        }
+    }
+}
+
+/// One outcome from projecting a normalized adapter record into the host
+/// lifecycle/evidence layer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeProjection {
+    /// `request_recorded` | `observed` | `binding_created` | `binding_rejected`
+    /// | `rejected` | `unbound` | `notify` | `late_notify` | `ignored`.
+    pub kind: String,
+    pub run_id: Option<String>,
+    pub tool_call_id: Option<String>,
+    pub binding: Option<NativeRunBinding>,
+    pub evidence: Option<crate::subagents::ModelEvidenceDocument>,
+    pub observation: Option<UpstreamObservation>,
+    pub reason: Option<String>,
+    pub late: bool,
+}
+
+impl NativeProjection {
+    fn simple(kind: &str, reason: Option<String>) -> Self {
+        Self {
+            kind: kind.to_string(),
+            run_id: None,
+            tool_call_id: None,
+            binding: None,
+            evidence: None,
+            observation: None,
+            reason,
+            late: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingLaunch {
+    owner_session: String,
+    request: crate::subagents::NormalizedRequest,
+    cwd: String,
+    created_at_ms: u64,
+    updates: Vec<(crate::subagents::NormalizedToolOutcome, u64)>,
+}
+
+/// Host-side projector that turns a stream of real RPC records (tool start,
+/// progress, receipt/end, `subagent-notify`) into durable lifecycle bindings
+/// and layered model/thinking evidence. It never launches Pi itself; native
+/// chat execution stays fail-closed pending PI-SUBAGENT-06.
+#[derive(Debug, Default)]
+pub struct NativeEventProjector {
+    pending: HashMap<String, PendingLaunch>,
+}
+
+impl NativeEventProjector {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of tool calls currently awaiting their terminal receipt.
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn validate_request(
+        request: &crate::subagents::NormalizedRequest,
+        context: &NativeProjectionContext,
+    ) -> Result<(), String> {
+        let children: Vec<(Option<String>, crate::subagents::ModelValue, crate::subagents::ModelValue)> =
+            if request.children.is_empty() {
+                vec![(
+                    None,
+                    request.requested_model.clone(),
+                    request.requested_thinking.clone(),
+                )]
+            } else {
+                request
+                    .children
+                    .iter()
+                    .map(|child| {
+                        (
+                            child.agent.clone(),
+                            child.requested_model.clone(),
+                            child.requested_thinking.clone(),
+                        )
+                    })
+                    .collect()
+            };
+        for (agent, model, thinking) in children {
+            crate::subagents::validate_requested_model(
+                &model,
+                &thinking,
+                context.parent_model.as_ref(),
+                &context.catalog,
+            )
+            .map_err(|error| {
+                if let Some(agent) = agent {
+                    format!("{agent}: {error}")
+                } else {
+                    error
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Project one raw RPC record. Returns projections for every bound/observed
+    /// run in the record (a notify message can carry several runs and always
+    /// parses both `message_start` and `message_end`; the delivery ledger keeps
+    /// duplicates and races idempotent).
+    pub fn project(
+        &mut self,
+        data_dir: &Path,
+        owner_session: &str,
+        record: &Value,
+        context: &NativeProjectionContext,
+        now_ms: u64,
+    ) -> Result<Vec<NativeProjection>, String> {
+        match record.get("type").and_then(Value::as_str).unwrap_or("") {
+            "tool_execution_start" => {
+                let tool = record.get("toolName").and_then(Value::as_str).unwrap_or("");
+                if !crate::subagents::is_subagent_tool_name(tool) {
+                    return Ok(vec![NativeProjection::simple("ignored", None)]);
+                }
+                let args = record.get("args").cloned().unwrap_or(Value::Null);
+                let request = crate::subagents::normalize_request(&args);
+                if let Err(reason) = Self::validate_request(&request, context) {
+                    return Ok(vec![NativeProjection::simple("rejected", Some(reason))]);
+                }
+                let tool_call_id = record
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("subagent")
+                    .to_string();
+                let cwd = if request.cwd.as_deref().is_some_and(|cwd| !cwd.trim().is_empty()) {
+                    request.cwd.clone().unwrap_or_default()
+                } else {
+                    context.cwd.clone()
+                };
+                self.pending.insert(
+                    tool_call_id.clone(),
+                    PendingLaunch {
+                        owner_session: owner_session.to_string(),
+                        request,
+                        cwd,
+                        created_at_ms: now_ms,
+                        updates: Vec::new(),
+                    },
+                );
+                Ok(vec![NativeProjection {
+                    kind: "request_recorded".to_string(),
+                    tool_call_id: Some(tool_call_id),
+                    ..NativeProjection::simple("request_recorded", None)
+                }])
+            }
+            "tool_execution_update" => {
+                let Some(outcome) = crate::subagents::normalize_tool_outcome(record) else {
+                    return Ok(vec![NativeProjection::simple("ignored", None)]);
+                };
+                let tool_call_id = record
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| outcome.identity.tool_call_id.clone());
+                if let Some(key) = tool_call_id.as_deref()
+                    && let Some(pending) = self.pending.get_mut(key)
+                {
+                    pending.updates.push((outcome, now_ms));
+                    return Ok(vec![NativeProjection {
+                        kind: "request_recorded".to_string(),
+                        tool_call_id: tool_call_id.clone(),
+                        ..NativeProjection::simple("request_recorded", None)
+                    }]);
+                }
+                if let Some(run_id) = outcome.identity.run_id.clone() {
+                    let late = load_binding(data_dir, &run_id).is_ok_and(|binding| {
+                        matches!(
+                            binding.state,
+                            NativeRunState::Interrupted
+                                | NativeRunState::TimedOut
+                                | NativeRunState::Cancelled
+                        )
+                    });
+                    let evidence = crate::subagents::record_evidence_outcome(
+                        data_dir,
+                        &run_id,
+                        &outcome,
+                        now_ms,
+                        late,
+                    )?;
+                    return Ok(vec![NativeProjection {
+                        kind: "observed".to_string(),
+                        run_id: Some(run_id),
+                        tool_call_id,
+                        evidence,
+                        late,
+                        ..NativeProjection::simple("observed", None)
+                    }]);
+                }
+                Ok(vec![NativeProjection {
+                    kind: "unbound".to_string(),
+                    tool_call_id,
+                    reason: Some("progress update for an unknown tool call".to_string()),
+                    ..NativeProjection::simple("unbound", None)
+                }])
+            }
+            "tool_execution_end" => {
+                let Some(outcome) = crate::subagents::normalize_tool_outcome(record) else {
+                    return Ok(vec![NativeProjection::simple("ignored", None)]);
+                };
+                Ok(vec![self.project_end(
+                    data_dir,
+                    owner_session,
+                    record,
+                    &outcome,
+                    context,
+                    now_ms,
+                )?])
+            }
+            "message_start" | "message_end" => {
+                let runs = crate::subagents::normalize_notify_record(record);
+                if runs.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut projections = Vec::new();
+                for run in runs {
+                    projections.push(self.project_notify(
+                        data_dir,
+                        owner_session,
+                        record,
+                        &run,
+                        now_ms,
+                    )?);
+                }
+                Ok(projections)
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn project_notify(
+        &self,
+        data_dir: &Path,
+        owner_session: &str,
+        _record: &Value,
+        run: &crate::subagents::NormalizedNotifyRun,
+        now_ms: u64,
+    ) -> Result<NativeProjection, String> {
+        let binding = match load_binding(data_dir, &run.run_id) {
+            Ok(binding) => binding,
+            Err(_) => {
+                return Ok(NativeProjection {
+                    kind: "unbound".to_string(),
+                    run_id: Some(run.run_id.clone()),
+                    reason: Some(format!(
+                        "subagent-notify for run {} has no host binding",
+                        run.run_id
+                    )),
+                    ..NativeProjection::simple("unbound", None)
+                });
+            }
+        };
+        if binding.owner_session != owner_session {
+            return Ok(NativeProjection {
+                kind: "rejected".to_string(),
+                run_id: Some(run.run_id.clone()),
+                reason: Some("subagent-notify owner session does not match the host binding".to_string()),
+                ..NativeProjection::simple("rejected", None)
+            });
+        }
+        let mut late = matches!(
+            binding.state,
+            NativeRunState::Interrupted | NativeRunState::TimedOut | NativeRunState::Cancelled
+        );
+        if !late {
+            let _ = observe_and_update(data_dir, &run.run_id, now_ms);
+        }
+        let binding = load_binding(data_dir, &run.run_id).unwrap_or(binding);
+        if matches!(
+            binding.state,
+            NativeRunState::Interrupted | NativeRunState::TimedOut | NativeRunState::Cancelled
+        ) {
+            late = true;
+        }
+        if late {
+            if let Some(mut document) = crate::subagents::load_model_evidence(data_dir, &run.run_id)? {
+                let message = format!(
+                    "late subagent-notify (status {}) for run {} which is {}; no delivery claim made",
+                    run.status,
+                    run.run_id,
+                    binding.state.as_str()
+                );
+                if !document.late_observations.iter().any(|item| item == &message) {
+                    document.late_observations.push(message.clone());
+                }
+                if !document.conflicts.iter().any(|item| item == &message) {
+                    document.conflicts.push(message.clone());
+                }
+                document.refresh_status();
+                crate::subagents::save_model_evidence(data_dir, &document)?;
+            }
+            return Ok(NativeProjection {
+                kind: "late_notify".to_string(),
+                run_id: Some(run.run_id.clone()),
+                binding: Some(binding),
+                evidence: crate::subagents::load_model_evidence(data_dir, &run.run_id)?,
+                late: true,
+                reason: Some("run is interrupted/timed out/cancelled; late completion hint recorded without delivery".to_string()),
+                ..NativeProjection::simple("late_notify", None)
+            });
+        }
+        let notify_outcome = record_native_notify(data_dir, &run.run_id, now_ms)?;
+        // A completion hint that contradicts the bound/observed state is
+        // visible as a conflict instead of flipping state or delivery.
+        if let Some(mut document) = crate::subagents::load_model_evidence(data_dir, &run.run_id)? {
+            let mismatch = match (run.status.as_str(), binding.state) {
+                ("completed", state) if !matches!(state, NativeRunState::Completed | NativeRunState::Running | NativeRunState::Pending) => true,
+                ("failed", state) if matches!(state, NativeRunState::Completed) => true,
+                ("interrupted", state) if matches!(state, NativeRunState::Completed) => true,
+                _ => false,
+            };
+            if mismatch {
+                let message = format!(
+                    "subagent-notify status {} differs from binding state {}",
+                    run.status,
+                    binding.state.as_str()
+                );
+                if !document.conflicts.iter().any(|item| item == &message) {
+                    document.conflicts.push(message);
+                }
+                document.refresh_status();
+                crate::subagents::save_model_evidence(data_dir, &document)?;
+            }
+        }
+        let evidence = crate::subagents::load_model_evidence(data_dir, &run.run_id)?;
+        let delivery_state = match &notify_outcome {
+            NativeNotifyOutcome::Claimed(record) => record.state,
+            NativeNotifyOutcome::AlreadyDelivered(Some(record)) => record.state,
+            _ => binding.state,
+        };
+        let mut projection = NativeProjection {
+            kind: "notify".to_string(),
+            run_id: Some(run.run_id.clone()),
+            tool_call_id: None,
+            binding: Some(load_binding(data_dir, &run.run_id).unwrap_or(binding)),
+            evidence,
+            observation: None,
+            late: false,
+            reason: Some(format!(
+                "subagent-notify status={} delivery_state={}",
+                run.status,
+                delivery_state.as_str()
+            )),
+        };
+        projection.reason = Some(format!("subagent-notify status={}", run.status));
+        Ok(projection)
+    }
+
+    fn project_end(
+        &mut self,
+        data_dir: &Path,
+        owner_session: &str,
+        record: &Value,
+        outcome: &crate::subagents::NormalizedToolOutcome,
+        context: &NativeProjectionContext,
+        now_ms: u64,
+    ) -> Result<NativeProjection, String> {
+        let tool_call_id = record
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| outcome.identity.tool_call_id.clone());
+        let pending = tool_call_id
+            .as_deref()
+            .and_then(|key| self.pending.remove(key));
+        let run_id = outcome
+            .identity
+            .run_id
+            .clone()
+            .or_else(|| outcome.identity.async_id.clone())
+            .or_else(|| {
+                if outcome.legacy || outcome.mode == Some(crate::subagents::NormalizedMode::Sync) {
+                    tool_call_id.clone()
+                } else {
+                    None
+                }
+            });
+        let Some(run_id) = run_id else {
+            return Ok(NativeProjection {
+                kind: "unbound".to_string(),
+                tool_call_id,
+                reason: Some("receipt did not carry a path-safe run id".to_string()),
+                ..NativeProjection::simple("unbound", None)
+            });
+        };
+        let request = if let Some(pending) = &pending {
+            pending.request.clone()
+        } else {
+            crate::subagents::NormalizedRequest {
+                mode: outcome.mode.unwrap_or_default(),
+                operation: outcome.operation.unwrap_or_default(),
+                requested_model: outcome
+                    .children
+                    .first()
+                    .and_then(|child| child.requested_model.clone())
+                    .unwrap_or_default(),
+                requested_thinking: outcome
+                    .children
+                    .first()
+                    .and_then(|child| child.requested_thinking.clone())
+                    .unwrap_or_default(),
+                timeout_ms: outcome.timeout_ms,
+                ..crate::subagents::NormalizedRequest::default()
+            }
+        };
+        if let Err(reason) = Self::validate_request(&request, context) {
+            return Ok(NativeProjection {
+                kind: "rejected".to_string(),
+                run_id: Some(run_id),
+                tool_call_id,
+                reason: Some(reason),
+                ..NativeProjection::simple("rejected", None)
+            });
+        }
+        if let Some(pending) = &pending
+            && pending.owner_session != owner_session
+        {
+            return Ok(NativeProjection {
+                kind: "rejected".to_string(),
+                run_id: Some(run_id),
+                tool_call_id,
+                reason: Some("receipt owner session does not match the pending launch".to_string()),
+                ..NativeProjection::simple("rejected", None)
+            });
+        }
+        let chosen_mode = if request.mode != crate::subagents::NormalizedMode::Unspecified {
+            Some(request.mode)
+        } else {
+            outcome.mode
+        };
+        if let (Some(requested), Some(receipt)) = (chosen_mode, outcome.mode)
+            && request.mode != crate::subagents::NormalizedMode::Unspecified
+            && requested != receipt
+        {
+            let mut evidence = crate::subagents::open_or_create_evidence(
+                data_dir,
+                &run_id,
+                owner_session,
+                &outcome.identity,
+                &request,
+                now_ms,
+                false,
+            )?;
+            let message = format!(
+                "mode conflict: requested {} but receipt reports {} ({:?})",
+                requested.as_str(),
+                receipt.as_str(),
+                outcome.mode_source
+            );
+            if !evidence.conflicts.iter().any(|item| item == &message) {
+                evidence.conflicts.push(message.clone());
+            }
+            evidence.refresh_status();
+            crate::subagents::save_model_evidence(data_dir, &evidence)?;
+            return Ok(NativeProjection {
+                kind: "rejected".to_string(),
+                run_id: Some(run_id),
+                tool_call_id,
+                evidence: Some(evidence),
+                reason: Some(message),
+                ..NativeProjection::simple("rejected", None)
+            });
+        }
+        let Some(mode) = chosen_mode else {
+            return Ok(NativeProjection {
+                kind: "unbound".to_string(),
+                run_id: Some(run_id),
+                tool_call_id,
+                reason: Some("explicit sync/async mode was missing from both request and receipt".to_string()),
+                ..NativeProjection::simple("unbound", None)
+            });
+        };
+        let native_mode = match mode {
+            crate::subagents::NormalizedMode::Sync => NativeRunMode::Sync,
+            crate::subagents::NormalizedMode::Async => NativeRunMode::Async,
+            crate::subagents::NormalizedMode::Unspecified => unreachable!("mode checked above"),
+        };
+        let operation = match request.operation {
+            crate::subagents::NormalizedOperation::Single => NativeRunOperation::Single,
+            crate::subagents::NormalizedOperation::Parallel => NativeRunOperation::Parallel,
+            crate::subagents::NormalizedOperation::Chain => NativeRunOperation::Chain,
+            other => match outcome.operation {
+                Some(crate::subagents::NormalizedOperation::Single) => NativeRunOperation::Single,
+                Some(crate::subagents::NormalizedOperation::Parallel) => NativeRunOperation::Parallel,
+                Some(crate::subagents::NormalizedOperation::Chain) => NativeRunOperation::Chain,
+                _ => {
+                    let mut evidence = crate::subagents::open_or_create_evidence(
+                        data_dir,
+                        &run_id,
+                        owner_session,
+                        &outcome.identity,
+                        &request,
+                        now_ms,
+                        false,
+                    )?;
+                    let message = format!(
+                        "execution shape {other:?} is not bound by the host lifecycle (workflow/composite async stays blocked)"
+                    );
+                    if !evidence.conflicts.iter().any(|item| item == &message) {
+                        evidence.conflicts.push(message.clone());
+                    }
+                    evidence.refresh_status();
+                    crate::subagents::save_model_evidence(data_dir, &evidence)?;
+                    return Ok(NativeProjection {
+                        kind: "binding_rejected".to_string(),
+                        run_id: Some(run_id),
+                        tool_call_id,
+                        evidence: Some(evidence),
+                        reason: Some(message),
+                        ..NativeProjection::simple("binding_rejected", None)
+                    });
+                }
+            },
+        };
+        let mut agents: Vec<String> = request
+            .children
+            .iter()
+            .filter_map(|child| child.agent.clone())
+            .filter(|agent| !agent.trim().is_empty())
+            .collect();
+        if agents.is_empty() {
+            agents = outcome
+                .children
+                .iter()
+                .filter_map(|child| child.agent.clone())
+                .filter(|agent| !agent.trim().is_empty())
+                .collect();
+        }
+        if agents.is_empty() {
+            return Ok(NativeProjection {
+                kind: "binding_rejected".to_string(),
+                run_id: Some(run_id),
+                tool_call_id,
+                reason: Some("receipt did not identify an agent role".to_string()),
+                ..NativeProjection::simple("binding_rejected", None)
+            });
+        }
+        let existing_binding = load_binding(data_dir, &run_id).ok();
+        let existing_late = existing_binding.as_ref().is_some_and(|binding| {
+            matches!(
+                binding.state,
+                NativeRunState::Interrupted | NativeRunState::TimedOut | NativeRunState::Cancelled
+            )
+        });
+        let mut identity = outcome.identity.clone();
+        identity.run_id = Some(run_id.clone());
+        let mut document = crate::subagents::open_or_create_evidence(
+            data_dir,
+            &run_id,
+            owner_session,
+            &identity,
+            &request,
+            now_ms,
+            existing_late,
+        )?;
+        if let Some(pending) = &pending {
+            for (update, update_ms) in &pending.updates {
+                document.apply_outcome(update, *update_ms, false);
+            }
+        }
+        document.apply_outcome(outcome, now_ms, existing_late);
+        document.refresh_status();
+        crate::subagents::save_model_evidence(data_dir, &document)?;
+
+        let first_child = request.children.first();
+        let requested_model = first_child
+            .and_then(|child| child.requested_model.value.clone())
+            .or_else(|| {
+                outcome
+                    .children
+                    .first()
+                    .and_then(|child| child.requested_model.as_ref())
+                    .and_then(|model| model.value.clone())
+            });
+        let requested_thinking = first_child
+            .and_then(|child| child.requested_thinking.value.clone())
+            .or_else(|| {
+                outcome
+                    .children
+                    .first()
+                    .and_then(|child| child.requested_thinking.as_ref())
+                    .and_then(|value| value.value.clone())
+            });
+        let cwd = if request.cwd.as_deref().is_some_and(|cwd| !cwd.trim().is_empty()) {
+            request.cwd.clone().unwrap_or_default()
+        } else if pending
+            .as_ref()
+            .is_some_and(|pending| !pending.cwd.trim().is_empty())
+        {
+            pending.as_ref().map(|pending| pending.cwd.clone()).unwrap_or_default()
+        } else {
+            context.cwd.clone()
+        };
+        if cwd.trim().is_empty() {
+            return Ok(NativeProjection {
+                kind: "binding_rejected".to_string(),
+                run_id: Some(run_id),
+                tool_call_id,
+                evidence: Some(document),
+                reason: Some("native run requires a non-empty cwd".to_string()),
+                ..NativeProjection::simple("binding_rejected", None)
+            });
+        }
+        let timeout_ms = request.timeout_ms.or(outcome.timeout_ms);
+        let draft = NativeRunDraft {
+            run_id: run_id.clone(),
+            owner_session: owner_session.to_string(),
+            mode: native_mode,
+            operation,
+            agents: agents.clone(),
+            requested_model,
+            requested_thinking,
+            requested_timeout_ms: timeout_ms,
+            cwd,
+            label: request.label.clone(),
+            task_digest: request.task_digest.clone(),
+            async_dir: outcome.identity.async_dir.clone(),
+            parent: context.parent.clone(),
+            created_at_ms: pending
+                .as_ref()
+                .map_or(now_ms, |pending| pending.created_at_ms),
+            host_deadline_cap_ms: context.host_deadline_cap_ms,
+        };
+        let created_binding = existing_binding.is_none();
+        let mut binding = if let Some(existing) = existing_binding {
+            if existing.owner_session != owner_session {
+                return Ok(NativeProjection {
+                    kind: "rejected".to_string(),
+                    run_id: Some(run_id),
+                    tool_call_id,
+                    reason: Some("receipt owner session does not match the existing binding".to_string()),
+                    ..NativeProjection::simple("rejected", None)
+                });
+            }
+            existing
+        } else {
+            match create_binding(data_dir, &draft) {
+                Ok(binding) => binding,
+                Err(reason) => {
+                    document.conflicts.push(format!("binding rejected: {reason}"));
+                    document.refresh_status();
+                    crate::subagents::save_model_evidence(data_dir, &document)?;
+                    return Ok(NativeProjection {
+                        kind: "binding_rejected".to_string(),
+                        run_id: Some(run_id),
+                        tool_call_id,
+                        evidence: Some(document),
+                        reason: Some(reason),
+                        ..NativeProjection::simple("binding_rejected", None)
+                    });
+                }
+            }
+        };
+        let mut observation = None;
+        if native_mode == NativeRunMode::Sync {
+            let receipt = parse_subagent_tool_event(record).or_else(|| {
+                Some(SubagentToolEvent {
+                    kind: ToolEventKind::End,
+                    is_error: Some(outcome.is_error),
+                    run_id: Some(run_id.clone()),
+                    tool_call_id: tool_call_id.clone(),
+                    async_id: outcome.identity.async_id.clone(),
+                    async_dir: None,
+                    deadline_at_ms: outcome.deadline_at_ms,
+                    timeout_ms: outcome.timeout_ms,
+                    operation: Some(operation),
+                    agents: agents.clone(),
+                    exit_codes: outcome
+                        .children
+                        .iter()
+                        .filter_map(|child| child.exit_code.map(|code| code as i32))
+                        .collect(),
+                    results_success: if outcome.children.is_empty() {
+                        None
+                    } else {
+                        Some(outcome.children.iter().all(|child| child.status == "completed"))
+                    },
+                    timed_out: outcome.timed_out,
+                    cancelled: outcome.cancelled || outcome.stopped || outcome.interrupted,
+                    workflow_receipt_run_id_equals_tool_call_id: false,
+                })
+            });
+            if let Some(receipt) = receipt {
+                let terminal_late = matches!(
+                    binding.state,
+                    NativeRunState::Interrupted | NativeRunState::TimedOut | NativeRunState::Cancelled
+                ) && receipt.timed_out == false
+                    && receipt.cancelled == false
+                    && receipt.is_error != Some(true)
+                    && receipt.results_success != Some(false)
+                    && receipt.exit_codes.iter().all(|code| *code == 0);
+                if !terminal_late {
+                    binding = apply_foreground_receipt(data_dir, &run_id, &receipt, now_ms)?;
+                }
+            }
+            let session_files: Vec<(usize, Option<String>)> = outcome
+                .children
+                .iter()
+                .filter_map(|child| {
+                    child
+                        .session_file
+                        .clone()
+                        .map(|path| (child.index, Some(path)))
+                })
+                .collect();
+            if let Some(updated) = refresh_model_evidence(
+                data_dir,
+                &binding,
+                None,
+                &session_files,
+                now_ms,
+            )? {
+                document = updated;
+            }
+        } else {
+            if outcome.is_receipt_only && binding.state == NativeRunState::Pending {
+                update_binding(data_dir, &run_id, now_ms, |binding| {
+                    binding.state = NativeRunState::Running;
+                    binding.state_reason = Some("async receipt observed".to_string());
+                })?;
+            }
+            let (observed_binding, obs) = observe_and_update(data_dir, &run_id, now_ms)?;
+            binding = observed_binding;
+            observation = Some(obs);
+            let session_files: Vec<(usize, Option<String>)> = outcome
+                .children
+                .iter()
+                .filter_map(|child| {
+                    child
+                        .session_file
+                        .clone()
+                        .map(|path| (child.index, Some(path)))
+                })
+                .collect();
+            if let Some(updated) = refresh_model_evidence(
+                data_dir,
+                &binding,
+                observation.as_ref(),
+                &session_files,
+                now_ms,
+            )? {
+                document = updated;
+            }
+        }
+        let kind = if created_binding {
+            "binding_created"
+        } else {
+            "observed"
+        };
+        Ok(NativeProjection {
+            kind: kind.to_string(),
+            run_id: Some(run_id),
+            tool_call_id,
+            binding: Some(binding),
+            evidence: Some(document),
+            observation,
+            reason: None,
+            late: existing_late,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4163,6 +5136,728 @@ mod tests {
         assert!(gate.allowed_tools.contains(&"read".to_string()));
         assert!(gate.args.iter().any(|arg| arg == "--no-extensions"));
         assert!(gate.args.iter().any(|arg| arg == "--no-approve"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn projection_context(root: &Path, _data: &Path) -> NativeProjectionContext {
+        let workspace = root.join("workspace");
+        let _ = std::fs::create_dir_all(&workspace);
+        NativeProjectionContext {
+            cwd: workspace.to_string_lossy().into_owned(),
+            parent_model: Some(("fixture".to_string(), "deterministic-1".to_string())),
+            catalog: vec![
+                crate::subagents::ModelCatalogEntry {
+                    provider: "fixture".into(),
+                    id: "deterministic-1".into(),
+                    thinking_levels: vec![
+                        "off".into(),
+                        "minimal".into(),
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                    ],
+                },
+                crate::subagents::ModelCatalogEntry {
+                    provider: "fixture".into(),
+                    id: "family/model-b".into(),
+                    thinking_levels: vec!["off".into(), "high".into()],
+                },
+                crate::subagents::ModelCatalogEntry {
+                    provider: "other".into(),
+                    id: "family/model-b".into(),
+                    thinking_levels: vec!["off".into(), "high".into()],
+                },
+            ],
+            parent: None,
+            host_deadline_cap_ms: None,
+        }
+    }
+
+    fn start_record(tool_call_id: &str, args: Value) -> Value {
+        json!({
+            "type": "tool_execution_start",
+            "toolCallId": tool_call_id,
+            "toolName": "subagent",
+            "args": args
+        })
+    }
+
+    fn end_record(tool_call_id: &str, details: Value, is_error: bool) -> Value {
+        json!({
+            "type": "tool_execution_end",
+            "toolCallId": tool_call_id,
+            "toolName": "subagent",
+            "isError": is_error,
+            "result": { "content": [{ "type": "text", "text": "done" }], "details": details }
+        })
+    }
+
+    #[test]
+    fn projector_binds_foreground_receipt_and_layers_model_evidence() {
+        let (root, data) = native_data("project-sync");
+        let context = projection_context(&root, &data);
+        let mut projector = NativeEventProjector::new();
+        let session_file = PathBuf::from(native_subagents::roots(&data).expect("roots").0.temp_dir)
+            .join("child-session-1.jsonl");
+        let secret_prose = "SECRET_CHILD_PROSE_SHOULD_NOT_BE_IN_EVIDENCE";
+        let session_text = format!(
+            "{}\n{}\n",
+            json!({"type":"message","message":{"role":"assistant","provider":"fixture","model":"deterministic-1","thinkingLevel":"low","content":[{"type":"text","text":secret_prose}]}}),
+            json!({"type":"message","message":{"role":"assistant","provider":"fixture","model":"deterministic-1","thinkingLevel":"high","content":[{"type":"text","text":secret_prose}]}})
+        );
+        std::fs::write(&session_file, session_text).expect("session file");
+
+        let start = projector
+            .project(
+                &data,
+                "session-owner-fixture",
+                &start_record(
+                    "call_sync_1",
+                    json!({"agent":"scout","task":"SECRET_TASK_TEXT","async":false,"timeoutMs":15000}),
+                ),
+                &context,
+                1_790_000_000_000,
+            )
+            .expect("start");
+        assert_eq!(start[0].kind, "request_recorded");
+        assert_eq!(projector.pending_count(), 1);
+
+        let update = projector
+            .project(
+                &data,
+                "session-owner-fixture",
+                &json!({
+                    "type": "tool_execution_update",
+                    "toolCallId": "call_sync_1",
+                    "toolName": "subagent",
+                    "partialResult": { "details": {
+                        "mode": "single",
+                        "results": [{
+                            "agent": "scout", "model": "fixture/deterministic-1:low", "thinking": "low",
+                            "progress": { "recentOutput": ["SECRET_PROGRESS_TEXT"], "progressSummary": {"toolCount": 1} }
+                        }]
+                    }}
+                }),
+                &context,
+                1_790_000_001_000,
+            )
+            .expect("update");
+        assert_eq!(update[0].kind, "request_recorded");
+        assert_eq!(projector.pending_count(), 1);
+
+        let run_id = test_run_id(40);
+        let end = projector
+            .project(
+                &data,
+                "session-owner-fixture",
+                &end_record(
+                    "call_sync_1",
+                    json!({
+                        "mode": "single",
+                        "runId": run_id,
+                        "timeoutMs": 15000,
+                        "results": [{
+                            "agent": "scout", "exitCode": 0, "success": true,
+                            "model": "fixture/deterministic-1:low", "thinking": "low",
+                            "resolvedModel": {"provider": "fixture", "model": "deterministic-1"},
+                            "sessionFile": session_file.to_string_lossy(),
+                            "finalOutput": "SECRET_FINAL_OUTPUT"
+                        }]
+                    }),
+                    false,
+                ),
+                &context,
+                1_790_000_002_000,
+            )
+            .expect("end");
+        assert_eq!(end.len(), 1);
+        let projection = &end[0];
+        assert_eq!(projection.kind, "binding_created");
+        assert_eq!(projection.run_id.as_deref(), Some(run_id.as_str()));
+        assert_eq!(projector.pending_count(), 0);
+        let binding = projection.binding.as_ref().expect("binding");
+        assert_eq!(binding.mode, NativeRunMode::Sync);
+        assert_eq!(binding.operation, NativeRunOperation::Single);
+        assert_eq!(binding.state, NativeRunState::Completed);
+        assert_eq!(binding.requested.model, None, "inherited request stays unknown until upstream reports a pin");
+        let evidence = projection.evidence.as_ref().expect("evidence");
+        assert_eq!(evidence.status, crate::subagents::EVIDENCE_STATUS_REPORTED);
+        assert_eq!(evidence.requested_model.source, crate::subagents::SOURCE_PARENT_INHERITANCE);
+        assert_eq!(evidence.requested_model.value, None);
+        let child = &evidence.children[0];
+        assert_eq!(child.agent.as_deref(), Some("scout"));
+        assert_eq!(child.requested_model.source, crate::subagents::SOURCE_PARENT_INHERITANCE);
+        assert_eq!(child.effective_model.as_ref().map(|m| m.full_id()), Some("fixture/deterministic-1".to_string()));
+        assert_eq!(child.effective_model.as_ref().map(|m| m.source.as_str()), Some(crate::subagents::SOURCE_UPSTREAM_RESULT));
+        assert_eq!(child.resolved_model.as_ref().map(|m| m.full_id()), Some("fixture/deterministic-1".to_string()));
+        assert_eq!(child.effective_thinking.as_ref().and_then(|v| v.value.as_deref()), Some("low"));
+        assert_eq!(child.observed_assistant.len(), 2);
+        assert!(child.observed_assistant[0].first_observed);
+        assert!(!child.observed_assistant[1].first_observed);
+        assert_eq!(child.observed_assistant[0].provider, "fixture");
+        assert_eq!(child.observed_assistant[0].model, "deterministic-1");
+        assert_eq!(child.observed_assistant[0].source, crate::subagents::SOURCE_CHILD_SESSION);
+        assert_eq!(child.observed_assistant[1].thinking.as_deref(), Some("high"));
+        assert!(child.conflicts.is_empty(), "{:?}", child.conflicts);
+        assert!(evidence.conflicts.is_empty(), "{:?}", evidence.conflicts);
+        let raw = std::fs::read_to_string(
+            crate::subagents::evidence_root(&data).expect("root").join(format!("{run_id}.json")),
+        )
+        .expect("evidence file");
+        for secret in ["SECRET_TASK_TEXT", secret_prose, "SECRET_PROGRESS_TEXT", "SECRET_FINAL_OUTPUT"] {
+            assert!(!raw.contains(secret), "evidence must not store text markers: {secret}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn projector_rejects_invalid_thinking_and_bad_models_before_binding_or_spawn() {
+        let (root, data) = native_data("project-reject");
+        let context = projection_context(&root, &data);
+        let mut projector = NativeEventProjector::new();
+        let invalid_thinking = projector
+            .project(
+                &data,
+                "session-owner-fixture",
+                &start_record(
+                    "call_bad_1",
+                    json!({"agent":"scout","task":"x","async":false,"thinking":"turbo"}),
+                ),
+                &context,
+                1_000,
+            )
+            .expect("project");
+        assert_eq!(invalid_thinking[0].kind, "rejected");
+        assert!(invalid_thinking[0]
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("invalid requested thinking"), "{:?}", invalid_thinking[0]);
+        let ambiguous = projector
+            .project(
+                &data,
+                "session-owner-fixture",
+                &start_record(
+                    "call_bad_2",
+                    json!({"agent":"scout","task":"x","async":false,"model":"family/model-b"}),
+                ),
+                &context,
+                2_000,
+            )
+            .expect("project");
+        assert_eq!(ambiguous[0].kind, "rejected");
+        assert!(ambiguous[0].reason.as_deref().unwrap_or("").contains("ambiguous"));
+        let unavailable = projector
+            .project(
+                &data,
+                "session-owner-fixture",
+                &start_record(
+                    "call_bad_3",
+                    json!({"agent":"scout","task":"x","async":false,"model":"missing/provider"}),
+                ),
+                &context,
+                3_000,
+            )
+            .expect("project");
+        assert_eq!(unavailable[0].kind, "rejected");
+        assert!(unavailable[0].reason.as_deref().unwrap_or("").contains("unavailable"));
+        let unsupported = projector
+            .project(
+                &data,
+                "session-owner-fixture",
+                &start_record(
+                    "call_bad_4",
+                    json!({"agent":"worker","task":"x","async":false,"model":"fixture/family/model-b","thinking":"medium"}),
+                ),
+                &context,
+                4_000,
+            )
+            .expect("project");
+        assert_eq!(unsupported[0].kind, "rejected");
+        assert!(unsupported[0].reason.as_deref().unwrap_or("").contains("not supported"));
+        assert_eq!(projector.pending_count(), 0, "rejected requests must not be pending");
+        let bindings = lifecycle_root(&data).expect("root").join("bindings");
+        let evidence = crate::subagents::evidence_root(&data).expect("evidence root");
+        assert!(list_bindings(&data).expect("bindings").is_empty());
+        assert!(!bindings.exists() || std::fs::read_dir(&bindings).expect("dir").next().is_none());
+        assert!(!evidence.exists() || std::fs::read_dir(&evidence).expect("dir").next().is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn projector_marks_failure_cancel_timeout_stop_not_completed_and_keeps_late_visible() {
+        let (root, data) = native_data("project-failures");
+        let context = projection_context(&root, &data);
+        let mut projector = NativeEventProjector::new();
+        for (index, label, item, expected) in [
+            (1u8, "cancelled", json!({"agent":"scout","status":"cancelled","exitCode":0}), NativeRunState::Cancelled),
+            (2u8, "stopped", json!({"agent":"scout","stopped":true,"exitCode":0}), NativeRunState::Cancelled),
+            (3u8, "failed", json!({"agent":"scout","status":"failed","exitCode":1}), NativeRunState::Failed),
+            (4u8, "timed_out", json!({"agent":"scout","status":"timed_out","exitCode":0}), NativeRunState::TimedOut),
+            (5u8, "is_error", json!({"agent":"scout","exitCode":0}), NativeRunState::Failed),
+        ] {
+            let run_id = test_run_id(60 + index);
+            let tool_call = format!("call_fail_{index}");
+            let start = projector
+                .project(
+                    &data,
+                    "session-owner-fixture",
+                    &start_record(&tool_call, json!({"agent":"scout","task":"x","async":false})),
+                    &context,
+                    1_000,
+                )
+                .expect("start");
+            assert_eq!(start[0].kind, "request_recorded", "{label}");
+            let is_error = label == "is_error";
+            let end = projector
+                .project(
+                    &data,
+                    "session-owner-fixture",
+                    &end_record(
+                        &tool_call,
+                        json!({"mode":"single","runId":run_id,"results":[item]}),
+                        is_error,
+                    ),
+                    &context,
+                    2_000,
+                )
+                .expect("end");
+            assert_eq!(end[0].kind, "binding_created", "{label}");
+            let binding = end[0].binding.as_ref().expect("binding");
+            assert_eq!(binding.state, expected, "{label} must not read completed");
+            assert_ne!(binding.state, NativeRunState::Completed, "{label}");
+        }
+
+        // Timeout with empty details and the run id only in the error text.
+        let timeout_run = test_run_id(70);
+        projector
+            .project(
+                &data,
+                "session-owner-fixture",
+                &start_record("call_timeout", json!({"agent":"scout","task":"x","async":false,"timeoutMs":800})),
+                &context,
+                1_000,
+            )
+            .expect("start");
+        let timeout_end = projector
+            .project(
+                &data,
+                "session-owner-fixture",
+                &json!({
+                    "type": "tool_execution_end", "toolCallId": "call_timeout", "toolName": "subagent", "isError": true,
+                    "result": { "content": [{ "type": "text", "text": format!("Subagent timed out after 800ms (run {timeout_run})") }], "details": {} }
+                }),
+                &context,
+                3_000,
+            )
+            .expect("timeout end");
+        assert_eq!(timeout_end[0].kind, "binding_created");
+        let timeout_binding = timeout_end[0].binding.as_ref().expect("timeout binding");
+        assert_eq!(timeout_binding.state, NativeRunState::TimedOut);
+        assert_ne!(timeout_binding.state, NativeRunState::Completed);
+        let timeout_evidence = timeout_end[0].evidence.as_ref().expect("timeout evidence");
+        assert!(!timeout_evidence.children.is_empty());
+        assert_ne!(timeout_evidence.status, "completed");
+
+        // Late completed receipt after a cancelled binding is visible, never
+        // overwrites the terminal state.
+        let late_run = test_run_id(71);
+        projector
+            .project(
+                &data,
+                "session-owner-fixture",
+                &start_record("call_late", json!({"agent":"scout","task":"x","async":false})),
+                &context,
+                1_000,
+            )
+            .expect("start");
+        let cancelled = projector
+            .project(
+                &data,
+                "session-owner-fixture",
+                &end_record(
+                    "call_late",
+                    json!({"mode":"single","runId":late_run,"results":[{"agent":"scout","status":"cancelled","exitCode":0,"model":"fixture/deterministic-1:low","thinking":"low"}]}),
+                    false,
+                ),
+                &context,
+                2_000,
+            )
+            .expect("cancel");
+        assert_eq!(cancelled[0].binding.as_ref().expect("binding").state, NativeRunState::Cancelled);
+        let late_complete = projector
+            .project(
+                &data,
+                "session-owner-fixture",
+                &end_record(
+                    "call_late",
+                    json!({"mode":"single","runId":late_run,"results":[{"agent":"scout","exitCode":0,"success":true,"model":"fixture/deterministic-1:low","thinking":"low"}]}),
+                    false,
+                ),
+                &context,
+                3_000,
+            )
+            .expect("late complete");
+        assert!(late_complete[0].late, "late completion must be marked late");
+        assert_eq!(
+            late_complete[0].binding.as_ref().expect("binding").state,
+            NativeRunState::Cancelled,
+            "a late completed receipt must not overwrite a cancelled binding"
+        );
+        let late_evidence = late_complete[0].evidence.as_ref().expect("evidence");
+        assert!(!late_evidence.late_observations.is_empty());
+        assert!(!late_evidence.conflicts.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn projector_async_receipt_notify_duplicate_and_restart_preserve_evidence() {
+        let (root, data) = native_data("project-async");
+        let context = projection_context(&root, &data);
+        let mut projector = NativeEventProjector::new();
+        let run_id = test_run_id(80);
+        let async_dir = async_dir_for(&data, &run_id);
+        std::fs::create_dir_all(&async_dir).expect("async dir");
+        let start = projector
+            .project(
+                &data,
+                "session-owner-fixture",
+                &start_record(
+                    "call_async_1",
+                    json!({"agent":"scout","task":"SECRET_ASYNC_TASK","async":true,"model":"fixture/deterministic-1:low","timeoutMs":15000,"label":"async-fixture"}),
+                ),
+                &context,
+                1_790_000_000_000,
+            )
+            .expect("start");
+        assert_eq!(start[0].kind, "request_recorded");
+        let receipt = projector
+            .project(
+                &data,
+                "session-owner-fixture",
+                &end_record(
+                    "call_async_1",
+                    json!({
+                        "mode":"single", "runId":run_id, "asyncId":run_id,
+                        "asyncDir": async_dir.to_string_lossy(),
+                        "toolCallId":"call_async_1", "results":[], "timeoutMs":15000,
+                        "deadlineAt": 1_790_000_015_000u64
+                    }),
+                    false,
+                ),
+                &context,
+                1_790_000_000_100,
+            )
+            .expect("receipt");
+        assert_eq!(receipt[0].kind, "binding_created");
+        let binding = receipt[0].binding.as_ref().expect("async binding");
+        assert_eq!(binding.mode, NativeRunMode::Async);
+        assert_eq!(binding.operation, NativeRunOperation::Single);
+        assert_eq!(binding.state, NativeRunState::Running);
+        assert_eq!(binding.requested.model.as_deref(), Some("fixture/deterministic-1"));
+        assert_eq!(binding.requested.thinking.as_deref(), Some("low"));
+        assert_eq!(binding.deadline_source, "requested");
+        assert_eq!(binding.host_deadline_at_ms, 1_790_000_015_000);
+        assert_eq!(binding.async_dir.as_deref(), Some(async_dir.to_string_lossy().as_ref()));
+        let evidence = receipt[0].evidence.as_ref().expect("receipt evidence");
+        assert_eq!(evidence.mode, crate::subagents::NormalizedMode::Async);
+        assert_eq!(evidence.requested_model.value.as_deref(), Some("fixture/deterministic-1"));
+        assert_eq!(evidence.requested_model.source, crate::subagents::SOURCE_EXPLICIT_TOOL_ARG);
+        assert_eq!(evidence.requested_thinking.value.as_deref(), Some("low"));
+        assert_eq!(evidence.requested_thinking.source, crate::subagents::SOURCE_MODEL_SUFFIX);
+        assert_eq!(evidence.status, crate::subagents::EVIDENCE_STATUS_REQUESTED_ONLY);
+        assert!(evidence.identity.async_dir.as_deref().is_some_and(|dir| dir.ends_with(&run_id)));
+        assert_eq!(evidence.identity.identity_kind.as_deref(), Some("async_receipt"));
+
+        // Real status snapshot + events child metadata lines arrive after receipt.
+        write_artifact(
+            &data,
+            &run_id,
+            "status.json",
+            &json!({
+                "runId": run_id,
+                "state": "complete",
+                "lifecycleArtifactVersion": 3,
+                "mode": "single",
+                "pid": 42001,
+                "turnCount": 1,
+                "startedAt": 1_790_000_000_000u64,
+                "endedAt": 1_790_000_003_106u64,
+                "steps": [{
+                    "agent": "scout", "exitCode": 0, "status": "completed",
+                    "model": "fixture/deterministic-1", "thinking": "low",
+                    "launchModel": "fixture/deterministic-1:low", "launchThinking": "low",
+                    "resolvedModel": {"provider": "fixture", "model": "deterministic-1"}
+                }],
+                "processTerminal": {"version": 1, "runId": run_id, "state": "observed"}
+            }),
+        );
+        let events_path = async_dir.join("events.jsonl");
+        let events_text = format!(
+            "{}\n{}\n",
+            json!({"type":"message_end","observedAt":1,"subagentSource":"child","subagentRunId":run_id,"subagentAgent":"scout","subagentStepIndex":0,"message":{"role":"assistant","provider":"fixture","model":"deterministic-1","thinkingLevel":"low","content":[{"type":"text","text":"SECRET_CHILD_PROSE"}]}}),
+            json!({"type":"message_end","observedAt":2,"subagentSource":"child","subagentRunId":"other-run","subagentAgent":"scout","subagentStepIndex":0,"message":{"role":"assistant","provider":"wrong","model":"wrong","thinkingLevel":"low"}})
+        );
+        std::fs::write(&events_path, events_text).expect("events");
+        let (observed_binding, observation) =
+            observe_and_update(&data, &run_id, 1_790_000_003_200).expect("observe");
+        assert_eq!(observed_binding.state, NativeRunState::Completed);
+        assert_eq!(observation.authority_source, "status-snapshot");
+        let evidence = crate::subagents::load_model_evidence(&data, &run_id)
+            .expect("load")
+            .expect("evidence");
+        assert_eq!(evidence.status, crate::subagents::EVIDENCE_STATUS_REPORTED);
+        assert!(evidence.offsets.events_bytes.is_some_and(|offset| offset > 0));
+        let child = &evidence.children[0];
+        assert_eq!(child.requested_vs_reported, "match");
+        assert_eq!(child.thinking_vs_requested, "match");
+        assert_eq!(child.effective_model.as_ref().map(|m| m.full_id()), Some("fixture/deterministic-1".to_string()));
+        assert_eq!(child.effective_model.as_ref().map(|m| m.source.as_str()), Some(crate::subagents::SOURCE_UPSTREAM_STATUS));
+        assert_eq!(child.resolved_model.as_ref().map(|m| m.full_id()), Some("fixture/deterministic-1".to_string()));
+        assert_eq!(child.observed_assistant.len(), 1);
+        assert_eq!(child.observed_assistant[0].provider, "fixture");
+        assert_eq!(child.observed_assistant[0].model, "deterministic-1");
+        assert!(child.observed_assistant[0].first_observed);
+        assert_eq!(child.observed_assistant[0].source, crate::subagents::SOURCE_CHILD_ASSISTANT);
+        assert!(child.conflicts.is_empty(), "{:?}", child.conflicts);
+        let raw = std::fs::read_to_string(
+            crate::subagents::evidence_root(&data).expect("root").join(format!("{run_id}.json")),
+        )
+        .expect("raw evidence");
+        assert!(!raw.contains("SECRET_ASYNC_TASK"));
+        assert!(!raw.contains("SECRET_CHILD_PROSE"));
+
+        // Native notify claims the one delivery; duplicate message_start/message_end
+        // and a re-scan are idempotent.
+        let notify_message = json!({
+            "role": "custom", "customType": "subagent-notify", "content": "notice",
+            "details": {"runs": [{"agent":"scout","status":"completed","runId":run_id,"asyncDir":async_dir.to_string_lossy(),"durationMs":3106}]}
+        });
+        let notify_end = json!({"type":"message_end","message":notify_message});
+        let notify_start = json!({"type":"message_start","message":notify_message});
+        let notified = projector
+            .project(&data, "session-owner-fixture", &notify_end, &context, 1_790_000_003_300)
+            .expect("notify");
+        assert_eq!(notified.len(), 1);
+        assert_eq!(notified[0].kind, "notify");
+        assert!(notified[0].reason.as_deref().unwrap_or("").contains("completed"));
+        let ledger = read_delivery(&data, &run_id).expect("ledger").expect("claimed");
+        assert_eq!(ledger.channel, DeliveryChannel::ParentNativeNotify);
+        let ledger_dir = lifecycle_root(&data).expect("root").join("deliveries");
+        assert_eq!(std::fs::read_dir(&ledger_dir).expect("deliveries").count(), 1);
+        let duplicate_end = projector
+            .project(&data, "session-owner-fixture", &notify_end, &context, 1_790_000_003_400)
+            .expect("duplicate notify");
+        assert_eq!(duplicate_end[0].kind, "notify");
+        let duplicate_start = projector
+            .project(&data, "session-owner-fixture", &notify_start, &context, 1_790_000_003_500)
+            .expect("duplicate start notify");
+        assert_eq!(duplicate_start[0].kind, "notify");
+        assert_eq!(std::fs::read_dir(&ledger_dir).expect("deliveries").count(), 1);
+        let evidence_after = crate::subagents::load_model_evidence(&data, &run_id)
+            .expect("load")
+            .expect("evidence");
+        assert_eq!(evidence_after.children[0].observed_assistant.len(), 1);
+        assert!(evidence_after.conflicts.is_empty(), "{:?}", evidence_after.conflicts);
+
+        // Restart reconciliation never marks a completed run running and the
+        // complete layered evidence (including offsets) is readable after a
+        // fresh projector instance.
+        let restarted = reconcile_after_restart(&data, 1_790_000_004_000).expect("reconcile");
+        assert!(restarted.interrupted.is_empty(), "{:?}", restarted);
+        let reloaded = crate::subagents::load_model_evidence(&data, &run_id)
+            .expect("reload")
+            .expect("evidence");
+        assert_eq!(reloaded, evidence_after);
+        let _fresh_projector = NativeEventProjector::new();
+        assert_eq!(load_binding(&data, &run_id).expect("binding").state, NativeRunState::Completed);
+
+        // A second run marked interrupted gets only a late hint and no claim.
+        let second_run = test_run_id(81);
+        let second_dir = async_dir_for(&data, &second_run);
+        std::fs::create_dir_all(&second_dir).expect("second async dir");
+        projector
+            .project(
+                &data,
+                "session-owner-fixture",
+                &start_record("call_async_2", json!({"agent":"scout","task":"x","async":true,"timeoutMs":15000})),
+                &context,
+                1_790_000_000_000,
+            )
+            .expect("start2");
+        projector
+            .project(
+                &data,
+                "session-owner-fixture",
+                &end_record(
+                    "call_async_2",
+                    json!({"mode":"single","runId":second_run,"asyncId":second_run,"asyncDir":second_dir.to_string_lossy(),"toolCallId":"call_async_2","results":[],"timeoutMs":15000}),
+                    false,
+                ),
+                &context,
+                1_790_000_000_100,
+            )
+            .expect("receipt2");
+        update_binding(&data, &second_run, 1_790_000_001_000, |binding| {
+            binding.state = NativeRunState::Interrupted;
+            binding.requires_user_action = true;
+        })
+        .expect("interrupt");
+        let late_notify = projector
+            .project(
+                &data,
+                "session-owner-fixture",
+                &json!({
+                    "type":"message_end",
+                    "message":{"role":"custom","customType":"subagent-notify","details":{"runs":[{"agent":"scout","status":"completed","runId":second_run,"asyncDir":second_dir.to_string_lossy()}]}}
+                }),
+                &context,
+                1_790_000_002_000,
+            )
+            .expect("late notify");
+        assert_eq!(late_notify[0].kind, "late_notify");
+        assert!(late_notify[0].late);
+        assert!(read_delivery(&data, &second_run).expect("ledger").is_none(), "late notify must not claim delivery");
+        assert_eq!(
+            load_binding(&data, &second_run).expect("binding2").state,
+            NativeRunState::Interrupted
+        );
+        let second_evidence = late_notify[0].evidence.as_ref().expect("evidence2");
+        assert!(!second_evidence.late_observations.is_empty());
+        assert!(second_evidence.conflicts.iter().any(|item| item.contains("late subagent-notify")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn projector_workflow_sync_receipt_and_async_composite_policy_are_distinct() {
+        let (root, data) = native_data("project-workflow");
+        let context = projection_context(&root, &data);
+        let mut projector = NativeEventProjector::new();
+        projector
+            .project(
+                &data,
+                "session-owner-fixture",
+                &start_record(
+                    "call_fixture_1",
+                    json!({"async":false,"model":"fixture/deterministic-1:low","tasks":[{"agent":"scout","task":"a"},{"agent":"reviewer","task":"b"}]}),
+                ),
+                &context,
+                1_000,
+            )
+            .expect("start workflow");
+        let workflow = projector
+            .project(
+                &data,
+                "session-owner-fixture",
+                &end_record(
+                    "call_fixture_1",
+                    json!({
+                        "mode":"workflow", "runId":"call_fixture_1", "toolCallId":"call_fixture_1", "timeoutMs":20000,
+                        "results":[
+                            {"agent":"scout","exitCode":0,"status":"completed","model":"fixture/deterministic-1:low","thinking":"low"},
+                            {"agent":"reviewer","exitCode":0,"status":"completed","model":"fixture/family/model-b:high","thinking":"high"}
+                        ]
+                    }),
+                    false,
+                ),
+                &context,
+                2_000,
+            )
+            .expect("workflow end");
+        assert_eq!(workflow[0].kind, "binding_created");
+        let binding = workflow[0].binding.as_ref().expect("binding");
+        assert_eq!(binding.run_id, "call_fixture_1");
+        assert_eq!(binding.mode, NativeRunMode::Sync);
+        assert_eq!(binding.operation, NativeRunOperation::Parallel);
+        assert_eq!(binding.state, NativeRunState::Completed);
+        let evidence = workflow[0].evidence.as_ref().expect("evidence");
+        assert_eq!(evidence.identity.identity_kind.as_deref(), Some("workflow_receipt"));
+        assert!(evidence.identity.workflow_receipt_run_id_equals_tool_call_id);
+        assert_eq!(evidence.identity.workflow_run_id.as_deref(), Some("call_fixture_1"));
+        assert_eq!(evidence.children.len(), 2);
+        assert_eq!(evidence.children[0].agent.as_deref(), Some("scout"));
+        assert_eq!(evidence.children[1].agent.as_deref(), Some("reviewer"));
+        assert_eq!(evidence.children[1].effective_model.as_ref().map(|m| m.full_id()), Some("fixture/family/model-b".to_string()));
+        assert!(evidence.conflicts.is_empty(), "{:?}", evidence.conflicts);
+
+        // Async composite is refused by the PI-SUBAGENT-04 binding policy; the
+        // evidence still records the rejected attempt without a binding.
+        let composite_run = test_run_id(90);
+        let composite_dir = async_dir_for(&data, &composite_run);
+        std::fs::create_dir_all(&composite_dir).expect("composite dir");
+        projector
+            .project(
+                &data,
+                "session-owner-fixture",
+                &start_record(
+                    "call_composite",
+                    json!({"async":true,"timeoutMs":30000,"tasks":[{"agent":"scout","task":"a"},{"agent":"reviewer","task":"b"}]}),
+                ),
+                &context,
+                1_000,
+            )
+            .expect("start composite");
+        let rejected = projector
+            .project(
+                &data,
+                "session-owner-fixture",
+                &end_record(
+                    "call_composite",
+                    json!({
+                        "mode":"workflow", "runId":composite_run, "asyncId":composite_run,
+                        "asyncDir": composite_dir.to_string_lossy(), "toolCallId":"call_composite",
+                        "results":[], "timeoutMs":30000, "deadlineAt": 1_790_000_030_000u64
+                    }),
+                    false,
+                ),
+                &context,
+                2_000,
+            )
+            .expect("composite end");
+        assert_eq!(rejected[0].kind, "binding_rejected");
+        assert!(rejected[0].reason.as_deref().unwrap_or("").contains("async composite/workflow"), "{:?}", rejected[0].reason);
+        assert!(rejected[0].binding.is_none());
+        assert!(load_binding(&data, &composite_run).is_err());
+        let rejected_evidence = rejected[0].evidence.as_ref().expect("rejected evidence");
+        assert!(rejected_evidence.conflicts.iter().any(|item| item.contains("binding rejected")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn projector_accepts_legacy_1_8_foreground_shape_unchanged() {
+        let (root, data) = native_data("project-legacy");
+        let context = projection_context(&root, &data);
+        let mut projector = NativeEventProjector::new();
+        let start = projector
+            .project(
+                &data,
+                "session-owner-fixture",
+                &start_record("call_legacy_1", json!({"agent":"scout","task":"legacy task"})),
+                &context,
+                1_000,
+            )
+            .expect("legacy start");
+        assert_eq!(start[0].kind, "request_recorded");
+        let end = projector
+            .project(
+                &data,
+                "session-owner-fixture",
+                &json!({
+                    "type":"tool_execution_end", "toolCallId":"call_legacy_1", "toolName":"subagent", "isError":false,
+                    "result": {"content":[{"type":"text","text":"done"}],"details": {"results": [{"agent":"scout","exitCode":0,"messages":[{"role":"assistant","content":[{"type":"text","text":"legacy ok"}]}],"usage":{"turns":1}}]}}
+                }),
+                &context,
+                2_000,
+            )
+            .expect("legacy end");
+        assert_eq!(end[0].kind, "binding_created");
+        let binding = end[0].binding.as_ref().expect("legacy binding");
+        assert_eq!(binding.run_id, "call_legacy_1");
+        assert_eq!(binding.mode, NativeRunMode::Sync);
+        assert_eq!(binding.state, NativeRunState::Completed);
+        let evidence = end[0].evidence.as_ref().expect("legacy evidence");
+        assert_eq!(evidence.mode, crate::subagents::NormalizedMode::Sync);
+        assert!(evidence.conflicts.is_empty(), "{:?}", evidence.conflicts);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -236,8 +236,9 @@ impl SessionState {
             ) {
                 eprintln!("anvil: session: native lifecycle restart reconciliation failed closed: {error}");
             }
-            // Real chat turns still fail closed until PI-SUBAGENT-05 (adapter
-            // event/model normalization) and PI-SUBAGENT-06 (UI) pass.
+            // Real chat turns still fail closed until PI-SUBAGENT-06 (UI)
+            // passes; PI-SUBAGENT-05 adapter/model normalization is recorded in
+            // the policy but does not open native chat execution.
             let reason = anvil_session::native_subagents::execution_block_reason(&data_dir);
             anvil_session::default_registry_with_pi(std::sync::Arc::new(
                 anvil_session::adapters::pi::PiAdapter::unavailable(reason),
@@ -2108,7 +2109,8 @@ mod tests {
         assert!(!dir.join("pi-subagents").exists());
 
         // Selecting native persists the switch, and real session opening now
-        // fails closed with the PI-SUBAGENT-05/06 gate reason.
+        // fails closed with the PI-SUBAGENT-05/06 gate reason (05 normalization
+        // recorded, native execution blocked until PI-SUBAGENT-06 UI).
         anvil_session::native_subagents::write_mode(
             &dir,
             anvil_session::native_subagents::SubagentRuntimeMode::Native,
