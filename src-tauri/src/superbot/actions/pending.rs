@@ -16,10 +16,9 @@ use serde_json::Value;
 
 /// How long a prepared action (especially an approval card) stays valid.
 ///
-/// Recovery checkpoint decision: keep the existing 5 minute host value. The
-/// paused IPC draft (`docs/superpowers/specs/2026-12-25-superbot-ipc.md`) still
-/// says 10 minutes (600000 ms); the next SUPERBOT-CORE task must reconcile the
-/// draft to this one value before wiring approvals, not drift silently.
+/// The single host value is 5 minutes; the IPC contract
+/// (`docs/superpowers/specs/2026-12-25-superbot-ipc.md`) was reconciled to it
+/// in SUPERBOT-GATE and CORE's `APPROVAL_TTL_MS` points at this constant.
 pub(super) const ACTION_TTL_MS: i64 = 5 * 60 * 1000;
 
 /// One prepared action held by the host.

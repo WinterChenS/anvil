@@ -1618,6 +1618,13 @@ impl Drop for SpawnGuard<'_> {
     }
 }
 
+/// A view counts as open for the dedicated browser target only when the pane
+/// reported a real rect. Closing/hiding the pane parks the view at 0x0, and a
+/// parked (or unplaced) view must not be treated as a visible target.
+fn view_placed(placed: Option<(f64, f64, f64, f64)>) -> bool {
+    placed.is_some_and(|(_, _, w, h)| w > 1.0 && h > 1.0)
+}
+
 impl Browser {
     pub fn new() -> Self {
         Self {
@@ -1784,7 +1791,7 @@ impl Browser {
             .tabs
             .iter()
             .find(|tab| tab.id == target.tab_id)
-            .map(|tab| tab.webview.is_some())
+            .map(|tab| tab.webview.is_some() && view_placed(tab.placed))
             .unwrap_or(false)
     }
 

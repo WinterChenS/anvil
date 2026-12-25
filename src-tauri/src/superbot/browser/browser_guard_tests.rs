@@ -530,3 +530,25 @@ fn ordinary_dispatch_params_strip_host_guard_while_bound_keeps_it() {
     let bound = crate::bridge::normalize_dispatch_params(params, Some(&a));
     assert_eq!(bound["__guard"]["documentId"], "doc-a");
 }
+
+
+#[test]
+fn parked_or_unplaced_view_is_not_an_open_dedicated_target() {
+    assert!(!view_placed(None));
+    assert!(!view_placed(Some((0.0, 0.0, 0.0, 0.0))));
+    assert!(!view_placed(Some((0.0, 0.0, 1.0, 300.0))));
+    assert!(!view_placed(Some((0.0, 0.0, 300.0, 1.0))));
+    assert!(view_placed(Some((10.0, 20.0, 300.0, 200.0))));
+
+    // Without a real WebView a dedicated target is never open, even if a rect
+    // was reported; the predicate above is what closes the parked-pane gap.
+    let browser = Browser::new();
+    let target = create_target(
+        &browser,
+        "https://a.test/page",
+        "A 页面",
+        BrowserProfile::Isolated,
+        true,
+    );
+    assert!(!browser.target_is_open(&target));
+}

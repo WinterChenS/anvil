@@ -5,6 +5,7 @@
 //! 精确的专属 tabId，并在执行前后检查该标签仍是前台活动标签、面板可见。
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager};
@@ -18,6 +19,31 @@ use super::Limits;
 /// Upper bound a dedicated action waits for target readiness/position before
 /// returning an explainable refusal instead of acting on an unstable target.
 pub(super) const DEDICATED_GUARD_WAIT_MS: u64 = 250;
+
+/// Bounded handshake after asking the page to show the pane: the Tauri
+/// `browser-show` event is delivered to the trusted page, which mounts the
+/// pane and reports its rect through `browser_bounds`, and only then does the
+/// host spawn the child webview. 3 s is one grace window, never a per-step
+/// sleep or retry loop.
+pub(super) const PANEL_ATTACH_WAIT: Duration = Duration::from_secs(3);
+pub(super) const PANEL_ATTACH_POLL: Duration = Duration::from_millis(25);
+
+/// Wait for the pane to attach its child webview within one deadline. A
+/// bounded state wait: returns immediately when the view is already open.
+pub(super) fn wait_for_attached_view(
+    deadline: Instant,
+    mut is_open: impl FnMut() -> bool,
+) -> bool {
+    loop {
+        if is_open() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(PANEL_ATTACH_POLL);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TabState {
@@ -242,6 +268,13 @@ impl AppHost {
                 "profile": target.profile.as_str(),
             }),
         );
+        let deadline = Instant::now() + PANEL_ATTACH_WAIT;
+        if !wait_for_attached_view(deadline, || browser.target_is_open(&target)) {
+            let _ = browser.close_tab(app, &target.tab_id);
+            return Err(
+                "浏览器面板未在限定时间内打开专属标签，已取消本次浏览器任务".to_string(),
+            );
+        }
         Ok(Self {
             app: app.clone(),
             browser,
@@ -465,5 +498,29 @@ mod tests {
         assert!(should_close_tab("t2", "t2", false));
         assert!(!should_close_tab("t2", "t2", true));
         assert!(!should_close_tab("t2", "t1", false));
+    }
+
+    #[test]
+    fn panel_attach_wait_is_bounded_and_returns_early_when_open() {
+        assert!(wait_for_attached_view(
+            Instant::now() + PANEL_ATTACH_WAIT,
+            || true
+        ));
+        let mut polls = 0;
+        assert!(wait_for_attached_view(
+            Instant::now() + PANEL_ATTACH_WAIT,
+            || {
+                polls += 1;
+                polls >= 3
+            }
+        ));
+        assert_eq!(polls, 3);
+        let started = Instant::now();
+        assert!(!wait_for_attached_view(
+            Instant::now() + Duration::from_millis(30),
+            || false
+        ));
+        assert!(started.elapsed() >= Duration::from_millis(25));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

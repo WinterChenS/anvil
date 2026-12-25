@@ -1,10 +1,9 @@
-//! Minimal SUPERBOT-CORE boundary tests for the recovery checkpoint.
+//! Minimal SUPERBOT-CORE boundary tests.
 //!
-//! The coordinator itself (state machine, host IPC, scheduler) is deferred; see
-//! `mod.rs`. These tests only pin the safe defaults and honest capability
-//! surface that must hold before the coordinator is wired: disabled by default,
-//! no storage or host command side effects, no capability/ACL widening, and
-//! unfinished browser work fail-closed.
+//! These pin the safe defaults and honest capability surface that must keep
+//! holding alongside the coordinator in `mod.rs`: disabled by default, no
+//! storage or host command side effects, no capability/ACL widening, and
+//! browser work fail-closed when host preconditions are missing.
 
 use std::path::{Path, PathBuf};
 

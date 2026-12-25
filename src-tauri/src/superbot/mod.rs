@@ -17,6 +17,8 @@ mod store;
 #[cfg(test)]
 mod boundary_tests;
 #[cfg(test)]
+mod gate_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::{HashMap, VecDeque};
@@ -33,9 +35,9 @@ use pi::Operation;
 use store::{Config, Followed, Message, Pending, Persisted, Task};
 
 /// Single approval lifetime, kept equal to the action layer's host TTL
-/// (`actions/pending.rs::ACTION_TTL_MS`): five minutes. The IPC draft still
-/// mentions ten minutes; the coordinator follows the implemented host value,
-/// and the draft must be reconciled to it rather than silently drifting.
+/// (`actions/pending.rs::ACTION_TTL_MS`): five minutes. The IPC contract was
+/// reconciled to this one value in SUPERBOT-GATE; when the host-issued prepared
+/// payload carries `expiresAt`, the coordinator uses that value first.
 pub(crate) const APPROVAL_TTL_MS: i64 = actions::ACTION_TTL_MS;
 
 const MAX_QUEUED_USER: usize = 32;
@@ -477,8 +479,9 @@ impl Superbot {
         }
         {
             let mut inner = self.lock();
-            cancel_all_work(&mut inner);
-            self.persist(&inner);
+            if cancel_all_work(&mut inner) {
+                self.persist(&inner);
+            }
         }
         self.wake_worker.notify_all();
         let worker = self
@@ -505,8 +508,9 @@ impl Superbot {
         }
         {
             let mut inner = self.lock();
-            cancel_browser_tasks(&mut inner);
-            self.persist(&inner);
+            if cancel_browser_tasks(&mut inner) {
+                self.persist(&inner);
+            }
         }
         let browsers: Vec<JoinHandle<()>> = {
             let mut handles = self
@@ -1034,6 +1038,16 @@ impl Superbot {
         }
     }
 
+    /// Lifetime of one approval card: prefer the host-issued `expiresAt` from
+    /// `actions::prepare` (actual preparation wall clock) and fall back to the
+    /// input timestamp for backends that do not report one.
+    fn approval_expiry(prepared: &Value, at: i64) -> i64 {
+        prepared
+            .get("expiresAt")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| at.saturating_add(APPROVAL_TTL_MS))
+    }
+
     fn apply_action(&self, name: &str, args: &Value, at: i64) {
         let prepared = match self.backend.prepare(name, args) {
             Ok(prepared) => prepared,
@@ -1075,7 +1089,7 @@ impl Superbot {
                     task_id: task_id.clone(),
                     title: format!("确认动作：{name}"),
                     preview,
-                    expires_at: at.saturating_add(APPROVAL_TTL_MS),
+                    expires_at: Self::approval_expiry(&prepared, at),
                     prepared,
                 });
                 inner.bound();
