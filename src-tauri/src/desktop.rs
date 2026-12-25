@@ -44,19 +44,27 @@ fn close_action(recording: Option<(String, String)>, close_to_background: bool) 
 }
 
 /// One delayed retry for a hide that did not confirm, on a worker so the event
-/// loop never waits on the window call.
+/// loop never waits on the window call. The worker only sleeps: Win32
+/// visibility calls are thread-affine, so the actual hide is marshalled back
+/// onto the main thread.
 fn retry_hide_in_background(handle: &tauri::AppHandle) {
     let worker = handle.clone();
+    let log = handle.state::<HostState>().config.log.clone();
     let spawned = std::thread::Builder::new()
         .name("anvil-hide-retry".to_string())
         .spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(120));
-            if !crate::tray::hide_main_window(&worker) {
-                worker
-                    .state::<HostState>()
-                    .config
-                    .log
-                    .error("window-options: close -> hide to background retry failed");
+            let dispatch = worker.clone();
+            let main_handle = worker.clone();
+            let main_log = log.clone();
+            if let Err(error) = dispatch.run_on_main_thread(move || {
+                if !crate::tray::hide_main_window(&main_handle) {
+                    main_log.error("window-options: close -> hide to background retry failed");
+                }
+            }) {
+                log.error(&format!(
+                    "window-options: hide retry could not reach the main thread: {error}"
+                ));
             }
         });
     if let Err(error) = spawned {

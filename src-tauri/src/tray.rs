@@ -42,6 +42,11 @@ fn log_error(app: &AppHandle, message: impl Into<String>) {
 }
 
 /// Show, unminimize and focus the main window.
+///
+/// Win32 window and focus calls (`ShowWindow`, `SetForegroundWindow`,
+/// `AttachThreadInput`, `SetFocus`) are thread-affine: call this on the main
+/// thread. Background retries marshal onto the main thread with
+/// `AppHandle::run_on_main_thread` before calling here.
 pub fn show_main_window(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     {
@@ -94,6 +99,9 @@ pub fn show_main_window(app: &AppHandle) {
 /// Hide the main window without destroying it or stopping background work.
 ///
 /// Returns `true` when the platform confirms the window is no longer visible.
+/// Like [`show_main_window`], Win32 visibility calls are thread-affine, so
+/// callers must be on the main thread; delayed retries marshal with
+/// `AppHandle::run_on_main_thread` first.
 pub fn hide_main_window(app: &AppHandle) -> bool {
     let Some(window) = app.get_webview_window("main") else {
         log_error(app, "tray: the main window is unavailable to hide");
@@ -227,27 +235,70 @@ mod native {
 
     /// Emit a page event only after the restored window has had a moment to
     /// become visible; WebView2 drops events delivered while it is minimised or
-    /// hidden. Runs on a worker so the menu callback never blocks the loop.
+    /// hidden. Runs on a worker so the menu callback never blocks the loop, but
+    /// every window call (visibility check and re-show) is marshalled onto the
+    /// main thread because Win32 window state is thread-affine. The event
+    /// itself is queued on the main thread after any re-show delay, and the
+    /// main thread is never slept.
     fn emit_after_show(app: &AppHandle, event: &'static str, what: &'static str) {
         let worker = app.clone();
         let spawned = std::thread::Builder::new()
             .name("tray-menu-event".to_string())
             .spawn(move || {
                 std::thread::sleep(Duration::from_millis(120));
-                if worker
-                    .get_webview_window("main")
-                    .and_then(|window| window.is_visible().ok())
-                    == Some(false)
-                {
-                    log_info(
+                let (shown_tx, shown_rx) = std::sync::mpsc::channel();
+                let dispatch = worker.clone();
+                let handle = worker.clone();
+                if let Err(error) = dispatch.run_on_main_thread(move || {
+                    let app = handle;
+                    let mut reshown = false;
+                    if app
+                        .get_webview_window("main")
+                        .and_then(|window| window.is_visible().ok())
+                        == Some(false)
+                    {
+                        log_info(
+                            &app,
+                            format!("tray: main window not visible before {what}; re-showing"),
+                        );
+                        show_main_window(&app);
+                        reshown = true;
+                    }
+                    let _ = shown_tx.send(reshown);
+                }) {
+                    log_error(
                         &worker,
-                        format!("tray: main window not visible before {what}; re-showing"),
+                        format!(
+                            "tray: {what} visibility check could not reach the main thread: {error}"
+                        ),
                     );
-                    show_main_window(&worker);
+                    return;
+                }
+                let reshown = shown_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap_or_else(|_| {
+                        log_error(
+                            &worker,
+                            format!("tray: {what} visibility check did not answer in time"),
+                        );
+                        false
+                    });
+                if reshown {
                     std::thread::sleep(Duration::from_millis(120));
                 }
-                if let Err(error) = worker.emit(event, ()) {
-                    log_error(&worker, format!("tray: {what} event failed: {error}"));
+                let dispatch = worker.clone();
+                let handle = worker.clone();
+                if let Err(error) = dispatch.run_on_main_thread(move || {
+                    if let Err(error) = handle.emit(event, ()) {
+                        log_error(&handle, format!("tray: {what} event failed: {error}"));
+                    }
+                }) {
+                    log_error(
+                        &worker,
+                        format!(
+                            "tray: {what} event could not reach the main thread: {error}"
+                        ),
+                    );
                 }
             });
         if let Err(error) = spawned {
@@ -468,36 +519,50 @@ mod native {
             let token = SHOW_GENERATION
                 .fetch_add(1, Ordering::SeqCst)
                 .wrapping_add(1);
-            let app = app.clone();
+            let worker = app.clone();
             let spawned = std::thread::Builder::new()
                 .name("tray-show-retry".to_string())
                 .spawn(move || {
                     std::thread::sleep(Duration::from_millis(120));
-                    if SHOW_GENERATION.load(Ordering::SeqCst) != token {
-                        return;
-                    }
-                    let hwnd = match main_hwnd(&app) {
-                        Ok(hwnd) => hwnd,
-                        Err(error) => {
-                            log_error(&app, format!("tray: retry skipped: {error}"));
+                    // The worker only sleeps. `main_hwnd`, tao window calls and
+                    // every Win32 focus/visibility call must run on the main
+                    // thread, so dispatch one closure that re-checks the
+                    // generation token and state before touching the window.
+                    let dispatch = worker.clone();
+                    let handle = worker.clone();
+                    if let Err(error) = dispatch.run_on_main_thread(move || {
+                        let app = handle;
+                        if SHOW_GENERATION.load(Ordering::SeqCst) != token {
                             return;
                         }
-                    };
-                    if !needs_activation(hwnd) {
-                        return;
-                    }
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.unminimize();
-                        let _ = window.show();
-                    }
-                    activate_hwnd(hwnd);
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.set_focus();
-                    }
-                    if needs_activation(hwnd) {
+                        let hwnd = match main_hwnd(&app) {
+                            Ok(hwnd) => hwnd,
+                            Err(error) => {
+                                log_error(&app, format!("tray: retry skipped: {error}"));
+                                return;
+                            }
+                        };
+                        if !needs_activation(hwnd) {
+                            return;
+                        }
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.unminimize();
+                            let _ = window.show();
+                        }
+                        activate_hwnd(hwnd);
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.set_focus();
+                        }
+                        if needs_activation(hwnd) {
+                            log_error(
+                                &app,
+                                "tray: main window is still not visible/foreground after retry",
+                            );
+                        }
+                    }) {
                         log_error(
-                            &app,
-                            "tray: main window is still not visible/foreground after retry",
+                            &worker,
+                            format!("tray: show retry could not reach the main thread: {error}"),
                         );
                     }
                 });
