@@ -16,7 +16,7 @@
 //! is the source of truth anyway, and a poll that arrives late still shows every
 //! token, whereas a dropped event would silently lose text.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -1564,12 +1564,43 @@ pub async fn session_audit(
     let today = anvil_session::clock::today();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<SessionState>();
+        let agent_names = catalog_agent_names(state.catalog_database());
         state.with_reader(|store| {
-            audit::report(store.raw(), period, &today).map_err(|error| error.to_wire().to_string())
+            audit::report_with_agents(store.raw(), period, &today, &agent_names)
+                .map_err(|error| error.to_wire().to_string())
         })
     })
     .await
     .map_err(|error| format!("session: the audit task ended unexpectedly: {error}"))?
+}
+
+/// Agent id/slug to display-name map read from the catalog. Observability must
+/// stay usable when the catalog is missing or unreadable, so failures fall back
+/// to an empty map and the ledger's raw ids.
+fn catalog_agent_names(catalog_database: &Path) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    let Ok(store) = anvil_catalog::Store::open(catalog_database) else {
+        return names;
+    };
+    let Ok(agents) = store.agents() else {
+        return names;
+    };
+    for agent in agents {
+        let label = if !agent.name.trim().is_empty() {
+            agent.name.clone()
+        } else if !agent.slug.is_empty() {
+            agent.slug.clone()
+        } else {
+            agent.id.clone()
+        };
+        if !agent.slug.is_empty() {
+            names.insert(agent.slug, label.clone());
+        }
+        if !agent.id.is_empty() {
+            names.insert(agent.id, label);
+        }
+    }
+    names
 }
 
 /// Write the execution log to a CSV beside the ledger and report where it went.
@@ -1584,8 +1615,10 @@ pub async fn session_audit_export(
     let today = anvil_session::clock::today();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<SessionState>();
+        let agent_names = catalog_agent_names(state.catalog_database());
         let view = state.with_reader(|store| {
-            audit::report(store.raw(), period, &today).map_err(|error| error.to_wire().to_string())
+            audit::report_with_agents(store.raw(), period, &today, &agent_names)
+                .map_err(|error| error.to_wire().to_string())
         })?;
         let csv = audit::executions_csv(&view.executions, mask.unwrap_or(true));
         let root = state.export_dir();
@@ -1905,4 +1938,65 @@ mod tests {
         assert!(empty.skill_roots().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// Observability resolves session agent slugs/ids through the catalog, and
+    /// falls back to the ledger's raw values when the catalog is missing.
+    #[test]
+    fn audit_agent_names_come_from_the_catalog() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-audit-agent-names-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let catalog = dir.join("catalog.sqlite");
+        let mut store = anvil_catalog::Store::open(&catalog).expect("catalog");
+        let model = anvil_catalog::model::ModelRecord {
+            runtime_id: "pi".into(),
+            model_id: "model-1".into(),
+            display_name: "model-1".into(),
+            origin: "discovered".into(),
+            protocol: Some("openai".into()),
+            endpoint: None,
+            verified: false,
+            verified_at: None,
+            is_default: false,
+            enabled: true,
+            updated_at: "2026-11-15T00:00:00Z".into(),
+            has_credential: false,
+            context_window: None,
+            max_tokens: None,
+            thinking_levels: Vec::new(),
+        };
+        store
+            .replace_models("pi", &[model], "2026-11-15T00:00:00Z")
+            .expect("models");
+        for (id, name, slug) in [
+            ("default", "阿梅", "default"),
+            ("agent-1795691784867-0", "生活小助手", "liveagent"),
+        ] {
+            let mut draft = anvil_catalog::model::AgentDraft::default();
+            draft.id = Some(id.into());
+            draft.name = name.into();
+            draft.slug = slug.into();
+            draft.runtime_id = "pi".into();
+            draft.model_id = "model-1".into();
+            draft.permission = "medium".into();
+            draft.enabled = true;
+            store
+                .save_agent(&draft, "2026-11-15T00:00:00Z")
+                .expect("agent");
+        }
+        let names = catalog_agent_names(&catalog);
+        assert_eq!(names.get("default").map(String::as_str), Some("阿梅"));
+        assert_eq!(names.get("liveagent").map(String::as_str), Some("生活小助手"));
+        assert_eq!(
+            names.get("agent-1795691784867-0").map(String::as_str),
+            Some("生活小助手")
+        );
+        // Missing catalog must not break observability.
+        assert!(catalog_agent_names(&dir.join("missing.sqlite")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

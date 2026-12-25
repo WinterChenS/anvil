@@ -1007,3 +1007,90 @@ fn the_session_switch_stops_new_conclusions_without_deleting_old_ones() {
     assert_eq!(rows.len(), 1);
     assert!(rows[0].text.contains("第一轮"), "recorded text is not rewritten");
 }
+
+#[test]
+fn audit_by_agent_resolves_agent_slugs_and_ids_to_display_names() {
+    let mut store = Store::open_in_memory().expect("memory ledger");
+    let at = "2026-11-20T10:00:00Z";
+    for (id, agent_id) in [
+        ("s-slug", "liveagent"),
+        ("s-id", "agent-1795691784867-0"),
+        ("s-empty", ""),
+        ("s-unknown", "legacy-agent"),
+    ] {
+        store
+            .create_session(&anvil_session::store::NewSession {
+                id,
+                runtime_id: "pi",
+                title: id,
+                model: "claude-sonnet-4",
+                project_path: "D:/work",
+                agent_id,
+                at,
+                ..Default::default()
+            })
+            .expect("session");
+        store
+            .start_run(&anvil_session::Run {
+                id: format!("run-{id}"),
+                session_id: id.to_string(),
+                status: RunStatus::Running,
+                started_at: at.to_string(),
+                ended_at: None,
+                error: None,
+                prompt: "hello".to_string(),
+            })
+            .expect("run");
+        audit_event(
+            &mut store,
+            id,
+            &format!("run-{id}"),
+            EventKind::Usage,
+            serde_json::json!({ "usage": { "input": 10, "output": 5 } }),
+        );
+    }
+
+    let mut names = std::collections::HashMap::new();
+    names.insert("liveagent".to_string(), "生活小助手".to_string());
+    names.insert("agent-1795691784867-0".to_string(), "生活小助手".to_string());
+
+    let view = anvil_session::audit::report_with_agents(
+        store.raw(),
+        anvil_session::audit::Period::Days7,
+        "2026-11-21",
+        &names,
+    )
+    .expect("audit");
+    let labels: Vec<&str> = view
+        .usage
+        .by_agent
+        .iter()
+        .map(|row| row.label.as_str())
+        .collect();
+    assert!(labels.contains(&"生活小助手"));
+    assert!(labels.contains(&""), "empty agent stays empty: {labels:?}");
+    assert!(
+        labels.contains(&"legacy-agent"),
+        "unknown falls back to raw id: {labels:?}"
+    );
+    assert!(!labels.contains(&"liveagent"), "slug was resolved: {labels:?}");
+    assert!(
+        !labels.contains(&"agent-1795691784867-0"),
+        "id was resolved: {labels:?}"
+    );
+    assert_eq!(view.usage.by_agent[0].label, "生活小助手");
+    assert_eq!(view.usage.by_agent[0].tokens, 30);
+
+    let trace_agent = |session_id: &str| {
+        view.traces
+            .iter()
+            .find(|row| row.session_id == session_id)
+            .unwrap()
+            .agent
+            .clone()
+    };
+    assert_eq!(trace_agent("s-slug"), "生活小助手");
+    assert_eq!(trace_agent("s-id"), "生活小助手");
+    assert_eq!(trace_agent("s-empty"), "");
+    assert_eq!(trace_agent("s-unknown"), "legacy-agent");
+}

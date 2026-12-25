@@ -353,6 +353,20 @@ fn trace_aggregate_sql(run_count: usize) -> String {
 
 /// Build the whole observability view from the ledger.
 pub fn report(connection: &Connection, period: Period, today: &str) -> Result<AuditReport> {
+    report_with_agents(connection, period, today, &HashMap::new())
+}
+
+/// Build the observability view, resolving session agent ids/slugs to display
+/// names through `agent_names`. Keys are matched against the stored
+/// `sessions.agent_id`; entries can map either an agent id or its slug to the
+/// display name. Unknown or empty values are left as stored so the UI can still
+/// show "unbound" for the empty case.
+pub fn report_with_agents(
+    connection: &Connection,
+    period: Period,
+    today: &str,
+    agent_names: &HashMap<String, String>,
+) -> Result<AuditReport> {
     let since = period.since(today);
 
     // Session labels used to attribute an event to a model or a saved agent.
@@ -370,7 +384,7 @@ pub fn report(connection: &Connection, period: Period, today: &str) -> Result<Au
         })?;
         for row in rows {
             let (id, title, model, agent) = row?;
-            labels.insert(id, (title, model, agent));
+            labels.insert(id, (title, model, resolve_agent(&agent, agent_names)));
         }
     }
 
@@ -639,6 +653,13 @@ pub fn report(connection: &Connection, period: Period, today: &str) -> Result<Au
         traces,
         executions,
     })
+}
+
+fn resolve_agent(raw: &str, names: &HashMap<String, String>) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    names.get(raw).cloned().unwrap_or_else(|| raw.to_string())
 }
 
 impl UsageShare {
