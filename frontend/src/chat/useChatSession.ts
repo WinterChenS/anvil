@@ -63,6 +63,11 @@ import {
   type SessionRun,
   type SessionSummary,
   type ThinkingLevel,
+  type AssistantObservationView,
+  type ChildModelEvidenceView,
+  type ModelEvidenceView,
+  type ModelValueView,
+  type ReportedModelView,
   type UiAnswer,
   type UiRequest,
 } from './client'
@@ -152,6 +157,19 @@ export interface LiveSubAgent {
   result: string
   error: string
   usage: Record<string, unknown> | null
+  /** Normalized explicit mode (`sync` | `async` | `unspecified`); never inferred. */
+  mode?: string
+  modeSource?: string
+  operation?: string
+  nativeRunId?: string
+  toolCallId?: string
+  requestedModel?: ModelValueView
+  requestedThinking?: ModelValueView
+  modelEvidence?: ModelEvidenceView
+  source?: string
+  terminalReason?: string
+  timedOut?: boolean
+  asyncReceipt?: boolean
 }
 
 export interface ChatSessionView {
@@ -365,6 +383,15 @@ function emptySubAgent(id: string): LiveSubAgent {
     result: '',
     error: '',
     usage: null,
+    mode: '',
+    modeSource: '',
+    operation: '',
+    nativeRunId: '',
+    toolCallId: '',
+    source: '',
+    terminalReason: '',
+    timedOut: false,
+    asyncReceipt: false,
   }
 }
 
@@ -461,7 +488,251 @@ function toSubAgentSteps(raw: unknown): SubAgentStep[] {
  * each answer. Handling both here keeps the renderer unaware of which runtime
  * produced the delegation.
  */
+function clipped(value: string, limit = 240): string {
+  return value.length > limit ? `${value.slice(0, limit)}…` : value
+}
+
+function asModelValue(value: unknown): ModelValueView | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const item = value as Record<string, unknown>
+  const source = asText(item.source)
+  if (source === '') return undefined
+  const model: ModelValueView = { source: clipped(source, 80) }
+  const raw = asText(item.raw)
+  if (raw !== '') model.raw = clipped(raw, 200)
+  const concrete = asText(item.value)
+  if (concrete !== '') model.value = clipped(concrete, 200)
+  return model
+}
+
+function asReportedModel(value: unknown): ReportedModelView | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const item = value as Record<string, unknown>
+  const provider = asText(item.provider)
+  const model = asText(item.model)
+  const source = asText(item.source)
+  if (source === '' || (provider === '' && model === '')) return undefined
+  return {
+    provider: clipped(provider, 120),
+    model: clipped(model, 200),
+    source: clipped(source, 80),
+    ...(typeof item.observedAtMs === 'number' ? { observedAtMs: item.observedAtMs } : {}),
+  }
+}
+
+function asAssistantObservation(value: unknown): AssistantObservationView | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const item = value as Record<string, unknown>
+  const provider = asText(item.provider)
+  const model = asText(item.model)
+  const source = asText(item.source)
+  if (source === '' || (provider === '' && model === '')) return undefined
+  const row: AssistantObservationView = {
+    provider: clipped(provider, 120),
+    model: clipped(model, 200),
+    source: clipped(source, 80),
+    assistantTurn: typeof item.assistantTurn === 'number' ? item.assistantTurn : 0,
+  }
+  const thinking = asText(item.thinking)
+  if (thinking !== '') row.thinking = clipped(thinking, 80)
+  if (typeof item.observedAtMs === 'number') row.observedAtMs = item.observedAtMs
+  if (item.firstObserved === true) row.firstObserved = true
+  return row
+}
+
+function observationKey(row: AssistantObservationView): string {
+  return [
+    row.provider,
+    row.model,
+    row.thinking ?? '',
+    row.assistantTurn,
+    row.source,
+    row.firstObserved ? 'first' : '',
+  ].join('|')
+}
+
+function mergeUniqueStrings(base: string[] | undefined, next: string[] | undefined): string[] | undefined {
+  const merged: string[] = []
+  for (const entry of [...(base ?? []), ...(next ?? [])]) {
+    const clippedEntry = clipped(entry, 240)
+    if (!merged.includes(clippedEntry)) merged.push(clippedEntry)
+  }
+  return merged.length > 0 ? merged : undefined
+}
+
+function mergeChildEvidence(
+  base: ChildModelEvidenceView,
+  next: ChildModelEvidenceView,
+): ChildModelEvidenceView {
+  return {
+    ...base,
+    ...Object.fromEntries(
+      Object.entries(next).filter(([, value]) => value !== undefined && value !== null),
+    ),
+    requestedModel: next.requestedModel?.source ? next.requestedModel : base.requestedModel,
+    requestedThinking: next.requestedThinking?.source ? next.requestedThinking : base.requestedThinking,
+    observedAssistant: mergeObservations(base.observedAssistant, next.observedAssistant),
+    conflicts: mergeUniqueStrings(base.conflicts, next.conflicts),
+  }
+}
+
+function mergeObservations(
+  base: AssistantObservationView[] | undefined,
+  next: AssistantObservationView[] | undefined,
+): AssistantObservationView[] | undefined {
+  const rows: AssistantObservationView[] = []
+  const keys = new Set<string>()
+  for (const row of [...(base ?? []), ...(next ?? [])]) {
+    const key = observationKey(row)
+    if (keys.has(key)) continue
+    keys.add(key)
+    rows.push(row)
+  }
+  return rows.length > 0 ? rows.slice(0, 20) : undefined
+}
+
+export function mergeModelEvidence(
+  base: ModelEvidenceView | undefined,
+  next: ModelEvidenceView | undefined,
+): ModelEvidenceView | undefined {
+  if (!base) return next
+  if (!next) return base
+  const children: ChildModelEvidenceView[] = [...(base.children ?? [])]
+  for (const child of next.children ?? []) {
+    const position = children.findIndex((row) => row.index === child.index)
+    if (position >= 0) children[position] = mergeChildEvidence(children[position], child)
+    else children.push(child)
+  }
+  children.sort((left, right) => left.index - right.index)
+  return {
+    ...base,
+    ...Object.fromEntries(
+      Object.entries(next).filter(([, value]) => value !== undefined && value !== null),
+    ),
+    requestedModel: next.requestedModel?.source ? next.requestedModel : base.requestedModel,
+    requestedThinking: next.requestedThinking?.source ? next.requestedThinking : base.requestedThinking,
+    observedAssistant: mergeObservations(base.observedAssistant, next.observedAssistant),
+    children: children.length > 0 ? children : undefined,
+    conflicts: mergeUniqueStrings(base.conflicts, next.conflicts),
+    lateObservations: mergeUniqueStrings(base.lateObservations, next.lateObservations),
+  }
+}
+
+export function modelEvidenceOf(value: unknown): ModelEvidenceView | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const item = value as Record<string, unknown>
+  const evidence: ModelEvidenceView = {}
+  const requested = asModelValue(item.requestedModel)
+  if (requested) evidence.requestedModel = requested
+  const requestedThinking = asModelValue(item.requestedThinking)
+  if (requestedThinking) evidence.requestedThinking = requestedThinking
+  const effective = asReportedModel(item.effectiveModel)
+  if (effective) evidence.effectiveModel = effective
+  const effectiveThinking = asModelValue(item.effectiveThinking)
+  if (effectiveThinking) evidence.effectiveThinking = effectiveThinking
+  const resolved = asReportedModel(item.resolvedModel)
+  if (resolved) evidence.resolvedModel = resolved
+  const launch = asText(item.launchModel)
+  if (launch !== '') evidence.launchModel = clipped(launch, 200)
+  const launchThinking = asText(item.launchThinking)
+  if (launchThinking !== '') evidence.launchThinking = clipped(launchThinking, 80)
+  if (Array.isArray(item.observedAssistant)) {
+    evidence.observedAssistant = item.observedAssistant
+      .map(asAssistantObservation)
+      .filter((row): row is AssistantObservationView => Boolean(row))
+      .slice(0, 20)
+  }
+  const status = asText(item.modelStatus) || asText(item.status)
+  if (status !== '') evidence.status = status
+  if (typeof item.modelStatus === 'string' && item.modelStatus !== '') evidence.modelStatus = item.modelStatus
+  if (Array.isArray(item.conflicts)) {
+    evidence.conflicts = (item.conflicts as unknown[])
+      .filter((entry): entry is string => typeof entry === 'string')
+      .slice(0, 20)
+      .map((entry) => clipped(entry, 240))
+  }
+  if (Array.isArray(item.lateObservations)) {
+    evidence.lateObservations = (item.lateObservations as unknown[])
+      .filter((entry): entry is string => typeof entry === 'string')
+      .slice(0, 20)
+      .map((entry) => clipped(entry, 240))
+  }
+  if (item.late === true) evidence.late = true
+  if (Array.isArray(item.children)) {
+    const children: ChildModelEvidenceView[] = []
+    for (const entry of item.children as unknown[]) {
+      if (!entry || typeof entry !== 'object') continue
+      const child = entry as Record<string, unknown>
+      const index = typeof child.index === 'number' ? child.index : children.length
+      const requestedModel = asModelValue(child.requestedModel)
+      const requestedThinking = asModelValue(child.requestedThinking)
+      if (!requestedModel || !requestedThinking) continue
+      const row: ChildModelEvidenceView = {
+        index,
+        requestedModel,
+        requestedThinking,
+      }
+      const agent = asText(child.agent)
+      if (agent !== '') row.agent = clipped(agent, 120)
+      const childEffective = asReportedModel(child.effectiveModel)
+      if (childEffective) row.effectiveModel = childEffective
+      const childEffectiveThinking = asModelValue(child.effectiveThinking)
+      if (childEffectiveThinking) row.effectiveThinking = childEffectiveThinking
+      const childResolved = asReportedModel(child.resolvedModel)
+      if (childResolved) row.resolvedModel = childResolved
+      const childLaunch = asText(child.launchModel)
+      if (childLaunch !== '') row.launchModel = clipped(childLaunch, 200)
+      const childLaunchThinking = asText(child.launchThinking)
+      if (childLaunchThinking !== '') row.launchThinking = clipped(childLaunchThinking, 80)
+      if (Array.isArray(child.observedAssistant)) {
+        row.observedAssistant = child.observedAssistant
+          .map(asAssistantObservation)
+          .filter((entry): entry is AssistantObservationView => Boolean(entry))
+          .slice(0, 20)
+      }
+      if (Array.isArray(child.conflicts)) {
+        row.conflicts = child.conflicts
+          .filter((entry): entry is string => typeof entry === 'string')
+          .slice(0, 20)
+          .map((entry) => clipped(entry, 240))
+      }
+      if (child.late === true) row.late = true
+      const requestedVsReported = asText(child.requestedVsReported)
+      if (requestedVsReported !== '') row.requestedVsReported = requestedVsReported
+      const thinkingVsRequested = asText(child.thinkingVsRequested)
+      if (thinkingVsRequested !== '') row.thinkingVsRequested = thinkingVsRequested
+      const childStatus = asText(child.status)
+      if (childStatus !== '') row.status = childStatus
+      children.push(row)
+    }
+    if (children.length > 0) evidence.children = children
+  }
+  return Object.keys(evidence).length > 0 ? evidence : undefined
+}
+
 function applySubAgentEvent(agent: LiveSubAgent, payload: Record<string, unknown>) {
+  for (const [field, slot] of [
+    ['mode', 'mode'],
+    ['modeSource', 'modeSource'],
+    ['operation', 'operation'],
+    ['source', 'source'],
+    ['terminalReason', 'terminalReason'],
+    ['toolCallId', 'toolCallId'],
+  ] as const) {
+    const value = asText(payload[field])
+    if (value !== '') agent[slot] = clipped(value, 160)
+  }
+  const nativeRun = asText(payload.runId)
+  if (nativeRun !== '') agent.nativeRunId = clipped(nativeRun, 128)
+  if (payload.notification === true) agent.source = agent.source || 'subagent_notify'
+  if (payload.timedOut === true) agent.timedOut = true
+  if (payload.asyncReceipt === true) agent.asyncReceipt = true
+  const requestedModel = asModelValue(payload.requestedModel)
+  if (requestedModel) agent.requestedModel = requestedModel
+  const requestedThinking = asModelValue(payload.requestedThinking)
+  if (requestedThinking) agent.requestedThinking = requestedThinking
+  const evidence = modelEvidenceOf(payload.modelEvidence)
+  if (evidence) agent.modelEvidence = mergeModelEvidence(agent.modelEvidence, evidence)
   const name = asText(payload.name)
   if (name !== '') agent.name = name
   const model = asText(payload.model)

@@ -40,8 +40,8 @@ use crate::native_subagents::{
     self, absolute, ensure_private_dir, load_config, path_is_isolated, preflight_native_policy,
     prepare_native_state, read_mode, sha256_hex, validate_native_role, validate_process_ownership,
     validate_run_id, write_new_or_same, write_private_file, ApprovalAction, ApprovalContext,
-    ApprovalRequest, ApprovalSource, NativePolicyState, ProcessIdentity, ProcessSnapshot,
-    SubagentRuntimeMode,
+    ApprovalLedger, ApprovalRequest, ApprovalSource, NativePolicyState, ProcessIdentity,
+    ProcessSnapshot, SubagentRuntimeMode,
 };
 use crate::worker::{WakeReport, WorkerStatus};
 
@@ -3238,7 +3238,8 @@ fn send_signal(_pid: u32, _signal: &str) -> Result<(), String> {
         .to_string())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TerminationOutcome {
     pub verified_before_signal: bool,
     pub already_gone: bool,
@@ -3513,9 +3514,34 @@ pub fn enforce_deadlines(
     now_ms: u64,
     grace: Duration,
 ) -> Result<Vec<DeadlineOutcome>, String> {
+    enforce_deadlines_filtered(data_dir, None, now_ms, grace)
+}
+
+/// Enforce host deadlines for one owner session only. The automatic observer
+/// tick calls this per session so a sync deadline outcome always reaches the
+/// session whose turn must be cancelled.
+pub fn enforce_deadlines_for_session(
+    data_dir: &Path,
+    owner_session: &str,
+    now_ms: u64,
+    grace: Duration,
+) -> Result<Vec<DeadlineOutcome>, String> {
+    validate_owner_session(owner_session)?;
+    enforce_deadlines_filtered(data_dir, Some(owner_session), now_ms, grace)
+}
+
+fn enforce_deadlines_filtered(
+    data_dir: &Path,
+    only_owner: Option<&str>,
+    now_ms: u64,
+    grace: Duration,
+) -> Result<Vec<DeadlineOutcome>, String> {
     let bindings = list_bindings(data_dir)?;
     let mut outcomes = Vec::new();
     for binding in bindings {
+        if only_owner.is_some_and(|owner| binding.owner_session != owner) {
+            continue;
+        }
         if binding.state.is_terminal() || now_ms < binding.host_deadline_at_ms {
             continue;
         }
@@ -3710,6 +3736,9 @@ pub enum ControlAction {
     Stop,
     Interrupt,
     Resume,
+    /// Live steer is recognized so the host can refuse it explicitly instead
+    /// of pretending the control exists. Upstream control is PI-SUBAGENT-07.
+    Steer,
 }
 
 impl ControlAction {
@@ -3719,6 +3748,7 @@ impl ControlAction {
             Self::Stop => "stop",
             Self::Interrupt => "interrupt",
             Self::Resume => "resume",
+            Self::Steer => "steer",
         }
     }
 
@@ -3726,6 +3756,7 @@ impl ControlAction {
         match self {
             Self::Stop | Self::Interrupt => ApprovalAction::StopRun,
             Self::Resume => ApprovalAction::ResumeRun,
+            Self::Steer => ApprovalAction::SteerRun,
         }
     }
 }
@@ -3751,7 +3782,8 @@ pub struct NativeControlContext<'a> {
     pub spawns_for_session: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ResumePlan {
     pub previous_run_id: String,
     pub new_run_id: String,
@@ -3903,6 +3935,10 @@ pub fn evaluate_control(
                 approval_id: request.approval.id.clone(),
             }))
         }
+        ControlAction::Steer => Err(
+            "live steer is not supported by this host for native runs; no upstream control was sent and the run was not changed"
+                .to_string(),
+        ),
     }
 }
 
@@ -3949,13 +3985,13 @@ pub fn execute_stop_or_interrupt(
         ControlAction::Interrupt => {
             "interrupted by trusted UI user action; requires an explicit new child to resume"
         }
-        ControlAction::Resume => unreachable!(),
+        ControlAction::Resume | ControlAction::Steer => unreachable!(),
     };
     let updated = update_binding(data_dir, &current.run_id, now_ms, |binding| {
         binding.state = match action {
             ControlAction::Stop => NativeRunState::Cancelled,
             ControlAction::Interrupt => NativeRunState::Interrupted,
-            ControlAction::Resume => NativeRunState::Interrupted,
+            ControlAction::Resume | ControlAction::Steer => NativeRunState::Interrupted,
         };
         binding.requires_user_action = true;
         binding.state_reason = Some(reason.to_string());
@@ -4033,6 +4069,707 @@ pub fn binding_summary(binding: &NativeRunBinding) -> Value {
         "runnerPgidPresent": binding.runner.is_some(),
         "deliveryChannel": binding.delivery_channel.map(DeliveryChannel::as_str),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Host-owned status views and trusted-UI controls (PI-SUBAGENT-06)
+// ---------------------------------------------------------------------------
+
+const STATUS_TEXT_LIMIT: usize = 240;
+const STATUS_LIST_LIMIT: usize = 20;
+
+fn clip_status_text(text: &str) -> String {
+    let mut trimmed: String = text.chars().take(STATUS_TEXT_LIMIT).collect();
+    if text.chars().count() > STATUS_TEXT_LIMIT {
+        trimmed.push_str("...");
+    }
+    trimmed
+}
+
+/// One child's layered model/thinking evidence in a host status view. No
+/// prompt, child output or thinking text is ever included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeChildEvidenceView {
+    pub index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    pub requested_model: crate::subagents::ModelValue,
+    pub requested_thinking: crate::subagents::ModelValue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_model: Option<crate::subagents::ReportedModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_thinking: Option<crate::subagents::ModelValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_model: Option<crate::subagents::ReportedModel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed_assistant: Vec<crate::subagents::AssistantModelObservation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<String>,
+    #[serde(default)]
+    pub late: bool,
+    pub requested_vs_reported: String,
+    pub thinking_vs_requested: String,
+    pub status: String,
+}
+
+/// Sanitized evidence document carried by the host status view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeEvidenceView {
+    pub status: String,
+    pub requested_model: crate::subagents::ModelValue,
+    pub requested_thinking: crate::subagents::ModelValue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_model: Option<crate::subagents::ReportedModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_thinking: Option<crate::subagents::ModelValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_model: Option<crate::subagents::ReportedModel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed_assistant: Vec<crate::subagents::AssistantModelObservation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<String>,
+    #[serde(default)]
+    pub late: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub late_observations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<NativeChildEvidenceView>,
+}
+
+/// One native run as the chat panel reads it: durable binding state plus the
+/// sanitized layered model/thinking evidence. Never includes task text, child
+/// output or thinking text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeRunStatusView {
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    pub mode: NativeRunMode,
+    pub operation: NativeRunOperation,
+    pub agents: Vec<String>,
+    pub requested: RequestedParams,
+    pub state: NativeRunState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_reason: Option<String>,
+    pub requires_user_action: bool,
+    pub created_at_ms: u64,
+    pub host_deadline_at_ms: u64,
+    pub deadline_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_observed_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_notify_observed_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_channel: Option<DeliveryChannel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub has_parent: bool,
+    pub has_runner: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_evidence: Option<NativeEvidenceView>,
+    /// Stable source layer for the state shown: `host_binding`.
+    pub status_source: String,
+    /// Host-supported controls for this state. Steer is deliberately absent:
+    /// the host does not implement live upstream steer in this build.
+    pub supported_controls: Vec<String>,
+    pub steer_supported: bool,
+}
+
+/// Receipt for one trusted-UI control action. `phase` distinguishes a host
+/// receipt (`applied`) from a validated resume plan (`planned`); `started`
+/// says whether the host actually applied/started something (resume is false).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeControlReceipt {
+    pub action: String,
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_run_id: Option<String>,
+    /// `applied` | `planned`.
+    pub phase: String,
+    pub state: String,
+    pub started: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination: Option<TerminationOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_plan: Option<ResumePlan>,
+    pub detail: String,
+}
+
+fn evidence_view(document: &crate::subagents::ModelEvidenceDocument) -> NativeEvidenceView {
+    let children: Vec<NativeChildEvidenceView> = document
+        .children
+        .iter()
+        .map(|child| NativeChildEvidenceView {
+            index: child.index,
+            agent: child.agent.clone(),
+            requested_model: child.requested_model.clone(),
+            requested_thinking: child.requested_thinking.clone(),
+            effective_model: child.effective_model.clone(),
+            effective_thinking: child.effective_thinking.clone(),
+            launch_model: child.launch_model.clone(),
+            launch_thinking: child.launch_thinking.clone(),
+            resolved_model: child.resolved_model.clone(),
+            observed_assistant: child.observed_assistant.iter().take(STATUS_LIST_LIMIT).cloned().collect(),
+            conflicts: child
+                .conflicts
+                .iter()
+                .take(STATUS_LIST_LIMIT)
+                .map(|entry| clip_status_text(entry))
+                .collect(),
+            late: child.late,
+            requested_vs_reported: child.requested_vs_reported.clone(),
+            thinking_vs_requested: child.thinking_vs_requested.clone(),
+            status: child.status.clone(),
+        })
+        .collect();
+    let first = document.children.first();
+    let late = !document.late_observations.is_empty()
+        || document.children.iter().any(|child| child.late);
+    NativeEvidenceView {
+        status: document.status.clone(),
+        requested_model: document.requested_model.clone(),
+        requested_thinking: document.requested_thinking.clone(),
+        effective_model: first.and_then(|child| child.effective_model.clone()),
+        effective_thinking: first.and_then(|child| child.effective_thinking.clone()),
+        launch_model: first.and_then(|child| child.launch_model.clone()),
+        launch_thinking: first.and_then(|child| child.launch_thinking.clone()),
+        resolved_model: first.and_then(|child| child.resolved_model.clone()),
+        observed_assistant: first
+            .map(|child| child.observed_assistant.iter().take(STATUS_LIST_LIMIT).cloned().collect())
+            .unwrap_or_default(),
+        conflicts: document
+            .conflicts
+            .iter()
+            .take(STATUS_LIST_LIMIT)
+            .map(|entry| clip_status_text(entry))
+            .collect(),
+        late,
+        late_observations: document
+            .late_observations
+            .iter()
+            .take(STATUS_LIST_LIMIT)
+            .map(|entry| clip_status_text(entry))
+            .collect(),
+        children,
+    }
+}
+
+fn supported_controls(state: NativeRunState) -> Vec<String> {
+    match state {
+        NativeRunState::Pending | NativeRunState::Running | NativeRunState::Unknown => {
+            vec!["interrupt".to_string(), "stop".to_string()]
+        }
+        NativeRunState::Interrupted
+        | NativeRunState::Cancelled
+        | NativeRunState::TimedOut
+        | NativeRunState::Failed => vec!["resume".to_string()],
+        NativeRunState::Completed => Vec::new(),
+    }
+}
+
+fn run_status_view(
+    binding: &NativeRunBinding,
+    evidence: Option<&crate::subagents::ModelEvidenceDocument>,
+) -> NativeRunStatusView {
+    NativeRunStatusView {
+        run_id: binding.run_id.clone(),
+        tool_call_id: evidence.and_then(|document| document.identity.tool_call_id.clone()),
+        mode: binding.mode,
+        operation: binding.operation,
+        agents: binding.agents.clone(),
+        requested: binding.requested.clone(),
+        state: binding.state,
+        state_reason: binding.state_reason.as_deref().map(clip_status_text),
+        requires_user_action: binding.requires_user_action,
+        created_at_ms: binding.created_at_ms,
+        host_deadline_at_ms: binding.host_deadline_at_ms,
+        deadline_source: binding.deadline_source.clone(),
+        last_observed_at_ms: binding.last_observed_at_ms,
+        native_notify_observed_at_ms: binding.native_notify_observed_at_ms,
+        delivery_channel: binding.delivery_channel,
+        delivered_at_ms: binding.delivered_at_ms,
+        label: binding.label.clone(),
+        has_parent: binding.parent.is_some(),
+        has_runner: binding.runner.is_some(),
+        model_evidence: evidence.map(evidence_view),
+        status_source: "host_binding".to_string(),
+        supported_controls: supported_controls(binding.state),
+        steer_supported: false,
+    }
+}
+
+fn ensure_native_mode_for_control(data_dir: &Path) -> Result<(), String> {
+    if read_mode(data_dir) != SubagentRuntimeMode::Native {
+        return Err(
+            "native subagents are disabled because the runtime switch is legacy; this native control is refused"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn load_owned_binding(
+    data_dir: &Path,
+    owner_session: &str,
+    run_id: &str,
+) -> Result<NativeRunBinding, String> {
+    validate_owner_session(owner_session)?;
+    validate_run_id(run_id)?;
+    let binding = load_binding(data_dir, run_id)?;
+    if binding.owner_session != owner_session {
+        return Err(format!(
+            "cross-session refusal: native run {run_id} belongs to another session"
+        ));
+    }
+    Ok(binding)
+}
+
+/// Read-only list of native runs owned by one session. In legacy mode this is
+/// empty so the untouched legacy UI receives no noise; a corrupt native policy
+/// in native mode fails closed with an explicit error.
+pub fn session_run_statuses(
+    data_dir: &Path,
+    owner_session: &str,
+) -> Result<Vec<NativeRunStatusView>, String> {
+    validate_owner_session(owner_session)?;
+    if read_mode(data_dir) != SubagentRuntimeMode::Native {
+        return Ok(Vec::new());
+    }
+    let config = load_config(data_dir)?;
+    crate::native_subagents::assert_auto_resume_disabled(&config, false)?;
+    let mut out = Vec::new();
+    for binding in list_bindings(data_dir)? {
+        if binding.owner_session != owner_session {
+            continue;
+        }
+        let evidence = crate::subagents::load_model_evidence(data_dir, &binding.run_id)?;
+        out.push(run_status_view(&binding, evidence.as_ref()));
+    }
+    Ok(out)
+}
+
+/// Read-only status for one run owned by this session. Cross-session and
+/// missing targets are explicit errors; legacy mode refuses the request.
+pub fn session_run_status(
+    data_dir: &Path,
+    owner_session: &str,
+    run_id: &str,
+) -> Result<NativeRunStatusView, String> {
+    ensure_native_mode_for_control(data_dir)?;
+    let config = load_config(data_dir)?;
+    crate::native_subagents::assert_auto_resume_disabled(&config, false)?;
+    let binding = load_owned_binding(data_dir, owner_session, run_id)?;
+    let evidence = crate::subagents::load_model_evidence(data_dir, &binding.run_id)?;
+    Ok(run_status_view(&binding, evidence.as_ref()))
+}
+
+/// Reattach to a native run: validate ownership and, only for a live binding,
+/// perform one bounded authoritative observation (`status.json` / incremental
+/// evidence refresh, never a full-log scan). Terminal and interrupted runs are
+/// returned as stored; nothing is replayed, resumed or spawned.
+pub fn reattach_session_run(
+    data_dir: &Path,
+    owner_session: &str,
+    run_id: &str,
+    now_ms: u64,
+) -> Result<NativeRunStatusView, String> {
+    ensure_native_mode_for_control(data_dir)?;
+    let config = load_config(data_dir)?;
+    crate::native_subagents::assert_auto_resume_disabled(&config, false)?;
+    let mut binding = load_owned_binding(data_dir, owner_session, run_id)?;
+    if matches!(
+        binding.state,
+        NativeRunState::Pending | NativeRunState::Running | NativeRunState::Unknown
+    ) {
+        let (mut updated, _observation) = observe_and_update(data_dir, &binding.run_id, now_ms)?;
+        if updated.mode == NativeRunMode::Async && updated.runner.is_none() {
+            if let Ok(rows) = list_processes() {
+                let _ = bind_runner_identity(data_dir, &mut updated, &rows, now_ms);
+            }
+        }
+        binding = updated;
+    }
+    let evidence = crate::subagents::load_model_evidence(data_dir, &binding.run_id)?;
+    Ok(run_status_view(&binding, evidence.as_ref()))
+}
+
+fn generate_resume_run_id(
+    data_dir: &Path,
+    previous_run_id: &str,
+    approval_id: &str,
+    now_ms: u64,
+) -> Result<String, String> {
+    let seed = format!("{previous_run_id}:{approval_id}:{now_ms}");
+    let hash = sha256_hex(seed.as_bytes());
+    let bindings_dir = lifecycle_root(data_dir)?.join(BINDINGS_DIR);
+    for attempt in 0..16u32 {
+        let mut candidate = format!("resume-{now_ms}-{}", &hash[..12]);
+        if attempt > 0 {
+            candidate.push_str(&format!("-{attempt}"));
+        }
+        validate_run_id(&candidate)?;
+        if candidate == previous_run_id {
+            continue;
+        }
+        if !bindings_dir.join(format!("{candidate}.json")).exists() {
+            return Ok(candidate);
+        }
+    }
+    Err("could not allocate a unique resume run id".to_string())
+}
+
+/// Execute one trusted-UI control for a native run. The caller must supply the
+/// explicit confirmation from the trusted UI; the approval ledger enforces a
+/// one-shot id, same-session ownership, freshness and expiry. Model output,
+/// child results, file artifacts and autoResume can never build this request.
+///
+/// `stop`/`interrupt` terminate only an identity-verified runner and update the
+/// binding state; `resume` validates a new child plan and never starts one;
+/// `steer` is refused explicitly because the host does not implement it.
+pub fn control_session_run(
+    data_dir: &Path,
+    owner_session: &str,
+    request: &NativeControlRequest,
+    confirm: bool,
+    now_ms: u64,
+    grace: Duration,
+    ledger: &mut ApprovalLedger,
+) -> Result<NativeControlReceipt, String> {
+    ensure_native_mode_for_control(data_dir)?;
+    if !confirm {
+        return Err(format!(
+            "native control '{}' requires explicit trusted-UI confirmation",
+            request.action.as_str()
+        ));
+    }
+    let config = load_config(data_dir)?;
+    crate::native_subagents::assert_auto_resume_disabled(&config, false)?;
+    let mut binding = load_owned_binding(data_dir, owner_session, &request.run_id)?;
+    if request.approval.session_id != owner_session {
+        return Err("cross-session control rejected: the approval names another session".to_string());
+    }
+    if request.approval.target != request.run_id {
+        return Err(format!(
+            "approval target {:?} does not match the requested run {:?}",
+            request.approval.target, request.run_id
+        ));
+    }
+    let context = ApprovalContext {
+        session_id: owner_session.to_string(),
+        now_ms,
+        has_trusted_ui: true,
+    };
+    ledger.consume(&request.approval, &context)?;
+    let bindings = list_bindings(data_dir)?;
+    let owned: Vec<&NativeRunBinding> = bindings
+        .iter()
+        .filter(|entry| entry.owner_session == owner_session)
+        .collect();
+    let active_async = owned
+        .iter()
+        .filter(|entry| {
+            entry.mode == NativeRunMode::Async
+                && matches!(
+                    entry.state,
+                    NativeRunState::Pending | NativeRunState::Running | NativeRunState::Unknown
+                )
+        })
+        .count();
+    let spawns = owned.len();
+    let mut request = request.clone();
+    if request.action == ControlAction::Resume && request.new_run_id.is_none() {
+        request.new_run_id = Some(generate_resume_run_id(
+            data_dir,
+            &binding.run_id,
+            &request.approval.id,
+            now_ms,
+        )?);
+    }
+    let decision = evaluate_control(
+        &request,
+        &NativeControlContext {
+            approval: context,
+            binding: &binding,
+            config: &config,
+            active_async_for_session: active_async,
+            spawns_for_session: spawns,
+        },
+    )?;
+    match decision {
+        ControlDecision::Stop { run_id, .. } | ControlDecision::Interrupt { run_id, .. } => {
+            let outcome =
+                execute_stop_or_interrupt(data_dir, &mut binding, request.action, now_ms, grace)?;
+            let detail = format!(
+                "{}; host receipt recorded for run {}; state={}",
+                outcome.detail,
+                run_id,
+                binding.state.as_str()
+            );
+            Ok(NativeControlReceipt {
+                action: request.action.as_str().to_string(),
+                run_id: run_id.clone(),
+                new_run_id: None,
+                phase: "applied".to_string(),
+                state: binding.state.as_str().to_string(),
+                started: true,
+                termination: Some(outcome),
+                resume_plan: None,
+                detail,
+            })
+        }
+        ControlDecision::Resume(plan) => Ok(NativeControlReceipt {
+            action: request.action.as_str().to_string(),
+            run_id: plan.previous_run_id.clone(),
+            new_run_id: Some(plan.new_run_id.clone()),
+            phase: "planned".to_string(),
+            state: binding.state.as_str().to_string(),
+            started: false,
+            termination: None,
+            resume_plan: Some(plan),
+            detail: "resume plan validated; no new child was started by this host and the previous run is unchanged"
+                .to_string(),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Automatic host bridge: projection + bounded observation + one-time wake
+// ---------------------------------------------------------------------------
+
+/// Per-turn automatic bridge for native Pi RPC records. It owns no execution:
+/// the bundled extension schedules children; this projects records into the
+/// PI-SUBAGENT-04/05 binding and evidence store so the host can observe and
+/// wake once after the parent exits.
+pub struct NativeSessionBridge {
+    data_dir: PathBuf,
+    owner_session: String,
+    projector: Mutex<NativeEventProjector>,
+}
+
+impl NativeSessionBridge {
+    pub fn new(data_dir: &Path, owner_session: &str) -> Result<Self, String> {
+        validate_owner_session(owner_session)?;
+        Ok(Self {
+            data_dir: data_dir.to_path_buf(),
+            owner_session: owner_session.to_string(),
+            projector: Mutex::new(NativeEventProjector::new()),
+        })
+    }
+
+    #[must_use]
+    pub fn owner_session(&self) -> &str {
+        &self.owner_session
+    }
+
+    /// Project one raw RPC record through the shared PI-SUBAGENT-05 normalizer.
+    pub fn project_record(
+        &self,
+        record: &Value,
+        context: &NativeProjectionContext,
+        now_ms: u64,
+    ) -> Result<Vec<NativeProjection>, String> {
+        let mut projector = self
+            .projector
+            .lock()
+            .map_err(|_| "native projection lock poisoned".to_string())?;
+        projector.project(&self.data_dir, &self.owner_session, record, context, now_ms)
+    }
+}
+
+/// Attach the verified parent Pi identity to native bindings created during one
+/// turn when they do not have one yet. The identity is captured at settle so
+/// the process title/token matches the live parent; it is never used to signal.
+pub fn attach_parent_identity_if_missing(
+    data_dir: &Path,
+    run_ids: &[String],
+    parent: &ProcessIdentity,
+    now_ms: u64,
+) -> Result<Vec<String>, String> {
+    if parent.pid == 0 || parent.start_time.trim().is_empty() || parent.command_token.trim().is_empty() {
+        return Err("invalid parent identity".to_string());
+    }
+    let mut updated = Vec::new();
+    for run_id in run_ids {
+        validate_run_id(run_id)?;
+        let Ok(existing) = load_binding(data_dir, run_id) else {
+            continue;
+        };
+        if existing.parent.is_some() {
+            continue;
+        }
+        let binding = update_binding(data_dir, run_id, now_ms, |binding| {
+            binding.parent = Some(parent.clone());
+        })?;
+        updated.push(binding.run_id);
+    }
+    Ok(updated)
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeWakeDelivery {
+    pub run_id: String,
+    pub owner_session: String,
+    pub report: WakeReport,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NativeSessionTick {
+    /// Runs refreshed from bounded authoritative observation this tick.
+    pub observed_runs: Vec<String>,
+    /// One-time host wake deliveries claimed by the ledger this tick.
+    pub wakes: Vec<NativeWakeDelivery>,
+    /// Deadline outcomes for this session's bindings.
+    pub deadline_outcomes: Vec<DeadlineOutcome>,
+    /// Non-fatal per-run observation errors (never swallowed silently by logs).
+    pub errors: Vec<String>,
+}
+
+/// One automatic observer tick for a session's native runs: enforce host
+/// deadlines, observe live async bindings from bounded authoritative artifacts,
+/// bind the owned runner for app-exit cleanup, and claim at most one host wake
+/// per terminal run through the one-time delivery ledger. The parent native
+/// notify still owns delivery while the parent Pi is alive; sync runs defer to
+/// the parent turn; interrupted/cancelled runs never auto-deliver or resume.
+pub fn tick_session_lifecycle(
+    data_dir: &Path,
+    owner_session: &str,
+    now_ms: u64,
+    session_open: bool,
+    grace: Duration,
+) -> Result<NativeSessionTick, String> {
+    validate_owner_session(owner_session)?;
+    ensure_native_mode_for_control(data_dir)?;
+    let config = load_config(data_dir)?;
+    crate::native_subagents::assert_auto_resume_disabled(&config, false)?;
+    let mut tick = NativeSessionTick::default();
+    let initial = list_bindings(data_dir)?;
+    let owned_ids: BTreeSet<String> = initial
+        .iter()
+        .filter(|binding| binding.owner_session == owner_session)
+        .map(|binding| binding.run_id.clone())
+        .collect();
+    if !owned_ids.is_empty() {
+        match enforce_deadlines_for_session(data_dir, owner_session, now_ms, grace) {
+            Ok(outcomes) => tick.deadline_outcomes.extend(outcomes),
+            Err(error) => tick.errors.push(format!("deadline sweep: {error}")),
+        }
+    }
+    let bindings = list_bindings(data_dir)?;
+    for binding in bindings
+        .into_iter()
+        .filter(|binding| binding.owner_session == owner_session)
+    {
+        if binding.mode != NativeRunMode::Async {
+            continue;
+        }
+        let mut current = binding;
+        if matches!(
+            current.state,
+            NativeRunState::Pending | NativeRunState::Running | NativeRunState::Unknown
+        ) {
+            match observe_and_update(data_dir, &current.run_id, now_ms) {
+                Ok((updated, observation)) => {
+                    current = updated;
+                    tick.observed_runs.push(current.run_id.clone());
+                    let rows = list_processes().unwrap_or_default();
+                    if current.runner.is_none() {
+                        if let Err(error) =
+                            bind_runner_identity(data_dir, &mut current, &rows, now_ms)
+                        {
+                            tick.errors
+                                .push(format!("{}: runner bind: {error}", current.run_id));
+                        }
+                    }
+                    let parent_alive = current
+                        .parent
+                        .as_ref()
+                        .is_none_or(|parent| process_is_alive(parent, &rows));
+                    let decision = decide_delivery(
+                        data_dir,
+                        &current,
+                        &observation,
+                        parent_alive,
+                        session_open,
+                        now_ms,
+                    )?;
+                    if matches!(decision.action, DeliveryAction::HostWake(_)) {
+                        match build_wake_report(&decision.binding, &observation) {
+                            Ok(Some(report)) => tick.wakes.push(NativeWakeDelivery {
+                                run_id: current.run_id.clone(),
+                                owner_session: owner_session.to_string(),
+                                report,
+                            }),
+                            Ok(None) => tick.errors.push(format!(
+                                "{}: host wake claimed without a deliverable report",
+                                current.run_id
+                            )),
+                            Err(error) => tick
+                                .errors
+                                .push(format!("{}: wake report: {error}", current.run_id)),
+                        }
+                    }
+                }
+                Err(error) => tick.errors.push(format!("{}: {error}", current.run_id)),
+            }
+            continue;
+        }
+        if matches!(current.state, NativeRunState::Completed | NativeRunState::Failed)
+            && read_delivery(data_dir, &current.run_id)
+                .ok()
+                .flatten()
+                .is_none()
+        {
+            match observe_run(data_dir, &current, now_ms) {
+                Ok(observation) => {
+                    let rows = list_processes().unwrap_or_default();
+                    let parent_alive = current
+                        .parent
+                        .as_ref()
+                        .is_none_or(|parent| process_is_alive(parent, &rows));
+                    let decision = decide_delivery(
+                        data_dir,
+                        &current,
+                        &observation,
+                        parent_alive,
+                        session_open,
+                        now_ms,
+                    )?;
+                    if matches!(decision.action, DeliveryAction::HostWake(_)) {
+                        match build_wake_report(&decision.binding, &observation) {
+                            Ok(Some(report)) => tick.wakes.push(NativeWakeDelivery {
+                                run_id: current.run_id.clone(),
+                                owner_session: owner_session.to_string(),
+                                report,
+                            }),
+                            Ok(None) => tick.errors.push(format!(
+                                "{}: host wake claimed without a deliverable report",
+                                current.run_id
+                            )),
+                            Err(error) => tick
+                                .errors
+                                .push(format!("{}: wake report: {error}", current.run_id)),
+                        }
+                    }
+                }
+                Err(error) => tick.errors.push(format!("{}: {error}", current.run_id)),
+            }
+        }
+    }
+    Ok(tick)
 }
 
 #[cfg(test)]
@@ -5860,4 +6597,607 @@ mod tests {
         assert!(evidence.conflicts.is_empty(), "{:?}", evidence.conflicts);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    fn trusted_approval(
+        id: &str,
+        session: &str,
+        action: ApprovalAction,
+        target: &str,
+        issued_at_ms: u64,
+        expires_at_ms: u64,
+    ) -> ApprovalRequest {
+        ApprovalRequest {
+            id: id.to_string(),
+            session_id: session.to_string(),
+            action,
+            target: target.to_string(),
+            issued_at_ms,
+            expires_at_ms,
+            source: ApprovalSource::UserUi,
+        }
+    }
+
+    fn control_request(
+        action: ControlAction,
+        approval: ApprovalRequest,
+        run_id: &str,
+        new_run_id: Option<&str>,
+        agents: Option<Vec<&str>>,
+    ) -> NativeControlRequest {
+        NativeControlRequest {
+            approval,
+            action,
+            run_id: run_id.to_string(),
+            new_run_id: new_run_id.map(str::to_string),
+            requested_agents: agents.map(|list| list.into_iter().map(str::to_string).collect()),
+            requested_timeout_ms: None,
+        }
+    }
+
+    fn seed_evidence(data: &Path, run_id: &str, owner: &str) {
+        use crate::subagents::{
+            AssistantModelObservation, ChildModelEvidence, ModelValue, ReportedModel, RunIdentity,
+            SOURCE_CHILD_SESSION, SOURCE_MODEL_SUFFIX, SOURCE_EXPLICIT_TOOL_ARG,
+            SOURCE_UPSTREAM_RESOLVED, SOURCE_UPSTREAM_RESULT,
+        };
+        let request = crate::subagents::NormalizedRequest {
+            mode: crate::subagents::NormalizedMode::Async,
+            operation: crate::subagents::NormalizedOperation::Single,
+            requested_model: ModelValue::known(
+                "fixture/family/model-b",
+                SOURCE_EXPLICIT_TOOL_ARG,
+                Some("fixture/family/model-b".into()),
+            ),
+            requested_thinking: ModelValue::known("high", SOURCE_MODEL_SUFFIX, Some(":high".into())),
+            ..crate::subagents::NormalizedRequest::default()
+        };
+        let identity = RunIdentity {
+            run_id: Some(run_id.to_string()),
+            tool_call_id: Some("call_1".to_string()),
+            ..RunIdentity::default()
+        };
+        let mut document = crate::subagents::open_or_create_evidence(
+            data,
+            run_id,
+            owner,
+            &identity,
+            &request,
+            1_000,
+            false,
+        )
+        .expect("evidence");
+        document.children.clear();
+        document.children.push(ChildModelEvidence {
+            index: 0,
+            agent: Some("scout".to_string()),
+            session_digest: Some("digest".to_string()),
+            session_name: Some("run-0".to_string()),
+            requested_model: request.requested_model.clone(),
+            requested_thinking: request.requested_thinking.clone(),
+            effective_model: Some(ReportedModel {
+                provider: "fixture".into(),
+                model: "family/model-b".into(),
+                source: SOURCE_UPSTREAM_RESULT.into(),
+                observed_at_ms: Some(1_100),
+            }),
+            effective_history: Vec::new(),
+            effective_thinking: Some(ModelValue::known("high", SOURCE_UPSTREAM_RESULT, Some("high".into()))),
+            effective_thinking_history: Vec::new(),
+            launch_model: Some("fixture/family/model-b".into()),
+            launch_thinking: Some("high".into()),
+            resolved_model: Some(ReportedModel {
+                provider: "fixture".into(),
+                model: "family/model-b".into(),
+                source: SOURCE_UPSTREAM_RESOLVED.into(),
+                observed_at_ms: Some(1_150),
+            }),
+            resolved_history: Vec::new(),
+            observed_assistant: vec![AssistantModelObservation {
+                provider: "fixture".into(),
+                model: "family/model-b".into(),
+                thinking: Some("high".into()),
+                assistant_turn: 1,
+                source: SOURCE_CHILD_SESSION.into(),
+                observed_at_ms: Some(1_200),
+                first_observed: true,
+            }],
+            conflicts: Vec::new(),
+            late: false,
+            requested_vs_reported: "match".into(),
+            thinking_vs_requested: "match".into(),
+            status: "reported".into(),
+        });
+        document.refresh_status();
+        crate::subagents::save_model_evidence(data, &document).expect("save evidence");
+    }
+
+    #[test]
+    fn status_views_are_owner_scoped_sanitized_and_legacy_safe() {
+        let (root, data) = native_data("status-view");
+        let run_id = test_run_id(40);
+        create_binding(&data, &draft(&data, &run_id, NativeRunMode::Async)).expect("binding");
+        seed_evidence(&data, &run_id, "session-owner-1");
+        let foreign = test_run_id(41);
+        create_binding(
+            &data,
+            &NativeRunDraft {
+                owner_session: "session-owner-2".to_string(),
+                ..draft(&data, &foreign, NativeRunMode::Async)
+            },
+        )
+        .expect("foreign binding");
+        seed_evidence(&data, &foreign, "session-owner-2");
+
+        let owned = session_run_statuses(&data, "session-owner-1").expect("statuses");
+        assert_eq!(owned.len(), 1, "{owned:?}");
+        let view = &owned[0];
+        assert_eq!(view.run_id, run_id);
+        assert_eq!(view.tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(view.mode, NativeRunMode::Async);
+        assert_eq!(view.operation, NativeRunOperation::Single);
+        assert_eq!(view.state, NativeRunState::Pending);
+        assert_eq!(view.status_source, "host_binding");
+        assert_eq!(view.supported_controls, vec!["interrupt".to_string(), "stop".to_string()]);
+        assert!(!view.steer_supported);
+        let evidence = view.model_evidence.as_ref().expect("sanitized evidence");
+        assert_eq!(evidence.requested_model.source, crate::subagents::SOURCE_EXPLICIT_TOOL_ARG);
+        assert_eq!(evidence.effective_model.as_ref().map(|m| m.full_id()), Some("fixture/family/model-b".to_string()));
+        assert_eq!(evidence.resolved_model.as_ref().map(|m| m.full_id()), Some("fixture/family/model-b".to_string()));
+        assert_eq!(evidence.observed_assistant.len(), 1);
+        assert_eq!(evidence.children.len(), 1);
+        let raw = serde_json::to_string(view).expect("serialize view");
+        assert!(!raw.contains("sessionFile"), "{raw}");
+        assert!(!raw.contains("sessionDigest"), "{raw}");
+        assert!(!raw.contains("taskDigest"), "{raw}");
+        assert!(!raw.contains("FIXTURE"), "{raw}");
+
+        // Another session sees only its own run; requesting the other run is an
+        // explicit cross-session refusal, not an empty view or a leak.
+        let other = session_run_statuses(&data, "session-owner-2").expect("other statuses");
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].run_id, foreign);
+        let error = session_run_status(&data, "session-owner-2", &run_id).expect_err("cross-session");
+        assert!(error.contains("cross-session") || error.contains("another session"), "{error}");
+        assert!(session_run_status(&data, "session-owner-1", "missing-run").is_err());
+
+        // Missing session id is refused outright.
+        assert!(session_run_statuses(&data, "").is_err());
+
+        // Legacy mode: listing is empty (untouched legacy UI), explicit status
+        // and control fail closed with an explicit legacy error.
+        let legacy_root = scratch("status-legacy");
+        let legacy = legacy_root.join("data");
+        std::fs::create_dir_all(&legacy).expect("legacy data");
+        assert!(session_run_statuses(&legacy, "session-owner-1").expect("legacy list").is_empty());
+        let error = session_run_status(&legacy, "session-owner-1", &run_id).expect_err("legacy status");
+        assert!(error.contains("legacy"), "{error}");
+        let mut ledger = ApprovalLedger::default();
+        let approval = trusted_approval(
+            "ui-legacy-1",
+            "session-owner-1",
+            ApprovalAction::StopRun,
+            &run_id,
+            1_000,
+            61_000,
+        );
+        let error = control_session_run(
+            &legacy,
+            "session-owner-1",
+            &control_request(ControlAction::Stop, approval, &run_id, None, None),
+            true,
+            2_000,
+            Duration::from_millis(10),
+            &mut ledger,
+        )
+        .expect_err("legacy control");
+        assert!(error.contains("legacy"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&legacy_root);
+    }
+
+    #[test]
+    fn reattach_observes_a_live_run_without_replaying_or_auto_resuming() {
+        let (root, data) = native_data("reattach");
+        let run_id = test_run_id(42);
+        create_binding(&data, &draft(&data, &run_id, NativeRunMode::Async)).expect("binding");
+        seed_evidence(&data, &run_id, "session-owner-1");
+        write_artifact(&data, &run_id, "status.json", &status_complete(&run_id));
+        let view = reattach_session_run(&data, "session-owner-1", &run_id, 1_790_000_001_000)
+            .expect("reattach");
+        assert_eq!(view.state, NativeRunState::Completed);
+        assert_eq!(view.supported_controls, Vec::<String>::new());
+        assert!(view.last_observed_at_ms.is_some());
+        let binding = load_binding(&data, &run_id).expect("binding after reattach");
+        assert_eq!(binding.state, NativeRunState::Completed);
+        assert!(read_delivery(&data, &run_id).expect("ledger").is_none(), "reattach never delivers or wakes");
+        assert_eq!(list_bindings(&data).expect("bindings").len(), 1, "reattach never spawns a new child");
+
+        // Cross-session reattach is refused; interrupted runs are returned
+        // without observing/replaying.
+        let error = reattach_session_run(&data, "session-owner-2", &run_id, 1).expect_err("cross");
+        assert!(error.contains("cross-session") || error.contains("another session"), "{error}");
+        let interrupted_id = test_run_id(43);
+        create_binding(&data, &draft(&data, &interrupted_id, NativeRunMode::Async)).expect("binding");
+        update_binding(&data, &interrupted_id, 2, |binding| {
+            binding.state = NativeRunState::Interrupted;
+            binding.requires_user_action = true;
+        })
+        .expect("interrupt");
+        let view = reattach_session_run(&data, "session-owner-1", &interrupted_id, 3).expect("interrupted view");
+        assert_eq!(view.state, NativeRunState::Interrupted);
+        assert!(view.requires_user_action);
+        assert_eq!(view.supported_controls, vec!["resume".to_string()]);
+        assert!(view.last_observed_at_ms.is_none(), "terminal/interrupted reattach must not observe or replay");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trusted_control_refuses_unconfirmed_non_user_cross_session_expired_and_steer() {
+        let (root, data) = native_data("control-refusal");
+        let run_id = test_run_id(44);
+        create_binding(&data, &draft(&data, &run_id, NativeRunMode::Sync)).expect("binding");
+        let now = 1_790_000_001_000u64;
+        let grace = Duration::from_millis(10);
+
+        // No explicit trusted-UI confirmation -> refused before consuming.
+        let mut ledger = ApprovalLedger::default();
+        let approval = trusted_approval("ui-1", "session-owner-1", ApprovalAction::StopRun, &run_id, now, now + 60_000);
+        let error = control_session_run(
+            &data,
+            "session-owner-1",
+            &control_request(ControlAction::Stop, approval, &run_id, None, None),
+            false,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect_err("unconfirmed");
+        assert!(error.contains("confirmation"), "{error}");
+        assert_eq!(load_binding(&data, &run_id).expect("binding").state, NativeRunState::Pending);
+
+        // Model / child result / file artifact / autoResume cannot authorize.
+        for source in [
+            ApprovalSource::Model,
+            ApprovalSource::ChildResult,
+            ApprovalSource::FileArtifact,
+            ApprovalSource::AutoResume,
+        ] {
+            let mut forged = trusted_approval("ui-forged", "session-owner-1", ApprovalAction::StopRun, &run_id, now, now + 60_000);
+            forged.source = source;
+            let mut ledger = ApprovalLedger::default();
+            let error = control_session_run(
+                &data,
+                "session-owner-1",
+                &control_request(ControlAction::Stop, forged, &run_id, None, None),
+                true,
+                now,
+                grace,
+                &mut ledger,
+            )
+            .expect_err("non-user authorization");
+            assert!(error.contains("not user authorization"), "{error}");
+        }
+
+        // Cross-session approval and cross-session owner are both refused.
+        let mut ledger = ApprovalLedger::default();
+        let cross = trusted_approval("ui-cross", "session-owner-2", ApprovalAction::StopRun, &run_id, now, now + 60_000);
+        let error = control_session_run(
+            &data,
+            "session-owner-1",
+            &control_request(ControlAction::Stop, cross, &run_id, None, None),
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect_err("cross session");
+        assert!(error.contains("cross-session"), "{error}");
+        let mut ledger = ApprovalLedger::default();
+        let cross_owner = trusted_approval("ui-cross-2", "session-owner-2", ApprovalAction::StopRun, &run_id, now, now + 60_000);
+        let error = control_session_run(
+            &data,
+            "session-owner-2",
+            &control_request(ControlAction::Stop, cross_owner, &run_id, None, None),
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect_err("cross owner");
+        assert!(error.contains("cross-session") || error.contains("another session"), "{error}");
+
+        // Approval target mismatch and expired approvals are refused.
+        let mut ledger = ApprovalLedger::default();
+        let wrong_target = trusted_approval("ui-target", "session-owner-1", ApprovalAction::StopRun, "other-run", now, now + 60_000);
+        let error = control_session_run(
+            &data,
+            "session-owner-1",
+            &control_request(ControlAction::Stop, wrong_target, &run_id, None, None),
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect_err("target mismatch");
+        assert!(error.contains("does not match"), "{error}");
+        let mut ledger = ApprovalLedger::default();
+        let expired = trusted_approval("ui-expired", "session-owner-1", ApprovalAction::StopRun, &run_id, now - 5_000, now - 1_000);
+        let error = control_session_run(
+            &data,
+            "session-owner-1",
+            &control_request(ControlAction::Stop, expired, &run_id, None, None),
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect_err("expired");
+        assert!(error.contains("expired"), "{error}");
+
+        // Steer is recognized and refused explicitly; no state change.
+        let mut ledger = ApprovalLedger::default();
+        let steer = trusted_approval("ui-steer", "session-owner-1", ApprovalAction::SteerRun, &run_id, now, now + 60_000);
+        let error = control_session_run(
+            &data,
+            "session-owner-1",
+            &control_request(ControlAction::Steer, steer, &run_id, None, None),
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect_err("steer unsupported");
+        assert!(error.contains("steer is not supported"), "{error}");
+        assert_eq!(load_binding(&data, &run_id).expect("binding").state, NativeRunState::Pending);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trusted_control_applies_stop_interrupt_and_only_validates_resume_without_auto_start() {
+        let (root, data) = native_data("control-actions");
+        let now = 1_790_000_001_000u64;
+        let grace = Duration::from_millis(10);
+        let stop_run = test_run_id(45);
+        create_binding(&data, &draft(&data, &stop_run, NativeRunMode::Sync)).expect("sync binding");
+        let mut ledger = ApprovalLedger::default();
+        let approval = trusted_approval("ui-stop", "session-owner-1", ApprovalAction::StopRun, &stop_run, now, now + 60_000);
+        let receipt = control_session_run(
+            &data,
+            "session-owner-1",
+            &control_request(ControlAction::Stop, approval.clone(), &stop_run, None, None),
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect("stop receipt");
+        assert_eq!(receipt.action, "stop");
+        assert_eq!(receipt.phase, "applied");
+        assert_eq!(receipt.state, "cancelled");
+        assert!(receipt.started);
+        assert!(receipt.termination.is_some());
+        assert_eq!(load_binding(&data, &stop_run).expect("binding").state, NativeRunState::Cancelled);
+        // Replaying the same approval id is refused.
+        let error = control_session_run(
+            &data,
+            "session-owner-1",
+            &control_request(ControlAction::Stop, approval, &stop_run, None, None),
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect_err("replay");
+        assert!(error.contains("already consumed") || error.contains("terminal"), "{error}");
+
+        // Interrupt on a live run becomes interrupted + requires action.
+        let interrupt_run = test_run_id(46);
+        create_binding(&data, &draft(&data, &interrupt_run, NativeRunMode::Sync)).expect("sync binding");
+        let mut ledger = ApprovalLedger::default();
+        let approval = trusted_approval("ui-int", "session-owner-1", ApprovalAction::StopRun, &interrupt_run, now, now + 60_000);
+        let receipt = control_session_run(
+            &data,
+            "session-owner-1",
+            &control_request(ControlAction::Interrupt, approval, &interrupt_run, None, None),
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect("interrupt receipt");
+        assert_eq!(receipt.action, "interrupt");
+        assert_eq!(receipt.phase, "applied");
+        let binding = load_binding(&data, &interrupt_run).expect("binding");
+        assert_eq!(binding.state, NativeRunState::Interrupted);
+        assert!(binding.requires_user_action);
+
+        // Resume validates a new child plan but never starts one.
+        let bindings_before = list_bindings(&data).expect("bindings").len();
+        let mut ledger = ApprovalLedger::default();
+        let approval = trusted_approval("ui-resume", "session-owner-1", ApprovalAction::ResumeRun, &interrupt_run, now, now + 60_000);
+        let receipt = control_session_run(
+            &data,
+            "session-owner-1",
+            &control_request(ControlAction::Resume, approval.clone(), &interrupt_run, None, Some(vec!["scout"])),
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect("resume plan");
+        assert_eq!(receipt.action, "resume");
+        assert_eq!(receipt.phase, "planned");
+        assert!(!receipt.started);
+        assert_eq!(receipt.state, "interrupted");
+        let plan = receipt.resume_plan.as_ref().expect("plan");
+        assert_eq!(plan.previous_run_id, interrupt_run);
+        let new_run = receipt.new_run_id.clone().expect("new run id");
+        assert_ne!(new_run, interrupt_run);
+        assert_eq!(plan.new_run_id, new_run);
+        assert!(plan.host_deadline_at_ms > now && plan.host_deadline_at_ms <= now + HOST_DEADLINE_MAX_MS);
+        assert!(!bindings_dir_name(&data).join(format!("{new_run}.json")).exists(), "resume must not create a child binding");
+        assert_eq!(list_bindings(&data).expect("bindings").len(), bindings_before);
+        assert_eq!(load_binding(&data, &interrupt_run).expect("binding").state, NativeRunState::Interrupted);
+        // Resume cannot reuse the old run id.
+        let mut ledger = ApprovalLedger::default();
+        let reuse = trusted_approval("ui-resume-reuse", "session-owner-1", ApprovalAction::ResumeRun, &interrupt_run, now, now + 60_000);
+        let error = control_session_run(
+            &data,
+            "session-owner-1",
+            &control_request(ControlAction::Resume, reuse, &interrupt_run, Some(&interrupt_run), None),
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect_err("reuse");
+        assert!(error.contains("reusing the old run id"), "{error}");
+        // Resume cannot target a completed run.
+        let completed = test_run_id(47);
+        create_binding(&data, &draft(&data, &completed, NativeRunMode::Sync)).expect("binding");
+        update_binding(&data, &completed, 2, |binding| binding.state = NativeRunState::Completed).expect("complete");
+        let mut ledger = ApprovalLedger::default();
+        let approval = trusted_approval("ui-resume-done", "session-owner-1", ApprovalAction::ResumeRun, &completed, now, now + 60_000);
+        let error = control_session_run(
+            &data,
+            "session-owner-1",
+            &control_request(ControlAction::Resume, approval, &completed, None, None),
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect_err("completed resume");
+        assert!(error.contains("cannot be resumed"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn bindings_dir_name(data: &Path) -> PathBuf {
+        lifecycle_root(data).expect("root").join(BINDINGS_DIR)
+    }
+
+    #[test]
+    fn automatic_bridge_projects_real_shape_and_attaches_parent_once() {
+        let (root, data) = native_data("auto-bridge");
+        let run_id = test_run_id(48);
+        let async_dir = async_dir_for(&data, &run_id);
+        std::fs::create_dir_all(&async_dir).expect("async dir");
+        let context = projection_context(&root, &data);
+        let bridge = NativeSessionBridge::new(&data, "session-owner-1").expect("bridge");
+        let start = bridge
+            .project_record(
+                &start_record(
+                    "call_auto",
+                    json!({"agent":"scout","task":"FIXTURE_CHILD_TASK","async":true,"timeoutMs":30000,"model":"fixture/family/model-b:high"}),
+                ),
+                &context,
+                1_000,
+            )
+            .expect("start projection");
+        assert_eq!(start[0].kind, "request_recorded");
+        assert_eq!(bridge.owner_session(), "session-owner-1");
+        let end = bridge
+            .project_record(
+                &end_record(
+                    "call_auto",
+                    json!({
+                        "mode":"single", "runId":run_id, "asyncId":run_id,
+                        "asyncDir": async_dir.to_string_lossy(), "toolCallId":"call_auto",
+                        "results":[], "timeoutMs":30000, "deadlineAt": 1_790_000_030_000u64
+                    }),
+                    false,
+                ),
+                &context,
+                2_000,
+            )
+            .expect("end projection");
+        assert_eq!(end[0].kind, "binding_created");
+        let binding = load_binding(&data, &run_id).expect("binding auto-created");
+        assert_eq!(binding.owner_session, "session-owner-1");
+        assert_eq!(binding.mode, NativeRunMode::Async);
+        assert_eq!(binding.state, NativeRunState::Running);
+        assert!(binding.parent.is_none());
+        let evidence = crate::subagents::load_model_evidence(&data, &run_id)
+            .expect("load")
+            .expect("auto evidence");
+        assert_eq!(evidence.requested_model.source, crate::subagents::SOURCE_EXPLICIT_TOOL_ARG);
+        assert_eq!(evidence.requested_thinking.source, crate::subagents::SOURCE_MODEL_SUFFIX);
+
+        let parent = ProcessIdentity {
+            pid: 999_999,
+            parent_pid: None,
+            start_time: "auto-parent-start".to_string(),
+            command_token: "pi".to_string(),
+        };
+        let attached = attach_parent_identity_if_missing(&data, &[run_id.clone()], &parent, 3_000)
+            .expect("attach parent");
+        assert_eq!(attached, vec![run_id.clone()]);
+        assert_eq!(
+            load_binding(&data, &run_id).expect("binding").parent,
+            Some(parent.clone())
+        );
+        let second = ProcessIdentity {
+            pid: 123,
+            parent_pid: None,
+            start_time: "other".to_string(),
+            command_token: "pi".to_string(),
+        };
+        assert!(attach_parent_identity_if_missing(&data, &[run_id.clone()], &second, 4_000)
+            .expect("second attach")
+            .is_empty(), "existing parent identity is never overwritten");
+        assert_eq!(
+            load_binding(&data, &run_id).expect("binding").parent,
+            Some(parent)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn automatic_tick_observes_and_wakes_exactly_once_for_parent_gone_async_run() {
+        let (root, data) = native_data("auto-tick");
+        let run_id = test_run_id(49);
+        let mut draft = draft(&data, &run_id, NativeRunMode::Async);
+        draft.parent = Some(ProcessIdentity {
+            pid: 999_999,
+            parent_pid: None,
+            start_time: "gone-parent-start".to_string(),
+            command_token: "gone-pi-parent".to_string(),
+        });
+        create_binding(&data, &draft).expect("binding");
+        seed_evidence(&data, &run_id, "session-owner-1");
+        write_artifact(&data, &run_id, "status.json", &status_complete(&run_id));
+        let now = 1_790_000_001_000u64;
+        let grace = Duration::from_millis(10);
+
+        // Closed session: observe but claim no ledger/wake.
+        let closed = tick_session_lifecycle(&data, "session-owner-1", now, false, grace).expect("tick closed");
+        assert!(closed.errors.is_empty(), "{:?}", closed.errors);
+        assert!(closed.observed_runs.contains(&run_id), "{closed:?}");
+        assert!(closed.wakes.is_empty());
+        assert!(read_delivery(&data, &run_id).expect("ledger").is_none());
+        assert_eq!(load_binding(&data, &run_id).expect("binding").state, NativeRunState::Completed);
+
+        // Open session: one host wake claimed, once.
+        let open = tick_session_lifecycle(&data, "session-owner-1", now + 1_000, true, grace).expect("tick open");
+        assert!(open.errors.is_empty(), "{:?}", open.errors);
+        assert_eq!(open.wakes.len(), 1, "{open:?}");
+        assert_eq!(open.wakes[0].run_id, run_id);
+        assert_eq!(open.wakes[0].owner_session, "session-owner-1");
+        assert_eq!(open.wakes[0].report.id, run_id);
+        assert_eq!(open.wakes[0].report.status, WorkerStatus::Completed);
+        let ledger = read_delivery(&data, &run_id).expect("ledger").expect("claimed");
+        assert_eq!(ledger.channel, DeliveryChannel::HostWake);
+        assert_eq!(ledger.owner_session, "session-owner-1");
+
+        let again = tick_session_lifecycle(&data, "session-owner-1", now + 2_000, true, grace).expect("tick again");
+        assert!(again.wakes.is_empty(), "second tick must not wake again: {again:?}");
+        assert_eq!(read_delivery(&data, &run_id).expect("ledger").expect("claimed").claimed_at_ms, ledger.claimed_at_ms);
+
+        // A second session can never read or wake the first session's run.
+        let foreign = tick_session_lifecycle(&data, "session-owner-2", now + 3_000, true, grace).expect("foreign tick");
+        assert!(foreign.wakes.is_empty());
+        assert!(foreign.observed_runs.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

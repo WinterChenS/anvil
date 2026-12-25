@@ -1094,6 +1094,7 @@ impl SessionService {
         let turn = Turn {
             prompt: &adapter_prompt,
             images: &images,
+            owner_session: session_id,
         };
         let outcome = adapter.send_turn(&self.context, &opened, &turn, &cancel, &mut sink);
         closed.store(true, Ordering::SeqCst);

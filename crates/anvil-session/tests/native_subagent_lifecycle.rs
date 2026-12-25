@@ -29,22 +29,24 @@ use std::time::{Duration, Instant};
 
 use anvil_catalog::runtime::bundled::BundledPi;
 use anvil_session::native_lifecycle::{
-    apply_foreground_receipt, bind_runner_identity, build_wake_report, capture_parent_identity,
-    create_binding, decide_delivery, enforce_deadlines, lifecycle_gate, list_bindings,
-    list_processes,
-    observe_and_update, observe_run, parse_subagent_tool_event,
-    parse_subagent_tool_request, process_is_alive, read_delivery, reconcile_after_restart,
-    record_native_notify, record_native_notify_event, runner_command_token,
-    shutdown_owned_runs_for, terminate_owned_runner, verify_owned_runner, DeadlineOutcome,
-    DeliveryAction, NativeEventProjector, NativeNotifyOutcome, NativeProjection,
-    NativeProjectionContext, NativeRunDraft, NativeRunMode, NativeRunOperation, NativeRunState,
+    apply_foreground_receipt, attach_parent_identity_if_missing, bind_runner_identity,
+    build_wake_report, capture_parent_identity, create_binding, decide_delivery,
+    enforce_deadlines, lifecycle_gate, list_bindings, list_processes, load_binding, observe_and_update,
+    observe_run, parse_subagent_tool_event, parse_subagent_tool_request, process_is_alive,
+    read_delivery, reconcile_after_restart, record_native_notify, record_native_notify_event,
+    runner_command_token, shutdown_owned_runs_for, terminate_owned_runner,
+    tick_session_lifecycle, verify_owned_runner, DeadlineOutcome, DeliveryAction,
+    NativeEventProjector, NativeNotifyOutcome, NativeProjection, NativeProjectionContext,
+    NativeRunDraft, NativeRunMode, NativeRunOperation, NativeRunState, NativeSessionBridge,
     ProcessRow,
 };
 use anvil_session::native_subagents::{
     native_child_environment, native_extension_args, prepare_native_state, write_mode,
     ProcessIdentity, SubagentRuntimeMode,
 };
+use anvil_session::adapters::pi::PiAdapter;
 use anvil_session::subagents::{evidence_root, load_model_evidence, ModelCatalogEntry};
+use anvil_session::{Registry, RunStatus, SessionContext, SessionService, SessionSpec, Store};
 
 fn scratch(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -2735,4 +2737,375 @@ fn real_magpie_model_evidence_layers_without_content() {
         pi.stderr_text().len()
     );
     scenario.close("real-magpie-evidence");
+
+}
+
+/// PI-SUBAGENT-06 automatic host bridge end-to-end on a real bundled async
+/// single child: raw RPC records are projected into a durable binding/evidence
+/// document, the parent identity is attached at settle, the host observer
+/// defers while the parent Pi is alive, and after the parent exits the bounded
+/// observer claims exactly one host wake through the delivery ledger.
+#[test]
+#[ignore = "requires ANVIL_NATIVE_BUNDLE_DIR pointing at a bundle-pi staged tree"]
+fn real_fixture_automatic_bridge_observes_and_wakes_exactly_once() {
+    let scenario = Scenario::prepare_with_model(
+        "auto-bridge-real",
+        FixtureBehavior::new(
+            Some(serde_json::json!({
+                "agent": "scout",
+                "task": "FIXTURE_CHILD_TASK: reply with OK",
+                "async": true,
+                "timeoutMs": 30000,
+                "model": "fixture/family/model-a:low",
+                "label": "fixture-auto-real"
+            })),
+            2500,
+        ),
+        "fixture/family/model-a",
+    );
+    let mut pi = scenario.spawn_pi();
+    let state = pi.command("g1", "get_state", serde_json::json!({}), Duration::from_secs(30));
+    assert!(state.get("success") == Some(&serde_json::Value::Bool(true)), "get_state");
+    let prompt = pi.prompt("FIXTURE_PARENT_PROMPT: Use the subagent tool exactly once for the fixture task, then respond briefly.");
+    assert!(prompt.get("success") == Some(&serde_json::Value::Bool(true)), "prompt");
+    let first_settle = pi.wait_count(
+        |value| value.get("type").and_then(|kind| kind.as_str()) == Some("agent_settled"),
+        1,
+        Duration::from_secs(60),
+        "first settle",
+    );
+
+    let context = fixture_projector_context(&scenario);
+    let bridge = NativeSessionBridge::new(&scenario.data_dir, "session-owner-fixture")
+        .expect("automatic native bridge");
+    let mut projected_runs: Vec<String> = Vec::new();
+    let records = pi.records_matching(|_| true);
+    for (_ms, record) in &records {
+        if !matches!(
+            record.get("type").and_then(|kind| kind.as_str()),
+            Some("tool_execution_start")
+                | Some("tool_execution_update")
+                | Some("tool_execution_end")
+                | Some("message_start")
+                | Some("message_end")
+        ) {
+            continue;
+        }
+        for projection in bridge
+            .project_record(record, &context, now_ms())
+            .expect("automatic projection")
+        {
+            if let Some(run_id) = projection.run_id {
+                if !projected_runs.contains(&run_id) {
+                    projected_runs.push(run_id);
+                }
+            }
+        }
+    }
+    assert_eq!(projected_runs.len(), 1, "one async binding: {projected_runs:?}");
+    let run_id = projected_runs[0].clone();
+    let binding = list_bindings(&scenario.data_dir)
+        .expect("bindings")
+        .into_iter()
+        .find(|binding| binding.run_id == run_id)
+        .expect("automatic binding");
+    assert_eq!(binding.owner_session, "session-owner-fixture");
+    assert_eq!(binding.mode, NativeRunMode::Async);
+    assert_eq!(binding.operation, NativeRunOperation::Single);
+    assert_eq!(binding.state, NativeRunState::Running);
+    assert_eq!(binding.requested.model.as_deref(), Some("fixture/family/model-a"));
+    assert_eq!(binding.requested.thinking.as_deref(), Some("low"));
+    let evidence = load_model_evidence(&scenario.data_dir, &run_id)
+        .expect("load")
+        .expect("automatic evidence");
+    assert_eq!(evidence.owner_session, "session-owner-fixture");
+    assert_eq!(
+        evidence.requested_model.source,
+        anvil_session::subagents::SOURCE_EXPLICIT_TOOL_ARG
+    );
+
+    // Attach the live parent identity at settle, exactly as the gate-open
+    // PiAdapter does automatically (captured while its title is `pi`).
+    let rows = list_processes().expect("process table");
+    let parent = capture_parent_identity(pi.pid, &rows).expect("parent identity");
+    let attached =
+        attach_parent_identity_if_missing(&scenario.data_dir, &projected_runs, &parent, now_ms())
+            .expect("attach parent");
+    assert_eq!(attached, vec![run_id.clone()]);
+    assert_eq!(
+        load_binding(&scenario.data_dir, &run_id)
+            .expect("binding")
+            .parent,
+        Some(parent)
+    );
+
+    // While the parent is alive and the child is still running, the automatic
+    // observer defers and claims no ledger.
+    let live_tick = tick_session_lifecycle(
+        &scenario.data_dir,
+        "session-owner-fixture",
+        now_ms(),
+        true,
+        Duration::from_millis(200),
+    )
+    .expect("live tick");
+    assert!(live_tick.errors.is_empty(), "{:?}", live_tick.errors);
+    assert!(live_tick.wakes.is_empty(), "parent alive defers: {live_tick:?}");
+    assert!(read_delivery(&scenario.data_dir, &run_id).expect("ledger").is_none());
+
+    // Parent exits before the child completes; the observer then observes the
+    // authoritative status and claims exactly one host wake.
+    pi.close_stdin();
+    let exit_code = pi.wait_exit(Duration::from_secs(15));
+    assert_eq!(exit_code, 0, "parent exit");
+    let parent_exit_ms = pi.exit_ms.expect("exit ms");
+    let deadline = Instant::now() + Duration::from_secs(35);
+    let mut wakes = Vec::new();
+    let mut terminal_state = NativeRunState::Running;
+    while Instant::now() < deadline {
+        let tick = tick_session_lifecycle(
+            &scenario.data_dir,
+            "session-owner-fixture",
+            now_ms(),
+            true,
+            Duration::from_millis(200),
+        )
+        .expect("automatic tick");
+        assert!(tick.errors.is_empty(), "{:?}", tick.errors);
+        if let Some(binding) = list_bindings(&scenario.data_dir)
+            .expect("bindings")
+            .into_iter()
+            .find(|binding| binding.run_id == run_id)
+        {
+            terminal_state = binding.state;
+        }
+        wakes.extend(tick.wakes);
+        if terminal_state == NativeRunState::Completed && !wakes.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    assert_eq!(terminal_state, NativeRunState::Completed, "terminal state");
+    assert_eq!(wakes.len(), 1, "exactly one automatic host wake: {wakes:?}");
+    assert_eq!(wakes[0].run_id, run_id);
+    assert_eq!(wakes[0].owner_session, "session-owner-fixture");
+    assert_eq!(wakes[0].report.id, run_id);
+    let ledger = read_delivery(&scenario.data_dir, &run_id)
+        .expect("ledger")
+        .expect("host wake claimed");
+    assert_eq!(
+        ledger.channel,
+        anvil_session::native_lifecycle::DeliveryChannel::HostWake
+    );
+    let child_finished_ms = scenario.server.child_finished_ms(0).expect("child finished");
+    assert!(
+        parent_exit_ms < child_finished_ms,
+        "parent must exit before the child completes: parent={parent_exit_ms} child={child_finished_ms}"
+    );
+    let again = tick_session_lifecycle(
+        &scenario.data_dir,
+        "session-owner-fixture",
+        now_ms(),
+        true,
+        Duration::from_millis(200),
+    )
+    .expect("second tick");
+    assert!(again.wakes.is_empty(), "no duplicate wake: {again:?}");
+    // Evidence was refreshed from the bounded observer and still carries no
+    // prompt/child output text.
+    let evidence = load_model_evidence(&scenario.data_dir, &run_id)
+        .expect("load")
+        .expect("evidence");
+    assert_eq!(evidence.status, anvil_session::subagents::EVIDENCE_STATUS_REPORTED);
+    let raw = std::fs::read_to_string(
+        evidence_root(&scenario.data_dir)
+            .expect("root")
+            .join(format!("{run_id}.json")),
+    )
+    .expect("raw evidence");
+    assert!(!raw.contains("FIXTURE_CHILD_TASK"));
+    assert!(!raw.contains("FIXTURE_CHILD_OK"));
+    assert_eq!(scenario.server.child_requests(), 1, "no replay of the child");
+    let left = wait_residual_zero(&scenario, Duration::from_secs(10));
+    assert!(left.is_empty(), "residual processes: {left:?}");
+    println!(
+        "SUMMARY real_auto_bridge run_id={run_id} parent_pid={} first_settle_ms={first_settle} parent_exit_ms={parent_exit_ms} child_finished_ms={child_finished_ms} state={} wakes=1 delivery_channel={} child_requests=1 observed_assistant={} residual=0",
+        pi.pid,
+        terminal_state.as_str(),
+        ledger.channel.as_str(),
+        evidence.children.first().map(|child| child.observed_assistant.len()).unwrap_or(0)
+    );
+    scenario.close("auto-bridge-real");
+}
+
+/// PI-SUBAGENT-06 gate-open adapter path on the real bundled runtime: the
+/// isolated `PiAdapter::bundled_native` launches built-in Pi 1.11.0 with the
+/// validated `pi-subagents 0.91.0` policy, automatically projects raw RPC
+/// records into a durable binding/evidence document, attaches the parent
+/// identity at settle, and the automatic observer claims exactly one host wake
+/// after the parent exits. The production execution gate itself stays closed;
+/// this test drives the same adapter wiring directly under an isolated temp
+/// data root.
+#[test]
+#[ignore = "requires ANVIL_NATIVE_BUNDLE_DIR pointing at a bundle-pi staged tree"]
+fn real_fixture_native_adapter_projects_async_run_and_observer_wakes_once() {
+    let scenario = Scenario::prepare_with_model(
+        "native-adapter-auto",
+        FixtureBehavior::new(
+            Some(serde_json::json!({
+                "agent": "scout",
+                "task": "FIXTURE_CHILD_TASK: reply with OK",
+                "async": true,
+                "timeoutMs": 30000,
+                "model": "fixture/family/model-a:low",
+                "label": "fixture-native-adapter"
+            })),
+            2500,
+        ),
+        "fixture/family/model-a",
+    );
+    // Mount the fixture provider into the data root the way the host mounts
+    // its own Anvil provider state into the isolated native agent directory.
+    std::fs::copy(
+        scenario.agent_dir.join("models.json"),
+        scenario.data_dir.join("models.json"),
+    )
+    .expect("provider state in data root");
+    let catalog = vec![
+        ModelCatalogEntry {
+            provider: "fixture".into(),
+            id: "family/model-a".into(),
+            thinking_levels: vec!["off".into(), "low".into(), "high".into()],
+        },
+    ];
+    let adapter = PiAdapter::bundled_native(scenario.bundle.clone(), scenario.data_dir.clone(), catalog);
+    let mut registry = Registry::new();
+    registry.register(Arc::new(adapter)).expect("register native adapter");
+    let store = Store::open(&scenario.root.join("sessions.sqlite")).expect("store");
+    let state_dir = scenario.root.join("service-state");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
+    let mut service = SessionService::new(
+        store,
+        registry,
+        SessionContext {
+            state_dir,
+            run_timeout: Some(Duration::from_secs(90)),
+        },
+    );
+    let summary = service
+        .open(&SessionSpec {
+            runtime_id: "pi".into(),
+            model: "fixture/family/model-a".into(),
+            cwd: scenario.workspace.to_string_lossy().into_owned(),
+            title: Some("native adapter auto".into()),
+            allow_tools: true,
+            tools: Vec::new(),
+            thinking: "low".into(),
+            ..SessionSpec::default()
+        })
+        .expect("open native session");
+    let outcome = service
+        .send(
+            &summary.id,
+            "FIXTURE_PARENT_PROMPT: Use the subagent tool exactly once for the fixture task, then respond briefly.",
+        )
+        .expect("native send");
+    assert_eq!(outcome.run.status, RunStatus::Completed, "parent run completed: {:?}", outcome.run.error);
+    let bindings = list_bindings(&scenario.data_dir).expect("bindings");
+    assert_eq!(bindings.len(), 1, "automatic adapter binding: {bindings:?}");
+    let binding = &bindings[0];
+    let run_id = binding.run_id.clone();
+    assert_eq!(binding.owner_session, summary.id);
+    assert_eq!(binding.mode, NativeRunMode::Async);
+    assert_eq!(binding.operation, NativeRunOperation::Single);
+    assert_eq!(binding.agents, vec!["scout".to_string()]);
+    assert_eq!(binding.requested.model.as_deref(), Some("fixture/family/model-a"));
+    assert_eq!(binding.requested.thinking.as_deref(), Some("low"));
+    assert!(binding.parent.is_some(), "adapter attached the live parent identity at settle");
+    let evidence = load_model_evidence(&scenario.data_dir, &run_id)
+        .expect("load evidence")
+        .expect("adapter created evidence");
+    assert_eq!(evidence.owner_session, summary.id);
+    assert_eq!(
+        evidence.requested_model.source,
+        anvil_session::subagents::SOURCE_EXPLICIT_TOOL_ARG
+    );
+    assert_eq!(
+        evidence.requested_thinking.source,
+        anvil_session::subagents::SOURCE_MODEL_SUFFIX
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(35);
+    let mut wakes = Vec::new();
+    let mut final_state = binding.state;
+    while Instant::now() < deadline {
+        let tick = tick_session_lifecycle(
+            &scenario.data_dir,
+            &summary.id,
+            now_ms(),
+            true,
+            Duration::from_millis(200),
+        )
+        .expect("observer tick");
+        assert!(tick.errors.is_empty(), "{:?}", tick.errors);
+        if let Some(current) = list_bindings(&scenario.data_dir)
+            .expect("bindings")
+            .into_iter()
+            .find(|entry| entry.run_id == run_id)
+        {
+            final_state = current.state;
+        }
+        wakes.extend(tick.wakes);
+        if final_state == NativeRunState::Completed && !wakes.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    assert_eq!(final_state, NativeRunState::Completed, "async child terminal");
+    assert_eq!(wakes.len(), 1, "one host wake: {wakes:?}");
+    assert_eq!(wakes[0].run_id, run_id);
+    assert_eq!(wakes[0].owner_session, summary.id);
+    let ledger = read_delivery(&scenario.data_dir, &run_id)
+        .expect("ledger")
+        .expect("host wake ledger");
+    assert_eq!(
+        ledger.channel,
+        anvil_session::native_lifecycle::DeliveryChannel::HostWake
+    );
+    let evidence = load_model_evidence(&scenario.data_dir, &run_id)
+        .expect("load")
+        .expect("evidence after observer");
+    assert_eq!(evidence.status, anvil_session::subagents::EVIDENCE_STATUS_REPORTED);
+    assert!(
+        !evidence.children.is_empty() && !evidence.children[0].observed_assistant.is_empty(),
+        "observer observed child assistant metadata: {evidence:?}"
+    );
+    let raw = std::fs::read_to_string(
+        evidence_root(&scenario.data_dir)
+            .expect("root")
+            .join(format!("{run_id}.json")),
+    )
+    .expect("raw evidence");
+    assert!(!raw.contains("FIXTURE_CHILD_TASK"));
+    assert!(!raw.contains("FIXTURE_CHILD_OK"));
+    assert_eq!(scenario.server.child_requests(), 1, "no replay of the child");
+    let again = tick_session_lifecycle(
+        &scenario.data_dir,
+        &summary.id,
+        now_ms(),
+        true,
+        Duration::from_millis(200),
+    )
+    .expect("second tick");
+    assert!(again.wakes.is_empty(), "no duplicate wake: {again:?}");
+    let left = wait_residual_zero(&scenario, Duration::from_secs(10));
+    assert!(left.is_empty(), "residual processes: {left:?}");
+    println!(
+        "SUMMARY real_native_adapter run_id={run_id} owner_session={} state={} wakes=1 delivery_channel={} child_requests=1 observed_assistant={} residual=0",
+        binding.owner_session,
+        final_state.as_str(),
+        ledger.channel.as_str(),
+        evidence.children[0].observed_assistant.len()
+    );
+    scenario.close("native-adapter-auto");
 }

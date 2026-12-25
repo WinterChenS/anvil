@@ -241,6 +241,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::extensions::pi_extensions,
             crate::extensions::pi_subagent_install,
             crate::extensions::pi_subagent_update,
+            crate::session::native_subagents_status,
+            crate::session::native_subagents_control,
             crate::schedules::schedule_overview,
             crate::schedules::schedule_save,
             crate::schedules::schedule_delete,
@@ -619,6 +621,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             // starts on its own (a scheduled fire, a worker's report). Set
             // before any turn can run, so no wake-up is lost to a race.
             app.state::<SessionState>().set_host(app.handle().clone());
+            // PI-SUBAGENT-06: automatic native observer/wake loop, only when the
+            // explicit native switch is on and the native execution gate is
+            // open. The default legacy mode and the fail-closed gate never start
+            // it.
+            let native_data_dir = app.state::<HostState>().config.data_dir.clone();
+            if anvil_session::native_subagents::read_mode(&native_data_dir)
+                == anvil_session::native_subagents::SubagentRuntimeMode::Native
+                && anvil_session::native_subagents::native_execution_enabled()
+            {
+                crate::session::spawn_native_observer(app.handle().clone());
+            }
             // The scheduler: due rows become real turns, one thread per fire.
             crate::schedules::spawn(app.handle().clone());
             // The floating recorder: a second always-on-top window that keeps
@@ -877,12 +890,17 @@ fn start_bundled_runtime(app: &tauri::App) {
     }
 
     if subagent_mode == anvil_session::native_subagents::SubagentRuntimeMode::Native {
-        // Native mode is selected but PI-SUBAGENT-03/04 gates are not passed:
-        // keep legacy extension files/agents untouched and do not install
-        // legacy subagent/background extensions. Real conversations fail
-        // closed in `session.rs`; rollback is writing `legacy` to the switch.
+        // Native mode is selected: keep legacy extension files/agents
+        // untouched and do not install legacy subagent/background extensions.
+        // PI-SUBAGENT-03/04/05/06 are implemented, but the execution gate
+        // stays fail-closed until real isolated desktop acceptance and
+        // PI-SUBAGENT-09 pass; real conversations fail closed in `session.rs`,
+        // and rollback is writing `legacy` to the switch.
+        let reason = anvil_session::native_subagents::execution_block_reason(
+            &app.state::<HostState>().config.data_dir,
+        );
         host.config.log.info(&format!(
-            "pi-subagents: runtime mode=native (execution blocked pending PI-SUBAGENT-03/04; legacy extension install skipped)"
+            "pi-subagents: runtime mode=native (execution stays fail-closed: {reason}; legacy extension install skipped)"
         ));
     } else {
         // Delegation is part of the shipped runtime, not an optional plugin the

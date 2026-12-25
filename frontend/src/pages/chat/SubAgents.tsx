@@ -9,11 +9,30 @@
 // * the transcript says nothing at all about the child;
 // * the child's own transcript lives in a floating panel on the right, shaped
 //   like the main conversation: task, reasoning, tool calls, answer.
+//
+// PI-SUBAGENT-06 adds layered evidence (requested vs upstream effective /
+// resolved / host-observed model and thinking, never conflating them), honest
+// sync/async mode badges taken from normalized data, and trusted-UI controls
+// for host-owned native runs. Legacy rows and the old background-worker panel
+// stay unchanged; sensitive body/prompt/output content is collapsed and bounded.
 
 import { useEffect, useRef, useState } from 'react'
 import type { RefObject } from 'react'
-import type { RailSubAgent, RailSubAgentStep, WorkerInfo } from '../../chat/client'
+import type {
+  AssistantObservationView,
+  ChildModelEvidenceView,
+  ModelEvidenceView,
+  ModelValueView,
+  NativeControlAction,
+  NativeControlReceipt,
+  NativeRunView,
+  RailSubAgent,
+  RailSubAgentStep,
+  ReportedModelView,
+  WorkerInfo,
+} from '../../chat/client'
 import type { LiveSubAgent } from '../../chat/useChatSession'
+import { mergeModelEvidence } from '../../chat/useChatSession'
 import { imageSrc } from '../../chat/image'
 import type { MessageKey } from '../../i18n/catalogue'
 import { useI18n } from '../../i18n/LanguageProvider'
@@ -34,6 +53,20 @@ export interface SubAgentView {
   steps: RailSubAgentStep[]
   result: string
   error: string
+  /** Normalized explicit mode (`sync` | `async` | `unspecified`); empty when a legacy record never recorded one. */
+  mode: string
+  modeSource: string
+  operation: string
+  /** Native run id from the adapter payload, distinct from the turn `runId`. */
+  nativeRunId: string
+  toolCallId: string
+  requestedModel?: ModelValueView
+  requestedThinking?: ModelValueView
+  modelEvidence?: ModelEvidenceView
+  source: string
+  terminalReason: string
+  timedOut: boolean
+  asyncReceipt: boolean
 }
 
 export function isRunningStatus(status: string): boolean {
@@ -53,6 +86,18 @@ function fromRail(agent: RailSubAgent): SubAgentView {
     steps: agent.steps ?? [],
     result: agent.result ?? '',
     error: agent.error ?? '',
+    mode: agent.mode ?? '',
+    modeSource: agent.modeSource ?? '',
+    operation: agent.operation ?? '',
+    nativeRunId: agent.nativeRunId ?? '',
+    toolCallId: agent.toolCallId ?? '',
+    requestedModel: agent.requestedModel,
+    requestedThinking: agent.requestedThinking,
+    modelEvidence: agent.modelEvidence,
+    source: agent.source ?? '',
+    terminalReason: agent.terminalReason ?? '',
+    timedOut: agent.timedOut === true,
+    asyncReceipt: agent.asyncReceipt === true,
   }
 }
 
@@ -71,6 +116,18 @@ export function subAgentFromLive(agent: LiveSubAgent): SubAgentView {
     steps: agent.steps as RailSubAgentStep[],
     result: agent.result,
     error: agent.error,
+    mode: agent.mode ?? '',
+    modeSource: agent.modeSource ?? '',
+    operation: agent.operation ?? '',
+    nativeRunId: agent.nativeRunId ?? '',
+    toolCallId: agent.toolCallId ?? '',
+    requestedModel: agent.requestedModel,
+    requestedThinking: agent.requestedThinking,
+    modelEvidence: agent.modelEvidence,
+    source: agent.source ?? '',
+    terminalReason: agent.terminalReason ?? '',
+    timedOut: agent.timedOut === true,
+    asyncReceipt: agent.asyncReceipt === true,
   }
 }
 
@@ -110,6 +167,18 @@ export function mergeSubAgents(
       steps: next.steps.length > 0 ? next.steps : current.steps,
       result: next.result || current.result,
       error: next.error || current.error,
+      mode: next.mode || current.mode,
+      modeSource: next.modeSource || current.modeSource,
+      operation: next.operation || current.operation,
+      nativeRunId: next.nativeRunId || current.nativeRunId,
+      toolCallId: next.toolCallId || current.toolCallId,
+      requestedModel: next.requestedModel ?? current.requestedModel,
+      requestedThinking: next.requestedThinking ?? current.requestedThinking,
+      modelEvidence: mergeModelEvidence(current.modelEvidence, next.modelEvidence),
+      source: next.source || current.source,
+      terminalReason: next.terminalReason || current.terminalReason,
+      timedOut: next.timedOut || current.timedOut,
+      asyncReceipt: next.asyncReceipt || current.asyncReceipt,
     }
   }
   // Chronological, with the unfinished ones first: a running child is the thing
@@ -143,7 +212,273 @@ function workerDuration(ms: number): string {
   return `${hours}h ${minutes % 60}m`
 }
 
-export interface AgentActivityButtonProps {
+// ---------------------------------------------------------------------------
+// Text / evidence helpers
+// ---------------------------------------------------------------------------
+
+type Translate = (key: MessageKey, params?: Record<string, string | number>) => string
+
+const KNOWN_SOURCES = [
+  'explicit_tool_arg',
+  'explicit_task_arg',
+  'explicit_inherit',
+  'explicit_model_suffix',
+  'role_default',
+  'parent_inheritance',
+  'upstream_requested',
+  'upstream_result',
+  'upstream_status',
+  'upstream_resolved_model',
+  'child_assistant_message',
+  'child_session_assistant',
+  'subagent_notify',
+  'legacy_foreground_receipt',
+  'tool_receipt',
+  'tool_receipt_async_dir',
+  'binding',
+  'host_binding',
+  'runtime_event',
+] as const
+
+const SUPPORTED_STATUSES = [
+  'pending',
+  'running',
+  'waiting',
+  'completed',
+  'failed',
+  'interrupted',
+  'cancelled',
+  'timed_out',
+  'unknown',
+] as const
+
+const COMPARISONS = ['match', 'mismatch', 'unknown'] as const
+const EVIDENCE_STATUSES = ['unknown', 'requested_only', 'reported', 'changed', 'conflict'] as const
+
+function clipText(value: string, limit: number): { text: string; truncated: boolean } {
+  if (value.length <= limit) return { text: value, truncated: false }
+  return { text: `${value.slice(0, limit)}…`, truncated: true }
+}
+
+function sourceLabel(t: Translate, source: string | undefined): string {
+  const raw = (source ?? '').trim()
+  if ((KNOWN_SOURCES as readonly string[]).includes(raw)) {
+    return t(`chat.subagent.source.${raw}` as MessageKey)
+  }
+  const safe = /^[a-z0-9_.:-]{1,64}$/i.test(raw) ? raw : ''
+  const unknown = t('chat.subagent.source.unknown')
+  return safe && safe !== 'unknown' ? `${unknown} (${safe})` : unknown
+}
+
+function statusLabel(t: Translate, status: string): string {
+  const key = (SUPPORTED_STATUSES as readonly string[]).includes(status) ? status : 'unknown'
+  return t(`chat.subagent.status.${key}` as MessageKey)
+}
+
+function compareLabel(t: Translate, value: string | undefined): string {
+  const key = value && (COMPARISONS as readonly string[]).includes(value) ? value : 'unknown'
+  return t(`chat.subagent.compare.${key}` as MessageKey)
+}
+
+function evidenceStatusLabel(t: Translate, value: string | undefined): string {
+  const key =
+    value && (EVIDENCE_STATUSES as readonly string[]).includes(value) ? value : 'unknown'
+  return t(`chat.subagent.evidenceStatus.${key}` as MessageKey)
+}
+
+function modeLabel(t: Translate, mode: string | undefined): string {
+  if (mode === 'sync') return t('chat.activity.badge.sync')
+  if (mode === 'async') return t('chat.activity.badge.async')
+  return t('chat.activity.badge.modeUnspecified')
+}
+
+function normalizeMode(mode: string | undefined): 'sync' | 'async' | 'unspecified' {
+  if (mode === 'sync' || mode === 'async') return mode
+  return 'unspecified'
+}
+
+function reportedModelId(model: ReportedModelView | undefined): string {
+  if (!model) return ''
+  const provider = model.provider.trim()
+  const id = model.model.trim()
+  if (!id) return ''
+  return provider ? `${provider}/${id}` : id
+}
+
+function modelValueText(t: Translate, value: ModelValueView | undefined): string {
+  if (!value) return t('chat.subagent.model.unspecified')
+  if (
+    value.source === 'explicit_inherit' ||
+    value.source === 'parent_inheritance' ||
+    value.value === undefined
+  ) {
+    if (value.source === 'explicit_inherit' || value.source === 'parent_inheritance') {
+      return t('chat.subagent.model.inherited')
+    }
+    return t('chat.subagent.model.unspecified')
+  }
+  return value.value
+}
+
+function thinkingValueText(t: Translate, value: ModelValueView | undefined): string {
+  if (!value) return t('chat.subagent.model.unspecified')
+  if (value.source === 'explicit_inherit' || value.source === 'parent_inheritance') {
+    return t('chat.subagent.model.inherited')
+  }
+  return value.value ?? t('chat.subagent.model.unspecified')
+}
+
+function evidenceStatusOf(evidence: ModelEvidenceView | undefined): string | undefined {
+  return evidence?.modelStatus ?? evidence?.status
+}
+
+/** The child row a sub-agent id (`call_1#0`) belongs to, when evidence has several. */
+function childIndexOf(agentId: string): number | null {
+  const match = /#(\d+)$/.exec(agentId)
+  if (!match) return null
+  const index = Number(match[1])
+  return Number.isFinite(index) ? index : null
+}
+
+interface ResolvedEvidence {
+  evidence?: ModelEvidenceView
+  child?: ChildModelEvidenceView
+  requestedModel?: ModelValueView
+  requestedThinking?: ModelValueView
+  effectiveModel?: ReportedModelView
+  effectiveThinking?: ModelValueView
+  resolvedModel?: ReportedModelView
+  launchModel?: string
+  launchThinking?: string
+  observedAssistant: AssistantObservationView[]
+  conflicts: string[]
+  late: boolean
+  status?: string
+  requestedVsReported?: string
+  thinkingVsRequested?: string
+}
+
+function resolveEvidence(agent: SubAgentView, hostRun?: NativeRunView | null): ResolvedEvidence {
+  const evidence = mergeModelEvidence(agent.modelEvidence, hostRun?.modelEvidence)
+  const index = childIndexOf(agent.id)
+  const child =
+    (index !== null ? evidence?.children?.find((entry) => entry.index === index) : undefined) ??
+    evidence?.children?.[0]
+  const requestedModel =
+    child?.requestedModel ??
+    evidence?.requestedModel ??
+    agent.requestedModel ??
+    (!hostRun?.requested.model
+      ? undefined
+      : { value: hostRun.requested.model, source: 'binding' })
+  const requestedThinking =
+    child?.requestedThinking ??
+    evidence?.requestedThinking ??
+    agent.requestedThinking ??
+    (!hostRun?.requested.thinking
+      ? undefined
+      : { value: hostRun.requested.thinking, source: 'binding' })
+  const conflicts: string[] = []
+  for (const entry of [...(evidence?.conflicts ?? []), ...(child?.conflicts ?? [])]) {
+    if (!conflicts.includes(entry)) conflicts.push(entry)
+  }
+  return {
+    evidence,
+    child,
+    requestedModel,
+    requestedThinking,
+    effectiveModel: child?.effectiveModel ?? evidence?.effectiveModel,
+    effectiveThinking: child?.effectiveThinking ?? evidence?.effectiveThinking,
+    resolvedModel: child?.resolvedModel ?? evidence?.resolvedModel,
+    launchModel: child?.launchModel ?? evidence?.launchModel,
+    launchThinking: child?.launchThinking ?? evidence?.launchThinking,
+    observedAssistant: child?.observedAssistant ?? evidence?.observedAssistant ?? [],
+    conflicts,
+    late: Boolean(child?.late || evidence?.late),
+    status: child?.status ?? evidenceStatusOf(evidence),
+    requestedVsReported: child?.requestedVsReported,
+    thinkingVsRequested: child?.thinkingVsRequested,
+  }
+}
+
+function statusSourceCode(agent: SubAgentView, hostRun?: NativeRunView | null): string {
+  if (hostRun?.statusSource) return hostRun.statusSource
+  if (agent.source) return agent.source
+  if (agent.modeSource) return agent.modeSource
+  return 'runtime_event'
+}
+
+/** Merge host-owned status over the runtime/live record without inventing values. */
+function effectiveView(agent: SubAgentView, hostRun?: NativeRunView | null): SubAgentView {
+  if (!hostRun) return agent
+  return {
+    ...agent,
+    status: hostRun.state || agent.status,
+    mode: hostRun.mode || agent.mode,
+    modeSource: agent.modeSource || hostRun.statusSource,
+    operation: hostRun.operation || agent.operation,
+    nativeRunId: hostRun.runId || agent.nativeRunId,
+    toolCallId: hostRun.toolCallId || agent.toolCallId,
+    modelEvidence: mergeModelEvidence(agent.modelEvidence, hostRun.modelEvidence),
+  }
+}
+
+export function matchNativeRun(agent: SubAgentView, runs: NativeRunView[] | undefined): NativeRunView | null {
+  if (!runs || runs.length === 0) return null
+  return (
+    runs.find((run) => {
+      if (agent.nativeRunId && run.runId === agent.nativeRunId) return true
+      if (agent.toolCallId && (run.runId === agent.toolCallId || run.toolCallId === agent.toolCallId)) {
+        return true
+      }
+      if (run.runId === agent.id) return true
+      return false
+    }) ?? null
+  )
+}
+
+function viewFromNativeRun(run: NativeRunView): SubAgentView {
+  return {
+    id: run.runId,
+    name: run.agents.join(', ') || run.runId,
+    task: '',
+    model: run.requested.model ?? '',
+    status: run.state,
+    step: null,
+    turn: 0,
+    runId: '',
+    steps: [],
+    result: '',
+    error: '',
+    mode: run.mode,
+    modeSource: 'host_binding',
+    operation: run.operation,
+    nativeRunId: run.runId,
+    toolCallId: run.toolCallId ?? '',
+    requestedModel: run.modelEvidence?.requestedModel,
+    requestedThinking: run.modelEvidence?.requestedThinking,
+    modelEvidence: run.modelEvidence,
+    source: run.statusSource,
+    terminalReason: run.stateReason ?? '',
+    timedOut: run.state === 'timed_out',
+    asyncReceipt: run.mode === 'async',
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Activity button + panel
+// ---------------------------------------------------------------------------
+
+export interface NativeControlProps {
+  nativeRuns?: NativeRunView[]
+  nativeBusy?: string | null
+  nativeError?: string | null
+  nativeReceipt?: NativeControlReceipt | null
+  onNativeReattach?: (runId: string) => void
+  onNativeControl?: (runId: string, action: NativeControlAction) => void
+}
+
+export interface AgentActivityButtonProps extends NativeControlProps {
   agents: SubAgentView[]
   workers?: WorkerInfo[]
   open: boolean
@@ -172,6 +507,12 @@ export function AgentActivityButton({
   onArchive,
   onArchiveCompleted,
   onClose,
+  nativeRuns,
+  nativeBusy,
+  nativeError,
+  nativeReceipt,
+  onNativeReattach,
+  onNativeControl,
 }: AgentActivityButtonProps) {
   const { t } = useI18n()
   const triggerRef = useRef<HTMLButtonElement | null>(null)
@@ -207,7 +548,7 @@ export function AgentActivityButton({
   const running = agentCounts.running + runningWorkers.length
   const failed = agentCounts.failed
   const total = agents.length + runningWorkers.length
-  if (total === 0) return null
+  if (total === 0 && (nativeRuns?.length ?? 0) === 0) return null
   return (
     <>
       <button
@@ -263,6 +604,12 @@ export function AgentActivityButton({
           onArchiveCompleted={onArchiveCompleted ?? (() => undefined)}
           onClose={onClose ?? onToggle}
           panelRef={popoverRef}
+          nativeRuns={nativeRuns}
+          nativeBusy={nativeBusy}
+          nativeError={nativeError}
+          nativeReceipt={nativeReceipt}
+          onNativeReattach={onNativeReattach}
+          onNativeControl={onNativeControl}
         />
       ) : null}
     </>
@@ -300,6 +647,12 @@ export function SubAgentList({
   onArchiveCompleted,
   onClose,
   panelRef,
+  nativeRuns = [],
+  nativeBusy = null,
+  nativeError = null,
+  nativeReceipt = null,
+  onNativeReattach,
+  onNativeControl,
 }: {
   agents: SubAgentView[]
   workers?: WorkerInfo[]
@@ -309,7 +662,7 @@ export function SubAgentList({
   onArchiveCompleted: (ids: string[]) => void
   onClose: () => void
   panelRef?: RefObject<HTMLDivElement | null>
-}) {
+} & NativeControlProps) {
   const { t } = useI18n()
   const finishedIds = agents
     .filter((agent) => !isRunningStatus(agent.status))
@@ -317,7 +670,14 @@ export function SubAgentList({
   const runningAgents = agents.filter((agent) => isRunningStatus(agent.status))
   const finishedAgents = agents.filter((agent) => !isRunningStatus(agent.status))
   const runningWorkers = workers.filter((worker) => worker.status === 'running')
-  const hasContent = agents.length > 0 || runningWorkers.length > 0
+  const matchedRunIds = new Set<string>()
+  for (const agent of agents) {
+    const run = matchNativeRun(agent, nativeRuns)
+    if (run) matchedRunIds.add(run.runId)
+  }
+  const nativeOnlyRuns = nativeRuns.filter((run) => !matchedRunIds.has(run.runId))
+  const hasContent =
+    agents.length > 0 || runningWorkers.length > 0 || nativeOnlyRuns.length > 0
   return (
     <div
       ref={panelRef}
@@ -325,6 +685,12 @@ export function SubAgentList({
       data-testid="chat-subagent-popover"
       role="dialog"
       aria-label={t('chat.activity.panel.title')}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.stopPropagation()
+          onClose()
+        }
+      }}
     >
       <div className="chat-subagent-popover-head">
         <Icon name="layers" size={12} />
@@ -359,6 +725,7 @@ export function SubAgentList({
             <SubAgentRow
               key={agent.id}
               agent={agent}
+              nativeRun={matchNativeRun(agent, nativeRuns)}
               activeId={activeId}
               onOpen={onOpen}
               onArchive={onArchive}
@@ -398,6 +765,7 @@ export function SubAgentList({
             <SubAgentRow
               key={agent.id}
               agent={agent}
+              nativeRun={matchNativeRun(agent, nativeRuns)}
               activeId={activeId}
               onOpen={onOpen}
               onArchive={onArchive}
@@ -405,27 +773,58 @@ export function SubAgentList({
           ))}
         </ul>
       )}
+      {nativeOnlyRuns.length > 0 ? (
+        <section className="chat-native-runs" data-testid="chat-native-runs">
+          <div className="chat-native-runs-title">{t('chat.native.section.title')}</div>
+          <ul className="chat-subagent-list">
+            {nativeOnlyRuns.map((run) => (
+              <NativeRunRow
+                key={`native:${run.runId}`}
+                run={run}
+                busy={nativeBusy}
+                error={nativeError}
+                receipt={nativeReceipt}
+                onReattach={onNativeReattach}
+                onControl={onNativeControl}
+              />
+            ))}
+          </ul>
+        </section>
+      ) : null}
     </div>
   )
 }
 
 function SubAgentRow({
   agent,
+  nativeRun,
   activeId,
   onOpen,
   onArchive,
 }: {
   agent: SubAgentView
+  nativeRun?: NativeRunView | null
   activeId: string | null
   onOpen: (id: string) => void
   onArchive: (id: string) => void
 }) {
   const { t } = useI18n()
-  const live = isRunningStatus(agent.status)
+  const view = effectiveView(agent, nativeRun)
+  const live = isRunningStatus(view.status)
+  const resolved = resolveEvidence(view, nativeRun)
+  const mode = normalizeMode(view.mode)
+  const source = statusSourceCode(view, nativeRun)
+  const requested = modelValueText(t, resolved.requestedModel)
+  const effective = resolved.effectiveModel
+    ? reportedModelId(resolved.effectiveModel)
+    : t('chat.subagent.model.unconfirmed')
+  const statusText = statusLabel(t, view.status)
   return (
     <li
       className={`chat-subagent-item${agent.id === activeId ? ' is-active' : ''}`}
       data-kind="subagent"
+      data-mode={mode}
+      data-status-source={source}
     >
       <button
         type="button"
@@ -434,7 +833,7 @@ function SubAgentRow({
         data-agent={agent.id}
         onClick={() => onOpen(agent.id)}
       >
-        <span className={`chat-subagent-dot${live ? ' is-live' : ''}`} data-status={agent.status} />
+        <span className={`chat-subagent-dot${live ? ' is-live' : ''}`} data-status={view.status} />
         <span className="chat-subagent-item-copy">
           <span className="chat-subagent-item-name">
             <span
@@ -443,13 +842,32 @@ function SubAgentRow({
             >
               {t('chat.activity.badge.subagent')}
             </span>
-            {agent.name || t('chat.subagent.unnamed')}
-            {agent.step !== null ? <small>{t('chat.subagent.step', { step: agent.step })}</small> : null}
+            <span
+              className="chat-subagent-item-tag is-mode"
+              data-testid="chat-subagent-row-mode"
+              data-mode={mode}
+            >
+              {modeLabel(t, mode)}
+            </span>
+            {view.name || t('chat.subagent.unnamed')}
+            {view.step !== null ? (
+              <small>{t('chat.subagent.step', { step: view.step })}</small>
+            ) : null}
           </span>
-          <span className="chat-subagent-item-task">{agent.task || agent.result || agent.error}</span>
+          <span className="chat-subagent-item-task">{view.task || view.result || view.error}</span>
+          <span
+            className="chat-subagent-item-evidence"
+            data-testid="chat-subagent-row-models"
+            data-effective={resolved.effectiveModel ? 'reported' : 'unconfirmed'}
+            data-model-status={resolved.status ?? 'unknown'}
+            data-requested-source={resolved.requestedModel?.source ?? 'unknown'}
+          >
+            {t('chat.subagent.model.requested')}: {requested} ·{' '}
+            {t('chat.subagent.model.effective')}: {effective}
+          </span>
           <span className="chat-subagent-item-meta">
-            {agent.turn > 0 ? `${t('chat.subagent.panel.turn', { turn: agent.turn })} · ` : ''}
-            {t(`chat.subagent.status.${agent.status}` as MessageKey)}
+            {view.turn > 0 ? `${t('chat.subagent.panel.turn', { turn: view.turn })} · ` : ''}
+            {statusText} · {sourceLabel(t, source)}
           </span>
         </span>
       </button>
@@ -466,8 +884,426 @@ function SubAgentRow({
   )
 }
 
+function NativeRunRow({
+  run,
+  busy,
+  error,
+  receipt,
+  onReattach,
+  onControl,
+}: {
+  run: NativeRunView
+  busy: string | null
+  error: string | null
+  receipt: NativeControlReceipt | null
+  onReattach?: (runId: string) => void
+  onControl?: (runId: string, action: NativeControlAction) => void
+}) {
+  const { t } = useI18n()
+  const view = viewFromNativeRun(run)
+  const resolved = resolveEvidence(view, run)
+  const mode = normalizeMode(run.mode)
+  const requested = modelValueText(t, resolved.requestedModel)
+  const effective = resolved.effectiveModel
+    ? reportedModelId(resolved.effectiveModel)
+    : t('chat.subagent.model.unconfirmed')
+  return (
+    <li
+      className="chat-subagent-item chat-native-run-item"
+      data-testid="chat-native-run"
+      data-kind="native-run"
+      data-run-id={run.runId}
+      data-state={run.state}
+      data-mode={mode}
+    >
+      <div className="chat-subagent-item-copy">
+        <span className="chat-subagent-item-name">
+          <span
+            className="chat-subagent-item-tag is-subagent"
+            data-testid="chat-activity-kind"
+          >
+            {t('chat.activity.badge.subagent')}
+          </span>
+          <span
+            className="chat-subagent-item-tag is-mode"
+            data-testid="chat-native-run-mode"
+            data-mode={mode}
+          >
+            {modeLabel(t, mode)}
+          </span>
+          {run.agents.join(', ') || t('chat.subagent.unnamed')}
+        </span>
+        <span className="chat-subagent-item-evidence">
+          {t('chat.subagent.model.requested')}: {requested} ·{' '}
+          {t('chat.subagent.model.effective')}: {effective}
+        </span>
+        <span className="chat-subagent-item-meta">
+          {t('chat.native.state')}: {statusLabel(t, run.state)} ·{' '}
+          {sourceLabel(t, run.statusSource)}
+        </span>
+        <details className="chat-subagent-native-evidence">
+          <summary>{t('chat.subagent.evidence.title')}</summary>
+          <ModelEvidencePanel agent={view} hostRun={run} />
+        </details>
+        <NativeRunControls
+          run={run}
+          busy={busy}
+          error={error}
+          receipt={receipt}
+          onReattach={onReattach}
+          onControl={onControl}
+        />
+      </div>
+    </li>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Native trusted-UI controls
+// ---------------------------------------------------------------------------
+
+const CONFIRM_MESSAGE: Record<string, MessageKey> = {
+  stop: 'chat.native.confirm.stop',
+  interrupt: 'chat.native.confirm.interrupt',
+  resume: 'chat.native.confirm.resume',
+  steer: 'chat.native.control.steerUnsupported',
+}
+
+const CONTROL_LABEL: Record<string, MessageKey> = {
+  stop: 'chat.native.control.stop',
+  interrupt: 'chat.native.control.interrupt',
+  resume: 'chat.native.control.resume',
+}
+
+export function NativeRunControls({
+  run,
+  busy = null,
+  error = null,
+  receipt = null,
+  onReattach,
+  onControl,
+}: {
+  run: NativeRunView
+  busy?: string | null
+  error?: string | null
+  receipt?: NativeControlReceipt | null
+  onReattach?: (runId: string) => void
+  onControl?: (runId: string, action: NativeControlAction) => void
+}) {
+  const { t } = useI18n()
+  const [confirming, setConfirming] = useState<NativeControlAction | null>(null)
+  useEffect(() => {
+    setConfirming(null)
+  }, [run.runId])
+  const runBusy =
+    busy !== null &&
+    (busy === `reattach:${run.runId}` || busy.startsWith(`${run.runId}:`))
+  const supported = new Set(run.supportedControls)
+  const actions: NativeControlAction[] = []
+  if (supported.has('interrupt')) actions.push('interrupt')
+  if (supported.has('stop')) actions.push('stop')
+  if (supported.has('resume')) actions.push('resume')
+  return (
+    <div className="chat-native-controls" data-testid="chat-native-controls">
+      <div className="chat-native-control-buttons">
+        <button
+          type="button"
+          className="chat-btn chat-btn-sm"
+          data-testid="chat-native-control-reattach"
+          disabled={runBusy || !onReattach}
+          onClick={() => onReattach?.(run.runId)}
+        >
+          {t('chat.native.control.reattach')}
+        </button>
+        {actions.map((action) => (
+          <button
+            key={action}
+            type="button"
+            className="chat-btn chat-btn-sm"
+            data-testid={`chat-native-control-${action}`}
+            disabled={runBusy || !onControl}
+            onClick={() => setConfirming(action)}
+          >
+            {t(CONTROL_LABEL[action])}
+          </button>
+        ))}
+        <button
+          type="button"
+          className="chat-btn chat-btn-sm"
+          data-testid="chat-native-control-steer"
+          data-supported="false"
+          disabled
+          title={t('chat.native.control.steerUnsupported')}
+          aria-label={`${t('chat.native.control.steer')}: ${t('chat.native.control.steerUnsupported')}`}
+        >
+          {t('chat.native.control.steer')}
+        </button>
+      </div>
+      {runBusy ? (
+        <span className="chat-native-sending" data-testid="chat-native-sending">
+          {t('chat.native.sending')}
+        </span>
+      ) : null}
+      {confirming ? (
+        <div className="chat-native-confirm" data-testid="chat-native-confirm" role="group">
+          <span>{t(CONFIRM_MESSAGE[confirming] ?? 'chat.native.control.steerUnsupported')}</span>
+          <button
+            type="button"
+            className="chat-btn chat-btn-sm"
+            data-testid="chat-native-confirm-cancel"
+            onClick={() => setConfirming(null)}
+          >
+            {t('chat.native.control.cancel')}
+          </button>
+          <button
+            type="button"
+            className="chat-btn chat-btn-sm"
+            data-testid="chat-native-confirm-ok"
+            disabled={runBusy}
+            onClick={() => {
+              const action = confirming
+              setConfirming(null)
+              if (action && action !== 'steer') onControl?.(run.runId, action)
+            }}
+          >
+            {t('chat.native.control.confirm')}
+          </button>
+        </div>
+      ) : null}
+      {receipt && receipt.runId === run.runId ? (
+        <div
+          className="chat-native-receipt"
+          data-testid="chat-native-receipt"
+          data-phase={receipt.phase}
+          data-started={String(receipt.started)}
+          data-state={receipt.state}
+        >
+          <b>{t('chat.native.receipt.title')}</b>{' '}
+          {receipt.phase === 'planned'
+            ? t('chat.native.receipt.planned')
+            : t('chat.native.receipt.applied')}
+        </div>
+      ) : null}
+      {error ? (
+        <div className="chat-native-error" data-testid="chat-native-error" role="alert">
+          {t('chat.native.error', { message: error })}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Evidence panel
+// ---------------------------------------------------------------------------
+
+function EvidenceValue({
+  testId,
+  label,
+  value,
+  source,
+  data,
+  hint,
+}: {
+  testId: string
+  label: string
+  value: string
+  source?: string
+  data?: Record<string, string>
+  hint?: string
+}) {
+  return (
+    <div className="chat-subagent-evidence-row" data-testid={testId} data-source={source ?? ''} {...data}>
+      <span className="chat-subagent-evidence-label">{label}</span>
+      <span className="chat-subagent-evidence-value">{value}</span>
+      {source ? <small className="chat-subagent-evidence-source">{source}</small> : null}
+      {hint ? <small className="chat-subagent-evidence-hint">{hint}</small> : null}
+    </div>
+  )
+}
+
+function ModelEvidencePanel({
+  agent,
+  hostRun,
+}: {
+  agent: SubAgentView
+  hostRun?: NativeRunView | null
+}) {
+  const { t } = useI18n()
+  const view = effectiveView(agent, hostRun)
+  const resolved = resolveEvidence(view, hostRun)
+  const mode = normalizeMode(view.mode)
+  const statusSource = statusSourceCode(view, hostRun)
+  const evidenceStatus = resolved.status ?? 'unknown'
+  const effectiveSource = resolved.effectiveModel?.source
+  const effectiveText = resolved.effectiveModel
+    ? reportedModelId(resolved.effectiveModel)
+    : t('chat.subagent.model.unconfirmed')
+  const resolvedText = resolved.resolvedModel
+    ? reportedModelId(resolved.resolvedModel)
+    : t('chat.subagent.model.notReported')
+  const requestedThinking = thinkingValueText(
+    t,
+    resolved.requestedThinking ?? { source: 'unknown' },
+  )
+  const effectiveThinking = resolved.effectiveThinking?.value
+    ? resolved.effectiveThinking.value
+    : t('chat.subagent.model.unconfirmed')
+  const observed = resolved.observedAssistant
+  return (
+    <section
+      className="chat-subagent-evidence"
+      data-testid="chat-subagent-evidence"
+      data-status={evidenceStatus}
+      data-late={resolved.late ? 'true' : 'false'}
+    >
+      <div className="chat-subagent-evidence-row">
+        <span className="chat-subagent-evidence-label">{t('chat.subagent.mode.label')}</span>
+        <span data-testid="chat-subagent-evidence-mode" data-mode={mode}>
+          {modeLabel(t, mode)}
+        </span>
+        <small>{sourceLabel(t, view.modeSource || (hostRun ? 'host_binding' : 'runtime_event'))}</small>
+      </div>
+      <EvidenceValue
+        testId="chat-subagent-role"
+        label={t('chat.subagent.role.label')}
+        value={view.name || t('chat.subagent.unnamed')}
+      />
+      <EvidenceValue
+        testId="chat-subagent-status-source"
+        label={t('chat.subagent.statusSource')}
+        value={sourceLabel(t, statusSource)}
+      />
+      {view.error || view.terminalReason ? (
+        <EvidenceValue
+          testId="chat-subagent-error-source"
+          label={t('chat.subagent.errorSource')}
+          value={sourceLabel(t, statusSource)}
+          hint={view.terminalReason || undefined}
+        />
+      ) : null}
+      <EvidenceValue
+        testId="chat-subagent-requested-model"
+        label={t('chat.subagent.model.requested')}
+        value={modelValueText(t, resolved.requestedModel)}
+        source={sourceLabel(t, resolved.requestedModel?.source ?? 'unknown')}
+      />
+      <EvidenceValue
+        testId="chat-subagent-effective-model"
+        label={t('chat.subagent.model.effective')}
+        value={effectiveText}
+        source={
+          resolved.effectiveModel
+            ? sourceLabel(t, effectiveSource)
+            : t('chat.subagent.model.unconfirmed')
+        }
+        data={{ 'data-reported': resolved.effectiveModel ? 'true' : 'false' }}
+      />
+      <EvidenceValue
+        testId="chat-subagent-resolved-model"
+        label={t('chat.subagent.model.resolved')}
+        value={resolvedText}
+        source={
+          resolved.resolvedModel
+            ? sourceLabel(t, resolved.resolvedModel.source)
+            : t('chat.subagent.model.notReported')
+        }
+      />
+      <div
+        className="chat-subagent-evidence-row chat-subagent-evidence-observed"
+        data-testid="chat-subagent-observed-model"
+        data-observed={observed.length > 0 ? 'true' : 'false'}
+      >
+        <span className="chat-subagent-evidence-label">
+          {t('chat.subagent.model.observed')}
+        </span>
+        {observed.length === 0 ? (
+          <span className="chat-subagent-evidence-value">
+            {t('chat.subagent.model.unconfirmed')}
+          </span>
+        ) : (
+          <ul className="chat-subagent-observed-list">
+            {observed.slice(0, 8).map((row, index) => (
+              <li key={`${row.provider}/${row.model}/${row.assistantTurn}/${row.source}/${index}`}>
+                {t('chat.subagent.model.observedEntry', {
+                  model: reportedModelId({
+                    provider: row.provider,
+                    model: row.model,
+                    source: row.source,
+                  }),
+                  turn: row.assistantTurn,
+                  source: sourceLabel(t, row.source),
+                })}
+                {row.thinking ? ` · ${row.thinking}` : ''}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+      <EvidenceValue
+        testId="chat-subagent-requested-thinking"
+        label={t('chat.subagent.thinking.requested')}
+        value={requestedThinking}
+        source={sourceLabel(t, resolved.requestedThinking?.source ?? 'unknown')}
+      />
+      <EvidenceValue
+        testId="chat-subagent-effective-thinking"
+        label={t('chat.subagent.thinking.effective')}
+        value={effectiveThinking}
+        source={
+          resolved.effectiveThinking
+            ? sourceLabel(t, resolved.effectiveThinking.source)
+            : t('chat.subagent.model.unconfirmed')
+        }
+        data={{ 'data-reported': resolved.effectiveThinking?.value ? 'true' : 'false' }}
+      />
+      <div className="chat-subagent-evidence-row" data-testid="chat-subagent-comparison">
+        <span className="chat-subagent-evidence-label">{t('chat.subagent.comparison.label')}</span>
+        <span>
+          {t('chat.subagent.comparison.requestedVsReported')}:{' '}
+          {compareLabel(t, resolved.requestedVsReported)} ·{' '}
+          {t('chat.subagent.comparison.thinkingVsRequested')}:{' '}
+          {compareLabel(t, resolved.thinkingVsRequested)} · {t('chat.subagent.evidence.status')}:{' '}
+          {evidenceStatusLabel(t, evidenceStatus)}
+        </span>
+      </div>
+      {resolved.late ? (
+        <div className="chat-subagent-evidence-late" data-testid="chat-subagent-late">
+          {t('chat.subagent.evidence.late')}
+        </div>
+      ) : null}
+      {resolved.conflicts.length > 0 ? (
+        <div className="chat-subagent-evidence-row" data-testid="chat-subagent-conflicts">
+          <span className="chat-subagent-evidence-label">
+            {t('chat.subagent.evidence.conflicts')}
+          </span>
+          <ul>
+            {resolved.conflicts.slice(0, 8).map((entry) => (
+              <li key={entry}>{clipText(entry, 240).text}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+    </section>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Child transcript pieces (bounded + collapsed)
+// ---------------------------------------------------------------------------
+
+const TOOL_OUTPUT_LIMIT = 2_000
+const TEXT_LIMIT = 4_000
+const TASK_LIMIT = 4_000
+const RESULT_LIMIT = 4_000
+
+function bounded(text: string, limit: number) {
+  return clipText(text, limit)
+}
+
 /** One tool call in the child's transcript. */
 function ToolStep({ step }: { step: RailSubAgentStep }) {
+  const { t } = useI18n()
   const raw = typeof step.args === 'string' ? step.args : step.args == null ? '' : JSON.stringify(step.args)
   // `bash` is the common case and its arguments already are a command line:
   // showing `{"command":"ls -la"}` instead of `ls -la` is noise.
@@ -487,6 +1323,7 @@ function ToolStep({ step }: { step: RailSubAgentStep }) {
       : step.output == null
         ? ''
         : JSON.stringify(step.output, null, 2)
+  const boundedOutput = bounded(output, TOOL_OUTPUT_LIMIT)
   const tone = step.ok === true ? ' is-ok' : step.ok === false ? ' is-failed' : ' is-pending'
   return (
     <div
@@ -498,7 +1335,17 @@ function ToolStep({ step }: { step: RailSubAgentStep }) {
         <b>{step.name || 'tool'}</b>
         {summary ? <code title={summary}>{summary}</code> : null}
       </div>
-      {output ? <pre>{output}</pre> : null}
+      {output ? (
+        <details className="chat-subagent-tool-output" data-testid="chat-subagent-tool-output">
+          <summary>{t('chat.subagent.body.collapsed')}</summary>
+          <pre>{boundedOutput.text}</pre>
+          {boundedOutput.truncated ? (
+            <p className="chat-subagent-truncated" data-testid="chat-subagent-truncated">
+              {t('chat.subagent.truncated')}
+            </p>
+          ) : null}
+        </details>
+      ) : null}
     </div>
   )
 }
@@ -509,12 +1356,24 @@ export function SubAgentDrawer({
   onClose,
   onArchive,
   onReturn,
+  nativeRun = null,
+  nativeBusy = null,
+  nativeError = null,
+  nativeReceipt = null,
+  onNativeReattach,
+  onNativeControl,
 }: {
   agent: SubAgentView | null
   onClose: () => void
   onArchive: (id: string) => void
   /** Go back to the parent turn that delegated this child. */
   onReturn?: (runId: string, turn: number) => void
+  nativeRun?: NativeRunView | null
+  nativeBusy?: string | null
+  nativeError?: string | null
+  nativeReceipt?: NativeControlReceipt | null
+  onNativeReattach?: (runId: string) => void
+  onNativeControl?: (runId: string, action: NativeControlAction) => void
 }) {
   const { t } = useI18n()
   const body = useRef<HTMLDivElement | null>(null)
@@ -529,24 +1388,59 @@ export function SubAgentDrawer({
   }, [steps, agent?.id])
 
   if (!agent) return null
-  const live = isRunningStatus(agent.status)
-  const tools = agent.steps.filter((step) => step.kind === 'tool').length
+  const view = effectiveView(agent, nativeRun)
+  const live = isRunningStatus(view.status)
+  const tools = view.steps.filter((step) => step.kind === 'tool').length
+  const mode = normalizeMode(view.mode)
+  const task = bounded(view.task, TASK_LIMIT)
+  const result = bounded(view.result, RESULT_LIMIT)
+  const runIdForControls = nativeRun?.runId ?? (view.nativeRunId || '')
+  const hasNativeControls = Boolean(nativeRun || runIdForControls)
+  const syntheticRun: NativeRunView | null =
+    nativeRun ??
+    (runIdForControls
+      ? {
+          runId: runIdForControls,
+          toolCallId: view.toolCallId || undefined,
+          mode: view.mode || 'unspecified',
+          operation: view.operation || 'unspecified',
+          agents: view.name ? [view.name] : [],
+          requested: {},
+          state: view.status,
+          stateReason: view.terminalReason || undefined,
+          requiresUserAction: false,
+          createdAtMs: 0,
+          hostDeadlineAtMs: 0,
+          deadlineSource: 'unknown',
+          hasParent: false,
+          hasRunner: false,
+          modelEvidence: view.modelEvidence,
+          statusSource: statusSourceCode(view, nativeRun),
+          supportedControls: [],
+          steerSupported: false,
+        }
+      : null)
   return (
     <aside
       className="chat-subagent-drawer"
       data-testid="chat-subagent-drawer"
       data-agent={agent.id}
-      data-status={agent.status}
-      aria-label={agent.name || t('chat.subagent.unnamed')}
+      data-status={view.status}
     >
       <header className="chat-subagent-drawer-head">
-        <span className={`chat-subagent-dot${live ? ' is-live' : ''}`} data-status={agent.status} />
+        <span className={`chat-subagent-dot${live ? ' is-live' : ''}`} data-status={view.status} />
         <div className="chat-subagent-drawer-title">
-          <b>{agent.name || t('chat.subagent.unnamed')}</b>
+          <b>{view.name || t('chat.subagent.unnamed')}</b>
           <small>
-            {t(`chat.subagent.status.${agent.status}` as MessageKey)}
-            {agent.turn > 0 ? ` · ${t('chat.subagent.panel.turn', { turn: agent.turn })}` : ''}
-            {agent.model ? ` · ${agent.model}` : ''}
+            <span
+              className="chat-subagent-item-tag is-mode"
+              data-testid="chat-subagent-drawer-mode"
+              data-mode={mode}
+            >
+              {modeLabel(t, mode)}
+            </span>{' '}
+            {statusLabel(t, view.status)}
+            {view.turn > 0 ? ` · ${t('chat.subagent.panel.turn', { turn: view.turn })}` : ''}
             {tools > 0 ? ` · ${t('chat.subagent.tools', { count: tools })}` : ''}
           </small>
         </div>
@@ -586,16 +1480,34 @@ export function SubAgentDrawer({
             </button>
           ) : null}
         </p>
-        {agent.task ? (
-          <section className="chat-subagent-brief" data-testid="chat-subagent-brief">
-            <span className="chat-subagent-label">{t('chat.subagent.task')}</span>
+        <ModelEvidencePanel agent={agent} hostRun={nativeRun} />
+        {hasNativeControls && syntheticRun ? (
+          <NativeRunControls
+            run={syntheticRun}
+            busy={nativeBusy}
+            error={nativeError}
+            receipt={nativeReceipt}
+            onReattach={onNativeReattach || (() => undefined)}
+            onControl={onNativeControl || (() => undefined)}
+          />
+        ) : null}
+        {view.task ? (
+          <details className="chat-subagent-brief" data-testid="chat-subagent-brief">
+            <summary>
+              {t('chat.subagent.task')} · {t('chat.subagent.body.collapsed')}
+            </summary>
             <div className="chat-prose chat-markdown">
-              <Markdown text={agent.task} sources={0} onCite={() => undefined} />
+              <Markdown text={task.text} sources={0} onCite={() => undefined} />
             </div>
-          </section>
+            {task.truncated ? (
+              <p className="chat-subagent-truncated" data-testid="chat-subagent-truncated">
+                {t('chat.subagent.truncated')}
+              </p>
+            ) : null}
+          </details>
         ) : null}
 
-        {agent.steps.length === 0 ? (
+        {view.steps.length === 0 ? (
           <p className="chat-subagent-empty" data-testid="chat-subagent-waiting">
             {live ? (
               <>
@@ -607,55 +1519,90 @@ export function SubAgentDrawer({
             )}
           </p>
         ) : (
-          agent.steps.map((step, index) =>
-            step.kind === 'image' && step.image ? (
-              <figure
-                className="chat-subagent-image"
-                key={`${agent.id}-step-${index}`}
-                data-testid="chat-subagent-image"
-              >
-                <img src={imageSrc(step.image)} alt={t('chat.tool.imageAlt')} />
-                <figcaption>{t('chat.tool.imageCaption', { tool: agent.name || 'agent' })}</figcaption>
-              </figure>
-            ) : step.kind === 'text' ? (
-              step.channel === 'thinking' ? (
-                <details className="chat-subagent-think" key={`${agent.id}-step-${index}`}>
-                  <summary>
-                    <Icon name="brain" size={11} />
-                    {t('chat.subagent.thinking')}
-                    <span className="chat-subagent-think-size">
-                      {t('chat.live.thinking', { count: (step.text ?? '').length })}
-                    </span>
-                  </summary>
-                  <div className="chat-prose chat-markdown">
-                    <Markdown text={step.text ?? ''} sources={0} onCite={() => undefined} />
-                  </div>
-                </details>
-              ) : (
+          view.steps.map((step, index) => {
+            if (step.kind === 'image' && step.image) {
+              return (
+                <figure
+                  className="chat-subagent-image"
+                  key={`${agent.id}-step-${index}`}
+                  data-testid="chat-subagent-image"
+                >
+                  <img src={imageSrc(step.image)} alt={t('chat.tool.imageAlt')} />
+                  <figcaption>
+                    {t('chat.tool.imageCaption', { tool: view.name || 'agent' })}
+                  </figcaption>
+                </figure>
+              )
+            }
+            if (step.kind === 'text') {
+              const boundedStep = bounded(step.text ?? '', TEXT_LIMIT)
+              if (step.channel === 'thinking') {
+                return (
+                  <details className="chat-subagent-think" key={`${agent.id}-step-${index}`}>
+                    <summary>
+                      <Icon name="brain" size={11} />
+                      {t('chat.subagent.thinking')}
+                      <span className="chat-subagent-think-size">
+                        {t('chat.live.thinking', { count: (step.text ?? '').length })}
+                      </span>
+                    </summary>
+                    <div className="chat-prose chat-markdown">
+                      <Markdown text={boundedStep.text} sources={0} onCite={() => undefined} />
+                    </div>
+                    {boundedStep.truncated ? (
+                      <p
+                        className="chat-subagent-truncated"
+                        data-testid="chat-subagent-truncated"
+                      >
+                        {t('chat.subagent.truncated')}
+                      </p>
+                    ) : null}
+                  </details>
+                )
+              }
+              return (
                 <div
                   className="chat-prose chat-markdown chat-subagent-text"
                   key={`${agent.id}-step-${index}`}
                 >
-                  <Markdown text={step.text ?? ''} sources={0} onCite={() => undefined} />
+                  <Markdown text={boundedStep.text} sources={0} onCite={() => undefined} />
+                  {boundedStep.truncated ? (
+                    <p className="chat-subagent-truncated" data-testid="chat-subagent-truncated">
+                      {t('chat.subagent.truncated')}
+                    </p>
+                  ) : null}
                 </div>
               )
-            ) : (
-              <ToolStep key={`${agent.id}-step-${index}`} step={step} />
-            ),
-          )
+            }
+            return <ToolStep key={`${agent.id}-step-${index}`} step={step} />
+          })
         )}
 
-        {agent.error ? <p className="chat-subagent-error">{agent.error}</p> : null}
+        {view.error ? (
+          <div className="chat-subagent-error-wrap">
+            <p className="chat-subagent-error">{bounded(view.error, TOOL_OUTPUT_LIMIT).text}</p>
+            <small data-testid="chat-subagent-inline-error-source">
+              {t('chat.subagent.errorSource')}: {sourceLabel(t, statusSourceCode(view, nativeRun))}
+            </small>
+          </div>
+        ) : null}
         {/* The steps already end with the child's last message; printing the
             final result again would show the same paragraph twice. It is the
             only content when the transcript never arrived. */}
-        {agent.result && !agent.error && agent.steps.length === 0 ? (
-          <div className="chat-subagent-result">
-            <span className="chat-subagent-label">{t('chat.subagent.result')}</span>
+        {view.result && !view.error && view.steps.length === 0 ? (
+          <details className="chat-subagent-result" data-testid="chat-subagent-result">
+            <summary>
+              {t('chat.subagent.result')} · {t('chat.subagent.body.collapsed')}
+            </summary>
             <div className="chat-prose chat-markdown">
-              <Markdown text={agent.result} sources={0} onCite={() => undefined} />
+              <Markdown text={result.text} sources={0} onCite={() => undefined} />
             </div>
-          </div>
+            {result.truncated ? (
+              <p className="chat-subagent-truncated" data-testid="chat-subagent-truncated">
+                {t('chat.subagent.truncated')}
+              </p>
+            ) : null}
+          </details>
         ) : null}
       </div>
     </aside>

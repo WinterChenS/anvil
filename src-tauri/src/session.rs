@@ -16,13 +16,20 @@
 //! is the source of truth anyway, and a poll that arrives late still shows every
 //! token, whereas a dropped event would silently lose text.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use anvil_session::audit::{self, AuditReport};
 use anvil_session::export::{ExportFormat, ExportOptions, ExportReport};
+use anvil_session::native_lifecycle::{
+    ControlAction, DeadlineOutcome, NativeControlReceipt, NativeControlRequest, NativeRunStatusView,
+};
+use anvil_session::native_subagents::{
+    ApprovalAction, ApprovalLedger, ApprovalRequest, ApprovalSource, APPROVAL_MAX_TTL_MS,
+    SubagentRuntimeMode,
+};
 use anvil_session::rail::RailView;
 use anvil_session::schedule;
 use anvil_session::{
@@ -60,6 +67,9 @@ pub struct SessionState {
     cancels: Mutex<Option<Cancels>>,
     steers: Mutex<Option<Steers>>,
     approvals: Mutex<Option<Approvals>>,
+    /// One-shot trusted-UI approval ids consumed by native sub-agent controls.
+    /// In-memory on purpose: every restart requires fresh user confirmation.
+    native_approvals: Mutex<ApprovalLedger>,
     init_error: Mutex<Option<String>>,
     /// Set once the connections exist. Reads and the cancel flag check this
     /// instead of the writer lock.
@@ -105,6 +115,7 @@ impl SessionState {
             cancels: Mutex::new(None),
             steers: Mutex::new(None),
             approvals: Mutex::new(None),
+            native_approvals: Mutex::new(ApprovalLedger::default()),
             init_error: Mutex::new(None),
             ready: AtomicBool::new(false),
             init: Mutex::new(()),
@@ -140,6 +151,157 @@ impl SessionState {
                 }
             }
         }
+    }
+
+    /// The Anvil data root (`<dataDir>`) that owns the isolated native
+    /// pi-subagents policy/lifecycle tree.
+    pub(crate) fn data_dir(&self) -> PathBuf {
+        self.database
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    /// Reject a session id that is not in the ledger before any native status
+    /// or control read. This keeps "invalid target / non-session" explicit
+    /// instead of looking like an empty native run list.
+    fn require_session(&self, session_id: &str) -> Result<(), String> {
+        if session_id.trim().is_empty() {
+            return Err("session id must not be empty".to_string());
+        }
+        self.with_reader(|store| match store.session(session_id) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(format!("session {session_id:?} does not exist")),
+        })
+    }
+
+    /// Execute one trusted-UI native control from the main window. The approval
+    /// is built here from the UI's one-shot id; model/web/child output has no
+    /// path to this command, and the lifecycle layer re-validates owner,
+    /// state, deadline, quota and the confirmation flag.
+    pub(crate) fn native_control(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        action: &str,
+        approval_id: &str,
+        confirm: bool,
+        new_run_id: Option<&str>,
+    ) -> Result<NativeControlReceipt, String> {
+        self.require_session(session_id)?;
+        let control_action = match action {
+            "stop" => ControlAction::Stop,
+            "interrupt" => ControlAction::Interrupt,
+            "resume" => ControlAction::Resume,
+            "steer" => ControlAction::Steer,
+            other => {
+                return Err(format!(
+                    "invalid native control action {other:?}; expected stop, interrupt or resume (steer is refused)"
+                ));
+            }
+        };
+        let approval_action = match control_action {
+            ControlAction::Stop | ControlAction::Interrupt => ApprovalAction::StopRun,
+            ControlAction::Resume => ApprovalAction::ResumeRun,
+            ControlAction::Steer => ApprovalAction::SteerRun,
+        };
+        if approval_id.trim().is_empty()
+            || approval_id.len() > 200
+            || approval_id.chars().any(char::is_control)
+        {
+            return Err(
+                "native control requires a non-empty trusted-UI approval id (one-shot)".to_string(),
+            );
+        }
+        let now = anvil_session::native_lifecycle::now_unix_ms();
+        let approval = ApprovalRequest {
+            id: approval_id.to_string(),
+            session_id: session_id.to_string(),
+            action: approval_action,
+            target: run_id.to_string(),
+            issued_at_ms: now,
+            expires_at_ms: now.saturating_add(APPROVAL_MAX_TTL_MS),
+            source: ApprovalSource::UserUi,
+        };
+        let request = NativeControlRequest {
+            approval,
+            action: control_action,
+            run_id: run_id.to_string(),
+            new_run_id: new_run_id.map(str::to_string),
+            requested_agents: None,
+            requested_timeout_ms: None,
+        };
+        let data_dir = self.data_dir();
+        let mut ledger = self
+            .native_approvals
+            .lock()
+            .map_err(|_| "session: native approval lock poisoned".to_string())?;
+        anvil_session::native_lifecycle::control_session_run(
+            &data_dir,
+            session_id,
+            &request,
+            confirm,
+            now,
+            std::time::Duration::from_millis(
+                anvil_session::native_lifecycle::DEFAULT_TERMINATION_GRACE_MS,
+            ),
+            &mut ledger,
+        )
+    }
+
+    /// One automatic observer tick for every session that owns native runs:
+    /// observe live async runs from bounded artifacts, enforce host deadlines,
+    /// and return at most one host wake per terminal run. Delivery is performed
+    /// by the observer loop through [`Self::deliver_native_wake`], which keeps
+    /// the user's turn when the session is busy and never replays a report.
+    pub(crate) fn native_lifecycle_tick(
+        &self,
+    ) -> Result<Vec<(String, anvil_session::worker::WakeReport)>, String> {
+        let data_dir = self.data_dir();
+        if anvil_session::native_subagents::read_mode(&data_dir) != SubagentRuntimeMode::Native {
+            return Ok(Vec::new());
+        }
+        let bindings = anvil_session::native_lifecycle::list_bindings(&data_dir)?;
+        let mut owners: BTreeSet<String> = BTreeSet::new();
+        for binding in bindings {
+            if !binding.owner_session.trim().is_empty() {
+                owners.insert(binding.owner_session);
+            }
+        }
+        let now = anvil_session::native_lifecycle::now_unix_ms();
+        let grace = std::time::Duration::from_millis(
+            anvil_session::native_lifecycle::DEFAULT_TERMINATION_GRACE_MS,
+        );
+        let mut wakes = Vec::new();
+        for owner in owners {
+            let session_open = self.is_live(&owner);
+            let tick = anvil_session::native_lifecycle::tick_session_lifecycle(
+                &data_dir,
+                &owner,
+                now,
+                session_open,
+                grace,
+            )?;
+            for error in tick.errors {
+                eprintln!("anvil: native observer: {owner}: {error}");
+            }
+            let mut cancel_turn = false;
+            for outcome in tick.deadline_outcomes {
+                if let DeadlineOutcome::SyncCancelTurn { run_id } = outcome {
+                    eprintln!(
+                        "anvil: native observer: sync native run {run_id} exceeded its host deadline; cancelling the owning session turn"
+                    );
+                    cancel_turn = true;
+                }
+            }
+            if cancel_turn {
+                let _ = self.abort(&owner);
+            }
+            for wake in tick.wakes {
+                wakes.push((owner.clone(), wake.report));
+            }
+        }
+        Ok(wakes)
     }
 
     /// The bundled runtime, when startup loaded one.
@@ -236,13 +398,49 @@ impl SessionState {
             ) {
                 eprintln!("anvil: session: native lifecycle restart reconciliation failed closed: {error}");
             }
-            // Real chat turns still fail closed until PI-SUBAGENT-06 (UI)
-            // passes; PI-SUBAGENT-05 adapter/model normalization is recorded in
-            // the policy but does not open native chat execution.
+            // PI-SUBAGENT-06 wires the isolated native adapter and automatic
+            // host projection behind the explicit native switch, but the
+            // execution gate stays fail-closed until the real isolated desktop
+            // acceptance and PI-SUBAGENT-09 regression are recorded. While the
+            // gate is closed the session registry is an `unavailable` adapter
+            // with the documented reason, exactly like PI-SUBAGENT-02..05.
             let reason = anvil_session::native_subagents::execution_block_reason(&data_dir);
-            anvil_session::default_registry_with_pi(std::sync::Arc::new(
-                anvil_session::adapters::pi::PiAdapter::unavailable(reason),
-            ))
+            if anvil_session::native_subagents::native_execution_enabled() {
+                match self.bundled_pi() {
+                    Some(bundle) => {
+                        match anvil_session::native_lifecycle::lifecycle_gate(
+                            &bundle, &data_dir,
+                        ) {
+                            Ok(_gate) => {
+                                let catalog = native_model_catalog(&self.catalog_database);
+                                anvil_session::default_registry_with_pi(std::sync::Arc::new(
+                                    anvil_session::adapters::pi::PiAdapter::bundled_native(
+                                        (*bundle).clone(),
+                                        data_dir.clone(),
+                                        catalog,
+                                    ),
+                                ))
+                            }
+                            Err(error) => anvil_session::default_registry_with_pi(
+                                std::sync::Arc::new(
+                                    anvil_session::adapters::pi::PiAdapter::unavailable(format!(
+                                        "{reason}; native lifecycle gate failed: {error}"
+                                    )),
+                                ),
+                            ),
+                        }
+                    }
+                    None => anvil_session::default_registry_with_pi(std::sync::Arc::new(
+                        anvil_session::adapters::pi::PiAdapter::unavailable(format!(
+                            "{reason}; bundled Pi runtime is unavailable"
+                        )),
+                    )),
+                }
+            } else {
+                anvil_session::default_registry_with_pi(std::sync::Arc::new(
+                    anvil_session::adapters::pi::PiAdapter::unavailable(reason),
+                ))
+            }
         } else {
             match (self.bundled_pi(), self.pi_failure()) {
                 (Some(bundle), _) => anvil_session::default_registry_with_pi(std::sync::Arc::new(
@@ -1488,6 +1686,74 @@ pub async fn session_steer(
     state.steer(&session_id, &text, &context.unwrap_or_default())
 }
 
+/// Read host-owned native sub-agent status for one session. With `runId` and
+/// `reattach: true` it performs one bounded authoritative observation for a
+/// live run; otherwise it is a read-only status read (no log scan, no replay).
+#[tauri::command]
+pub async fn native_subagents_status(
+    app: AppHandle,
+    session_id: String,
+    run_id: Option<String>,
+    reattach: Option<bool>,
+) -> Result<Vec<NativeRunStatusView>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<SessionState>();
+        state.require_session(&session_id)?;
+        let data_dir = state.data_dir();
+        let now = anvil_session::native_lifecycle::now_unix_ms();
+        if let Some(run_id) = run_id.filter(|id| !id.trim().is_empty()) {
+            let view = if reattach.unwrap_or(false) {
+                anvil_session::native_lifecycle::reattach_session_run(
+                    &data_dir,
+                    &session_id,
+                    &run_id,
+                    now,
+                )?
+            } else {
+                anvil_session::native_lifecycle::session_run_status(
+                    &data_dir,
+                    &session_id,
+                    &run_id,
+                )?
+            };
+            Ok(vec![view])
+        } else {
+            anvil_session::native_lifecycle::session_run_statuses(&data_dir, &session_id)
+        }
+    })
+    .await
+    .map_err(|error| format!("io: the native status task ended unexpectedly: {error}"))?
+}
+
+/// Execute one explicit trusted-UI control for a same-session native run.
+/// The UI must send `confirm: true` after its own confirmation step; the host
+/// validates owner session, run identity, state, quota, deadline and the
+/// one-shot approval id. Model, child output or web content can never approve.
+#[tauri::command]
+pub async fn native_subagents_control(
+    app: AppHandle,
+    session_id: String,
+    run_id: String,
+    action: String,
+    approval_id: String,
+    confirm: Option<bool>,
+    new_run_id: Option<String>,
+) -> Result<NativeControlReceipt, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<SessionState>();
+        state.native_control(
+            &session_id,
+            &run_id,
+            &action,
+            &approval_id,
+            confirm.unwrap_or(false),
+            new_run_id.as_deref(),
+        )
+    })
+    .await
+    .map_err(|error| format!("io: the native control task ended unexpectedly: {error}"))?
+}
+
 /// How full this session's context window is, according to pi itself.
 #[tauri::command]
 pub async fn session_context(
@@ -1738,6 +2004,74 @@ pub struct AuditExportReport {
 // A conversation with no explicit project no longer inherits one shared
 // directory: `Service::open` gives it `<state_dir>/<session-id>` (an isolated
 // per-conversation folder under `~/.anvil/workspace`).
+
+/// Start the automatic native sub-agent observer (only when the explicit
+/// native switch is on and the native execution gate is open). It ticks once a
+/// second: bounded authoritative observation for live async runs, host
+/// deadlines, and at-most-one host wake per terminal run through the delivery
+/// ledger. Native execution stays fail-closed while the gate is off, so the
+/// loop is never started in the default legacy or blocked native state.
+pub(crate) fn spawn_native_observer(handle: AppHandle) {
+    let _ = std::thread::Builder::new()
+        .name("anvil-native-observer".into())
+        .spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(1_000));
+            let state = handle.state::<SessionState>();
+            let data_dir = state.data_dir();
+            if anvil_session::native_subagents::read_mode(&data_dir) != SubagentRuntimeMode::Native
+            {
+                continue;
+            }
+            if !anvil_session::native_subagents::native_execution_enabled() {
+                continue;
+            }
+            match state.native_lifecycle_tick() {
+                Ok(wakes) => {
+                    for (owner, report) in wakes {
+                        let deliver = handle.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("anvil-native-wake".into())
+                            .spawn(move || {
+                                let state = deliver.state::<SessionState>();
+                                if let Err(error) = state.deliver_native_wake(&owner, report) {
+                                    eprintln!(
+                                        "anvil: native wake not delivered for owner session: {error}"
+                                    );
+                                }
+                            });
+                    }
+                }
+                Err(error) => {
+                    eprintln!("anvil: native observer tick failed closed: {error}");
+                }
+            }
+        });
+}
+
+/// Native model catalog entries derived from the host catalog database's
+/// enabled `pi` models. Used only by the fail-closed native adapter path to
+/// validate per-task model/thinking requests before spawn; an empty catalog
+/// makes explicit model requests fail closed instead of guessing.
+fn native_model_catalog(catalog_database: &Path) -> Vec<anvil_session::subagents::ModelCatalogEntry> {
+    let Ok(store) = anvil_catalog::Store::open(catalog_database) else {
+        return Vec::new();
+    };
+    let Ok(models) = store.models() else {
+        return Vec::new();
+    };
+    models
+        .into_iter()
+        .filter(|model| model.runtime_id == "pi" && model.enabled)
+        .map(|model| {
+            let (provider, id) = anvil_session::subagents::split_provider_id(&model.model_id);
+            anvil_session::subagents::ModelCatalogEntry {
+                provider: provider.unwrap_or_default(),
+                id,
+                thinking_levels: model.thinking_levels,
+            }
+        })
+        .collect()
+}
 
 #[cfg(test)]
 mod tests {
@@ -2306,6 +2640,137 @@ mod tests {
             })
             .expect("ledger readable");
         assert!(sessions.sessions.is_empty(), "no wake turn was created: {:?}", sessions.sessions);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn native_commands_reject_unknown_sessions_bad_actions_and_missing_approval_ids() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join(".tmp")
+            .join("test")
+            .join("host-session")
+            .join("native-commands");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        let database = dir.join("sessions.sqlite");
+        let state = SessionState::new(
+            database.clone(),
+            dir.join("state"),
+            dir.join("catalog.sqlite"),
+        );
+        state.ensure().expect("init");
+
+        // A non-session target is an explicit error, not an empty run list.
+        let error = state
+            .native_control("no-such-session", "run-1", "stop", "ui-1", true, None)
+            .expect_err("unknown session");
+        assert!(error.contains("does not exist"), "{error}");
+
+        let mut store = anvil_session::Store::open(&database).expect("store");
+        store
+            .create_session(&anvil_session::store::NewSession {
+                id: "s1",
+                runtime_id: "pi",
+                title: "native test",
+                model: "fixture/model",
+                project_path: "/tmp/native-test",
+                parent_id: "",
+                branch_at: 0,
+                allow_tools: true,
+                tools: &[],
+                agent_id: "",
+                thinking: "",
+                system_prompt: "",
+                append_prompt: "",
+                skills: &[],
+                at: "2026-12-26T00:00:00Z",
+            })
+            .expect("create session");
+        drop(store);
+
+        let error = state
+            .native_control("s1", "run-1", "explode", "ui-2", true, None)
+            .expect_err("invalid action");
+        assert!(error.contains("invalid native control action"), "{error}");
+        let error = state
+            .native_control("s1", "run-1", "stop", "", true, None)
+            .expect_err("missing approval id");
+        assert!(error.contains("approval id"), "{error}");
+        // With a real session row the lifecycle layer still fails closed while
+        // the runtime switch is legacy; steer is an explicit refusal too.
+        let error = state
+            .native_control("s1", "run-1", "steer", "ui-3", true, None)
+            .expect_err("legacy steer");
+        assert!(error.contains("legacy"), "{error}");
+        let error = state
+            .native_control("s1", "run-1", "stop", "ui-4", false, None)
+            .expect_err("unconfirmed legacy");
+        assert!(error.contains("legacy"), "{error}");
+        // Automatic observer tick is a no-op in legacy mode.
+        assert!(state.native_lifecycle_tick().expect("legacy tick").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn native_model_catalog_keeps_enabled_pi_models_with_provider_qualified_ids() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join(".tmp")
+            .join("test")
+            .join("host-session")
+            .join("native-catalog");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let catalog = dir.join("catalog.sqlite");
+        let mut store = anvil_catalog::Store::open(&catalog).expect("catalog");
+        let model = |runtime: &str, id: &str, enabled: bool, levels: Vec<&str>| {
+            anvil_catalog::model::ModelRecord {
+                runtime_id: runtime.into(),
+                model_id: id.into(),
+                display_name: id.into(),
+                origin: "discovered".into(),
+                protocol: Some("openai".into()),
+                endpoint: None,
+                verified: false,
+                verified_at: None,
+                is_default: false,
+                enabled,
+                updated_at: "2026-12-26T00:00:00Z".into(),
+                has_credential: false,
+                context_window: None,
+                max_tokens: None,
+                thinking_levels: levels.into_iter().map(str::to_string).collect(),
+            }
+        };
+        store
+            .replace_models(
+                "pi",
+                &[
+                    model("pi", "fixture/family/model-a", true, vec!["off", "low", "high"]),
+                    model("pi", "fixture/disabled-model", false, vec!["off"]),
+                ],
+                "2026-12-26T00:00:00Z",
+            )
+            .expect("pi models");
+        store
+            .set_model_enabled("pi", "fixture/disabled-model", false)
+            .expect("disable model");
+        store
+            .replace_models(
+                "codex",
+                &[model("codex", "other/model", true, vec!["off"])],
+                "2026-12-26T00:00:00Z",
+            )
+            .expect("codex models");
+        let entries = native_model_catalog(&catalog);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].provider, "fixture");
+        assert_eq!(entries[0].id, "family/model-a");
+        assert_eq!(entries[0].thinking_levels, vec!["off", "low", "high"]);
+        assert!(native_model_catalog(&dir.join("missing.sqlite")).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

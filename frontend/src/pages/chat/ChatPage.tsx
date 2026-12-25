@@ -50,8 +50,10 @@ import {
   AgentActivityButton,
   SubAgentDrawer,
   isRunningStatus,
+  matchNativeRun,
   mergeSubAgents,
 } from './SubAgents'
+import { useNativeSubagents } from './useNativeSubagents'
 import { THINKING_LABELS, clampThinkingLevel, supportedThinkingLevels } from '../../shell/thinking'
 import { TEXT_CONTEXT_MENU_NOTICE_EVENT } from '../../shell/textContextMenuNotice'
 import {
@@ -1780,6 +1782,13 @@ export default function ChatPage() {
   const [subAgentActive, setSubAgentActive] = useState<string | null>(null)
   const [archivedAgents, setArchivedAgents] = useState<string[]>([])
   const [workers, setWorkers] = useState<WorkerInfo[]>([])
+  // Host-owned native run status/controls. Polling is throttled and active only
+  // while the sub-agent panel or drawer is visible; sample mode never polls.
+  const nativeSubagents = useNativeSubagents({
+    sessionId: sample ? null : currentId,
+    sample,
+    active: !sample && Boolean(currentId) && (subAgentOpen || subAgentActive !== null),
+  })
   // Messages written while a turn is streaming. They live in the history
   // provider keyed by conversation, so switching conversations, leaving the
   // page and coming back keeps them; sample mode keeps a local copy.
@@ -3123,6 +3132,21 @@ export default function ChatPage() {
   // The panel opens for any agent a row points at, including an archived one:
   // archiving hides a row from the list, it does not delete the transcript.
   const activeAgent = subAgents.find((agent) => agent.id === subAgentActive) ?? null
+  const activeAgentNativeRun = activeAgent
+    ? matchNativeRun(activeAgent, nativeSubagents.runs)
+    : null
+  const nativePanelProps = {
+    nativeRuns: nativeSubagents.runs,
+    nativeBusy: nativeSubagents.busy,
+    nativeError: nativeSubagents.error,
+    nativeReceipt: nativeSubagents.receipt,
+    onNativeReattach: (runId: string) => {
+      void nativeSubagents.reattach(runId)
+    },
+    onNativeControl: (runId: string, action: 'stop' | 'interrupt' | 'resume' | 'steer') => {
+      void nativeSubagents.control(runId, action)
+    },
+  }
 
   // Archive is a view decision, kept per conversation: hiding a finished child
   // must survive a reload without touching the ledger.
@@ -3882,6 +3906,7 @@ export default function ChatPage() {
                     onArchive={archiveSubAgent}
                     onArchiveCompleted={archiveCompletedSubAgents}
                     onClose={() => setSubAgentOpen(false)}
+                    {...nativePanelProps}
                   />
                 </div>
               )
@@ -4012,6 +4037,12 @@ export default function ChatPage() {
               setSubAgentActive(null)
               jumpToTurn(runId, turn)
             }}
+            nativeRun={activeAgentNativeRun}
+            nativeBusy={nativeSubagents.busy}
+            nativeError={nativeSubagents.error}
+            nativeReceipt={nativeSubagents.receipt}
+            onNativeReattach={nativePanelProps.onNativeReattach}
+            onNativeControl={nativePanelProps.onNativeControl}
           />
         )}
       </div>

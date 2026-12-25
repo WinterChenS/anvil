@@ -174,6 +174,8 @@ pub const APP_COMMANDS: &[&str] = &[
     "pi_extensions",
     "pi_subagent_install",
     "pi_subagent_update",
+    "native_subagents_status",
+    "native_subagents_control",
     "schedule_overview",
     "schedule_save",
     "schedule_delete",

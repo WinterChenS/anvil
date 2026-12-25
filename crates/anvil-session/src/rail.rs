@@ -205,6 +205,41 @@ pub struct RailSubAgent {
     pub error: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<serde_json::Value>,
+    /// Normalized explicit mode (`sync` | `async` | `unspecified`) from the
+    /// PI-SUBAGENT-05 adapter payload. `None` for legacy records: the host
+    /// never guesses a mode from the tool name or card kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Which source carried the mode (`subagent_notify`, `tool_receipt`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_source: Option<String>,
+    /// Requested execution shape (`single`, `parallel`, `chain`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    /// Native run id from the adapter payload, distinct from the turn's
+    /// `run_id` that the rail returns to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_model: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_thinking: Option<serde_json::Value>,
+    /// Layered model/thinking evidence (requested / effective / resolved /
+    /// host-observed metadata), merged over observations without content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_evidence: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_out: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub async_receipt: Option<bool>,
 }
 
 /// The four panes in one read.
@@ -358,6 +393,40 @@ fn collect_subagents(events: &[RunEvent], turn_for: &dyn Fn(&str) -> i64) -> Vec
                 *slot = value;
             }
         }
+        for (field, slot) in [
+            ("mode", &mut agent.mode),
+            ("modeSource", &mut agent.mode_source),
+            ("operation", &mut agent.operation),
+            ("runId", &mut agent.native_run_id),
+            ("toolCallId", &mut agent.tool_call_id),
+            ("source", &mut agent.source),
+            ("terminalReason", &mut agent.terminal_reason),
+        ] {
+            let value = read(field);
+            if !value.is_empty() {
+                *slot = Some(value);
+            }
+        }
+        for (field, slot) in [
+            ("requestedModel", &mut agent.requested_model),
+            ("requestedThinking", &mut agent.requested_thinking),
+        ] {
+            if let Some(value) = payload.get(field).filter(|value| !value.is_null()) {
+                *slot = Some(value.clone());
+            }
+        }
+        if let Some(incoming) = payload.get("modelEvidence").filter(|value| value.is_object()) {
+            agent.model_evidence = Some(merge_model_evidence(agent.model_evidence.as_ref(), incoming));
+        }
+        if payload.get("notification").and_then(serde_json::Value::as_bool) == Some(true) {
+            agent.notification = Some(true);
+        }
+        if payload.get("timedOut").and_then(serde_json::Value::as_bool) == Some(true) {
+            agent.timed_out = Some(true);
+        }
+        if payload.get("asyncReceipt").and_then(serde_json::Value::as_bool) == Some(true) {
+            agent.async_receipt = Some(true);
+        }
         if let Some(step) = payload.get("step").and_then(serde_json::Value::as_i64) {
             agent.step = Some(step);
         }
@@ -465,6 +534,102 @@ fn collect_subagents(events: &[RunEvent], turn_for: &dyn Fn(&str) -> i64) -> Vec
         }
     }
     out
+}
+
+/// Merge layered evidence JSON without dropping earlier source layers.
+///
+/// Incoming non-null scalars win; observed-assistant rows, conflicts and late
+/// observations are unioned by identity so a later partial event (for example a
+/// notification row with no assistant metadata) never erases the host-observed
+/// evidence already folded into the rail. Child rows merge by index.
+fn merge_model_evidence(
+    existing: Option<&serde_json::Value>,
+    incoming: &serde_json::Value,
+) -> serde_json::Value {
+    let Some(existing) = existing else {
+        return incoming.clone();
+    };
+    let (Some(base), Some(next)) = (existing.as_object(), incoming.as_object()) else {
+        return incoming.clone();
+    };
+    let mut merged = base.clone();
+    for (key, value) in next {
+        if value.is_null() {
+            continue;
+        }
+        match key.as_str() {
+            "observedAssistant" => {
+                let mut rows = merged
+                    .get(key)
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let identity = |row: &serde_json::Value| {
+                    format!(
+                        "{}|{}|{}|{}|{}|{}",
+                        row.get("provider").and_then(serde_json::Value::as_str).unwrap_or(""),
+                        row.get("model").and_then(serde_json::Value::as_str).unwrap_or(""),
+                        row.get("thinking").and_then(serde_json::Value::as_str).unwrap_or(""),
+                        row.get("assistantTurn").and_then(serde_json::Value::as_u64).map_or(String::new(), |turn| turn.to_string()),
+                        row.get("source").and_then(serde_json::Value::as_str).unwrap_or(""),
+                        row.get("firstObserved").and_then(serde_json::Value::as_bool).map_or(String::new(), |first| first.to_string()),
+                    )
+                };
+                for row in value.as_array().into_iter().flatten() {
+                    let key = identity(row);
+                    if !rows.iter().any(|current| identity(current) == key) {
+                        rows.push(row.clone());
+                    }
+                }
+                merged.insert(key.clone(), serde_json::Value::Array(rows));
+            }
+            "conflicts" | "lateObservations" => {
+                let mut items = merged
+                    .get(key)
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for entry in value.as_array().into_iter().flatten() {
+                    if !items.contains(entry) {
+                        items.push(entry.clone());
+                    }
+                }
+                merged.insert(key.clone(), serde_json::Value::Array(items));
+            }
+            "children" => {
+                let mut children = merged
+                    .get(key)
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for child in value.as_array().into_iter().flatten() {
+                    let index = child.get("index").and_then(serde_json::Value::as_u64);
+                    let position = index.and_then(|index| {
+                        children.iter().position(|row| {
+                            row.get("index").and_then(serde_json::Value::as_u64) == Some(index)
+                        })
+                    });
+                    match position {
+                        Some(position) => {
+                            children[position] =
+                                merge_model_evidence(children.get(position), child);
+                        }
+                        None => children.push(child.clone()),
+                    }
+                }
+                merged.insert(key.clone(), serde_json::Value::Array(children));
+            }
+            _ => {
+                if value.is_object() {
+                    let nested = merge_model_evidence(merged.get(key), value);
+                    merged.insert(key.clone(), nested);
+                } else {
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+    serde_json::Value::Object(merged)
 }
 
 /// The attachments of every user turn, first attachment first.
@@ -1350,6 +1515,73 @@ mod tests {
         assert_eq!(dir.kind, "dir");
         assert!(dir.truncated && dir.outside_root);
         assert!(!view.empty, "attachments alone are data worth showing");
+    }
+
+    #[test]
+    fn native_subagent_evidence_and_mode_are_carried_without_changing_legacy_rows() {
+        let root = project("subagents-native");
+        let runs = vec![run("s:r1", RunStatus::Completed)];
+        let events = vec![
+            event(
+                "s:r1",
+                1,
+                EventKind::SubAgent,
+                serde_json::json!({
+                    "agentId": "call_1#0", "name": "scout", "task": "count files",
+                    "model": "fixture/family/model-b", "status": "running", "phase": "started",
+                    "mode": "sync", "modeSource": "tool_receipt", "operation": "single",
+                    "toolCallId": "call_1",
+                    "requestedModel": { "value": "fixture/family/model-b", "source": "explicit_tool_arg" },
+                    "requestedThinking": { "value": "high", "source": "explicit_model_suffix" },
+                    "modelEvidence": {
+                        "requestedModel": { "value": "fixture/family/model-b", "source": "explicit_tool_arg" },
+                        "effectiveModel": { "provider": "fixture", "model": "family/model-b", "source": "upstream_result" },
+                        "observedAssistant": []
+                    }
+                }),
+            ),
+            event(
+                "s:r1",
+                2,
+                EventKind::SubAgent,
+                serde_json::json!({
+                    "agentId": "call_1#0", "status": "completed", "phase": "completed",
+                    "runId": "run-native-1",
+                    "mode": "sync", "modeSource": "tool_receipt",
+                    "modelEvidence": {
+                        "requestedModel": { "value": "fixture/family/model-b", "source": "explicit_tool_arg" },
+                        "effectiveModel": { "provider": "fixture", "model": "family/model-b", "source": "upstream_result" },
+                        "resolvedModel": { "provider": "fixture", "model": "family/model-b", "source": "upstream_resolved_model" },
+                        "observedAssistant": [{ "provider": "fixture", "model": "family/model-b", "assistantTurn": 1, "source": "child_session_assistant" }],
+                        "modelStatus": "reported"
+                    }
+                }),
+            ),
+            event(
+                "s:r1",
+                3,
+                EventKind::SubAgent,
+                serde_json::json!({
+                    "agentId": "legacy-1", "name": "worker", "status": "completed",
+                    "phase": "completed"
+                }),
+            ),
+        ];
+        let view = build(&root.to_string_lossy(), &[], &runs, &events);
+        assert_eq!(view.subagents.len(), 2, "{:?}", view.subagents);
+        let native = serde_json::to_value(&view.subagents[0]).expect("serialize native");
+        assert_eq!(native["mode"], serde_json::json!("sync"));
+        assert_eq!(native["modeSource"], serde_json::json!("tool_receipt"));
+        assert_eq!(native["operation"], serde_json::json!("single"));
+        assert_eq!(native["nativeRunId"], serde_json::json!("run-native-1"));
+        assert_eq!(native["toolCallId"], serde_json::json!("call_1"));
+        assert_eq!(native["requestedModel"]["source"], serde_json::json!("explicit_tool_arg"));
+        assert_eq!(native["modelEvidence"]["resolvedModel"]["source"], serde_json::json!("upstream_resolved_model"));
+        assert_eq!(native["modelEvidence"]["observedAssistant"][0]["source"], serde_json::json!("child_session_assistant"));
+        assert_eq!(native["modelEvidence"]["effectiveModel"]["source"], serde_json::json!("upstream_result"));
+        let legacy = serde_json::to_value(&view.subagents[1]).expect("serialize legacy");
+        assert!(legacy.get("mode").is_none(), "legacy row carries no inferred mode: {legacy}");
+        assert!(legacy.get("modelEvidence").is_none(), "legacy row carries no fabricated evidence");
     }
 
     #[test]

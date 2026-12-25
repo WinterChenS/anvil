@@ -138,6 +138,13 @@ fn tool_flags(tools: &[String]) -> Vec<String> {
     }
 }
 
+/// Native mode configuration attached to a bundled Pi adapter by the desktop
+/// host only when the explicit native switch and execution gate are both open.
+struct NativeAdapterConfig {
+    data_dir: PathBuf,
+    catalog: Vec<crate::subagents::ModelCatalogEntry>,
+}
+
 /// Pi adapter.
 ///
 /// Either a discovered executable ([`PiAdapter::new`], development and tests) or
@@ -151,6 +158,9 @@ pub struct PiAdapter {
     /// Set when the bundled runtime could not be loaded. Opening a session then
     /// fails with this text instead of falling back to `PATH`.
     blocked: Option<String>,
+    /// Present only for a gate-open native Pi adapter: isolated launch args,
+    /// sanitized environment, and automatic PI-SUBAGENT-05 record projection.
+    native: Option<NativeAdapterConfig>,
     /// The pipe into each session's live RPC process, so a steer can reach the
     /// turn that is streaming right now. Keyed by the runtime's session id.
     live: Mutex<HashMap<String, LiveRun>>,
@@ -165,6 +175,7 @@ impl PiAdapter {
             executable,
             bundled: None,
             blocked: None,
+            native: None,
             live: Mutex::new(HashMap::new()),
             uis: crate::ui::extension_uis(),
         }
@@ -181,6 +192,7 @@ impl PiAdapter {
             executable: None,
             bundled: Some(bundle),
             blocked: None,
+            native: None,
             live: Mutex::new(HashMap::new()),
             uis: crate::ui::extension_uis(),
         }
@@ -198,6 +210,26 @@ impl PiAdapter {
             executable: None,
             bundled: None,
             blocked: Some(reason),
+            native: None,
+            live: Mutex::new(HashMap::new()),
+            uis: crate::ui::extension_uis(),
+        }
+    }
+
+    /// Bundled runtime configured for the isolated native `pi-subagents`
+    /// policy. Constructed only when the explicit native switch and native
+    /// execution gate are open; legacy mode never uses this path.
+    #[must_use]
+    pub fn bundled_native(
+        bundle: anvil_catalog::runtime::bundled::BundledPi,
+        data_dir: PathBuf,
+        catalog: Vec<crate::subagents::ModelCatalogEntry>,
+    ) -> Self {
+        Self {
+            executable: None,
+            bundled: Some(bundle),
+            blocked: None,
+            native: Some(NativeAdapterConfig { data_dir, catalog }),
             live: Mutex::new(HashMap::new()),
             uis: crate::ui::extension_uis(),
         }
@@ -254,6 +286,9 @@ impl PiAdapter {
         allow_tools: bool,
         tools: &[String],
     ) -> Result<Command> {
+        if let (Some(bundle), Some(native)) = (&self.bundled, &self.native) {
+            return self.native_command(context, opened, bundle, native);
+        }
         let mut command = match &self.bundled {
             Some(bundle) => bundle.command(),
             None => super::command_for(self.executable()?),
@@ -343,6 +378,80 @@ impl PiAdapter {
         let workers = context.state_dir.join("workers").join(&opened.native_id);
         let _ = std::fs::create_dir_all(&workers);
         command.env("ANVIL_WORKER_DIR", &workers);
+        Ok(command)
+    }
+
+    /// Isolated native launch: bundled Node + Pi with only the validated
+    /// `pi-subagents` policy extension (and built-in tool search), sanitized
+    /// environment, isolated agent/session roots and mounted provider state.
+    fn native_command(
+        &self,
+        _context: &SessionContext,
+        opened: &OpenedSession,
+        bundle: &anvil_catalog::runtime::bundled::BundledPi,
+        native: &NativeAdapterConfig,
+    ) -> Result<Command> {
+        let args = crate::native_subagents::native_extension_args(bundle, &native.data_dir)
+            .map_err(Error::Failed)?;
+        let mounted = crate::native_subagents::mount_native_provider_state(&native.data_dir)
+            .map_err(Error::Failed)?;
+        let parent_env: Vec<(String, String)> = std::env::vars().collect();
+        let env = crate::native_subagents::native_child_environment(
+            bundle,
+            &native.data_dir,
+            &parent_env,
+            &[],
+        )
+        .map_err(Error::Failed)?;
+        let (roots, _root) =
+            crate::native_subagents::roots(&native.data_dir).map_err(Error::Failed)?;
+        let session_dir = PathBuf::from(&roots.sessions_dir).join(&opened.native_id);
+        std::fs::create_dir_all(&session_dir)?;
+        let session_dir = std::fs::canonicalize(&session_dir).unwrap_or(session_dir);
+        let _ = mounted;
+        let mut command = Command::new(&bundle.node);
+        command.arg(&bundle.cli);
+        command.env_clear();
+        for (key, value) in &env {
+            command.env(key, value);
+        }
+        command
+            .arg("--mode")
+            .arg("rpc")
+            .arg("--session-id")
+            .arg(&opened.native_id)
+            .arg("--session-dir")
+            .arg(&session_dir)
+            .current_dir(&opened.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for arg in &args {
+            command.arg(arg);
+        }
+        if !opened.model.trim().is_empty() {
+            command.arg("--model").arg(&opened.model);
+        }
+        if !opened.system_prompt.trim().is_empty() {
+            let rendered = crate::persona::render(
+                &opened.system_prompt,
+                &crate::persona::PersonaVars {
+                    repo_path: crate::persona::display_path(&opened.cwd),
+                    model: &opened.model,
+                    agent: &opened.agent_id,
+                    date: &crate::clock::today(),
+                },
+            );
+            command.arg("--system-prompt").arg(rendered);
+        }
+        if !opened.append_system_prompt.trim().is_empty() {
+            command
+                .arg("--append-system-prompt")
+                .arg(&opened.append_system_prompt);
+        }
+        if !opened.thinking.trim().is_empty() {
+            command.arg("--thinking").arg(opened.thinking.trim());
+        }
         Ok(command)
     }
 }
@@ -593,6 +702,34 @@ impl SessionAdapter for PiAdapter {
         // process is starting finds the run as soon as it is listening.
         self.register_live(&opened.native_id, stdin, sender);
 
+        // PI-SUBAGENT-06 automatic host binding: only a gate-open native
+        // adapter with a validated owner session projects raw RPC records into
+        // the host lifecycle/evidence store. Legacy adapters take `None`.
+        let native_bridge = match (&self.native, turn.owner_session.is_empty()) {
+            (Some(native), false) => {
+                crate::native_lifecycle::NativeSessionBridge::new(&native.data_dir, turn.owner_session)
+                    .map(|bridge| (bridge, native))
+                    .ok()
+            }
+            _ => None,
+        };
+        let native_context = native_bridge.as_ref().map(|(_, native)| {
+            let parent_model = if opened.model.trim().is_empty() {
+                None
+            } else {
+                let (provider, id) = crate::subagents::split_provider_id(&opened.model);
+                Some((provider.unwrap_or_default(), id))
+            };
+            crate::native_lifecycle::NativeProjectionContext {
+                cwd: opened.cwd.clone(),
+                parent_model,
+                catalog: native.catalog.clone(),
+                parent: None,
+                host_deadline_cap_ms: None,
+            }
+        });
+        let mut native_projected_runs: Vec<String> = Vec::new();
+
         // No deadline by default. A turn ends when pi finishes, fails, or the
         // user stops it; `run_timeout` is only set by tests and the report
         // example, which need a broken adapter to fail instead of hang. Cutting
@@ -725,6 +862,25 @@ impl SessionAdapter for PiAdapter {
                         }
                         continue;
                     }
+                    if let (Some((bridge, _)), Some(context)) =
+                        (&native_bridge, &native_context)
+                    {
+                        let now = crate::native_lifecycle::now_unix_ms();
+                        match bridge.project_record(&value, context, now) {
+                            Ok(projections) => {
+                                for projection in projections {
+                                    if let Some(run_id) = projection.run_id {
+                                        if !native_projected_runs.contains(&run_id) {
+                                            native_projected_runs.push(run_id);
+                                        }
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!("anvil: native subagent projection failed: {error}");
+                            }
+                        }
+                    }
                     for event in translate(&value) {
                         if event.kind == EventKind::TextDelta
                             && let Some(delta) = event.payload.get("delta").and_then(Value::as_str)
@@ -757,6 +913,33 @@ impl SessionAdapter for PiAdapter {
             }
         }
 
+        // PI-SUBAGENT-06: capture the live parent Pi identity at settle (its
+        // process title is `pi`, matching what the host observer checks) and
+        // attach it to bindings created during this turn. The identity is used
+        // only for liveness; the host never signals the parent.
+        if !native_projected_runs.is_empty() {
+            if let Some((_, native)) = &native_bridge {
+                let now = crate::native_lifecycle::now_unix_ms();
+                let rows = crate::native_lifecycle::list_processes().unwrap_or_default();
+                match crate::native_lifecycle::capture_parent_identity(child.id(), &rows) {
+                    Ok(identity) => {
+                        if let Err(error) =
+                            crate::native_lifecycle::attach_parent_identity_if_missing(
+                                &native.data_dir,
+                                &native_projected_runs,
+                                &identity,
+                                now,
+                            )
+                        {
+                            eprintln!("anvil: native parent identity attach failed: {error}");
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("anvil: native parent identity capture failed: {error}");
+                    }
+                }
+            }
+        }
         // Orderly shutdown: closing the pipe and giving pi a moment to flush its
         // session file. `forget_live` drops the only handle to stdin, which is
         // the EOF pi treats as "shut down"; a runtime that ignores it is killed
@@ -3688,4 +3871,155 @@ mod tests {
         assert_eq!(plain.payload["text"], "纯文字");
         assert!(plain.payload.get("context").is_none());
     }
+
+    /// PI-SUBAGENT-06: the gate-open native adapter launches the bundled Node/Pi
+    /// with the isolated policy arguments, sanitized environment and isolated
+    /// session directory, never the legacy extension/ambient channel.
+    #[test]
+    fn a_native_bundled_adapter_uses_isolated_args_env_and_session_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "anvil-pi-native-cmd-{}-{}",
+            std::process::id(),
+            crate::clock::unix_millis()
+        ));
+        let data = root.join("data");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        crate::native_subagents::write_mode(&data, crate::native_subagents::SubagentRuntimeMode::Native)
+            .expect("native switch");
+        let policy = crate::native_subagents::prepare_native_state(&data).expect("native state");
+        let bundle_root = root.join("bundle");
+        let subagents = bundle_root.join("pi/node_modules/pi-subagents");
+        let entry = subagents.join("bundle/index.js");
+        let capability = subagents.join("bundle/capability-ceiling.js");
+        std::fs::create_dir_all(entry.parent().expect("entry parent")).expect("mkdir");
+        std::fs::write(&entry, "// extension\n").expect("entry");
+        std::fs::write(&capability, "// ceiling\n").expect("ceiling");
+        let package_dir = bundle_root.join("pi/node_modules/@earendil-works/pi-coding-agent");
+        std::fs::create_dir_all(&package_dir).expect("package dir");
+        let node = bundle_root.join("node/bin/node");
+        let cli = package_dir.join("dist/bundle/cli.js");
+        std::fs::create_dir_all(node.parent().expect("node parent")).expect("node dir");
+        std::fs::write(&node, b"#!/bin/sh\n").expect("node");
+        let bundle = anvil_catalog::runtime::bundled::BundledPi {
+            root: bundle_root.clone(),
+            node: node.clone(),
+            cli: cli.clone(),
+            pi_ai: package_dir.join("node_modules/@earendil-works/pi-ai/dist/providers/all.js"),
+            subagent_source: package_dir.join("examples/extensions/subagent"),
+            package_dir,
+            subagents: subagents.clone(),
+            subagents_entry: entry.clone(),
+            subagents_license_file: subagents.join("LICENSE"),
+            pi_license: "MIT".to_string(),
+            subagents_version: "0.91.0".to_string(),
+            subagents_license: "MIT".to_string(),
+            agent_dir: data.clone(),
+            skill_root: data.join("skill"),
+            node_version: "24.16.0".to_string(),
+            pi_version: "1.11.0".to_string(),
+            target: "test".to_string(),
+        };
+        let adapter = PiAdapter::bundled_native(
+            bundle.clone(),
+            data.clone(),
+            vec![crate::subagents::ModelCatalogEntry {
+                provider: "fixture".into(),
+                id: "model".into(),
+                thinking_levels: vec!["high".into()],
+            }],
+        );
+        let context = SessionContext {
+            state_dir: root.join("state"),
+            run_timeout: None,
+        };
+        let opened = OpenedSession {
+            runtime_id: "pi".into(),
+            native_id: "sess-1".into(),
+            model: "fixture/model".into(),
+            cwd: workspace.to_string_lossy().into_owned(),
+            allow_tools: true,
+            tools: vec!["bash".to_string(), "subagent".to_string()],
+            thinking: "high".into(),
+            system_prompt: "persona".into(),
+            ..OpenedSession::default()
+        };
+        let command = adapter.command(&context, &opened, true, &opened.tools).expect("command");
+        assert_eq!(command.get_program(), node.as_os_str());
+        let args: Vec<String> = command
+            .get_args()
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[0], cli.to_string_lossy());
+        for required in [
+            "--mode",
+            "rpc",
+            "--no-extensions",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-context-files",
+            "--no-mcp",
+            "--no-approve",
+            "--offline",
+            "builtin:tool-search",
+        ] {
+            assert!(args.contains(&required.to_string()), "missing {required}: {args:?}");
+        }
+        assert!(args.contains(&entry.to_string_lossy().into_owned()), "{args:?}");
+        assert!(
+            args.contains(&policy.roots.policy_extension),
+            "policy extension missing: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "--approve"),
+            "native launch must never trust a project: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "--tools" || arg == "--exclude-tools"),
+            "native tool surface comes from the validated policy: {args:?}"
+        );
+        assert!(!args.iter().any(|arg| arg == "--skill"), "{args:?}");
+        let session_dir_index = args
+            .iter()
+            .position(|arg| arg == "--session-dir")
+            .expect("session dir arg");
+        let session_dir = &args[session_dir_index + 1];
+        let sessions_root = std::fs::canonicalize(&policy.roots.sessions_dir)
+            .unwrap_or_else(|_| PathBuf::from(&policy.roots.sessions_dir));
+        assert!(
+            std::path::Path::new(session_dir).starts_with(&sessions_root),
+            "native session dir must stay isolated: {session_dir} vs {}",
+            sessions_root.display()
+        );
+        assert!(session_dir.ends_with("sess-1"), "{session_dir}");
+
+        let envs: std::collections::BTreeMap<String, String> = command
+            .get_envs()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            envs.get("PI_CODING_AGENT_DIR").map(String::as_str),
+            Some(policy.roots.agent_dir.as_str())
+        );
+        for (key, _) in command.get_envs() {
+            let key = key.to_string_lossy();
+            assert!(
+                !key.starts_with("ANVIL_"),
+                "native parent env must not carry host channel {key}"
+            );
+            assert!(
+                !key.starts_with("MYAGENT_"),
+                "native parent env must not carry legacy host channel {key}"
+            );
+        }
+        assert!(!envs.contains_key("ANVIL_WORKER_DIR"));
+        assert!(!envs.contains_key("ANVIL_SKILL_ROOT"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

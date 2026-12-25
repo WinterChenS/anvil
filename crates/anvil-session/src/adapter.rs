@@ -169,6 +169,10 @@ impl RunOutcome {
 pub struct Turn<'a> {
     pub prompt: &'a str,
     pub images: &'a [PathBuf],
+    /// Anvil session id for the turn, when the service drives the adapter.
+    /// Empty for direct adapter callers/tests: host-only native projection
+    /// requires a validated owner session and is skipped otherwise.
+    pub owner_session: &'a str,
 }
 
 impl<'a> Turn<'a> {
@@ -177,6 +181,7 @@ impl<'a> Turn<'a> {
         Self {
             prompt,
             images: &[],
+            owner_session: "",
         }
     }
 }

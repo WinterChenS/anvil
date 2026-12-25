@@ -37,7 +37,7 @@ pub const POLICY_EXTENSION_FILE: &str = "anvil-native-policy.mjs";
 pub const HOME_DIR: &str = "home";
 /// Policy revision; bumping it requires an explicit migration, never a silent
 /// overwrite of an existing config.
-pub const POLICY_VERSION: &str = "2026-12-26.4";
+pub const POLICY_VERSION: &str = "2026-12-26.5";
 pub const EXPECTED_PI_VERSION: &str = "1.11.0";
 pub const EXPECTED_PI_SUBAGENTS_VERSION: &str = "0.91.0";
 
@@ -101,10 +101,15 @@ pub const APPROVAL_MAX_TTL_MS: u64 = 10 * 60 * 1000;
 /// Reason real conversations fail closed when the native switch is selected.
 ///
 /// PI-SUBAGENT-03 (permission hardening), PI-SUBAGENT-04 (host-owned lifecycle
-/// and supervisor) and PI-SUBAGENT-05 (adapter event/model normalization and
-/// layered evidence) have passed; the native UI (PI-SUBAGENT-06) is still
-/// required before a real chat turn may launch in native mode.
-pub const EXECUTION_BLOCKED_REASON: &str = "native Pi subagents chat execution remains disabled until PI-SUBAGENT-06 (UI) passes; PI-SUBAGENT-05 adapter/model normalization is implemented but native chat stays fail-closed; keep the runtime switch at legacy";
+/// and supervisor), PI-SUBAGENT-05 (adapter event/model normalization and
+/// layered evidence) and PI-SUBAGENT-06 (UI, trusted controls and automatic
+/// wiring) are implemented and covered by tests, but the explicit native
+/// execution gate stays closed: the macOS GUI session is not safely launchable
+/// for real isolated desktop acceptance, and PI-SUBAGENT-09 full regression and
+/// cross-platform gates remain open. PI-SUBAGENT-07 advanced orchestration,
+/// steer and upstream resume also remain open. The default runtime switch
+/// stays `legacy`.
+pub const EXECUTION_BLOCKED_REASON: &str = "native Pi subagents chat execution remains disabled: PI-SUBAGENT-05 adapter/model normalization and PI-SUBAGENT-06 UI/controls/automatic wiring are implemented, but real isolated desktop acceptance is blocked by the unavailable macOS GUI session and PI-SUBAGENT-09 full regression/cross-platform gates remain open; PI-SUBAGENT-07 advanced orchestration/steer/resume remains open; keep the runtime switch at legacy";
 
 /// All feature groups `pi-subagents 0.91.0` accepts that this policy disables.
 pub const DISABLED_FEATURES: [&str; 16] = [
@@ -1912,7 +1917,12 @@ pub fn prepare_native_state(data_dir: &Path) -> Result<NativePolicyState, String
         "adapterNormalizationEnabled": true,
         "adapterNormalizationVersion": 1,
         "modelEvidenceSchema": crate::subagents::MODEL_EVIDENCE_SCHEMA,
-        "blockedBy": ["PI-SUBAGENT-06"],
+        "uiEnabled": true,
+        "uiVersion": 1,
+        "hostControlCommands": ["native_subagents_status", "native_subagents_control"],
+        "automaticWiringEnabled": true,
+        "automaticWiringVersion": 1,
+        "blockedBy": ["PI-SUBAGENT-06-desktop-acceptance", "PI-SUBAGENT-09"],
         "piVersion": EXPECTED_PI_VERSION,
         "piSubagentsVersion": EXPECTED_PI_SUBAGENTS_VERSION,
         "autoResume": false,
@@ -2048,6 +2058,60 @@ fn validate_bundle_versions(bundle: &BundledPi) -> Result<(), String> {
     Ok(())
 }
 
+/// Provider state files mounted from the Anvil data root into the isolated
+/// native agent directory. Only these two files are copied; external Pi
+/// (`~/.pi`) and user project files are never read.
+pub const NATIVE_PROVIDER_STATE_FILES: [&str; 2] = ["models.json", "auth.json"];
+const MAX_PROVIDER_STATE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Copy the host's provider state (`<data_dir>/models.json` and
+/// `<data_dir>/auth.json`, when present) into the isolated native agent
+/// directory with private permissions. This is the Anvil data root's own
+/// provider configuration, never `~/.pi`; symlinks, oversized files and
+/// non-regular files fail closed.
+pub fn mount_native_provider_state(data_dir: &Path) -> Result<Vec<String>, String> {
+    let (roots, _root) = roots(data_dir)?;
+    let agent_dir = PathBuf::from(&roots.agent_dir);
+    ensure_private_dir(&agent_dir)?;
+    let mut mounted = Vec::new();
+    for name in NATIVE_PROVIDER_STATE_FILES {
+        let source = data_dir.join(name);
+        let metadata = match std::fs::symlink_metadata(&source) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("stat provider state {}: {error}", source.display())),
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(format!(
+                "provider state {} must be a regular file (symlinks are refused)",
+                source.display()
+            ));
+        }
+        if metadata.len() > MAX_PROVIDER_STATE_BYTES {
+            return Err(format!(
+                "provider state {} is larger than the {} byte native mount bound",
+                source.display(),
+                MAX_PROVIDER_STATE_BYTES
+            ));
+        }
+        let bytes = std::fs::read(&source)
+            .map_err(|error| format!("read provider state {}: {error}", source.display()))?;
+        // Only valid JSON is mounted, so a truncated/corrupt file fails closed
+        // instead of being handed to the isolated child.
+        let _: Value = serde_json::from_slice(&bytes).map_err(|error| {
+            format!("provider state {} is not valid JSON: {error}", source.display())
+        })?;
+        let destination = agent_dir.join(name);
+        let temporary = destination.with_extension("json.tmp");
+        write_private_file(&temporary, &bytes)?;
+        std::fs::rename(&temporary, &destination).map_err(|error| {
+            format!("replace provider state {}: {error}", destination.display())
+        })?;
+        mounted.push(name.to_string());
+    }
+    Ok(mounted)
+}
+
 /// Environment additions for an isolated native Pi spawn. Provider state
 /// mounting into the isolated agent dir is deferred to PI-SUBAGENT-03/04; real
 /// native execution stays blocked until then.
@@ -2142,7 +2206,7 @@ pub fn preflight_native_policy(
         return Err("native launch args do not load the host policy extension".to_string());
     }
     if state.policy.get("executionEnabled") != Some(&Value::Bool(false)) {
-        return Err("native policy must keep executionEnabled=false until PI-SUBAGENT-06 passes (PI-SUBAGENT-05 normalization is recorded)".to_string());
+        return Err("native policy must keep executionEnabled=false until real isolated desktop acceptance and PI-SUBAGENT-09 pass (PI-SUBAGENT-06 UI/controls/wiring are recorded)".to_string());
     }
     if state.policy.get("lifecycleEnabled") != Some(&Value::Bool(true))
         || state.policy.get("lifecycleVersion") != Some(&Value::from(1))
@@ -2154,6 +2218,21 @@ pub fn preflight_native_policy(
         || state.policy.get("modelEvidenceSchema") != Some(&Value::from(crate::subagents::MODEL_EVIDENCE_SCHEMA))
     {
         return Err("native policy must record the PI-SUBAGENT-05 adapter normalization and model evidence schema".to_string());
+    }
+    if state.policy.get("uiEnabled") != Some(&Value::Bool(true))
+        || state.policy.get("uiVersion") != Some(&Value::from(1))
+        || state.policy.get("automaticWiringEnabled") != Some(&Value::Bool(true))
+        || state.policy.get("automaticWiringVersion") != Some(&Value::from(1))
+    {
+        return Err("native policy must record the PI-SUBAGENT-06 UI/controls and automatic wiring gates".to_string());
+    }
+    let controls = state
+        .policy
+        .get("hostControlCommands")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect::<Vec<_>>());
+    if controls != Some(vec!["native_subagents_status", "native_subagents_control"]) {
+        return Err("native policy must name the minimal native status/control host commands".to_string());
     }
     if state.policy.get("capabilityCeiling") != Some(&serde_json::to_value(&ceiling).map_err(|e| e.to_string())?)
     {
@@ -2649,17 +2728,30 @@ mod tests {
         let data = root.join("data");
         let state = prepare_native_state(&data).expect("state");
         assert!(!native_execution_enabled());
-        assert_eq!(state.policy["blockedBy"], json!(["PI-SUBAGENT-06"]));
+        assert_eq!(
+            state.policy["blockedBy"],
+            json!(["PI-SUBAGENT-06-desktop-acceptance", "PI-SUBAGENT-09"])
+        );
         assert_eq!(state.policy["adapterNormalizationEnabled"], Value::Bool(true));
         assert_eq!(state.policy["adapterNormalizationVersion"], Value::from(1));
         assert_eq!(
             state.policy["modelEvidenceSchema"],
             Value::from(crate::subagents::MODEL_EVIDENCE_SCHEMA)
         );
+        assert_eq!(state.policy["uiEnabled"], Value::Bool(true));
+        assert_eq!(state.policy["uiVersion"], Value::from(1));
+        assert_eq!(state.policy["automaticWiringEnabled"], Value::Bool(true));
+        assert_eq!(state.policy["automaticWiringVersion"], Value::from(1));
+        assert_eq!(
+            state.policy["hostControlCommands"],
+            json!(["native_subagents_status", "native_subagents_control"])
+        );
         assert_eq!(state.policy["executionEnabled"], Value::Bool(false));
         let reason = execution_block_reason(&data);
         assert!(reason.contains("PI-SUBAGENT-05"), "{reason}");
         assert!(reason.contains("PI-SUBAGENT-06"), "{reason}");
+        assert!(reason.contains("PI-SUBAGENT-07"), "{reason}");
+        assert!(reason.contains("PI-SUBAGENT-09"), "{reason}");
         assert!(reason.contains("legacy"), "{reason}");
 
         std::fs::write(data.join("pi-subagents/config.json"), b"{\"autoResume\":true}\n")
@@ -3409,6 +3501,9 @@ mod tests {
         assert!(preflight.args.iter().any(|arg| arg == "--no-approve"));
         let state = prepare_native_state(&data).expect("state");
         assert_eq!(state.policy["executionEnabled"], Value::Bool(false));
+        assert_eq!(state.policy["uiEnabled"], Value::Bool(true));
+        assert_eq!(state.policy["automaticWiringEnabled"], Value::Bool(true));
+        assert_eq!(state.policy["blockedBy"], json!(["PI-SUBAGENT-06-desktop-acceptance", "PI-SUBAGENT-09"]));
         assert_eq!(state.policy["intercomBridge"], "off");
         assert_eq!(state.policy["projectTrust"], "untrusted");
         assert_eq!(state.policy["policyExtensionSha256"], preflight.policy_extension_sha256);
@@ -3421,4 +3516,56 @@ mod tests {
         assert!(error.contains("capability ceiling module"), "{error}");
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn provider_state_mounts_into_the_isolated_agent_dir_with_private_files() {
+        let root = scratch("provider-mount");
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("data");
+        write_mode(&data, SubagentRuntimeMode::Native).expect("switch");
+        let state = prepare_native_state(&data).expect("state");
+        let agent_dir = PathBuf::from(&state.roots.agent_dir);
+        std::fs::write(
+            data.join("models.json"),
+            serde_json::json!({"providers":{"fixture":{"apiKey":"fixture-dummy-key"}}}).to_string(),
+        )
+        .expect("models");
+        std::fs::write(
+            data.join("auth.json"),
+            serde_json::json!({"fixture":{"type":"api_key"}}).to_string(),
+        )
+        .expect("auth");
+        let mounted = mount_native_provider_state(&data).expect("mount");
+        assert_eq!(mounted, vec!["models.json".to_string(), "auth.json".to_string()]);
+        assert!(agent_dir.join("models.json").is_file());
+        assert!(agent_dir.join("auth.json").is_file());
+        assert_eq!(
+            std::fs::read(agent_dir.join("models.json")).expect("read"),
+            std::fs::read(data.join("models.json")).expect("source")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(agent_dir.join("auth.json"))
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "mounted provider state must stay private");
+        }
+        // Missing provider state is not an error (a fresh profile mounts nothing).
+        let fresh_root = scratch("provider-mount-fresh");
+        let fresh_data = fresh_root.join("data");
+        std::fs::create_dir_all(&fresh_data).expect("data");
+        write_mode(&fresh_data, SubagentRuntimeMode::Native).expect("switch");
+        prepare_native_state(&fresh_data).expect("state");
+        assert!(mount_native_provider_state(&fresh_data).expect("fresh mount").is_empty());
+        // Corrupt provider state fails closed instead of handing bytes to a child.
+        std::fs::write(data.join("models.json"), "{not json").expect("corrupt");
+        let error = mount_native_provider_state(&data).expect_err("corrupt");
+        assert!(error.contains("not valid JSON"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fresh_root);
+    }
+
 }

@@ -7148,3 +7148,126 @@ button.chat-activity-step-row {
   opacity: 1;
   pointer-events: auto;
 }
+
+/* PI-SUBAGENT-06: layered model/thinking evidence and native trusted controls. */
+.chat-subagent-evidence {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+
+.chat-subagent-evidence-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  font-size: var(--text-xs);
+}
+
+.chat-subagent-evidence-label {
+  min-width: 96px;
+  color: var(--muted);
+}
+
+.chat-subagent-evidence-value {
+  font-family: var(--font-mono);
+  word-break: break-word;
+}
+
+.chat-subagent-evidence-source,
+.chat-subagent-evidence-hint {
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+.chat-subagent-evidence-late {
+  color: var(--warning, var(--accent));
+  font-size: var(--text-2xs);
+}
+
+.chat-subagent-observed-list,
+.chat-subagent-evidence ul {
+  margin: 0;
+  padding-left: 16px;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  word-break: break-word;
+}
+
+.chat-subagent-tool-output,
+.chat-subagent-brief,
+.chat-subagent-result {
+  min-width: 0;
+}
+
+.chat-subagent-tool-output summary,
+.chat-subagent-brief summary,
+.chat-subagent-result summary,
+.chat-subagent-native-evidence summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+.chat-subagent-truncated {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+.chat-native-runs {
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+}
+
+.chat-native-runs-title {
+  margin-bottom: 6px;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.chat-native-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.chat-native-control-buttons,
+.chat-native-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.chat-native-confirm {
+  padding: 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  font-size: var(--text-xs);
+}
+
+.chat-native-sending,
+.chat-native-receipt,
+.chat-native-error {
+  font-size: var(--text-2xs);
+}
+
+.chat-native-receipt[data-phase='planned'] {
+  color: var(--muted);
+}
+
+.chat-native-error {
+  color: var(--danger, var(--accent));
+  word-break: break-word;
+}

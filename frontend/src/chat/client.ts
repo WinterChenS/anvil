@@ -195,6 +195,130 @@ export interface PiImage {
   mimeType: string
 }
 
+/** One layered model value with the exact source that produced it. */
+export interface ModelValueView {
+  value?: string
+  /** Stable backend source value, e.g. `explicit_tool_arg`, `parent_inheritance`. */
+  source: string
+  raw?: string
+}
+
+/** One upstream-reported model identity (`provider` and `model` kept separate). */
+export interface ReportedModelView {
+  provider: string
+  model: string
+  /** Stable backend source value, e.g. `upstream_result`, `child_session_assistant`. */
+  source: string
+  observedAtMs?: number
+}
+
+/** Host-observed child assistant model metadata (never prompt/output/thinking text). */
+export interface AssistantObservationView {
+  provider: string
+  model: string
+  thinking?: string
+  assistantTurn: number
+  source: string
+  observedAtMs?: number
+  firstObserved?: boolean
+}
+
+/** Layered model/thinking evidence for one child. */
+export interface ChildModelEvidenceView {
+  index: number
+  agent?: string
+  requestedModel: ModelValueView
+  requestedThinking: ModelValueView
+  effectiveModel?: ReportedModelView
+  effectiveThinking?: ModelValueView
+  launchModel?: string
+  launchThinking?: string
+  resolvedModel?: ReportedModelView
+  observedAssistant?: AssistantObservationView[]
+  conflicts?: string[]
+  late?: boolean
+  requestedVsReported?: string
+  thinkingVsRequested?: string
+  status?: string
+}
+
+/** Layered model/thinking evidence for a run, from events or the host status read. */
+export interface ModelEvidenceView {
+  requestedModel?: ModelValueView
+  requestedThinking?: ModelValueView
+  effectiveModel?: ReportedModelView
+  effectiveThinking?: ModelValueView
+  launchModel?: string
+  launchThinking?: string
+  resolvedModel?: ReportedModelView
+  observedAssistant?: AssistantObservationView[]
+  modelStatus?: string
+  children?: ChildModelEvidenceView[]
+  conflicts?: string[]
+  late?: boolean
+  lateObservations?: string[]
+  status?: string
+}
+
+export type NativeRunMode = 'sync' | 'async' | string
+
+/** Host-owned native run status for one session, as read by the chat panel. */
+export interface NativeRunView {
+  runId: string
+  toolCallId?: string
+  mode: NativeRunMode
+  operation: string
+  agents: string[]
+  requested: { model?: string; thinking?: string; timeoutMs?: number }
+  state: string
+  stateReason?: string
+  requiresUserAction: boolean
+  createdAtMs: number
+  hostDeadlineAtMs: number
+  deadlineSource: string
+  lastObservedAtMs?: number
+  nativeNotifyObservedAtMs?: number
+  deliveryChannel?: string
+  deliveredAtMs?: number
+  label?: string
+  hasParent: boolean
+  hasRunner: boolean
+  modelEvidence?: ModelEvidenceView
+  statusSource: string
+  supportedControls: string[]
+  steerSupported: boolean
+}
+
+export type NativeControlAction = 'stop' | 'interrupt' | 'resume' | 'steer'
+
+/** Receipt for one trusted-UI native run control. */
+export interface NativeControlReceipt {
+  action: string
+  runId: string
+  newRunId?: string
+  phase: 'applied' | 'planned' | string
+  state: string
+  started: boolean
+  detail: string
+  termination?: {
+    verifiedBeforeSignal: boolean
+    alreadyGone: boolean
+    signaled: boolean
+    gone: boolean
+    usedSigkill: boolean
+    detail: string
+  }
+  resumePlan?: {
+    previousRunId: string
+    newRunId: string
+    ownerSession: string
+    agents: string[]
+    hostDeadlineAtMs: number
+    deadlineSource: string
+    approvalId: string
+  }
+}
+
 export interface RailSubAgentStep {
   kind: 'text' | 'tool' | 'tool_result' | 'image' | string
   text?: string
@@ -222,6 +346,21 @@ export interface RailSubAgent {
   result: string
   error: string
   usage?: Record<string, unknown>
+  /** Normalized explicit mode from the PI-SUBAGENT-05 payload; absent for legacy rows. */
+  mode?: string
+  modeSource?: string
+  operation?: string
+  /** Native run id from the adapter payload (distinct from the turn `runId`). */
+  nativeRunId?: string
+  toolCallId?: string
+  requestedModel?: ModelValueView
+  requestedThinking?: ModelValueView
+  modelEvidence?: ModelEvidenceView
+  source?: string
+  notification?: boolean
+  terminalReason?: string
+  timedOut?: boolean
+  asyncReceipt?: boolean
 }
 
 export interface RailView {
@@ -716,6 +855,47 @@ export function browserScroll(dy: number): Promise<void> {
 /** Background workers currently running for one conversation. */
 export function workerOverview(sessionId?: string): Promise<WorkerInfo[]> {
   return hostCall<WorkerInfo[]>('worker_overview', sessionId ? { sessionId } : {})
+}
+
+/**
+ * Read host-owned native sub-agent run status for the current session.
+ *
+ * With `runId` + `reattach: true` the host performs one bounded authoritative
+ * observation for a live run; without it the call is a read-only status read.
+ * Legacy mode returns an empty list so the untouched legacy panel stays quiet.
+ */
+export function nativeSubagentStatus(
+  sessionId: string,
+  options: { runId?: string; reattach?: boolean } = {},
+): Promise<NativeRunView[]> {
+  const args: Record<string, unknown> = { sessionId }
+  if (options.runId) args.runId = options.runId
+  if (options.reattach) args.reattach = true
+  return hostCall<NativeRunView[]>('native_subagents_status', args)
+}
+
+/**
+ * Send one explicit trusted-UI control for a same-session native run. The
+ * caller must already have collected the user's confirmation and passes a
+ * fresh one-shot approval id; the host re-validates everything.
+ */
+export function nativeSubagentControl(input: {
+  sessionId: string
+  runId: string
+  action: NativeControlAction
+  approvalId: string
+  confirm: boolean
+  newRunId?: string
+}): Promise<NativeControlReceipt> {
+  const args: Record<string, unknown> = {
+    sessionId: input.sessionId,
+    runId: input.runId,
+    action: input.action,
+    approvalId: input.approvalId,
+    confirm: input.confirm,
+  }
+  if (input.newRunId) args.newRunId = input.newRunId
+  return hostCall<NativeControlReceipt>('native_subagents_control', args)
 }
 
 // ---- observability / audit -------------------------------------------------

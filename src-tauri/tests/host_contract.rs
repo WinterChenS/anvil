@@ -981,6 +981,8 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-pi-subagent-status",
             "allow-pi-subagent-install",
             "allow-pi-subagent-update",
+            "allow-native-subagents-status",
+            "allow-native-subagents-control",
             "allow-pi-extensions",
             "allow-app-update-check",
             "allow-app-update-install",
