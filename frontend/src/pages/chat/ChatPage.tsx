@@ -2,6 +2,7 @@ import {
   Fragment,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -4829,7 +4830,7 @@ function ComposerMenu({
 }
 
 /** A background worker's report: the turn a worker woke, not the user typing. */
-type WakeReport = {
+export type WakeReport = {
   id: string
   agent: string
   task?: string
@@ -4850,18 +4851,27 @@ function wakeOf(meta?: Record<string, unknown>): WakeReport | null {
  * started this turn. It is not the reader's words, so it is not a bubble: the
  * card says who spoke, what they were asked, and what came back.
  */
-function WorkerReport({ report, at }: { report: WakeReport; at: string }) {
+export function WorkerReport({ report, at }: { report: WakeReport; at: string }) {
   const { t } = useI18n()
+  const [open, setOpen] = useState(false)
+  const panelId = useId()
   const failed = report.status === 'failed' || report.status === 'interrupted'
   const body = failed ? (report.error ?? report.text ?? '') : (report.text ?? '')
   return (
     <article
-      className={`chat-worker-report${failed ? ' is-failed' : ''}`}
+      className={`chat-worker-report${failed ? ' is-failed' : ''}${open ? ' is-open' : ''}`}
       data-testid="chat-worker-report"
       data-status={report.status}
       data-agent={report.agent}
     >
-      <div className="chat-worker-report-head">
+      <button
+        type="button"
+        className="chat-worker-report-head"
+        aria-label={t('chat.worker.toggle')}
+        aria-expanded={open}
+        aria-controls={panelId}
+        onClick={() => setOpen((value) => !value)}
+      >
         <span className="chat-worker-report-icon">
           <Icon name={failed ? 'alert' : 'bot'} size={13} />
         </span>
@@ -4872,13 +4882,22 @@ function WorkerReport({ report, at }: { report: WakeReport; at: string }) {
         <time dateTime={at} title={chatStamp(at)}>
           {chatClock(at)}
         </time>
-      </div>
-      {report.task ? (
-        <div className="chat-worker-report-task" title={report.task}>
-          {report.task}
+        <span className="chat-worker-report-caret" aria-hidden="true">
+          <Icon name="chevron" size={12} />
+        </span>
+      </button>
+      {open ? (
+        <div className="chat-worker-report-panel" id={panelId} role="group">
+          {report.task ? (
+            <div className="chat-worker-report-task" data-testid="chat-worker-report-task" title={report.task}>
+              {report.task}
+            </div>
+          ) : null}
+          <div className="chat-worker-report-body" data-testid="chat-worker-report-body">
+            {body || t('chat.worker.empty')}
+          </div>
         </div>
       ) : null}
-      <div className="chat-worker-report-body">{body || t('chat.worker.empty')}</div>
     </article>
   )
 }

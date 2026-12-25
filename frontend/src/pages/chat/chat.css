@@ -1919,7 +1919,7 @@ button.chat-badge:hover {
   gap: var(--space-2);
   max-width: 760px;
   margin: 0 auto var(--space-5);
-  padding: var(--space-4) var(--space-5);
+  padding: var(--space-3) var(--space-5);
   border: 1px solid color-mix(in oklab, var(--accent) 26%, var(--border));
   border-radius: var(--r-sm);
   background: var(--surface-2);
@@ -1934,8 +1934,25 @@ button.chat-badge:hover {
   display: flex;
   align-items: center;
   gap: var(--space-3);
-  font-size: var(--text-2xs);
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: var(--muted);
+  font: inherit;
+  font-size: var(--text-2xs);
+  text-align: left;
+  cursor: pointer;
+}
+
+.chat-worker-report-head:hover {
+  color: var(--fg-2);
+}
+
+.chat-worker-report-head:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: var(--r-xs);
 }
 
 .chat-worker-report-head b {
@@ -1946,6 +1963,17 @@ button.chat-badge:hover {
 .chat-worker-report-head time {
   margin-left: auto;
   font-variant-numeric: tabular-nums;
+}
+
+.chat-worker-report-caret {
+  display: inline-flex;
+  flex: none;
+  color: var(--muted);
+  transition: transform var(--motion-base) var(--ease-standard);
+}
+
+.chat-worker-report.is-open .chat-worker-report-caret {
+  transform: rotate(90deg);
 }
 
 .chat-worker-report-icon {
@@ -1971,6 +1999,12 @@ button.chat-badge:hover {
   font-size: var(--text-2xs);
 }
 
+.chat-worker-report-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
 .chat-worker-report-task {
   overflow: hidden;
   color: var(--fg-2);
@@ -1987,6 +2021,12 @@ button.chat-badge:hover {
   line-height: 1.65;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-worker-report-caret {
+    transition: none;
+  }
 }
 
 .chat-state-card.chat-tone-danger {
