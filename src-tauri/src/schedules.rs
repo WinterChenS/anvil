@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anvil_session::schedule::{
-    self, OccurrenceOutcome, ScheduleDraft, ScheduleTarget, ScheduleView,
+    self, OccurrenceOutcome, ScheduleCalendar, ScheduleDraft, ScheduleTarget, ScheduleView,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -41,6 +41,20 @@ pub async fn schedule_overview(
     let offset = utc_offset_minutes.unwrap_or(0).clamp(-840, 840);
     state.with_reader(|store| {
         schedule::view(store.raw(), offset).map_err(|error| error.to_wire().to_string())
+    })
+}
+
+#[tauri::command]
+pub async fn schedule_calendar(
+    state: State<'_, SessionState>,
+    month: String,
+    day: Option<String>,
+    utc_offset_minutes: Option<i64>,
+) -> Result<ScheduleCalendar, String> {
+    let offset = utc_offset_minutes.unwrap_or(0).clamp(-840, 840);
+    state.with_reader(|store| {
+        schedule::calendar(store.raw(), &month, day.as_deref(), offset)
+            .map_err(|error| error.to_wire().to_string())
     })
 }
 

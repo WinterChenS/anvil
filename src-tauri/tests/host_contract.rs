@@ -1003,6 +1003,7 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-schedule-delete",
             "allow-schedule-toggle",
             "allow-schedule-run-now",
+            "allow-schedule-calendar",
             "allow-library-overview",
             "allow-library-import",
             "allow-library-export",

@@ -17,6 +17,7 @@
 //! exact without pulling a tz database into the binary; daylight-saving zones
 //! are labelled with their offset at creation and can be edited.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -412,6 +413,46 @@ pub struct ScheduleTrendPoint {
     pub date: String,
     pub runs: u64,
     pub failed: u64,
+}
+
+/// One local day in the monthly calendar. Only days with at least one run are
+/// listed; the page fills the rest of the month with zeros.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleDaySummary {
+    pub date: String,
+    pub total: u64,
+    pub success: u64,
+    pub failed: u64,
+    pub skipped: u64,
+    pub running: u64,
+}
+
+/// One run of any schedule on the selected day, including the schedule's name
+/// so the timeline can label cross-task entries.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleCalendarRun {
+    pub schedule_id: String,
+    pub schedule_name: String,
+    pub scheduled_at: String,
+    pub state: String,
+    pub reason: String,
+    pub session_id: String,
+    pub run_id: String,
+    pub started_at: String,
+    pub finished_at: String,
+    pub duration_ms: u64,
+}
+
+/// The month grid plus the selected day's timeline.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleCalendar {
+    pub month: String,
+    pub day: String,
+    pub days: Vec<ScheduleDaySummary>,
+    pub runs: Vec<ScheduleCalendarRun>,
 }
 
 // ---- reads ----------------------------------------------------------------
@@ -867,6 +908,86 @@ fn parse_stamp(stamp: &str) -> Option<i64> {
     Some(clock::days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
 }
 
+fn parse_month(month: &str) -> Result<(i64, u32)> {
+    let bytes = month.as_bytes();
+    let valid_shape = bytes.len() == 7
+        && bytes[4] == b'-'
+        && bytes[..4].iter().all(|byte| byte.is_ascii_digit())
+        && bytes[5..].iter().all(|byte| byte.is_ascii_digit());
+    if !valid_shape {
+        return Err(Error::Rejected(
+            "schedule calendar: month must be YYYY-MM".into(),
+        ));
+    }
+    let year: i64 = month[..4]
+        .parse()
+        .map_err(|_| Error::Rejected("schedule calendar: month must be YYYY-MM".into()))?;
+    let month_number: u32 = month[5..]
+        .parse()
+        .map_err(|_| Error::Rejected("schedule calendar: month must be YYYY-MM".into()))?;
+    if !(1..=12).contains(&month_number) {
+        return Err(Error::Rejected(
+            "schedule calendar: month must be YYYY-MM".into(),
+        ));
+    }
+    Ok((year, month_number))
+}
+
+fn parse_calendar_day(day: &str) -> Option<(i64, u32, u32)> {
+    let bytes = day.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[..4].iter().all(|byte| byte.is_ascii_digit())
+        || !bytes[5..7].iter().all(|byte| byte.is_ascii_digit())
+        || !bytes[8..].iter().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let year: i64 = day[..4].parse().ok()?;
+    let month: u32 = day[5..7].parse().ok()?;
+    let day_of_month: u32 = day[8..].parse().ok()?;
+    if !(1..=12).contains(&month)
+        || day_of_month < 1
+        || i64::from(day_of_month) > days_in_month(year, month)
+    {
+        return None;
+    }
+    Some((year, month, day_of_month))
+}
+
+fn days_in_month(year: i64, month: u32) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 30,
+    }
+}
+
+fn normalize_calendar_day(
+    year: i64,
+    month_number: u32,
+    day: Option<&str>,
+    offset_minutes: i64,
+) -> String {
+    if let Some(requested) = day {
+        if let Some((requested_year, requested_month, _)) = parse_calendar_day(requested) {
+            if requested_year == year && requested_month == month_number {
+                return requested.to_string();
+            }
+        }
+    }
+    let today = clock::local_today(offset_minutes);
+    if let Some((today_year, today_month, _)) = parse_calendar_day(&today) {
+        if today_year == year && today_month == month_number {
+            return today;
+        }
+    }
+    format!("{year:04}-{month_number:02}-01")
+}
+
 // ---- the page's payload ---------------------------------------------------
 
 /// Everything `/schedules` draws: rows, recent runs, stats and the 7-day trend.
@@ -966,6 +1087,133 @@ pub fn view(connection: &Connection, utc_offset_minutes: i64) -> Result<Schedule
         runs,
         stats,
         trend,
+    })
+}
+
+/// The monthly calendar and the selected local day's runs.
+///
+/// Timestamps are filtered with a half-open UTC window derived from the
+/// viewer's offset, then grouped by local date so a run just before midnight
+/// UTC lands on the next local day. The selected day falls back to today when
+/// the month contains it, otherwise the first of the month.
+pub fn calendar(
+    connection: &Connection,
+    month: &str,
+    day: Option<&str>,
+    utc_offset_minutes: i64,
+) -> Result<ScheduleCalendar> {
+    let (year, month_number) = parse_month(month)?;
+    ensure_schema(connection)?;
+    let offset = utc_offset_minutes.clamp(-840, 840);
+    let month = format!("{year:04}-{month_number:02}");
+    let selected_day = normalize_calendar_day(year, month_number, day, offset);
+
+    let month_start = clock::days_from_civil(year, i64::from(month_number), 1);
+    let month_end = month_start + days_in_month(year, month_number);
+    let offset_seconds = offset * 60;
+    let lower = clock::rfc3339(month_start * 86_400 - offset_seconds);
+    let upper = clock::rfc3339(month_end * 86_400 - offset_seconds);
+
+    let mut statement = connection.prepare(
+        "SELECT o.schedule_id, COALESCE(s.name, o.schedule_id), o.scheduled_at,
+                o.state, o.reason, o.session_id, o.run_id, o.started_at,
+                o.finished_at, o.duration_ms
+         FROM schedule_occurrences o
+         LEFT JOIN schedules s ON s.id = o.schedule_id
+         WHERE COALESCE(NULLIF(o.started_at, ''), o.scheduled_at) >= ?1
+           AND COALESCE(NULLIF(o.started_at, ''), o.scheduled_at) < ?2",
+    )?;
+    let rows = statement.query_map(params![lower, upper], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, String>(7)?,
+            row.get::<_, String>(8)?,
+            row.get::<_, i64>(9)?,
+        ))
+    })?;
+
+    let mut summaries: BTreeMap<String, ScheduleDaySummary> = BTreeMap::new();
+    let mut selected_runs: Vec<(String, ScheduleCalendarRun)> = Vec::new();
+    for row in rows {
+        let (
+            schedule_id,
+            schedule_name,
+            scheduled_at,
+            state,
+            reason,
+            session_id,
+            run_id,
+            started_at,
+            finished_at,
+            duration_ms,
+        ) = row?;
+        let stamp = if started_at.is_empty() {
+            scheduled_at.as_str()
+        } else {
+            started_at.as_str()
+        };
+        let Some(date) = clock::local_date(stamp, offset) else {
+            continue;
+        };
+        if date.len() != 10 || date.get(..7) != Some(month.as_str()) {
+            continue;
+        }
+        let summary = summaries
+            .entry(date.clone())
+            .or_insert_with(|| ScheduleDaySummary {
+                date: date.clone(),
+                ..ScheduleDaySummary::default()
+            });
+        summary.total += 1;
+        match state.as_str() {
+            "success" => summary.success += 1,
+            "failed" | "unknown" => summary.failed += 1,
+            "skipped" => summary.skipped += 1,
+            "running" => summary.running += 1,
+            _ => {}
+        }
+        if date == selected_day {
+            selected_runs.push((
+                stamp.to_string(),
+                ScheduleCalendarRun {
+                    schedule_id,
+                    schedule_name,
+                    scheduled_at,
+                    state,
+                    reason,
+                    session_id,
+                    run_id,
+                    started_at,
+                    finished_at,
+                    duration_ms: duration_ms.max(0) as u64,
+                },
+            ));
+        }
+    }
+
+    selected_runs.sort_by(|(left_stamp, left), (right_stamp, right)| {
+        right_stamp
+            .cmp(left_stamp)
+            .then_with(|| right.scheduled_at.cmp(&left.scheduled_at))
+            .then_with(|| right.schedule_id.cmp(&left.schedule_id))
+    });
+    let runs = selected_runs
+        .into_iter()
+        .take(200)
+        .map(|(_, run)| run)
+        .collect();
+    let days = summaries.into_values().collect();
+    Ok(ScheduleCalendar {
+        month,
+        day: selected_day,
+        days,
+        runs,
     })
 }
 
@@ -1438,5 +1686,180 @@ mod tests {
         assert_eq!(view.stats.success_rate, None);
         assert_eq!(view.stats.avg_duration_ms, None);
         assert_eq!(view.stats.today_runs, 0);
+    }
+
+    fn insert_occurrence(
+        connection: &Connection,
+        schedule_id: &str,
+        scheduled_at: &str,
+        state: &str,
+    ) {
+        connection
+            .execute(
+                "INSERT INTO schedule_occurrences
+                 (schedule_id, scheduled_at, state, reason, session_id, run_id,
+                  started_at, finished_at, duration_ms)
+                 VALUES (?1, ?2, ?3, 'reason', 'sess', 'run', ?2, ?2, 1200)",
+                params![schedule_id, scheduled_at, state],
+            )
+            .expect("insert occurrence");
+    }
+
+    #[test]
+    fn calendar_is_empty_without_runs_and_normalizes_the_day() {
+        let connection = ledger();
+        let empty = calendar(&connection, "1999-02", None, 480).expect("empty calendar");
+        assert_eq!(empty.month, "1999-02");
+        assert_eq!(empty.day, "1999-02-01");
+        assert!(empty.days.is_empty());
+        assert!(empty.runs.is_empty());
+
+        let explicit =
+            calendar(&connection, "1999-02", Some("1999-02-15"), 480).expect("explicit day");
+        assert_eq!(explicit.day, "1999-02-15");
+
+        let today = clock::local_today(480);
+        let current_month = today[..7].to_string();
+        let current =
+            calendar(&connection, &current_month, Some("not-a-day"), 480).expect("current month");
+        assert_eq!(current.day, today);
+    }
+
+    #[test]
+    fn calendar_uses_local_dates_and_a_half_open_month_window() {
+        let connection = ledger();
+        insert_occurrence(&connection, "sch-a", "2026-10-31T15:59:59Z", "success");
+        insert_occurrence(&connection, "sch-a", "2026-10-31T16:00:00Z", "success");
+        insert_occurrence(&connection, "sch-a", "2026-11-21T16:30:00Z", "success");
+        insert_occurrence(&connection, "sch-a", "2026-11-30T15:59:59Z", "success");
+        insert_occurrence(&connection, "sch-a", "2026-11-30T16:00:00Z", "success");
+
+        let october = calendar(&connection, "2026-10", Some("2026-10-31"), 480)
+            .expect("october");
+        assert_eq!(october.days.len(), 1);
+        assert_eq!(october.days[0].date, "2026-10-31");
+        assert_eq!(october.days[0].total, 1);
+
+        let november = calendar(&connection, "2026-11", Some("2026-11-22"), 480)
+            .expect("november");
+        let dates: Vec<&str> = november.days.iter().map(|day| day.date.as_str()).collect();
+        assert_eq!(dates, vec!["2026-11-01", "2026-11-22", "2026-11-30"]);
+        assert!(november.days.iter().all(|day| day.total == 1));
+        assert!(november.days.iter().all(|day| day.date.starts_with("2026-11-")));
+        assert_eq!(november.runs.len(), 1);
+        assert_eq!(november.runs[0].scheduled_at, "2026-11-21T16:30:00Z");
+    }
+
+    #[test]
+    fn calendar_counts_each_state_and_folds_unknown_into_failed() {
+        let connection = ledger();
+        insert_occurrence(&connection, "sch-a", "2026-11-10T01:00:00Z", "success");
+        insert_occurrence(&connection, "sch-a", "2026-11-10T02:00:00Z", "failed");
+        insert_occurrence(&connection, "sch-a", "2026-11-10T03:00:00Z", "unknown");
+        insert_occurrence(&connection, "sch-a", "2026-11-10T04:00:00Z", "skipped");
+        connection
+            .execute(
+                "INSERT INTO schedule_occurrences
+                 (schedule_id, scheduled_at, state, started_at)
+                 VALUES ('sch-a', '2026-11-10T05:00:00Z', 'running', '')",
+                [],
+            )
+            .expect("insert running occurrence without started_at");
+
+        let result = calendar(&connection, "2026-11", Some("2026-11-10"), 480).expect("calendar");
+        assert_eq!(result.days.len(), 1);
+        let day = &result.days[0];
+        assert_eq!(day.date, "2026-11-10");
+        assert_eq!(day.total, 5);
+        assert_eq!(day.success, 1);
+        assert_eq!(day.failed, 2);
+        assert_eq!(day.skipped, 1);
+        assert_eq!(day.running, 1);
+    }
+
+    #[test]
+    fn calendar_selected_day_lists_cross_schedule_runs_newest_first_with_limit() {
+        let connection = ledger();
+        let mut first = draft(None, "0 9 * * *");
+        first.name = "任务甲".into();
+        let first = save(&connection, &first, &target()).expect("save first");
+        let mut second = draft(None, "0 9 * * *");
+        second.name = "任务乙".into();
+        let second = save(&connection, &second, &target()).expect("save second");
+
+        for index in 0..205 {
+            let hour = index / 60;
+            let minute = index % 60;
+            let stamp = format!("2026-11-22T{hour:02}:{minute:02}:00Z");
+            let schedule_id = if index % 2 == 0 {
+                &first.id
+            } else {
+                &second.id
+            };
+            if index == 204 {
+                connection
+                    .execute(
+                        "INSERT INTO schedule_occurrences
+                         (schedule_id, scheduled_at, state, reason, session_id, run_id,
+                          started_at, finished_at, duration_ms)
+                         VALUES (?1, ?2, 'failed', 'boom', 'sess', 'run', ?2, ?2, 900)",
+                        params![schedule_id, stamp],
+                    )
+                    .expect("insert failed run");
+            } else {
+                insert_occurrence(&connection, schedule_id, &stamp, "success");
+            }
+        }
+
+        let result = calendar(&connection, "2026-11", Some("2026-11-22"), 0).expect("calendar");
+        assert_eq!(result.runs.len(), 200);
+        assert_eq!(result.runs[0].scheduled_at, "2026-11-22T03:24:00Z");
+        assert_eq!(result.runs[0].state, "failed");
+        assert_eq!(result.runs[0].reason, "boom");
+        assert_eq!(result.runs[0].duration_ms, 900);
+        assert_eq!(result.runs[0].schedule_id, first.id);
+        assert_eq!(result.runs[0].schedule_name, "任务甲");
+        assert!(result
+            .runs
+            .windows(2)
+            .all(|pair| pair[0].scheduled_at >= pair[1].scheduled_at));
+        let names: std::collections::BTreeSet<&str> = result
+            .runs
+            .iter()
+            .map(|run| run.schedule_name.as_str())
+            .collect();
+        assert_eq!(
+            names.into_iter().collect::<Vec<_>>(),
+            vec!["任务乙", "任务甲"]
+        );
+        let day = result.days.iter().find(|day| day.date == "2026-11-22").expect("day");
+        assert_eq!(day.total, 205);
+        assert_eq!(day.failed, 1);
+        assert_eq!(day.success, 204);
+    }
+
+    #[test]
+    fn calendar_rejects_bad_months_and_keeps_the_selected_day_in_that_month() {
+        let connection = ledger();
+        for month in ["2026-13", "2026-00", "2026-1", "26-11", "abcd-ef", ""] {
+            let error = calendar(&connection, month, None, 0).expect_err("bad month");
+            assert_eq!(error.code(), "rejected");
+            assert!(
+                error.to_string().contains("schedule calendar: month must be YYYY-MM"),
+                "{error}"
+            );
+        }
+
+        let other_day =
+            calendar(&connection, "1999-02", Some("1999-03-01"), 0).expect("other month day");
+        assert_eq!(other_day.day, "1999-02-01");
+
+        let impossible_day =
+            calendar(&connection, "1999-02", Some("1999-02-30"), 0).expect("impossible day");
+        assert_eq!(impossible_day.day, "1999-02-01");
+
+        let same_month =
+            calendar(&connection, "1999-02", Some("1999-02-15"), 0).expect("same month day");
+        assert_eq!(same_month.day, "1999-02-15");
     }
 }

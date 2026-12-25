@@ -179,6 +179,7 @@ pub const APP_COMMANDS: &[&str] = &[
     "schedule_delete",
     "schedule_toggle",
     "schedule_run_now",
+    "schedule_calendar",
     "library_overview",
     "library_import",
     "library_export",

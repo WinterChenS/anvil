@@ -190,6 +190,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::schedules::schedule_delete,
             crate::schedules::schedule_toggle,
             crate::schedules::schedule_run_now,
+            crate::schedules::schedule_calendar,
             crate::library::library_overview,
             crate::library::library_import,
             crate::library::library_export,
