@@ -7,16 +7,29 @@ import { useCatalog } from '../../catalog/useCatalog'
 import { listenHost } from '../../host/tauri'
 import { loadChannelPeers, loadChannels } from '../channels/client'
 import NewScheduleDialog from './NewScheduleDialog'
+import RunCalendar from './RunCalendar'
+import RunTimeline from './RunTimeline'
 import ScheduleTrendChart from './ScheduleTrendChart'
-import { sampleScheduleStats, sampleSchedules, sampleTrend, useSchedulesSample, type RunLabel, type ScheduleState } from './sampleData'
+import { defaultDayForMonth, localDayKey, localMonthKey } from './calendar'
+import {
+  sampleCalendar,
+  sampleScheduleStats,
+  sampleSchedules,
+  sampleTrend,
+  useSchedulesSample,
+  type RunLabel,
+  type ScheduleState,
+} from './sampleData'
 import {
   SCHEDULE_EVENT,
   formatDuration,
   hasScheduleHost,
   loadSchedules,
+  loadScheduleCalendar,
   deleteSchedule,
   runScheduleNow,
   toggleSchedule,
+  type ScheduleCalendar,
   type ScheduleRecord,
   type ScheduleView,
 } from './client'
@@ -133,10 +146,17 @@ export default function SchedulesPage() {
   const [view, setView] = useState<ScheduleView | null>(null)
   const [loading, setLoading] = useState(false)
   const [failure, setFailure] = useState('')
+  const [calendarMonth, setCalendarMonth] = useState(() => localMonthKey())
+  const [calendarDay, setCalendarDay] = useState(() => localDayKey())
+  const [calendar, setCalendar] = useState<ScheduleCalendar | null>(null)
+  const [calendarLoading, setCalendarLoading] = useState(false)
+  const [calendarError, setCalendarError] = useState('')
+  const [calendarToken, setCalendarToken] = useState(0)
   const [busy, setBusy] = useState('')
   const [imTargetNames, setImTargetNames] = useState<Record<string, { channel: string; peer: string }>>({})
   const [notifyTargetNames, setNotifyTargetNames] = useState<Record<string, { channel: string; peer: string }>>({})
   const trigger = useRef<HTMLElement | null>(null)
+  const calendarRequest = useRef(0)
 
   const reload = useCallback(async () => {
     if (sample || !host) return
@@ -152,12 +172,43 @@ export default function SchedulesPage() {
     }
   }, [host, sample])
 
+  const reloadCalendar = useCallback(() => {
+    setCalendarToken((token) => token + 1)
+  }, [])
+
+  useEffect(() => {
+    if (sample || !host) return
+    const requestId = ++calendarRequest.current
+    let cancelled = false
+    setCalendarLoading(true)
+    loadScheduleCalendar(calendarMonth, calendarDay)
+      .then((next) => {
+        if (cancelled || requestId !== calendarRequest.current) return
+        setCalendar(next)
+        setCalendarError('')
+        // The host normalizes an invalid or cross-month day to today or the
+        // 1st; mirror that selection so the calendar and timeline agree.
+        if (next.day && next.day !== calendarDay) setCalendarDay(next.day)
+      })
+      .catch((error) => {
+        if (cancelled || requestId !== calendarRequest.current) return
+        setCalendarError(error instanceof Error ? error.message : String(error))
+      })
+      .finally(() => {
+        if (!cancelled && requestId === calendarRequest.current) setCalendarLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [calendarDay, calendarMonth, calendarToken, host, sample])
+
   useEffect(() => {
     if (sample || !host) return
     void reload()
     let dispose: (() => void) | void
     void listenHost(SCHEDULE_EVENT, () => {
       void reload()
+      reloadCalendar()
     })
       .then((off) => {
         dispose = off
@@ -165,7 +216,7 @@ export default function SchedulesPage() {
       // A plain browser has no event bridge; the mount load already ran.
       .catch(() => {})
     return () => dispose?.()
-  }, [host, reload, sample])
+  }, [host, reload, reloadCalendar, sample])
 
   useEffect(() => {
     if (sample || !host || !view) {
@@ -455,6 +506,7 @@ export default function SchedulesPage() {
           : t('schedules.notice.runFailed', { message: report.error || report.status }),
       )
       await reload()
+      reloadCalendar()
     } catch (error) {
       announce(t('schedules.notice.runFailed', { message: error instanceof Error ? error.message : String(error) }))
     } finally {
@@ -492,6 +544,7 @@ export default function SchedulesPage() {
       if (selected === task.id) setSelected('')
       announce(t('schedules.notice.deleted', { name: task.name }))
       await reload()
+      reloadCalendar()
     } catch (error) {
       setDeleting(null)
       announce(t('schedules.notice.deleteFailed', { message: error instanceof Error ? error.message : String(error) }))
@@ -514,6 +567,43 @@ export default function SchedulesPage() {
         runs: point.runs,
         failed: point.failed,
       }))
+
+  const sampleCalendarView = useMemo(
+    () => (sample ? sampleCalendar(calendarMonth, calendarDay) : null),
+    [calendarDay, calendarMonth, sample],
+  )
+  const calendarDays = sample
+    ? (sampleCalendarView?.days ?? [])
+    : calendar?.month === calendarMonth
+      ? calendar.days
+      : []
+  const calendarRuns = sample
+    ? (sampleCalendarView?.runs ?? [])
+    : calendar?.month === calendarMonth && calendar.day === calendarDay
+      ? calendar.runs
+      : []
+  const calendarBusy = sample
+    ? false
+    : calendarLoading ||
+      (host &&
+        !calendarError &&
+        (!calendar || calendar.month !== calendarMonth || calendar.day !== calendarDay))
+
+  const onCalendarMonthChange = (nextMonth: string) => {
+    setCalendarMonth(nextMonth)
+    if (!calendarDay.startsWith(`${nextMonth}-`)) {
+      setCalendarDay(defaultDayForMonth(nextMonth))
+    }
+  }
+  const onCalendarDaySelect = (day: string) => setCalendarDay(day)
+  const onCalendarToday = () => {
+    const now = new Date()
+    setCalendarMonth(localMonthKey(now))
+    setCalendarDay(localDayKey(now))
+  }
+  const onCalendarSelectTask = (id: string) => {
+    if (tasks.some((task) => task.id === id)) setSelected(id)
+  }
 
   return (
     <section className="sc-page" data-testid="schedules-page" data-sample={sample ? 'true' : 'false'}>
@@ -840,6 +930,24 @@ export default function SchedulesPage() {
         </div>
       </div>
 
+      <RunCalendar
+        month={calendarMonth}
+        selectedDay={calendarDay}
+        days={calendarDays}
+        loading={calendarBusy}
+        error={calendarError ? t('schedules.calendar.error', { message: calendarError }) : ''}
+        onMonthChange={onCalendarMonthChange}
+        onDaySelect={onCalendarDaySelect}
+        onToday={onCalendarToday}
+      >
+        <RunTimeline
+          day={calendarDay}
+          runs={calendarRuns}
+          loading={calendarBusy}
+          onSelectSchedule={onCalendarSelectTask}
+        />
+      </RunCalendar>
+
       {deleting ? (
         <div
           className="sc-backdrop"
@@ -888,7 +996,10 @@ export default function SchedulesPage() {
         initial={editing}
         onClose={closeDialog}
         onNotice={announce}
-        onSaved={reload}
+        onSaved={async () => {
+          await reload()
+          reloadCalendar()
+        }}
       />
     </section>
   )

@@ -1,12 +1,13 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppRoutes } from '../../../App'
 import type { TauriInternals } from '../../../host/tauri'
-import { utcOffsetMinutes, type ScheduleView } from '../client'
+import { SCHEDULE_EVENT, utcOffsetMinutes, type ScheduleCalendar, type ScheduleCalendarRun, type ScheduleView } from '../client'
+import { formatDayHeading, localDayKey, localMonthKey, shiftMonth } from '../calendar'
 import { formatNextRun, nextCronRun } from '../cron'
 
 const LONG_NAME = '每日站会纪要汇总（产品、设计与基础设施三组，含中英双语）'
@@ -84,19 +85,36 @@ function installHost(
     channelsOverview?: unknown
     peers?: Record<string, unknown[]>
     catalog?: unknown
+    calendar?: (range: { month: string; day: string }) => unknown | Promise<unknown>
   } = {},
 ) {
   const calls: Array<{ command: string; args?: Record<string, unknown> }> = []
+  const callbacks = new Map<number, (event: unknown) => void>()
+  const listeners = new Map<string, (event: unknown) => void>()
+  let nextCallback = 1
   const internals = {
     invoke: async (command: string, args?: Record<string, unknown>) => {
       calls.push({ command, args })
       if (command === 'schedule_overview') return run()
+      if (command === 'schedule_calendar') {
+        const month = String(args?.month ?? '')
+        const day = String(args?.day ?? `${month}-01`)
+        if (extras.calendar) return await extras.calendar({ month, day })
+        return { month, day, days: [], runs: [] } satisfies ScheduleCalendar
+      }
       if (command === 'schedule_save') {
         const draft = args?.draft as Record<string, unknown> | undefined
         return { ...view.schedules[0], ...draft, id: 'sch-new' }
       }
       if (command === 'schedule_toggle') return { ...view.schedules[0], enabled: false }
       if (command === 'schedule_delete') return null
+      if (command === 'plugin:event|listen') {
+        const eventName = String(args?.event ?? '')
+        const callback = callbacks.get(Number(args?.handler ?? 0))
+        if (callback) listeners.set(eventName, callback)
+        return Number(args?.handler ?? 0)
+      }
+      if (command === 'plugin:event|unlisten') return null
       if (command === 'channels_overview') return extras.channelsOverview ?? null
       if (command === 'channel_peers') return extras.peers?.[String(args?.id ?? '')] ?? []
       if (command === 'catalog_snapshot' || command === 'catalog_refresh' || command === 'catalog_sync_inventory') return extras.catalog ?? null
@@ -104,9 +122,20 @@ function installHost(
       if (command === 'session_projects') return []
       return null
     },
+    transformCallback: (callback: (event: unknown) => void) => {
+      const id = nextCallback++
+      callbacks.set(id, callback)
+      return id
+    },
   }
   ;(window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__ =
     internals as unknown as TauriInternals
+  ;(calls as unknown as { emitHostEvent: (event: string, payload?: unknown) => void }).emitHostEvent = (
+    event,
+    payload,
+  ) => {
+    listeners.get(event)?.({ event, payload })
+  }
   return calls
 }
 
@@ -248,6 +277,72 @@ const neverRunView: ScheduleView = {
     { date: '2026-11-20', runs: 0, failed: 0 },
     { date: '2026-11-21', runs: 0, failed: 0 },
   ],
+}
+
+
+function localStamp(day: string, hour: number, minute: number): string {
+  const [year, month, date] = day.split('-').map(Number)
+  return new Date(year, month - 1, date, hour, minute).toISOString()
+}
+
+function calendarFixture(month: string, day: string, options: { nameSuffix?: string } = {}): ScheduleCalendar {
+  const scheduleName = options.nameSuffix ? `${LONG_NAME} ${options.nameSuffix}` : LONG_NAME
+  const runs: ScheduleCalendarRun[] = [
+    {
+      scheduleId: 'sch-1',
+      scheduleName,
+      scheduledAt: localStamp(day, 9, 5),
+      state: 'success',
+      reason: '',
+      sessionId: 'sess-c1',
+      runId: 'run-c1',
+      startedAt: localStamp(day, 9, 5),
+      finishedAt: localStamp(day, 9, 7),
+      durationMs: 102_000,
+    },
+    {
+      scheduleId: 'sch-1',
+      scheduleName,
+      scheduledAt: localStamp(day, 8, 30),
+      state: 'failed',
+      reason: 'runtime exited 1',
+      sessionId: 'sess-c2',
+      runId: 'run-c2',
+      startedAt: localStamp(day, 8, 30),
+      finishedAt: localStamp(day, 8, 31),
+      durationMs: 68_000,
+    },
+    {
+      scheduleId: 'sch-1',
+      scheduleName,
+      scheduledAt: localStamp(day, 7, 15),
+      state: 'running',
+      reason: '',
+      sessionId: 'sess-c3',
+      runId: 'run-c3',
+      startedAt: localStamp(day, 7, 15),
+      finishedAt: '',
+      durationMs: 0,
+    },
+    {
+      scheduleId: 'sch-1',
+      scheduleName,
+      scheduledAt: localStamp(day, 2, 0),
+      state: 'skipped',
+      reason: 'previous run still active',
+      sessionId: 'sess-c4',
+      runId: 'run-c4',
+      startedAt: localStamp(day, 2, 0),
+      finishedAt: localStamp(day, 2, 0),
+      durationMs: 0,
+    },
+  ]
+  return {
+    month,
+    day,
+    days: [{ date: day, total: 4, success: 1, failed: 1, skipped: 1, running: 1 }],
+    runs,
+  }
 }
 
 beforeEach(() => {
@@ -896,5 +991,208 @@ describe('empty schedules copy', () => {
     const runs = within(screen.getByTestId('schedule-detail')).getByTestId('schedule-runs')
     expect(runs).toHaveTextContent('还没有运行记录')
     expect(screen.getByTestId('schedule-trend')).toHaveTextContent('尚无运行记录。')
+  })
+})
+
+describe('live schedule calendar', () => {
+  it('renders month marks and the selected-day timeline from schedule_calendar', async () => {
+    const calls = installHost(undefined, { calendar: ({ month, day }) => calendarFixture(month, day) })
+    renderSchedules()
+    await waitFor(() => expect(screen.getAllByTestId('schedule-row')).toHaveLength(1))
+    const month = localMonthKey()
+    const today = localDayKey()
+    const selected = await screen.findByTestId(`schedule-calendar-day-${today}`)
+    await waitFor(() => expect(selected).toHaveAttribute('aria-pressed', 'true'))
+    expect(selected).toHaveAttribute('data-selected', 'true')
+    expect(selected).toHaveTextContent('4')
+    expect(within(selected).getByTestId('schedule-calendar-failed-mark')).toBeInTheDocument()
+    expect(within(selected).getByTestId('schedule-calendar-running-mark')).toBeInTheDocument()
+
+    const initial = calls.find((call) => call.command === 'schedule_calendar')
+    expect(initial?.args).toMatchObject({
+      month,
+      day: today,
+      utcOffsetMinutes: utcOffsetMinutes(),
+    })
+
+    await waitFor(() => expect(screen.getAllByTestId('schedule-calendar-run')).toHaveLength(4))
+    const runs = screen.getByTestId('schedule-calendar-runs')
+    expect(runs).toHaveTextContent(LONG_NAME)
+    expect(within(runs).getByText('成功')).toBeInTheDocument()
+    expect(within(runs).getByText('失败')).toBeInTheDocument()
+    expect(within(runs).getByText('运行中')).toBeInTheDocument()
+    expect(within(runs).getByText('跳过')).toBeInTheDocument()
+    expect(within(runs).getByText('1m42s')).toBeInTheDocument()
+    expect(within(runs).getByText('1m08s')).toBeInTheDocument()
+    expect(within(runs).getByText('09:05')).toBeInTheDocument()
+    const reason = within(runs).getByText('runtime exited 1')
+    expect(reason).toHaveAttribute('title', 'runtime exited 1')
+    expect(runs.querySelector('.sc-timeline-item.is-running')).not.toBeNull()
+  })
+
+  it('updates the selected day and timeline when a date is clicked', async () => {
+    const user = userEvent.setup()
+    const calls = installHost(undefined, { calendar: ({ month, day }) => calendarFixture(month, day) })
+    renderSchedules()
+    await waitFor(() => expect(screen.getAllByTestId('schedule-calendar-run')).toHaveLength(4))
+    const month = localMonthKey()
+    const today = localDayKey()
+    const target = ['15', '16', '17']
+      .map((date) => `${month}-${date}`)
+      .find((day) => day !== today) as string
+
+    await user.click(screen.getByTestId(`schedule-calendar-day-${target}`))
+    await waitFor(() =>
+      expect(
+        calls.some((call) => call.command === 'schedule_calendar' && call.args?.day === target),
+      ).toBe(true),
+    )
+    expect(screen.getByTestId(`schedule-calendar-day-${target}`)).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByTestId(`schedule-calendar-day-${today}`)).toHaveAttribute('aria-pressed', 'false')
+    await waitFor(() =>
+      expect(screen.getByTestId('schedule-calendar-selected')).toHaveTextContent(
+        formatDayHeading(target, 'zh-CN'),
+      ),
+    )
+    expect(screen.getAllByTestId('schedule-calendar-run')).toHaveLength(4)
+  })
+
+  it('requests the right month, day and offset when navigating months', async () => {
+    const user = userEvent.setup()
+    const calls = installHost(undefined, { calendar: ({ month, day }) => calendarFixture(month, day) })
+    renderSchedules()
+    await waitFor(() =>
+      expect(calls.filter((call) => call.command === 'schedule_calendar')).toHaveLength(1),
+    )
+    const month = localMonthKey()
+    const today = localDayKey()
+    const next = shiftMonth(month, 1)
+
+    await user.click(screen.getByTestId('schedule-calendar-next'))
+    await waitFor(() => {
+      const latest = calls.filter((call) => call.command === 'schedule_calendar').at(-1)
+      expect(latest?.args).toMatchObject({
+        month: next,
+        day: `${next}-01`,
+        utcOffsetMinutes: utcOffsetMinutes(),
+      })
+    })
+    expect(screen.getByTestId(`schedule-calendar-day-${next}-01`)).toHaveAttribute('aria-pressed', 'true')
+
+    await user.click(screen.getByTestId('schedule-calendar-prev'))
+    await waitFor(() => {
+      const latest = calls.filter((call) => call.command === 'schedule_calendar').at(-1)
+      expect(latest?.args).toMatchObject({
+        month,
+        day: today,
+        utcOffsetMinutes: utcOffsetMinutes(),
+      })
+    })
+    expect(screen.getByTestId(`schedule-calendar-day-${today}`)).toHaveAttribute('aria-pressed', 'true')
+
+    await user.click(screen.getByTestId('schedule-calendar-next'))
+    await user.click(screen.getByTestId('schedule-calendar-today'))
+    await waitFor(() => {
+      const latest = calls.filter((call) => call.command === 'schedule_calendar').at(-1)
+      expect(latest?.args).toMatchObject({
+        month,
+        day: today,
+        utcOffsetMinutes: utcOffsetMinutes(),
+      })
+    })
+  })
+
+  it('shows a light loading state and ignores stale calendar responses', async () => {
+    const user = userEvent.setup()
+    const month = localMonthKey()
+    const today = localDayKey()
+    const [dayA, dayB] = ['10', '11', '12']
+      .map((date) => `${month}-${date}`)
+      .filter((day) => day !== today)
+    let resolveSlow: (value: unknown) => void = () => undefined
+    installHost(undefined, {
+      calendar: ({ month: m, day }) => {
+        if (day === dayA) {
+          return new Promise((resolve) => {
+            resolveSlow = resolve
+          })
+        }
+        return calendarFixture(m, day, { nameSuffix: day === dayB ? 'DAY-B' : 'INITIAL' })
+      },
+    })
+    renderSchedules()
+    await waitFor(() => expect(screen.getAllByTestId('schedule-row')).toHaveLength(1))
+    await waitFor(() => expect(screen.getAllByTestId('schedule-calendar-run')).toHaveLength(4))
+
+    await user.click(screen.getByTestId(`schedule-calendar-day-${dayA}`))
+    expect(screen.getByTestId('schedule-calendar-loading')).toBeInTheDocument()
+    expect(screen.queryAllByTestId('schedule-calendar-run')).toHaveLength(0)
+    await user.click(screen.getByTestId(`schedule-calendar-day-${dayB}`))
+    await waitFor(() => expect(screen.getByTestId('schedule-calendar-runs')).toHaveTextContent('DAY-B'))
+    expect(screen.getByTestId('schedule-calendar-selected')).toHaveTextContent(
+      formatDayHeading(dayB, 'zh-CN'),
+    )
+
+    await act(async () => {
+      resolveSlow(calendarFixture(month, dayA, { nameSuffix: 'DAY-A' }))
+    })
+    expect(screen.getByTestId('schedule-calendar-selected')).toHaveTextContent(
+      formatDayHeading(dayB, 'zh-CN'),
+    )
+    expect(screen.getByTestId('schedule-calendar-runs')).toHaveTextContent('DAY-B')
+    expect(screen.getByTestId('schedule-calendar-runs')).not.toHaveTextContent('DAY-A')
+  })
+
+  it('keeps the calendar panel with an empty timeline and no tasks', async () => {
+    installHost(async () => emptyView)
+    renderSchedules()
+    await waitFor(() => expect(screen.getByTestId('schedule-empty')).toBeInTheDocument())
+    expect(screen.getByTestId('schedule-calendar')).toBeInTheDocument()
+    expect(screen.getByTestId('schedule-calendar-timeline-empty')).toHaveTextContent('这一天没有运行')
+    expect(screen.queryAllByTestId('schedule-calendar-run')).toHaveLength(0)
+  })
+
+  it('shows a calendar error without crashing the rest of the page', async () => {
+    installHost(async () => view, {
+      calendar: async () => {
+        throw new Error('calendar exploded')
+      },
+    })
+    renderSchedules()
+    await waitFor(() => expect(screen.getAllByTestId('schedule-row')).toHaveLength(1))
+    const error = await screen.findByTestId('schedule-calendar-error')
+    expect(error).toHaveTextContent('日历读取失败')
+    expect(error).toHaveTextContent('calendar exploded')
+    expect(screen.getByTestId('schedule-calendar')).toBeInTheDocument()
+    expect(screen.getByTestId('schedule-calendar-timeline-empty')).toBeInTheDocument()
+    expect(screen.getAllByTestId('schedule-row')).toHaveLength(1)
+  })
+
+  it('reloads overview and calendar together on SCHEDULE_EVENT', async () => {
+    const calls = installHost(undefined, { calendar: ({ month, day }) => calendarFixture(month, day) })
+    renderSchedules()
+    await waitFor(() => expect(screen.getAllByTestId('schedule-row')).toHaveLength(1))
+    await waitFor(() =>
+      expect(calls.some((call) => call.command === 'plugin:event|listen' && call.args?.event === SCHEDULE_EVENT)).toBe(true),
+    )
+    const beforeOverview = calls.filter((call) => call.command === 'schedule_overview').length
+    const beforeCalendar = calls.filter((call) => call.command === 'schedule_calendar').length
+
+    await act(async () => {
+      ;(calls as unknown as { emitHostEvent: (event: string, payload?: unknown) => void }).emitHostEvent(
+        SCHEDULE_EVENT,
+        {},
+      )
+    })
+    await waitFor(() =>
+      expect(calls.filter((call) => call.command === 'schedule_calendar').length).toBeGreaterThan(
+        beforeCalendar,
+      ),
+    )
+    await waitFor(() =>
+      expect(calls.filter((call) => call.command === 'schedule_overview').length).toBeGreaterThan(
+        beforeOverview,
+      ),
+    )
   })
 })

@@ -935,6 +935,26 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `schedules.trend.tooltipFailed` | 失败 {count} 次 | {count} failed |
 | `schedules.trend.pointAria` | {date}：运行 {runs} 次，成功 {success} 次，失败 {failed} 次 | {date}: {runs} runs, {success} succeeded, {failed} failed |
 | `schedules.trend.skippedNote` | 跳过的运行不计入。 | Skipped runs are not counted. |
+| `schedules.run.running` | 运行中 | Running |
+| `schedules.calendar.title` | 运行日历 | Run calendar |
+| `schedules.calendar.subtitle` | 按日查看所有任务的运行 | All task runs by day |
+| `schedules.calendar.prevMonth` | 上个月 | Previous month |
+| `schedules.calendar.nextMonth` | 下个月 | Next month |
+| `schedules.calendar.today` | 今天 | Today |
+| `schedules.calendar.loading` | 正在读取日历… | Reading calendar… |
+| `schedules.calendar.timelineLoading` | 正在读取当天运行… | Reading runs for this day… |
+| `schedules.calendar.timelineLabel` | 运行时间轴 | Run timeline |
+| `schedules.calendar.dayAria` | {date}：共 {total} 次运行，成功 {success} 次，失败 {failed} 次，跳过 {skipped} 次，运行中 {running} 次 | {date}: {total} runs, {success} succeeded, {failed} failed, {skipped} skipped, {running} running |
+| `schedules.calendar.dayAriaToday` | {date}（今天）：共 {total} 次运行，成功 {success} 次，失败 {failed} 次，跳过 {skipped} 次，运行中 {running} 次 | {date} (today): {total} runs, {success} succeeded, {failed} failed, {skipped} skipped, {running} running |
+| `schedules.calendar.legendLess` | 少 | Fewer |
+| `schedules.calendar.legendMore` | 多 | More |
+| `schedules.calendar.legendFailed` | 有失败 | Failed run |
+| `schedules.calendar.legendRunning` | 运行中 | Running |
+| `schedules.calendar.runCount` | {count} 次运行 | {count} runs |
+| `schedules.calendar.empty` | 这一天没有运行 | No runs on this day |
+| `schedules.calendar.emptyBody` | 选择其他日期查看当天的运行时间轴。 | Pick another date to see its run timeline. |
+| `schedules.calendar.error` | 日历读取失败：{message} | Could not read the calendar: {message} |
+| `schedules.calendar.openTask` | 查看任务 {name} | Open task {name} |
 | `schedules.form.output.im` | IM 渠道 | IM channel |
 | `schedules.form.channel` | 渠道 | Channel |
 | `schedules.form.channelPlaceholder` | 请选择已连接的渠道 | Select a connected channel |

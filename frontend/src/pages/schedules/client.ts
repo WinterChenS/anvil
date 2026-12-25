@@ -70,6 +70,35 @@ export interface ScheduleView {
   trend: ScheduleTrendPoint[]
 }
 
+export interface ScheduleDaySummary {
+  date: string
+  total: number
+  success: number
+  failed: number
+  skipped: number
+  running: number
+}
+
+export interface ScheduleCalendarRun {
+  scheduleId: string
+  scheduleName: string
+  scheduledAt: string
+  state: string
+  reason: string
+  sessionId: string
+  runId: string
+  startedAt: string
+  finishedAt: string
+  durationMs: number
+}
+
+export interface ScheduleCalendar {
+  month: string
+  day: string
+  days: ScheduleDaySummary[]
+  runs: ScheduleCalendarRun[]
+}
+
 export interface ScheduleDraft {
   id?: string
   name: string
@@ -116,6 +145,14 @@ export function hasScheduleHost(): boolean {
 
 export async function loadSchedules(): Promise<ScheduleView> {
   return invokeHost<ScheduleView>('schedule_overview', {
+    utcOffsetMinutes: utcOffsetMinutes(),
+  })
+}
+
+export async function loadScheduleCalendar(month: string, day: string): Promise<ScheduleCalendar> {
+  return invokeHost<ScheduleCalendar>('schedule_calendar', {
+    month,
+    day,
     utcOffsetMinutes: utcOffsetMinutes(),
   })
 }

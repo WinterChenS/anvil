@@ -5,6 +5,7 @@ import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { AppRoutes } from '../../../App'
+import { formatDayHeading, localDayKey, localMonthKey, monthDays, monthTitle, shiftMonth } from '../calendar'
 
 function renderAt(url: string) {
   return render(
@@ -177,6 +178,103 @@ describe('schedules sample entry', () => {
     expect(screen.getByTestId('schedule-list')).toHaveTextContent('Last run')
     expect(screen.getAllByTestId('schedule-row')[0]).toHaveTextContent('Succeeded')
     expect(screen.getByTestId('schedule-detail')).toHaveTextContent('Run now')
+  })
+
+  it('renders the sample run calendar and selected-day timeline', () => {
+    renderAt('/?sample=schedules')
+    const panel = screen.getByTestId('schedule-calendar')
+    expect(panel).toBeInTheDocument()
+    const month = localMonthKey()
+    const today = localDayKey()
+    const dayButtons = monthDays(month).map((day) => screen.getByTestId(`schedule-calendar-day-${day}`))
+    expect(dayButtons).toHaveLength(monthDays(month).length)
+
+    const selected = screen.getByTestId(`schedule-calendar-day-${today}`)
+    expect(selected).toHaveAttribute('aria-pressed', 'true')
+    expect(selected).toHaveAttribute('data-selected', 'true')
+    expect(selected).toHaveTextContent('5')
+    expect(within(selected).getByTestId('schedule-calendar-failed-mark')).toBeInTheDocument()
+    expect(within(selected).getByTestId('schedule-calendar-running-mark')).toBeInTheDocument()
+
+    expect(screen.getByTestId('schedule-calendar-selected')).toHaveTextContent(
+      formatDayHeading(today, 'zh-CN'),
+    )
+    const runs = screen.getAllByTestId('schedule-calendar-run')
+    expect(runs).toHaveLength(5)
+    expect(screen.getByTestId('schedule-calendar-runs')).toHaveTextContent('每日站会纪要汇总')
+    expect(within(screen.getByTestId('schedule-calendar-runs')).getByText('部分失败')).toBeInTheDocument()
+    expect(within(screen.getByTestId('schedule-calendar-runs')).getByText('运行中')).toBeInTheDocument()
+    expect(within(screen.getByTestId('schedule-calendar-runs')).getByText('跳过')).toBeInTheDocument()
+    expect(screen.getByTestId('schedule-calendar-legend')).toHaveTextContent('有失败')
+    expect(screen.getByTestId('schedule-calendar-legend')).toHaveTextContent('少')
+  })
+
+  it('switches sample months and days locally without calling the host', async () => {
+    const calls: string[] = []
+    ;(window as unknown as { __TAURI_INTERNALS__?: { invoke: (command: string) => Promise<unknown> } }).__TAURI_INTERNALS__ = {
+      invoke: async (command: string) => {
+        calls.push(command)
+        return null
+      },
+    }
+    const user = userEvent.setup()
+    renderAt('/?sample=schedules')
+    const month = localMonthKey()
+    const today = localDayKey()
+    const nextMonth = shiftMonth(month, 1)
+
+    await user.click(screen.getByTestId('schedule-calendar-next'))
+    expect(screen.getByTestId('schedule-calendar-month')).toHaveTextContent(monthTitle(nextMonth, 'zh-CN'))
+    expect(screen.getByTestId(`schedule-calendar-day-${nextMonth}-01`)).toHaveAttribute('aria-pressed', 'true')
+
+    const targetDay = `${nextMonth}-15`
+    await user.click(screen.getByTestId(`schedule-calendar-day-${targetDay}`))
+    expect(screen.getByTestId(`schedule-calendar-day-${targetDay}`)).toHaveAttribute('data-selected', 'true')
+    expect(screen.getByTestId(`schedule-calendar-day-${nextMonth}-01`)).toHaveAttribute('aria-pressed', 'false')
+    expect(screen.getByTestId('schedule-calendar-selected')).toHaveTextContent(
+      formatDayHeading(targetDay, 'zh-CN'),
+    )
+    expect(screen.getAllByTestId('schedule-calendar-run')).toHaveLength(5)
+
+    await user.click(screen.getByTestId('schedule-calendar-today'))
+    expect(screen.getByTestId('schedule-calendar-month')).toHaveTextContent(monthTitle(month, 'zh-CN'))
+    expect(screen.getByTestId(`schedule-calendar-day-${today}`)).toHaveAttribute('aria-pressed', 'true')
+    expect(calls.filter((command) => command === 'schedule_calendar')).toHaveLength(0)
+  })
+
+  it('renders calendar and timeline copy in English without Chinese UI chrome', async () => {
+    window.localStorage.setItem('anvil.language', 'en-US')
+    renderAt('/?sample=schedules')
+    await waitFor(() => expect(document.documentElement.lang).toBe('en-US'))
+    const panel = screen.getByTestId('schedule-calendar')
+    expect(within(panel).getByRole('heading', { name: 'Run calendar' })).toBeInTheDocument()
+    expect(within(panel).getByTestId('schedule-calendar-prev')).toHaveAttribute('aria-label', 'Previous month')
+    expect(within(panel).getByTestId('schedule-calendar-next')).toHaveAttribute('aria-label', 'Next month')
+    expect(within(panel).getByTestId('schedule-calendar-today')).toHaveTextContent('Today')
+    expect(within(panel).getByTestId('schedule-calendar-month')).toHaveTextContent(
+      monthTitle(localMonthKey(), 'en-US'),
+    )
+
+    const todayButton = within(panel).getByTestId(`schedule-calendar-day-${localDayKey()}`)
+    expect(todayButton.getAttribute('aria-label')).toContain('runs')
+    expect(todayButton.getAttribute('aria-label')).not.toMatch(/[\u4e00-\u9fff]/)
+    const weekdays = panel.querySelector('.sc-calendar-weekdays')
+    expect(weekdays?.textContent ?? '').not.toMatch(/[\u4e00-\u9fff]/)
+    const legend = within(panel).getByTestId('schedule-calendar-legend')
+    expect(legend).toHaveTextContent('Fewer')
+    expect(legend).toHaveTextContent('More')
+    expect(legend).toHaveTextContent('Failed run')
+    expect(legend.textContent ?? '').not.toMatch(/[\u4e00-\u9fff]/)
+    expect(within(panel).getByTestId('schedule-calendar-selected').textContent ?? '').not.toMatch(
+      /[\u4e00-\u9fff]/,
+    )
+
+    const runs = within(panel).getByTestId('schedule-calendar-runs')
+    expect(within(runs).getByText('Succeeded')).toBeInTheDocument()
+    expect(within(runs).getByText('Failed')).toBeInTheDocument()
+    expect(within(runs).getByText('Partly failed')).toBeInTheDocument()
+    expect(within(runs).getByText('Skipped')).toBeInTheDocument()
+    expect(within(runs).getByText('Running')).toBeInTheDocument()
   })
 })
 

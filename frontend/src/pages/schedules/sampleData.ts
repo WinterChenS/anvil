@@ -1,4 +1,6 @@
 import { useLocation } from 'react-router-dom'
+import { daysInMonth, parseMonthKey } from './calendar'
+import type { ScheduleCalendar, ScheduleCalendarRun, ScheduleDaySummary } from './client'
 
 export type ScheduleState = 'enabled' | 'paused'
 /** `never` is live-only: a real schedule that has not run yet. */
@@ -203,3 +205,111 @@ export const scheduleOutputs = [
   'schedules.form.output.inline',
   'schedules.form.output.mail',
 ]
+
+/** Deterministic demo calendar so sample mode works for any month and day. */
+export function sampleCalendar(month: string, day: string): ScheduleCalendar {
+  const { year, month: monthNumber } = parseMonthKey(month)
+  const count = daysInMonth(year, monthNumber)
+  const parsedDay = Number(day.slice(8, 10))
+  const selected = Number.isFinite(parsedDay) && parsedDay >= 1 && parsedDay <= count ? parsedDay : 1
+  const selectedDay = `${month}-${String(selected).padStart(2, '0')}`
+  const localStamp = (dayOfMonth: number, hour: number, minute: number) =>
+    new Date(year, monthNumber - 1, dayOfMonth, hour, minute).toISOString()
+
+  const runs: ScheduleCalendarRun[] = [
+    {
+      scheduleId: sampleSchedules[0].id,
+      scheduleName: sampleSchedules[0].name,
+      scheduledAt: localStamp(selected, 9, 0),
+      state: 'success',
+      reason: '',
+      sessionId: `sample-${selectedDay}-1`,
+      runId: `sample-run-${selectedDay}-1`,
+      startedAt: localStamp(selected, 9, 0),
+      finishedAt: localStamp(selected, 9, 1),
+      durationMs: 102_000,
+    },
+    {
+      scheduleId: sampleSchedules[1].id,
+      scheduleName: sampleSchedules[1].name,
+      scheduledAt: localStamp(selected, 8, 30),
+      state: 'running',
+      reason: '',
+      sessionId: `sample-${selectedDay}-2`,
+      runId: `sample-run-${selectedDay}-2`,
+      startedAt: localStamp(selected, 8, 30),
+      finishedAt: '',
+      durationMs: 0,
+    },
+    {
+      scheduleId: sampleSchedules[2].id,
+      scheduleName: sampleSchedules[2].name,
+      scheduledAt: localStamp(selected, 7, 15),
+      state: 'failed',
+      reason: 'runtime exited 1',
+      sessionId: `sample-${selectedDay}-3`,
+      runId: `sample-run-${selectedDay}-3`,
+      startedAt: localStamp(selected, 7, 15),
+      finishedAt: localStamp(selected, 7, 16),
+      durationMs: 68_000,
+    },
+    {
+      scheduleId: sampleSchedules[3].id,
+      scheduleName: sampleSchedules[3].name,
+      scheduledAt: localStamp(selected, 6, 45),
+      state: 'unknown',
+      reason: 'tool result missing',
+      sessionId: `sample-${selectedDay}-4`,
+      runId: `sample-run-${selectedDay}-4`,
+      startedAt: localStamp(selected, 6, 45),
+      finishedAt: localStamp(selected, 6, 46),
+      durationMs: 45_000,
+    },
+    {
+      scheduleId: sampleSchedules[4].id,
+      scheduleName: sampleSchedules[4].name,
+      scheduledAt: localStamp(selected, 2, 0),
+      state: 'skipped',
+      reason: 'previous run still active',
+      sessionId: `sample-${selectedDay}-5`,
+      runId: `sample-run-${selectedDay}-5`,
+      startedAt: localStamp(selected, 2, 0),
+      finishedAt: localStamp(selected, 2, 0),
+      durationMs: 0,
+    },
+  ]
+
+  const runsForSelected: ScheduleDaySummary = {
+    date: selectedDay,
+    total: runs.length,
+    success: runs.filter((run) => run.state === 'success').length,
+    failed: runs.filter((run) => run.state === 'failed' || run.state === 'unknown').length,
+    skipped: runs.filter((run) => run.state === 'skipped').length,
+    running: runs.filter((run) => run.state === 'running').length,
+  }
+
+  const days: ScheduleDaySummary[] = []
+  for (let date = 1; date <= count; date += 1) {
+    const dateKey = `${month}-${String(date).padStart(2, '0')}`
+    if (date === selected) {
+      days.push(runsForSelected)
+      continue
+    }
+    const seed = year * 372 + monthNumber * 31 + date
+    const total = [0, 1, 2, 3, 5, 8][seed % 6]
+    if (total === 0) continue
+    const failed = total >= 2 && seed % 5 === 0 ? 1 : 0
+    const skipped = total >= 3 && seed % 7 === 0 ? 1 : 0
+    const running = total >= 4 && seed % 11 === 0 ? 1 : 0
+    days.push({
+      date: dateKey,
+      total,
+      success: Math.max(0, total - failed - skipped - running),
+      failed,
+      skipped,
+      running,
+    })
+  }
+
+  return { month, day: selectedDay, days, runs }
+}

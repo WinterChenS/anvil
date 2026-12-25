@@ -1216,3 +1216,577 @@
     width: min(30px, 62%);
   }
 }
+
+/* Monthly run calendar + selected-day timeline. Both sit below the task split
+   as one full-width panel: the calendar stays a fixed side column while the
+   timeline takes the remaining width. */
+.sc-calendar-panel {
+  min-width: 0;
+  margin-top: var(--space-8);
+}
+
+.sc-calendar-error {
+  margin: var(--space-5) var(--space-8) 0;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid color-mix(in oklab, var(--danger) 28%, var(--border));
+  border-radius: var(--r-sm);
+  background: color-mix(in oklab, var(--danger) 9%, var(--surface));
+  color: var(--danger);
+  font-size: var(--text-xs);
+}
+
+.sc-calendar-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 320px) minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-8);
+  padding: var(--space-6) var(--space-8) var(--space-7);
+  min-width: 0;
+}
+
+.sc-calendar-side {
+  min-width: 0;
+}
+
+.sc-calendar-nav {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.sc-calendar-nav-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--fg-2);
+  cursor: pointer;
+  transition: background-color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
+}
+
+.sc-calendar-nav-btn:hover {
+  border-color: color-mix(in oklab, var(--accent) 45%, var(--border));
+  background: var(--surface-2);
+  color: var(--fg);
+}
+
+.sc-calendar-nav-btn:focus-visible,
+.sc-calendar-today-btn:focus-visible,
+.sc-cal-day:focus-visible,
+.sc-timeline-task:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.sc-calendar-month {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--fg);
+  font-size: var(--text-md);
+  font-weight: 560;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sc-calendar-today-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-4);
+  min-height: 24px;
+  margin-top: var(--space-2);
+}
+
+.sc-calendar-today-btn {
+  height: 22px;
+  padding: 0 var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: 99px;
+  background: var(--surface);
+  color: var(--fg-2);
+  font-size: var(--text-2xs);
+  cursor: pointer;
+  transition: background-color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
+}
+
+.sc-calendar-today-btn:hover {
+  border-color: color-mix(in oklab, var(--accent) 45%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.sc-calendar-side-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-right: auto;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+.sc-calendar-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px;
+  margin-top: var(--space-3);
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  text-align: center;
+}
+
+.sc-calendar-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px;
+  margin-top: var(--space-2);
+}
+
+.sc-cal-blank {
+  min-height: 42px;
+}
+
+.sc-cal-day {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: 42px;
+  padding: 2px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  color: var(--fg-2);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background-color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard);
+}
+
+.sc-cal-day[data-level='0'],
+.sc-cal-swatch[data-level='0'] {
+  background: color-mix(in oklab, var(--surface-2) 64%, var(--surface));
+  color: var(--muted);
+}
+
+.sc-cal-day[data-level='1'],
+.sc-cal-swatch[data-level='1'] {
+  background: color-mix(in oklab, var(--accent) 10%, var(--surface));
+  color: var(--fg-2);
+}
+
+.sc-cal-day[data-level='2'],
+.sc-cal-swatch[data-level='2'] {
+  background: color-mix(in oklab, var(--accent) 20%, var(--surface));
+  color: var(--fg);
+}
+
+.sc-cal-day[data-level='3'],
+.sc-cal-swatch[data-level='3'] {
+  background: color-mix(in oklab, var(--accent) 34%, var(--surface));
+  color: var(--fg);
+}
+
+.sc-cal-day[data-level='4'],
+.sc-cal-swatch[data-level='4'] {
+  background: color-mix(in oklab, var(--accent) 52%, var(--surface));
+  color: var(--fg);
+}
+
+.sc-cal-day:hover {
+  border-color: var(--border-strong);
+}
+
+.sc-cal-day.is-today {
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--accent) 45%, transparent);
+}
+
+.sc-cal-day.is-selected {
+  border-color: var(--accent);
+  background: color-mix(in oklab, var(--accent) 30%, var(--surface));
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--accent) 28%, transparent);
+  color: var(--fg);
+  z-index: 1;
+}
+
+.sc-cal-day.is-selected[data-level='0'] {
+  background: var(--accent-soft);
+}
+
+.sc-cal-day-number {
+  font-weight: 550;
+  line-height: 1;
+}
+
+.sc-cal-today-mark {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.sc-cal-count {
+  margin-top: 3px;
+  color: inherit;
+  font-size: var(--text-2xs);
+  line-height: 1;
+  opacity: 0.9;
+}
+
+.sc-cal-markers {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.sc-cal-fail-dot,
+.sc-cal-running-dot {
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  flex: none;
+  border-radius: 50%;
+}
+
+.sc-cal-fail-dot {
+  background: var(--danger);
+}
+
+.sc-cal-running-dot {
+  background: var(--accent);
+  animation: sc-cal-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes sc-cal-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.72);
+  }
+}
+
+.sc-calendar-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3) var(--space-5);
+  margin-top: var(--space-5);
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+.sc-calendar-legend-scale,
+.sc-calendar-legend-key {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.sc-calendar-legend-scale {
+  gap: 3px;
+}
+
+.sc-cal-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  flex: none;
+  border-radius: 2px;
+}
+
+.sc-calendar-timeline-wrap {
+  min-width: 0;
+  padding-left: var(--space-8);
+  border-left: 1px solid var(--border);
+}
+
+.sc-calendar-timeline {
+  min-width: 0;
+}
+
+.sc-calendar-timeline-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.sc-calendar-timeline-title {
+  min-width: 0;
+}
+
+.sc-calendar-timeline-title h3 {
+  margin: 0;
+  color: var(--fg);
+  font-size: var(--text-md);
+  font-weight: 560;
+}
+
+.sc-calendar-run-count {
+  display: block;
+  margin-top: var(--space-1);
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.sc-calendar-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: none;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  white-space: nowrap;
+}
+
+.sc-calendar-timeline-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-5);
+  padding: var(--space-12) var(--space-6);
+  border: 1px dashed var(--border);
+  border-radius: var(--r-md);
+  color: var(--muted);
+  font-size: var(--text-xs);
+  text-align: center;
+}
+
+.sc-calendar-timeline-empty b {
+  color: var(--fg-2);
+  font-size: var(--text-sm);
+  font-weight: 550;
+}
+
+.sc-timeline {
+  position: relative;
+  margin: var(--space-5) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sc-timeline::before {
+  content: '';
+  position: absolute;
+  top: 10px;
+  bottom: 10px;
+  left: 7px;
+  width: 1px;
+  background: var(--border);
+}
+
+.sc-timeline-item {
+  position: relative;
+  display: grid;
+  grid-template-columns: 15px minmax(0, 1fr);
+  gap: var(--space-4);
+  padding: var(--space-3) 0;
+}
+
+.sc-timeline-rail {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  justify-content: center;
+  padding-top: 9px;
+}
+
+.sc-timeline-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+  box-shadow: 0 0 0 2px var(--surface);
+}
+
+.sc-timeline-item.is-success .sc-timeline-dot {
+  background: var(--success);
+}
+
+.sc-timeline-item.is-failed .sc-timeline-dot,
+.sc-timeline-item.is-unknown .sc-timeline-dot {
+  background: var(--warn);
+}
+
+.sc-timeline-item.is-skipped .sc-timeline-dot {
+  background: var(--muted);
+}
+
+.sc-timeline-item.is-running .sc-timeline-dot {
+  background: var(--accent);
+  animation: sc-cal-pulse 1.6s ease-in-out infinite;
+}
+
+.sc-timeline-card {
+  min-width: 0;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+.sc-timeline-item.is-running .sc-timeline-card {
+  border-color: color-mix(in oklab, var(--accent) 45%, var(--border));
+  background: color-mix(in oklab, var(--accent-soft) 48%, var(--surface));
+}
+
+.sc-timeline-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.sc-timeline-time {
+  flex: none;
+  width: 42px;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.sc-timeline-task {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fg-2);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+button.sc-timeline-task {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+button.sc-timeline-task:hover {
+  color: var(--accent);
+}
+
+.sc-timeline-row .sc-badge {
+  flex: none;
+}
+
+.sc-badge.is-running {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.sc-badge.is-running i {
+  animation: sc-cal-pulse 1.6s ease-in-out infinite;
+}
+
+.sc-timeline-duration {
+  flex: none;
+  min-width: 34px;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.sc-timeline-reason {
+  margin-top: 3px;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sc-timeline-reason.is-failed {
+  color: var(--danger);
+}
+
+.sc-timeline-reason.is-warn {
+  color: var(--warn);
+}
+
+.sc-calendar-timeline.is-loading .sc-timeline {
+  opacity: 0.62;
+  transition: opacity var(--motion-fast) var(--ease-standard);
+}
+
+@media (max-width: 900px) {
+  .sc-calendar-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .sc-calendar-timeline-wrap {
+    padding: var(--space-7) 0 0;
+    border-top: 1px solid var(--border);
+    border-left: 0;
+  }
+}
+
+@media (max-width: 620px) {
+  .sc-calendar-panel .sc-panel-head {
+    padding: var(--space-5);
+  }
+
+  .sc-calendar-layout {
+    padding: var(--space-5);
+    gap: var(--space-6);
+  }
+
+  .sc-cal-day,
+  .sc-cal-blank {
+    min-height: 40px;
+  }
+
+  .sc-timeline-row {
+    flex-wrap: wrap;
+  }
+
+  .sc-timeline-task {
+    flex-basis: calc(100% - 54px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sc-cal-running-dot,
+  .sc-badge.is-running i,
+  .sc-timeline-item.is-running .sc-timeline-dot {
+    animation: none;
+    opacity: 0.85;
+  }
+
+  .sc-cal-day,
+  .sc-calendar-nav-btn,
+  .sc-calendar-today-btn,
+  .sc-timeline-task,
+  .sc-calendar-timeline.is-loading .sc-timeline {
+    transition: none;
+  }
+}
