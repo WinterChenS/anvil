@@ -266,10 +266,24 @@ pub fn notify_run_finished(
 }
 
 /// Entry point for the settings page's test button. Waits for the platform call
-/// so the page can report success or the exact failure.
+/// so the page can report success or the exact failure. The Tauri command runs
+/// this on a blocking worker thread, never on the main thread, so macOS and
+/// Windows can hand delivery to the main thread and wait for its answer.
 pub fn send_test(app: &AppHandle, language: &str, log: &HostLog) -> Result<(), String> {
     let notification = test_notification(language);
-    match deliver_sync(app, &notification.title, &notification.body) {
+    deliver_test(&notification, log, |title, body| {
+        deliver_sync(app, title, body)
+    })
+}
+
+/// Test delivery with an injectable platform call, so unit tests can exercise
+/// the exact logging and error path from a non-main thread without popping a
+/// real notification.
+fn deliver_test<F>(notification: &Notification, log: &HostLog, deliver: F) -> Result<(), String>
+where
+    F: FnOnce(&str, &str) -> Result<(), String>,
+{
+    match deliver(&notification.title, &notification.body) {
         Ok(()) => {
             log.info("notifications: test notification sent");
             Ok(())
@@ -650,5 +664,30 @@ mod tests {
             |_| aborted_calls += 1
         ));
         assert_eq!(aborted_calls, 0);
+    }
+
+    #[test]
+    fn test_delivery_logic_succeeds_from_a_non_main_thread() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-notifications-test-{}",
+            std::process::id()
+        ));
+        let log = HostLog::open(&dir).expect("open test host log");
+        let worker = std::thread::Builder::new()
+            .name("anvil-notifications-test".to_string())
+            .spawn(move || {
+                let notification = test_notification("en-US");
+                deliver_test(&notification, &log, |title, body| {
+                    assert_eq!(title, "Anvil · Test notification");
+                    assert_eq!(body, "System notifications are working.");
+                    Ok(())
+                })
+            })
+            .expect("spawn non-main thread");
+        worker
+            .join()
+            .expect("non-main delivery logic panicked")
+            .expect("non-main delivery logic failed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

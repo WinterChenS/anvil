@@ -36,13 +36,23 @@ pub fn set_preferences(
 /// Send one system notification to verify the platform permission and the
 /// configured language. Uses the same delivery path as turn-completion
 /// notifications, and works even when `notifyOnCompletion` is switched off.
+///
+/// Must stay async and run `send_test` on a blocking worker: macOS and Windows
+/// delivery posts work to the main thread with `run_on_main_thread` and then
+/// waits for it. A synchronous command already runs on the main thread, so that
+/// wait would deadlock until the five-second timeout.
 #[tauri::command]
-pub fn notification_test(
+pub async fn notification_test(
     app: AppHandle,
     state: State<'_, HostState>,
 ) -> Result<(), String> {
     let language = state.config.preferences.snapshot().language;
-    crate::notifications::send_test(&app, &language, &state.config.log)
+    let log = state.config.log.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::notifications::send_test(&app, &language, &log)
+    })
+    .await
+    .map_err(|error| format!("notifications: the test task ended unexpectedly: {error}"))?
 }
 
 /// `POST /__anvil/log` equivalent (theme/i18n/layout probe lines).
