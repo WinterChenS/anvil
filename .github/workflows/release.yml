@@ -278,7 +278,10 @@ jobs:
           jq -e --arg tag "$TAG" '.id != null and .tag_name == $tag' release.json > /dev/null
           ASSET_ID=$(jq -r '[.assets[] | select(.name == "latest.json") | .id][0] // empty' release.json)
           test -n "$ASSET_ID"
-          gh api -H "Accept: application/octet-stream" "repos/${REPO}/releases/assets/${ASSET_ID}" > latest.json
+          curl --fail-with-body -sSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/octet-stream" \
+            "https://api.github.com/repos/${REPO}/releases/assets/${ASSET_ID}" > latest.json
           bash scripts/fix-updater-manifest.sh latest.json release.json "$TAG" "$REPO" fixed-manifest/latest.json
           cat fixed-manifest/latest.json
           jq empty fixed-manifest/latest.json
