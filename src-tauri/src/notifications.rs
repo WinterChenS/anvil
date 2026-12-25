@@ -469,11 +469,14 @@ fn deliver_sync(_app: &AppHandle, title: &str, body: &str) -> Result<(), String>
 
 #[cfg(target_os = "linux")]
 fn deliver_async(_app: &AppHandle, title: String, body: String, log: HostLog) {
+    let delivery_log = log.clone();
     let spawned = std::thread::Builder::new()
         .name("anvil-notifications".to_string())
         .spawn(move || {
             if let Err(error) = deliver_linux(&title, &body) {
-                log.error(&format!("notifications: Linux delivery failed: {error}"));
+                delivery_log.error(&format!(
+                    "notifications: Linux delivery failed: {error}"
+                ));
             }
         });
     if let Err(error) = spawned {
