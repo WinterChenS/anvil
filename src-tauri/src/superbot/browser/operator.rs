@@ -1,0 +1,987 @@
+//! Host-controlled browser operator session (ADR 0010, SUPERBOT-BROWSER-02).
+//!
+//! One browser task owns one dedicated isolated tab through `host::AppHost`,
+//! one per-task loopback tool server ([`super::operator_server`]) and the
+//! generated native `browser-operator` agent/extension files
+//! ([`super::operator_extension`]). The native child only reaches the page
+//! through the single `browser` tool, which POSTs `{method, params}` to the
+//! host endpoint; the host pins the owned tab, injects the `__guard`, runs the
+//! existing bound bridge (`bridge::dispatch_for_target` via `Host`), and
+//! re-checks every reply against the legacy planner safety rules:
+//!
+//! * only `plan::READ_METHODS` + `plan::ACT_METHODS` are accepted; privileged
+//!   params (`confirm`, `authorize`, `inputMode`, `taskId`, `audit`, `__guard`,
+//!   caller-supplied `tabId`/`tab`, ...) are rejected before the bridge;
+//! * `Hidden`/`Lost` tab state, bridge `confirmation_required`/ambiguous/
+//!   policy-risk failures, observed password fields and captcha/sensitive page
+//!   elements force a handoff; password observations also record a host-derived
+//!   `credential_request` (site origin + field metadata, never values);
+//! * after a forced handoff no further call is executed;
+//! * after every action the host re-observes the bound tab and returns a
+//!   bounded `<untrusted_page_data>`-fenced compact observation; page text is
+//!   sanitized by the existing `Observation` code, never returned raw;
+//! * host progress keeps only method/ok/redacted title+url/step count; params,
+//!   values, page text and credentials are never logged or kept.
+//!
+//! B3 wiring points (all `pub(crate)` on [`BrowserOperatorHost`]):
+//! `BrowserOperatorHost::prepare(app, data_dir)` opens the dedicated tab
+//! (`AppHost::prepare`), starts the tool server and writes the generated
+//! agent/extension/binding; on any failure the owned tab is closed and no
+//! server/files remain. While the native child runs, B3 polls
+//! `forced_handoff()`/`credential_request()`/`take_handoff()` and
+//! `last_progress()`/`status_snapshot()`, then calls
+//! `cleanup(keep_open)` exactly once (`keep_open = handoff`; otherwise close
+//! only the owned tab). `cleanup` is idempotent (first call wins) and its drop
+//! fallback keeps the tab open only when a forced handoff was recorded.
+//! [`BROWSER_OPERATOR_TIMEOUT_MS`] is shared with B3 for the dispatch deadline.
+//! No Superbot dispatch, PI-04 lifecycle or UI wiring lives here.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use anvil_session::clock::unix_millis;
+use serde_json::{Value, json};
+use tauri::AppHandle;
+use url::Url;
+
+use super::host::{AppHost, Host, TabState, preflight_step};
+use super::observation::{self, Observation};
+use super::operator_extension::GeneratedOperatorFiles;
+use super::operator_server::{MAX_REQUEST_BODY_BYTES, ToolHandler, ToolServer, random_token};
+use super::plan::{self, Step};
+use super::Limits;
+
+/// Re-exported for B3: dispatch deadline shared with the generated agent
+/// markdown (`timeoutMs`) and the native agent name.
+#[allow(unused_imports)]
+pub(crate) use super::operator_extension::{BROWSER_OPERATOR_AGENT, BROWSER_OPERATOR_TIMEOUT_MS};
+
+/// Hard bound for every host tool response text (fenced observation + notice).
+pub(super) const MAX_TOOL_TEXT_CHARS: usize = 4096;
+const MAX_ERROR_CHARS: usize = 300;
+const MAX_REASON_CHARS: usize = 400;
+const MAX_PROGRESS_TITLE_CHARS: usize = 160;
+const MAX_PROGRESS_URL_CHARS: usize = 200;
+const MAX_METHOD_CHARS: usize = 40;
+const MAX_CODE_CHARS: usize = 40;
+
+const FENCE_OPEN: &str = "<untrusted_page_data>\n";
+const FENCE_CLOSE: &str = "\n</untrusted_page_data>";
+
+const ALLOWED_TOP_KEYS: &[&str] = &["method", "params"];
+
+/// Bounded host progress for one browser task (B3 task detail source).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OperatorProgress {
+    pub method: String,
+    pub ok: bool,
+    pub title: String,
+    pub url: String,
+    pub steps: u64,
+}
+
+/// Host-side forced handoff plus the observed credential request (if any).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OperatorHandoff {
+    pub reason: String,
+    pub credential_request: Option<Value>,
+}
+
+/// Bounded read-only status snapshot for B3's observer loop. It never carries
+/// the tool token or endpoint.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OperatorStatusSnapshot {
+    pub tab_id: String,
+    pub steps: u64,
+    pub forced_handoff: Option<String>,
+    pub credential_request: Option<Value>,
+    pub last_progress: Option<OperatorProgress>,
+    pub cleaned: bool,
+    pub server_running: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct OperatorRequest {
+    pub method: String,
+    pub params: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ProtocolError {
+    pub status: u16,
+    pub code: &'static str,
+    pub message: String,
+}
+
+fn protocol_error(status: u16, code: &'static str, message: impl Into<String>) -> ProtocolError {
+    ProtocolError {
+        status,
+        code,
+        message: bounded_text(&message.into(), MAX_ERROR_CHARS),
+    }
+}
+
+/// Sanitize + clip any text that leaves the host (reason, error, title):
+/// removes control characters, neutralizes angle brackets and the fence label,
+/// and bounds by characters.
+fn bounded_text(raw: &str, max_chars: usize) -> String {
+    observation::sanitize_page_text(raw.trim(), max_chars)
+        .trim()
+        .to_string()
+}
+
+fn bounded_method(raw: &str) -> String {
+    let cleaned = bounded_text(raw, MAX_METHOD_CHARS);
+    if cleaned.is_empty() {
+        "unknown".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn bounded_code(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '-')
+        .take(MAX_CODE_CHARS)
+        .collect();
+    if cleaned.is_empty() {
+        "unknown".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn error_response(code: &str, message: &str) -> Value {
+    json!({
+        "ok": false,
+        "code": bounded_code(code),
+        "error": bounded_text(message, MAX_ERROR_CHARS),
+    })
+}
+
+/// URL for host progress: legitimate http/https origin+path only, query and
+/// fragment dropped (they may carry tokens), bounded and sanitized.
+fn redacted_url(raw: &str, max_chars: usize) -> String {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return String::new();
+    };
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return String::new();
+    }
+    let mut out = parsed.origin().ascii_serialization();
+    let path = parsed.path();
+    if !path.is_empty() && path != "/" {
+        out.push_str(path);
+    }
+    bounded_text(&out, max_chars)
+}
+
+fn allowed_method(method: &str) -> bool {
+    plan::READ_METHODS.contains(&method) || plan::ACT_METHODS.contains(&method)
+}
+
+/// A caller-supplied `tabId`/`tab` param could redirect a bridge call; the host
+/// pins the owned tab, so the model may never supply either key.
+fn caller_supplied_tab_key(params: &Value) -> Option<String> {
+    let object = params.as_object()?;
+    for key in ["tabId", "tab"] {
+        if object.contains_key(key) {
+            return Some(key.to_string());
+        }
+    }
+    None
+}
+
+/// Validate one tool request body: strict shape, allowed top-level keys, one
+/// of the legacy 12 methods, params object with no privileged/host-owned keys,
+/// and the legacy per-method param validation.
+pub(super) fn parse_request(body: &str) -> Result<OperatorRequest, ProtocolError> {
+    if body.len() > MAX_REQUEST_BODY_BYTES {
+        return Err(protocol_error(
+            413,
+            "request_too_large",
+            "request body exceeds limit",
+        ));
+    }
+    let value: Value = serde_json::from_str(body)
+        .map_err(|_| protocol_error(400, "bad_json", "request body is not valid JSON"))?;
+    let Some(object) = value.as_object() else {
+        return Err(protocol_error(
+            400,
+            "bad_request",
+            "request must be a JSON object",
+        ));
+    };
+    for key in object.keys() {
+        if !ALLOWED_TOP_KEYS.contains(&key.as_str()) {
+            return Err(protocol_error(
+                400,
+                "bad_request",
+                format!("request contains unsupported field {}", bounded_text(key, 40)),
+            ));
+        }
+    }
+    let method = object
+        .get("method")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|method| !method.is_empty())
+        .ok_or_else(|| protocol_error(400, "bad_request", "request is missing method"))?
+        .to_string();
+    if !allowed_method(&method) {
+        return Err(protocol_error(
+            400,
+            "method_not_allowed",
+            format!(
+                "method {} is not in the browser operator allowlist",
+                bounded_method(&method)
+            ),
+        ));
+    }
+    let params = object
+        .get("params")
+        .cloned()
+        .ok_or_else(|| protocol_error(400, "bad_request", "request is missing params"))?;
+    if !params.is_object() {
+        return Err(protocol_error(
+            400,
+            "bad_request",
+            "params must be a JSON object",
+        ));
+    }
+    if let Some(key) = plan::forbidden_key_present(&params) {
+        return Err(protocol_error(
+            400,
+            "privileged_params",
+            format!(
+                "params contains host-owned field {}",
+                bounded_text(&key, 40)
+            ),
+        ));
+    }
+    if let Some(key) = caller_supplied_tab_key(&params) {
+        return Err(protocol_error(
+            400,
+            "privileged_params",
+            format!(
+                "params field {} is pinned by the host",
+                bounded_text(&key, 40)
+            ),
+        ));
+    }
+    if let Err(error) = plan::validate_params(&method, &params) {
+        // navigate validation echoes the attempted URL; keep only the class.
+        let message = if error.starts_with("navigate url 无效") {
+            "navigate url 无效".to_string()
+        } else {
+            error
+        };
+        return Err(protocol_error(400, "param_error", message));
+    }
+    Ok(OperatorRequest { method, params })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum FailureClass {
+    /// Risk/confirmation/ambiguous card/browser failure: force a handoff.
+    Handoff(String),
+    /// Recoverable or policy/scheme/ref error: return a bounded tool error,
+    /// keep the safety state and let the child adapt.
+    ToolError { code: String, message: String },
+}
+
+/// Classify one bridge failure reply. `confirmation_required`, authorization
+/// and desktop-input requirements, closed/lost targets, host failures and
+/// ambiguous write results force a handoff; URL/scheme/ref/param errors stay
+/// bounded tool errors so the child sees the error text instead of a silent
+/// success or an unnecessary takeover.
+pub(super) fn classify_bridge_failure(reply: &Value) -> FailureClass {
+    let code = bounded_code(reply.get("code").and_then(Value::as_str).unwrap_or("unknown"));
+    let raw_message = reply
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or(code.as_str());
+    let message = bounded_text(raw_message, 200);
+    if plan::is_ambiguous_failure(reply) {
+        return FailureClass::Handoff(format!(
+            "动作结果不确定（{code}：{message}），不会重试，需要用户确认接管"
+        ));
+    }
+    match code.as_str() {
+        "confirmation_required" => {
+            FailureClass::Handoff(format!("动作需要用户确认：{message}"))
+        }
+        "authorization_required" => {
+            FailureClass::Handoff(format!("动作需要用户授权：{message}"))
+        }
+        "headed_required" | "trusted_input_unavailable" => {
+            FailureClass::Handoff(format!("需要桌面人工输入：{message}"))
+        }
+        "browser_closed" => {
+            FailureClass::Handoff("浏览器页面已关闭，无法继续执行".to_string())
+        }
+        "target_lost" => FailureClass::Handoff(format!(
+            "专属标签目标已失效（{message}），不会在其他标签上执行，交还用户"
+        )),
+        "host_error" => FailureClass::Handoff(format!("宿主执行失败：{message}")),
+        "handoff_required" => FailureClass::Handoff(format!("页面要求人工接管：{message}")),
+        _ => FailureClass::ToolError { code, message },
+    }
+}
+
+/// `fill` guard on top of the legacy `step_handoff_reason`: a password-bearing
+/// observation always hands off, and a fill targeting a ref that is missing
+/// from the current observation or looks like a password/secret/OTP/credential
+/// field is blocked before the bridge.
+pub(super) fn fill_sensitive_reason(
+    step: &Step,
+    observation: Option<&Observation>,
+) -> Option<String> {
+    if step.method != "fill" {
+        return None;
+    }
+    let observation = observation?;
+    if observation.has_password {
+        return Some("页面出现密码输入框，需要用户本人登录".to_string());
+    }
+    let ref_id = step
+        .params
+        .get("ref")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let Some(ref_id) = ref_id else {
+        return None;
+    };
+    let Some(entry) = observation
+        .refs
+        .iter()
+        .find(|entry| entry.id == ref_id)
+    else {
+        return Some(format!("目标引用 {ref_id} 不在当前观察中，无法安全确认"));
+    };
+    const SECRET_FIELD_KEYWORDS: &[&str] = &[
+        "password", "passwd", "secret", "token", "otp", "2fa", "密码", "验证码", "校验码", "口令",
+        "密钥", "凭证",
+    ];
+    let haystack =
+        format!("{} {} {} {}", entry.name, entry.text, entry.kind, entry.role).to_lowercase();
+    if entry.kind.eq_ignore_ascii_case("password")
+        || plan::contains_captcha_keyword(&entry.name)
+        || plan::contains_captcha_keyword(&entry.text)
+        || SECRET_FIELD_KEYWORDS
+            .iter()
+            .any(|keyword| haystack.contains(keyword))
+    {
+        return Some("填写目标疑似密码/凭证字段，需要用户本人输入".to_string());
+    }
+    None
+}
+
+fn fenced_observation(observation: &Observation, max_chars: usize) -> String {
+    let fence_chars = FENCE_OPEN.len() + FENCE_CLOSE.len();
+    let budget = max_chars.saturating_sub(fence_chars).max(160);
+    let compact = observation.compact_json(budget);
+    format!("{FENCE_OPEN}{compact}{FENCE_CLOSE}")
+}
+
+/// Header/notice outside the untrusted fence plus the bounded compact
+/// observation inside it; the total never exceeds [`MAX_TOOL_TEXT_CHARS`].
+fn build_text(prefix: &str, observation: Option<&Observation>) -> String {
+    let prefix = bounded_text(prefix, 600);
+    match observation {
+        Some(observation) => {
+            let remaining = MAX_TOOL_TEXT_CHARS
+                .saturating_sub(prefix.chars().count())
+                .saturating_sub(1)
+                .max(220);
+            let fenced = fenced_observation(observation, remaining);
+            let mut text = String::with_capacity(prefix.len() + 1 + fenced.len());
+            text.push_str(&prefix);
+            text.push('\n');
+            text.push_str(&fenced);
+            if text.chars().count() > MAX_TOOL_TEXT_CHARS {
+                text = text.chars().take(MAX_TOOL_TEXT_CHARS).collect();
+            }
+            text
+        }
+        None => prefix,
+    }
+}
+
+/// The pure safety state machine over an injected `Host`. Tests drive it with
+/// a fake host; production wraps `AppHost`.
+pub(super) struct OperatorCore<H: Host> {
+    host: H,
+    limits: Limits,
+    tab_id: String,
+    observation: Option<Observation>,
+    forced_handoff: Option<String>,
+    credential_request: Option<Value>,
+    steps: u64,
+    last_progress: Option<OperatorProgress>,
+    cleaned: bool,
+}
+
+impl<H: Host> OperatorCore<H> {
+    pub(super) fn new(host: H, limits: Limits) -> Self {
+        let tab_id = host.tab_id().to_string();
+        Self {
+            host,
+            limits,
+            tab_id,
+            observation: None,
+            forced_handoff: None,
+            credential_request: None,
+            steps: 0,
+            last_progress: None,
+            cleaned: false,
+        }
+    }
+
+    pub(super) fn tab_id(&self) -> &str {
+        &self.tab_id
+    }
+
+    pub(super) fn steps(&self) -> u64 {
+        self.steps
+    }
+
+    pub(super) fn forced_handoff(&self) -> Option<String> {
+        self.forced_handoff.clone()
+    }
+
+    pub(super) fn credential_request(&self) -> Option<Value> {
+        self.credential_request.clone()
+    }
+
+    pub(super) fn last_progress(&self) -> Option<OperatorProgress> {
+        self.last_progress.clone()
+    }
+
+    pub(super) fn is_cleaned(&self) -> bool {
+        self.cleaned
+    }
+
+    /// Close only the owned tab once; idempotent (first call wins).
+    pub(super) fn close_owned(&mut self, keep_open: bool) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+        self.host.cleanup(&self.tab_id, keep_open);
+    }
+
+    fn host_block_reason(&mut self) -> Option<String> {
+        match self.host.check(&self.tab_id) {
+            TabState::Ready => None,
+            TabState::Lost(reason) => Some(reason),
+            TabState::Hidden(reason) => Some(format!("{reason}，已暂停网页动作")),
+        }
+    }
+
+    fn record_progress(&mut self, method: &str, ok: bool, observation: Option<&Observation>) {
+        let (title, url) = match observation {
+            Some(observation) => (
+                bounded_text(&observation.title, MAX_PROGRESS_TITLE_CHARS),
+                redacted_url(&observation.url, MAX_PROGRESS_URL_CHARS),
+            ),
+            None => (String::new(), String::new()),
+        };
+        self.last_progress = Some(OperatorProgress {
+            method: bounded_method(method),
+            ok,
+            title,
+            url,
+            steps: self.steps,
+        });
+    }
+
+    fn handoff_payload(&mut self, method: &str, reason: &str) -> (u16, Value) {
+        let reason = match bounded_text(reason, MAX_REASON_CHARS) {
+            empty if empty.is_empty() => "浏览器操作需要用户接管".to_string(),
+            cleaned => cleaned,
+        };
+        let prefix = format!(
+            "HANDOFF REQUIRED: {reason}. 停止网页操作，并调用 structured_output 输出 outcome \"handoff\"。"
+        );
+        let observation = self.observation.clone();
+        let text = build_text(&prefix, observation.as_ref());
+        self.record_progress(method, false, observation.as_ref());
+        (
+            200,
+            json!({
+                "ok": true,
+                "handoff": true,
+                "reason": reason,
+                "text": text,
+                "details": {
+                    "step": self.steps,
+                    "method": bounded_method(method),
+                    "handoff": true,
+                },
+            }),
+        )
+    }
+
+    /// Force a handoff: keep the first reason, record the observation and a
+    /// host-derived credential request when the page shows a password field,
+    /// and answer with a bounded handoff-required response.
+    pub(super) fn force_handoff(
+        &mut self,
+        method: &str,
+        reason: &str,
+        observation: Option<Observation>,
+    ) -> (u16, Value) {
+        if let Some(observation) = observation {
+            if observation.has_password
+                && let Some(request) = observation.credential_request("", unix_millis())
+            {
+                self.credential_request = Some(request);
+            }
+            self.observation = Some(observation);
+        }
+        let reason = match self.forced_handoff.clone() {
+            Some(existing) => existing,
+            None => {
+                let stored = match bounded_text(reason, MAX_REASON_CHARS) {
+                    empty if empty.is_empty() => "浏览器操作需要用户接管".to_string(),
+                    cleaned => cleaned,
+                };
+                self.forced_handoff = Some(stored.clone());
+                stored
+            }
+        };
+        self.handoff_payload(method, &reason)
+    }
+
+    fn tool_error(&mut self, method: &str, code: &str, message: &str) -> (u16, Value) {
+        let code = bounded_code(code);
+        let message = bounded_text(message, MAX_ERROR_CHARS);
+        let text = bounded_text(
+            &format!(
+                "browser action failed ({code}): {message}. 页面状态未确认成功；请根据最新观察调整，不要假定成功。"
+            ),
+            MAX_TOOL_TEXT_CHARS,
+        );
+        let observation = self.observation.clone();
+        self.record_progress(method, false, observation.as_ref());
+        (
+            200,
+            json!({
+                "ok": false,
+                "code": code,
+                "error": message,
+                "text": text,
+                "details": {
+                    "step": self.steps,
+                    "method": bounded_method(method),
+                    "handoff": false,
+                },
+            }),
+        )
+    }
+
+    fn ok_response(
+        &mut self,
+        method: &str,
+        observation: &Observation,
+        refreshed: bool,
+    ) -> (u16, Value) {
+        let prefix = format!("browser: {method} ok step={}", self.steps);
+        let text = build_text(&prefix, Some(observation));
+        self.record_progress(method, true, Some(observation));
+        (
+            200,
+            json!({
+                "ok": true,
+                "handoff": false,
+                "text": text,
+                "details": {
+                    "step": self.steps,
+                    "method": bounded_method(method),
+                    "refreshed": refreshed,
+                },
+            }),
+        )
+    }
+
+    /// Accept a fresh observation: store it, derive a credential request when
+    /// the page has password fields, then re-check host state and handoff rules.
+    fn accept_observation(
+        &mut self,
+        method: &str,
+        observation: Observation,
+    ) -> Option<(u16, Value)> {
+        if observation.has_password
+            && let Some(request) = observation.credential_request("", unix_millis())
+        {
+            self.credential_request = Some(request);
+        }
+        let handoff_reason = observation.requires_handoff();
+        self.observation = Some(observation);
+        if let Some(reason) = self.host_block_reason() {
+            return Some(self.force_handoff(method, &reason, None));
+        }
+        if let Some(reason) = handoff_reason {
+            return Some(self.force_handoff(method, &reason, None));
+        }
+        None
+    }
+
+    fn observation_failure(&mut self, method: &str, error: &str) -> (u16, Value) {
+        let reason = self.host_block_reason().unwrap_or_else(|| {
+            format!(
+                "无法观察专属标签页面（{}），已安全暂停",
+                bounded_text(error, 120)
+            )
+        });
+        self.force_handoff(method, &reason, None)
+    }
+
+    /// Entry for one raw request body; the session handler locks the core and
+    /// calls this. Bounded, never panics on malformed input.
+    pub(super) fn handle_body(&mut self, body: &[u8]) -> (u16, Value) {
+        if body.len() > MAX_REQUEST_BODY_BYTES {
+            return (
+                413,
+                error_response("request_too_large", "request body exceeds limit"),
+            );
+        }
+        let Ok(text) = std::str::from_utf8(body) else {
+            return (
+                400,
+                error_response("bad_json", "request body must be UTF-8 JSON"),
+            );
+        };
+        let request = match parse_request(text) {
+            Ok(request) => request,
+            Err(error) => return (error.status, error_response(error.code, &error.message)),
+        };
+        self.execute_request(request)
+    }
+
+    fn execute_request(&mut self, request: OperatorRequest) -> (u16, Value) {
+        let method = request.method;
+        let params = request.params;
+        if self.cleaned {
+            return (
+                400,
+                error_response("closed", "browser operator session is closed"),
+            );
+        }
+        if let Some(reason) = self.forced_handoff.clone() {
+            // After a forced handoff nothing is executed: no page actions, no
+            // observation, no host check — only the bounded handoff answer.
+            return self.handoff_payload(&method, &reason);
+        }
+        if let Some(reason) = self.host_block_reason() {
+            return self.force_handoff(&method, &reason, None);
+        }
+        let step = Step {
+            method: method.clone(),
+            params,
+            tab_id: self.tab_id.clone(),
+        };
+        if plan::ACT_METHODS.contains(&method.as_str()) {
+            self.execute_act(&method, &step)
+        } else if method == "snapshot" {
+            self.execute_snapshot(&method)
+        } else {
+            self.execute_read(&method, &step)
+        }
+    }
+
+    fn execute_snapshot(&mut self, method: &str) -> (u16, Value) {
+        let outcome = self.host.observe(&self.tab_id, &self.limits);
+        self.steps = self.steps.saturating_add(1);
+        match outcome {
+            Ok(observation) => match self.accept_observation(method, observation) {
+                Some(response) => response,
+                None => {
+                    let observation = self.observation.clone().expect("observation");
+                    self.ok_response(method, &observation, true)
+                }
+            },
+            Err(error) => self.observation_failure(method, &error),
+        }
+    }
+
+    fn execute_read(&mut self, method: &str, step: &Step) -> (u16, Value) {
+        if let Err(error) = preflight_step(&self.tab_id, step) {
+            return (400, error_response("param_error", &error));
+        }
+        let reply = self.host.execute(step);
+        self.steps = self.steps.saturating_add(1);
+        if let Some(reason) = self.host_block_reason() {
+            return self.force_handoff(method, &reason, None);
+        }
+        if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+            return match classify_bridge_failure(&reply) {
+                FailureClass::Handoff(reason) => self.force_handoff(method, &reason, None),
+                FailureClass::ToolError { code, message } => self.tool_error(method, &code, &message),
+            };
+        }
+        let mut observation = self.observation.clone().unwrap_or_default();
+        observation.apply_reply(&reply, &self.limits);
+        match self.accept_observation(method, observation) {
+            Some(response) => response,
+            None => {
+                let observation = self.observation.clone().expect("observation");
+                self.ok_response(method, &observation, true)
+            }
+        }
+    }
+
+    fn execute_act(&mut self, method: &str, step: &Step) -> (u16, Value) {
+        // Every action starts from a fresh host observation of the owned tab:
+        // it grounds refs/guard, re-checks password/captcha, and updates the
+        // host page guard before `Host::execute` injects `__guard`.
+        match self.host.observe(&self.tab_id, &self.limits) {
+            Ok(observation) => {
+                if let Some(response) = self.accept_observation(method, observation) {
+                    return response;
+                }
+            }
+            Err(error) => return self.observation_failure(method, &error),
+        }
+        if let Err(error) = preflight_step(&self.tab_id, step) {
+            return (400, error_response("param_error", &error));
+        }
+        if let Some(reason) = plan::step_handoff_reason(step, self.observation.as_ref()) {
+            return self.force_handoff(method, &reason, self.observation.clone());
+        }
+        if let Some(reason) = fill_sensitive_reason(step, self.observation.as_ref()) {
+            return self.force_handoff(method, &reason, self.observation.clone());
+        }
+        let reply = self.host.execute(step);
+        self.steps = self.steps.saturating_add(1);
+        if let Some(reason) = self.host_block_reason() {
+            return self.force_handoff(method, &reason, None);
+        }
+        if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+            return match classify_bridge_failure(&reply) {
+                FailureClass::Handoff(reason) => self.force_handoff(method, &reason, None),
+                FailureClass::ToolError { code, message } => self.tool_error(method, &code, &message),
+            };
+        }
+        // Re-observe through the bound bridge after the change so the child
+        // gets fresh refs and the host re-checks a sensitive page even when
+        // the action navigated. Failure to re-observe fails closed to handoff.
+        match self.host.observe(&self.tab_id, &self.limits) {
+            Ok(observation) => match self.accept_observation(method, observation) {
+                Some(response) => response,
+                None => {
+                    let observation = self.observation.clone().expect("observation");
+                    self.ok_response(method, &observation, true)
+                }
+            },
+            Err(error) => self.observation_failure(method, &error),
+        }
+    }
+}
+
+/// Generic session wrapper: one `OperatorCore<H>` + loopback tool server +
+/// generated files. Tests drive it with a fake host; production binds
+/// [`BrowserOperatorHost`].
+pub(super) struct OperatorSession<H: Host + Send + 'static> {
+    core: Arc<Mutex<OperatorCore<H>>>,
+    server: ToolServer,
+    files: GeneratedOperatorFiles,
+    tab_id: String,
+}
+
+impl<H: Host + Send + 'static> OperatorSession<H> {
+    /// Start one tool session for `host`'s owned tab: fresh token, loopback
+    /// server, generated agent/extension/binding under the isolated native
+    /// agent dir. On failure the owned tab is closed and no server/files
+    /// remain (fail-closed).
+    pub(super) fn prepare_with(host: H, data_dir: &Path) -> Result<Self, String> {
+        let tab_id = host.tab_id().to_string();
+        if tab_id.trim().is_empty() {
+            let mut host = host;
+            host.cleanup(&tab_id, false);
+            return Err("browser operator: owned tab id is empty".to_string());
+        }
+        let core = Arc::new(Mutex::new(OperatorCore::new(host, Limits::default())));
+        let fail = |core: &Arc<Mutex<OperatorCore<H>>>, tab_id: &str| {
+            let mut guard = core
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.close_owned(false);
+            let _ = tab_id;
+        };
+        let token = match random_token() {
+            Ok(token) => token,
+            Err(error) => {
+                fail(&core, &tab_id);
+                return Err(error);
+            }
+        };
+        let handler_core = core.clone();
+        let handler: ToolHandler = Arc::new(move |body: &[u8]| {
+            let mut guard = match handler_core.lock() {
+                Ok(guard) => guard,
+                // A panic while holding the state lock poisons it; fail closed
+                // instead of continuing with a half-updated safety state.
+                Err(_) => {
+                    return (
+                        500,
+                        error_response("internal_error", "browser operator state is unavailable"),
+                    );
+                }
+            };
+            guard.handle_body(body)
+        });
+        let server = match ToolServer::start(handler, &token) {
+            Ok(server) => server,
+            Err(error) => {
+                fail(&core, &tab_id);
+                return Err(error);
+            }
+        };
+        let files = match GeneratedOperatorFiles::write(data_dir, server.endpoint(), &token) {
+            Ok(files) => files,
+            Err(error) => {
+                server.stop();
+                fail(&core, &tab_id);
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            core,
+            server,
+            files,
+            tab_id,
+        })
+    }
+
+    pub(super) fn endpoint(&self) -> &str {
+        self.server.endpoint()
+    }
+
+    pub(super) fn tab_id(&self) -> &str {
+        &self.tab_id
+    }
+
+    fn lock_core(&self) -> std::sync::MutexGuard<'_, OperatorCore<H>> {
+        self.core
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(super) fn status_snapshot(&self) -> OperatorStatusSnapshot {
+        let guard = self.lock_core();
+        OperatorStatusSnapshot {
+            tab_id: self.tab_id.clone(),
+            steps: guard.steps(),
+            forced_handoff: guard.forced_handoff(),
+            credential_request: guard.credential_request(),
+            last_progress: guard.last_progress(),
+            cleaned: guard.is_cleaned(),
+            server_running: self.server.is_running(),
+        }
+    }
+
+    pub(super) fn last_progress(&self) -> Option<OperatorProgress> {
+        self.lock_core().last_progress()
+    }
+
+    pub(super) fn forced_handoff(&self) -> Option<String> {
+        self.lock_core().forced_handoff()
+    }
+
+    pub(super) fn credential_request(&self) -> Option<Value> {
+        self.lock_core().credential_request()
+    }
+
+    /// Snapshot of the forced handoff + credential request. Idempotent: the
+    /// host-side record is not cleared, so repeated observer polls see the
+    /// same handoff until the session is cleaned up.
+    pub(super) fn take_handoff(&self) -> Option<OperatorHandoff> {
+        let guard = self.lock_core();
+        guard.forced_handoff().map(|reason| OperatorHandoff {
+            reason,
+            credential_request: guard.credential_request(),
+        })
+    }
+
+    /// Stop the tool server and in-flight handlers, close only the owned tab
+    /// unless `keep_open` (handoff), and delete the generated agent/extension/
+    /// binding files. Idempotent: the first call wins.
+    pub(super) fn cleanup(&self, keep_open: bool) {
+        self.server.stop();
+        self.lock_core().close_owned(keep_open);
+        self.files.cleanup();
+    }
+}
+
+impl<H: Host + Send + 'static> Drop for OperatorSession<H> {
+    fn drop(&mut self) {
+        // Fail-safe default: a recorded forced handoff keeps the owned tab
+        // open for the user; everything else closes it. An explicit
+        // `cleanup(keep_open)` call is authoritative.
+        let keep_open = self.lock_core().forced_handoff().is_some();
+        self.cleanup(keep_open);
+    }
+}
+
+/// B3-facing host handle: production `prepare` opens the dedicated isolated
+/// tab via `AppHost::prepare`, then starts the per-task loopback tool server
+/// and writes the generated browser-operator agent/extension/binding files.
+pub(crate) struct BrowserOperatorHost {
+    inner: OperatorSession<AppHost>,
+}
+
+impl BrowserOperatorHost {
+    /// Open one dedicated isolated tab and prepare the host-bound browser tool
+    /// session. `data_dir` is the app data dir; every generated file lands
+    /// under `<data_dir>/pi-subagents/agent`. On failure the owned tab is
+    /// closed and no server or generated file remains.
+    pub(crate) fn prepare(app: &AppHandle, data_dir: &Path) -> Result<Self, String> {
+        let host = AppHost::prepare(app)?;
+        let inner = OperatorSession::prepare_with(host, data_dir)?;
+        Ok(Self { inner })
+    }
+
+    pub(crate) fn endpoint(&self) -> &str {
+        self.inner.endpoint()
+    }
+
+    pub(crate) fn tab_id(&self) -> &str {
+        self.inner.tab_id()
+    }
+
+    pub(crate) fn status_snapshot(&self) -> OperatorStatusSnapshot {
+        self.inner.status_snapshot()
+    }
+
+    pub(crate) fn last_progress(&self) -> Option<OperatorProgress> {
+        self.inner.last_progress()
+    }
+
+    pub(crate) fn forced_handoff(&self) -> Option<String> {
+        self.inner.forced_handoff()
+    }
+
+    pub(crate) fn credential_request(&self) -> Option<Value> {
+        self.inner.credential_request()
+    }
+
+    /// Forced handoff snapshot (reason + host-derived credential request if
+    /// the observed page showed a password field). Idempotent: not cleared.
+    pub(crate) fn take_handoff(&self) -> Option<OperatorHandoff> {
+        self.inner.take_handoff()
+    }
+
+    /// Stop the tool server, delete the generated files and close only the
+    /// owned tab unless `keep_open`. Idempotent (first call wins); B3 calls it
+    /// once on every terminal path with `keep_open = handoff`.
+    pub(crate) fn cleanup(&self, keep_open: bool) {
+        self.inner.cleanup(keep_open);
+    }
+}

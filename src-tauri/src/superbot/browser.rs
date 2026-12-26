@@ -11,6 +11,16 @@
 mod control;
 mod host;
 mod observation;
+// B2 host-bound `browser-operator` tool session (loopback tool server,
+// generated agent/extension/binding). Covered here by fake-host and loopback
+// tests; the production caller arrives with the B3 native browser dispatch,
+// so the not-yet-wired surface is allowed dead code until then.
+#[allow(dead_code)]
+pub(crate) mod operator;
+#[allow(dead_code)]
+mod operator_extension;
+#[allow(dead_code)]
+mod operator_server;
 mod pi;
 mod plan;
 mod runner;
@@ -19,6 +29,8 @@ mod runner;
 mod guard_tests;
 #[cfg(test)]
 mod loop_tests;
+#[cfg(test)]
+mod operator_tests;
 
 use std::path::PathBuf;
 use std::sync::Arc;

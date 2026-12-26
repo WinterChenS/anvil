@@ -211,7 +211,8 @@ fn strip_code_fence(raw: &str) -> &str {
     }
 }
 
-fn forbidden_key_present(value: &Value) -> Option<String> {
+/// Whether any nested params key is host/user-owned and therefore refused.
+pub(super) fn forbidden_key_present(value: &Value) -> Option<String> {
     match value {
         Value::Object(map) => {
             for (key, child) in map {
@@ -297,7 +298,7 @@ fn non_empty_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty())
 }
 
-fn validate_params(method: &str, params: &Value) -> Result<(), String> {
+pub(super) fn validate_params(method: &str, params: &Value) -> Result<(), String> {
     let object = params
         .as_object()
         .ok_or_else(|| "params 必须是对象".to_string())?;
