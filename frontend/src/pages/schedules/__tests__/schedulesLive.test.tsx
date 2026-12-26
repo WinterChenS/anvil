@@ -1148,7 +1148,8 @@ describe('live schedule calendar', () => {
     renderSchedules()
     await waitFor(() => expect(screen.getByTestId('schedule-empty')).toBeInTheDocument())
     expect(screen.getByTestId('schedule-calendar')).toBeInTheDocument()
-    expect(screen.getByTestId('schedule-calendar-timeline-empty')).toHaveTextContent('这一天没有运行')
+    const emptyTimeline = await screen.findByTestId('schedule-calendar-timeline-empty')
+    expect(emptyTimeline).toHaveTextContent('这一天没有运行')
     expect(screen.queryAllByTestId('schedule-calendar-run')).toHaveLength(0)
   })
 
