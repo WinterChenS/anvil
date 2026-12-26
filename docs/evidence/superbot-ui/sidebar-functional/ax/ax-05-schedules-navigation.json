@@ -1,0 +1,296 @@
+{
+  "evidence": "Sanitized interactive-only AX snapshot from the isolated AnvilDeskSuperbotSidebar window. Static text is omitted by -i; text-field values are reduced to lengths; no prompt, completion, thinking, credential or memory content is included; only UI labels, roles, DOM ids and state remain.",
+  "windowId": "w-49864",
+  "windowBounds": {
+    "width": 1180,
+    "height": 820
+  },
+  "source": ".tmp/superbot-sidebar/ax/raw-08-schedules-navigation.json (ignored worktree log)",
+  "roleCounts": {
+    "window": 1,
+    "group": 7,
+    "scrollarea": 1,
+    "webarea": 1,
+    "complementary": 1,
+    "button": 13,
+    "link": 4,
+    "combobox": 3,
+    "menu": 1,
+    "textfield": 2,
+    "switch": 38,
+    "main": 1,
+    "table": 1,
+    "row": 4,
+    "cell": 45,
+    "column": 5,
+    "list": 1
+  },
+  "controls": [
+    {
+      "role": "webarea",
+      "name": "定时任务 · Anvil"
+    },
+    {
+      "role": "button",
+      "name": "搜索",
+      "domId": "sidebar-search"
+    },
+    {
+      "role": "link",
+      "name": "工作台",
+      "domId": "nav-workbench"
+    },
+    {
+      "role": "link",
+      "name": "对话",
+      "domId": "nav-chat"
+    },
+    {
+      "role": "link",
+      "name": "会议",
+      "domId": "nav-meetings"
+    },
+    {
+      "role": "link",
+      "name": "超级 Bot",
+      "domId": "nav-superbot"
+    },
+    {
+      "role": "combobox",
+      "name": "工具与自动化"
+    },
+    {
+      "role": "menu",
+      "name": "工具与自动化"
+    },
+    {
+      "role": "group",
+      "name": "历史会话"
+    },
+    {
+      "role": "button",
+      "name": "新会话"
+    },
+    {
+      "role": "textfield",
+      "name": "搜索会话或项目…",
+      "domId": "chat-history-search"
+    },
+    {
+      "role": "switch",
+      "name": "显示已归档"
+    },
+    {
+      "role": "main",
+      "name": "主内容"
+    },
+    {
+      "role": "button",
+      "name": "全部暂停"
+    },
+    {
+      "role": "button",
+      "name": "新建任务"
+    },
+    {
+      "role": "textfield",
+      "name": "按任务名或 Bot 搜索"
+    },
+    {
+      "role": "combobox",
+      "name": "执行 Bot"
+    },
+    {
+      "role": "combobox",
+      "name": "状态"
+    },
+    {
+      "role": "switch",
+      "name": "启用 每日站会提醒"
+    },
+    {
+      "role": "switch",
+      "name": "启用 周报汇总"
+    },
+    {
+      "role": "switch",
+      "name": "启用 已停用的归档任务"
+    },
+    {
+      "role": "switch",
+      "name": "启用 每日站会提醒"
+    },
+    {
+      "role": "switch",
+      "name": "启用 周报汇总"
+    },
+    {
+      "role": "switch",
+      "name": "启用 已停用的归档任务"
+    },
+    {
+      "role": "button",
+      "name": "立即运行"
+    },
+    {
+      "role": "button",
+      "name": "编辑配置"
+    },
+    {
+      "role": "button",
+      "name": "cron"
+    },
+    {
+      "role": "button",
+      "name": "上个月"
+    },
+    {
+      "role": "button",
+      "name": "下个月"
+    },
+    {
+      "role": "button",
+      "name": "今天"
+    },
+    {
+      "role": "group",
+      "name": "2026年12月"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月1日 星期二：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月2日 星期三：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月3日 星期四：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月4日 星期五：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月5日 星期六：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月6日 星期日：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月7日 星期一：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月8日 星期二：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月9日 星期三：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月10日 星期四：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月11日 星期五：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月12日 星期六：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月13日 星期日：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月14日 星期一：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月15日 星期二：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月16日 星期三：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月17日 星期四：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月18日 星期五：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月19日 星期六：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月20日 星期日：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月21日 星期一：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月22日 星期二：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月23日 星期三：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月24日 星期四：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月25日 星期五：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月26日 星期六（今天）：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月27日 星期日：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月28日 星期一：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月29日 星期二：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月30日 星期三：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月31日 星期四：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "button",
+      "name": "Close"
+    },
+    {
+      "role": "button",
+      "name": "Full Screen"
+    },
+    {
+      "role": "button",
+      "name": "Minimize"
+    }
+  ]
+}

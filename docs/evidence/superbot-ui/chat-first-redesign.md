@@ -233,7 +233,9 @@ content, credentials, or model reasoning/thinking is included.
   `06-after-approve-1180x820.png`, `08-chat-narrow-900x640.png`.
 - Coordinator final verification: `tsc -b` exit 0; `vite build` exit 0;
   `vitest run --maxWorkers=4` exit 0, **129 files / 1207 tests passed**.
-- Remaining follow-up unchanged: right sidebar tabs (`预定任务` / `批准记录` / `人设` / `记忆`),
-  host-persisted approval/choice history with selected state across refresh/restart, rich
-  bubble cards (HTML/schedule/image/file), dynamic secure credential storage/modal, and
-  full-flow E2E on this new chat UI.
+- Delivered in follow-up [sidebar-functional.md](sidebar-functional.md): right sidebar tabs
+  (`预定任务` / `批准记录` / `人设` / `记忆`), host-persisted approval history with selected state and
+  echo restored across refresh/restart, single-emoji thinking placeholder and subtle motion.
+- Remaining follow-up: structured pending-choice cards (`choose_pending`), rich bubble cards
+  (HTML/schedule/image/file), dynamic secure credential storage/modal, and full-flow E2E on this
+  new chat UI.
