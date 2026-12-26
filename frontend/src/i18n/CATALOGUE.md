@@ -1268,6 +1268,14 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.approval.reject` | 拒绝 | Reject |
 | `superbot.approval.hint` | 确认只来自本机界面；批准按宿主保存的具体动作执行一次。 | Confirmation comes only from this local UI; approval runs the host-held prepared action once. |
 | `superbot.approval.bubbleLead` | 请确认下面的操作： | Please confirm the action below: |
+| `superbot.attachment.schedule.collapse` | 收起预定任务 | Hide scheduled task |
+| `superbot.attachment.schedule.loading` | 正在读取预定任务详情… | Loading scheduled task… |
+| `superbot.attachment.schedule.loadError` | 读取预定任务失败：{message} | Could not load scheduled task: {message} |
+| `superbot.attachment.schedule.notFound` | 未找到预定任务 {id} | Scheduled task {id} not found |
+| `superbot.attachment.schedule.enabledField` | 启用状态 | Enabled |
+| `superbot.attachment.schedule.nextRun` | 下次运行 | Next run |
+| `superbot.attachment.schedule.lastStatus` | 上次状态 | Last run status |
+| `superbot.attachment.schedule.scheduleId` | 任务 ID | Task ID |
 | `superbot.actionFailed` | 操作失败：{message} | Action failed: {message} |
 | `superbot.dismiss` | 关闭 | Dismiss |
 | `superbot.error.dismiss` | 关闭错误提示 | Dismiss error |

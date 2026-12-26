@@ -6,7 +6,7 @@ import { AppRoutes } from '../../../App'
 import type { TauriInternals } from '../../../host/tauri'
 import type { SuperbotCommand, SuperbotSnapshot } from '../client'
 import { parseSuperbotSnapshot } from '../client'
-import type { ScheduleRecord, ScheduleView } from '../../schedules/client'
+import type { ScheduleDraft, ScheduleRecord, ScheduleView } from '../../schedules/client'
 
 function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T
@@ -99,6 +99,9 @@ interface HostOptions {
 
 function installHost(options: HostOptions = {}) {
   let current = clone(options.snapshot ?? snapshot())
+  let schedules = clone(options.schedules ?? scheduleView([]))
+  let saveFailure: string | null = null
+  let toggleFailure: string | null = null
   const calls: Array<{ command: string; args?: Record<string, unknown> }> = []
   const callbacks = new Map<number, (event: unknown) => void>()
   const listeners = new Map<string, (event: unknown) => void>()
@@ -154,7 +157,55 @@ function installHost(options: HostOptions = {}) {
       return options.imageData?.[path] ?? 'data:image/png;base64,AAAA'
     }
     if (command === 'schedule_overview') {
-      return clone(options.schedules ?? scheduleView([]))
+      return clone(schedules)
+    }
+    if (command === 'schedule_save') {
+      if (saveFailure) throw new Error(saveFailure)
+      const draft = args?.draft as ScheduleDraft
+      const existing = schedules.schedules.find((row) => row.id === draft.id)
+      const saved: ScheduleRecord = {
+        ...(existing ?? scheduleRecord({ id: draft.id ?? 'sc-new' })),
+        name: draft.name,
+        cron: draft.cron,
+        timeZone: draft.timeZone,
+        utcOffsetMinutes: draft.utcOffsetMinutes,
+        agentId: draft.agentId,
+        prompt: draft.prompt,
+        permission: draft.permission,
+        outputTarget: draft.outputTarget,
+        channelId: draft.channelId,
+        channelPeerKey: draft.channelPeerKey,
+        notifyChannelId: draft.notifyChannelId,
+        notifyChannelPeerKey: draft.notifyChannelPeerKey,
+        enabled: draft.enabled,
+        nextRunAt: draft.enabled ? existing?.nextRunAt || '2026-01-07T01:00:00Z' : '',
+        updatedAt: '2026-01-06T02:00:00Z',
+      }
+      schedules = {
+        ...schedules,
+        schedules: schedules.schedules.some((row) => row.id === saved.id)
+          ? schedules.schedules.map((row) => (row.id === saved.id ? saved : row))
+          : [...schedules.schedules, saved],
+      }
+      return clone(saved)
+    }
+    if (command === 'schedule_toggle') {
+      if (toggleFailure) throw new Error(toggleFailure)
+      const id = String(args?.id ?? '')
+      const enabled = Boolean(args?.enabled)
+      const existing = schedules.schedules.find((row) => row.id === id)
+      if (!existing) throw new Error(`schedule ${id} does not exist`)
+      const saved: ScheduleRecord = {
+        ...existing,
+        enabled,
+        nextRunAt: enabled ? existing.nextRunAt || '2026-01-07T01:00:00Z' : '',
+        updatedAt: '2026-01-06T02:00:00Z',
+      }
+      schedules = {
+        ...schedules,
+        schedules: schedules.schedules.map((row) => (row.id === id ? saved : row)),
+      }
+      return clone(saved)
     }
     if (command === 'schedule_calendar') {
       return { month: String(args?.month ?? ''), day: String(args?.day ?? ''), days: [], runs: [] }
@@ -195,6 +246,12 @@ function installHost(options: HostOptions = {}) {
     commands: (name: string) => calls.filter((call) => call.command === name),
     argsOf: (name: string) => calls.find((call) => call.command === name)?.args,
     listenerCount: (event: string) => (listeners.has(event) ? 1 : 0),
+    setSaveFailure: (next: string | null) => {
+      saveFailure = next
+    },
+    setToggleFailure: (next: string | null) => {
+      toggleFailure = next
+    },
   }
 }
 
@@ -219,7 +276,7 @@ afterEach(() => {
 })
 
 describe('rich attachment cards in task bubbles', () => {
-  it('renders a scheduled task card and navigates to the real /schedules page selecting the created schedule', async () => {
+  it('expands the scheduled task card inline, saves and toggles through real host commands without navigating', async () => {
     const host = installHost({
       snapshot: snapshot({
         tasks: [
@@ -235,7 +292,6 @@ describe('rich attachment cards in task bubbles', () => {
           ]),
         ],
       }),
-      // sc-2 is first, so selecting sc-1 proves the query drove the selection.
       schedules: scheduleView([
         scheduleRecord({ id: 'sc-2', name: '周报汇总', cron: '0 18 * * 5' }),
         scheduleRecord({ id: 'sc-1', name: '每日站会提醒', cron: '0 9 * * 1-5' }),
@@ -257,25 +313,135 @@ describe('rich attachment cards in task bubbles', () => {
     const viewButton = within(card).getByTestId('superbot-attachment-schedule-view-sc-1')
     expect(viewButton).toHaveTextContent('查看预定任务')
     expect(viewButton).toHaveClass('sb-btn', 'sb-btn-primary')
+    expect(viewButton).toHaveAttribute('aria-expanded', 'false')
+    await screen.findByTestId('superbot-side-schedules')
 
+    const overviewBefore = host.commands('schedule_overview').length
     await user.click(viewButton)
-    expect(await screen.findByTestId('schedules-page')).toBeInTheDocument()
+    expect(screen.queryByTestId('schedules-page')).toBeNull()
+    expect(screen.getByTestId('superbot-page')).toBeInTheDocument()
+    expect(viewButton).toHaveAttribute('aria-expanded', 'true')
+    expect(viewButton).toHaveTextContent('收起预定任务')
+    expect(screen.queryByTestId('schedules-page')).toBeNull()
+    await waitFor(() => expect(host.commands('schedule_overview').length).toBeGreaterThan(overviewBefore))
+    expect(host.argsOf('schedule_overview')).toMatchObject({
+      utcOffsetMinutes: -new Date().getTimezoneOffset(),
+    })
+
+    const panel = await within(card).findByTestId('superbot-attachment-schedule-panel-sc-1')
+    const nameInput = await within(panel).findByTestId('superbot-attachment-schedule-name-sc-1')
+    expect(nameInput).toHaveValue('每日站会提醒')
+    expect(within(panel).getByTestId('superbot-attachment-schedule-cron-sc-1')).toHaveValue(
+      '0 9 * * 1-5',
+    )
+    expect(within(panel).getByTestId('superbot-attachment-schedule-timezone-sc-1')).toHaveValue(
+      'Asia/Shanghai',
+    )
+    expect(within(panel).getByTestId('superbot-attachment-schedule-prompt-sc-1')).toHaveValue(
+      '汇总今天的站会要点',
+    )
+    expect(within(panel).getByTestId('superbot-attachment-schedule-fact-agent-sc-1')).toHaveTextContent(
+      'Anvil · agent-1',
+    )
+    expect(within(panel).getByTestId('superbot-attachment-schedule-fact-model-sc-1')).toHaveTextContent(
+      'pi/auto/deepseek-v4.1-flash',
+    )
+    expect(within(panel).getByTestId('superbot-attachment-schedule-fact-id-sc-1')).toHaveTextContent(
+      'sc-1',
+    )
+    expect(card).toHaveAttribute('data-enabled', 'true')
+    expect(within(card).getByTestId('superbot-attachment-schedule-state-sc-1')).toHaveTextContent(
+      '启用中',
+    )
+
+    await user.clear(nameInput)
+    await user.type(nameInput, '每日站会')
+    const cronInput = within(panel).getByTestId('superbot-attachment-schedule-cron-sc-1')
+    await user.clear(cronInput)
+    await user.type(cronInput, '30 9 * * 1-5')
+    const timeZoneInput = within(panel).getByTestId('superbot-attachment-schedule-timezone-sc-1')
+    await user.clear(timeZoneInput)
+    await user.type(timeZoneInput, 'Asia/Tokyo')
+    const promptInput = within(panel).getByTestId('superbot-attachment-schedule-prompt-sc-1')
+    await user.clear(promptInput)
+    await user.type(promptInput, '汇总今日站会要点')
+    await user.click(within(panel).getByTestId('superbot-attachment-schedule-save-sc-1'))
+
+    await waitFor(() => expect(host.commands('schedule_save')).toHaveLength(1))
+    expect(host.argsOf('schedule_save')).toMatchObject({
+      draft: {
+        id: 'sc-1',
+        name: '每日站会',
+        cron: '30 9 * * 1-5',
+        timeZone: 'Asia/Tokyo',
+        utcOffsetMinutes: -new Date().getTimezoneOffset(),
+        agentId: 'agent-1',
+        prompt: '汇总今日站会要点',
+        permission: 'readonly',
+        outputTarget: 'session',
+        channelId: '',
+        channelPeerKey: '',
+        notifyChannelId: '',
+        notifyChannelPeerKey: '',
+        enabled: true,
+      },
+    })
+    expect(
+      await within(panel).findByTestId('superbot-attachment-schedule-status-sc-1'),
+    ).toHaveTextContent('已保存「每日站会」')
+    await waitFor(() => expect(card.querySelector('h4')).toHaveTextContent('每日站会'))
+    expect(card).toHaveTextContent('30 9 * * 1-5')
+    expect(card).toHaveTextContent('Asia/Tokyo')
+    await waitFor(() => expect(screen.getByTestId('superbot-schedule-sc-1')).toHaveTextContent('每日站会'))
+    expect(screen.getByTestId('superbot-schedule-sc-1')).toHaveTextContent('30 9 * * 1-5')
+
+    const enabled = within(panel).getByTestId('superbot-attachment-schedule-enabled-sc-1')
+    expect(enabled).toBeChecked()
+    await user.click(enabled)
+    await waitFor(() => expect(host.commands('schedule_toggle')).toHaveLength(1))
+    expect(host.argsOf('schedule_toggle')).toMatchObject({ id: 'sc-1', enabled: false })
+    await waitFor(() => expect(enabled).not.toBeChecked())
+    expect(card).toHaveAttribute('data-enabled', 'false')
     await waitFor(() =>
-      expect(screen.getAllByTestId('schedule-row').some((row) => row.getAttribute('data-schedule') === 'sc-1')).toBe(
-        true,
+      expect(within(card).getByTestId('superbot-attachment-schedule-state-sc-1')).toHaveTextContent(
+        '已暂停',
       ),
     )
-    const row = screen
-      .getAllByTestId('schedule-row')
-      .find((item) => item.getAttribute('data-schedule') === 'sc-1') as HTMLElement
-    await waitFor(() => expect(row).toHaveClass('is-active'))
-    expect(row).toHaveTextContent('每日站会提醒')
-    const otherRow = screen
-      .getAllByTestId('schedule-row')
-      .find((item) => item.getAttribute('data-schedule') === 'sc-2') as HTMLElement
-    expect(otherRow).not.toHaveClass('is-active')
-    // The sidebar already loaded the same real schedule overview.
-    expect(host.commands('schedule_overview').length).toBeGreaterThanOrEqual(1)
+    expect(await within(panel).findByTestId('superbot-attachment-schedule-status-sc-1')).toHaveTextContent(
+      '已暂停',
+    )
+    await waitFor(() => expect(screen.queryByTestId('superbot-schedule-sc-1')).toBeNull())
+
+    // Cancel closes without saving and discards the unsaved draft.
+    await user.clear(nameInput)
+    await user.type(nameInput, '未保存改名')
+    await user.click(within(panel).getByTestId('superbot-attachment-schedule-cancel-sc-1'))
+    expect(within(card).queryByTestId('superbot-attachment-schedule-panel-sc-1')).toBeNull()
+    expect(viewButton).toHaveAttribute('aria-expanded', 'false')
+    expect(viewButton).toHaveTextContent('查看预定任务')
+    expect(host.commands('schedule_save')).toHaveLength(1)
+    expect(card.querySelector('h4')).toHaveTextContent('每日站会')
+
+    // A host rejection stays inline with the draft intact and the panel open.
+    await user.click(viewButton)
+    const reopened = await within(card).findByTestId('superbot-attachment-schedule-panel-sc-1')
+    const reopenedName = await within(reopened).findByTestId('superbot-attachment-schedule-name-sc-1')
+    expect(reopenedName).toHaveValue('每日站会')
+    host.setSaveFailure('save unavailable')
+    await user.clear(reopenedName)
+    await user.type(reopenedName, '拒绝改名')
+    await user.click(within(reopened).getByTestId('superbot-attachment-schedule-save-sc-1'))
+    await waitFor(() =>
+      expect(within(reopened).getByTestId('superbot-attachment-schedule-error-sc-1')).toHaveTextContent(
+        'save unavailable',
+      ),
+    )
+    expect(within(card).getByTestId('superbot-attachment-schedule-panel-sc-1')).toBeInTheDocument()
+    expect(reopenedName).toHaveValue('拒绝改名')
+    expect(card.querySelector('h4')).toHaveTextContent('每日站会')
+    expect(host.commands('schedule_save')).toHaveLength(2)
+    expect(screen.queryByTestId('schedules-page')).toBeNull()
+    expect(screen.getByTestId('superbot-page')).toBeInTheDocument()
   })
 
   it('opens an HTML artifact card in the right browser pane via browser_open_path and surfaces failures', async () => {
@@ -646,6 +812,9 @@ describe('rich attachment cards in task bubbles', () => {
     for (const selector of [
       '.sb-attachments',
       '.sb-attach-schedule',
+      '.sb-attach-schedule-panel',
+      '.sb-attach-schedule-facts',
+      '.sb-attach-schedule-editor',
       '.sb-attach-html-open',
       '.sb-attach-cover',
       '.sb-attach-gallery-row',
@@ -655,6 +824,8 @@ describe('rich attachment cards in task bubbles', () => {
     ]) {
       expect(css, selector).toContain(selector)
     }
+    expect(css).toContain('@media (prefers-reduced-motion: reduce)')
+    expect(css).toMatch(/\.sb-attach-schedule-panel,\s*\.sb-message-user[\s\S]*?animation: none/)
     expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b|\b(?:rgb|rgba|hsl|hsla|oklch|oklab|lab|lch)\(/)
   })
 })
