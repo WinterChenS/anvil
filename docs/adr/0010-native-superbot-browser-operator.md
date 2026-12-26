@@ -236,6 +236,7 @@ Super Bot 现在的浏览器任务由宿主自研的 planner/control 循环驱�
   宿主紧凑观察对 checkbox/radio/switch 暴露有界 `checked`、对 option 暴露 `selected`、
   对原生 select 暴露有界 `selectedOption`（新字段均经既有页面文本净化，旧快照负载缺字段时
   安全默认 false/空，且参与观察指纹）；不再让模型盲猜选中状态。
+- 生成的 per-task 浏览器扩展对并行 `browser` 工具调用增加模块级 Promise 串行队列（按调用顺序逐个发送到 loopback 端点），避免 Pi 在单轮并行发出多个 fill/click 时触发宿主 4 并发上限的 `503 busy` 错误并迫使模型重试；宿主工具服务器的并发上限/单线程状态锁保持不变。
 - `browser-operator` 生成提示增加一行简短用法提示（原生 select 用 `fill` 选项文本/value、
   checkbox/radio/switch 用 `click` 并以观察行 state 字段确认、contenteditable 用 `fill` +
   `press Enter`）。12 个允许方法、参数校验、敏感关键词/密码/验证码 handoff 与安全边界不变。

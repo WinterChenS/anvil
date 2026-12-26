@@ -368,6 +368,10 @@ const MAX_TEXT_CHARS = {max_text};
 const ALLOWED_METHODS = {methods_literal};
 
 export default function (pi) {{
+  // Page actions are inherently sequential and the host tool server bounds
+  // in-flight handlers; serialize parallel Pi tool batches in extension order
+  // instead of surfacing host 503 busy errors to the model.
+  let requestChain = Promise.resolve();
   pi.registerTool({{
     name: {tool_literal},
     label: "Browser",
@@ -402,46 +406,51 @@ export default function (pi) {{
         }}
         payload = value;
       }}
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-      let response;
-      try {{
-        response = await fetch(ENDPOINT, {{
-          method: "POST",
-          headers: {{ "content-type": "application/json" }},
-          body: JSON.stringify({{ method: method, params: payload }}),
-          signal: controller.signal
-        }});
-      }} catch (error) {{
-        const reason = error && error.name === "AbortError" ? "timed out" : "network error";
-        throw new Error("browser tool: host request failed: " + reason);
-      }} finally {{
-        clearTimeout(timer);
-      }}
-      let data = null;
-      try {{
-        data = await response.json();
-      }} catch (error) {{
-        data = null;
-      }}
-      if (!response.ok || data === null || typeof data !== "object" || Array.isArray(data)) {{
-        const message = data && typeof data.error === "string" ? data.error.slice(0, 300) : "request rejected";
-        throw new Error("browser tool: host error (" + response.status + "): " + message);
-      }}
-      if (data.ok !== true) {{
-        const message = typeof data.error === "string" ? data.error.slice(0, 400) : "browser action failed";
-        throw new Error("browser tool error: " + message);
-      }}
-      const text = typeof data.text === "string" ? data.text.slice(0, MAX_TEXT_CHARS) : "";
-      const details = {{
-        ok: true,
-        handoff: data.handoff === true,
-        step: data.details && typeof data.details.step === "number" ? data.details.step : null
+      const dispatch = async () => {{
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+        let response;
+        try {{
+          response = await fetch(ENDPOINT, {{
+            method: "POST",
+            headers: {{ "content-type": "application/json" }},
+            body: JSON.stringify({{ method: method, params: payload }}),
+            signal: controller.signal
+          }});
+        }} catch (error) {{
+          const reason = error && error.name === "AbortError" ? "timed out" : "network error";
+          throw new Error("browser tool: host request failed: " + reason);
+        }} finally {{
+          clearTimeout(timer);
+        }}
+        let data = null;
+        try {{
+          data = await response.json();
+        }} catch (error) {{
+          data = null;
+        }}
+        if (!response.ok || data === null || typeof data !== "object" || Array.isArray(data)) {{
+          const message = data && typeof data.error === "string" ? data.error.slice(0, 300) : "request rejected";
+          throw new Error("browser tool: host error (" + response.status + "): " + message);
+        }}
+        if (data.ok !== true) {{
+          const message = typeof data.error === "string" ? data.error.slice(0, 400) : "browser action failed";
+          throw new Error("browser tool error: " + message);
+        }}
+        const text = typeof data.text === "string" ? data.text.slice(0, MAX_TEXT_CHARS) : "";
+        const details = {{
+          ok: true,
+          handoff: data.handoff === true,
+          step: data.details && typeof data.details.step === "number" ? data.details.step : null
+        }};
+        if (typeof data.reason === "string" && data.reason.length > 0) {{
+          details.reason = data.reason.slice(0, 400);
+        }}
+        return {{ content: [{{ type: "text", text: text }}], details: details }};
       }};
-      if (typeof data.reason === "string" && data.reason.length > 0) {{
-        details.reason = data.reason.slice(0, 400);
-      }}
-      return {{ content: [{{ type: "text", text: text }}], details: details }};
+      const queued = requestChain.then(dispatch, dispatch);
+      requestChain = queued.then(() => undefined, () => undefined);
+      return await queued;
     }}
   }});
 }}

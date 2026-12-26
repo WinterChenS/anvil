@@ -2048,6 +2048,24 @@ fn stale_generated_files_are_cleaned_and_symlinks_never_redirect_writes() {
 }
 
 #[test]
+fn generated_extension_serializes_parallel_browser_calls_in_order() {
+    let endpoint = format!("http://127.0.0.1:9/superbot-browser/{LOCKED_TOKEN}");
+    let source = extension_source(&endpoint).expect("extension source");
+    for needle in [
+        "let requestChain = Promise.resolve();",
+        "const dispatch = async () => {",
+        "const queued = requestChain.then(dispatch, dispatch);",
+        "requestChain = queued.then(() => undefined, () => undefined);",
+        "return await queued;",
+    ] {
+        assert!(source.contains(needle), "missing serialization guard {needle}: {source}");
+    }
+    assert_eq!(source.matches("await fetch(ENDPOINT, {").count(), 1);
+    assert_eq!(source.matches("pi.registerTool({").count(), 1);
+    assert_eq!(source.matches("requestChain.then(dispatch, dispatch)").count(), 1);
+}
+
+#[test]
 fn generated_inputs_reject_unsafe_endpoints_paths_and_tokens() {
     let ok_endpoint = format!("http://127.0.0.1:9/superbot-browser/{LOCKED_TOKEN}");
     let source = extension_source(&ok_endpoint).expect("valid endpoint");
