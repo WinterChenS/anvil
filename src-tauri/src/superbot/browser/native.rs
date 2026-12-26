@@ -17,9 +17,12 @@
 //!   detected during observation and promptly stops the child, keeps the owned
 //!   tab open and returns the handoff payload (with the host credential
 //!   request when present);
-//! * stop/handoff control messages consume the existing Super Bot control
-//!   channel; steer is visibly reported as not wired yet (B3b brings PI-07
-//!   trusted-UI steer/stop/handoff controls);
+//! * the existing Super Bot control channel drives the trusted-UI controls
+//!   through the browser-only PI-07 host helper
+//!   (`control_browser_session_run`): steer writes the upstream steer inbox
+//!   and reports safe delivery progress, stop/handoff stop the child through
+//!   the stop inbox/verified termination, and the mpsc sender map is
+//!   unchanged so the main Bot commands route identically;
 //! * every exit path stops/reaps the runner (verified identity), stops the tool
 //!   server, removes generated files and closes only the owned tab unless it
 //!   was a handoff.
@@ -28,12 +31,19 @@
 //! [`OperatorSessionHandle`]; no Tauri, Pi or real browser is needed.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anvil_catalog::runtime::bundled::BundledPi;
 use anvil_session::native_lifecycle::{
-    NativeResultData, NativeRunState, StructuredOutcome, read_native_result_data,
+    BROWSER_CONTROL_APPROVAL_MAX_TTL_MS, ControlAction, DEFAULT_TERMINATION_GRACE_MS,
+    NativeControlReceipt, NativeControlRequest, NativeResultData, NativeRunState,
+    StructuredOutcome, control_browser_session_run, now_unix_ms, read_native_result_data,
+};
+use anvil_session::native_subagents::{
+    ApprovalAction, ApprovalLedger, ApprovalRequest, ApprovalSource,
 };
 use anvil_session::subagents::ModelCatalogEntry;
 use serde_json::{Value, json};
@@ -62,6 +72,8 @@ const MAX_PROGRESS_DETAIL_CHARS: usize = 400;
 const MAX_OUTCOME_TEXT_CHARS: usize = 2_000;
 const MAX_TASK_CHARS: usize = super::MAX_GOAL_CHARS;
 const MAX_SETTINGS_BYTES: u64 = 1 << 20;
+/// Short one-shot approval lifetime for each host-trusted browser control.
+const BROWSER_CONTROL_APPROVAL_TTL_MS: u64 = BROWSER_CONTROL_APPROVAL_MAX_TTL_MS;
 
 /// Explicit bounds for one native browser-task flow. Production uses the
 /// shared `BROWSER_OPERATOR_TIMEOUT_MS` (10 min); tests inject shorter polls
@@ -167,6 +179,33 @@ pub(super) struct BrowserObserverTick {
     pub state_reason: Option<String>,
 }
 
+/// Host-trusted browser control actions forwarded through the browser-only
+/// PI-07 helper (ADR 0010 B3b). `Interrupt` is supported by the helper and its
+/// tests; the native flow drives whole-run Stop for user stop/handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BrowserRuntimeAction {
+    Steer,
+    Stop,
+}
+
+impl BrowserRuntimeAction {
+    #[must_use]
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Steer => "steer",
+            Self::Stop => "stop",
+        }
+    }
+}
+
+/// One host-trusted control request for the current `superbot:browser` run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BrowserRuntimeControl {
+    pub action: BrowserRuntimeAction,
+    pub run_id: String,
+    pub message: Option<String>,
+}
+
 /// Host side effects the native browser flow drives. Production binds these to
 /// B2/PI-04/PI-08; tests inject a deterministic fake.
 pub(super) trait NativeBrowserRuntime: Sync {
@@ -186,6 +225,9 @@ pub(super) trait NativeBrowserRuntime: Sync {
     fn stop(&self, run_id: &str) -> Result<(), String>;
     /// Read the bounded result metadata + structured output for the run.
     fn result_data(&self, run_id: &str) -> Result<Option<NativeResultData>, String>;
+    /// Host-trusted steer/stop for the current browser run through the
+    /// browser-only PI-07 helper (trusted-UI approval + one-shot ledger).
+    fn control(&self, control: &BrowserRuntimeControl) -> Result<NativeControlReceipt, String>;
 }
 
 /// Forced or observed host handoff state passed into terminal mapping.
@@ -417,11 +459,14 @@ fn terminal_control(events: &[ControlEvent]) -> Option<ControlEvent> {
     events.iter().find(|event| is_terminal_control(event)).cloned()
 }
 
-fn count_steers(events: &[ControlEvent]) -> usize {
+fn steer_messages(events: &[ControlEvent]) -> Vec<String> {
     events
         .iter()
-        .filter(|event| matches!(event, ControlEvent::Steer(_)))
-        .count()
+        .filter_map(|event| match event {
+            ControlEvent::Steer(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn emit_running_progress(
@@ -441,15 +486,51 @@ fn emit_running_progress(
     progress(value);
 }
 
-fn emit_steer_notice(progress: &mut dyn FnMut(Value), count: usize, tab_id: &str) {
+fn emit_handoff_progress(progress: &mut dyn FnMut(Value), detail: &str, tab_id: &str) {
+    progress(json!({
+        "status": "handoff",
+        "detail": bounded_progress_detail(detail),
+        "tabId": tab_id,
+    }));
+}
+
+fn emit_steer_unavailable_progress(progress: &mut dyn FnMut(Value), count: usize, tab_id: &str) {
+    if count == 0 {
+        return;
+    }
     emit_running_progress(
         progress,
-        &format!(
-            "browser-operator 暂不支持补充指令（收到 {count} 条，B3b 接入宿主控制）；当前任务继续"
-        ),
+        &format!("补充要求未送达（{count} 条）：browser-operator 尚未启动；当前任务继续"),
         None,
         tab_id,
     );
+}
+
+fn progress_detail_from_operator(update: &OperatorProgress) -> String {
+    let outcome = if update.ok { "成功" } else { "失败" };
+    let mut detail = format!(
+        "browser-operator 第 {} 步：{} {}",
+        update.steps, update.method, outcome
+    );
+    let title = update.title.trim();
+    if !title.is_empty() {
+        detail.push_str(" · ");
+        detail.push_str(title);
+    }
+    // B2 already supplies origin+path only; strip query/fragment again as
+    // defense in depth so a token never reaches task detail/events.
+    let url = update
+        .url
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    if !url.is_empty() {
+        detail.push_str(" · ");
+        detail.push_str(url);
+    }
+    detail
 }
 
 fn poll_operator_progress(
@@ -466,16 +547,79 @@ fn poll_operator_progress(
         return;
     }
     *last_key = Some(key);
-    let outcome = if update.ok { "成功" } else { "失败" };
-    emit_running_progress(
-        progress,
-        &format!(
-            "browser-operator 第 {} 步：{} {}",
-            update.steps, update.method, outcome
+    let detail = progress_detail_from_operator(&update);
+    emit_running_progress(progress, &detail, Some(update.steps), tab_id);
+}
+
+fn receipt_verified_terminal(receipt: &NativeControlReceipt) -> bool {
+    matches!(
+        receipt.state.as_str(),
+        "completed" | "failed" | "cancelled" | "timed_out" | "interrupted"
+    ) && receipt
+        .termination
+        .as_ref()
+        .is_some_and(|outcome| outcome.gone)
+}
+
+/// Stop the current browser run through the host-trusted PI-07 Stop helper
+/// (upstream stop inbox with verified-termination fallback). If the helper did
+/// not return a verified terminal receipt, fall back to the host verified
+/// termination so a user stop/handoff never leaves an orphan runner.
+fn stop_run_with_host_control<R: NativeBrowserRuntime>(runtime: &R, run_id: &str) {
+    let control = BrowserRuntimeControl {
+        action: BrowserRuntimeAction::Stop,
+        run_id: run_id.to_string(),
+        message: None,
+    };
+    let verified = runtime
+        .control(&control)
+        .map(|receipt| receipt_verified_terminal(&receipt))
+        .unwrap_or(false);
+    if !verified {
+        let _ = runtime.stop(run_id);
+    }
+}
+
+/// Apply one user steer message through the host-trusted helper. Success and
+/// failure are reported as bounded safe progress; the task keeps running and
+/// the steer text/secret data is never echoed into task detail.
+fn apply_steer_control<R: NativeBrowserRuntime>(
+    runtime: &R,
+    run_id: &str,
+    text: &str,
+    progress: &mut dyn FnMut(Value),
+    tab_id: &str,
+) {
+    let control = BrowserRuntimeControl {
+        action: BrowserRuntimeAction::Steer,
+        run_id: run_id.to_string(),
+        message: Some(text.to_string()),
+    };
+    let detail = match runtime.control(&control) {
+        Ok(receipt) => {
+            let delivery = receipt
+                .steer
+                .as_ref()
+                .map(|steer| steer.delivery_status.as_str())
+                .or(receipt.delivery_status.as_deref())
+                .unwrap_or("pending");
+            let delivery = bounded_outcome_text(delivery, 24);
+            match delivery.as_str() {
+                "delivered" => {
+                    "已送达补充要求（browser-operator 已接收）；当前任务继续".to_string()
+                }
+                "failed" => {
+                    "补充要求未送达（browser-operator 未接收）；当前任务继续".to_string()
+                }
+                other => format!("补充要求已提交（投递状态：{other}）；当前任务继续"),
+            }
+        }
+        Err(error) => format!(
+            "补充要求发送失败：{}；当前任务继续",
+            bounded_outcome_text(&error, MAX_PROGRESS_DETAIL_CHARS)
         ),
-        Some(update.steps),
-        tab_id,
-    );
+    };
+    emit_running_progress(progress, &detail, None, tab_id);
 }
 
 fn forced_handoff_snapshot(handle: &dyn OperatorSessionHandle) -> Option<HandoffSnapshot> {
@@ -507,7 +651,7 @@ fn control_terminal_without_run(
             let summary = reason
                 .map(|reason| bounded_outcome_text(&reason, MAX_OUTCOME_TEXT_CHARS))
                 .filter(|reason| !reason.is_empty())
-                .unwrap_or_else(|| "用户请求接管浏览器任务".to_string());
+                .unwrap_or_else(|| "已交由用户接管".to_string());
             Ok(handoff_value(&summary, credential, tab_id))
         }
         ControlEvent::Hidden => Ok(handoff_value(
@@ -527,11 +671,30 @@ fn control_terminal_with_run<R: NativeBrowserRuntime>(
     run_id: &str,
     event: ControlEvent,
     tab_id: &str,
+    progress: &mut dyn FnMut(Value),
 ) -> Result<Value, String> {
     // Stop the child first so a stopped/handed-off task never keeps mutating
     // the page; cleanup (and keep_open for handoff) follows in the caller.
-    let _ = runtime.stop(run_id);
-    control_terminal_without_run(event, Some(handle), Some(tab_id))
+    // User stop/handoff/hidden controls go through the browser-only PI-07
+    // host helper with verified-termination fallback; channel disconnect is a
+    // host-initiated verified stop (not a trusted-UI approval request).
+    match &event {
+        ControlEvent::Stop | ControlEvent::Handoff(_) | ControlEvent::Hidden => {
+            stop_run_with_host_control(runtime, run_id);
+        }
+        ControlEvent::Disconnect => {
+            let _ = runtime.stop(run_id);
+        }
+        ControlEvent::Steer(_) | ControlEvent::None => {}
+    }
+    let result = control_terminal_without_run(event, Some(handle), Some(tab_id));
+    if let Ok(value) = &result
+        && value.get("handoff").and_then(Value::as_bool) == Some(true)
+        && let Some(summary) = value.get("summary").and_then(Value::as_str)
+    {
+        emit_handoff_progress(progress, summary, tab_id);
+    }
+    result
 }
 
 /// Launch the dispatcher while still consuming the control channel. A terminal
@@ -568,12 +731,15 @@ fn launch_with_control<R: NativeBrowserRuntime>(
     })
 }
 
+/// Map one terminal observer tick. Forced host handoff always wins; model
+/// handoff emits a safe handoff progress update before returning.
 fn terminal_from_tick<R: NativeBrowserRuntime>(
     runtime: &R,
     handle: &dyn OperatorSessionHandle,
     run_id: &str,
     tick: BrowserObserverTick,
     tab_id: &str,
+    progress: &mut dyn FnMut(Value),
 ) -> Result<Value, String> {
     let forced = forced_handoff_snapshot(handle);
     let credential_request = handle.credential_request();
@@ -589,7 +755,40 @@ fn terminal_from_tick<R: NativeBrowserRuntime>(
         result,
     };
     let outcome = map_terminal_outcome(&observation);
-    outcome_to_result(outcome, tab_id)
+    let result = outcome_to_result(outcome, tab_id);
+    if let Ok(value) = &result
+        && value.get("handoff").and_then(Value::as_bool) == Some(true)
+        && let Some(summary) = value.get("summary").and_then(Value::as_str)
+    {
+        emit_handoff_progress(progress, summary, tab_id);
+    }
+    result
+}
+
+/// Host-forced handoff (password/captcha/sensitive/hidden/lost/risk): stop the
+/// child through the host verified stop and return the handoff payload (the
+/// owned tab stays open in the caller). Emits bounded handoff progress.
+fn take_forced_handoff_result<R: NativeBrowserRuntime>(
+    runtime: &R,
+    handle: &dyn OperatorSessionHandle,
+    run_id: &str,
+    tab_id: &str,
+    progress: &mut dyn FnMut(Value),
+) -> Option<Result<Value, String>> {
+    let handoff = forced_handoff_snapshot(handle)?;
+    let _ = runtime.stop(run_id);
+    let summary = bounded_outcome_text(&handoff.reason, MAX_OUTCOME_TEXT_CHARS);
+    let summary = if summary.is_empty() {
+        "需要用户接管浏览器任务".to_string()
+    } else {
+        summary
+    };
+    emit_handoff_progress(progress, &summary, tab_id);
+    Some(Ok(handoff_value(
+        &summary,
+        handoff.credential_request,
+        Some(tab_id),
+    )))
 }
 
 fn observe_loop<R: NativeBrowserRuntime>(
@@ -600,34 +799,40 @@ fn observe_loop<R: NativeBrowserRuntime>(
     progress: &mut dyn FnMut(Value),
     config: &NativeBrowserConfig,
     tab_id: &str,
+    mut pending_steers: Vec<String>,
 ) -> Result<Value, String> {
     let deadline = Instant::now() + Duration::from_millis(config.timeout_ms);
     let mut errors = 0u32;
     let mut last_progress_key: Option<(String, bool, u64)> = None;
     loop {
         let events = drain_control(control);
-        let steers = count_steers(&events);
         if let Some(event) = terminal_control(&events) {
-            return control_terminal_with_run(runtime, handle, run_id, event, tab_id);
+            return control_terminal_with_run(runtime, handle, run_id, event, tab_id, progress);
         }
-        if steers > 0 {
-            emit_steer_notice(progress, steers, tab_id);
-        }
+        pending_steers.extend(steer_messages(&events));
 
         // Prompt forced-host-handoff check before doing any more work.
-        if let Some(handoff) = forced_handoff_snapshot(handle) {
-            let _ = runtime.stop(run_id);
-            let summary = bounded_outcome_text(&handoff.reason, MAX_OUTCOME_TEXT_CHARS);
-            let summary = if summary.is_empty() {
-                "需要用户接管浏览器任务".to_string()
-            } else {
-                summary
-            };
-            return Ok(handoff_value(
-                &summary,
-                handoff.credential_request,
-                Some(tab_id),
-            ));
+        if let Some(result) =
+            take_forced_handoff_result(runtime, handle, run_id, tab_id, progress)
+        {
+            return result;
+        }
+
+        // Host-trusted steer through PI-07; success/failure is bounded
+        // progress and never aborts a live run.
+        if !pending_steers.is_empty() {
+            let text = pending_steers.remove(0);
+            apply_steer_control(runtime, run_id, &text, progress, tab_id);
+            let events = drain_control(control);
+            if let Some(event) = terminal_control(&events) {
+                return control_terminal_with_run(runtime, handle, run_id, event, tab_id, progress);
+            }
+            pending_steers.extend(steer_messages(&events));
+            if let Some(result) =
+                take_forced_handoff_result(runtime, handle, run_id, tab_id, progress)
+            {
+                return result;
+            }
         }
 
         poll_operator_progress(handle, progress, tab_id, &mut last_progress_key);
@@ -637,22 +842,13 @@ fn observe_loop<R: NativeBrowserRuntime>(
                 errors = 0;
                 // A password/risk page could be observed while the tick ran:
                 // stop promptly before mapping any upstream terminal state.
-                if let Some(handoff) = forced_handoff_snapshot(handle) {
-                    let _ = runtime.stop(run_id);
-                    let summary = bounded_outcome_text(&handoff.reason, MAX_OUTCOME_TEXT_CHARS);
-                    let summary = if summary.is_empty() {
-                        "需要用户接管浏览器任务".to_string()
-                    } else {
-                        summary
-                    };
-                    return Ok(handoff_value(
-                        &summary,
-                        handoff.credential_request,
-                        Some(tab_id),
-                    ));
+                if let Some(result) =
+                    take_forced_handoff_result(runtime, handle, run_id, tab_id, progress)
+                {
+                    return result;
                 }
                 if tick.terminal {
-                    return terminal_from_tick(runtime, handle, run_id, tick, tab_id);
+                    return terminal_from_tick(runtime, handle, run_id, tick, tab_id, progress);
                 }
             }
             Err(error) => {
@@ -695,7 +891,7 @@ fn run_with_handle<R: NativeBrowserRuntime>(
     progress: &mut dyn FnMut(Value),
     config: &NativeBrowserConfig,
     spec: &BrowserDispatchSpec,
-    pre_steers: usize,
+    mut pending_steers: Vec<String>,
 ) -> Result<Value, String> {
     let tab_id = handle.tab_id();
     emit_running_progress(
@@ -704,22 +900,16 @@ fn run_with_handle<R: NativeBrowserRuntime>(
         Some(0),
         &tab_id,
     );
-    if pre_steers > 0 {
-        emit_steer_notice(progress, pre_steers, &tab_id);
-    }
-
     let (launch, launch_events) =
         launch_with_control(runtime, control, spec, config.launch_poll_ms);
-    let launch_steers = count_steers(&launch_events);
-    if launch_steers > 0 {
-        emit_steer_notice(progress, launch_steers, &tab_id);
-    }
+    pending_steers.extend(steer_messages(&launch_events));
     let pending_terminal = terminal_control(&launch_events);
     match launch {
         Err(error) => {
             if let Some(event) = pending_terminal {
                 return control_terminal_without_run(event, Some(handle), Some(&tab_id));
             }
+            emit_steer_unavailable_progress(progress, pending_steers.len(), &tab_id);
             Err(format!(
                 "browser-operator 启动失败：{}",
                 bounded_progress_detail(&error)
@@ -727,9 +917,25 @@ fn run_with_handle<R: NativeBrowserRuntime>(
         }
         Ok(run_id) => {
             if let Some(event) = pending_terminal {
-                return control_terminal_with_run(runtime, handle, &run_id, event, &tab_id);
+                return control_terminal_with_run(
+                    runtime,
+                    handle,
+                    &run_id,
+                    event,
+                    &tab_id,
+                    progress,
+                );
             }
-            observe_loop(runtime, handle, &run_id, control, progress, config, &tab_id)
+            observe_loop(
+                runtime,
+                handle,
+                &run_id,
+                control,
+                progress,
+                config,
+                &tab_id,
+                pending_steers,
+            )
         }
     }
 }
@@ -750,7 +956,7 @@ pub(super) fn run_native_flow<R: NativeBrowserRuntime>(
     if let Some(event) = terminal_control(&pre_events) {
         return control_terminal_without_run(event, None, None);
     }
-    let pre_steers = count_steers(&pre_events);
+    let pre_steers = steer_messages(&pre_events);
 
     let handle = runtime.prepare_operator()?;
     let result = run_with_handle(
@@ -980,6 +1186,21 @@ struct AppRuntime<'a> {
     app: &'a AppHandle,
     session: &'a SessionState,
     data_dir: PathBuf,
+    ledger: Mutex<ApprovalLedger>,
+}
+
+fn next_browser_control_approval_id(action: BrowserRuntimeAction) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let sequence = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "superbot-browser-{}-{}-{nanos}-{sequence}",
+        action.as_str(),
+        std::process::id()
+    )
 }
 
 impl NativeBrowserRuntime for AppRuntime<'_> {
@@ -1028,6 +1249,42 @@ impl NativeBrowserRuntime for AppRuntime<'_> {
         }
         read_native_result_data(&self.data_dir, &binding)
     }
+
+    fn control(&self, control: &BrowserRuntimeControl) -> Result<NativeControlReceipt, String> {
+        let now = now_unix_ms();
+        let (action, approval_action) = match control.action {
+            BrowserRuntimeAction::Steer => (ControlAction::Steer, ApprovalAction::SteerRun),
+            BrowserRuntimeAction::Stop => (ControlAction::Stop, ApprovalAction::StopRun),
+        };
+        let request = NativeControlRequest {
+            approval: ApprovalRequest {
+                id: next_browser_control_approval_id(control.action),
+                session_id: subagent::BROWSER_OWNER_SESSION.to_string(),
+                action: approval_action,
+                target: control.run_id.clone(),
+                issued_at_ms: now,
+                expires_at_ms: now.saturating_add(BROWSER_CONTROL_APPROVAL_TTL_MS),
+                source: ApprovalSource::UserUi,
+            },
+            action,
+            run_id: control.run_id.clone(),
+            message: control.message.clone(),
+            ..NativeControlRequest::default()
+        };
+        let mut ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| "browser control approval ledger lock poisoned".to_string())?;
+        control_browser_session_run(
+            &self.data_dir,
+            subagent::BROWSER_OWNER_SESSION,
+            &request,
+            true,
+            now,
+            Duration::from_millis(DEFAULT_TERMINATION_GRACE_MS),
+            &mut ledger,
+        )
+    }
 }
 
 /// Production native browser entry. `gate_open` is the explicit seam standing
@@ -1049,6 +1306,7 @@ pub(super) fn run_native(
         app,
         session,
         data_dir: session.data_dir(),
+        ledger: Mutex::new(ApprovalLedger::default()),
     };
     run_native_flow(
         &runtime,

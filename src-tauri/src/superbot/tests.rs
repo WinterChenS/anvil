@@ -1161,6 +1161,155 @@ fn native_browser_outcomes_map_to_completed_handoff_and_failed_without_queue() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn browser_task_commands_route_to_native_compatible_control_receiver() {
+    let dir = test_dir("browser-route");
+    let (backend, inspect) = FakeBackend::new();
+    let (reasoner, _) = FakeReasoner::new();
+    let now = utc_ms(2026, 1, 5, 2, 0);
+    let sb = make_superbot(&dir, backend.clone(), reasoner.clone(), now);
+    configure(&sb, now, json!({ "enabled": true }));
+
+    // steer + handoff commands map to the same `{type,text}`/`{type}` receiver
+    // messages the native browser control loop consumes.
+    let (started, started_rx) = mpsc::channel();
+    let (_finish, finish_rx) = mpsc::channel();
+    backend.push_browser_controlled(
+        started,
+        finish_rx,
+        json!({ "status": "running", "detail": "等待控制", "tabId": "tab-native-route" }),
+    );
+    reasoner.push_value(json!({
+        "operations": [{ "op": "browser", "title": "控制测试", "goal": "控制目标" }]
+    }));
+    sb.command(json!({ "type": "send", "text": "开始" }), now).expect("send");
+    started_rx.recv_timeout(Duration::from_secs(3)).expect("browser started");
+    let snap = snapshot(&sb, now);
+    let task_id = snap["tasks"][0]["id"].as_str().expect("task id").to_string();
+    sb.command(
+        json!({ "type": "steer", "taskId": task_id, "text": "SECRET_ROUTE_STEER 只看含税价" }),
+        now + 10,
+    )
+    .expect("steer");
+    assert!(
+        wait_until(
+            || inspect
+                .browser_received
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, message)| {
+                    message["type"] == json!("steer")
+                        && message["text"] == json!("SECRET_ROUTE_STEER 只看含税价")
+                }),
+            2000
+        ),
+        "steer did not reach the browser control receiver"
+    );
+    sb.command(json!({ "type": "handoff", "taskId": task_id }), now + 20)
+        .expect("handoff");
+    assert!(
+        wait_until(
+            || inspect
+                .browser_received
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, message)| message["type"] == json!("handoff")),
+            2000
+        ),
+        "handoff did not reach the browser control receiver"
+    );
+    assert!(wait_until(
+        || snapshot(&sb, now + 30)["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["id"] == json!(task_id) && task["status"] == json!("handoff")),
+        3000
+    ));
+    wait_idle(&sb, now + 40);
+
+    // Explicit visible=false cancels live browser work with a stop message.
+    let (started, started_rx) = mpsc::channel();
+    let (_finish, finish_rx) = mpsc::channel();
+    backend.push_browser_controlled(
+        started,
+        finish_rx,
+        json!({ "status": "running", "detail": "隐藏停止", "tabId": "tab-visible" }),
+    );
+    reasoner.push_value(json!({
+        "operations": [{ "op": "browser", "title": "隐藏停止", "goal": "隐藏目标" }]
+    }));
+    sb.command(json!({ "type": "send", "text": "隐藏" }), now + 100)
+        .expect("send hidden");
+    started_rx.recv_timeout(Duration::from_secs(3)).expect("second started");
+    sb.command(json!({ "type": "visible", "visible": false }), now + 110)
+        .expect("visible false");
+    assert!(
+        wait_until(
+            || inspect
+                .browser_received
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, message)| message["type"] == json!("stop")),
+            2000
+        ),
+        "visible=false did not send stop to the browser receiver"
+    );
+    assert!(wait_until(
+        || snapshot(&sb, now + 120)["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["title"] == json!("隐藏停止") && task["status"] == json!("stopped")),
+        3000
+    ));
+
+    // Per-task stop sends the same stop message and keeps the late result dead.
+    let (started, started_rx) = mpsc::channel();
+    let (_finish, finish_rx) = mpsc::channel();
+    backend.push_browser_controlled(
+        started,
+        finish_rx,
+        json!({ "status": "running", "detail": "停止任务", "tabId": "tab-stop" }),
+    );
+    reasoner.push_value(json!({
+        "operations": [{ "op": "browser", "title": "停止测试", "goal": "停止目标" }]
+    }));
+    sb.command(json!({ "type": "send", "text": "停止" }), now + 200)
+        .expect("send stop");
+    started_rx.recv_timeout(Duration::from_secs(3)).expect("third started");
+    let stop_id = snapshot(&sb, now + 210)["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["title"] == json!("停止测试"))
+        .and_then(|task| task["id"].as_str())
+        .expect("stop task id")
+        .to_string();
+    let before = inspect.browser_received.lock().unwrap().len();
+    sb.command(json!({ "type": "stop", "taskId": stop_id }), now + 220)
+        .expect("stop");
+    assert!(
+        wait_until(
+            || inspect
+                .browser_received
+                .lock()
+                .unwrap()
+                .iter()
+                .skip(before)
+                .any(|(_, message)| message["type"] == json!("stop")),
+            2000
+        ),
+        "stop did not reach the browser control receiver"
+    );
+    wait_idle(&sb, now + 300);
+    sb.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // 6. Bounded queue, user priority, bounded multi-step coordination
 // ---------------------------------------------------------------------------
@@ -1302,6 +1451,7 @@ fn restart_marks_unfinished_tasks_failed_and_never_replays_them() {
     let restarted = snapshot(&sb2, now + 100);
     assert_eq!(restarted["enabled"], json!(true));
     let task = &restarted["tasks"][0];
+    assert_eq!(task["kind"], json!("browser"), "{restarted}");
     assert_eq!(task["status"], json!("failed"), "{restarted}");
     assert!(
         task["detail"]

@@ -17,10 +17,11 @@ use anvil_catalog::Store as CatalogStore;
 use anvil_catalog::model::ModelRecord;
 use anvil_catalog::runtime::bundled::BundledPi;
 use anvil_session::native_lifecycle::{
-    DEFAULT_TERMINATION_GRACE_MS, HOST_DEADLINE_MAX_MS, NativeResultData, NativeRunMode,
-    NativeRunOperation, NativeRunState, NativeStructuredOutput, ProcessRow,
-    StructuredOutcome, bind_runner_identity, create_binding, load_binding, now_unix_ms,
-    reconcile_after_restart, runner_command_token, save_binding, shutdown_owned_runs_for,
+    DEFAULT_TERMINATION_GRACE_MS, HOST_DEADLINE_MAX_MS, NativeControlReceipt, NativeResultData,
+    NativeRunMode, NativeRunOperation, NativeRunState, NativeSteerReceiptView,
+    NativeStructuredOutput, ProcessRow, StructuredOutcome, TerminationOutcome, bind_runner_identity,
+    create_binding, list_bindings, load_binding, now_unix_ms, reconcile_after_restart,
+    runner_command_token, save_binding, shutdown_owned_runs_for,
 };
 use anvil_session::native_subagents::{SubagentRuntimeMode, prepare_native_state, roots, write_mode};
 use anvil_session::subagents::ModelCatalogEntry;
@@ -37,11 +38,11 @@ use crate::superbot::subagent::{
 
 use super::native::{
     BROWSER_LAUNCH_KEY, BROWSER_TASK_LABEL, BrowserDispatchSpec, BrowserObserverTick,
-    BrowserTaskOutcome, HandoffSnapshot, NATIVE_BROWSER_LAUNCH_POLL_MS,
-    NATIVE_BROWSER_MAX_TICK_ERRORS, NATIVE_BROWSER_POLL_MS, NativeBrowserConfig,
-    NativeBrowserRuntime, OperatorSessionHandle, TerminalObservation, cleanup_stale_data,
-    map_terminal_outcome, parse_pi_default_settings, resolve_host_model_thinking,
-    run_native_flow,
+    BrowserRuntimeAction, BrowserRuntimeControl, BrowserTaskOutcome, HandoffSnapshot,
+    NATIVE_BROWSER_LAUNCH_POLL_MS, NATIVE_BROWSER_MAX_TICK_ERRORS, NATIVE_BROWSER_POLL_MS,
+    NativeBrowserConfig, NativeBrowserRuntime, OperatorSessionHandle, TerminalObservation,
+    cleanup_stale_data, map_terminal_outcome, parse_pi_default_settings,
+    resolve_host_model_thinking, run_native_flow,
 };
 use super::{BrowserBackend, BrowserTaskGuard, browser_backend};
 
@@ -237,6 +238,8 @@ struct FakeRuntimeState {
     tick_calls: usize,
     stop_calls: Vec<String>,
     stop_error: Option<String>,
+    control_scripts: VecDeque<Result<NativeControlReceipt, String>>,
+    control_calls: Vec<BrowserRuntimeControl>,
     result_data: Option<Result<Option<NativeResultData>, String>>,
     operator: Arc<Mutex<FakeOperatorState>>,
 }
@@ -262,6 +265,8 @@ impl FakeRuntime {
                 tick_calls: 0,
                 stop_calls: Vec::new(),
                 stop_error: None,
+                control_scripts: VecDeque::new(),
+                control_calls: Vec::new(),
                 result_data: None,
                 operator: Arc::new(Mutex::new(FakeOperatorState {
                     tab_id: "tab-owned-1".to_string(),
@@ -290,6 +295,14 @@ impl FakeRuntime {
 
     fn set_result_data(&self, result: Result<Option<NativeResultData>, String>) {
         self.with(|state| state.result_data = Some(result));
+    }
+
+    fn push_control(&self, result: Result<NativeControlReceipt, String>) {
+        self.with(|state| state.control_scripts.push_back(result));
+    }
+
+    fn control_calls(&self) -> Vec<BrowserRuntimeControl> {
+        self.with(|state| state.control_calls.clone())
     }
 
     fn cleanup_calls(&self) -> Vec<bool> {
@@ -417,6 +430,79 @@ impl NativeBrowserRuntime for FakeRuntime {
             Some(result) => result,
             None => Ok(None),
         }
+    }
+
+    fn control(&self, control: &BrowserRuntimeControl) -> Result<NativeControlReceipt, String> {
+        let script = {
+            let mut state = self.state.lock().unwrap();
+            state.control_calls.push(control.clone());
+            state.order.push("control");
+            state.control_scripts.pop_front()
+        };
+        match script {
+            Some(result) => result,
+            None => match control.action {
+                BrowserRuntimeAction::Steer => {
+                    Ok(steer_receipt(&control.run_id, "delivered"))
+                }
+                BrowserRuntimeAction::Stop => Ok(stop_receipt(&control.run_id, "cancelled")),
+            },
+        }
+    }
+}
+
+fn stop_receipt(run_id: &str, state: &str) -> NativeControlReceipt {
+    NativeControlReceipt {
+        action: "stop".to_string(),
+        run_id: run_id.to_string(),
+        new_run_id: None,
+        phase: "applied".to_string(),
+        state: state.to_string(),
+        started: true,
+        termination: Some(TerminationOutcome {
+            verified_before_signal: true,
+            already_gone: false,
+            signaled: true,
+            gone: true,
+            used_sigkill: false,
+            detail: "fixture verified stop".to_string(),
+        }),
+        resume_plan: None,
+        delivery_status: Some("stopped".to_string()),
+        steer: None,
+        upstream_control: Some("upstream-stop-inbox".to_string()),
+        target_index: None,
+        child_id: None,
+        detail: "fixture stop applied".to_string(),
+    }
+}
+
+fn steer_receipt(run_id: &str, delivery_status: &str) -> NativeControlReceipt {
+    NativeControlReceipt {
+        action: "steer".to_string(),
+        run_id: run_id.to_string(),
+        new_run_id: None,
+        phase: "applied".to_string(),
+        state: "running".to_string(),
+        started: false,
+        termination: None,
+        resume_plan: None,
+        delivery_status: Some(delivery_status.to_string()),
+        steer: Some(NativeSteerReceiptView {
+            request_id: "fixture-steer-request".to_string(),
+            mode: "steer".to_string(),
+            mode_source: "default".to_string(),
+            requested_target_index: None,
+            delivery_status: delivery_status.to_string(),
+            target_states: Vec::new(),
+            runtime_state: "running".to_string(),
+            receipt_is_compliance: false,
+            observed_at_ms: 1,
+        }),
+        upstream_control: Some("upstream-steer-inbox".to_string()),
+        target_index: None,
+        child_id: None,
+        detail: "fixture steer applied".to_string(),
     }
 }
 
@@ -589,8 +675,8 @@ fn native_flow_dispatches_exact_host_request_and_cleans_up_on_done() {
     operator.lock().unwrap().progress = Some(OperatorProgress {
         method: "snapshot".to_string(),
         ok: true,
-        title: "SECRET_PAGE_TITLE_MUST_NOT_APPEAR".to_string(),
-        url: "https://example.test/secret/path?token=SECRET_QUERY".to_string(),
+        title: "Checkout token=SECRET_TITLE_TOKEN".to_string(),
+        url: "https://example.test/secret/path?token=SECRET_QUERY#SECRET_FRAGMENT".to_string(),
         steps: 2,
     });
 
@@ -627,9 +713,21 @@ fn native_flow_dispatches_exact_host_request_and_cleans_up_on_done() {
     assert_eq!(values[0]["status"], json!("running"));
     assert_eq!(values[0]["tabId"], json!("tab-owned-1"));
     let serialized = serde_json::to_string(&values).unwrap();
-    assert!(!serialized.contains("SECRET_PAGE_TITLE_MUST_NOT_APPEAR"));
     assert!(!serialized.contains("SECRET_QUERY"));
+    assert!(!serialized.contains("SECRET_FRAGMENT"));
+    assert!(!serialized.contains("SECRET_TITLE_TOKEN"));
     assert!(values.iter().any(|value| value["step"] == json!(2)));
+    assert!(
+        values.iter().any(|value| {
+            value["detail"].as_str().is_some_and(|detail| {
+                detail.contains("Checkout")
+                    && detail.contains("https://example.test/secret/path")
+                    && !detail.contains('?')
+                    && !detail.contains('#')
+            })
+        }),
+        "safe action + sanitized title/url path expected: {values:?}"
+    );
     for value in &values {
         let detail = value["detail"].as_str().unwrap_or_default();
         assert!(detail.chars().count() <= 400, "{detail}");
@@ -1103,7 +1201,15 @@ fn late_stop_after_launch_started_stops_the_bound_run() {
     let error = run(&runtime, &rx, &mut progress, &config, &spec).expect_err("late stop");
     assert!(error.contains("已停止"), "{error}");
     assert!(runtime.cancel_launch_calls() >= 1);
-    assert_eq!(runtime.stop_calls(), vec!["run-late".to_string()]);
+    assert_eq!(
+        runtime.control_calls(),
+        vec![BrowserRuntimeControl {
+            action: BrowserRuntimeAction::Stop,
+            run_id: "run-late".to_string(),
+            message: None,
+        }]
+    );
+    assert!(runtime.stop_calls().is_empty(), "verified host helper receipt needs no fallback");
     assert_eq!(runtime.cleanup_calls(), vec![false]);
 }
 
@@ -1137,36 +1243,24 @@ fn stop_during_observation_stops_child_and_closes_tab() {
     let error = run(&runtime, &rx, &mut progress, &config, &spec).expect_err("stop in loop");
     assert!(error.contains("已停止"), "{error}");
     assert_eq!(runtime.tick_calls(), 1);
-    assert_eq!(runtime.stop_calls(), vec!["run-stop".to_string()]);
+    assert_eq!(
+        runtime.control_calls(),
+        vec![BrowserRuntimeControl {
+            action: BrowserRuntimeAction::Stop,
+            run_id: "run-stop".to_string(),
+            message: None,
+        }]
+    );
+    assert!(runtime.stop_calls().is_empty());
     assert_eq!(runtime.cleanup_calls(), vec![false]);
 }
 
 #[test]
-fn steer_control_is_reported_visibly_and_does_not_abort_the_task() {
+fn steer_control_uses_host_control_helper_and_never_echoes_text() {
     let runtime = FakeRuntime::new();
     runtime.push_launch(LaunchScript::Immediate(Ok("run-steer".to_string())));
     runtime.push_tick(TickScript::Ok(completed(None)));
     runtime.set_result_data(Ok(Some(done_data("完成后摘要"))));
-    let (tx, rx) = mpsc::channel::<Value>();
-    let sender = tx.clone();
-    let mut sent = false;
-    let mut progress = |_value: Value| {
-        if !sent {
-            sent = true;
-            sender.send(json!({ "type": "steer", "text": "只查含税价" })).unwrap();
-        }
-    };
-    let spec = test_spec("goal");
-    let config = test_config();
-    let result = run(&runtime, &rx, &mut progress, &config, &spec).expect("steer continues");
-    assert_eq!(result["summary"], json!("完成后摘要"));
-    assert_eq!(runtime.cleanup_calls(), vec![false]);
-    // The progress closure must have received the explicit B3b gap notice.
-    // Re-run with a recorder to inspect emitted values.
-    let runtime = FakeRuntime::new();
-    runtime.push_launch(LaunchScript::Immediate(Ok("run-steer2".to_string())));
-    runtime.push_tick(TickScript::Ok(completed(None)));
-    runtime.set_result_data(Ok(Some(done_data("ok"))));
     let (tx, rx) = mpsc::channel::<Value>();
     let sender = tx.clone();
     let values = Arc::new(Mutex::new(Vec::new()));
@@ -1176,21 +1270,217 @@ fn steer_control_is_reported_visibly_and_does_not_abort_the_task() {
         captured.lock().unwrap().push(value);
         if !sent {
             sent = true;
-            sender.send(json!({ "type": "steer", "text": "只查含税价" })).unwrap();
+            sender
+                .send(json!({ "type": "steer", "text": "SECRET_STEER_TEXT 只查含税价" }))
+                .unwrap();
         }
     };
-    run(&runtime, &rx, &mut progress, &config, &spec).expect("steer continues 2");
+    let spec = test_spec("goal");
+    let config = test_config();
+    let result = run(&runtime, &rx, &mut progress, &config, &spec).expect("steer continues");
+    assert_eq!(result["summary"], json!("完成后摘要"));
+    assert_eq!(runtime.cleanup_calls(), vec![false]);
+    assert_eq!(
+        runtime.control_calls(),
+        vec![BrowserRuntimeControl {
+            action: BrowserRuntimeAction::Steer,
+            run_id: "run-steer".to_string(),
+            message: Some("SECRET_STEER_TEXT 只查含税价".to_string()),
+        }]
+    );
+    assert!(runtime.stop_calls().is_empty(), "steer must not stop a live run");
     let values = values.lock().unwrap().clone();
     assert!(
         values.iter().any(|value| {
             value["detail"]
                 .as_str()
-                .is_some_and(|detail| detail.contains("补充指令") && detail.contains("B3b"))
+                .is_some_and(|detail| detail.contains("已送达补充要求"))
         }),
-        "steer gap must be visibly reported: {values:?}"
+        "steer success progress expected: {values:?}"
     );
     let serialized = serde_json::to_string(&values).unwrap();
-    assert!(!serialized.contains("只查含税价"), "steer text must not be echoed as page data");
+    assert!(
+        !serialized.contains("SECRET_STEER_TEXT") && !serialized.contains("只查含税价"),
+        "steer text must not be echoed in progress: {serialized}"
+    );
+}
+
+#[test]
+fn steer_control_failures_are_bounded_non_fatal_progress_updates() {
+    let runtime = FakeRuntime::new();
+    runtime.push_launch(LaunchScript::Immediate(Ok("run-steer-fail".to_string())));
+    // delivered, failed, pending and helper error are processed in order while
+    // the task continues to its terminal result.
+    runtime.push_control(Ok(steer_receipt("run-steer-fail", "delivered")));
+    runtime.push_control(Ok(steer_receipt("run-steer-fail", "failed")));
+    runtime.push_control(Ok(steer_receipt("run-steer-fail", "pending")));
+    runtime.push_control(Err(format!(
+        "steer inbox unavailable: {}",
+        "x".repeat(600)
+    )));
+    for _ in 0..5 {
+        runtime.push_tick(TickScript::Ok(running()));
+    }
+    runtime.push_tick(TickScript::Ok(completed(None)));
+    runtime.set_result_data(Ok(Some(done_data("仍然完成"))));
+    let (tx, rx) = mpsc::channel::<Value>();
+    let sender = tx.clone();
+    let values = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&values);
+    let mut sent = false;
+    let mut progress = |value: Value| {
+        captured.lock().unwrap().push(value);
+        if !sent {
+            sent = true;
+            for text in ["FIRST_STEER_SECRET", "SECOND_STEER_SECRET", "THIRD_STEER_SECRET", "FOURTH_STEER_SECRET"] {
+                sender.send(json!({ "type": "steer", "text": text })).unwrap();
+            }
+        }
+    };
+    let spec = test_spec("goal");
+    let config = NativeBrowserConfig {
+        timeout_ms: 2_000,
+        poll_ms: 2,
+        launch_poll_ms: 2,
+        max_tick_errors: 3,
+    };
+    let result = run(&runtime, &rx, &mut progress, &config, &spec).expect("steers non-fatal");
+    assert_eq!(result["summary"], json!("仍然完成"));
+    assert_eq!(runtime.control_calls().len(), 4);
+    assert!(runtime.control_calls().iter().all(|call| {
+        call.action == BrowserRuntimeAction::Steer && call.run_id == "run-steer-fail"
+    }));
+    assert!(runtime.stop_calls().is_empty());
+    assert_eq!(runtime.cleanup_calls(), vec![false]);
+    let values = values.lock().unwrap().clone();
+    let details: Vec<&str> = values
+        .iter()
+        .filter_map(|value| value["detail"].as_str())
+        .collect();
+    assert!(details.iter().any(|detail| detail.contains("已送达补充要求")), "{details:?}");
+    assert!(details.iter().any(|detail| detail.contains("补充要求未送达")), "{details:?}");
+    assert!(details.iter().any(|detail| detail.contains("补充要求已提交") && detail.contains("pending")), "{details:?}");
+    assert!(details.iter().any(|detail| detail.contains("补充要求发送失败")), "{details:?}");
+    let serialized = serde_json::to_string(&values).unwrap();
+    assert!(
+        !serialized.contains("STEER_SECRET"),
+        "steer texts must never be echoed: {serialized}"
+    );
+    for detail in details {
+        assert!(detail.chars().count() <= 400, "{detail}");
+    }
+}
+
+#[test]
+fn stop_and_handoff_fall_back_to_verified_termination_when_host_control_is_unverified() {
+    // Stop helper failure falls back to the host verified stop and still cleans closed.
+    let runtime = FakeRuntime::new();
+    runtime.push_launch(LaunchScript::Immediate(Ok("run-fallback-stop".to_string())));
+    runtime.push_tick(TickScript::Ok(running()));
+    runtime.push_control(Err("stop inbox unavailable".to_string()));
+    let (tx, rx) = mpsc::channel::<Value>();
+    let sender = tx.clone();
+    let mut sent = false;
+    let mut progress = |_value: Value| {
+        if !sent {
+            sent = true;
+            sender.send(json!({ "type": "stop" })).unwrap();
+        }
+    };
+    let spec = test_spec("goal");
+    let config = test_config();
+    let error = run(&runtime, &rx, &mut progress, &config, &spec).expect_err("stop fallback");
+    assert!(error.contains("已停止"), "{error}");
+    assert_eq!(runtime.stop_calls(), vec!["run-fallback-stop".to_string()]);
+    assert_eq!(runtime.cleanup_calls(), vec![false]);
+
+    // A non-terminal helper receipt also falls back; handoff keeps the tab open.
+    let runtime = FakeRuntime::new();
+    runtime.push_launch(LaunchScript::Immediate(Ok("run-fallback-handoff".to_string())));
+    runtime.push_tick(TickScript::Ok(running()));
+    runtime.push_control(Ok(stop_receipt("run-fallback-handoff", "running")));
+    let (tx, rx) = mpsc::channel::<Value>();
+    let sender = tx.clone();
+    let mut sent = false;
+    let values = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&values);
+    let mut progress = |value: Value| {
+        captured.lock().unwrap().push(value);
+        if !sent {
+            sent = true;
+            sender.send(json!({ "type": "handoff" })).unwrap();
+        }
+    };
+    let result = run(&runtime, &rx, &mut progress, &config, &spec).expect("handoff fallback");
+    assert_eq!(result["handoff"], json!(true));
+    assert_eq!(result["summary"], json!("已交由用户接管"));
+    assert_eq!(result["tabId"], json!("tab-owned-1"));
+    assert_eq!(runtime.stop_calls(), vec!["run-fallback-handoff".to_string()]);
+    assert_eq!(runtime.cleanup_calls(), vec![true]);
+    let values = values.lock().unwrap().clone();
+    assert!(
+        values.iter().any(|value| {
+            value["status"] == json!("handoff")
+                && value["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("已交由用户接管"))
+        }),
+        "handoff progress expected: {values:?}"
+    );
+    assert!(runtime.tick_calls() == 0, "handoff control precedes observation ticks");
+}
+
+#[test]
+fn hidden_control_and_handoff_with_reason_use_host_control_and_keep_tab_open() {
+    let runtime = FakeRuntime::new();
+    runtime.push_launch(LaunchScript::Immediate(Ok("run-hidden".to_string())));
+    runtime.push_tick(TickScript::Ok(running()));
+    let (tx, rx) = mpsc::channel::<Value>();
+    let sender = tx.clone();
+    let mut sent = false;
+    let mut progress = |_value: Value| {
+        if !sent {
+            sent = true;
+            sender
+                .send(json!({ "type": "visible", "visible": false }))
+                .unwrap();
+        }
+    };
+    let spec = test_spec("goal");
+    let config = test_config();
+    let result = run(&runtime, &rx, &mut progress, &config, &spec).expect("hidden handoff");
+    assert_eq!(result["handoff"], json!(true));
+    assert!(
+        result["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.contains("应用窗口已隐藏")),
+        "{result}"
+    );
+    assert_eq!(runtime.control_calls().len(), 1);
+    assert_eq!(runtime.control_calls()[0].action, BrowserRuntimeAction::Stop);
+    assert_eq!(runtime.cleanup_calls(), vec![true]);
+    assert!(runtime.stop_calls().is_empty());
+
+    let runtime = FakeRuntime::new();
+    runtime.push_launch(LaunchScript::Immediate(Ok("run-handoff-reason".to_string())));
+    runtime.push_tick(TickScript::Ok(running()));
+    let (tx, rx) = mpsc::channel::<Value>();
+    let sender = tx.clone();
+    let mut sent = false;
+    let mut progress = |_value: Value| {
+        if !sent {
+            sent = true;
+            sender
+                .send(json!({ "type": "handoff", "reason": "用户要手动确认表单" }))
+                .unwrap();
+        }
+    };
+    let result = run(&runtime, &rx, &mut progress, &config, &spec).expect("reason handoff");
+    assert_eq!(result["handoff"], json!(true));
+    assert_eq!(result["summary"], json!("用户要手动确认表单"));
+    assert_eq!(runtime.control_calls().len(), 1);
+    assert_eq!(runtime.cleanup_calls(), vec![true]);
+    assert!(runtime.stop_calls().is_empty());
 }
 
 #[test]
@@ -1870,5 +2160,68 @@ fn stale_generated_browser_operator_files_are_cleaned_before_prepare() {
     }
     assert_eq!(std::fs::read(&foreign_agent).unwrap(), b"foreign agent");
     assert_eq!(std::fs::read(&foreign_extension).unwrap(), b"foreign extension");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_browser_startup_reconciles_restart_and_cleans_stale_files_without_auto_reopen() {
+    let dir = scratch("startup-reconcile-cleanup");
+    let (state, data) = policy_data(&dir);
+    let agent_root = data.join("pi-subagents").join("agent");
+    let stale = [
+        agent_root.join("agents/browser-operator.md"),
+        agent_root.join("extensions/superbot-browser/extension.mjs"),
+        agent_root.join("extensions/superbot-browser/binding.json"),
+    ];
+    for path in &stale {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"stale fixture").unwrap();
+    }
+    let foreign = agent_root.join("agents/scout.md");
+    std::fs::write(&foreign, b"foreign agent").unwrap();
+
+    let run_id = "00000000-0000-4000-8000-000000000304";
+    let mut binding = create_binding(&data, &browser_draft(&data, run_id)).expect("binding");
+    binding.state = NativeRunState::Running;
+    save_binding(&data, &binding).expect("running binding");
+    write_status(&data, run_id, "running");
+
+    // Next native browser startup order: reconcile stale binding, clean owned
+    // generated files only. Foreign files are preserved and nothing reopens a
+    // tab/profile, resumes or replays the old run.
+    let report = reconcile_after_restart(&data, now_unix_ms()).expect("reconcile");
+    assert!(report.interrupted.contains(&run_id.to_string()), "{report:?}");
+    assert!(report.auto_resume_blocked);
+    cleanup_stale_data(&data).expect("cleanup stale");
+    for path in &stale {
+        assert!(!path.exists(), "stale owned file must be removed: {}", path.display());
+    }
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign agent");
+
+    let binding = load_binding(&data, run_id).expect("binding");
+    assert_eq!(binding.state, NativeRunState::Interrupted);
+    assert!(binding.requires_user_action);
+    assert_eq!(list_bindings(&data).expect("bindings").len(), 1, "no new binding/tab opened");
+    let tick = subagent::tick_browser(&state, run_id).expect("tick");
+    assert!(tick.terminal);
+    assert_eq!(tick.state, NativeRunState::Interrupted);
+    let generic = subagent::tick(&state, run_id).expect("generic tick");
+    assert!(!generic.terminal);
+    assert!(!generic.delivered);
+    let lifecycle = anvil_session::native_lifecycle::tick_session_lifecycle(
+        &data,
+        BROWSER_OWNER_SESSION,
+        now_unix_ms(),
+        true,
+        Duration::from_millis(DEFAULT_TERMINATION_GRACE_MS),
+    )
+    .expect("lifecycle tick");
+    assert!(lifecycle.wakes.is_empty(), "interrupted run must not wake");
+    assert!(
+        !async_dir_for(&data, run_id).join("control").exists(),
+        "no control/resume files may be written without an explicit user action"
+    );
+
+    state.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

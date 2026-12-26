@@ -136,6 +136,57 @@ Super Bot 现在的浏览器任务由宿主自研的 planner/control 循环驱�
 - 生产门禁与默认路径不变：`native_execution_enabled()==false`、默认 legacy planner；
   gate 打开但平台/原生开关/策略/模型/宿主会话不可用时直接 fail-closed，不静默回退。
 
+## B3b 实施记录（SUPERBOT-BROWSER-03）
+
+- **宿主受信任浏览器控制（PI-07 复用）**：新增
+  `crates/anvil-session/src/native_lifecycle.rs::control_browser_session_run`。它只接受
+  `superbot:browser` owner session（常量 `BROWSER_OPERATOR_OWNER_SESSION`），要求
+  `confirm=true`、可信 UI `ApprovalRequest`（`ApprovalSource::UserUi`、一次性
+  ledger、短 TTL ≤60s、session/target 精确匹配）与已验证的 async browser 绑定及
+  `asyncDir`；复用既有 `evaluate_control`/`execute_steer_control`/
+  `execute_upstream_stop_or_interrupt`/`execute_stop_or_interrupt`，不再写第二套协议。
+  `Steer` 写 `asyncDir/control/steer-requests/` 并等待 `status.json /steering/recent`
+  的 `delivered`/`failed`/超时回执（不是模型遵从），浏览器路径单次强制最多 1 条 pending；
+  `Stop`/`Interrupt` 优先上游 stop/interrupt inbox，未确认时回退到身份验证终止；
+  `resume` 不属于浏览器流程，直接拒绝。模型/子结果/文件/autoResume 来源、未知 owner、
+  sync/终态/foreign/缺 asyncDir 绑定与重放审批都在写任何 inbox 文件前拒绝。
+- **全局能力默认保持关闭**：`control_browser_session_run` 仅在验证 browser owner 与
+  async binding 后复制一份局部有效能力视图（`steer=true`/`targetedStop=true`，pending≤1）；
+  不改 `AdvancedCapabilitiesConfig::default()`、`advanced_capabilities()`、
+  `advanced_capabilities_policy_metadata()` 的 `defaultsDisabled:true`，也不放宽通用
+  `control_session_run_with`（能力开关关闭时仍拒绝 steer/targeted stop）。未新增任何模型工具、
+  协议或策略版本变化；主 Bot 仍无 steer/stop 工具，dispatcher/策略扩展继续拒绝模型发起
+  的控制。
+- **Native 浏览器线程控制环**：现有 Superbot control mpsc receiver 不变（sender map 不改），
+  主 Bot `steer`/`stop`/`handoff` 命令仍映射到同一 `{type,text}`/`{type}` 消息。native flow
+  每次轮询接收控制并驱动 `control_browser_session_run`：`steer` 成功/失败只产生有界安全
+  progress（不回显 steer 文本/secret、不终止活跃任务）；`stop` 经 Stop helper/验证终止后
+  关闭自有标签页并返回 stopped（不产生迟到结果/wake）；`handoff` 经 Stop helper/验证终止后
+  `keep_open=true` 保留标签页并返回 handoff（不排主 Bot 队列）；`hidden`/`lost` 强制 handoff
+  保留标签页；`command_visible(false)`/`cancel_browser_tasks` 仍发送 stop 并清理关闭；mpsc
+  断开走宿主验证终止并关闭。
+- **进度/UI 安全化**：native 进度继续通过既有 `progress` 回调/`apply_browser_progress`
+  更新 task kind=`browser` 的 status/detail/step/tabId；detail 由 B2 的步骤/方法/成功标志 +
+  经 B2 清理的页面 title + origin+path 组成，native 再次剥离 URL query/fragment 并经
+  `redact_output`/控制字符过滤/400 字上限处理，不包含 token/endpoint/prompt/completion
+  或页面正文/secret；forced/model/control handoff 发出有界 handoff progress。UI 卡片实时
+  状态、浏览器面板固定、steer/stop/handoff 按钮契约保持不变，未改前端序列化形状。
+- **重启/陈旧清理与退出**：native 浏览器启动/prepare 前调用 B2
+  `BrowserOperatorHost::cleanup_stale(data_dir)`（只删除隔离 native agent 根下三个自有
+  生成路径与自有扩展目录；symlink/越界拒绝；foreign 文件/用户目录不碰）；重启
+  `reconcile_after_restart` 将 `superbot:browser` running binding 标记 interrupted/
+  `requires_user_action`，不自动续跑/重放/wake；Superbot 持久化的 running browser task 在
+  `Superbot::new` 标 failed “interrupted by restart”；不自动重开标签页/配置。应用退出仍由
+  Tauri `RunEvent::Exit` → Superbot `shutdown`（control stop + join 浏览器线程）+ PI-04
+  `shutdown_owned_runs` 终止并标记 owner browser runner interrupted；限制：进程退出会结束
+  本进程 loopback tool server 与未持久化的临时监听，清理仅覆盖本宿主拥有的隔离文件/进程，
+  不触碰外部浏览器会话或用户目录。
+- **测试/证据**：`native_lifecycle` 新增 3 个浏览器控制测试（默认关闭下 steer 收件箱/
+  回执 pending·delivered·failed·timeout、1 pending 上限、消息上限、拒绝矩阵与零 inbox 写入、
+  stop/interrupt inbox 及验证终止回退）；`superbot::browser::native_tests` 新增/更新 native
+  flow 控制与进度/清理测试（共 31）；`superbot::tests` 新增主 Bot steer/stop/handoff/
+  visible=false 路由测试并明确重启浏览器任务断言；B4 真桌面/真实模型验收仍待执行。
+
 ## 旧 planner 回退/移除计划
 
 - **当前（B1）**：默认 `legacy`，旧 Super Bot 浏览器 planner/control 保持原状作为 fallback。

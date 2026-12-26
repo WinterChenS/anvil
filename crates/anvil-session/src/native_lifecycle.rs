@@ -60,6 +60,13 @@ pub const DELIVERY_SCHEMA: u32 = 1;
 pub const HOST_DEADLINE_MAX_MS: u64 = 30 * 60 * 1000;
 /// Grace between SIGTERM and SIGKILL for an identity-verified runner.
 pub const DEFAULT_TERMINATION_GRACE_MS: u64 = 1_500;
+/// Owner session for host-owned Super Bot `browser-operator` runs (ADR 0010).
+/// Shared by the native browser dispatch/observer and the browser-only
+/// trusted host control helper.
+pub const BROWSER_OPERATOR_OWNER_SESSION: &str = "superbot:browser";
+/// Short maximum approval lifetime for one browser host control action
+/// (the production flow issues a fresh one-shot approval per steer/stop).
+pub const BROWSER_CONTROL_APPROVAL_MAX_TTL_MS: u64 = 60_000;
 /// Bound for one artifact JSON read.
 const MAX_ARTIFACT_BYTES: u64 = 1024 * 1024;
 /// Tail of `events.jsonl` inspected as hints only.
@@ -6209,6 +6216,70 @@ fn execute_explicit_resume(
     })
 }
 
+fn execute_stop_control(
+    data_dir: &Path,
+    binding: &mut NativeRunBinding,
+    run_id: &str,
+    request: &NativeControlRequest,
+    capabilities: &crate::native_capabilities::AdvancedCapabilitiesConfig,
+    now_ms: u64,
+    grace: Duration,
+) -> Result<NativeControlReceipt, String> {
+    let targeted_request = request.target_index.is_some() || request.child_id.is_some();
+    let use_upstream = capabilities.targeted_stop
+        && binding.mode == NativeRunMode::Async
+        && binding.async_dir.is_some();
+    let (outcome, upstream_control, target_index, child_id) = if use_upstream {
+        execute_upstream_stop_or_interrupt(
+            data_dir,
+            binding,
+            request.action,
+            request,
+            capabilities,
+            now_ms,
+            grace,
+        )?
+    } else {
+        let outcome = execute_stop_or_interrupt(data_dir, binding, request.action, now_ms, grace)?;
+        (
+            outcome,
+            "verified-termination".to_string(),
+            request.target_index,
+            request.child_id.clone(),
+        )
+    };
+    let delivery_status = match (request.action, binding.state) {
+        (ControlAction::Interrupt, _) => "interrupted",
+        (ControlAction::Stop, NativeRunState::Cancelled) => "stopped",
+        (ControlAction::Stop, _) if targeted_request => "child_stopping",
+        (ControlAction::Stop, _) => "stopping",
+        _ => "applied",
+    };
+    let detail = format!(
+        "{}; host receipt recorded for run {}; state={}; upstream_control={}",
+        outcome.detail,
+        run_id,
+        binding.state.as_str(),
+        upstream_control
+    );
+    Ok(NativeControlReceipt {
+        action: request.action.as_str().to_string(),
+        run_id: run_id.to_string(),
+        new_run_id: None,
+        phase: "applied".to_string(),
+        state: binding.state.as_str().to_string(),
+        started: true,
+        termination: Some(outcome),
+        resume_plan: None,
+        delivery_status: Some(delivery_status.to_string()),
+        steer: None,
+        upstream_control: Some(upstream_control),
+        target_index,
+        child_id,
+        detail,
+    })
+}
+
 /// Execute one trusted-UI control for a native run. The caller must supply the
 /// explicit confirmation from the trusted UI; the approval ledger enforces a
 /// one-shot id, same-session ownership, freshness and expiry. Model output,
@@ -6329,71 +6400,15 @@ pub fn control_session_run_with(
     )?;
     match decision {
         ControlDecision::Stop { run_id, .. } | ControlDecision::Interrupt { run_id, .. } => {
-            let targeted_request =
-                request.target_index.is_some() || request.child_id.is_some();
-            let use_upstream = capabilities.targeted_stop
-                && binding.mode == NativeRunMode::Async
-                && binding.async_dir.is_some();
-            let (outcome, upstream_control, target_index, child_id) = if use_upstream {
-                execute_upstream_stop_or_interrupt(
-                    data_dir,
-                    &mut binding,
-                    request.action,
-                    &request,
-                    &capabilities,
-                    now_ms,
-                    grace,
-                )?
-            } else {
-                let outcome = execute_stop_or_interrupt(
-                    data_dir,
-                    &mut binding,
-                    request.action,
-                    now_ms,
-                    grace,
-                )?;
-                let control = if targeted_request {
-                    "verified-termination".to_string()
-                } else {
-                    "verified-termination".to_string()
-                };
-                (
-                    outcome,
-                    control,
-                    request.target_index,
-                    request.child_id.clone(),
-                )
-            };
-            let delivery_status = match (request.action, binding.state) {
-                (ControlAction::Interrupt, _) => "interrupted",
-                (ControlAction::Stop, NativeRunState::Cancelled) => "stopped",
-                (ControlAction::Stop, _) if targeted_request => "child_stopping",
-                (ControlAction::Stop, _) => "stopping",
-                _ => "applied",
-            };
-            let detail = format!(
-                "{}; host receipt recorded for run {}; state={}; upstream_control={}",
-                outcome.detail,
-                run_id,
-                binding.state.as_str(),
-                upstream_control
-            );
-            Ok(NativeControlReceipt {
-                action: request.action.as_str().to_string(),
-                run_id: run_id.clone(),
-                new_run_id: None,
-                phase: "applied".to_string(),
-                state: binding.state.as_str().to_string(),
-                started: true,
-                termination: Some(outcome),
-                resume_plan: None,
-                delivery_status: Some(delivery_status.to_string()),
-                steer: None,
-                upstream_control: Some(upstream_control),
-                target_index,
-                child_id,
-                detail,
-            })
+            execute_stop_control(
+                data_dir,
+                &mut binding,
+                &run_id,
+                &request,
+                &capabilities,
+                now_ms,
+                grace,
+            )
         }
         ControlDecision::Resume(plan) => {
             if capabilities.explicit_resume {
@@ -6433,6 +6448,145 @@ pub fn control_session_run_with(
             &plan,
             &capabilities,
             now_ms,
+        ),
+    }
+}
+
+/// Host-trusted control for one Super Bot `browser-operator` run (ADR 0010
+/// B3b). This is the narrow host-only path that lets the trusted Super Bot UI
+/// steer/stop a host-owned `superbot:browser` async child through the PI-07
+/// file inbox/verified-termination controls while the global advanced
+/// capability defaults (`steer`, `targetedStop`, ...) stay off.
+///
+/// It accepts only the exact `superbot:browser` owner session and a
+/// host-bound async browser binding with a verified `asyncDir`; the approval
+/// must be a fresh, short-TTL trusted-UI request (`ApprovalSource::UserUi`)
+/// naming the same session/target, `confirm` must be explicit, and the
+/// one-shot ledger is consumed exactly as for `control_session_run_with`.
+/// Inside this helper only, the effective capability view enables
+/// `steer`/`targetedStop` and caps pending steer requests at one; the stored
+/// capability switches, defaults and policy metadata are never modified and
+/// the generic `control_session_run_with` path still requires explicit opt-in
+/// switches. Model/child/file/autoResume sources are rejected, `resume` is not
+/// part of the browser-operator flow, and no inbox file is written when any
+/// check fails.
+pub fn control_browser_session_run(
+    data_dir: &Path,
+    owner_session: &str,
+    request: &NativeControlRequest,
+    confirm: bool,
+    now_ms: u64,
+    grace: Duration,
+    ledger: &mut ApprovalLedger,
+) -> Result<NativeControlReceipt, String> {
+    if owner_session != BROWSER_OPERATOR_OWNER_SESSION {
+        return Err(format!(
+            "browser host control is limited to the {BROWSER_OPERATOR_OWNER_SESSION} owner session; {owner_session:?} is refused"
+        ));
+    }
+    validate_owner_session(owner_session)?;
+    ensure_native_mode_for_control(data_dir)?;
+    if !confirm {
+        return Err(format!(
+            "native control '{}' requires explicit trusted-UI confirmation",
+            request.action.as_str()
+        ));
+    }
+    if request.action == ControlAction::Resume {
+        return Err(
+            "browser host control supports steer/stop/interrupt only; resume is not part of the browser-operator flow"
+                .to_string(),
+        );
+    }
+    let config = load_config(data_dir)?;
+    crate::native_subagents::assert_auto_resume_disabled(&config, false)?;
+    let stored_capabilities = crate::native_capabilities::advanced_capabilities(data_dir)?;
+    let mut binding = load_owned_binding(data_dir, owner_session, &request.run_id)?;
+    if binding.mode != NativeRunMode::Async {
+        return Err(format!(
+            "browser host control requires a host-bound async browser run; run {} is {}",
+            binding.run_id,
+            binding.mode.as_str()
+        ));
+    }
+    let async_dir = binding.async_dir.as_deref().ok_or_else(|| {
+        "browser host control requires a verified asyncDir; this browser run has none".to_string()
+    })?;
+    validate_async_dir(data_dir, &binding.run_id, async_dir)?;
+    if request.approval.session_id != owner_session {
+        return Err("cross-session control rejected: the approval names another session".to_string());
+    }
+    if request.approval.target != request.run_id {
+        return Err(format!(
+            "approval target {:?} does not match the requested run {:?}",
+            request.approval.target, request.run_id
+        ));
+    }
+    if request.approval.expires_at_ms.saturating_sub(request.approval.issued_at_ms)
+        > BROWSER_CONTROL_APPROVAL_MAX_TTL_MS
+    {
+        return Err(format!(
+            "browser host control approval TTL exceeds the short {BROWSER_CONTROL_APPROVAL_MAX_TTL_MS}ms bound"
+        ));
+    }
+    let context = ApprovalContext {
+        session_id: owner_session.to_string(),
+        now_ms,
+        has_trusted_ui: true,
+    };
+    ledger.consume(&request.approval, &context)?;
+    // Local capability view for this host-owned browser run only. The stored
+    // switches/defaults/policy metadata above and below are untouched; the
+    // pending steer bound is tightened to one request at a time.
+    let mut capabilities = stored_capabilities;
+    capabilities.steer = true;
+    capabilities.targeted_stop = true;
+    capabilities.limits.steer_max_pending_per_run = capabilities.limits.steer_max_pending_per_run.min(1);
+    let bindings = list_bindings(data_dir)?;
+    let owned: Vec<&NativeRunBinding> = bindings
+        .iter()
+        .filter(|entry| entry.owner_session == owner_session)
+        .collect();
+    let active_async = owned
+        .iter()
+        .filter(|entry| {
+            entry.mode == NativeRunMode::Async
+                && matches!(
+                    entry.state,
+                    NativeRunState::Pending | NativeRunState::Running | NativeRunState::Unknown
+                )
+        })
+        .count();
+    let spawns = owned.len();
+    let decision = evaluate_control(
+        request,
+        &NativeControlContext {
+            approval: context,
+            binding: &binding,
+            config: &config,
+            capabilities: &capabilities,
+            active_async_for_session: active_async,
+            spawns_for_session: spawns,
+        },
+    )?;
+    match decision {
+        ControlDecision::Stop { run_id, .. } | ControlDecision::Interrupt { run_id, .. } => {
+            execute_stop_control(
+                data_dir,
+                &mut binding,
+                &run_id,
+                request,
+                &capabilities,
+                now_ms,
+                grace,
+            )
+        }
+        ControlDecision::Steer(plan) => {
+            execute_steer_control(data_dir, &mut binding, request, &plan, &capabilities, now_ms)
+        }
+        ControlDecision::Resume(_) => Err(
+            "browser host control supports steer/stop/interrupt only; resume is not part of the browser-operator flow"
+                .to_string(),
         ),
     }
 }
@@ -9986,4 +10140,1056 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    fn browser_draft(data: &Path, run_id: &str) -> NativeRunDraft {
+        let mut entry = draft(data, run_id, NativeRunMode::Async);
+        entry.owner_session = BROWSER_OPERATOR_OWNER_SESSION.to_string();
+        entry
+    }
+
+    fn browser_approved(
+        id: &str,
+        action: ApprovalAction,
+        target: &str,
+        now: u64,
+    ) -> ApprovalRequest {
+        trusted_approval(
+            id,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            action,
+            target,
+            now.saturating_sub(1_000),
+            now + 30_000,
+        )
+    }
+
+    fn control_inbox_files(data: &Path, run_id: &str) -> Vec<PathBuf> {
+        let dir = async_dir_for(data, run_id).join("control");
+        let mut files = Vec::new();
+        let mut stack = vec![dir];
+        while let Some(path) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&path) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    files.push(path);
+                }
+            }
+        }
+        files
+    }
+
+    #[test]
+    fn browser_host_control_steer_works_with_global_defaults_off_and_caps_pending() {
+        let (root, data) = native_data("browser-control-steer");
+        let now = 1_790_000_010_000u64;
+        let defaults = crate::native_capabilities::AdvancedCapabilitiesConfig::default();
+        assert!(!defaults.steer && !defaults.targeted_stop);
+        assert_eq!(
+            crate::native_capabilities::advanced_capabilities(&data).expect("caps"),
+            defaults,
+            "capabilities default off"
+        );
+        assert_eq!(
+            crate::native_capabilities::advanced_capabilities_policy_metadata()["defaultsDisabled"],
+            Value::Bool(true)
+        );
+        // Persist only bounded limits; the global switches stay off.
+        let caps = capability_config(|config| {
+            config.limits.steer_receipt_timeout_ms = 0;
+        });
+        crate::native_capabilities::write_advanced_capabilities(&data, &caps).expect("caps");
+
+        let run_id = test_run_id(110);
+        create_binding(&data, &browser_draft(&data, &run_id)).expect("binding");
+        write_status_value(
+            &data,
+            &run_id,
+            &live_async_status(
+                &run_id,
+                "running",
+                json!([{"agent": "browser-operator", "status": "running"}]),
+            ),
+        );
+        let approval = browser_approved(
+            "superbot-browser-steer-1",
+            ApprovalAction::SteerRun,
+            &run_id,
+            now,
+        );
+        let request = NativeControlRequest {
+            approval: approval.clone(),
+            action: ControlAction::Steer,
+            run_id: run_id.clone(),
+            message: Some("BROWSER_STEER_SECRET focus".into()),
+            mode: Some("follow_up".into()),
+            ..NativeControlRequest::default()
+        };
+        let grace = Duration::from_millis(100);
+        let mut ledger = ApprovalLedger::default();
+        let receipt = control_browser_session_run(
+            &data,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            &request,
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect("browser steer");
+        let request_id = steer_request_id(&run_id, &approval.id);
+        assert_eq!(receipt.action, "steer");
+        assert_eq!(receipt.phase, "applied");
+        assert!(!receipt.started);
+        assert_eq!(receipt.upstream_control.as_deref(), Some("upstream-steer-inbox"));
+        assert_eq!(receipt.delivery_status.as_deref(), Some("pending"));
+        let steer = receipt.steer.as_ref().expect("steer receipt");
+        assert_eq!(steer.request_id, request_id);
+        assert_eq!(steer.mode, "follow_up");
+        assert_eq!(steer.mode_source, "request");
+        assert_eq!(steer.delivery_status, "pending");
+        assert!(!steer.receipt_is_compliance);
+        assert!(receipt.detail.contains("not model compliance"));
+        let receipt_json = serde_json::to_string(&receipt).expect("json");
+        assert!(!receipt_json.contains("BROWSER_STEER_SECRET"));
+        let binding_json =
+            serde_json::to_string(&load_binding(&data, &run_id).expect("binding")).expect("json");
+        assert!(!binding_json.contains("BROWSER_STEER_SECRET"));
+
+        let steer_dir = async_dir_for(&data, &run_id)
+            .join("control")
+            .join("steer-requests");
+        let files: Vec<PathBuf> = std::fs::read_dir(&steer_dir)
+            .expect("steer dir")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let file_name = files[0].file_name().and_then(|name| name.to_str()).expect("name");
+        assert_eq!(file_name, format!("{:013}-{}.json", now, request_id));
+        let written: Value = serde_json::from_str(
+            &std::fs::read_to_string(&files[0]).expect("read"),
+        )
+        .expect("json");
+        assert_eq!(written["type"], "steer");
+        assert_eq!(written["id"], request_id.as_str());
+        assert_eq!(written["ts"], json!(now));
+        assert_eq!(written["mode"], "follow_up");
+        assert_eq!(written["source"], "anvil-host-ui");
+        assert_eq!(written["message"], "BROWSER_STEER_SECRET focus");
+
+        // Global switches/defaults/policy metadata stay off after the browser helper.
+        let after = crate::native_capabilities::advanced_capabilities(&data).expect("caps after");
+        assert!(!after.steer);
+        assert!(!after.targeted_stop);
+        assert!(!after.explicit_resume);
+        assert_eq!(
+            crate::native_capabilities::advanced_capabilities_policy_metadata()["defaultsDisabled"],
+            Value::Bool(true)
+        );
+
+        // One pending request max: even though the configured default allows
+        // more, the browser helper refuses a second pending steer before writing.
+        let mut ledger2 = ApprovalLedger::default();
+        let second = NativeControlRequest {
+            approval: browser_approved(
+                "superbot-browser-steer-2",
+                ApprovalAction::SteerRun,
+                &run_id,
+                now,
+            ),
+            action: ControlAction::Steer,
+            run_id: run_id.clone(),
+            message: Some("second".into()),
+            ..NativeControlRequest::default()
+        };
+        let error = control_browser_session_run(
+            &data,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            &second,
+            true,
+            now,
+            grace,
+            &mut ledger2,
+        )
+        .expect_err("one pending max");
+        assert!(error.contains("steer queue bound"), "{error}");
+        let count_after = std::fs::read_dir(&steer_dir)
+            .expect("steer dir")
+            .filter_map(|entry| entry.ok())
+            .count();
+        assert_eq!(count_after, 1, "rejected steer must not write a request file");
+
+        // Bounded message uses the existing steerMaxMessageBytes limit.
+        let tight = capability_config(|config| {
+            config.limits.steer_receipt_timeout_ms = 0;
+            config.limits.steer_max_message_bytes = 8;
+        });
+        crate::native_capabilities::write_advanced_capabilities(&data, &tight).expect("tight");
+        let tight_run = test_run_id(111);
+        create_binding(&data, &browser_draft(&data, &tight_run)).expect("binding");
+        write_status_value(
+            &data,
+            &tight_run,
+            &live_async_status(&tight_run, "running", json!([{"agent":"browser-operator","status":"running"}])),
+        );
+        let too_large = NativeControlRequest {
+            approval: browser_approved(
+                "superbot-browser-steer-large",
+                ApprovalAction::SteerRun,
+                &tight_run,
+                now,
+            ),
+            action: ControlAction::Steer,
+            run_id: tight_run.clone(),
+            message: Some("more than eight bytes".into()),
+            ..NativeControlRequest::default()
+        };
+        let mut ledger3 = ApprovalLedger::default();
+        let error = control_browser_session_run(
+            &data,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            &too_large,
+            true,
+            now,
+            grace,
+            &mut ledger3,
+        )
+        .expect_err("too large");
+        assert!(error.contains("steerMaxMessageBytes"), "{error}");
+        assert!(control_inbox_files(&data, &tight_run).is_empty());
+
+        // Delivered receipt observed from status.json /steering/recent.
+        let delivered_run = test_run_id(112);
+        create_binding(&data, &browser_draft(&data, &delivered_run)).expect("binding");
+        let delivered_approval = browser_approved(
+            "superbot-browser-steer-delivered",
+            ApprovalAction::SteerRun,
+            &delivered_run,
+            now,
+        );
+        let delivered_id = steer_request_id(&delivered_run, &delivered_approval.id);
+        write_status_value(
+            &data,
+            &delivered_run,
+            &json!({
+                "runId": delivered_run,
+                "sessionId": "fixture-parent-session-1",
+                "state": "running",
+                "mode": "single",
+                "steps": [{"agent": "browser-operator", "status": "running"}],
+                "steering": {"recent": [{
+                    "id": delivered_id,
+                    "targets": [{"index": 0, "state": "delivered"}]
+                }]},
+            }),
+        );
+        let delivered = NativeControlRequest {
+            approval: delivered_approval,
+            action: ControlAction::Steer,
+            run_id: delivered_run.clone(),
+            message: Some("continue".into()),
+            ..NativeControlRequest::default()
+        };
+        let mut ledger4 = ApprovalLedger::default();
+        let receipt = control_browser_session_run(
+            &data,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            &delivered,
+            true,
+            now,
+            grace,
+            &mut ledger4,
+        )
+        .expect("delivered");
+        let steer = receipt.steer.as_ref().expect("steer");
+        assert_eq!(steer.delivery_status, "delivered");
+        assert_eq!(
+            steer.target_states,
+            vec![SteerTargetView {
+                index: 0,
+                state: "delivered".into()
+            }]
+        );
+        assert!(!steer.receipt_is_compliance);
+
+        // Failed delivery status is reported as a bounded receipt, not compliance.
+        let failed_run = test_run_id(113);
+        create_binding(&data, &browser_draft(&data, &failed_run)).expect("binding");
+        let failed_approval = browser_approved(
+            "superbot-browser-steer-failed",
+            ApprovalAction::SteerRun,
+            &failed_run,
+            now,
+        );
+        let failed_id = steer_request_id(&failed_run, &failed_approval.id);
+        write_status_value(
+            &data,
+            &failed_run,
+            &json!({
+                "runId": failed_run,
+                "sessionId": "fixture-parent-session-1",
+                "state": "running",
+                "mode": "single",
+                "steps": [{"agent": "browser-operator", "status": "running"}],
+                "steering": {"recent": [{
+                    "id": failed_id,
+                    "targets": [{"index": 0, "state": "failed"}]
+                }]},
+            }),
+        );
+        let failed = NativeControlRequest {
+            approval: failed_approval,
+            action: ControlAction::Steer,
+            run_id: failed_run.clone(),
+            message: Some("no".into()),
+            ..NativeControlRequest::default()
+        };
+        let mut ledger5 = ApprovalLedger::default();
+        let receipt = control_browser_session_run(
+            &data,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            &failed,
+            true,
+            now,
+            grace,
+            &mut ledger5,
+        )
+        .expect("failed receipt");
+        assert_eq!(
+            receipt.steer.as_ref().expect("steer").delivery_status,
+            "failed"
+        );
+        assert!(!receipt.steer.as_ref().expect("steer").receipt_is_compliance);
+
+        // Timeout path: no steering entry within the bounded wait returns pending.
+        let slow = capability_config(|config| {
+            config.limits.steer_receipt_timeout_ms = 150;
+        });
+        crate::native_capabilities::write_advanced_capabilities(&data, &slow).expect("slow");
+        let timeout_run = test_run_id(114);
+        create_binding(&data, &browser_draft(&data, &timeout_run)).expect("binding");
+        write_status_value(
+            &data,
+            &timeout_run,
+            &live_async_status(&timeout_run, "running", json!([{"agent":"browser-operator","status":"running"}])),
+        );
+        let timeout_request = NativeControlRequest {
+            approval: browser_approved(
+                "superbot-browser-steer-timeout",
+                ApprovalAction::SteerRun,
+                &timeout_run,
+                now,
+            ),
+            action: ControlAction::Steer,
+            run_id: timeout_run.clone(),
+            message: Some("late".into()),
+            ..NativeControlRequest::default()
+        };
+        let mut ledger6 = ApprovalLedger::default();
+        let started = Instant::now();
+        let receipt = control_browser_session_run(
+            &data,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            &timeout_request,
+            true,
+            now,
+            grace,
+            &mut ledger6,
+        )
+        .expect("timeout pending");
+        let elapsed = started.elapsed();
+        assert_eq!(
+            receipt.steer.as_ref().expect("steer").delivery_status,
+            "pending"
+        );
+        assert!(elapsed >= Duration::from_millis(100), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+
+        // Generic control_session_run_with still refuses steer when the global
+        // switch is off (the browser helper never relaxes the generic path).
+        let generic_run = test_run_id(115);
+        let mut generic_draft = draft(&data, &generic_run, NativeRunMode::Async);
+        generic_draft.owner_session = "session-owner-1".to_string();
+        create_binding(&data, &generic_draft).expect("generic binding");
+        write_status_value(
+            &data,
+            &generic_run,
+            &live_async_status(&generic_run, "running", json!([{"agent":"scout","status":"running"}])),
+        );
+        let generic_request = NativeControlRequest {
+            approval: trusted_approval(
+                "ui-generic-steer",
+                "session-owner-1",
+                ApprovalAction::SteerRun,
+                &generic_run,
+                now - 1_000,
+                now + 60_000,
+            ),
+            action: ControlAction::Steer,
+            run_id: generic_run.clone(),
+            message: Some("generic".into()),
+            ..NativeControlRequest::default()
+        };
+        let mut ledger7 = ApprovalLedger::default();
+        let error = control_session_run(
+            &data,
+            "session-owner-1",
+            &generic_request,
+            true,
+            now,
+            grace,
+            &mut ledger7,
+        )
+        .expect_err("generic steer off");
+        assert!(error.contains("steer") && error.contains("disabled"), "{error}");
+        assert!(control_inbox_files(&data, &generic_run).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn browser_host_control_rejects_bad_owner_binding_and_approval_without_inbox_writes() {
+        let (root, data) = native_data("browser-control-reject");
+        let now = 1_790_000_010_000u64;
+        let caps = capability_config(|config| {
+            config.limits.steer_receipt_timeout_ms = 0;
+            config.limits.control_grace_ms = 100;
+        });
+        crate::native_capabilities::write_advanced_capabilities(&data, &caps).expect("caps");
+        let grace = Duration::from_millis(100);
+        let run_id = test_run_id(120);
+        create_binding(&data, &browser_draft(&data, &run_id)).expect("binding");
+        write_status_value(
+            &data,
+            &run_id,
+            &live_async_status(&run_id, "running", json!([{"agent":"browser-operator","status":"running"}])),
+        );
+        let steer_request = |approval: ApprovalRequest| NativeControlRequest {
+            approval,
+            action: ControlAction::Steer,
+            run_id: run_id.clone(),
+            message: Some("bounded".into()),
+            ..NativeControlRequest::default()
+        };
+
+        // Wrong owner session.
+        let mut ledger = ApprovalLedger::default();
+        let request = steer_request(
+            browser_approved("browser-wrong-owner", ApprovalAction::SteerRun, &run_id, now),
+        );
+        let error = control_browser_session_run(
+            &data,
+            "superbot:main",
+            &request,
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect_err("wrong owner");
+        assert!(
+            error.contains("superbot:browser") && error.contains("owner session"),
+            "{error}"
+        );
+        assert!(control_inbox_files(&data, &run_id).is_empty());
+
+        // Explicit confirmation is required.
+        let mut ledger = ApprovalLedger::default();
+        let request = steer_request(
+            browser_approved("browser-no-confirm", ApprovalAction::SteerRun, &run_id, now),
+        );
+        let error = control_browser_session_run(
+            &data,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            &request,
+            false,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect_err("no confirm");
+        assert!(error.contains("explicit trusted-UI confirmation"), "{error}");
+        assert!(control_inbox_files(&data, &run_id).is_empty());
+
+        // Resume is not part of the browser-operator flow.
+        let mut ledger = ApprovalLedger::default();
+        let mut resume = steer_request(
+            browser_approved("browser-resume", ApprovalAction::ResumeRun, &run_id, now),
+        );
+        resume.action = ControlAction::Resume;
+        resume.new_run_id = Some(test_run_id(121));
+        let error = control_browser_session_run(
+            &data,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            &resume,
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect_err("resume");
+        assert!(error.contains("resume is not part"), "{error}");
+        assert!(control_inbox_files(&data, &run_id).is_empty());
+
+        // Model/child/file/autoResume approval sources are rejected.
+        for (index, source) in [
+            ApprovalSource::Model,
+            ApprovalSource::ChildResult,
+            ApprovalSource::FileArtifact,
+            ApprovalSource::AutoResume,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("browser-source-{index}");
+            let mut approval =
+                browser_approved(&id, ApprovalAction::SteerRun, &run_id, now);
+            approval.source = source;
+            let mut ledger = ApprovalLedger::default();
+            let request = steer_request(approval);
+            let error = control_browser_session_run(
+                &data,
+                BROWSER_OPERATOR_OWNER_SESSION,
+                &request,
+                true,
+                now,
+                grace,
+                &mut ledger,
+            )
+            .expect_err("non-ui source");
+            assert!(error.contains("not user authorization"), "{error}");
+            assert!(control_inbox_files(&data, &run_id).is_empty());
+        }
+
+        // Cross-session approval, wrong target, long TTL and expired approvals.
+        let mut ledger = ApprovalLedger::default();
+        let mut cross =
+            browser_approved("browser-cross", ApprovalAction::SteerRun, &run_id, now);
+        cross.session_id = "session-owner-1".to_string();
+        let error = control_browser_session_run(
+            &data,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            &steer_request(cross),
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect_err("cross session");
+        assert!(error.contains("cross-session"), "{error}");
+
+        let mut ledger = ApprovalLedger::default();
+        let wrong_target = trusted_approval(
+            "browser-wrong-target",
+            BROWSER_OPERATOR_OWNER_SESSION,
+            ApprovalAction::SteerRun,
+            &test_run_id(122),
+            now - 1_000,
+            now + 30_000,
+        );
+        let error = control_browser_session_run(
+            &data,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            &steer_request(wrong_target),
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect_err("wrong target");
+        assert!(error.contains("does not match"), "{error}");
+
+        let mut ledger = ApprovalLedger::default();
+        let long_ttl = trusted_approval(
+            "browser-long-ttl",
+            BROWSER_OPERATOR_OWNER_SESSION,
+            ApprovalAction::SteerRun,
+            &run_id,
+            now - 1_000,
+            now + 120_000,
+        );
+        let error = control_browser_session_run(
+            &data,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            &steer_request(long_ttl),
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect_err("long ttl");
+        assert!(error.contains("TTL"), "{error}");
+
+        let mut ledger = ApprovalLedger::default();
+        let expired = trusted_approval(
+            "browser-expired",
+            BROWSER_OPERATOR_OWNER_SESSION,
+            ApprovalAction::SteerRun,
+            &run_id,
+            now - 30_000,
+            now - 1_000,
+        );
+        let error = control_browser_session_run(
+            &data,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            &steer_request(expired),
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect_err("expired");
+        assert!(
+            error.contains("expired") || error.contains("stale"),
+            "{error}"
+        );
+        assert!(control_inbox_files(&data, &run_id).is_empty());
+
+        // Foreign generic binding is rejected even with a browser approval.
+        let foreign_run = test_run_id(123);
+        let mut foreign_draft = draft(&data, &foreign_run, NativeRunMode::Async);
+        foreign_draft.owner_session = "session-owner-1".to_string();
+        create_binding(&data, &foreign_draft).expect("foreign binding");
+        write_status_value(
+            &data,
+            &foreign_run,
+            &live_async_status(&foreign_run, "running", json!([{"agent":"scout","status":"running"}])),
+        );
+        let foreign_request = NativeControlRequest {
+            approval: browser_approved(
+                "browser-foreign",
+                ApprovalAction::SteerRun,
+                &foreign_run,
+                now,
+            ),
+            action: ControlAction::Steer,
+            run_id: foreign_run.clone(),
+            message: Some("x".into()),
+            ..NativeControlRequest::default()
+        };
+        let mut ledger = ApprovalLedger::default();
+        let error = control_browser_session_run(
+            &data,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            &foreign_request,
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect_err("foreign binding");
+        assert!(error.contains("cross-session"), "{error}");
+        assert!(control_inbox_files(&data, &foreign_run).is_empty());
+
+        // Missing run id.
+        let mut ledger = ApprovalLedger::default();
+        let missing_run = test_run_id(124);
+        let missing_request = NativeControlRequest {
+            approval: browser_approved(
+                "browser-missing",
+                ApprovalAction::SteerRun,
+                &missing_run,
+                now,
+            ),
+            action: ControlAction::Steer,
+            run_id: missing_run.clone(),
+            message: Some("x".into()),
+            ..NativeControlRequest::default()
+        };
+        let error = control_browser_session_run(
+            &data,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            &missing_request,
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect_err("missing run");
+        assert!(
+            error.contains("read native binding") || error.contains("not found"),
+            "{error}"
+        );
+        assert!(control_inbox_files(&data, &missing_run).is_empty());
+
+        // Sync browser binding is refused.
+        let sync_run = test_run_id(125);
+        let mut sync_draft = draft(&data, &sync_run, NativeRunMode::Sync);
+        sync_draft.owner_session = BROWSER_OPERATOR_OWNER_SESSION.to_string();
+        create_binding(&data, &sync_draft).expect("sync binding");
+        let sync_request = NativeControlRequest {
+            approval: browser_approved(
+                "browser-sync",
+                ApprovalAction::StopRun,
+                &sync_run,
+                now,
+            ),
+            action: ControlAction::Stop,
+            run_id: sync_run.clone(),
+            ..NativeControlRequest::default()
+        };
+        let mut ledger = ApprovalLedger::default();
+        let error = control_browser_session_run(
+            &data,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            &sync_request,
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect_err("sync binding");
+        assert!(error.contains("async"), "{error}");
+        assert!(control_inbox_files(&data, &sync_run).is_empty());
+
+        // Terminal binding is refused before any inbox write.
+        let terminal_run = test_run_id(127);
+        create_binding(&data, &browser_draft(&data, &terminal_run)).expect("binding");
+        write_status_value(
+            &data,
+            &terminal_run,
+            &live_async_status(&terminal_run, "running", json!([{"agent":"browser-operator","status":"running"}])),
+        );
+        update_binding(&data, &terminal_run, now, |binding| {
+            binding.state = NativeRunState::Completed;
+        })
+        .expect("complete binding");
+        let terminal_request = NativeControlRequest {
+            approval: browser_approved(
+                "browser-terminal",
+                ApprovalAction::SteerRun,
+                &terminal_run,
+                now,
+            ),
+            action: ControlAction::Steer,
+            run_id: terminal_run.clone(),
+            message: Some("x".into()),
+            ..NativeControlRequest::default()
+        };
+        let mut ledger = ApprovalLedger::default();
+        let error = control_browser_session_run(
+            &data,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            &terminal_request,
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect_err("terminal binding");
+        assert!(error.contains("terminal"), "{error}");
+        assert!(control_inbox_files(&data, &terminal_run).is_empty());
+
+        // One-shot approval ledger rejects replay; the existing request file
+        // is not duplicated.
+        let replay_run = test_run_id(128);
+        create_binding(&data, &browser_draft(&data, &replay_run)).expect("binding");
+        write_status_value(
+            &data,
+            &replay_run,
+            &live_async_status(&replay_run, "running", json!([{"agent":"browser-operator","status":"running"}])),
+        );
+        let replay_approval = browser_approved(
+            "browser-replay",
+            ApprovalAction::SteerRun,
+            &replay_run,
+            now,
+        );
+        let replay_request = NativeControlRequest {
+            approval: replay_approval.clone(),
+            action: ControlAction::Steer,
+            run_id: replay_run.clone(),
+            message: Some("once".into()),
+            ..NativeControlRequest::default()
+        };
+        let mut ledger = ApprovalLedger::default();
+        control_browser_session_run(
+            &data,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            &replay_request,
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect("first one-shot steer");
+        assert_eq!(control_inbox_files(&data, &replay_run).len(), 1);
+        let error = control_browser_session_run(
+            &data,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            &replay_request,
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect_err("replay");
+        assert!(error.contains("already consumed"), "{error}");
+        assert_eq!(
+            control_inbox_files(&data, &replay_run).len(),
+            1,
+            "replay must not write another request"
+        );
+
+        // Async browser binding without asyncDir is refused. Written raw as
+        // the binding store itself fail-closes an async binding without it.
+        let no_dir_run = test_run_id(126);
+        let mut no_dir_binding =
+            create_binding(&data, &browser_draft(&data, &no_dir_run)).expect("no-dir binding");
+        no_dir_binding.async_dir = None;
+        let mut raw = serde_json::to_value(&no_dir_binding).expect("binding json");
+        raw["asyncDir"] = Value::Null;
+        let path = binding_path(&data, &no_dir_run).expect("binding path");
+        std::fs::write(&path, serde_json::to_vec(&raw).expect("raw json")).expect("raw binding");
+        let no_dir_request = NativeControlRequest {
+            approval: browser_approved(
+                "browser-no-dir",
+                ApprovalAction::SteerRun,
+                &no_dir_run,
+                now,
+            ),
+            action: ControlAction::Steer,
+            run_id: no_dir_run.clone(),
+            message: Some("x".into()),
+            ..NativeControlRequest::default()
+        };
+        let mut ledger = ApprovalLedger::default();
+        let error = control_browser_session_run(
+            &data,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            &no_dir_request,
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect_err("missing asyncDir");
+        assert!(error.contains("asyncDir"), "{error}");
+        assert!(control_inbox_files(&data, &no_dir_run).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn browser_host_control_stop_interrupt_use_inbox_and_verified_termination_fallback() {
+        let (root, data) = native_data("browser-control-stop");
+        let now = 1_790_000_010_000u64;
+        let grace = Duration::from_millis(1000);
+        // Global switches stay off; limits are bounded.
+        let caps = capability_config(|config| {
+            config.limits.control_grace_ms = 100;
+        });
+        crate::native_capabilities::write_advanced_capabilities(&data, &caps).expect("caps");
+
+        // Targeted child stop writes stop-requests and falls back to the
+        // verified termination when the child is not observed stopped in time.
+        let targeted_run = test_run_id(130);
+        create_binding(&data, &browser_draft(&data, &targeted_run)).expect("binding");
+        write_status_value(
+            &data,
+            &targeted_run,
+            &live_async_status(
+                &targeted_run,
+                "running",
+                json!([{"agent": "browser-operator", "status": "running", "childId": "child-0"}]),
+            ),
+        );
+        let targeted = NativeControlRequest {
+            approval: browser_approved(
+                "browser-targeted-stop",
+                ApprovalAction::StopRun,
+                &targeted_run,
+                now,
+            ),
+            action: ControlAction::Stop,
+            run_id: targeted_run.clone(),
+            target_index: Some(0),
+            ..NativeControlRequest::default()
+        };
+        let mut ledger = ApprovalLedger::default();
+        let receipt = control_browser_session_run(
+            &data,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            &targeted,
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect("targeted fallback stop");
+        assert_eq!(receipt.target_index, Some(0));
+        assert_eq!(receipt.child_id.as_deref(), Some("child-0"));
+        assert_eq!(
+            receipt.upstream_control.as_deref(),
+            Some("verified-termination-fallback")
+        );
+        let binding = load_binding(&data, &targeted_run).expect("binding");
+        assert_eq!(binding.state, NativeRunState::Cancelled);
+        assert!(binding.requires_user_action);
+        let stop_dir = async_dir_for(&data, &targeted_run)
+            .join("control")
+            .join("stop-requests");
+        let stop_file = std::fs::read_dir(&stop_dir)
+            .expect("stop dir")
+            .next()
+            .expect("stop request")
+            .expect("entry")
+            .path();
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(stop_file).expect("read"))
+                .expect("json");
+        assert_eq!(written["type"], "stop");
+        assert_eq!(written["targetIndex"], 0);
+        assert_eq!(written["childId"], "child-0");
+
+        // Whole-run stop acknowledges through the upstream stop inbox.
+        let graceful = capability_config(|config| {
+            config.limits.control_grace_ms = 1000;
+        });
+        crate::native_capabilities::write_advanced_capabilities(&data, &graceful).expect("graceful");
+        let stop_run = test_run_id(131);
+        create_binding(&data, &browser_draft(&data, &stop_run)).expect("binding");
+        write_status_value(
+            &data,
+            &stop_run,
+            &live_async_status(&stop_run, "running", json!([{"agent":"browser-operator","status":"running"}])),
+        );
+        let status_path = async_dir_for(&data, &stop_run).join("status.json");
+        let stopped_status =
+            live_async_status(&stop_run, "stopped", json!([{"agent":"browser-operator","status":"stopped"}]));
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            let tmp = status_path.with_extension("json.tmp");
+            write_private_file(&tmp, &serde_json::to_vec(&stopped_status).expect("json"))
+                .expect("write");
+            std::fs::rename(&tmp, &status_path).expect("rename");
+        });
+        let stop = NativeControlRequest {
+            approval: browser_approved(
+                "browser-stop-graceful",
+                ApprovalAction::StopRun,
+                &stop_run,
+                now,
+            ),
+            action: ControlAction::Stop,
+            run_id: stop_run.clone(),
+            ..NativeControlRequest::default()
+        };
+        let mut ledger = ApprovalLedger::default();
+        let receipt = control_browser_session_run(
+            &data,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            &stop,
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect("graceful stop");
+        writer.join().expect("writer");
+        assert_eq!(receipt.state, "cancelled");
+        let binding = load_binding(&data, &stop_run).expect("binding");
+        assert_eq!(binding.state, NativeRunState::Cancelled);
+        assert!(binding.requires_user_action);
+        let stop_files = control_inbox_files(&data, &stop_run);
+        assert!(
+            stop_files.iter().any(|path| {
+                path.parent()
+                    .and_then(Path::file_name)
+                    .and_then(|name| name.to_str())
+                    == Some("stop-requests")
+            }),
+            "{stop_files:?}"
+        );
+
+        // Interrupt pauses the upstream run through interrupt.json.
+        let interrupt_run = test_run_id(132);
+        create_binding(&data, &browser_draft(&data, &interrupt_run)).expect("binding");
+        write_status_value(
+            &data,
+            &interrupt_run,
+            &live_async_status(&interrupt_run, "running", json!([{"agent":"browser-operator","status":"running"}])),
+        );
+        let status_path = async_dir_for(&data, &interrupt_run).join("status.json");
+        let paused_status =
+            live_async_status(&interrupt_run, "paused", json!([{"agent":"browser-operator","status":"paused"}]));
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            let tmp = status_path.with_extension("json.tmp");
+            write_private_file(&tmp, &serde_json::to_vec(&paused_status).expect("json"))
+                .expect("write");
+            std::fs::rename(&tmp, &status_path).expect("rename");
+        });
+        let interrupt = NativeControlRequest {
+            approval: browser_approved(
+                "browser-interrupt-graceful",
+                ApprovalAction::StopRun,
+                &interrupt_run,
+                now,
+            ),
+            action: ControlAction::Interrupt,
+            run_id: interrupt_run.clone(),
+            ..NativeControlRequest::default()
+        };
+        let mut ledger = ApprovalLedger::default();
+        let receipt = control_browser_session_run(
+            &data,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            &interrupt,
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect("graceful interrupt");
+        writer.join().expect("writer");
+        assert_eq!(
+            receipt.upstream_control.as_deref(),
+            Some("upstream-interrupt-inbox")
+        );
+        assert_eq!(receipt.delivery_status.as_deref(), Some("interrupted"));
+        let binding = load_binding(&data, &interrupt_run).expect("binding");
+        assert_eq!(binding.state, NativeRunState::Interrupted);
+        assert!(binding.requires_user_action);
+        assert!(
+            async_dir_for(&data, &interrupt_run)
+                .join("control")
+                .join("interrupt.json")
+                .is_file()
+        );
+
+        // Missing authoritative status.json is rejected without inbox writes.
+        let no_status_run = test_run_id(133);
+        create_binding(&data, &browser_draft(&data, &no_status_run)).expect("binding");
+        let no_status = NativeControlRequest {
+            approval: browser_approved(
+                "browser-stop-no-status",
+                ApprovalAction::StopRun,
+                &no_status_run,
+                now,
+            ),
+            action: ControlAction::Stop,
+            run_id: no_status_run.clone(),
+            ..NativeControlRequest::default()
+        };
+        let mut ledger = ApprovalLedger::default();
+        let error = control_browser_session_run(
+            &data,
+            BROWSER_OPERATOR_OWNER_SESSION,
+            &no_status,
+            true,
+            now,
+            grace,
+            &mut ledger,
+        )
+        .expect_err("missing status");
+        assert!(error.contains("authoritative status.json"), "{error}");
+        assert!(control_inbox_files(&data, &no_status_run).is_empty());
+
+        // Global switches remain off after browser stop/interrupt controls.
+        let after = crate::native_capabilities::advanced_capabilities(&data).expect("caps after");
+        assert!(!after.steer && !after.targeted_stop);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

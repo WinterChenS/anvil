@@ -58,7 +58,8 @@ pub(super) const OWNER_SESSION: &str = "superbot:main";
 /// Separate owner session for browser-operator runs (ADR 0010 B3): browser
 /// ticks/controls/ledgers never claim or steal the generic `superbot:main`
 /// observer wakes or deliveries.
-pub(super) const BROWSER_OWNER_SESSION: &str = "superbot:browser";
+pub(super) const BROWSER_OWNER_SESSION: &str =
+    anvil_session::native_lifecycle::BROWSER_OPERATOR_OWNER_SESSION;
 /// Default per-dispatch timeout when the request omits `timeoutMs` (10 min).
 pub(super) const DEFAULT_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 /// Hard upper bound shared with the native host deadline (30 min).
