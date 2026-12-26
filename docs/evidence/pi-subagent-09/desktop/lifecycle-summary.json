@@ -1,0 +1,1034 @@
+[
+  {
+    "runId": "1008498d-4f52-41c6-9edc-2d1f71066997",
+    "ownerSession": "pi-1798245835836-0",
+    "label": "desktop-sync",
+    "mode": "sync",
+    "operation": "single",
+    "agents": [
+      "scout"
+    ],
+    "requested": {
+      "model": "fixture/family/model-a",
+      "thinking": "low",
+      "timeoutMs": 30000
+    },
+    "state": "completed",
+    "stateReason": "foreground receipt: isError=Some(false), timedOut=false, cancelled=false, exitCodes=[0]",
+    "requiresUserAction": false,
+    "deliveryChannel": null,
+    "resumedFrom": null,
+    "evidencePresent": true,
+    "evidence": {
+      "requestedModel": {
+        "value": "fixture/family/model-a",
+        "source": "explicit_tool_arg",
+        "raw": "fixture/family/model-a:low"
+      },
+      "requestedThinking": {
+        "value": "low",
+        "source": "explicit_model_suffix",
+        "raw": ":low"
+      },
+      "status": "reported",
+      "children": [
+        {
+          "agent": "scout",
+          "requestedModel": {
+            "value": "fixture/family/model-a",
+            "source": "explicit_tool_arg",
+            "raw": "fixture/family/model-a:low"
+          },
+          "requestedThinking": {
+            "value": "low",
+            "source": "explicit_model_suffix",
+            "raw": ":low"
+          },
+          "effectiveModel": {
+            "provider": "fixture",
+            "model": "family/model-a",
+            "source": "upstream_result",
+            "observedAtMs": 1798245836434
+          },
+          "effectiveThinking": {
+            "value": "low",
+            "source": "upstream_result",
+            "raw": "low"
+          },
+          "resolvedModel": null,
+          "observedAssistant": [
+            {
+              "provider": "fixture",
+              "model": "family/model-a",
+              "thinking": "low",
+              "assistantTurn": 1,
+              "source": "child_session_assistant",
+              "observedAtMs": 1798245836777,
+              "firstObserved": true
+            }
+          ],
+          "requestedVsReported": "match",
+          "thinkingVsRequested": "match"
+        }
+      ]
+    }
+  },
+  {
+    "runId": "2cdd3464-a794-4810-b10f-f659bdb920ed",
+    "ownerSession": "pi-1798245835836-0",
+    "label": "desktop-sync",
+    "mode": "sync",
+    "operation": "single",
+    "agents": [
+      "scout"
+    ],
+    "requested": {
+      "model": "fixture/family/model-a",
+      "thinking": "low",
+      "timeoutMs": 30000
+    },
+    "state": "completed",
+    "stateReason": "foreground receipt: isError=Some(false), timedOut=false, cancelled=false, exitCodes=[0]",
+    "requiresUserAction": false,
+    "deliveryChannel": null,
+    "resumedFrom": null,
+    "evidencePresent": true,
+    "evidence": {
+      "requestedModel": {
+        "value": "fixture/family/model-a",
+        "source": "explicit_tool_arg",
+        "raw": "fixture/family/model-a:low"
+      },
+      "requestedThinking": {
+        "value": "low",
+        "source": "explicit_model_suffix",
+        "raw": ":low"
+      },
+      "status": "reported",
+      "children": [
+        {
+          "agent": "scout",
+          "requestedModel": {
+            "value": "fixture/family/model-a",
+            "source": "explicit_tool_arg",
+            "raw": "fixture/family/model-a:low"
+          },
+          "requestedThinking": {
+            "value": "low",
+            "source": "explicit_model_suffix",
+            "raw": ":low"
+          },
+          "effectiveModel": {
+            "provider": "fixture",
+            "model": "family/model-a",
+            "source": "upstream_result",
+            "observedAtMs": 1798245973364
+          },
+          "effectiveThinking": {
+            "value": "low",
+            "source": "upstream_result",
+            "raw": "low"
+          },
+          "resolvedModel": null,
+          "observedAssistant": [
+            {
+              "provider": "fixture",
+              "model": "family/model-a",
+              "thinking": "low",
+              "assistantTurn": 1,
+              "source": "child_session_assistant",
+              "observedAtMs": 1798245973677,
+              "firstObserved": true
+            }
+          ],
+          "requestedVsReported": "match",
+          "thinkingVsRequested": "match"
+        }
+      ]
+    }
+  },
+  {
+    "runId": "7552f957-0d68-4283-b77b-b4d6d1e395e2",
+    "ownerSession": "pi-1798246044671-1",
+    "label": "desktop-async",
+    "mode": "async",
+    "operation": "single",
+    "agents": [
+      "scout"
+    ],
+    "requested": {
+      "model": "fixture/family/model-a",
+      "thinking": "low",
+      "timeoutMs": 30000
+    },
+    "state": "completed",
+    "stateReason": "observed terminal state from status-snapshot",
+    "requiresUserAction": false,
+    "deliveryChannel": "host_wake",
+    "resumedFrom": null,
+    "evidencePresent": true,
+    "evidence": {
+      "requestedModel": {
+        "value": "fixture/family/model-a",
+        "source": "explicit_tool_arg",
+        "raw": "fixture/family/model-a:low"
+      },
+      "requestedThinking": {
+        "value": "low",
+        "source": "explicit_model_suffix",
+        "raw": ":low"
+      },
+      "status": "reported",
+      "children": [
+        {
+          "agent": "scout",
+          "requestedModel": {
+            "value": "fixture/family/model-a",
+            "source": "explicit_tool_arg",
+            "raw": "fixture/family/model-a:low"
+          },
+          "requestedThinking": {
+            "value": "low",
+            "source": "explicit_model_suffix",
+            "raw": ":low"
+          },
+          "effectiveModel": {
+            "provider": "fixture",
+            "model": "family/model-a",
+            "source": "upstream_status",
+            "observedAtMs": 1798246045111
+          },
+          "effectiveThinking": {
+            "value": "low",
+            "source": "upstream_result",
+            "raw": "low"
+          },
+          "resolvedModel": {
+            "provider": "fixture",
+            "model": "family/model-a",
+            "source": "upstream_resolved_model",
+            "observedAtMs": 1798246046575
+          },
+          "observedAssistant": [
+            {
+              "provider": "fixture",
+              "model": "family/model-a",
+              "thinking": "low",
+              "assistantTurn": 1,
+              "source": "child_assistant_message",
+              "observedAtMs": 1798246046575,
+              "firstObserved": true
+            }
+          ],
+          "requestedVsReported": "match",
+          "thinkingVsRequested": "match"
+        }
+      ]
+    }
+  },
+  {
+    "runId": "dd545f17-7528-4e79-94e6-f398d9e434aa",
+    "ownerSession": "pi-1798246213302-2",
+    "label": "desktop-long",
+    "mode": "async",
+    "operation": "single",
+    "agents": [
+      "scout"
+    ],
+    "requested": {
+      "model": "fixture/family/model-a",
+      "thinking": "low",
+      "timeoutMs": 60000
+    },
+    "state": "completed",
+    "stateReason": "observed terminal state from status-snapshot",
+    "requiresUserAction": false,
+    "deliveryChannel": "host_wake",
+    "resumedFrom": null,
+    "evidencePresent": true,
+    "evidence": {
+      "requestedModel": {
+        "value": "fixture/family/model-a",
+        "source": "explicit_tool_arg",
+        "raw": "fixture/family/model-a:low"
+      },
+      "requestedThinking": {
+        "value": "low",
+        "source": "explicit_model_suffix",
+        "raw": ":low"
+      },
+      "status": "reported",
+      "children": [
+        {
+          "agent": "scout",
+          "requestedModel": {
+            "value": "fixture/family/model-a",
+            "source": "explicit_tool_arg",
+            "raw": "fixture/family/model-a:low"
+          },
+          "requestedThinking": {
+            "value": "low",
+            "source": "explicit_model_suffix",
+            "raw": ":low"
+          },
+          "effectiveModel": {
+            "provider": "fixture",
+            "model": "family/model-a",
+            "source": "upstream_status",
+            "observedAtMs": 1798246213720
+          },
+          "effectiveThinking": {
+            "value": "low",
+            "source": "upstream_result",
+            "raw": "low"
+          },
+          "resolvedModel": {
+            "provider": "fixture",
+            "model": "family/model-a",
+            "source": "upstream_resolved_model",
+            "observedAtMs": 1798246215099
+          },
+          "observedAssistant": [
+            {
+              "provider": "fixture",
+              "model": "family/model-a",
+              "thinking": "low",
+              "assistantTurn": 1,
+              "source": "child_assistant_message",
+              "observedAtMs": 1798246215099,
+              "firstObserved": true
+            },
+            {
+              "provider": "fixture",
+              "model": "family/model-a",
+              "thinking": "low",
+              "assistantTurn": 2,
+              "source": "child_assistant_message",
+              "observedAtMs": 1798246226837,
+              "firstObserved": false
+            }
+          ],
+          "requestedVsReported": "match",
+          "thinkingVsRequested": "match"
+        }
+      ]
+    }
+  },
+  {
+    "runId": "d55ce353-8e63-49ce-9abd-81be846c8058",
+    "ownerSession": "pi-1798246275882-3",
+    "label": "desktop-long",
+    "mode": "async",
+    "operation": "single",
+    "agents": [
+      "scout"
+    ],
+    "requested": {
+      "model": "fixture/family/model-a",
+      "thinking": "low",
+      "timeoutMs": 60000
+    },
+    "state": "completed",
+    "stateReason": "observed terminal state from status-snapshot",
+    "requiresUserAction": false,
+    "deliveryChannel": "host_wake",
+    "resumedFrom": null,
+    "evidencePresent": true,
+    "evidence": {
+      "requestedModel": {
+        "value": "fixture/family/model-a",
+        "source": "explicit_tool_arg",
+        "raw": "fixture/family/model-a:low"
+      },
+      "requestedThinking": {
+        "value": "low",
+        "source": "explicit_model_suffix",
+        "raw": ":low"
+      },
+      "status": "reported",
+      "children": [
+        {
+          "agent": "scout",
+          "requestedModel": {
+            "value": "fixture/family/model-a",
+            "source": "explicit_tool_arg",
+            "raw": "fixture/family/model-a:low"
+          },
+          "requestedThinking": {
+            "value": "low",
+            "source": "explicit_model_suffix",
+            "raw": ":low"
+          },
+          "effectiveModel": {
+            "provider": "fixture",
+            "model": "family/model-a",
+            "source": "upstream_status",
+            "observedAtMs": 1798246276298
+          },
+          "effectiveThinking": {
+            "value": "low",
+            "source": "upstream_result",
+            "raw": "low"
+          },
+          "resolvedModel": {
+            "provider": "fixture",
+            "model": "family/model-a",
+            "source": "upstream_resolved_model",
+            "observedAtMs": 1798246277510
+          },
+          "observedAssistant": [
+            {
+              "provider": "fixture",
+              "model": "family/model-a",
+              "thinking": "low",
+              "assistantTurn": 1,
+              "source": "child_assistant_message",
+              "observedAtMs": 1798246277510,
+              "firstObserved": true
+            },
+            {
+              "provider": "fixture",
+              "model": "family/model-a",
+              "thinking": "low",
+              "assistantTurn": 2,
+              "source": "child_assistant_message",
+              "observedAtMs": 1798246322237,
+              "firstObserved": false
+            }
+          ],
+          "requestedVsReported": "match",
+          "thinkingVsRequested": "match"
+        }
+      ]
+    }
+  },
+  {
+    "runId": "80f55178-4ae3-470c-afcd-9ec26d3fe19b",
+    "ownerSession": "pi-1798246343587-4",
+    "label": "desktop-long",
+    "mode": "async",
+    "operation": "single",
+    "agents": [
+      "scout"
+    ],
+    "requested": {
+      "model": "fixture/family/model-a",
+      "thinking": "low",
+      "timeoutMs": 60000
+    },
+    "state": "cancelled",
+    "stateReason": "stopped by trusted UI user action; no retry",
+    "requiresUserAction": true,
+    "deliveryChannel": null,
+    "resumedFrom": null,
+    "evidencePresent": true,
+    "evidence": {
+      "requestedModel": {
+        "value": "fixture/family/model-a",
+        "source": "explicit_tool_arg",
+        "raw": "fixture/family/model-a:low"
+      },
+      "requestedThinking": {
+        "value": "low",
+        "source": "explicit_model_suffix",
+        "raw": ":low"
+      },
+      "status": "reported",
+      "children": [
+        {
+          "agent": "scout",
+          "requestedModel": {
+            "value": "fixture/family/model-a",
+            "source": "explicit_tool_arg",
+            "raw": "fixture/family/model-a:low"
+          },
+          "requestedThinking": {
+            "value": "low",
+            "source": "explicit_model_suffix",
+            "raw": ":low"
+          },
+          "effectiveModel": {
+            "provider": "fixture",
+            "model": "family/model-a",
+            "source": "upstream_status",
+            "observedAtMs": 1798246344004
+          },
+          "effectiveThinking": {
+            "value": "low",
+            "source": "upstream_status",
+            "raw": "low"
+          },
+          "resolvedModel": {
+            "provider": "fixture",
+            "model": "family/model-a",
+            "source": "upstream_resolved_model",
+            "observedAtMs": 1798246344635
+          },
+          "observedAssistant": [
+            {
+              "provider": "fixture",
+              "model": "family/model-a",
+              "thinking": "low",
+              "assistantTurn": 1,
+              "source": "child_assistant_message",
+              "observedAtMs": 1798246344635,
+              "firstObserved": true
+            }
+          ],
+          "requestedVsReported": "match",
+          "thinkingVsRequested": "match"
+        }
+      ]
+    }
+  },
+  {
+    "runId": "993bc1b7-836f-4031-aa06-28c3dbf2d900",
+    "ownerSession": "pi-1798246413111-5",
+    "label": "desktop-steer",
+    "mode": "async",
+    "operation": "single",
+    "agents": [
+      "scout"
+    ],
+    "requested": {
+      "model": "fixture/family/model-a",
+      "thinking": "low",
+      "timeoutMs": 60000
+    },
+    "state": "completed",
+    "stateReason": "observed terminal state from status-snapshot",
+    "requiresUserAction": false,
+    "deliveryChannel": "host_wake",
+    "resumedFrom": null,
+    "evidencePresent": true,
+    "evidence": {
+      "requestedModel": {
+        "value": "fixture/family/model-a",
+        "source": "explicit_tool_arg",
+        "raw": "fixture/family/model-a:low"
+      },
+      "requestedThinking": {
+        "value": "low",
+        "source": "explicit_model_suffix",
+        "raw": ":low"
+      },
+      "status": "reported",
+      "children": [
+        {
+          "agent": "scout",
+          "requestedModel": {
+            "value": "fixture/family/model-a",
+            "source": "explicit_tool_arg",
+            "raw": "fixture/family/model-a:low"
+          },
+          "requestedThinking": {
+            "value": "low",
+            "source": "explicit_model_suffix",
+            "raw": ":low"
+          },
+          "effectiveModel": {
+            "provider": "fixture",
+            "model": "family/model-a",
+            "source": "upstream_status",
+            "observedAtMs": 1798246413843
+          },
+          "effectiveThinking": {
+            "value": "low",
+            "source": "upstream_result",
+            "raw": "low"
+          },
+          "resolvedModel": {
+            "provider": "fixture",
+            "model": "family/model-a",
+            "source": "upstream_resolved_model",
+            "observedAtMs": 1798246415017
+          },
+          "observedAssistant": [
+            {
+              "provider": "fixture",
+              "model": "family/model-a",
+              "thinking": "low",
+              "assistantTurn": 1,
+              "source": "child_assistant_message",
+              "observedAtMs": 1798246415017,
+              "firstObserved": true
+            },
+            {
+              "provider": "fixture",
+              "model": "family/model-a",
+              "thinking": "low",
+              "assistantTurn": 2,
+              "source": "child_assistant_message",
+              "observedAtMs": 1798246426748,
+              "firstObserved": false
+            }
+          ],
+          "requestedVsReported": "match",
+          "thinkingVsRequested": "match"
+        }
+      ]
+    }
+  },
+  {
+    "runId": "fbc0aa36-0755-4428-b1e7-d7d5b6557ce4",
+    "ownerSession": "pi-1798246492325-6",
+    "label": "desktop-steer",
+    "mode": "async",
+    "operation": "single",
+    "agents": [
+      "scout"
+    ],
+    "requested": {
+      "model": "fixture/family/model-a",
+      "thinking": "low",
+      "timeoutMs": 60000
+    },
+    "state": "completed",
+    "stateReason": "observed terminal state from status-snapshot",
+    "requiresUserAction": false,
+    "deliveryChannel": "host_wake",
+    "resumedFrom": null,
+    "evidencePresent": true,
+    "evidence": {
+      "requestedModel": {
+        "value": "fixture/family/model-a",
+        "source": "explicit_tool_arg",
+        "raw": "fixture/family/model-a:low"
+      },
+      "requestedThinking": {
+        "value": "low",
+        "source": "explicit_model_suffix",
+        "raw": ":low"
+      },
+      "status": "reported",
+      "children": [
+        {
+          "agent": "scout",
+          "requestedModel": {
+            "value": "fixture/family/model-a",
+            "source": "explicit_tool_arg",
+            "raw": "fixture/family/model-a:low"
+          },
+          "requestedThinking": {
+            "value": "low",
+            "source": "explicit_model_suffix",
+            "raw": ":low"
+          },
+          "effectiveModel": {
+            "provider": "fixture",
+            "model": "family/model-a",
+            "source": "upstream_status",
+            "observedAtMs": 1798246493103
+          },
+          "effectiveThinking": {
+            "value": "low",
+            "source": "upstream_result",
+            "raw": "low"
+          },
+          "resolvedModel": {
+            "provider": "fixture",
+            "model": "family/model-a",
+            "source": "upstream_resolved_model",
+            "observedAtMs": 1798246494321
+          },
+          "observedAssistant": [
+            {
+              "provider": "fixture",
+              "model": "family/model-a",
+              "thinking": "low",
+              "assistantTurn": 1,
+              "source": "child_assistant_message",
+              "observedAtMs": 1798246494321,
+              "firstObserved": true
+            },
+            {
+              "provider": "fixture",
+              "model": "family/model-a",
+              "thinking": "low",
+              "assistantTurn": 2,
+              "source": "child_assistant_message",
+              "observedAtMs": 1798246508191,
+              "firstObserved": false
+            },
+            {
+              "provider": "fixture",
+              "model": "family/model-a",
+              "thinking": "low",
+              "assistantTurn": 3,
+              "source": "child_assistant_message",
+              "observedAtMs": 1798246522168,
+              "firstObserved": false
+            }
+          ],
+          "requestedVsReported": "match",
+          "thinkingVsRequested": "match"
+        }
+      ]
+    }
+  },
+  {
+    "runId": "8bcfd53f-74f2-4624-8e9c-cfa2fe792bab",
+    "ownerSession": "pi-1798246543073-7",
+    "label": "desktop-long",
+    "mode": "async",
+    "operation": "single",
+    "agents": [
+      "scout"
+    ],
+    "requested": {
+      "model": "fixture/family/model-a",
+      "thinking": "low",
+      "timeoutMs": 60000
+    },
+    "state": "cancelled",
+    "stateReason": "stopped by trusted UI user action (upstream stop inbox); no retry",
+    "requiresUserAction": true,
+    "deliveryChannel": null,
+    "resumedFrom": null,
+    "evidencePresent": true,
+    "evidence": {
+      "requestedModel": {
+        "value": "fixture/family/model-a",
+        "source": "explicit_tool_arg",
+        "raw": "fixture/family/model-a:low"
+      },
+      "requestedThinking": {
+        "value": "low",
+        "source": "explicit_model_suffix",
+        "raw": ":low"
+      },
+      "status": "reported",
+      "children": [
+        {
+          "agent": "scout",
+          "requestedModel": {
+            "value": "fixture/family/model-a",
+            "source": "explicit_tool_arg",
+            "raw": "fixture/family/model-a:low"
+          },
+          "requestedThinking": {
+            "value": "low",
+            "source": "explicit_model_suffix",
+            "raw": ":low"
+          },
+          "effectiveModel": {
+            "provider": "fixture",
+            "model": "family/model-a",
+            "source": "upstream_status",
+            "observedAtMs": 1798246543496
+          },
+          "effectiveThinking": {
+            "value": "low",
+            "source": "upstream_result",
+            "raw": "low"
+          },
+          "resolvedModel": {
+            "provider": "fixture",
+            "model": "family/model-a",
+            "source": "upstream_resolved_model",
+            "observedAtMs": 1798246544781
+          },
+          "observedAssistant": [
+            {
+              "provider": "fixture",
+              "model": "family/model-a",
+              "thinking": "low",
+              "assistantTurn": 1,
+              "source": "child_assistant_message",
+              "observedAtMs": 1798246544781,
+              "firstObserved": true
+            },
+            {
+              "provider": "fixture",
+              "model": "family/model-a",
+              "thinking": "low",
+              "assistantTurn": 2,
+              "source": "child_assistant_message",
+              "observedAtMs": 1798246545947,
+              "firstObserved": false
+            }
+          ],
+          "requestedVsReported": "match",
+          "thinkingVsRequested": "match"
+        }
+      ]
+    }
+  },
+  {
+    "runId": "6cb2797d-0924-49f8-8539-9fe5276fdb1f",
+    "ownerSession": "pi-1798246569671-8",
+    "label": "desktop-long",
+    "mode": "async",
+    "operation": "single",
+    "agents": [
+      "scout"
+    ],
+    "requested": {
+      "model": "fixture/family/model-a",
+      "thinking": "low",
+      "timeoutMs": 60000
+    },
+    "state": "interrupted",
+    "stateReason": "interrupted (paused) by trusted UI user action via upstream interrupt inbox; requires an explicit new child to resume",
+    "requiresUserAction": true,
+    "deliveryChannel": null,
+    "resumedFrom": null,
+    "evidencePresent": true,
+    "evidence": {
+      "requestedModel": {
+        "value": "fixture/family/model-a",
+        "source": "explicit_tool_arg",
+        "raw": "fixture/family/model-a:low"
+      },
+      "requestedThinking": {
+        "value": "low",
+        "source": "explicit_model_suffix",
+        "raw": ":low"
+      },
+      "status": "conflict",
+      "children": [
+        {
+          "agent": "scout",
+          "requestedModel": {
+            "value": "fixture/family/model-a",
+            "source": "explicit_tool_arg",
+            "raw": "fixture/family/model-a:low"
+          },
+          "requestedThinking": {
+            "value": "low",
+            "source": "explicit_model_suffix",
+            "raw": ":low"
+          },
+          "effectiveModel": {
+            "provider": "fixture",
+            "model": "family/model-a",
+            "source": "upstream_status",
+            "observedAtMs": 1798246570086
+          },
+          "effectiveThinking": {
+            "value": "low",
+            "source": "upstream_result",
+            "raw": "low"
+          },
+          "resolvedModel": {
+            "provider": "fixture",
+            "model": "family/model-a",
+            "source": "upstream_resolved_model",
+            "observedAtMs": 1798246571588
+          },
+          "observedAssistant": [
+            {
+              "provider": "fixture",
+              "model": "family/model-a",
+              "thinking": "low",
+              "assistantTurn": 1,
+              "source": "child_assistant_message",
+              "observedAtMs": 1798246570537,
+              "firstObserved": true
+            },
+            {
+              "provider": "fixture",
+              "model": "family/model-a",
+              "thinking": "low",
+              "assistantTurn": 2,
+              "source": "child_assistant_message",
+              "observedAtMs": 1798246572619,
+              "firstObserved": false
+            }
+          ],
+          "requestedVsReported": "match",
+          "thinkingVsRequested": "match"
+        }
+      ]
+    }
+  },
+  {
+    "runId": "1e11ff7e-eaf2-4aba-9a56-b903f84b8f1e",
+    "ownerSession": "pi-1798246569671-8",
+    "label": "desktop-long",
+    "mode": "async",
+    "operation": "single",
+    "agents": [
+      "scout"
+    ],
+    "requested": {
+      "model": "fixture/family/model-a",
+      "thinking": "low",
+      "timeoutMs": null
+    },
+    "state": "completed",
+    "stateReason": "observed terminal state from status-snapshot",
+    "requiresUserAction": false,
+    "deliveryChannel": "host_wake",
+    "resumedFrom": "6cb2797d-0924-49f8-8539-9fe5276fdb1f",
+    "evidencePresent": false,
+    "evidence": null
+  },
+  {
+    "runId": "8e0edb64-2e48-4bdc-b91b-12b0bffe8f05",
+    "ownerSession": "pi-1798246872659-9",
+    "label": "desktop-long",
+    "mode": "async",
+    "operation": "single",
+    "agents": [
+      "scout"
+    ],
+    "requested": {
+      "model": "fixture/family/model-a",
+      "thinking": "low",
+      "timeoutMs": 60000
+    },
+    "state": "cancelled",
+    "stateReason": "stopped by trusted UI user action (upstream stop inbox); no retry",
+    "requiresUserAction": true,
+    "deliveryChannel": null,
+    "resumedFrom": null,
+    "evidencePresent": true,
+    "evidence": {
+      "requestedModel": {
+        "value": "fixture/family/model-a",
+        "source": "explicit_tool_arg",
+        "raw": "fixture/family/model-a:low"
+      },
+      "requestedThinking": {
+        "value": "low",
+        "source": "explicit_model_suffix",
+        "raw": ":low"
+      },
+      "status": "reported",
+      "children": [
+        {
+          "agent": "scout",
+          "requestedModel": {
+            "value": "fixture/family/model-a",
+            "source": "explicit_tool_arg",
+            "raw": "fixture/family/model-a:low"
+          },
+          "requestedThinking": {
+            "value": "low",
+            "source": "explicit_model_suffix",
+            "raw": ":low"
+          },
+          "effectiveModel": {
+            "provider": "fixture",
+            "model": "family/model-a",
+            "source": "upstream_status",
+            "observedAtMs": 1798246873083
+          },
+          "effectiveThinking": {
+            "value": "low",
+            "source": "upstream_result",
+            "raw": "low"
+          },
+          "resolvedModel": {
+            "provider": "fixture",
+            "model": "family/model-a",
+            "source": "upstream_resolved_model",
+            "observedAtMs": 1798246874526
+          },
+          "observedAssistant": [
+            {
+              "provider": "fixture",
+              "model": "family/model-a",
+              "thinking": "low",
+              "assistantTurn": 1,
+              "source": "child_assistant_message",
+              "observedAtMs": 1798246874526,
+              "firstObserved": true
+            },
+            {
+              "provider": "fixture",
+              "model": "family/model-a",
+              "thinking": "low",
+              "assistantTurn": 2,
+              "source": "child_assistant_message",
+              "observedAtMs": 1798246876767,
+              "firstObserved": false
+            }
+          ],
+          "requestedVsReported": "match",
+          "thinkingVsRequested": "match"
+        }
+      ]
+    }
+  },
+  {
+    "runId": "870c9aef-5173-4286-b3dd-1722f130953b",
+    "ownerSession": "pi-1798247076824-0",
+    "label": "desktop-async",
+    "mode": "async",
+    "operation": "single",
+    "agents": [
+      "scout"
+    ],
+    "requested": {
+      "model": "fixture/family/model-a",
+      "thinking": "low",
+      "timeoutMs": 30000
+    },
+    "state": "completed",
+    "stateReason": "observed terminal state from status-snapshot",
+    "requiresUserAction": false,
+    "deliveryChannel": "host_wake",
+    "resumedFrom": null,
+    "evidencePresent": true,
+    "evidence": {
+      "requestedModel": {
+        "value": "fixture/family/model-a",
+        "source": "explicit_tool_arg",
+        "raw": "fixture/family/model-a:low"
+      },
+      "requestedThinking": {
+        "value": "low",
+        "source": "explicit_model_suffix",
+        "raw": ":low"
+      },
+      "status": "reported",
+      "children": [
+        {
+          "agent": "scout",
+          "requestedModel": {
+            "value": "fixture/family/model-a",
+            "source": "explicit_tool_arg",
+            "raw": "fixture/family/model-a:low"
+          },
+          "requestedThinking": {
+            "value": "low",
+            "source": "explicit_model_suffix",
+            "raw": ":low"
+          },
+          "effectiveModel": {
+            "provider": "fixture",
+            "model": "family/model-a",
+            "source": "upstream_status",
+            "observedAtMs": 1798247077249
+          },
+          "effectiveThinking": {
+            "value": "low",
+            "source": "upstream_result",
+            "raw": "low"
+          },
+          "resolvedModel": {
+            "provider": "fixture",
+            "model": "family/model-a",
+            "source": "upstream_resolved_model",
+            "observedAtMs": 1798247078521
+          },
+          "observedAssistant": [
+            {
+              "provider": "fixture",
+              "model": "family/model-a",
+              "thinking": "low",
+              "assistantTurn": 1,
+              "source": "child_assistant_message",
+              "observedAtMs": 1798247078521,
+              "firstObserved": true
+            }
+          ],
+          "requestedVsReported": "match",
+          "thinkingVsRequested": "match"
+        }
+      ]
+    }
+  }
+]

@@ -1,0 +1,22 @@
+2026/12/26 00:39:06 theme-options: mode=system resolved=light
+2026/12/26 00:39:06 i18n-options: language=zh-CN
+2026/12/26 00:39:06 starting: dist=<worktree>/frontend/dist data=<temp-base>/legacy/data webview=<temp-base>/legacy/webview
+2026/12/26 00:39:06 window-options: requested=1180x820 min=360x560
+2026/12/26 00:39:06 window-options: initialURL=/chat
+2026/12/26 00:39:06 catalog: database <temp-base>/legacy/data/catalog.sqlite
+2026/12/26 00:39:06 session: ledger <temp-base>/legacy/data/sessions.sqlite
+2026/12/26 00:39:06 starting: anvil 0.1.0 on macos aarch64
+2026/12/26 00:39:06 error: meetings: no voice-activity runtime (libonnxruntime.dylib) in <temp-base>/AnvilDeskAccept.app/Contents/Resources or <temp-base>/AnvilDeskAccept.app/Contents/MacOS; the live transcript will report itself unavailable
+2026/12/26 00:39:06 meetings: no bundled model found (checked <temp-base>/AnvilDeskAccept.app/Contents/Resources/models/ggml-large-v3-turbo-q5_0.bin and <temp-base>/AnvilDeskAccept.app/Contents/MacOS/models/ggml-large-v3-turbo-q5_0.bin)
+2026/12/26 00:39:06 window created; running
+2026/12/26 00:39:06 pi: bundled 1.11.0 (node 24.16.0) at <bundle-final>
+2026/12/26 00:39:06 pi: agent_dir=<temp-base>/legacy/data skill_root=<temp-base>/legacy/data/skill
+2026/12/26 00:39:06 pi: registered skill root <temp-base>/legacy/data/skill
+2026/12/26 00:39:06 shell: installed the runtime shell extension (2 file(s) in <temp-base>/legacy/data/extensions/anvil-shell)
+2026/12/26 00:39:06 browser bridge listening on 127.0.0.1:64235
+2026/12/26 00:39:06 layout-probe: viewport=1180x820 scrollWidth=1180 clientWidth=1180 overflow=false
+2026/12/26 00:39:06 i18n-title: title=对话 · Anvil
+2026/12/26 00:39:06 theme-options: mode=system systemDark=false resolved=light
+2026/12/26 00:39:06 i18n: language=zh-CN htmlLang=zh-CN
+2026/12/26 00:39:06 theme: mode=system resolved=light bg=oklch(99% .002 240)
+2026/12/26 00:39:08 browser: page (no webview)
