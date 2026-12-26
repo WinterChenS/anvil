@@ -87,6 +87,13 @@ export interface TurnFailure {
 
 export type ChatStatus = 'unavailable' | 'loading' | 'ready' | 'error'
 
+/** A runtime reading tied to the session and bound model it measured. */
+interface StoredContext {
+  usage: ContextUsage
+  sessionId: string
+  modelId: string
+}
+
 export interface ModelChoice {
   runtimeId: string
   modelId: string
@@ -95,6 +102,13 @@ export interface ModelChoice {
   isDefault: boolean
   /** Reasoning levels this model accepts; empty means "nothing declared". */
   thinkingLevels: string[]
+  /**
+   * The window the catalog declares for this model, in tokens.
+   *
+   * `null` is "nobody said" (a catalog from before the field existed reads the
+   * same way); the gauge must not borrow a saved agent's preset label for it.
+   */
+  contextWindow: number | null
 }
 
 /** A saved runtime+model binding. Picking one is picking a model plus two
@@ -247,7 +261,9 @@ export interface ChatSessionView {
   /** Compact the runtime's context and fold the ledger into one summary row. */
   compact: (sessionId: string, keepLast: number, instructions?: string) => Promise<CompactReport | null>
   /** Re-read pi's context estimate after an external change (e.g. compaction). */
-  refreshContext: (sessionId: string) => Promise<void>
+  refreshContext: (sessionId: string, modelId?: string) => Promise<void>
+  /** Record the model an existing session was just retargeted to. */
+  applySessionModel: (sessionId: string, modelId: string) => void
 }
 
 /**
@@ -291,6 +307,13 @@ function toChoices(models: CatalogModel[], keep: string[]): ModelChoice[] {
       // `?? []` keeps a catalog from before the sync readable: the composer
       // then offers the whole ladder, exactly as it did before this field.
       thinkingLevels: model.thinkingLevels ?? [],
+      // Same rule for the window: only a real positive value is a window.
+      contextWindow:
+        typeof model.contextWindow === 'number' &&
+        Number.isFinite(model.contextWindow) &&
+        model.contextWindow > 0
+          ? model.contextWindow
+          : null,
     }))
 }
 
@@ -1333,6 +1356,9 @@ export function useChatSession({
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   const [projects, setProjects] = useState<ProjectSummary[]>([])
   const [current, setCurrent] = useState<SessionDetail | null>(null)
+  /** Latest committed detail, for async context reads that must check identity. */
+  const currentRef = useRef<SessionDetail | null>(null)
+  currentRef.current = current
   const [turnEvents, setTurnEvents] = useState<SessionEvent[]>([])
   /**
    * Each conversation's streaming timeline stays here even while another is
@@ -1356,7 +1382,9 @@ export function useChatSession({
    * while a turn runs. Kept apart from the derived value below so the two
    * sources stay distinguishable.
    */
-  const [storedContext, setStoredContext] = useState<ContextUsage | null>(null)
+  const [storedContext, setStoredContext] = useState<StoredContext | null>(null)
+  /** Sequence of context reads; a late answer from an older one is ignored. */
+  const contextRequest = useRef(0)
   /**
    * The conversation whose turn is being generated right now.
    *
@@ -1419,6 +1447,7 @@ export function useChatSession({
    * what keeps a turn from following the reader into another conversation.
    */
   const openSessionId = current?.session.id ?? null
+  const openSessionModel = current?.session.model ?? ''
   /** A turn is running *here*, not merely somewhere in this page. */
   const running = runningSession !== null && runningSession === openSessionId
   /**
@@ -1432,15 +1461,23 @@ export function useChatSession({
    * from data the poll already has, without a second process.
    */
   const context = useMemo<ContextUsage | null>(() => {
+    // A reading belongs to one conversation under one bound model. After a
+    // switch or a session change it is stale even before the new read lands.
+    const stored =
+      storedContext &&
+      storedContext.sessionId === openSessionId &&
+      storedContext.modelId === openSessionModel
+        ? storedContext.usage
+        : null
     const live = running ? contextTokens(turnEvents) : null
-    if (live === null) return storedContext
-    const window = storedContext?.contextWindow ?? 0
+    if (live === null) return stored
+    const window = stored?.contextWindow ?? 0
     return {
       tokens: live,
       contextWindow: window,
       percent: window > 0 ? (live * 100) / window : null,
     }
-  }, [running, storedContext, turnEvents])
+  }, [running, storedContext, turnEvents, openSessionId, openSessionModel])
   /**
    * Last ledger seq already rendered for the conversation on screen.
    *
@@ -1793,14 +1830,68 @@ export function useChatSession({
   }, [])
 
   // The number is a property of the session, not of the draft: it changes when
-  // a turn lands or another conversation is opened, never while typing.
-  const refreshContext = useCallback(async (sessionId: string) => {
+  // a turn lands, another conversation is opened or the model is switched,
+  // never while typing or on a stream tick.
+  const refreshContext = useCallback(async (sessionId: string, modelId?: string) => {
+    if (!mounted.current || visibleSession.current !== sessionId) return
+    const token = ++contextRequest.current
+    const active = currentRef.current
+    const expected =
+      modelId || (active?.session.id === sessionId ? active.session.model : '')
+    if (expected !== '') {
+      // A reading measured under another model must not stay up while the new
+      // model's reading is in flight: that would divide old usage by a new
+      // denominator (or the reverse).
+      setStoredContext((previous) =>
+        previous && previous.sessionId === sessionId && previous.modelId !== expected
+          ? null
+          : previous,
+      )
+    }
     try {
       const usage = await sessionContext(sessionId)
-      if (mounted.current) setStoredContext(usage ?? null)
+      if (!mounted.current || token !== contextRequest.current) return
+      if (visibleSession.current !== sessionId) return
+      if (!usage) {
+        setStoredContext(null)
+        return
+      }
+      setStoredContext({ usage, sessionId, modelId: expected })
     } catch {
-      if (mounted.current) setStoredContext(null)
+      if (
+        mounted.current &&
+        token === contextRequest.current &&
+        visibleSession.current === sessionId
+      ) {
+        setStoredContext(null)
+      }
     }
+  }, [])
+
+  /** Record the model a session was just retargeted to, in view and cache. */
+  const applySessionModel = useCallback((sessionId: string, modelId: string) => {
+    const cached = details.current.get(sessionId)
+    if (cached) {
+      details.current.set(sessionId, {
+        ...cached,
+        session: { ...cached.session, model: modelId },
+      })
+    }
+    if (mounted.current) {
+      // A reading taken under the previous model no longer describes this one.
+      // A reading for another conversation is not ours to touch.
+      setStoredContext((previous) =>
+        previous && previous.sessionId === sessionId && previous.modelId !== modelId
+          ? null
+          : previous,
+      )
+    }
+    if (visibleSession.current !== sessionId || !mounted.current) return
+    setCurrent((existing) =>
+      existing && existing.session.id === sessionId
+        ? { ...existing, session: { ...existing.session, model: modelId } }
+        : existing,
+    )
   }, [])
 
   /**
@@ -1928,8 +2019,10 @@ export function useChatSession({
         failure = { kind: 'failed', message: 'the turn was stopped' }
       }
 
+      let finishedModel = ''
       try {
         const detail = await loadSession(sessionId)
+        finishedModel = detail.session.model
         // Cache the finished ledger even if the reader is elsewhere, so a
         // later switch shows the answer immediately rather than a stale copy.
         writeDetail(sessionId, detail)
@@ -1972,7 +2065,7 @@ export function useChatSession({
       await reloadSessions().catch(() => undefined)
       if (ownsView()) {
         await refreshRail(sessionId)
-        void refreshContext(sessionId)
+        void refreshContext(sessionId, finishedModel)
       }
       } finally {
         attaching.current.delete(sessionId)
@@ -1992,6 +2085,10 @@ export function useChatSession({
       // says this conversation really is still generating.
       const mine = ++viewEpoch.current
       setEpoch(mine)
+      // A reading from the conversation we just left (or a model switch in
+      // flight for it) is no longer valid here.
+      contextRequest.current += 1
+      setStoredContext(null)
       activeRunId.current = null
       setRunningSession(null)
       // The previous conversation's rail (including its sub-agents) must not
@@ -2011,6 +2108,7 @@ export function useChatSession({
       setTurnFailure(null)
       setTurnStartedAt(null)
       setError(null)
+      let selectedModel = ''
       try {
         const [detail, latest] = await Promise.all([
           loadSession(sessionId),
@@ -2020,6 +2118,7 @@ export function useChatSession({
         // conversation here — or starting another `attach` for it — is what
         // made rapid switching dereference the wrong view and then wedge.
         if (!ownsView()) return
+        selectedModel = detail.session.model
         writeDetail(sessionId, detail)
         // Start at the ledger's tail. A long conversation holds hundreds of
         // thousands of events; beginning at zero made the next send's first
@@ -2036,7 +2135,7 @@ export function useChatSession({
       }
       if (!ownsView()) return
       await refreshRail(sessionId)
-      await refreshContext(sessionId)
+      await refreshContext(sessionId, selectedModel)
     },
     [attach, refreshRail, refreshContext, writeDetail],
   )
@@ -2109,6 +2208,9 @@ export function useChatSession({
   const startNew = useCallback(() => {
     viewEpoch.current += 1
     setEpoch(viewEpoch.current)
+    // A reading (or a request still in flight) for the old conversation must
+    // not land on the blank page.
+    contextRequest.current += 1
     visibleSession.current = null
     setRunningSession(null)
     setTurnStartedAt(null)
@@ -2372,8 +2474,10 @@ export function useChatSession({
       // The turn still finished on the host: always cache its final ledger
       // below so switching back shows the answer. Only the *view* writes are
       // gated by ownsView — never the cache.
+      let finalModel = active.session.model
       try {
         const detail = await loadSession(sessionId)
+        finalModel = detail.session.model
         // Keep the cache current even while another conversation is on screen.
         writeDetail(sessionId, detail)
         const nextRunning = detail.runs.find((item) => item.status === 'running')
@@ -2427,7 +2531,7 @@ export function useChatSession({
       await reloadSessions().catch(() => undefined)
       if (ownsView()) {
         await refreshRail(sessionId)
-        await refreshContext(sessionId)
+        await refreshContext(sessionId, finalModel)
         if (failure) setError(failure)
       }
       return failure
@@ -2589,13 +2693,13 @@ export function useChatSession({
     try {
       const stopped = await abortTurn(sessionId)
       await refreshRail(sessionId)
-      await refreshContext(sessionId)
+      await refreshContext(sessionId, current?.session.model)
       return stopped
     } catch (cause) {
       if (mounted.current) setError(describeSessionError(cause))
       return false
     }
-  }, [current, refreshRail])
+  }, [current, refreshRail, refreshContext])
 
   const rename = useCallback(
     async (sessionId: string, title: string) => {
@@ -2711,5 +2815,6 @@ export function useChatSession({
     fork,
     compact,
     refreshContext,
+    applySessionModel,
   }
 }
