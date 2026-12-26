@@ -75,18 +75,23 @@ surface used is the existing `superbot_snapshot` / `superbot_command` plus alrea
   show only in 批准记录. Local and host entries are de-duplicated by approval id, so one decision
   yields one card and one echo; replay/remount does not duplicate either.
 
-## Single-emoji thinking placeholder + motion
+## Operation-emoji thinking placeholder + motion
 
 - While `snapshot.enabled && snapshot.busy` after the latest user message and before any assistant
-  reply after it (and no read error), a single quiet assistant bubble shows one animated `✨` with the
+  reply after it (and no read error), one quiet assistant bubble shows one emoji chosen from the
+  current host operation (`🤔` thinking, `🔍` search, `🌐` browser, `🤖` subagent, `📖` read/list,
+  `✍️` write/create, `🛠️` generic tool, `⏰` schedule, `🧠` memory, `✉️` channel, `⏳` waiting
+  approval, `🎙️` meeting) followed by dots cycling `.` → `..` → `...` → `..` → `.`, with the
   sr-only label `正在处理…`. No tool names, raw actions, thinking steps or search/tool process text
   are rendered; task cards and approvals stay separate real records. It disappears when the next
-  assistant reply lands, the bot settles, is disabled, or the snapshot read errors.
+  assistant reply lands, the bot settles, is disabled, or the snapshot read errors. See
+  `docs/evidence/superbot-ui/busy-emoji.md` for the mapping, precedence and reduced-motion behavior.
 - Motion is transform/opacity-only CSS with no new dependencies: `sb-user-enter` /
-  `sb-assistant-enter` subtle bubble entrances, `sb-thinking-bounce` gentle emoji bounce/wiggle,
-  `sb-check-pop` + transition on selected approval choices, and `scroll-behavior: smooth` on the
-  stream. `@media (prefers-reduced-motion: reduce)` sets `animation: none`, disables choice
-  transitions and resets `scroll-behavior: auto`.
+  `sb-assistant-enter` subtle bubble entrances, `sb-check-pop` + transition on selected approval
+  choices, and `scroll-behavior: smooth` on the stream. The thinking placeholder itself has no
+  bounce/float animation; under `prefers-reduced-motion: reduce` its dots render static `...` with
+  no interval, `animation: none` covers both thinking nodes, choice transitions are disabled and
+  `scroll-behavior` resets to `auto`.
 
 ## Automated verification (final)
 

@@ -61,6 +61,16 @@ import {
   type SuperbotTask,
 } from './client'
 import { readImagePreview } from '../../workspace/client'
+import {
+  BUSY_DOTS_FRAMES,
+  BUSY_DOTS_INTERVAL_MS,
+  BUSY_DOTS_REDUCED,
+  BUSY_OPERATION_EMOJI,
+  busyDotsFrame,
+  busyOperationEmoji,
+  isLiveTask,
+  prefersReducedMotion,
+} from './busyOperation'
 import CredentialCard from './CredentialCard'
 import CredentialModal from './CredentialModal'
 import ScheduleAttachmentCard from './ScheduleAttachmentCard'
@@ -109,9 +119,6 @@ const TASK_STATUS_KEYS: Record<string, MessageKey> = {
   handoff: 'superbot.task.status.handoff',
 }
 
-const ACTION_LIVE_STATUSES = ['queued', 'running', 'awaiting_approval']
-const BROWSER_LIVE_STATUSES = ['queued', 'running']
-
 /** Prompt starters only fill the composer; they never send on their own. */
 const STARTER_KEYS: MessageKey[] = [
   'superbot.starter.models',
@@ -119,14 +126,8 @@ const STARTER_KEYS: MessageKey[] = [
   'superbot.starter.tasks',
 ]
 
-function isLiveTask(task: SuperbotTask): boolean {
-  return task.kind === 'browser'
-    ? BROWSER_LIVE_STATUSES.includes(task.status)
-    : ACTION_LIVE_STATUSES.includes(task.status)
-}
-
 function isLiveBrowserTask(task: SuperbotTask): boolean {
-  return task.kind === 'browser' && BROWSER_LIVE_STATUSES.includes(task.status)
+  return task.kind === 'browser' && isLiveTask(task)
 }
 
 function formatClock(at: number, language: Language): string {
@@ -1683,10 +1684,11 @@ export default function SuperbotPage() {
     Object.keys(localChoices).length === 0 &&
     Object.keys(localPendingChoices).length === 0
 
-  // A single animated emoji placeholder stands at the tail after the latest
-  // user message while a turn is still busy. It exposes no tool, action,
-  // thought or search-process text; it disappears as soon as the next
-  // assistant reply lands, the bot settles, is disabled or the read errors.
+  // A single quiet emoji + dot placeholder stands at the tail after the latest
+  // user message while a turn is still busy. The emoji reflects the host's
+  // current live operation; no tool, action, thought or search-process text is
+  // exposed. It disappears as soon as the next assistant reply lands, the bot
+  // settles, is disabled or the read errors.
   const lastUserIndex = snapshot
     ? snapshot.messages.reduce((index, message, at) => (message.role === 'user' ? at : index), -1)
     : -1
@@ -1700,6 +1702,23 @@ export default function SuperbotPage() {
     readFailure === null &&
     lastUserIndex >= 0 &&
     !assistantAfterUser
+  const [busyDotsIndex, setBusyDotsIndex] = useState(0)
+  const busyReducedMotion = showThinking && prefersReducedMotion()
+
+  useEffect(() => {
+    setBusyDotsIndex(0)
+    if (!showThinking || busyReducedMotion) return
+    const timer = window.setInterval(() => {
+      setBusyDotsIndex((index) => (index + 1) % BUSY_DOTS_FRAMES.length)
+    }, BUSY_DOTS_INTERVAL_MS)
+    return () => window.clearInterval(timer)
+  }, [showThinking, busyReducedMotion])
+
+  const busyEmoji =
+    showThinking && snapshot !== null
+      ? busyOperationEmoji(snapshot)
+      : BUSY_OPERATION_EMOJI.thinking
+  const busyDots = busyReducedMotion ? BUSY_DOTS_REDUCED : busyDotsFrame(busyDotsIndex)
 
   // One unified chronological timeline built from host timestamps and anchors:
   // cards stay at their original assistant reply even after later user or
@@ -2303,7 +2322,10 @@ export default function SuperbotPage() {
                         role="status"
                       >
                         <span className="sb-thinking-emoji" aria-hidden="true">
-                          ✨
+                          {busyEmoji}
+                        </span>
+                        <span className="sb-thinking-dots" aria-hidden="true">
+                          {busyDots}
                         </span>
                         <span className="sb-sr-only">{t('superbot.thinking')}</span>
                       </div>
