@@ -1527,6 +1527,11 @@ fn automatic_answer(request: &UiRequest, permission: &str) -> Option<UiAnswer> {
     }
 }
 
+/// pi-subagents 0.91 pushes its TUI async status widget as machine-readable
+/// lines under this prefix. The host has its own native run panel, so those
+/// snapshot lines must not render as a chat notice.
+const PI_SUBAGENTS_ASYNC_SNAPSHOT_PREFIX: &str = "PI_SUBAGENT_ASYNC_JSON:";
+
 /// Read an extension's question out of pi's `extension_ui_request`.
 ///
 /// The runtime names the method and carries the pieces that method needs:
@@ -1568,6 +1573,11 @@ fn ui_request(value: &Value) -> UiRequest {
                 lines
                     .iter()
                     .filter_map(Value::as_str)
+                    .filter(|line| {
+                        !line
+                            .trim_start()
+                            .starts_with(PI_SUBAGENTS_ASYNC_SNAPSHOT_PREFIX)
+                    })
                     .collect::<Vec<&str>>()
                     .join("\n")
             })
@@ -2889,6 +2899,38 @@ mod tests {
         let events = translate(&clear);
         assert_eq!(events[0].kind, EventKind::ExtensionUi);
         assert_eq!(events[0].payload["message"], "");
+    }
+
+    /// PI-SUBAGENT-06 desktop acceptance: pi-subagents 0.91 emits its TUI
+    /// async-status snapshot through `setWidget` as `PI_SUBAGENT_ASYNC_JSON:`
+    /// lines. Those machine lines must not surface as a raw chat notice, while
+    /// human widget lines keep rendering.
+    #[test]
+    fn pi_subagents_async_status_snapshot_widget_is_dropped_without_hiding_human_lines() {
+        let snapshot = serde_json::json!({
+            "type": "extension_ui_request",
+            "id": "uuid-async-snapshot",
+            "method": "setWidget",
+            "widgetKey": "subagent-async",
+            "widgetLines": ["PI_SUBAGENT_ASYNC_JSON:{\"kind\":\"pi-subagents.async-status-snapshot\",\"runs\":[]}"],
+        });
+        let events = translate(&snapshot);
+        assert_eq!(events[0].kind, EventKind::ExtensionUi);
+        assert_eq!(events[0].payload["message"], "");
+
+        let mixed = serde_json::json!({
+            "type": "extension_ui_request",
+            "id": "uuid-mixed-widget",
+            "method": "setWidget",
+            "widgetKey": "subagents",
+            "widgetLines": [
+                "子代理 2 个运行中",
+                "PI_SUBAGENT_ASYNC_JSON:{\"kind\":\"pi-subagents.async-status-snapshot\"}",
+                "最长 3m12s",
+            ],
+        });
+        let events = translate(&mixed);
+        assert_eq!(events[0].payload["message"], "子代理 2 个运行中\n最长 3m12s");
     }
 
     #[test]
