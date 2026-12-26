@@ -671,11 +671,12 @@ html[data-window-chrome="linux"] .sb-topbar {
   width: 100%;
 }
 
-/* Pending assistant reply: one quiet emoji placeholder, no process text. */
+/* Pending assistant reply: one quiet emoji + dots placeholder, no process text. */
 .sb-thinking-bubble {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 0.15em;
   min-width: 52px;
   padding: var(--space-3) var(--space-6);
   line-height: 1;
@@ -685,24 +686,16 @@ html[data-window-chrome="linux"] .sb-topbar {
   display: inline-block;
   font-size: var(--text-xl);
   line-height: 1.2;
-  will-change: transform;
-  animation: sb-thinking-bounce 1.4s var(--ease-standard) infinite;
 }
 
-@keyframes sb-thinking-bounce {
-  0%,
-  100% {
-    opacity: 0.72;
-    transform: translateY(0) scale(0.98);
-  }
-  45% {
-    opacity: 1;
-    transform: translateY(-4px) scale(1.04);
-  }
-  60% {
-    opacity: 1;
-    transform: translateY(-1px) rotate(-4deg) scale(1.02);
-  }
+.sb-thinking-dots {
+  display: inline-block;
+  min-width: 1.6em;
+  color: var(--muted);
+  font-size: var(--text-xl);
+  line-height: 1.2;
+  text-align: left;
+  white-space: nowrap;
 }
 
 .sb-bubble-followup {
@@ -1885,6 +1878,7 @@ html[data-window-chrome="linux"] .sb-topbar {
   .sb-message-user .sb-bubble-user,
   .sb-message-assistant .sb-bubble-assistant,
   .sb-thinking-emoji,
+  .sb-thinking-dots,
   .sb-approval-check,
   .sb-pending-check {
     animation: none;
