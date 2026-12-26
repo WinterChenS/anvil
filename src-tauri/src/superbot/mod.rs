@@ -19,6 +19,8 @@ mod boundary_tests;
 #[cfg(test)]
 mod gate_tests;
 #[cfg(test)]
+mod prompt_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::{HashMap, VecDeque};
@@ -44,6 +46,22 @@ const MAX_QUEUED_USER: usize = 32;
 const MAX_QUEUED_RESULTS: usize = 32;
 const MAX_PROMPT_CHARS: usize = 36_000;
 const MAX_TASK_DETAIL_CHARS: usize = 4_000;
+const MAX_PROMPT_TASKS: usize = 10;
+const MAX_PROMPT_TASK_KIND_CHARS: usize = 40;
+const MAX_PROMPT_TASK_STATUS_CHARS: usize = 40;
+const MAX_PROMPT_TASK_TITLE_CHARS: usize = 80;
+const MAX_PROMPT_TASK_DETAIL_CHARS: usize = 200;
+const MAX_PROMPT_TASK_PLAN_STEPS: usize = 6;
+const MAX_PROMPT_TASK_PLAN_STEP_CHARS: usize = 100;
+const MAX_PROMPT_TAB_ID_CHARS: usize = 120;
+const MAX_PROMPT_APPROVALS: usize = 6;
+const MAX_PROMPT_APPROVAL_TITLE_CHARS: usize = 80;
+const MAX_PROMPT_APPROVAL_PREVIEW_CHARS: usize = 240;
+const MAX_PROMPT_PENDING_ITEMS: usize = 10;
+const MAX_PROMPT_PENDING_TITLE_CHARS: usize = 120;
+const MAX_PROMPT_PENDING_BACKGROUND_CHARS: usize = 300;
+const MAX_PROMPT_PENDING_OPTION_CHARS: usize = 120;
+const MAX_PROMPT_PENDING_NEXT_CHARS: usize = 160;
 
 /// Host side effects the coordinator drives. Production binds this to the
 /// existing services; unit tests use a recorder and never touch a real
@@ -442,10 +460,11 @@ impl Superbot {
                 .pending
                 .iter()
                 .find(|item| {
-                    !inner
-                        .followed
-                        .iter()
-                        .any(|entry| entry.key == item.key)
+                    is_concrete_pending(item)
+                        && !inner
+                            .followed
+                            .iter()
+                            .any(|entry| entry.key == item.key)
                 })
                 .cloned();
             let Some(candidate) = candidate else {
@@ -873,7 +892,7 @@ impl Superbot {
     }
 
     fn build_prompt(&self, input: &QueuedInput) -> String {
-        let (history, pending) = {
+        let (history, pending, tasks, approvals) = {
             let inner = self.lock();
             let history: Vec<Message> = inner
                 .messages
@@ -885,14 +904,62 @@ impl Superbot {
                 .into_iter()
                 .rev()
                 .collect();
-            (history, inner.pending.clone())
+            (
+                history,
+                inner.pending.clone(),
+                inner.tasks.clone(),
+                inner.approvals.clone(),
+            )
         };
         let context = self.backend.context(&input.text);
         let catalog = self.backend.catalog();
         let mut prompt = String::new();
         prompt.push_str("【当前输入】\n");
         prompt.push_str(&input.text);
-        prompt.push_str("\n\n【最近时间线】\n");
+
+        prompt.push_str("\n\n【活动任务】\n");
+        let task_lines = prompt_task_lines(&tasks);
+        if task_lines.is_empty() {
+            prompt.push_str("（无）\n");
+        } else {
+            for line in task_lines {
+                prompt.push_str(&line);
+                prompt.push('\n');
+            }
+        }
+
+        prompt.push_str("\n【待审批】\n");
+        let approval_lines: Vec<String> = approvals
+            .iter()
+            .filter(|approval| approval.expires_at > input.at)
+            .rev()
+            .take(MAX_PROMPT_APPROVALS)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(approval_prompt_line)
+            .collect();
+        if approval_lines.is_empty() {
+            prompt.push_str("（无）\n");
+        } else {
+            for line in approval_lines {
+                prompt.push_str(&line);
+                prompt.push('\n');
+            }
+        }
+
+        prompt.push_str("\n【未决事项】\n");
+        let pending_lines = prompt_pending_lines(&pending);
+        if pending_lines.is_empty() {
+            prompt.push_str("（无）\n");
+        } else {
+            for line in pending_lines {
+                prompt.push_str(&line);
+                prompt.push('\n');
+            }
+        }
+
+        prompt.push_str("\n【最近时间线】\n");
         for message in &history {
             let label = match message.role.as_str() {
                 "user" => "用户",
@@ -905,18 +972,6 @@ impl Superbot {
             prompt.push('：');
             prompt.push_str(&store::truncate_chars(&message.text, 800));
             prompt.push('\n');
-        }
-        if !pending.is_empty() {
-            prompt.push_str("\n【未决事项】\n");
-            for item in &pending {
-                prompt.push_str(&format!(
-                    "- {}（id: {}）：{} {}\n",
-                    item.title,
-                    item.id,
-                    store::truncate_chars(&item.background, 400),
-                    store::truncate_chars(&item.next, 200)
-                ));
-            }
         }
         prompt.push_str("\n【可用能力】\n");
         prompt.push_str(&store::truncate_chars(
@@ -1612,17 +1667,193 @@ fn cancel_all_work(inner: &mut Inner) -> bool {
     changed
 }
 
+fn is_concrete_pending(item: &Pending) -> bool {
+    !item.title.trim().is_empty()
+        && !item.background.trim().is_empty()
+        && item.options.iter().any(|option| !option.trim().is_empty())
+        && !item.next.trim().is_empty()
+}
+
+/// Prompt text is bounded and reuses the host's credential redaction so a
+/// model-generated title, browser detail or approval preview cannot leak a
+/// secret back into the next prompt.
+fn bounded_prompt_text(text: &str, max_chars: usize) -> String {
+    store::truncate_chars(&actions::redact_text(text, max_chars), max_chars)
+}
+
+fn prompt_task_lines(tasks: &[Task]) -> Vec<String> {
+    let is_active = |task: &Task| {
+        matches!(
+            task.status.as_str(),
+            "queued" | "running" | "awaiting_approval"
+        )
+    };
+    let mut selected: Vec<usize> = tasks
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, task)| is_active(task))
+        .map(|(index, _)| index)
+        .take(MAX_PROMPT_TASKS)
+        .collect();
+    if selected.len() < MAX_PROMPT_TASKS {
+        let remaining = MAX_PROMPT_TASKS - selected.len();
+        selected.extend(
+            tasks
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, task)| !is_active(task))
+                .map(|(index, _)| index)
+                .take(remaining),
+        );
+    }
+    selected.sort_unstable();
+    selected
+        .into_iter()
+        .map(|index| task_prompt_line(&tasks[index]))
+        .collect()
+}
+
+fn task_prompt_line(task: &Task) -> String {
+    let mut parts = vec![
+        bounded_prompt_text(&task.id, 120),
+        format!(
+            "kind={}",
+            bounded_prompt_text(&task.kind, MAX_PROMPT_TASK_KIND_CHARS)
+        ),
+        format!(
+            "status={}",
+            bounded_prompt_text(&task.status, MAX_PROMPT_TASK_STATUS_CHARS)
+        ),
+        format!(
+            "标题={}",
+            bounded_prompt_text(&task.title, MAX_PROMPT_TASK_TITLE_CHARS)
+        ),
+    ];
+    if !task.detail.trim().is_empty() {
+        parts.push(format!(
+            "详情={}",
+            bounded_prompt_text(&task.detail, MAX_PROMPT_TASK_DETAIL_CHARS)
+        ));
+    }
+    if let Some(plan) = &task.plan {
+        let steps: Vec<String> = plan
+            .iter()
+            .filter(|step| !step.trim().is_empty())
+            .take(MAX_PROMPT_TASK_PLAN_STEPS)
+            .enumerate()
+            .map(|(index, step)| {
+                format!(
+                    "{}) {}",
+                    index + 1,
+                    bounded_prompt_text(step, MAX_PROMPT_TASK_PLAN_STEP_CHARS)
+                )
+            })
+            .collect();
+        if !steps.is_empty() {
+            parts.push(format!("计划={}", steps.join("；")));
+        }
+    }
+    if let Some(step) = task.step {
+        parts.push(format!("步骤={step}"));
+    }
+    if let Some(tab_id) = &task.tab_id {
+        if !tab_id.trim().is_empty() {
+            parts.push(format!(
+                "标签={}",
+                bounded_prompt_text(tab_id, MAX_PROMPT_TAB_ID_CHARS)
+            ));
+        }
+    }
+    format!("- {}", parts.join("｜"))
+}
+
+fn approval_prompt_line(approval: &ApprovalRecord) -> String {
+    let parts = vec![
+        bounded_prompt_text(&approval.id, 120),
+        format!("任务={}", bounded_prompt_text(&approval.task_id, 120)),
+        format!(
+            "标题={}",
+            bounded_prompt_text(&approval.title, MAX_PROMPT_APPROVAL_TITLE_CHARS)
+        ),
+        format!(
+            "预览={}",
+            bounded_prompt_text(&approval.preview, MAX_PROMPT_APPROVAL_PREVIEW_CHARS)
+        ),
+        format!("过期时间={}", approval.expires_at),
+    ];
+    format!("- {}", parts.join("｜"))
+}
+
+fn prompt_pending_lines(pending: &[Pending]) -> Vec<String> {
+    let mut items: Vec<&Pending> = pending
+        .iter()
+        .filter(|item| is_concrete_pending(item))
+        .rev()
+        .take(MAX_PROMPT_PENDING_ITEMS)
+        .collect();
+    items.reverse();
+    items.into_iter().map(pending_prompt_line).collect()
+}
+
+fn pending_prompt_line(item: &Pending) -> String {
+    let mut parts = vec![
+        bounded_prompt_text(&item.id, 120),
+        format!(
+            "标题={}",
+            bounded_prompt_text(&item.title, MAX_PROMPT_PENDING_TITLE_CHARS)
+        ),
+        format!(
+            "背景={}",
+            bounded_prompt_text(&item.background, MAX_PROMPT_PENDING_BACKGROUND_CHARS)
+        ),
+    ];
+    let options: Vec<String> = item
+        .options
+        .iter()
+        .filter(|option| !option.trim().is_empty())
+        .take(6)
+        .enumerate()
+        .map(|(index, option)| {
+            format!(
+                "{}) {}",
+                index + 1,
+                bounded_prompt_text(option, MAX_PROMPT_PENDING_OPTION_CHARS)
+            )
+        })
+        .collect();
+    if !options.is_empty() {
+        parts.push(format!("选项={}", options.join("；")));
+    }
+    parts.push(format!(
+        "下一步={}",
+        bounded_prompt_text(&item.next, MAX_PROMPT_PENDING_NEXT_CHARS)
+    ));
+    format!("- {}", parts.join("｜"))
+}
+
 fn followup_text(item: &Pending) -> String {
-    let mut lines = vec![format!("待决策事项：{}", item.title)];
+    let mut lines = vec![format!("待决策事项（需要你决定）：{}", item.title)];
     if !item.background.trim().is_empty() {
         lines.push(format!("背景：{}", item.background));
     }
     if !item.options.is_empty() {
-        lines.push(format!("选项：{}", item.options.join(" / ")));
+        let options = item
+            .options
+            .iter()
+            .enumerate()
+            .map(|(index, option)| format!("{}. {}", index + 1, option))
+            .collect::<Vec<_>>()
+            .join("；");
+        lines.push(format!("选项：{options}"));
     }
     if !item.next.trim().is_empty() {
         lines.push(format!("下一步：{}", item.next));
     }
+    lines.push(
+        "这是尚未解决的待决策事项，需要你选择后我再继续；未决定前不会自动执行。".to_string(),
+    );
     lines.join("\n")
 }
 

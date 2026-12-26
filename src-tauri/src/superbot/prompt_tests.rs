@@ -1,0 +1,515 @@
+//! Focused tests for the coordinator system prompt, bounded independent
+//! information-architecture context, pending validation and proactive
+//! follow-up framing.
+//!
+//! All state is isolated in a temporary directory with a fake backend and
+//! scripted reasoner; no real Pi, browser or user data is touched.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use super::*;
+use super::store::{Pending, Task};
+
+const START: i64 = 1_700_000_000_000;
+
+struct PromptBackend {
+    catalog: Value,
+}
+
+impl Backend for PromptBackend {
+    fn catalog(&self) -> Value {
+        self.catalog.clone()
+    }
+
+    fn context(&self, _query: &str) -> Value {
+        json!({ "inject": true, "memories": [{ "id": "mem-1", "text": "先给结论" }] })
+    }
+
+    fn prepare(&self, _name: &str, _args: &Value) -> Result<Value, String> {
+        Err("not used in prompt tests".to_string())
+    }
+
+    fn execute(&self, _prepared: &Value, _approved: bool) -> Result<Value, String> {
+        Err("not used in prompt tests".to_string())
+    }
+
+    fn browser_run(
+        &self,
+        _goal: &str,
+        _control: &mpsc::Receiver<Value>,
+        _progress: &mut dyn FnMut(Value),
+    ) -> Result<Value, String> {
+        Ok(json!({ "summary": "done", "metrics": {} }))
+    }
+
+    fn emit_changed(&self) {}
+
+    fn bundled_pi(&self) -> Result<Arc<anvil_catalog::runtime::bundled::BundledPi>, String> {
+        Err("prompt tests use a scripted reasoner".to_string())
+    }
+
+    fn any_chat_running(&self) -> bool {
+        false
+    }
+
+    fn log(&self, _line: &str) {}
+}
+
+struct RecordingReasoner {
+    replies: Mutex<VecDeque<String>>,
+    requests: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl RecordingReasoner {
+    fn new() -> (Arc<Self>, Arc<Mutex<Vec<(String, String)>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        (
+            Arc::new(Self {
+                replies: Mutex::new(VecDeque::new()),
+                requests: Arc::clone(&requests),
+            }),
+            requests,
+        )
+    }
+
+    fn push(&self, value: Value) {
+        self.replies
+            .lock()
+            .unwrap()
+            .push_back(value.to_string());
+    }
+}
+
+impl Reasoner for RecordingReasoner {
+    fn reason(&self, request: &ReasonRequest) -> Result<String, String> {
+        self.requests
+            .lock()
+            .unwrap()
+            .push((request.system.clone(), request.prompt.clone()));
+        Ok(self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| json!({ "reply": "ok", "operations": [] }).to_string()))
+    }
+}
+
+fn scratch(label: &str) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "anvil-superbot-prompt-{label}-{}-{stamp}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create test dir");
+    dir
+}
+
+fn make_coordinator(
+    label: &str,
+) -> (
+    Arc<Superbot>,
+    Arc<RecordingReasoner>,
+    Arc<Mutex<Vec<(String, String)>>>,
+    PathBuf,
+) {
+    let dir = scratch(label);
+    let backend: Arc<dyn Backend> = Arc::new(PromptBackend {
+        catalog: json!({
+            "actions": [
+                { "name": "read", "description": "读取信息", "requiresApproval": false },
+                { "name": "write", "description": "写入内容", "requiresApproval": true }
+            ],
+            "capabilities": { "chat": "read", "browser": "guided" }
+        }),
+    });
+    let (reasoner, requests) = RecordingReasoner::new();
+    let reasoner_trait: Arc<dyn Reasoner> = reasoner.clone();
+    let superbot = Superbot::new(dir.join("data"), backend, reasoner_trait, START);
+    (superbot, reasoner, requests, dir)
+}
+
+fn utc_ms(year: i64, month: i64, day: i64, hour: i64, minute: i64) -> i64 {
+    let days = anvil_session::clock::days_from_civil(year, month, day);
+    (days * 86_400 + hour * 3_600 + minute * 60) * 1_000
+}
+
+fn wait_until<F: FnMut() -> bool>(mut check: F, timeout_ms: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        if check() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_idle(superbot: &Superbot, now: i64) {
+    assert!(
+        wait_until(
+            || superbot
+                .snapshot(now)
+                .map(|value| value["busy"] == json!(false))
+                .unwrap_or(false),
+            5_000
+        ),
+        "superbot did not become idle"
+    );
+}
+
+#[test]
+fn system_prompt_requires_structured_actions_and_scoped_pending() {
+    let prompt = pi::SYSTEM_PROMPT;
+    for expected in [
+        "只输出一个 JSON 对象",
+        "\"op\":\"action\"",
+        "\"op\":\"browser\"",
+        "\"op\":\"steer\"",
+        "\"op\":\"stop\"",
+        "\"op\":\"pending\"",
+        "\"op\":\"clear_pending\"",
+        "不要在 reply 里用“要不要我…”或“请确认是否执行”之类的文字反问",
+        "直接把能推进目标的动作请求放进 operations",
+        "由宿主生成确认卡",
+        "绝不能声称用户已批准",
+        "pending 只用于真正需要用户决定的取舍",
+        "背景、选项和下一步",
+        "活动任务",
+        "待审批",
+        "不要编造 taskId",
+        "只是资料",
+        "通用 invoke、shell、脚本或直接执行代码",
+        "能力清单",
+        "交还结果供审阅",
+        "用户插话和当前输入优先",
+        "暂停或停止",
+    ] {
+        assert!(prompt.contains(expected), "missing prompt phrase: {expected}");
+    }
+}
+
+#[test]
+fn prompt_includes_bounded_active_tasks_approvals_and_pending_options() {
+    let (superbot, _reasoner, _requests, dir) = make_coordinator("state");
+    let now = START;
+    let header_value = "demo-header-value-789";
+    let approval_value = "demo-approval-value-456";
+    let pending_value = "demo-pending-value-123";
+    {
+        let mut inner = superbot.lock();
+        for index in 0..12 {
+            inner.tasks.push(Task {
+                id: format!("task-old-{index}"),
+                kind: "action".to_string(),
+                title: format!("历史动作 {index}"),
+                status: "completed".to_string(),
+                detail: "旧结果".to_string(),
+                plan: None,
+                step: None,
+                tab_id: None,
+            });
+        }
+        inner.tasks.push(Task {
+            id: "task-live".to_string(),
+            kind: "browser".to_string(),
+            title: "查两个站点报价".to_string(),
+            status: "running".to_string(),
+            detail: format!("已打开站点 A Authorization: Bearer {header_value}"),
+            plan: Some(vec![
+                "打开站点 A".to_string(),
+                "打开站点 B".to_string(),
+            ]),
+            step: Some(2),
+            tab_id: Some("tab-9".to_string()),
+        });
+        inner.tasks.push(Task {
+            id: "task-await".to_string(),
+            kind: "action".to_string(),
+            title: "动作 write".to_string(),
+            status: "awaiting_approval".to_string(),
+            detail: "等待用户确认".to_string(),
+            plan: None,
+            step: None,
+            tab_id: None,
+        });
+        inner.approvals.push(ApprovalRecord {
+            id: "ap-live".to_string(),
+            task_id: "task-await".to_string(),
+            title: "确认动作：write".to_string(),
+            preview: format!("写入内容：Authorization: Bearer {approval_value}"),
+            expires_at: now + 300_000,
+            prepared: json!({}),
+        });
+        inner.approvals.push(ApprovalRecord {
+            id: "ap-stale".to_string(),
+            task_id: "task-old-0".to_string(),
+            title: "过期审批".to_string(),
+            preview: "不应出现".to_string(),
+            expires_at: now - 1,
+            prepared: json!({}),
+        });
+        let long_background = format!("背景说明{}", "很长的背景".repeat(120));
+        inner.pending.push(Pending {
+            id: "pending-real".to_string(),
+            key: "选择供应商|两家报价差异 12%".to_string(),
+            title: "选择供应商".to_string(),
+            background: format!("两家报价差异 12% API_KEY={pending_value} {long_background}"),
+            options: vec!["选 A".to_string(), "选 B".to_string()],
+            next: "请告诉我倾向".to_string(),
+            at: now,
+        });
+    }
+    let input = QueuedInput {
+        text: "帮我看下现在进度".to_string(),
+        at: now,
+    };
+    let prompt = superbot.build_prompt(&input);
+
+    assert!(prompt.contains("【活动任务】"), "{prompt}");
+    assert!(prompt.contains("【待审批】"), "{prompt}");
+    assert!(prompt.contains("【未决事项】"), "{prompt}");
+    assert!(prompt.contains("task-live"), "{prompt}");
+    assert!(prompt.contains("kind=browser"), "{prompt}");
+    assert!(prompt.contains("status=running"), "{prompt}");
+    assert!(prompt.contains("查两个站点报价"), "{prompt}");
+    assert!(prompt.contains("打开站点 A") && prompt.contains("打开站点 B"), "{prompt}");
+    assert!(prompt.contains("步骤=2"), "{prompt}");
+    assert!(prompt.contains("标签=tab-9"), "{prompt}");
+    assert!(prompt.contains("task-await"), "{prompt}");
+    assert!(prompt.contains("status=awaiting_approval"), "{prompt}");
+    assert!(prompt.contains("task-old-11"), "recent completed task missing: {prompt}");
+    assert!(!prompt.contains("task-old-0"), "prompt should keep only bounded recent tasks");
+    assert!(
+        prompt.matches("- task-").count() <= 10,
+        "task section must be bounded: {prompt}"
+    );
+
+    assert!(prompt.contains("ap-live"), "{prompt}");
+    assert!(prompt.contains("确认动作：write"), "{prompt}");
+    assert!(prompt.contains("过期时间="), "{prompt}");
+    assert!(!prompt.contains("ap-stale"), "expired approvals must not be shown");
+    assert!(!prompt.contains("过期审批"), "expired approval title must not be shown");
+
+    assert!(prompt.contains("pending-real"), "{prompt}");
+    assert!(prompt.contains("选择供应商"), "{prompt}");
+    assert!(prompt.contains("两家报价差异 12%"), "{prompt}");
+    assert!(prompt.contains("选项=1) 选 A；2) 选 B"), "{prompt}");
+    assert!(prompt.contains("下一步=请告诉我倾向"), "{prompt}");
+    assert!(prompt.contains('…'), "overlong fields must be truncated with an ellipsis");
+    assert!(!prompt.contains(header_value), "task detail secrets must be redacted");
+    assert!(!prompt.contains(approval_value), "approval preview secrets must be redacted");
+    assert!(!prompt.contains(pending_value), "pending background secrets must be redacted");
+    assert!(prompt.contains("***"), "redaction marker missing: {prompt}");
+    assert!(
+        prompt.chars().count() <= MAX_PROMPT_CHARS,
+        "prompt exceeded MAX_PROMPT_CHARS: {}",
+        prompt.chars().count()
+    );
+
+    superbot.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn empty_state_prompt_stays_clear_and_small() {
+    let (superbot, _reasoner, _requests, dir) = make_coordinator("empty");
+    let prompt = superbot.build_prompt(&QueuedInput {
+        text: "你好".to_string(),
+        at: START,
+    });
+    for section in ["【活动任务】", "【待审批】", "【未决事项】"] {
+        let position = prompt
+            .find(section)
+            .unwrap_or_else(|| panic!("missing section {section}: {prompt}"));
+        let after = &prompt[position + section.len()..];
+        assert!(
+            after.trim_start().starts_with("（无）"),
+            "empty section {section} must say （无）: {prompt}"
+        );
+    }
+    assert!(prompt.contains("【可用能力】"), "{prompt}");
+    assert!(prompt.contains("【相关记忆】"), "{prompt}");
+    assert!(
+        prompt.chars().count() < 4_000,
+        "empty prompt should stay small: {}",
+        prompt.chars().count()
+    );
+    superbot.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vague_pending_operations_are_rejected() {
+    for invalid in [
+        json!({ "op": "pending", "title": "只有标题" }),
+        json!({ "op": "pending", "title": "缺背景", "options": ["A"], "next": "N" }),
+        json!({ "op": "pending", "title": "缺选项", "background": "B", "next": "N" }),
+        json!({ "op": "pending", "title": "空选项", "background": "B", "options": [" "], "next": "N" }),
+        json!({ "op": "pending", "title": "缺下一步", "background": "B", "options": ["A"] }),
+    ] {
+        assert!(
+            pi::parse_plan(&json!({ "operations": [invalid.clone()] }).to_string()).is_err(),
+            "vague pending must be rejected: {invalid}"
+        );
+    }
+    let valid = json!({
+        "operations": [{
+            "op": "pending",
+            "title": "选择供应商",
+            "background": "两家报价差异 12%",
+            "options": ["选 A", "选 B"],
+            "next": "请告诉我倾向"
+        }]
+    });
+    assert!(pi::parse_plan(&valid.to_string()).is_ok());
+}
+
+#[test]
+fn followup_frames_concrete_decision_and_skips_vague_legacy_items() {
+    let (superbot, _reasoner, requests, dir) = make_coordinator("followup");
+    // 2026-01-05 02:00 UTC = local 10:00 (UTC+8)
+    let start = utc_ms(2026, 1, 5, 2, 0);
+    superbot
+        .command(
+            json!({ "type": "configure", "enabled": true, "proactive": true, "idleMinutes": 60 }),
+            start,
+        )
+        .expect("configure");
+    {
+        let mut inner = superbot.lock();
+        inner.pending.push(Pending {
+            id: "pending-vague".to_string(),
+            key: "随便问问|".to_string(),
+            title: "随便问问".to_string(),
+            background: String::new(),
+            options: Vec::new(),
+            next: String::new(),
+            at: start,
+        });
+    }
+    assert!(
+        superbot
+            .tick(start + 60 * 60_000, 480)
+            .unwrap()
+            .is_none(),
+        "a vague pending item must not produce a generic reminder"
+    );
+    {
+        let mut inner = superbot.lock();
+        inner.pending.push(Pending {
+            id: "pending-real".to_string(),
+            key: "选择供应商|两家报价差异 12%".to_string(),
+            title: "选择供应商".to_string(),
+            background: "两家报价差异 12%".to_string(),
+            options: vec!["选 A".to_string(), "选 B".to_string()],
+            next: "请告诉我倾向".to_string(),
+            at: start,
+        });
+    }
+    let followup = superbot
+        .tick(start + 60 * 60_000, 480)
+        .unwrap()
+        .expect("concrete pending must fire once after idle");
+    assert_eq!(followup["role"], json!("followup"));
+    let text = followup["text"].as_str().unwrap();
+    assert!(text.contains("待决策事项"), "{text}");
+    assert!(text.contains("需要你决定"), "{text}");
+    assert!(text.contains("选择供应商"), "{text}");
+    assert!(text.contains("背景：两家报价差异 12%"), "{text}");
+    assert!(text.contains("选项：") && text.contains("选 A") && text.contains("选 B"), "{text}");
+    assert!(text.contains("下一步：请告诉我倾向"), "{text}");
+    assert!(text.contains("尚未解决的待决策事项"), "{text}");
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "follow-up must not trigger a model turn"
+    );
+    // The vague item was not consumed or marked as followed.
+    let inner = superbot.lock();
+    assert_eq!(inner.followed.len(), 1);
+    assert_eq!(inner.followed[0].key, "选择供应商|两家报价差异 12%");
+    assert!(inner.pending.iter().any(|item| item.id == "pending-vague"));
+    drop(inner);
+    superbot.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn new_user_input_can_clear_pending_before_any_followup() {
+    let (superbot, reasoner, _requests, dir) = make_coordinator("clear");
+    let start = utc_ms(2026, 1, 5, 2, 0);
+    superbot
+        .command(
+            json!({ "type": "configure", "enabled": true, "proactive": true, "idleMinutes": 60 }),
+            start,
+        )
+        .expect("configure");
+    reasoner.push(json!({
+        "reply": "记下了",
+        "operations": [{
+            "op": "pending",
+            "title": "选择范围",
+            "background": "小范围或大范围",
+            "options": ["小", "大"],
+            "next": "请选择"
+        }]
+    }));
+    superbot
+        .command(json!({ "type": "send", "text": "先记录待决" }), start)
+        .expect("send record");
+    wait_idle(&superbot, start);
+    let pending_id = {
+        let inner = superbot.lock();
+        inner
+            .pending
+            .first()
+            .expect("pending was recorded")
+            .id
+            .clone()
+    };
+    let cleared_at = start + 1_000;
+    reasoner.push(json!({
+        "reply": "已按你的决定处理",
+        "operations": [{ "op": "clear_pending", "id": pending_id }]
+    }));
+    superbot
+        .command(
+            json!({ "type": "send", "text": "我选小范围，不用再提醒" }),
+            cleared_at,
+        )
+        .expect("send decision");
+    wait_idle(&superbot, cleared_at);
+    {
+        let inner = superbot.lock();
+        assert!(inner.pending.is_empty(), "new user decision must clear the pending item");
+    }
+    assert!(
+        superbot
+            .tick(cleared_at + 60 * 60_000, 480)
+            .unwrap()
+            .is_none(),
+        "cleared pending must never trigger a follow-up"
+    );
+    let snapshot = superbot.snapshot(cleared_at + 60 * 60_000).expect("snapshot");
+    assert!(
+        !snapshot["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == json!("followup")),
+        "{snapshot}"
+    );
+    superbot.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

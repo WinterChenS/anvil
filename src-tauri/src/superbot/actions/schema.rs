@@ -641,7 +641,7 @@ fn redact_value_with_limit(value: &Value, max_chars: usize, depth: usize) -> Val
 /// auth scheme (`Bearer <token>`, `Basic <blob>`) and tokens following a
 /// secret assignment with an empty value (`Authorization: Bearer <token>`),
 /// so a header echoed by a connector or stored in a message cannot leak.
-pub(super) fn redact_text(text: &str, max_chars: usize) -> String {
+pub(crate) fn redact_text(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut pending = 0usize;
     for (index, token) in text.split_inclusive(char::is_whitespace).enumerate() {
