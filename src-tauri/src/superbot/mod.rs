@@ -21,6 +21,8 @@ mod gate_tests;
 #[cfg(test)]
 mod prompt_tests;
 #[cfg(test)]
+mod real_model_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::{HashMap, VecDeque};
