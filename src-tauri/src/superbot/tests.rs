@@ -32,6 +32,7 @@ struct FakeInspect {
 
 enum BrowserScript {
     Immediate(Value),
+    Failure(String),
     Controlled {
         started: mpsc::Sender<()>,
         finish: mpsc::Receiver<Value>,
@@ -77,6 +78,14 @@ impl FakeBackend {
             .lock()
             .unwrap()
             .push_back(BrowserScript::Immediate(value));
+    }
+
+    fn push_browser_failure(&self, message: impl Into<String>) {
+        self.inspect
+            .browser_scripts
+            .lock()
+            .unwrap()
+            .push_back(BrowserScript::Failure(message.into()));
     }
 
     fn push_browser_controlled(
@@ -168,6 +177,7 @@ impl Backend for FakeBackend {
         let script = self.inspect.browser_scripts.lock().unwrap().pop_front();
         match script {
             Some(BrowserScript::Immediate(value)) => Ok(value),
+            Some(BrowserScript::Failure(message)) => Err(message),
             Some(BrowserScript::Controlled {
                 started,
                 finish,
@@ -1023,6 +1033,130 @@ fn browser_tasks_are_owned_steerable_stoppable_and_hand_off_safely() {
         .expect("send fabricated");
     wait_idle(&sb, now + 1700);
     assert!(inspect.browser_received.lock().unwrap().len() < 10);
+    sb.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_browser_outcomes_map_to_completed_handoff_and_failed_without_queue() {
+    let dir = test_dir("native-outcomes");
+    let (backend, _inspect) = FakeBackend::new();
+    let (reasoner, requests) = FakeReasoner::new();
+    let now = utc_ms(2026, 1, 5, 3, 0);
+    let sb = make_superbot(&dir, backend.clone(), reasoner.clone(), now);
+    configure(&sb, now, json!({ "enabled": true }));
+
+    // Outcome done => completed task and queued result to the main Bot.
+    backend.push_browser_immediate(json!({
+        "summary": "已完成报价",
+        "tabId": "tab-owned-done",
+    }));
+    reasoner.push_value(json!({
+        "reply": "开始查价",
+        "operations": [{ "op": "browser", "title": "完成测试", "goal": "查报价" }]
+    }));
+    sb.command(json!({ "type": "send", "text": "完成场景" }), now)
+        .expect("send done");
+    wait_idle(&sb, now + 100);
+    let snap = snapshot(&sb, now + 100);
+    let done = snap["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["title"] == json!("完成测试"))
+        .expect("done task")
+        .clone();
+    assert_eq!(done["status"], json!("completed"), "{done}");
+    assert_eq!(done["detail"], json!("已完成报价"));
+    assert!(requests.lock().unwrap().iter().any(|request| request
+        .prompt
+        .contains("子任务结果（完成测试）：已完成报价")));
+
+    // Outcome handoff => handoff task, tab kept open, credential sanitized, no queue.
+    backend.push_browser_immediate(json!({
+        "handoff": true,
+        "summary": "登录需要用户接管",
+        "tabId": "tab-owned-handoff",
+        "credentialRequest": {
+            "kind": "credential_request",
+            "requestId": "",
+            "site": "https://accounts.example.test",
+            "displaySite": "accounts.example.test",
+            "fields": [{
+                "key": "password",
+                "type": "password",
+                "label": "密码",
+                "placeholder": "",
+                "required": true,
+                "secret": true
+            }]
+        }
+    }));
+    reasoner.push_value(json!({
+        "reply": "打开登录页",
+        "operations": [{ "op": "browser", "title": "接管测试", "goal": "打开登录页" }]
+    }));
+    sb.command(json!({ "type": "send", "text": "接管场景" }), now + 200)
+        .expect("send handoff");
+    wait_idle(&sb, now + 300);
+    let snap = snapshot(&sb, now + 300);
+    let handoff = snap["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["title"] == json!("接管测试"))
+        .expect("handoff task")
+        .clone();
+    assert_eq!(handoff["status"], json!("handoff"), "{handoff}");
+    assert_eq!(handoff["detail"], json!("登录需要用户接管"));
+    let task_id = handoff["id"].as_str().expect("task id");
+    let attachment = &handoff["attachments"][0];
+    assert_eq!(attachment["requestId"], json!(format!("cred-{task_id}")));
+    assert_eq!(attachment["site"], json!("https://accounts.example.test"));
+    assert_eq!(attachment["resolvedAt"], Value::Null);
+    assert!(
+        !requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request.prompt.contains("子任务结果（接管测试）")),
+        "handoff must not queue a result to the main Bot"
+    );
+
+    // Outcome blocked/failed Err => failed task, tab closed, no queue.
+    backend.push_browser_failure("browser-operator blocked: policy refuses this action");
+    reasoner.push_value(json!({
+        "reply": "尝试受阻任务",
+        "operations": [{ "op": "browser", "title": "失败测试", "goal": "受阻目标" }]
+    }));
+    sb.command(json!({ "type": "send", "text": "失败场景" }), now + 400)
+        .expect("send failed");
+    wait_idle(&sb, now + 500);
+    let snap = snapshot(&sb, now + 500);
+    let failed = snap["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["title"] == json!("失败测试"))
+        .expect("failed task")
+        .clone();
+    assert_eq!(failed["status"], json!("failed"), "{failed}");
+    assert!(
+        failed["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("policy refuses this action"),
+        "{failed}"
+    );
+    assert!(
+        !requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request.prompt.contains("子任务结果（失败测试）")),
+        "blocked/failed task must not queue a result"
+    );
+
     sb.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

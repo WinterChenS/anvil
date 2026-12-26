@@ -118,6 +118,24 @@ Super Bot 现在的浏览器任务由宿主自研的 planner/control 循环驱�
   `POLICY_VERSION`）即可回到 PI-SUBAGENT-03 的 `denyExtensions:true` 规范 ceiling；原生门禁
   本就关闭，回滚不影响 legacy 浏览器 planner 与普通 Agent 浏览器路径。
 
+## B3a 实施记录（SUPERBOT-BROWSER-03）
+
+- 原生浏览器任务使用独立 owner session `superbot:browser`：bindings、observer tick、
+  stop 与派发账本不与通用子代理的 `superbot:main` 混用，浏览器 observer/wake 不会被
+  通用任务认领，也不会把主 Bot 结果队列当作浏览器结果通道。
+- 浏览器子代理派发复用 `superbot/subagent.rs` 的 PI-08 dispatcher/policy 扩展面，但
+  只允许 `browser-operator` 角色、`async=true`、`context=fresh` 与非敏感标签
+  `browser:task`；通用 `ALLOWED_DISPATCH_AGENTS` 保持 `scout`/`reviewer` 不变。
+- 模型/思考级别由宿主从本地 Pi 默认设置（`defaultProvider`/`defaultModel`/
+  `defaultThinkingLevel`）解析并用原生 catalog 校验；无法解析或歧义时 fail-closed，
+  不从主 Bot 或浏览器 child 接受模型。
+- B3a 的停止/接管控制走既有 PI-04 `execute_stop_or_interrupt`/verified termination
+  （宿主发起的可信停止，不改写终态 binding）；PI-07 受信任 UI 审批台账的 steer/stop/
+  handoff 与实时 steer 文件收件箱留给 B3b；B3a 对 `steer` 控制消息明确在进度中显示
+  “B3b 接入中”并保持任务继续，不静默丢弃。
+- 生产门禁与默认路径不变：`native_execution_enabled()==false`、默认 legacy planner；
+  gate 打开但平台/原生开关/策略/模型/宿主会话不可用时直接 fail-closed，不静默回退。
+
 ## 旧 planner 回退/移除计划
 
 - **当前（B1）**：默认 `legacy`，旧 Super Bot 浏览器 planner/control 保持原状作为 fallback。

@@ -32,7 +32,7 @@ use anvil_session::native_lifecycle::{
     NativeRunState, NativeSessionBridge, ControlAction, bind_runner_identity,
     capture_parent_identity, execute_stop_or_interrupt, lifecycle_gate, list_processes,
     load_binding, now_unix_ms, parse_subagent_tool_event, parse_subagent_tool_request,
-    read_delivery, tick_session_lifecycle,
+    read_delivery, terminate_owned_runner, tick_session_lifecycle,
 };
 use anvil_session::native_subagents::{
     native_child_environment, native_execution_enabled, native_extension_args,
@@ -50,10 +50,15 @@ use sha2::{Digest, Sha256};
 use crate::session::SessionState;
 
 use super::actions::redact_output;
+use super::browser::operator::BROWSER_OPERATOR_AGENT;
 use super::store::{clean_text, truncate_chars};
 
 /// The host binding owner session for every generic Super Bot subagent run.
 pub(super) const OWNER_SESSION: &str = "superbot:main";
+/// Separate owner session for browser-operator runs (ADR 0010 B3): browser
+/// ticks/controls/ledgers never claim or steal the generic `superbot:main`
+/// observer wakes or deliveries.
+pub(super) const BROWSER_OWNER_SESSION: &str = "superbot:browser";
 /// Default per-dispatch timeout when the request omits `timeoutMs` (10 min).
 pub(super) const DEFAULT_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 /// Hard upper bound shared with the native host deadline (30 min).
@@ -131,6 +136,54 @@ pub(super) struct DispatchOutcome {
     pub run_id: String,
     pub text: String,
     pub error: Option<String>,
+}
+
+/// Which host-owned dispatch surface is being used. The generic action surface
+/// keeps `scout`/`reviewer` only; the browser surface allows exactly the
+/// host-generated `browser-operator` role and its separate owner session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DispatchScope {
+    Generic,
+    Browser,
+}
+
+impl DispatchScope {
+    #[must_use]
+    pub(super) fn owner_session(self) -> &'static str {
+        match self {
+            Self::Generic => OWNER_SESSION,
+            Self::Browser => BROWSER_OWNER_SESSION,
+        }
+    }
+
+    #[must_use]
+    pub(super) fn allows_agent(self, agent: &str) -> bool {
+        match self {
+            Self::Generic => ALLOWED_DISPATCH_AGENTS.contains(&agent),
+            Self::Browser => agent == BROWSER_OPERATOR_AGENT,
+        }
+    }
+
+    fn agent_error(self, agent: &str) -> String {
+        match self {
+            Self::Generic => format!(
+                "agent {:?} is not allowed for generic Super Bot dispatch; only readonly roles {ALLOWED_DISPATCH_AGENTS:?} are allowed (worker/writes disabled)",
+                agent
+            ),
+            Self::Browser => format!(
+                "agent {:?} is not allowed for browser-operator dispatch; only the host-generated {BROWSER_OPERATOR_AGENT:?} role is allowed",
+                agent
+            ),
+        }
+    }
+}
+
+/// One host observer tick for the browser-operator owner session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BrowserObserverTick {
+    pub terminal: bool,
+    pub state: NativeRunState,
+    pub state_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -438,7 +491,7 @@ fn active_cancel_flag(key: &str) -> Option<Arc<AtomicBool>> {
         .and_then(|map| map.get(key).map(|entry| Arc::clone(&entry.cancel)))
 }
 
-fn expected_tool_args(request: &DispatchRequest) -> Result<Value, String> {
+pub(super) fn expected_tool_args(request: &DispatchRequest) -> Result<Value, String> {
     let model_with_thinking = format!("{}:{}", request.model, request.thinking);
     let mut args = Map::new();
     args.insert("agent".to_string(), json!(request.agent));
@@ -460,7 +513,7 @@ fn user_prompt(args: &Value) -> Result<String, String> {
     ))
 }
 
-fn validate_tool_args_against_request(
+pub(super) fn validate_tool_args_against_request(
     raw_args: &Value,
     request: &DispatchRequest,
 ) -> Result<(), String> {
@@ -829,8 +882,9 @@ fn project_records(
     request: &DispatchRequest,
     workspace: &Path,
     parent: Option<anvil_session::native_subagents::ProcessIdentity>,
+    owner_session: &str,
 ) -> Result<(Option<String>, Option<anvil_session::native_lifecycle::NativeRunBinding>), String> {
-    let bridge = NativeSessionBridge::new(data_dir, OWNER_SESSION)?;
+    let bridge = NativeSessionBridge::new(data_dir, owner_session)?;
     let mut context = NativeProjectionContext::new(workspace.to_string_lossy().as_ref());
     context.parent_model = Some((request.provider.clone(), request.model_id.clone()));
     context.catalog = session.native_model_catalog();
@@ -882,11 +936,13 @@ fn payload_binding(
     request: &DispatchRequest,
     workspace: &Path,
     parent: Option<anvil_session::native_subagents::ProcessIdentity>,
+    owner_session: &str,
 ) -> Result<(String, anvil_session::native_lifecycle::NativeRunBinding), String> {
-    let (run_id, binding) = project_records(session, data_dir, records, request, workspace, parent)?;
+    let (run_id, binding) =
+        project_records(session, data_dir, records, request, workspace, parent, owner_session)?;
     let run_id = run_id.ok_or_else(|| "generic subagent receipt did not carry a run id".to_string())?;
     let binding = binding.ok_or_else(|| "generic subagent binding was not created".to_string())?;
-    if binding.owner_session != OWNER_SESSION {
+    if binding.owner_session != owner_session {
         return Err("generic subagent binding owner mismatch".to_string());
     }
     Ok((run_id, binding))
@@ -897,6 +953,25 @@ pub(super) fn dispatch(
     request: &DispatchRequest,
     task_id: Option<&str>,
 ) -> Result<DispatchOutcome, String> {
+    dispatch_with_scope(session, request, task_id, DispatchScope::Generic)
+}
+
+/// Host-side browser-operator dispatch: async `browser-operator` only, separate
+/// owner session `superbot:browser`, exact host-bound policy extension.
+pub(super) fn dispatch_browser(
+    session: &SessionState,
+    request: &DispatchRequest,
+    task_id: Option<&str>,
+) -> Result<DispatchOutcome, String> {
+    dispatch_with_scope(session, request, task_id, DispatchScope::Browser)
+}
+
+fn dispatch_with_scope(
+    session: &SessionState,
+    request: &DispatchRequest,
+    task_id: Option<&str>,
+    scope: DispatchScope,
+) -> Result<DispatchOutcome, String> {
     // Defense in depth: the host action revalidates the exact bound request.
     let validated = validate_model_thinking(session, &request.model, &request.thinking)?;
     if validated.full_id != request.model
@@ -906,13 +981,18 @@ pub(super) fn dispatch(
     {
         return Err("prepared dispatch model binding is inconsistent; prepare again".to_string());
     }
-    if !ALLOWED_DISPATCH_AGENTS.contains(&request.agent.as_str()) {
-        return Err(format!(
-            "agent {:?} is not allowed for generic Super Bot dispatch; only readonly roles {ALLOWED_DISPATCH_AGENTS:?} are allowed (worker/writes disabled)",
-            request.agent
-        ));
+    if !scope.allows_agent(&request.agent) {
+        return Err(scope.agent_error(&request.agent));
     }
     validate_native_role(&request.agent)?;
+    if scope == DispatchScope::Browser {
+        if request.mode != DispatchMode::Async {
+            return Err("browser-operator dispatch must be async; no sync mode switch".to_string());
+        }
+        if request.label.is_none() {
+            return Err("browser-operator dispatch requires a bounded host label".to_string());
+        }
+    }
     if request.brief.trim().is_empty()
         || request.brief.chars().count() > MAX_BRIEF_CHARS
         || request.brief.chars().any(|c| c == '\0')
@@ -947,6 +1027,7 @@ pub(super) fn dispatch(
     let env_map = native_child_environment(&bundle, &data_dir, &parent_env, &[])?;
     let env: Vec<(String, String)> = env_map.into_iter().collect();
 
+    let owner_session = scope.owner_session();
     let key = active_key(task_id);
     let (cancel, key) = register_active(&key)?;
     let launch = (|| -> Result<DispatchOutcome, String> {
@@ -1083,7 +1164,7 @@ pub(super) fn dispatch(
         let outcome = match request.mode {
             DispatchMode::Sync => {
                 let (run_id, binding) =
-                    match payload_binding(session, &data_dir, &records, request, &workspace, parent) {
+                    match payload_binding(session, &data_dir, &records, request, &workspace, parent, owner_session) {
                         Ok(value) => value,
                         Err(error) => {
                             rpc.kill_now();
@@ -1124,6 +1205,7 @@ pub(super) fn dispatch(
                     request,
                     &workspace,
                     parent.clone(),
+                    owner_session,
                 ) {
                     Ok(value) => value,
                     Err(error) => {
@@ -1248,7 +1330,9 @@ pub(super) fn tick(session: &SessionState, run_id: &str) -> Result<TickOutcome, 
             detail,
         });
     }
-    if let Ok(binding) = load_binding(&data_dir, run_id) {
+    if let Ok(binding) = load_binding(&data_dir, run_id)
+        && binding.owner_session == OWNER_SESSION
+    {
         if matches!(
             binding.state,
             NativeRunState::Cancelled | NativeRunState::Interrupted
@@ -1283,6 +1367,76 @@ pub(super) fn tick(session: &SessionState, run_id: &str) -> Result<TickOutcome, 
     Ok(TickOutcome::default())
 }
 
+/// One host observer tick for the browser-operator owner session. Observes the
+/// binding from bounded authoritative artifacts, enforces the host deadline and
+/// binds/registers the runner for app-exit cleanup through the shared PI-04
+/// tick. Any host wake produced for `superbot:browser` is intentionally not
+/// routed to the main Bot result queue; the caller maps the structured result.
+/// Consecutive observer errors are surfaced so the browser loop's bounded
+/// breaker can fail closed.
+pub(super) fn tick_browser(
+    session: &SessionState,
+    run_id: &str,
+) -> Result<BrowserObserverTick, String> {
+    let data_dir = session.data_dir();
+    let now = now_unix_ms();
+    let tick = tick_session_lifecycle(
+        &data_dir,
+        BROWSER_OWNER_SESSION,
+        now,
+        true,
+        Duration::from_millis(DEFAULT_TERMINATION_GRACE_MS),
+    )?;
+    let binding = load_binding(&data_dir, run_id)?;
+    if binding.owner_session != BROWSER_OWNER_SESSION {
+        return Err("browser-operator binding owner mismatch".to_string());
+    }
+    let state = binding.state;
+    let terminal = state.is_terminal();
+    if !terminal && !tick.errors.is_empty() {
+        return Err(format!(
+            "browser-operator observer: {}",
+            truncate_chars(&redact_output(&tick.errors.join("; "), 300), 300)
+        ));
+    }
+    Ok(BrowserObserverTick {
+        terminal,
+        state,
+        state_reason: binding
+            .state_reason
+            .map(|reason| truncate_chars(&redact_output(&reason, 300), 300)),
+    })
+}
+
+/// Host-requested stop/reap for one browser-operator run. Active runs use the
+/// PI-04 verified stop path (same helper as the generic host cancel; PI-07
+/// trusted-UI controls and approval ledger arrive with B3b). A terminal
+/// binding is never rewritten: a residual verified runner, if any, is only
+/// terminated and never signalled by raw pid.
+pub(super) fn stop_browser(session: &SessionState, run_id: &str) -> Result<(), String> {
+    let data_dir = session.data_dir();
+    let mut binding = load_binding(&data_dir, run_id)?;
+    if binding.owner_session != BROWSER_OWNER_SESSION {
+        return Err("browser-operator binding owner mismatch".to_string());
+    }
+    let grace = Duration::from_millis(DEFAULT_TERMINATION_GRACE_MS);
+    if binding.state.is_terminal() {
+        if let Some(identity) = binding.runner.clone() {
+            let parent_pid = binding.parent.as_ref().map(|parent| parent.pid);
+            let _ = terminate_owned_runner(&identity, parent_pid, grace)?;
+        }
+        return Ok(());
+    }
+    execute_stop_or_interrupt(
+        &data_dir,
+        &mut binding,
+        ControlAction::Stop,
+        now_unix_ms(),
+        grace,
+    )?;
+    Ok(())
+}
+
 /// Explicit host stop/cancel for one Super Bot generic dispatch. Ends the
 /// owned runner after identity verification, marks the binding cancelled so no
 /// wake is ever delivered, and flips the launch cancel flag for sync work in
@@ -1302,7 +1456,7 @@ pub(super) fn cancel(
     }
     if let Some(run_id) = run_id {
         match load_binding(&data_dir, run_id) {
-            Ok(mut binding) => {
+            Ok(mut binding) if binding.owner_session == OWNER_SESSION => {
                 if !binding.state.is_terminal() {
                     let _ = execute_stop_or_interrupt(
                         &data_dir,
@@ -1312,6 +1466,11 @@ pub(super) fn cancel(
                         Duration::from_millis(DEFAULT_TERMINATION_GRACE_MS),
                     )?;
                 }
+            }
+            Ok(_) => {
+                return Err(
+                    "generic subagent cancel refuses a binding owned by another session".to_string(),
+                );
             }
             Err(_) => {}
         }

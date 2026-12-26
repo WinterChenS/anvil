@@ -10,6 +10,7 @@
 
 mod control;
 mod host;
+mod native;
 mod observation;
 // B2 host-bound `browser-operator` tool session (loopback tool server,
 // generated agent/extension/binding). Covered here by fake-host and loopback
@@ -29,6 +30,8 @@ mod runner;
 mod guard_tests;
 #[cfg(test)]
 mod loop_tests;
+#[cfg(test)]
+mod native_tests;
 #[cfg(test)]
 mod operator_tests;
 
@@ -155,6 +158,27 @@ fn bundled_pi(app: &AppHandle) -> Result<Arc<BundledPi>, String> {
     Err("superbot browser: 本机 bundled Pi 尚未就绪".to_string())
 }
 
+/// Browser task execution backend. Production keeps `native_execution_enabled()`
+/// false, so the legacy planner is the default; the native `browser-operator`
+/// path only opens when that explicit host constant is true (or through the
+/// internal/test `gate_open` seam passed to the native inner function).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BrowserBackend {
+    Legacy,
+    Native,
+}
+
+/// Pure native-vs-legacy decision helper so the default legacy fallback is
+/// testable without a Tauri app or process.
+#[must_use]
+pub(super) fn browser_backend(native_enabled: bool) -> BrowserBackend {
+    if native_enabled {
+        BrowserBackend::Native
+    } else {
+        BrowserBackend::Legacy
+    }
+}
+
 fn task_dir(app: &AppHandle) -> PathBuf {
     let base = app
         .try_state::<HostState>()
@@ -172,10 +196,15 @@ fn task_dir(app: &AppHandle) -> PathBuf {
 
 /// Browser sub-agent entry promised by the module interface.
 ///
-/// Creates one dedicated isolated tab, starts one bundled Pi planner process
-/// and runs the bounded control loop. Every path cleans up: only the owned tab
-/// is closed (or kept open for user handoff), and the Pi child is stopped and
-/// reaped.
+/// Production defaults to the legacy planner path while
+/// `native_execution_enabled()==false`. When the gate is open, the task runs
+/// through the host-controlled native `browser-operator` lifecycle instead;
+/// any gate/policy/platform/bundle failure there fails closed rather than
+/// silently falling back to the legacy planner.
+///
+/// Both paths hold one `BrowserTaskGuard`; the native path owns its dedicated
+/// tab/tool server/generated files/runner cleanup, while the legacy path keeps
+/// the exact previous behaviour.
 pub(super) fn run(
     app: &AppHandle,
     goal: &str,
@@ -184,6 +213,22 @@ pub(super) fn run(
 ) -> Result<Value, String> {
     let goal = validate_goal(goal)?;
     let _guard = BrowserTaskGuard::acquire()?;
+    let native_enabled = anvil_session::native_subagents::native_execution_enabled();
+    match browser_backend(native_enabled) {
+        BrowserBackend::Legacy => run_legacy(app, &goal, control, progress),
+        BrowserBackend::Native => {
+            native::run_native(app, &goal, control, progress, native_enabled)
+        }
+    }
+}
+
+/// Legacy planner path (default while the native execution gate is closed).
+fn run_legacy(
+    app: &AppHandle,
+    goal: &str,
+    control: &Receiver<Value>,
+    progress: &mut dyn FnMut(Value),
+) -> Result<Value, String> {
     let bundle = bundled_pi(app)?;
     let mut host = AppHost::prepare(app)?;
     let tab_id = host.tab_id().to_string();
@@ -197,7 +242,7 @@ pub(super) fn run(
         }
     };
     let limits = Limits::default();
-    let result = runner::run_agent(&mut host, &mut planner, &goal, control, progress, &limits);
+    let result = runner::run_agent(&mut host, &mut planner, goal, control, progress, &limits);
     let _ = std::fs::remove_dir_all(&dir);
     result
 }

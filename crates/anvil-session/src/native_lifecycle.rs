@@ -1034,6 +1034,242 @@ fn read_bounded(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, String> 
     }
 }
 
+// ---------------------------------------------------------------------------
+// Structured browser-operator result (ADR 0010 B3)
+// ---------------------------------------------------------------------------
+
+/// Bounded structured output produced by the host-generated `browser-operator`
+/// child. The host maps these outcomes itself; upstream completion alone never
+/// decides success, handoff or blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StructuredOutcome {
+    Done,
+    Handoff,
+    Blocked,
+}
+
+impl StructuredOutcome {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Handoff => "handoff",
+            Self::Blocked => "blocked",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "done" => Some(Self::Done),
+            "handoff" => Some(Self::Handoff),
+            "blocked" => Some(Self::Blocked),
+            _ => None,
+        }
+    }
+}
+
+/// One validated structured output (`results[0].structuredOutput`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeStructuredOutput {
+    pub outcome: StructuredOutcome,
+    pub summary: String,
+    pub reason: Option<String>,
+}
+
+/// Bounded view of the host-read async result artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeResultData {
+    pub success: Option<bool>,
+    pub structured: Option<NativeStructuredOutput>,
+}
+
+/// Upper bound for `structuredOutput.summary` (fail closed when exceeded).
+pub const MAX_STRUCTURED_SUMMARY_CHARS: usize = 2_000;
+/// Upper bound for `structuredOutput.reason` (fail closed when exceeded).
+pub const MAX_STRUCTURED_REASON_CHARS: usize = 1_000;
+
+fn native_result_path(
+    data_dir: &Path,
+    binding: &NativeRunBinding,
+) -> Result<Option<PathBuf>, String> {
+    let Some(artifacts) = run_artifact_paths(data_dir, binding)? else {
+        return Ok(None);
+    };
+    let result = artifacts.result;
+    let Some(results_dir) = result.parent().map(Path::to_path_buf) else {
+        return Ok(None);
+    };
+    let (roots, _) = native_subagents::roots(data_dir)?;
+    let temp_root = PathBuf::from(&roots.temp_dir);
+    match std::fs::symlink_metadata(&results_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing symlinked async result directory {}",
+                results_dir.display()
+            ));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!(
+                "async result path {} is not a directory",
+                results_dir.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("stat {}: {error}", results_dir.display())),
+    }
+    let root_real = std::fs::canonicalize(&temp_root).unwrap_or(temp_root);
+    let results_real = std::fs::canonicalize(&results_dir)
+        .map_err(|error| format!("resolve {}: {error}", results_dir.display()))?;
+    if !results_real.starts_with(&root_real) {
+        return Err("async result directory escapes the isolated native temp root".to_string());
+    }
+    match std::fs::symlink_metadata(&result) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!("refusing symlinked async result file {}", result.display()));
+        }
+        Ok(meta) if !meta.is_file() => return Ok(None),
+        Ok(meta) => {
+            if meta.len() > MAX_ARTIFACT_BYTES {
+                return Err(format!(
+                    "async result {} exceeds the bounded read limit of {MAX_ARTIFACT_BYTES} bytes",
+                    result.display()
+                ));
+            }
+            let real = std::fs::canonicalize(&result)
+                .map_err(|error| format!("resolve {}: {error}", result.display()))?;
+            if !real.starts_with(&results_real) {
+                return Err("async result file escapes its result directory".to_string());
+            }
+            Ok(Some(result))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("stat {}: {error}", result.display())),
+    }
+}
+
+/// Read the bounded, run-matched async result JSON for `binding`. Returns
+/// `Ok(None)` for foreground/sync runs or a not-yet-written result; refuses
+/// mismatched run ids, symlinked paths, escaping paths and oversized files.
+pub fn read_native_result(
+    data_dir: &Path,
+    binding: &NativeRunBinding,
+) -> Result<Option<Value>, String> {
+    if binding.mode != NativeRunMode::Async {
+        return Ok(None);
+    }
+    let Some(path) = native_result_path(data_dir, binding)? else {
+        return Ok(None);
+    };
+    let Some(bytes) = read_bounded(&path, MAX_ARTIFACT_BYTES)? else {
+        return Ok(None);
+    };
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("parse async result {}: {error}", path.display()))?;
+    let run_id = run_id_of(&value);
+    if run_id != Some(binding.run_id.as_str()) {
+        return Err(format!(
+            "async result run id {:?} does not match binding {}",
+            run_id, binding.run_id
+        ));
+    }
+    Ok(Some(value))
+}
+
+fn bounded_structured_text(raw: &str, name: &str, max_chars: usize) -> Result<String, String> {
+    if raw.contains('\0') {
+        return Err(format!("structuredOutput.{name} contains NUL"));
+    }
+    if raw.chars().count() > max_chars {
+        return Err(format!(
+            "structuredOutput.{name} exceeds {max_chars} characters"
+        ));
+    }
+    Ok(raw.trim().to_string())
+}
+
+/// Extract and validate `results[0].structuredOutput`. `Ok(None)` means the
+/// artifact had no structured output (fail closed for a browser task); any
+/// malformed value is an error.
+pub fn parse_structured_output(
+    result: &Value,
+) -> Result<Option<NativeStructuredOutput>, String> {
+    let Some(items) = result.get("results").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let Some(first) = items.first() else {
+        return Ok(None);
+    };
+    let Some(raw) = first.get("structuredOutput") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let object = raw
+        .as_object()
+        .ok_or_else(|| "structuredOutput must be an object".to_string())?;
+    let outcome_raw = object
+        .get("outcome")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "structuredOutput.outcome must be a string".to_string())?;
+    let outcome = StructuredOutcome::parse(outcome_raw).ok_or_else(|| {
+        format!("structuredOutput.outcome {outcome_raw:?} must be done, handoff or blocked")
+    })?;
+    let summary_raw = object
+        .get("summary")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "structuredOutput.summary must be a string".to_string())?;
+    let summary = bounded_structured_text(summary_raw, "summary", MAX_STRUCTURED_SUMMARY_CHARS)?;
+    let reason = match object.get("reason") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let cleaned = bounded_structured_text(raw, "reason", MAX_STRUCTURED_REASON_CHARS)?;
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(cleaned)
+            }
+        }
+        Some(_) => return Err("structuredOutput.reason must be a string".to_string()),
+    };
+    Ok(Some(NativeStructuredOutput {
+        outcome,
+        summary,
+        reason,
+    }))
+}
+
+/// Read and validate the structured output from the bounded async result file.
+pub fn read_structured_output(
+    data_dir: &Path,
+    binding: &NativeRunBinding,
+) -> Result<Option<NativeStructuredOutput>, String> {
+    match read_native_result(data_dir, binding)? {
+        Some(value) => parse_structured_output(&value),
+        None => Ok(None),
+    }
+}
+
+/// Read the bounded result metadata a host observer needs (`success` flag and
+/// validated structured output). Never returns transcript text.
+pub fn read_native_result_data(
+    data_dir: &Path,
+    binding: &NativeRunBinding,
+) -> Result<Option<NativeResultData>, String> {
+    let Some(value) = read_native_result(data_dir, binding)? else {
+        return Ok(None);
+    };
+    let success = value.get("success").and_then(Value::as_bool);
+    let structured = parse_structured_output(&value)?;
+    Ok(Some(NativeResultData {
+        success,
+        structured,
+    }))
+}
+
 fn read_tail(path: &Path, max_bytes: u64) -> Result<Option<String>, String> {
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -9570,6 +9806,183 @@ mod tests {
         assert!(capped_evidence.children[0].progress.is_some());
         assert!(capped_evidence.children[1].progress.is_none());
         assert_eq!(capped_evidence.children[1].agent.as_deref(), Some("reviewer"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn structured_result_reader_parses_done_handoff_blocked_and_rejects_malformed() {
+        let (root, data) = native_data("structured-reader");
+        let run_id = test_run_id(101);
+        let binding = create_binding(&data, &draft(&data, &run_id, NativeRunMode::Async))
+            .expect("binding");
+
+        // Missing result file: no data, never a synthetic failure value.
+        assert_eq!(read_native_result_data(&data, &binding).expect("missing"), None);
+        assert_eq!(read_structured_output(&data, &binding).expect("missing structured"), None);
+
+        let base = json!({
+            "id": run_id,
+            "state": "complete",
+            "success": true,
+            "results": [{"structuredOutput": {"outcome": "done", "summary": "  已完成  "}}]
+        });
+        write_result_artifact(&data, &run_id, &base, false);
+        let data_view = read_native_result_data(&data, &binding)
+            .expect("valid result")
+            .expect("present");
+        assert_eq!(data_view.success, Some(true));
+        let structured = data_view.structured.expect("structured");
+        assert_eq!(structured.outcome, StructuredOutcome::Done);
+        assert_eq!(structured.summary, "已完成");
+        assert_eq!(structured.reason, None);
+
+        for (outcome, expected) in [
+            ("handoff", StructuredOutcome::Handoff),
+            ("blocked", StructuredOutcome::Blocked),
+        ] {
+            let value = json!({
+                "id": run_id,
+                "state": "complete",
+                "success": true,
+                "results": [{"structuredOutput": {
+                    "outcome": outcome,
+                    "summary": "summary",
+                    "reason": "reason"
+                }}]
+            });
+            let parsed = parse_structured_output(&value).expect("parse").expect("some");
+            assert_eq!(parsed.outcome, expected);
+            assert_eq!(parsed.summary, "summary");
+            assert_eq!(parsed.reason.as_deref(), Some("reason"));
+        }
+
+        // Missing structured output / results => Ok(None) (host maps to failed).
+        assert_eq!(
+            parse_structured_output(&json!({"results": [{"output": "text only"}]}))
+                .expect("missing structured"),
+            None
+        );
+        assert_eq!(
+            parse_structured_output(&json!({"results": []})).expect("empty results"),
+            None
+        );
+        assert_eq!(
+            parse_structured_output(&json!({"results": [{"structuredOutput": null}]}))
+                .expect("null structured"),
+            None
+        );
+
+        // Malformed values fail closed.
+        for bad in [
+            json!({"results": [{"structuredOutput": "text"}]}),
+            json!({"results": [{"structuredOutput": {"summary": "x"}}]}),
+            json!({"results": [{"structuredOutput": {"outcome": "ok", "summary": "x"}}]}),
+            json!({"results": [{"structuredOutput": {"outcome": "done"}}]}),
+            json!({"results": [{"structuredOutput": {"outcome": "done", "summary": 7}}]}),
+            json!({"results": [{"structuredOutput": {"outcome": "done", "summary": "x", "reason": 1}}]}),
+            json!({"results": [{"structuredOutput": {"outcome": "done", "summary": "a\u{0}b"}}]}),
+            json!({"results": [{"structuredOutput": {
+                "outcome": "done",
+                "summary": "x".repeat(MAX_STRUCTURED_SUMMARY_CHARS + 1)
+            }}]}),
+            json!({"results": [{"structuredOutput": {
+                "outcome": "blocked",
+                "summary": "x",
+                "reason": "y".repeat(MAX_STRUCTURED_REASON_CHARS + 1)
+            }}]}),
+        ] {
+            assert!(
+                parse_structured_output(&bad).is_err(),
+                "malformed structured output must fail: {bad}"
+            );
+        }
+
+        // success=false must be surfaced; the host maps it to failed.
+        let failed = json!({
+            "id": run_id,
+            "state": "complete",
+            "success": false,
+            "results": [{"structuredOutput": {"outcome": "done", "summary": "x"}}]
+        });
+        write_result_artifact(&data, &run_id, &failed, false);
+        let view = read_native_result_data(&data, &binding).expect("view").expect("some");
+        assert_eq!(view.success, Some(false));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn structured_result_reader_validates_paths_isolation_identity_and_size() {
+        let (root, data) = native_data("structured-paths");
+        let run_id = test_run_id(102);
+        let mut binding = create_binding(&data, &draft(&data, &run_id, NativeRunMode::Async))
+            .expect("binding");
+
+        // Run-id mismatch is refused even if valid JSON.
+        let wrong_run = test_run_id(103);
+        write_result_artifact(
+            &data,
+            &run_id,
+            &json!({"id": wrong_run, "success": true, "results": []}),
+            false,
+        );
+        let error = read_native_result(&data, &binding).expect_err("run mismatch");
+        assert!(error.contains("does not match"), "{error}");
+
+        // Malformed JSON is refused.
+        let dir = async_dir_for(&data, &run_id);
+        let base = dir.parent().and_then(Path::parent).expect("base");
+        let results = base.join("async-subagent-results");
+        std::fs::write(results.join(format!("{run_id}.json")), b"{not json").expect("write bad");
+        assert!(read_native_result(&data, &binding).is_err());
+
+        // Oversized artifact is refused before parsing.
+        std::fs::write(
+            results.join(format!("{run_id}.json")),
+            vec![b'x'; (MAX_ARTIFACT_BYTES + 1) as usize],
+        )
+        .expect("write oversize");
+        let error = read_native_result(&data, &binding).expect_err("oversized");
+        assert!(error.contains("bounded read limit"), "{error}");
+        let _ = std::fs::remove_file(results.join(format!("{run_id}.json")));
+
+        // An asyncDir outside the isolated temp root is refused.
+        let mut outside = binding.clone();
+        outside.async_dir = Some(format!(
+            "/tmp/outside/async-subagent-runs/{run_id}"
+        ));
+        let error = read_native_result(&data, &outside).expect_err("outside asyncDir");
+        assert!(error.contains("escapes") || error.contains("temp"), "{error}");
+
+        // A sync binding has no detached result artifact.
+        let sync_run = test_run_id(104);
+        let sync_binding = create_binding(&data, &draft(&data, &sync_run, NativeRunMode::Sync))
+            .expect("sync binding");
+        assert_eq!(read_native_result(&data, &sync_binding).expect("sync"), None);
+
+        // Symlinked result file is refused instead of followed.
+        #[cfg(unix)]
+        {
+            let outside_file = root.join("outside-result.json");
+            std::fs::write(
+                &outside_file,
+                serde_json::to_vec(&json!({"id": run_id, "success": true, "results": []}))
+                    .expect("json"),
+            )
+            .expect("outside");
+            std::os::unix::fs::symlink(
+                &outside_file,
+                results.join(format!("{run_id}.json")),
+            )
+            .expect("symlink");
+            let error = read_native_result(&data, &binding).expect_err("symlink");
+            assert!(error.contains("symlink"), "{error}");
+        }
+
+        // Missing results directory returns None, not an error or synthetic data.
+        let _ = std::fs::remove_dir_all(&results);
+        assert_eq!(read_native_result(&data, &binding).expect("absent"), None);
+        binding.state = NativeRunState::Completed;
         let _ = std::fs::remove_dir_all(&root);
     }
 
