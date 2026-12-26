@@ -9,7 +9,6 @@
 // collects keystroke contents.
 
 import {
-  Fragment,
   useCallback,
   useEffect,
   useMemo,
@@ -66,6 +65,16 @@ import { readImagePreview } from '../../workspace/client'
 import CredentialCard from './CredentialCard'
 import CredentialModal from './CredentialModal'
 import SuperbotSidebar, { type SidebarTab } from './SuperbotSidebar'
+import {
+  buildSuperbotTimeline,
+  SYNTHETIC_APPROVAL_ATTACH,
+  type ApprovalDecision,
+  type BubbleChoiceEntry,
+  type LocalChoice,
+  type LocalPendingChoice,
+  type PendingBubbleEntry,
+  type TimelineEntry,
+} from './timeline'
 import './superbot.css'
 
 /** Minimum interval between `{type:'activity'}` timestamps while proactive is on. */
@@ -129,47 +138,6 @@ function formatRemaining(remainingMs: number): string {
 }
 
 type RunCommand = (key: string | null, command: SuperbotCommand) => Promise<boolean>
-type ApprovalDecision = 'approve' | 'reject'
-
-// Optimistic state for a selected approval choice. The host resolves
-// approvals through `decide` and persists the decision in `approvalHistory`;
-// this keeps the choice immediately visible while the command is in flight and
-// as a fallback for hosts whose snapshot has no history, cleared on unmount.
-interface LocalChoice {
-  approval: SuperbotSnapshot['approvals'][number]
-  decision: ApprovalDecision
-  attachTo: string
-  phase: 'pending' | 'selected'
-}
-
-interface BubbleChoiceEntry {
-  approval: SuperbotSnapshot['approvals'][number]
-  selected: ApprovalDecision | null
-  resolved: boolean
-  expired?: boolean
-  source: 'local' | 'host'
-}
-
-// Optimistic state for a chosen pending option. The host resolves choices
-// through `choose_pending`, removes the pending item and records the choice in
-// `pendingHistory`; the real appended user message is the echo.
-interface LocalPendingChoice {
-  pending: SuperbotSnapshot['pending'][number]
-  selectedIndex: number
-  phase: 'pending' | 'selected'
-  expired: boolean
-}
-
-interface PendingBubbleEntry {
-  pending: SuperbotSnapshot['pending'][number]
-  selectedIndex: number | null
-  resolved: boolean
-  expired: boolean
-  source: 'local' | 'host'
-  optimisticEcho: string | null
-}
-
-const SYNTHETIC_APPROVAL_ATTACH = 'superbot:approval-synthetic'
 
 function formatAttachmentBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
@@ -1717,17 +1685,6 @@ export default function SuperbotPage() {
   const liveTasks = snapshot ? snapshot.tasks.filter(isLiveTask) : []
   const hasLiveTasks = liveTasks.length > 0
 
-  // An `awaiting_approval` action task is the host's bookkeeping twin of the
-  // approval card rendered inside the latest assistant bubble. Showing both
-  // repeats one decision as two cards, so the task card yields to the
-  // in-bubble approval while approvals exist; a task with no approval (older
-  // or partial snapshot) still shows its own card.
-  const inlineTasks = snapshot
-    ? snapshot.tasks.filter(
-        (task) => !(task.status === 'awaiting_approval' && snapshot.approvals.length > 0),
-      )
-    : []
-
   const presenceStatus = !snapshot
     ? 'disabled'
     : !snapshot.enabled
@@ -1752,21 +1709,9 @@ export default function SuperbotPage() {
     Object.keys(localChoices).length === 0 &&
     Object.keys(localPendingChoices).length === 0
 
-  // Pending approvals answer the most recent Super Bot reply, so their
-  // decision cards render inside that assistant bubble. A snapshot with no
-  // assistant message still gets an assistant bubble carrying the decision.
-  // Locally selected choices stay attached to the reply they were chosen on,
-  // so the original card remains visible in its selected state.
-  const lastAssistantId =
-    snapshot?.messages
-      .slice()
-      .reverse()
-      .find((message) => message.role === 'assistant')?.id ?? null
-
-  // A single animated emoji placeholder stands at the start of the pending
-  // assistant reply while a turn after the latest user message is still busy.
-  // It exposes no tool, action, thought or search-process text; task cards and
-  // approvals remain separate real records. It disappears as soon as the next
+  // A single animated emoji placeholder stands at the tail after the latest
+  // user message while a turn is still busy. It exposes no tool, action,
+  // thought or search-process text; it disappears as soon as the next
   // assistant reply lands, the bot settles, is disabled or the read errors.
   const lastUserIndex = snapshot
     ? snapshot.messages.reduce((index, message, at) => (message.role === 'user' ? at : index), -1)
@@ -1782,127 +1727,21 @@ export default function SuperbotPage() {
     lastUserIndex >= 0 &&
     !assistantAfterUser
 
-  const approvalEntriesForTarget = (targetId: string): BubbleChoiceEntry[] => {
-    if (!snapshot) return []
-    const entries: BubbleChoiceEntry[] = []
-    const seen = new Set<string>()
-    const currentTarget = lastAssistantId ?? SYNTHETIC_APPROVAL_ATTACH
-    if (targetId === currentTarget) {
-      for (const approval of snapshot.approvals) {
-        const local = localChoices[approval.id]
-        entries.push({
-          approval,
-          selected: local?.phase === 'pending' ? local.decision : null,
-          resolved: false,
-          source: 'local',
-        })
-        seen.add(approval.id)
-      }
-    }
-    for (const choice of Object.values(localChoices)) {
-      if (choice.attachTo !== targetId || seen.has(choice.approval.id)) continue
-      if (snapshot.approvals.some((approval) => approval.id === choice.approval.id)) continue
-      entries.push({
-        approval: choice.approval,
-        selected: choice.decision,
-        resolved: true,
-        source: 'local',
-      })
-      seen.add(choice.approval.id)
-    }
-    // Host-persisted history restores the resolved card (selected option with
-    // checkmark, other disabled) and its user echo after remount/refresh/restart.
-    for (const entry of snapshot.approvalHistory) {
-      if (entry.anchorMessageId !== targetId || seen.has(entry.id)) continue
-      if (snapshot.approvals.some((approval) => approval.id === entry.id)) continue
-      if (localChoices[entry.id]) continue
-      const selected: ApprovalDecision | null =
-        entry.decision === 'approved' ? 'approve' : entry.decision === 'rejected' ? 'reject' : null
-      entries.push({
-        approval: {
-          id: entry.id,
-          title: entry.title,
-          preview: entry.preview,
-          expiresAt: entry.decidedAt,
-        },
-        selected,
-        resolved: true,
-        expired: entry.decision === 'expired',
-        source: 'host',
-      })
-      seen.add(entry.id)
-    }
-    return entries
-  }
-
-  // Pending choices attach to their captured assistant reply (or the synthetic
-  // bubble when there was none). Live choices show the optimistic selection
-  // while the real command is in flight; host history restores the resolved
-  // card after remount/restart. The echo is the real appended user message.
-  const pendingEntriesForTarget = (targetId: string): PendingBubbleEntry[] => {
-    if (!snapshot) return []
-    const entries: PendingBubbleEntry[] = []
-    const seen = new Set<string>()
-    const liveIds = new Set(snapshot.pending.map((item) => item.id))
-    const targetOf = (anchor: string | null) => anchor ?? SYNTHETIC_APPROVAL_ATTACH
-    for (const item of snapshot.pending) {
-      if (targetOf(item.anchorMessageId) !== targetId) continue
-      const local = localPendingChoices[item.id]
-      const optimisticText =
-        local && local.phase === 'pending' && !local.expired
-          ? (item.options[local.selectedIndex] ?? null)
-          : null
-      entries.push({
-        pending: item,
-        selectedIndex: local && !local.expired ? local.selectedIndex : null,
-        resolved: Boolean(local && !local.expired),
-        expired: Boolean(local?.expired),
-        source: local ? 'local' : 'host',
-        optimisticEcho: optimisticText,
-      })
-      seen.add(item.id)
-    }
-    for (const choice of Object.values(localPendingChoices)) {
-      if (seen.has(choice.pending.id)) continue
-      if (targetOf(choice.pending.anchorMessageId) !== targetId) continue
-      if (snapshot.pendingHistory.some((entry) => entry.id === choice.pending.id)) continue
-      if (choice.expired && !liveIds.has(choice.pending.id)) continue
-      entries.push({
-        pending: choice.pending,
-        selectedIndex: choice.expired ? null : choice.selectedIndex,
-        resolved: !choice.expired,
-        expired: choice.expired,
-        source: 'local',
-        optimisticEcho: null,
-      })
-      seen.add(choice.pending.id)
-    }
-    for (const entry of snapshot.pendingHistory) {
-      if (targetOf(entry.anchorMessageId) !== targetId) continue
-      if (seen.has(entry.id)) continue
-      if (liveIds.has(entry.id)) continue
-      entries.push({
-        pending: {
-          id: entry.id,
-          title: entry.title,
-          background: entry.background,
-          options: entry.options,
-          next: entry.next,
-          at: entry.at,
-          anchorMessageId: entry.anchorMessageId,
-        },
-        selectedIndex: entry.selectedIndex,
-        resolved: true,
-        expired: false,
-        source: 'host',
-        optimisticEcho: null,
-      })
-      seen.add(entry.id)
-    }
-    return entries
-  }
-  const syntheticEntries = approvalEntriesForTarget(SYNTHETIC_APPROVAL_ATTACH)
-  const syntheticPendings = pendingEntriesForTarget(SYNTHETIC_APPROVAL_ATTACH)
+  // One unified chronological timeline built from host timestamps and anchors:
+  // cards stay at their original assistant reply even after later user or
+  // assistant messages arrive, tasks interleave inline and echoes sit at their
+  // real decision/message time.
+  const timeline = useMemo(
+    () => (snapshot ? buildSuperbotTimeline(snapshot, localChoices, localPendingChoices) : []),
+    [snapshot, localChoices, localPendingChoices],
+  )
+  const taskGroupCount = timeline.filter((entry) => entry.kind === 'tasks').length
+  const syntheticApprovalCount = timeline.filter(
+    (entry) => entry.kind === 'synthetic' && entry.approvals.length > 0,
+  ).length
+  const syntheticPendingCount = timeline.filter(
+    (entry) => entry.kind === 'synthetic' && entry.approvals.length === 0,
+  ).length
 
   const pageState = snapshot
     ? readFailure
@@ -1947,6 +1786,246 @@ export default function SuperbotPage() {
         </button>
       </div>
     ) : null
+
+  const renderTimelineEntry = (entry: TimelineEntry) => {
+    if (entry.kind === 'echo') {
+      const echo = entry.echo
+      if (echo.kind === 'approval') {
+        return (
+          <li
+            key={entry.key}
+            data-timeline-key={entry.key}
+            className="sb-message sb-message-user"
+            data-role="user"
+            data-source={echo.source}
+            data-local={echo.source === 'local' ? 'true' : undefined}
+            data-testid={`superbot-choice-echo-${echo.id}`}
+          >
+            <div className="sb-bubble-wrap">
+              <span className="sb-sr-only sb-role">{t(ROLE_KEYS.user)}</span>
+              <div className="sb-bubble sb-bubble-user">
+                <p className="sb-message-text selectable">
+                  {t(
+                    echo.selected === 'approve'
+                      ? 'superbot.approval.approve'
+                      : 'superbot.approval.reject',
+                  )}
+                </p>
+              </div>
+            </div>
+          </li>
+        )
+      }
+      return (
+        <li
+          key={entry.key}
+          data-timeline-key={entry.key}
+          className="sb-message sb-message-user"
+          data-role="user"
+          data-source="local"
+          data-local="true"
+          data-testid={`superbot-pending-echo-${echo.id}`}
+        >
+          <div className="sb-bubble-wrap">
+            <span className="sb-sr-only sb-role">{t(ROLE_KEYS.user)}</span>
+            <div className="sb-bubble sb-bubble-user">
+              <p className="sb-message-text selectable">{echo.text}</p>
+            </div>
+          </div>
+        </li>
+      )
+    }
+    if (entry.kind === 'tasks') {
+      const singleGroup = taskGroupCount === 1
+      return (
+        <li
+          key={entry.key}
+          data-timeline-key={entry.key}
+          className="sb-message sb-message-task"
+          data-role="task"
+          data-task-group={entry.tasks.map((task) => task.id).join(',')}
+        >
+          <section
+            className="sb-inline-group sb-inline-tasks"
+            data-testid={
+              singleGroup ? 'superbot-inline-tasks' : `superbot-inline-tasks-${entry.tasks[0]?.id ?? 'group'}`
+            }
+            aria-label={t('superbot.tasks.title')}
+          >
+            <h2 className="sb-sr-only">{t('superbot.tasks.title')}</h2>
+            <div className="sb-task-list">
+              {entry.tasks.map((task) => (
+                <TaskCard
+                  key={task.id}
+                  task={task}
+                  pending={pending}
+                  onCommand={sendCommand}
+                  t={t}
+                  language={language}
+                  loadImage={loadAttachmentImage}
+                  credentialSaved={credentialSaved}
+                  onOpenHtml={(attachment) => void openAttachmentHtml(attachment)}
+                  onOpenImage={(attachment) => setImagePreview(attachment)}
+                  onOpenFile={(attachment) => void runAttachmentPathCommand('path_open', attachment)}
+                  onRevealFile={(attachment) =>
+                    void runAttachmentPathCommand('path_reveal', attachment)
+                  }
+                  onOpenCredential={openCredentialRequest}
+                  navigateSchedule={navigateSchedule}
+                />
+              ))}
+            </div>
+          </section>
+        </li>
+      )
+    }
+    if (entry.kind === 'synthetic') {
+      return (
+        <li
+          key={entry.key}
+          data-timeline-key={entry.key}
+          className="sb-message sb-message-assistant has-attachments sb-message-approval-only"
+          data-role="assistant"
+          data-timeline-kind="synthetic"
+          data-testid={
+            entry.approvals.length > 0
+              ? syntheticApprovalCount === 1
+                ? 'superbot-approval-message'
+                : `superbot-approval-message:${entry.key}`
+              : syntheticPendingCount === 1
+                ? 'superbot-pending-message'
+                : `superbot-pending-message:${entry.key}`
+          }
+        >
+          <div className="sb-bubble-wrap">
+            <span className="sb-sr-only sb-role">{t(ROLE_KEYS.assistant)}</span>
+            <div className="sb-bubble sb-bubble-assistant has-attachments">
+              <p className="sb-message-text selectable">
+                {t(
+                  entry.approvals.length > 0
+                    ? 'superbot.approval.bubbleLead'
+                    : 'superbot.pending.bubbleLead',
+                )}
+              </p>
+              <BubbleAttachments
+                entries={entry.approvals}
+                pendings={entry.pendings}
+                now={now}
+                pending={pending}
+                onDecide={(approval, decision) =>
+                  void decideApproval(SYNTHETIC_APPROVAL_ATTACH, approval, decision)
+                }
+                onChoose={(item, optionIndex) => void choosePending(item, optionIndex)}
+                t={t}
+                language={language}
+              />
+            </div>
+          </div>
+        </li>
+      )
+    }
+    const message = entry.message
+    const clock = formatClock(message.at, language)
+    const timestamp = (
+      <time className="sb-sr-only" dateTime={new Date(message.at).toISOString()}>
+        {clock}
+      </time>
+    )
+    if (message.role === 'user') {
+      return (
+        <li
+          key={entry.key}
+          data-timeline-key={entry.key}
+          className="sb-message sb-message-user"
+          data-role="user"
+          data-testid={`superbot-message-${message.id}`}
+        >
+          <div className="sb-bubble-wrap">
+            <span className="sb-sr-only sb-role">{t(ROLE_KEYS.user)}</span>
+            {timestamp}
+            <div className="sb-bubble sb-bubble-user">
+              <p className="sb-message-text selectable">{message.text}</p>
+            </div>
+          </div>
+        </li>
+      )
+    }
+    if (message.role === 'assistant') {
+      const entries = entry.approvals
+      const pendings = entry.pendings
+      const attachApprovals = entries.length > 0 || pendings.length > 0
+      return (
+        <li
+          key={entry.key}
+          data-timeline-key={entry.key}
+          className={`sb-message sb-message-assistant${attachApprovals ? ' has-attachments' : ''}`}
+          data-role="assistant"
+          data-testid={`superbot-message-${message.id}`}
+        >
+          <div className="sb-bubble-wrap">
+            <span className="sb-sr-only sb-role">{t(ROLE_KEYS.assistant)}</span>
+            {timestamp}
+            <div
+              className={`sb-bubble sb-bubble-assistant${attachApprovals ? ' has-attachments' : ''}`}
+            >
+              <p className="sb-message-text selectable">{message.text}</p>
+              {attachApprovals ? (
+                <BubbleAttachments
+                  entries={entries}
+                  pendings={pendings}
+                  now={now}
+                  pending={pending}
+                  onDecide={(approval, decision) =>
+                    void decideApproval(message.id, approval, decision)
+                  }
+                  onChoose={(item, optionIndex) => void choosePending(item, optionIndex)}
+                  t={t}
+                  language={language}
+                />
+              ) : null}
+            </div>
+          </div>
+        </li>
+      )
+    }
+    if (message.role === 'followup') {
+      return (
+        <li
+          key={entry.key}
+          data-timeline-key={entry.key}
+          className="sb-message sb-message-followup"
+          data-role="followup"
+          data-testid={`superbot-message-${message.id}`}
+        >
+          <div className="sb-bubble-wrap">
+            {timestamp}
+            <div className="sb-bubble sb-bubble-followup">
+              <span className="sb-followup-badge">
+                <Icon name="zap" size={12} />
+                <span className="sb-role">{t(ROLE_KEYS.followup)}</span>
+              </span>
+              <p className="sb-message-text selectable">{message.text}</p>
+            </div>
+          </div>
+        </li>
+      )
+    }
+    return (
+      <li
+        key={entry.key}
+        data-timeline-key={entry.key}
+        className="sb-message sb-message-system"
+        data-role="system"
+        data-testid={`superbot-message-${message.id}`}
+      >
+        <div className="sb-system-chip">
+          <span className="sb-sr-only sb-role">{t(ROLE_KEYS.system)}</span>
+          <p className="sb-system-text selectable">{message.text}</p>
+          {timestamp}
+        </div>
+      </li>
+    )
+  }
 
   return (
     <section
@@ -2231,154 +2310,9 @@ export default function SuperbotPage() {
                   </div>
                 ) : null}
 
-                {snapshot.messages.length > 0 ? (
+                {timeline.length > 0 ? (
                   <ol className="sb-messages" data-testid="superbot-messages">
-                    {snapshot.messages.map((message) => {
-                      const clock = formatClock(message.at, language)
-                      const timestamp = (
-                        <time
-                          className="sb-sr-only"
-                          dateTime={new Date(message.at).toISOString()}
-                        >
-                          {clock}
-                        </time>
-                      )
-                      if (message.role === 'user') {
-                        return (
-                          <li
-                            key={message.id}
-                            className="sb-message sb-message-user"
-                            data-role="user"
-                            data-testid={`superbot-message-${message.id}`}
-                          >
-                            <div className="sb-bubble-wrap">
-                              <span className="sb-sr-only sb-role">{t(ROLE_KEYS.user)}</span>
-                              {timestamp}
-                              <div className="sb-bubble sb-bubble-user">
-                                <p className="sb-message-text selectable">{message.text}</p>
-                              </div>
-                            </div>
-                          </li>
-                        )
-                      }
-                      if (message.role === 'assistant') {
-                        const entries = approvalEntriesForTarget(message.id)
-                        const pendings = pendingEntriesForTarget(message.id)
-                        const attachApprovals = entries.length > 0 || pendings.length > 0
-                        const echoes = entries.filter((entry) => entry.selected !== null)
-                        const pendingEchoes = pendings.filter((entry) => entry.optimisticEcho !== null)
-                        return (
-                          <Fragment key={message.id}>
-                            <li
-                              className={`sb-message sb-message-assistant${attachApprovals ? ' has-attachments' : ''}`}
-                              data-role="assistant"
-                              data-testid={`superbot-message-${message.id}`}
-                            >
-                              <div className="sb-bubble-wrap">
-                                <span className="sb-sr-only sb-role">{t(ROLE_KEYS.assistant)}</span>
-                                {timestamp}
-                                <div
-                                  className={`sb-bubble sb-bubble-assistant${attachApprovals ? ' has-attachments' : ''}`}
-                                >
-                                  <p className="sb-message-text selectable">{message.text}</p>
-                                  {attachApprovals ? (
-                                    <BubbleAttachments
-                                      entries={entries}
-                                      pendings={pendings}
-                                      now={now}
-                                      pending={pending}
-                                      onDecide={(approval, decision) =>
-                                        void decideApproval(message.id, approval, decision)
-                                      }
-                                      onChoose={(item, optionIndex) =>
-                                        void choosePending(item, optionIndex)
-                                      }
-                                      t={t}
-                                      language={language}
-                                    />
-                                  ) : null}
-                                </div>
-                              </div>
-                            </li>
-                            {echoes.map((echo) => (
-                              <li
-                                key={`choice-echo-${echo.approval.id}`}
-                                className="sb-message sb-message-user"
-                                data-role="user"
-                                data-source={echo.source}
-                                data-local={echo.source === 'local' ? 'true' : undefined}
-                                data-testid={`superbot-choice-echo-${echo.approval.id}`}
-                              >
-                                <div className="sb-bubble-wrap">
-                                  <span className="sb-sr-only sb-role">{t(ROLE_KEYS.user)}</span>
-                                  <div className="sb-bubble sb-bubble-user">
-                                    <p className="sb-message-text selectable">
-                                      {t(
-                                        echo.selected === 'approve'
-                                          ? 'superbot.approval.approve'
-                                          : 'superbot.approval.reject',
-                                      )}
-                                    </p>
-                                  </div>
-                                </div>
-                              </li>
-                            ))}
-                            {pendingEchoes.map((echo) => (
-                              <li
-                                key={`pending-echo-${echo.pending.id}`}
-                                className="sb-message sb-message-user"
-                                data-role="user"
-                                data-source="local"
-                                data-local="true"
-                                data-testid={`superbot-pending-echo-${echo.pending.id}`}
-                              >
-                                <div className="sb-bubble-wrap">
-                                  <span className="sb-sr-only sb-role">{t(ROLE_KEYS.user)}</span>
-                                  <div className="sb-bubble sb-bubble-user">
-                                    <p className="sb-message-text selectable">{echo.optimisticEcho}</p>
-                                  </div>
-                                </div>
-                              </li>
-                            ))}
-                          </Fragment>
-                        )
-                      }
-                      if (message.role === 'followup') {
-                        return (
-                          <li
-                            key={message.id}
-                            className="sb-message sb-message-followup"
-                            data-role="followup"
-                            data-testid={`superbot-message-${message.id}`}
-                          >
-                            <div className="sb-bubble-wrap">
-                              {timestamp}
-                              <div className="sb-bubble sb-bubble-followup">
-                                <span className="sb-followup-badge">
-                                  <Icon name="zap" size={12} />
-                                  <span className="sb-role">{t(ROLE_KEYS.followup)}</span>
-                                </span>
-                                <p className="sb-message-text selectable">{message.text}</p>
-                              </div>
-                            </div>
-                          </li>
-                        )
-                      }
-                      return (
-                        <li
-                          key={message.id}
-                          className="sb-message sb-message-system"
-                          data-role="system"
-                          data-testid={`superbot-message-${message.id}`}
-                        >
-                          <div className="sb-system-chip">
-                            <span className="sb-sr-only sb-role">{t(ROLE_KEYS.system)}</span>
-                            <p className="sb-system-text selectable">{message.text}</p>
-                            {timestamp}
-                          </div>
-                        </li>
-                      )
-                    })}
+                    {timeline.map((entry) => renderTimelineEntry(entry))}
                   </ol>
                 ) : null}
 
@@ -2401,125 +2335,6 @@ export default function SuperbotPage() {
                       </div>
                     </div>
                   </div>
-                ) : null}
-
-                {syntheticEntries.length > 0 || syntheticPendings.length > 0 ? (
-                  <Fragment>
-                    <div
-                      className="sb-message sb-message-assistant has-attachments sb-message-approval-only"
-                      data-role="assistant"
-                      data-testid={
-                        syntheticEntries.length > 0
-                          ? 'superbot-approval-message'
-                          : 'superbot-pending-message'
-                      }
-                    >
-                      <div className="sb-bubble-wrap">
-                        <span className="sb-sr-only sb-role">{t(ROLE_KEYS.assistant)}</span>
-                        <div className="sb-bubble sb-bubble-assistant has-attachments">
-                          <p className="sb-message-text selectable">
-                            {t(
-                              syntheticEntries.length > 0
-                                ? 'superbot.approval.bubbleLead'
-                                : 'superbot.pending.bubbleLead',
-                            )}
-                          </p>
-                          <BubbleAttachments
-                            entries={syntheticEntries}
-                            pendings={syntheticPendings}
-                            now={now}
-                            pending={pending}
-                            onDecide={(approval, decision) =>
-                              void decideApproval(SYNTHETIC_APPROVAL_ATTACH, approval, decision)
-                            }
-                            onChoose={(item, optionIndex) =>
-                              void choosePending(item, optionIndex)
-                            }
-                            t={t}
-                            language={language}
-                          />
-                        </div>
-                      </div>
-                    </div>
-                    {syntheticEntries
-                      .filter((entry) => entry.selected !== null)
-                      .map((echo) => (
-                        <div
-                          key={`choice-echo-${echo.approval.id}`}
-                          className="sb-message sb-message-user"
-                          data-role="user"
-                          data-source={echo.source}
-                          data-local={echo.source === 'local' ? 'true' : undefined}
-                          data-testid={`superbot-choice-echo-${echo.approval.id}`}
-                        >
-                          <div className="sb-bubble-wrap">
-                            <span className="sb-sr-only sb-role">{t(ROLE_KEYS.user)}</span>
-                            <div className="sb-bubble sb-bubble-user">
-                              <p className="sb-message-text selectable">
-                                {t(
-                                  echo.selected === 'approve'
-                                    ? 'superbot.approval.approve'
-                                    : 'superbot.approval.reject',
-                                )}
-                              </p>
-                            </div>
-                          </div>
-                        </div>
-                      ))}
-                    {syntheticPendings
-                      .filter((entry) => entry.optimisticEcho !== null)
-                      .map((echo) => (
-                        <div
-                          key={`pending-echo-${echo.pending.id}`}
-                          className="sb-message sb-message-user"
-                          data-role="user"
-                          data-source="local"
-                          data-local="true"
-                          data-testid={`superbot-pending-echo-${echo.pending.id}`}
-                        >
-                          <div className="sb-bubble-wrap">
-                            <span className="sb-sr-only sb-role">{t(ROLE_KEYS.user)}</span>
-                            <div className="sb-bubble sb-bubble-user">
-                              <p className="sb-message-text selectable">{echo.optimisticEcho}</p>
-                            </div>
-                          </div>
-                        </div>
-                      ))}
-                  </Fragment>
-                ) : null}
-
-                {inlineTasks.length > 0 ? (
-                  <section
-                    className="sb-inline-group sb-inline-tasks"
-                    data-testid="superbot-inline-tasks"
-                    aria-label={t('superbot.tasks.title')}
-                  >
-                    <h2 className="sb-sr-only">{t('superbot.tasks.title')}</h2>
-                    <div className="sb-task-list">
-                      {inlineTasks.map((task) => (
-                        <TaskCard
-                          key={task.id}
-                          task={task}
-                          pending={pending}
-                          onCommand={sendCommand}
-                          t={t}
-                          language={language}
-                          loadImage={loadAttachmentImage}
-                          credentialSaved={credentialSaved}
-                          onOpenHtml={(attachment) => void openAttachmentHtml(attachment)}
-                          onOpenImage={(attachment) => setImagePreview(attachment)}
-                          onOpenFile={(attachment) =>
-                            void runAttachmentPathCommand('path_open', attachment)
-                          }
-                          onRevealFile={(attachment) =>
-                            void runAttachmentPathCommand('path_reveal', attachment)
-                          }
-                          onOpenCredential={openCredentialRequest}
-                          navigateSchedule={navigateSchedule}
-                        />
-                      ))}
-                    </div>
-                  </section>
                 ) : null}
               </div>
             </div>

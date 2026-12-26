@@ -598,7 +598,8 @@ html[data-window-chrome="linux"] .sb-topbar {
 }
 
 .sb-message-assistant,
-.sb-message-followup {
+.sb-message-followup,
+.sb-message-task {
   justify-content: flex-start;
 }
 

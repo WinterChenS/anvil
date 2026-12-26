@@ -93,6 +93,13 @@ export interface SuperbotTask {
   tabId?: string
   /** Host-derived attachment cards; unknown future kinds are ignored here. */
   attachments?: SuperbotAttachment[]
+  /**
+   * Assistant reply the task was requested from; `null` when the turn had no
+   * reply. Absent on older hosts (the UI then falls back deterministically).
+   */
+  anchorMessageId?: string | null
+  /** Host creation time in Unix ms; 0 on older saved tasks. */
+  createdAt?: number
 }
 
 export interface SuperbotApproval {
@@ -101,6 +108,14 @@ export interface SuperbotApproval {
   preview: string
   /** Unix milliseconds; the UI shows the host value and never assumes a TTL. */
   expiresAt: number
+  /**
+   * Assistant reply the approval card belongs to; `null` means a synthetic
+   * card without a reply. Absent on older hosts (the UI then attaches it to
+   * the latest assistant reply like the legacy layout).
+   */
+  anchorMessageId?: string | null
+  /** Host creation time in Unix ms; absent on older hosts. */
+  createdAt?: number
 }
 
 export type SuperbotApprovalDecision = 'approved' | 'rejected' | 'expired'
@@ -274,6 +289,16 @@ function readTask(value: unknown, index: number): SuperbotTask {
     })
     task.attachments = attachments
   }
+  if (raw.anchorMessageId !== undefined) {
+    task.anchorMessageId = anchorField(raw, `tasks[${index}]`)
+  }
+  if (raw.createdAt !== undefined) {
+    const createdAt = numberField(raw, 'createdAt')
+    if (!Number.isInteger(createdAt) || createdAt < 0) {
+      throw invalid(`tasks[${index}].createdAt must be a non-negative integer`)
+    }
+    task.createdAt = createdAt
+  }
   return task
 }
 
@@ -385,12 +410,23 @@ function readCredentialField(value: unknown, label: string): SuperbotCredentialF
 
 function readApproval(value: unknown, index: number): SuperbotApproval {
   const raw = record(value, `approvals[${index}]`)
-  return {
+  const approval: SuperbotApproval = {
     id: stringField(raw, 'id'),
     title: stringField(raw, 'title'),
     preview: stringField(raw, 'preview'),
     expiresAt: numberField(raw, 'expiresAt'),
   }
+  if (raw.anchorMessageId !== undefined) {
+    approval.anchorMessageId = anchorField(raw, `approvals[${index}]`)
+  }
+  if (raw.createdAt !== undefined) {
+    const createdAt = numberField(raw, 'createdAt')
+    if (!Number.isInteger(createdAt) || createdAt < 0) {
+      throw invalid(`approvals[${index}].createdAt must be a non-negative integer`)
+    }
+    approval.createdAt = createdAt
+  }
+  return approval
 }
 
 function readApprovalHistory(value: unknown, index: number): SuperbotApprovalHistoryEntry {
@@ -422,6 +458,15 @@ function stringArrayField(raw: Record<string, unknown>, key: string): string[] {
   return [...(value as string[])]
 }
 
+/**
+ * Options are optional shortcuts in the generic card schema: a missing or
+ * null list is tolerated as an empty list while a present list stays strict.
+ */
+function optionalStringArrayField(raw: Record<string, unknown>, key: string): string[] {
+  if (raw[key] === undefined || raw[key] === null) return []
+  return stringArrayField(raw, key)
+}
+
 function anchorField(raw: Record<string, unknown>, label: string): string | null {
   const anchor = raw.anchorMessageId
   if (anchor !== undefined && anchor !== null && typeof anchor !== 'string') {
@@ -436,7 +481,7 @@ function readPending(value: unknown, index: number): SuperbotPending {
     id: stringField(raw, 'id'),
     title: stringField(raw, 'title'),
     background: stringField(raw, 'background'),
-    options: stringArrayField(raw, 'options'),
+    options: optionalStringArrayField(raw, 'options'),
     next: stringField(raw, 'next'),
     at: numberField(raw, 'at'),
     anchorMessageId: anchorField(raw, `pending[${index}]`),
@@ -453,7 +498,7 @@ function readPendingHistory(value: unknown, index: number): SuperbotPendingHisto
     id: stringField(raw, 'id'),
     title: stringField(raw, 'title'),
     background: stringField(raw, 'background'),
-    options: stringArrayField(raw, 'options'),
+    options: optionalStringArrayField(raw, 'options'),
     next: stringField(raw, 'next'),
     selectedIndex,
     selectedText: stringField(raw, 'selectedText'),
