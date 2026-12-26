@@ -35,7 +35,8 @@ pub fn set_preferences(
 
 /// Send one system notification to verify the platform permission and the
 /// configured language. Uses the same delivery path as turn-completion
-/// notifications, and works even when `notifyOnCompletion` is switched off.
+/// notifications, and works even when `notifyOnCompletion` is switched off or
+/// the main window is focused.
 ///
 /// Must stay async and run `send_test` on a blocking worker: macOS and Windows
 /// delivery posts work to the main thread with `run_on_main_thread` and then

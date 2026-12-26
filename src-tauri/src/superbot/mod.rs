@@ -91,6 +91,14 @@ pub(crate) trait Backend: Send + Sync {
     fn perform(&self, _task_id: &str, prepared: &Value, approved: bool) -> Result<Value, String> {
         self.execute(prepared, approved)
     }
+    /// One assistant reply was appended to the timeline. The default is a
+    /// no-op so test doubles and hosts without a notification service keep
+    /// compiling; production binds it to the shared notification path.
+    fn notify_assistant(&self, _message_id: &str, _text: &str) {}
+    /// One proactive follow-up was appended to the timeline. The default is a
+    /// no-op so test doubles and hosts without a notification service keep
+    /// compiling; production binds it to the shared notification path.
+    fn notify_followup(&self, _message_id: &str, _text: &str) {}
     /// One host observation/wake tick for a generic subagent run.
     fn tick_subagent(&self, _task_id: &str, _run_id: &str) -> Result<SubagentTick, String> {
         Err("superbot: generic subagent observer is unavailable".to_string())
@@ -645,6 +653,12 @@ impl Superbot {
             message
         };
         self.emit();
+        if !message.text.trim().is_empty() {
+            // Notify after the coordinator lock is released, the timeline is
+            // persisted and the UI has been told to refresh; a host delivery
+            // failure can never affect the proactive turn.
+            self.backend.notify_followup(&message.id, &message.text);
+        }
         Ok(Some(serde_json::to_value(&message).unwrap_or_else(|_| json!({}))))
     }
 
@@ -1527,7 +1541,12 @@ impl Superbot {
         let anchor = if reply.is_empty() {
             None
         } else {
-            Some(self.append_message("assistant", reply, at))
+            let message_id = self.append_message("assistant", reply.clone(), at);
+            // `append_message` has released the coordinator lock and persisted;
+            // notify after that so host delivery never runs inside the critical
+            // section and a notification failure cannot affect the turn.
+            self.backend.notify_assistant(&message_id, &reply);
+            Some(message_id)
         };
         let mut operations: Vec<Operation> = Vec::new();
         let mut errors: Vec<String> = Vec::new();

@@ -73,8 +73,8 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `settings.language.notice.readFailed` | 语言设置读取失败，已回退到简体中文 | Could not read the language setting; reverted to Chinese |
 | `settings.language.notice.saveFailed` | 语言设置保存失败，本次选择仍然生效 | Could not save the language setting; this choice is still active |
 | `settings.notify.completion` | 对话完成时通知 | Notify when a turn finishes |
-| `settings.notify.completionSub` | 每轮对话结束（完成或失败）时发送系统通知；手动停止不发送。 | Sends a system notification when a turn finishes (done or failed); manually stopped turns stay silent. |
-| `settings.notify.completionOn` | 已开启：对话完成时发送系统通知。 | On: a system notification is sent when a turn finishes. |
+| `settings.notify.completionSub` | 每轮对话结束（完成或失败）时，仅当 Anvil 不在前台（其他应用聚焦、窗口最小化或隐藏）才发送系统通知；手动停止不发送。 | Sends a system notification when a turn finishes (done or failed) only while Anvil is in the background (another app focused, or the window minimized or hidden); manually stopped turns stay silent. |
+| `settings.notify.completionOn` | 已开启：对话完成且 Anvil 不在前台时发送系统通知。 | On: a system notification is sent when a turn finishes while Anvil is in the background. |
 | `settings.notify.completionOff` | 已关闭：对话完成时不再发送系统通知。 | Off: no system notification when a turn finishes. |
 | `settings.notify.testTitle` | 系统通知测试 | System notification test |
 | `settings.notify.testSub` | 发送一条测试通知，验证当前系统的通知权限。 | Sends one test notification to verify system notification permission. |

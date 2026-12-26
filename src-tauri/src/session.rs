@@ -557,10 +557,11 @@ impl SessionState {
                     let Some(host) = handle.try_state::<crate::state::HostState>() else {
                         return;
                     };
+                    // The shared notification path applies both the
+                    // `notifyOnCompletion` preference and the foreground window
+                    // gate, so focused/hidden/minimized window handling lives in
+                    // one place with Super Bot replies.
                     let preferences = host.config.preferences.snapshot();
-                    if !preferences.notify_on_completion {
-                        return;
-                    }
                     let title = handle
                         .try_state::<SessionState>()
                         .and_then(|state| {
@@ -582,6 +583,7 @@ impl SessionState {
                         error,
                         final_text,
                         &preferences.language,
+                        preferences.notify_on_completion,
                         &host.config.log,
                     );
                 },

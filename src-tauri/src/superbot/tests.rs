@@ -24,6 +24,8 @@ struct FakeInspect {
     execute_calls: Mutex<Vec<(Value, bool)>>,
     emits: AtomicU64,
     logs: Mutex<Vec<String>>,
+    assistant_notifications: Mutex<Vec<(String, String)>>,
+    followup_notifications: Mutex<Vec<(String, String)>>,
     chat_running: AtomicBool,
     browser_started: Mutex<Vec<String>>,
     browser_received: Mutex<Vec<(String, Value)>>,
@@ -59,6 +61,8 @@ impl FakeBackend {
             execute_calls: Mutex::new(Vec::new()),
             emits: AtomicU64::new(0),
             logs: Mutex::new(Vec::new()),
+            assistant_notifications: Mutex::new(Vec::new()),
+            followup_notifications: Mutex::new(Vec::new()),
             chat_running: AtomicBool::new(false),
             browser_started: Mutex::new(Vec::new()),
             browser_received: Mutex::new(Vec::new()),
@@ -243,6 +247,22 @@ impl Backend for FakeBackend {
 
     fn log(&self, line: &str) {
         self.inspect.logs.lock().unwrap().push(line.to_string());
+    }
+
+    fn notify_assistant(&self, message_id: &str, text: &str) {
+        self.inspect
+            .assistant_notifications
+            .lock()
+            .unwrap()
+            .push((message_id.to_string(), text.to_string()));
+    }
+
+    fn notify_followup(&self, message_id: &str, text: &str) {
+        self.inspect
+            .followup_notifications
+            .lock()
+            .unwrap()
+            .push((message_id.to_string(), text.to_string()));
     }
 }
 
@@ -2230,5 +2250,251 @@ fn free_text_user_reply_clears_pending_only_via_generic_clear_pending_operation(
     );
     assert!(role_texts(&done, "assistant").contains(&"已按你的文字决定清除待决策。".to_string()));
     sb.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Assistant reply notification hook
+// ---------------------------------------------------------------------------
+
+#[test]
+fn assistant_replies_notify_once_with_message_id_and_never_for_system_or_empty_turns() {
+    let dir = test_dir("notify");
+    let (backend, inspect) = FakeBackend::new();
+    let (reasoner, _requests) = FakeReasoner::new();
+    let now = utc_ms(2026, 1, 5, 2, 0);
+    let sb = make_superbot(&dir, backend.clone(), reasoner.clone(), now);
+
+    // Disabled coordinator: the send is refused and no notification is emitted.
+    assert!(sb.command(json!({ "type": "send", "text": "未启用" }), now).is_err());
+    assert!(inspect.assistant_notifications.lock().unwrap().is_empty());
+
+    configure(&sb, now, json!({ "enabled": true }));
+
+    // One non-empty assistant reply: notified once with its real message id.
+    reasoner.push_value(json!({ "reply": "第一条回复", "operations": [] }));
+    sb.command(json!({ "type": "send", "text": "你好" }), now)
+        .expect("send");
+    wait_idle(&sb, now);
+    let snap = snapshot(&sb, now);
+    let assistant_id = snap["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == json!("assistant"))
+        .and_then(|message| message["id"].as_str())
+        .expect("assistant message id")
+        .to_string();
+    assert!(assistant_id.starts_with("msg-"), "{assistant_id}");
+    let calls = inspect.assistant_notifications.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![(assistant_id.clone(), String::from("第一条回复"))]
+    );
+
+    // Empty reply: no notification, even for a valid turn.
+    reasoner.push_value(json!({ "operations": [] }));
+    sb.command(json!({ "type": "send", "text": "空回复" }), now + 1_000)
+        .expect("send empty");
+    wait_idle(&sb, now + 1_000);
+    assert_eq!(inspect.assistant_notifications.lock().unwrap().len(), 1);
+
+    // A reply plus an invalid operation produces a system line, not a second
+    // notification for the system message.
+    reasoner.push_value(json!({
+        "reply": "带无效操作的回复",
+        "operations": [{ "op": "definitely-not-an-operation" }]
+    }));
+    sb.command(json!({ "type": "send", "text": "无效操作" }), now + 2_000)
+        .expect("send invalid operation");
+    wait_idle(&sb, now + 2_000);
+    let snap = snapshot(&sb, now + 2_000);
+    assert!(
+        !role_texts(&snap, "system").is_empty(),
+        "invalid operations must produce a system line: {snap}"
+    );
+    let calls = inspect.assistant_notifications.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[1].1, "带无效操作的回复");
+    assert!(calls[1].0.starts_with("msg-"));
+    assert_ne!(calls[0].0, calls[1].0);
+
+    // Reasoner failure turns into a system message only: no notification.
+    reasoner.push_err("pi crashed hard");
+    sb.command(json!({ "type": "send", "text": "推理失败" }), now + 3_000)
+        .expect("send failure turn");
+    wait_idle(&sb, now + 3_000);
+    let snap = snapshot(&sb, now + 3_000);
+    assert!(
+        role_texts(&snap, "system")
+            .iter()
+            .any(|line| line.contains("pi crashed hard")),
+        "{snap}"
+    );
+    assert_eq!(inspect.assistant_notifications.lock().unwrap().len(), 2);
+
+    // A browser task result triggers a follow-up assistant turn, which is
+    // notified once like any other assistant conversation output.
+    backend.push_browser_immediate(json!({
+        "summary": "子任务完成了",
+        "metrics": {}
+    }));
+    reasoner.push_value(json!({
+        "reply": "开始查报价",
+        "operations": [{ "op": "browser", "title": "查报价", "goal": "查价" }]
+    }));
+    reasoner.push_value(json!({ "reply": "子任务结果已处理", "operations": [] }));
+    sb.command(json!({ "type": "send", "text": "查一下" }), now + 4_000)
+        .expect("send browser task");
+    assert!(
+        wait_until(
+            || {
+                inspect
+                    .assistant_notifications
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, text)| text == "子任务结果已处理")
+            },
+            3_000
+        ),
+        "follow-up assistant reply was not notified: {:?}",
+        inspect.assistant_notifications.lock().unwrap()
+    );
+    wait_idle(&sb, now + 4_000);
+    let calls = inspect.assistant_notifications.lock().unwrap().clone();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|(_, text)| text == "子任务结果已处理")
+            .count(),
+        1,
+        "{calls:?}"
+    );
+    let snap = snapshot(&sb, now + 4_000);
+    let follow_id = snap["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == json!("assistant")
+            && message["text"] == json!("子任务结果已处理"))
+        .and_then(|message| message["id"].as_str())
+        .expect("follow-up assistant message id")
+        .to_string();
+    assert!(
+        calls
+            .iter()
+            .any(|(id, text)| id.as_str() == follow_id.as_str() && text == "子任务结果已处理"),
+        "{calls:?}"
+    );
+
+    // Snapshot refreshes and a restart do not replay notifications.
+    let _ = snapshot(&sb, now + 4_500);
+    let _ = snapshot(&sb, now + 4_600);
+    assert_eq!(inspect.assistant_notifications.lock().unwrap().len(), 4);
+    sb.shutdown();
+    let (backend2, inspect2) = FakeBackend::new();
+    let (reasoner2, _) = FakeReasoner::new();
+    let sb2 = make_superbot(&dir, backend2, reasoner2, now + 5_000);
+    let _ = snapshot(&sb2, now + 5_000);
+    let _ = snapshot(&sb2, now + 5_100);
+    assert!(
+        inspect2.assistant_notifications.lock().unwrap().is_empty(),
+        "restart must not replay old assistant notifications"
+    );
+    sb2.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Proactive follow-up notification hook
+// ---------------------------------------------------------------------------
+
+#[test]
+fn proactive_followup_tick_notifies_once_with_message_id_and_never_for_system_or_duplicate_turns() {
+    let dir = test_dir("followup-notify");
+    let (backend, inspect) = FakeBackend::new();
+    let (reasoner, _requests) = FakeReasoner::new();
+    let start = utc_ms(2026, 1, 5, 2, 0); // local 10:00 (UTC+8)
+    let offset = 480;
+    let sb = make_superbot(&dir, backend.clone(), reasoner.clone(), start);
+
+    // Disabled and no pending item: no follow-up output and no notification.
+    assert!(sb.tick(start + 60 * 60_000, offset).unwrap().is_none());
+    assert!(inspect.followup_notifications.lock().unwrap().is_empty());
+
+    configure(&sb, start, json!({ "enabled": true, "proactive": true, "idleMinutes": 60 }));
+    // A model failure produces only a system line: never a follow-up notification.
+    reasoner.push_err("pi unavailable");
+    sb.command(json!({ "type": "send", "text": "触发系统消息" }), start)
+        .expect("send failure turn");
+    wait_idle(&sb, start);
+    assert!(
+        !role_texts(&snapshot(&sb, start), "system").is_empty(),
+        "model failure must produce a system message"
+    );
+    assert!(inspect.followup_notifications.lock().unwrap().is_empty());
+
+    // A real pending decision: the assistant reply uses its own hook only.
+    reasoner.push_value(json!({
+        "reply": "有一个待定事项",
+        "operations": [{
+            "op": "pending",
+            "title": "选择供应商",
+            "background": "两家报价差异 12%",
+            "options": ["选 A", "选 B"],
+            "next": "请告诉我倾向"
+        }]
+    }));
+    sb.command(json!({ "type": "send", "text": "比完价了" }), start)
+        .expect("send pending");
+    wait_idle(&sb, start);
+    assert_eq!(inspect.assistant_notifications.lock().unwrap().len(), 1);
+    assert!(inspect.followup_notifications.lock().unwrap().is_empty());
+
+    // Before the idle threshold there is no output and no notification.
+    assert!(sb.tick(start + 59 * 60_000, offset).unwrap().is_none());
+    assert!(inspect.followup_notifications.lock().unwrap().is_empty());
+
+    // At the idle threshold one follow-up notification is keyed by its timeline
+    // message id and carries the persisted follow-up text.
+    let follow = sb
+        .tick(start + 60 * 60_000, offset)
+        .expect("tick")
+        .expect("follow-up at idle threshold");
+    assert_eq!(follow["role"], json!("followup"));
+    let follow_id = follow["id"].as_str().expect("follow-up id").to_string();
+    let follow_text = follow["text"].as_str().expect("follow-up text").to_string();
+    let calls = inspect.followup_notifications.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, follow_id);
+    assert_eq!(calls[0].1, follow_text);
+    // The assistant reply hook was not invoked again for the follow-up output.
+    assert_eq!(inspect.assistant_notifications.lock().unwrap().len(), 1);
+    assert!(
+        inspect
+            .assistant_notifications
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(id, _)| id != &follow_id)
+    );
+
+    // Later ticks and snapshot refreshes neither re-emit nor replay it.
+    assert!(sb.tick(start + 61 * 60_000, offset).unwrap().is_none());
+    let _ = snapshot(&sb, start + 62 * 60_000);
+    assert_eq!(inspect.followup_notifications.lock().unwrap().len(), 1);
+    assert_eq!(inspect.assistant_notifications.lock().unwrap().len(), 1);
+
+    // A restart on the same data does not replay the persisted follow-up.
+    sb.shutdown();
+    let (backend2, inspect2) = FakeBackend::new();
+    let (reasoner2, _) = FakeReasoner::new();
+    let sb2 = make_superbot(&dir, backend2, reasoner2, start + 63 * 60_000);
+    assert!(sb2.tick(start + 64 * 60_000, offset).unwrap().is_none());
+    let _ = snapshot(&sb2, start + 64 * 60_000);
+    assert!(inspect2.followup_notifications.lock().unwrap().is_empty());
+    assert!(inspect2.assistant_notifications.lock().unwrap().is_empty());
+    sb2.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
