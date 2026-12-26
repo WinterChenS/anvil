@@ -177,6 +177,27 @@
         "只读": 3,
         "已启用": 2
       }
+    },
+    {
+      "file": "snap-d11-after.json",
+      "native_nodes": 35,
+      "allowlisted_token_counts": {
+        "系统通知测试": 1,
+        "对话完成时通知": 2,
+        "发送测试通知": 1,
+        "测试通知已发送。": 1,
+        "通知": 9,
+        "设置": 5,
+        "仅当 Anvil 不在前台（其他应用聚焦、窗口最小化或隐藏）才发送系统通知；手动停止不发送。": 1
+      }
+    },
+    {
+      "file": "snap-d15-restored.json",
+      "native_nodes": 26,
+      "allowlisted_token_counts": {
+        "通知": 3,
+        "已启用 0 项": 1
+      }
     }
   ]
 }

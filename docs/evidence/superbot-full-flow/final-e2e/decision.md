@@ -28,7 +28,7 @@ This record is cumulative and committed after each scenario; sections are marked
 | B. U2 persistent pointer + tabs intact/cleanup (real UI) | **PASS** | see §4 |
 | C. Schedule card inline expand/edit on real `/superbot` | **PASS** | see §5 |
 | C-fix. Real-desktop bug found (toggle notice duplicated `已`) | **FIXED** | source commit `d4319d6` + tests; re-verified live after dist rebuild/restart (`§5.6`, `§7`) |
-| D. V1 notification focus gate + Super Bot hook (desktop best effort) | pending | recorded in later commit |
+| D. V1 notification focus gate + Super Bot hook (desktop best effort) | **PARTIAL** | see §6: focused suppression PASS; background gate PARTIAL (host log + unfocused state observed; OS Notification Center entry not observable); test button PASS (UI notice + host log)
 | E. Cleanup + final regression | pending | recorded in later commit |
 
 ## 3. Scenario A — U1 busy emoji + dot cycle (real UI)
@@ -92,7 +92,28 @@ Method (no fallback seed): real main Bot emitted a real `create_schedule` action
 
 - After TERM + relaunch with the same isolated data (`screenshots/19-schedule-restart-restored.png`), timeline/task/approval/sidebar restored; expanding the persisted schedule attachment reloaded the real edited row from `schedule_overview`.
 
-## 6. Commands / exit codes (cumulative)
+## 6. Scenario D — V1 notification focus gate + Super Bot hook (desktop best effort)
+
+Read `docs/evidence/system-notify/notification.md` + `src-tauri/src/notifications.rs` first. Isolated app preference `notifyOnCompletion` default `true` (settings switch `对话完成时通知` checked, value 1); settings copy renders the background-only text (`仅当 Anvil 不在前台（其他应用聚焦、窗口最小化或隐藏）才发送系统通知；手动停止不发送。`).
+
+### 6.1 Focused window suppresses automatic Super Bot notifications — PASS (host log + UI)
+
+- Host log (`<data>/logs/anvil.log`) recorded 7 bounded suppression lines `notifications: suppressed while the main window is focused and visible` at UTC `14:40:49`, `14:43:05`, `14:43:17`, `14:47:18`, `14:48:02`, `14:49:03`, `14:54:40`.
+- Each line followed a real Super Bot assistant reply in this run (browser dispatch, status answer, browser result replies, schedule approval request) while the main window was visible, focused and not minimized. The log line carries no prompt/reply text.
+- No OS notification was observed from these focused replies (the inline UI rendered the replies normally).
+
+### 6.2 Unfocused / background — PARTIAL (gate decision observed; OS entry not observable)
+
+- Attempt 1: sent a synthetic prompt at 23:12:47 local and immediately minimized our own window (`agent-desktop minimize --window-id …`; the command reported TIMEOUT after `window_minimize` semantic_api succeeded/unverified; afterwards our window was `is_focused=false` and `restore` verified `window_minimized_state`). Reply `msg-19` arrived while backgrounded; no new suppression log line after `14:54:40` (expected UTC `~15:12:5x`), and no `notifications: macOS delivery failed` / `cannot reach the main thread` log line.
+- Attempt 2: sent a synthetic prompt at 23:14:07 local and immediately focused another app's window (`访达 w-42609` at 23:14:08; `agent-desktop list-windows --app AnvilFinalE2E` reported `is_focused:false` for our window). Reply `msg-21` arrived while unfocused; no new suppression log line (expected UTC `~15:14:1x`).
+- `agent-desktop list-notifications --headed` with `--text 测试通知`, `--text "Super Bot"` and `--app AnvilFinalE2E` returned `ok:true, count:0` for every filter; the OS Notification Center UI entry for our isolated app could not be observed (macOS `NSUserNotificationCenter` delivery is best-effort and not confirmable through this tool; the Notification Center DB was not accessed). Result: gate allowed the automatic delivery path in both background states; OS banner/center visibility remains unverified → PARTIAL.
+
+### 6.3 Manual test notification button — PASS (UI notice + host log; OS entry not observable)
+
+- Navigated to `/settings` via the Tools menu (`设置`); marker `R0-12 settings · /settings`; notification card shows the background-only copy.
+- Clicked `发送测试通知` while the window was focused and `notifyOnCompletion` was on at 23:11:37 local: UI notice `测试通知已发送。` and host log `notifications: test notification sent` at `15:11:37` UTC (manual test bypasses preference and foreground gate as designed). Screenshot `17-notification-settings-test.png`; window-only. OS list count 0 (same limitation as 6.2).
+
+## 7. Commands / exit codes (cumulative)
 
 | Command | Exit | Result |
 |---|---|---|
@@ -104,7 +125,7 @@ Method (no fallback seed): real main Bot emitted a real `create_schedule` action
 | `cd frontend && ./node_modules/.bin/tsc -b` (after fix) | 0 | clean |
 | `cd frontend && ./node_modules/.bin/vite build` (after fix) | 0 | built; dist index SHA `f1c11728…`; copied into temp worktree |
 
-## 7. Limitations
+## 8. Limitations
 
 - macOS arm64 isolated temp gate-open build only; production gate remains `false`/default `legacy`; Windows/Linux/macOS x64 not tested in this final run.
 - Catalog seed uses isolated DB provider-qualified row (known B4/PI-09 pattern); product catalog logic unchanged.
@@ -113,4 +134,6 @@ Method (no fallback seed): real main Bot emitted a real `create_schedule` action
 - C: `timeZone` in the schedules contract is a stored display label; inline save writes the current system UTC offset to `utcOffsetMinutes` and recomputes next run (observed 0 -> 480 when saved from Asia/Shanghai system against Asia/Tokyo label). Existing schedules behavior, unchanged.
 - C: task attachment snapshot keeps the creation-time summary until the inline panel loads the real row (expanded panel and sidebar always show the real host row); persisted refresh covered by restart check.
 - C: no fake/seed method was needed — `create_schedule` was executed by the real model and host approval.
+- D: OS-level notification banner/Notification Center entry could not be captured (`agent-desktop list-notifications --headed` returned count 0 with ok true; Notification Center DB intentionally untouched). Focused suppression and the manual test button are proven by host log + UI; the background gate decision is proven by the absence of the suppression line together with verified unfocused/minimized window state, but OS delivery itself is not claimed as observed.
+- D: preference-off path and proactive-follow-up tick were not exercised in the GUI; both are covered by Rust tests (`notifications::`, `superbot::tests::`).
 - Screenshots are window-only images of the isolated synthetic fixture and local Super Bot UI (synthetic prompts/model replies only). Raw AX snapshots, raw logs, isolated DBs, temp `.app`/worktrees remain ignored locally and are not committed.

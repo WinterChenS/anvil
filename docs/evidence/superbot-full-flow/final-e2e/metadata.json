@@ -203,6 +203,8 @@
     "14-schedule-toggle-enabled-after-fix.png": "c8d5a93ce600c336f6c5b7fae2bb679405d23c1361ca56501bb3eeff2d17b229",
     "15-schedule-cancel-collapsed.png": "60507990fed14d320f178b7f475d32e4fff4bb966d586330d57950bd2f90aa74",
     "16-schedule-reopened-saved.png": "0494543e4d9b097fb69570cd060aa04021c9cd0d970b2ee35b280214c740b191",
+    "17-notification-settings-test.png": "fe980e59fd6feea7ec8f5a71e10c721799014aed5c61707038b450f6a80ee7d2",
+    "18-background-reply-unfocused.png": "0ef5604bf7dcb43684314290b5d6a7f412b3c4ab52652c21e06d8324254dce15",
     "19-schedule-restart-restored.png": "be1809d24175694aa0f647a7b84bddd6f2b86c1dcd3d139534191c2f73078aa5"
   },
   "privacy": "Window-only screenshots of the isolated synthetic fixture and local Super Bot UI; synthetic prompts/model replies only (no real user data, no credentials, no API keys, no raw AX/meta, no prompt/completion logs committed).",
@@ -367,5 +369,81 @@
       "screenshot": "screenshots/19-schedule-restart-restored.png",
       "note": "app restarted (TERM/relaunch) with same isolated data; task/approval/schedule persisted; row reloaded from schedule_overview"
     }
+  },
+  "scenario_d": {
+    "status": "PARTIAL",
+    "name": "V1 notification focus gate + Super Bot hook (desktop best effort)",
+    "summary": "Focused suppression and manual test notification observed in real host log/UI; background gate allowing automatic delivery observed via host-log absence and verified unfocused window state; OS Notification Center entry could not be observed via agent-desktop list-notifications (count 0), and Notification Center DB was not accessed.",
+    "default_preferences": {
+      "notifyOnCompletion": true,
+      "settings_switch_label": "对话完成时通知",
+      "settings_switch_state": "checked",
+      "settings_copy": "background-only copy rendered in zh (仅当 Anvil 不在前台...)"
+    },
+    "focused": {
+      "status": "PASS",
+      "host_log_suppression_lines_utc": [
+        "14:40:49",
+        "14:43:05",
+        "14:43:17",
+        "14:47:18",
+        "14:48:02",
+        "14:49:03",
+        "14:54:40"
+      ],
+      "count": 7,
+      "line": "notifications: suppressed while the main window is focused and visible",
+      "text_in_log": false,
+      "note": "each line followed a real Super Bot assistant reply while main window was visible/focused/not minimized (7 focused replies incl. browser/status/schedule turns)"
+    },
+    "background": {
+      "status": "PARTIAL",
+      "attempts": [
+        {
+          "method": "minimize own window right after send (23:12:47 local)",
+          "reply_message": "msg-19",
+          "reply_received_while_background": true,
+          "our_window_state": "is_focused false; minimize command reported TIMEOUT after semantic_api succeeded (unverified); restore verified window_minimized_state",
+          "new_suppression_line_utc": "none (last 14:54:40)",
+          "result": "gate allowed delivery path; no macOS delivery failure log"
+        },
+        {
+          "method": "switch focus to another app window (Finder w-42609) right after send (23:14:07-08 local)",
+          "reply_message": "msg-21",
+          "reply_received_while_unfocused": true,
+          "our_window_is_focused": false,
+          "new_suppression_line_utc": "none (last 14:54:40)",
+          "result": "gate allowed delivery path; no macOS delivery failure log"
+        }
+      ],
+      "os_notification_center_observation": {
+        "command": "agent-desktop list-notifications --headed --text <filter> --limit 5",
+        "filters_tried": [
+          "测试通知",
+          "Super Bot",
+          "app AnvilFinalE2E"
+        ],
+        "count": 0,
+        "ok": true,
+        "note": "Notification Center UI listed no entry for our isolated app/test text; Notification Center DB was not read/modified (prohibited)"
+      },
+      "delivery_errors_in_log": 0
+    },
+    "test_button": {
+      "status": "PASS_UI_AND_HOST_LOG_PARTIAL_OS",
+      "route": "/settings (via Tools menu -> 设置; marker R0-12 settings · /settings)",
+      "clicked_utc": "15:11:37 (23:11:37 local)",
+      "ui_notice": "测试通知已发送。",
+      "host_log": "notifications: test notification sent",
+      "host_log_utc": "15:11:37",
+      "app_state": "window focused, pref on",
+      "os_list_count": 0,
+      "note": "manual test bypasses preference and foreground gate as designed (observed while focused/pref on)"
+    },
+    "limitations": [
+      "OS-level notification banner/center visibility could not be captured via agent-desktop (list-notifications returned count 0 with ok true); Notification Center DB intentionally untouched; macOS NSUserNotificationCenter delivery returns Ok without delivery confirmation.",
+      "Preference-off desktop path not exercised via GUI (covered by Rust unit/integration tests; settings switch copy observed).",
+      "Only Super Bot assistant replies were exercised for the hook (proactive follow-up tick not triggered in desktop; covered by Rust tests)."
+    ]
   }
 }
