@@ -142,4 +142,7 @@ Two genuine host/runtime capability gaps were found and fixed minimally with tes
 
 ## 7. Cleanup
 
-Cleanup status is recorded in `metadata.json` → `cleanup` and finalized in the cleanup evidence commit.
+- Kept-open `/sensitive` dedicated tab `t6` was closed via UI (`关闭标签页 敏感操作测试`) before app termination; no `/sensitive` fixture mutation occurred.
+- Terminated own test processes after verifying command paths/cwd: temp app PID `65484` (`.tmp/complex-browser/AnvilComplexBrowser.app/Contents/MacOS/anvil`), fixture server PID `54025` (`fixture_server.py 18480 …/logs/fixture.log`), orphan `agent-desktop` host PID `54736` (cwd `.tmp/complex-browser`). SIGTERM; `ps` shows none remaining; `agent-desktop list-windows --app AnvilComplexBrowser` returned `APP_NOT_FOUND` after app exit.
+- Removed temp worktree `/Volumes/work/anvil-wt/anvil-complex-browser` (`git worktree remove --force`; no longer in `git worktree list`), temp target `/Volumes/work/anvil-target-complex-browser` (~21G), temp app `.tmp/complex-browser/AnvilComplexBrowser.app` (~128M).
+- Retained ignored `.tmp/complex-browser/{results,logs,shots,raw,run1}` only (raw local evidence, not committed). Untouched: other worktrees, unrelated pi-subagents runner, `/Volumes/work/anvil-target-integration`, staged `bundle-final`, real `/Applications/Anvil.app`, `~/.anvil`, `~/.pi`. Integration branch clean (`git status --short` empty).

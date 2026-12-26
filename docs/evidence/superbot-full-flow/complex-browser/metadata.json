@@ -684,15 +684,25 @@
     }
   },
   "cleanup": {
-    "status": "PENDING",
-    "temp_app_pid": null,
-    "fixture_pid": null,
-    "agent_desktop_orphan_pid": null,
-    "temp_worktree_removed": false,
-    "temp_target_removed": false,
-    "temp_app_removed": false,
+    "status": "COMPLETE",
+    "temp_app_pid": 65484,
+    "temp_app_verified_path": ".tmp/complex-browser/AnvilComplexBrowser.app/Contents/MacOS/anvil",
+    "fixture_pid": 54025,
+    "fixture_verified_path": "fixture_server.py 18480 .tmp/complex-browser/logs/fixture.log",
+    "agent_desktop_orphan_pid": 54736,
+    "agent_desktop_verified_cwd": ".tmp/complex-browser",
+    "terminated": "SIGTERM; all three exited (ps empty)",
+    "windows_after_app_kill": "agent-desktop list-windows --app AnvilComplexBrowser returned APP_NOT_FOUND",
+    "kept_open_tab_closed_before_cleanup": "sensitive tab t6 closed via UI '关闭标签页 敏感操作测试' (before app termination)",
+    "temp_worktree_removed": true,
+    "temp_worktree_path": "/Volumes/work/anvil-wt/anvil-complex-browser",
+    "temp_target_removed": true,
+    "temp_target_path": "/Volumes/work/anvil-target-complex-browser (~21G)",
+    "temp_app_removed": true,
+    "temp_app_path": ".tmp/complex-browser/AnvilComplexBrowser.app (~128M)",
     "retained_ignored": ".tmp/complex-browser/results|logs|shots|raw|run1 (ignored local raw evidence; not committed)",
-    "integration_status": "clean"
+    "untouched": "other worktrees, unrelated pi-subagents runner process, /Volumes/work/anvil-target-integration, staged bundle-final, real /Applications/Anvil.app, ~/.anvil, ~/.pi",
+    "integration_status": "clean (git status --short empty after final evidence commit)"
   },
   "limitations": [
     "macOS arm64 only (single host target); Windows/Linux/other targets not run",
