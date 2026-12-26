@@ -219,6 +219,7 @@ fn prompt_includes_bounded_active_tasks_approvals_and_pending_options() {
                 plan: None,
                 step: None,
                 tab_id: None,
+                attachments: Vec::new(),
             });
         }
         inner.tasks.push(Task {
@@ -233,6 +234,7 @@ fn prompt_includes_bounded_active_tasks_approvals_and_pending_options() {
             ]),
             step: Some(2),
             tab_id: Some("tab-9".to_string()),
+            attachments: Vec::new(),
         });
         inner.tasks.push(Task {
             id: "task-await".to_string(),
@@ -243,6 +245,7 @@ fn prompt_includes_bounded_active_tasks_approvals_and_pending_options() {
             plan: None,
             step: None,
             tab_id: None,
+            attachments: Vec::new(),
         });
         inner.approvals.push(ApprovalRecord {
             id: "ap-live".to_string(),

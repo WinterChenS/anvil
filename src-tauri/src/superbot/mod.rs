@@ -17,6 +17,8 @@ mod store;
 #[cfg(test)]
 mod approval_history_tests;
 #[cfg(test)]
+mod attachment_tests;
+#[cfg(test)]
 mod pending_choice_tests;
 #[cfg(test)]
 mod boundary_tests;
@@ -211,6 +213,9 @@ impl Inner {
         }
         for message in &mut self.messages {
             message.text = store::truncate_chars(&message.text, store::MAX_TEXT_CHARS);
+        }
+        for task in &mut self.tasks {
+            task.attachments.truncate(store::MAX_TASK_ATTACHMENTS);
         }
     }
 
@@ -964,38 +969,11 @@ impl Superbot {
     fn executor_loop(self: Arc<Self>, receiver: Receiver<ExecuteJob>) {
         while let Ok(job) = receiver.recv() {
             let result = self.backend.execute(&job.prepared, true);
-            let (ok, detail) = match result {
-                Ok(value) => (
-                    true,
-                    value
-                        .get("summary")
-                        .and_then(Value::as_str)
-                        .unwrap_or("已完成")
-                        .to_string(),
-                ),
-                Err(error) => (false, error),
-            };
             {
                 let mut inner = self.lock();
                 inner.executions_in_flight = inner.executions_in_flight.saturating_sub(1);
-                if let Some(task) = inner.tasks.iter_mut().find(|task| task.id == job.task_id) {
-                    if task.status != "stopped" {
-                        task.status = if ok { "completed" } else { "failed" }.to_string();
-                        task.detail =
-                            store::truncate_chars(&detail, MAX_TASK_DETAIL_CHARS);
-                    }
-                }
-                inner.bound();
-                self.persist(&inner);
             }
-            if !ok {
-                self.append_message(
-                    "system",
-                    format!("superbot: 动作执行失败：{detail}"),
-                    job.at,
-                );
-            }
-            self.emit();
+            self.finish_action_task(&job.task_id, result, job.at);
             self.wake_worker.notify_all();
         }
     }
@@ -1280,6 +1258,7 @@ impl Superbot {
                     plan: None,
                     step: None,
                     tab_id: None,
+                    attachments: Vec::new(),
                 });
                 let approval_id = inner.next_id("ap");
                 inner.approvals.push(ApprovalRecord {
@@ -1310,6 +1289,7 @@ impl Superbot {
                     plan: None,
                     step: None,
                     tab_id: None,
+                    attachments: Vec::new(),
                 });
                 inner.bound();
                 self.persist(&inner);
@@ -1322,7 +1302,7 @@ impl Superbot {
     }
 
     fn finish_action_task(&self, task_id: &str, result: Result<Value, String>, at: i64) {
-        let (ok, detail) = match result {
+        let (ok, detail, attachments) = match result {
             Ok(value) => (
                 true,
                 value
@@ -1330,8 +1310,9 @@ impl Superbot {
                     .and_then(Value::as_str)
                     .unwrap_or("已完成")
                     .to_string(),
+                action_result_attachments(&value),
             ),
-            Err(error) => (false, error),
+            Err(error) => (false, error, Vec::new()),
         };
         {
             let mut inner = self.lock();
@@ -1339,6 +1320,7 @@ impl Superbot {
                 if task.status != "stopped" {
                     task.status = if ok { "completed" } else { "failed" }.to_string();
                     task.detail = store::truncate_chars(&detail, MAX_TASK_DETAIL_CHARS);
+                    task.attachments = attachments;
                 }
             }
             inner.bound();
@@ -1428,6 +1410,7 @@ impl Superbot {
                 plan: None,
                 step: None,
                 tab_id: None,
+                attachments: Vec::new(),
             });
             inner.browser_controls.insert(task_id.clone(), sender);
             inner.bound();
@@ -1979,6 +1962,169 @@ fn pending_history_values(inner: &Inner) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+/// Bounded display-safe string field from one host action attachment object.
+fn attachment_text(obj: &Map<String, Value>, key: &str, max: usize) -> Option<String> {
+    let raw = obj.get(key)?.as_str()?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    Some(store::truncate_chars(raw.trim(), max))
+}
+
+/// A real absolute path from the host action layer; relative, empty, overlong
+/// or control-character paths are dropped before persistence.
+fn attachment_path(raw: &str) -> Option<String> {
+    if raw.trim().is_empty() || raw.chars().count() > 1024 || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let path = std::path::Path::new(raw);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+fn attachment_type_label(kind: &str, ext: &str) -> String {
+    let cleaned: String = ext
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if !cleaned.is_empty() {
+        return cleaned;
+    }
+    match kind {
+        "html" => "HTML".to_string(),
+        "image" => "IMAGE".to_string(),
+        _ => "FILE".to_string(),
+    }
+}
+
+fn sanitize_file_attachment(kind: &str, obj: &Map<String, Value>) -> Option<Value> {
+    let path = attachment_path(obj.get("path")?.as_str()?)?;
+    let name = attachment_text(obj, "name", 200)
+        .or_else(|| attachment_text(obj, "title", 200))
+        .or_else(|| {
+            std::path::Path::new(&path)
+                .file_name()
+                .map(|name| store::truncate_chars(&name.to_string_lossy(), 200))
+                .filter(|name| !name.trim().is_empty())
+        })?;
+    let ext = obj
+        .get("ext")
+        .and_then(Value::as_str)
+        .map(|ext| ext.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|ext| !ext.is_empty() && ext.chars().count() <= 16)
+        .unwrap_or_default();
+    let type_label = obj
+        .get("typeLabel")
+        .and_then(Value::as_str)
+        .map(|label| label.trim())
+        .filter(|label| !label.is_empty())
+        .map(|label| store::truncate_chars(label, 16))
+        .unwrap_or_else(|| attachment_type_label(kind, &ext));
+    let mut out = json!({
+        "kind": kind,
+        "name": name,
+        "path": path,
+        "typeLabel": type_label,
+    });
+    if let Some(relative) = attachment_text(obj, "relative", 400) {
+        out["relative"] = json!(relative);
+    }
+    if !ext.is_empty() {
+        out["ext"] = json!(ext);
+    }
+    if let Some(bytes) = obj.get("bytes").and_then(Value::as_u64) {
+        out["bytes"] = json!(bytes);
+    }
+    Some(out)
+}
+
+fn sanitize_schedule_attachment(obj: &Map<String, Value>) -> Option<Value> {
+    let schedule_id = attachment_text(obj, "scheduleId", 120)?;
+    let name = attachment_text(obj, "name", 120)
+        .or_else(|| attachment_text(obj, "title", 120))?;
+    let mut out = json!({
+        "kind": "schedule",
+        "scheduleId": schedule_id,
+        "name": name,
+    });
+    for (key, max) in [
+        ("cron", 120usize),
+        ("nextRunAt", 64),
+        ("detail", 200),
+        ("recurrence", 120),
+    ] {
+        if let Some(value) = attachment_text(obj, key, max) {
+            out[key] = json!(value);
+        }
+    }
+    Some(out)
+}
+
+fn schedule_result_attachment(result: &Value) -> Option<Value> {
+    let schedule = result.get("schedule")?.as_object()?;
+    let mut map = Map::new();
+    map.insert("kind".to_string(), json!("schedule"));
+    map.insert("scheduleId".to_string(), schedule.get("id")?.clone());
+    map.insert("name".to_string(), schedule.get("name")?.clone());
+    if let Some(cron) = schedule.get("cron") {
+        map.insert("cron".to_string(), cron.clone());
+    }
+    if let Some(next) = schedule.get("nextRunAt") {
+        map.insert("nextRunAt".to_string(), next.clone());
+    }
+    if let Some(zone) = schedule
+        .get("timeZone")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+    {
+        map.insert("detail".to_string(), json!(zone));
+    }
+    sanitize_schedule_attachment(&map)
+}
+
+/// Extract only host-derived attachment cards from one real action result.
+/// Unknown kinds and non-absolute paths are dropped; the list stays bounded.
+fn action_result_attachments(result: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    if let Some(items) = result.get("attachments").and_then(Value::as_array) {
+        for item in items {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let Some(kind) = obj.get("kind").and_then(Value::as_str) else {
+                continue;
+            };
+            let sanitized = match kind {
+                "schedule" => sanitize_schedule_attachment(obj),
+                "html" | "image" | "file" => sanitize_file_attachment(kind, obj),
+                _ => None,
+            };
+            if let Some(value) = sanitized {
+                out.push(value);
+            }
+            if out.len() >= store::MAX_TASK_ATTACHMENTS {
+                break;
+            }
+        }
+    }
+    if out.is_empty()
+        && result.get("action").and_then(Value::as_str) == Some("create_schedule")
+        && let Some(value) = schedule_result_attachment(result)
+    {
+        out.push(value);
+    }
+    out.truncate(store::MAX_TASK_ATTACHMENTS);
+    out
 }
 
 /// De-duplication marker for a chosen pending decision. The content key is

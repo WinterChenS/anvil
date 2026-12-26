@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub(crate) const MAX_MESSAGES: usize = 200;
 pub(crate) const MAX_TASKS: usize = 100;
@@ -16,6 +17,7 @@ pub(crate) const MAX_FOLLOWED: usize = 200;
 pub(crate) const MAX_RESOLVED_APPROVALS: usize = 200;
 pub(crate) const MAX_APPROVAL_HISTORY: usize = 100;
 pub(crate) const MAX_PENDING_HISTORY: usize = 100;
+pub(crate) const MAX_TASK_ATTACHMENTS: usize = 8;
 pub(crate) const MAX_TEXT_CHARS: usize = 16_000;
 
 /// Persisted switches. Defaults: enabled off, proactive off, idle 60 minutes.
@@ -49,7 +51,7 @@ pub(crate) struct Message {
 }
 
 /// One browser/action task as shown in the timeline.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Task {
     pub id: String,
@@ -64,6 +66,10 @@ pub(crate) struct Task {
     pub step: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tab_id: Option<String>,
+    /// Host-derived rich attachment cards from this task's real action result.
+    /// Empty for browser tasks, failed actions and older saved tasks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Value>,
 }
 
 /// A pending decision recorded by the main bot for proactive follow-up.
@@ -197,6 +203,9 @@ impl Persisted {
         }
         for message in &mut self.messages {
             message.text = truncate_chars(&message.text, MAX_TEXT_CHARS);
+        }
+        for task in &mut self.tasks {
+            task.attachments.truncate(MAX_TASK_ATTACHMENTS);
         }
     }
 }

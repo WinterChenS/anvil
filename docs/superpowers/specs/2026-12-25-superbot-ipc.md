@@ -30,6 +30,10 @@ interface SuperbotSnapshot {
     plan?: string[];
     step?: number;
     tabId?: string;
+    attachments?: (            // 仅由宿主真实动作结果派生；上限 8，旧任务可无
+      | { kind: 'schedule'; scheduleId: string; name: string; cron?: string; nextRunAt?: string; detail?: string; recurrence?: string }
+      | { kind: 'html' | 'image' | 'file'; name: string; path: string; relative?: string; ext?: string; typeLabel: string; bytes?: number }
+    )[];
   }[];
   approvals: { id: string; title: string; preview: string; expiresAt: number }[]; // expiresAt=Unix ms，5 分钟
   approvalHistory: {        // 已决策/过期审批历史，最新在前；持久化于 state.json，上限 100
@@ -83,7 +87,7 @@ interface SuperbotSnapshot {
 }
 ```
 
-`messages`、`tasks` 有界（上限 200 / 100，保存与加载时裁剪最旧条目）；`approvals` 只在内存中，重启不重放，快照/决定时过期即移除。`approvalHistory` 有界（上限 100，裁剪最旧条目），由 `decide`（批准/拒绝/到期）和快照/定时过期清理写入并在该次变化时落盘；`decide` 重放或已被过期清理的审批不会产生重复历史。重启后待审批清空且不可重放，历史保留用于界面重建已选决策卡和批准记录标签页。`pending` 与 `pendingHistory` 都持久化并有界（上限 50 / 100，裁剪最旧条目）；`pending` 的内部内容去重键不进入快照，快照与历史中的文本在输出/保存前脱敏并截断。`pendingHistory` 由 `choose_pending` 写入，`id` 为待决策 id（同一 id 只记一条）；重启后待选与被选状态都可恢复，已选卡片按 history 重建、用户回显是宿主真实追加的 `user` 消息，不在前端伪造第二条。`capabilities` 来自 `actions::catalog()`，是只读能力清单，不含凭据；动作名不得包含通用 `shell`/`invoke`/脚本入口。`approvals[].expiresAt` 与 `messages[].at` 都是 Unix 毫秒，不可误用秒。动作 `prepare` 返回的 `token` 只保存在宿主内存和内部 prepared payload 中，模型输出和 UI 均不能自行构造批准标记。
+`messages`、`tasks` 有界（上限 200 / 100，保存与加载时裁剪最旧条目）；`tasks[].attachments` 只来自宿主真实动作结果（每个任务最多 8 条，空数组不序列化），协调器在动作完成后写回并持久化：`create_schedule` 从真实返回的 `schedule` 对象生成 `kind:'schedule'` 卡（`scheduleId/name/cron/nextRunAt/detail(=timeZone)/recurrence` 仅在可用时给出）；`read_session` 在结果中返回由会话账本 `anvil_session::rail::artifact_files` 计算、再次 canonicalize 校验且限定在会话项目目录内、仍存在且非 scratch 的最近最多 8 个产物，映射为 `html`（`.html/.htm`）、`image`（png/jpg/jpeg/gif/webp/bmp/avif/svg）或 `file`，并带 `name/relative/ext/typeLabel/bytes`。协调器只接受已知 `kind`、绝对且不含 `..` 的真实路径；未知 kind、相对路径和失败动作都不会产生附件，也绝不接受模型文本里的路径。`approvals` 只在内存中，重启不重放，快照/决定时过期即移除。`approvalHistory` 有界（上限 100，裁剪最旧条目），由 `decide`（批准/拒绝/到期）和快照/定时过期清理写入并在该次变化时落盘；`decide` 重放或已被过期清理的审批不会产生重复历史。重启后待审批清空且不可重放，历史保留用于界面重建已选决策卡和批准记录标签页。`pending` 与 `pendingHistory` 都持久化并有界（上限 50 / 100，裁剪最旧条目）；`pending` 的内部内容去重键不进入快照，快照与历史中的文本在输出/保存前脱敏并截断。`pendingHistory` 由 `choose_pending` 写入，`id` 为待决策 id（同一 id 只记一条）；重启后待选与被选状态都可恢复，已选卡片按 history 重建、用户回显是宿主真实追加的 `user` 消息，不在前端伪造第二条。`capabilities` 来自 `actions::catalog()`，是只读能力清单，不含凭据；动作名不得包含通用 `shell`/`invoke`/脚本入口。`approvals[].expiresAt` 与 `messages[].at` 都是 Unix 毫秒，不可误用秒。动作 `prepare` 返回的 `token` 只保存在宿主内存和内部 prepared payload 中，模型输出和 UI 均不能自行构造批准标记。
 
 ## command 请求
 

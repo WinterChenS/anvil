@@ -1107,13 +1107,34 @@ fn execute_read_session(
 ) -> Result<Value, String> {
     let session_id = required_text(args, "sessionId", 160)?;
     let limit = optional_limit(args, "limit", 20, 1, 50)?;
-    let (summary, recent) = session.with_reader(|store| {
+    let (summary, recent, artifacts) = session.with_reader(|store| {
         let summary = store
             .session(&session_id)
             .map_err(|error| error.to_wire().to_string())?;
         let recent = recent_messages_bounded(store, &session_id, limit)?;
-        Ok((summary, recent))
+        // The rail's own confinement rules: only files the session's write
+        // tools created inside its project, with scratch folders excluded.
+        // A detached session has no project root, so it yields no artifacts.
+        let artifacts = if summary.project_path.trim().is_empty() {
+            Vec::new()
+        } else {
+            let events = store
+                .events(&session_id)
+                .map_err(|error| error.to_wire().to_string())?;
+            // Canonical root so relative-path confinement and scratch-folder
+            // exclusion compare equal paths even when the project was saved
+            // with ".." segments.
+            match std::fs::canonicalize(&summary.project_path) {
+                Ok(root) => anvil_session::rail::artifact_files(
+                    &root.to_string_lossy(),
+                    &events,
+                ),
+                Err(_) => Vec::new(),
+            }
+        };
+        Ok((summary, recent, artifacts))
     })?;
+    let attachments = session_artifacts(&summary.project_path, &artifacts);
     let mut total_chars = 0usize;
     let mut truncated = summary.message_count > recent.len() as i64;
     let mut out = Vec::new();
@@ -1139,7 +1160,92 @@ fn execute_read_session(
         "session": session_view(&summary),
         "messages": out,
         "truncated": truncated,
+        "attachments": attachments,
     }))
+}
+
+/// Bounded attachment cards for the files a session really wrote. Each path was
+/// derived by the rail from tool-call events, canonicalized and confined to the
+/// session project; here it is re-checked on disk and mapped to a card kind.
+fn session_artifacts(
+    project_path: &str,
+    artifacts: &[anvil_session::rail::RailArtifact],
+) -> Vec<Value> {
+    const MAX_ARTIFACT_ATTACHMENTS: usize = 8;
+    if project_path.trim().is_empty() {
+        return Vec::new();
+    }
+    let Ok(root) = std::fs::canonicalize(project_path) else {
+        return Vec::new();
+    };
+    let start = artifacts.len().saturating_sub(MAX_ARTIFACT_ATTACHMENTS);
+    let mut out = Vec::new();
+    for artifact in &artifacts[start..] {
+        let Ok(path) = std::fs::canonicalize(&artifact.path) else {
+            continue;
+        };
+        if !path.starts_with(&root) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let display_path = path.to_string_lossy().to_string();
+        if display_path.chars().count() > 1024 || display_path.chars().any(char::is_control) {
+            continue;
+        }
+        let ext = artifact
+            .ext
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        let kind = if matches!(ext.as_str(), "html" | "htm") {
+            "html"
+        } else if matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "avif" | "svg"
+        ) {
+            "image"
+        } else {
+            "file"
+        };
+        let name = path
+            .file_name()
+            .map(|value| value.to_string_lossy().to_string())
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| artifact.relative.clone());
+        let type_label: String = {
+            let cleaned: String = ext
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(8)
+                .collect::<String>()
+                .to_ascii_uppercase();
+            if !cleaned.is_empty() {
+                cleaned
+            } else {
+                match kind {
+                    "html" => "HTML".to_string(),
+                    "image" => "IMAGE".to_string(),
+                    _ => "FILE".to_string(),
+                }
+            }
+        };
+        let relative = truncate(&artifact.relative.replace('\\', "/"), 400);
+        out.push(json!({
+            "kind": kind,
+            "name": truncate(&name, 200),
+            "path": display_path,
+            "relative": relative,
+            "ext": truncate(&ext, 16),
+            "typeLabel": type_label,
+            "bytes": meta.len(),
+        }));
+    }
+    out
 }
 
 fn execute_search_memory(

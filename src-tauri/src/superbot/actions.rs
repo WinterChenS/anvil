@@ -14,6 +14,8 @@ mod pending;
 mod schema;
 pub(crate) use schema::redact_text;
 #[cfg(test)]
+mod attachments_tests;
+#[cfg(test)]
 mod service_tests;
 #[cfg(test)]
 mod tests;
