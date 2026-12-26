@@ -493,6 +493,27 @@ fn fill_mapping_requires_required_fields_rejects_extra_and_blocks_captcha_otp() 
         Some(SavedCredentialRejection::VerificationPresent)
     );
 
+    // A payment/authorization page with a password field is still handoff-only.
+    seed_fields(
+        &db,
+        SITE,
+        &[("email", EMAIL_SECRET), ("password", PASSWORD_SECRET)],
+    );
+    let sensitive = page_observation(
+        SITE,
+        vec![
+            entry("@1", "input", "textbox", "邮箱", "", "email"),
+            entry("@2", "input", "textbox", "支付密码", "", "password"),
+            entry("@3", "button", "button", "确认支付", "确认支付", "submit"),
+        ],
+    );
+    assert!(sensitive.has_password);
+    let saved = SavedCredential::for_observation(Some(&db), &sensitive).expect("site matches");
+    assert_eq!(
+        saved.fill_refs_for_observation(&sensitive).err(),
+        Some(SavedCredentialRejection::SensitivePage)
+    );
+
     // Non-login page and field plan without refs fail closed.
     let normal = page_observation(
         SITE,

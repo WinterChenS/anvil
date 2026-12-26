@@ -60,6 +60,7 @@ pub(super) enum SavedCredentialRejection {
     OriginMismatch,
     CaptchaPresent,
     VerificationPresent,
+    SensitivePage,
     UnknownSavedField,
     MissingRequiredField,
     UnmappedField,
@@ -209,11 +210,15 @@ impl SavedCredential {
         if origin != self.site {
             return Err(SavedCredentialRejection::OriginMismatch);
         }
-        if observation.has_captcha {
+        let text = observation_text(observation);
+        if observation.has_captcha || looks_like_post_login_verification(&text) {
             return Err(SavedCredentialRejection::CaptchaPresent);
         }
         if observation.has_verification_field() {
             return Err(SavedCredentialRejection::VerificationPresent);
+        }
+        if looks_like_sensitive_login_page(&text) {
+            return Err(SavedCredentialRejection::SensitivePage);
         }
         if slots.is_empty() {
             return Err(SavedCredentialRejection::EmptyPlan);
@@ -386,11 +391,35 @@ fn looks_like_post_login_verification(text: &str) -> bool {
             "安全验证",
             "captcha",
             "recaptcha",
-            "支付验证",
-            "支付密码",
+        ],
+    )
+}
+
+/// Payment / authorization / destructive page heuristic: saved credentials
+/// are never reused on pages that mention a secondary payment or risk action.
+fn looks_like_sensitive_login_page(text: &str) -> bool {
+    contains_any(
+        text,
+        &[
+            "支付",
+            "付款",
+            "下单",
+            "购买",
+            "提交订单",
+            "确认订单",
             "确认支付",
-            "支付确认",
-            "风控",
+            "支付密码",
+            "转账",
+            "删除",
+            "授权",
+            "权限",
+            "pay now",
+            "checkout",
+            "payment",
+            "purchase",
+            "transfer",
+            "authorize",
+            "grant",
         ],
     )
 }
@@ -414,7 +443,7 @@ pub(super) fn post_login_handoff_reason(observation: &Observation) -> Option<Str
     if looks_like_login_error(&text) {
         return Some("页面提示登录失败，需要用户接管并更新已保存凭证".to_string());
     }
-    if looks_like_post_login_verification(&text) {
+    if looks_like_post_login_verification(&text) || looks_like_sensitive_login_page(&text) {
         return Some("页面出现二次验证或风险确认，需要用户接管".to_string());
     }
     None

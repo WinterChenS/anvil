@@ -2689,6 +2689,20 @@ fn saved_login_unavailable_captcha_otp_incomplete_or_wrong_origin_falls_back_unt
         .any(|field| field["type"] == json!("otp")));
     assert_no_sentinels("otp fallback", &format!("{}", response.1));
 
+    // Payment/authorization wording on a password page blocks reuse even with
+    // a matching saved credential and host actions stay untouched.
+    let fake_sensitive = FakeHost::new();
+    let mut sensitive = saved_login_base();
+    sensitive.title = "确认支付".to_string();
+    sensitive.refs[2] = ref_entry("@3", "确认支付", "确认支付", "button");
+    fake_sensitive.push_observation(Ok(sensitive));
+    let mut core_sensitive = saved_core(&fake_sensitive, &valid_db);
+    let response = call(&mut core_sensitive, "snapshot", json!({}));
+    assert!(is_handoff(&response), "{:?}", response.1);
+    assert!(fake_sensitive.executed().is_empty());
+    assert_eq!(fake_sensitive.observed_tabs().len(), 1);
+    assert_no_sentinels("sensitive fallback", &format!("{}", response.1));
+
     // Incomplete saved credential -> fallback handoff without host actions.
     let fake_incomplete = FakeHost::new();
     fake_incomplete.push_observation(Ok(saved_login_base()));
