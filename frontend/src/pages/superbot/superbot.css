@@ -1854,7 +1854,8 @@ html[data-window-chrome="linux"] .sb-topbar {
   }
 
   .sb-task-head,
-  .sb-approval-head {
+  .sb-approval-head,
+  .sb-pending-head {
     flex-wrap: wrap;
   }
 
@@ -1882,11 +1883,152 @@ html[data-window-chrome="linux"] .sb-topbar {
   .sb-message-user .sb-bubble-user,
   .sb-message-assistant .sb-bubble-assistant,
   .sb-thinking-emoji,
-  .sb-approval-check {
+  .sb-approval-check,
+  .sb-pending-check {
     animation: none;
   }
 
-  .sb-approval-choice {
+  .sb-approval-choice,
+  .sb-pending-choice {
     transition: none;
   }
+}
+
+/* ---------- structured pending choices (Muse-style pill buttons) ---------- */
+
+.sb-pending {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.sb-pending-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.sb-pending-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--accent);
+}
+
+.sb-pending h3 {
+  min-width: 0;
+  flex: 1;
+  margin: 0;
+  font-family: var(--font-body);
+  font-size: var(--text-md-plus);
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.sb-pending-background {
+  margin: var(--space-2) 0 0;
+  color: var(--fg-2);
+  font-family: var(--font-body);
+  font-size: var(--text-base);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.sb-pending-next {
+  margin: var(--space-3) 0 0;
+  color: var(--muted);
+  font-size: var(--text-xs-plus);
+  line-height: 1.5;
+}
+
+.sb-pending-options {
+  display: grid;
+  gap: var(--space-3);
+  margin-top: var(--space-4);
+}
+
+.sb-pending-choice {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 34px;
+  padding: 0 var(--space-5);
+  border: 1.5px solid transparent;
+  border-radius: var(--r-full);
+  background: color-mix(in oklab, var(--fg) 6%, transparent);
+  color: var(--fg);
+  font-family: var(--font-body);
+  font-size: var(--text-base);
+  font-weight: 550;
+  cursor: pointer;
+  transition:
+    background var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard),
+    opacity var(--motion-fast) var(--ease-standard);
+}
+
+.sb-pending-choice.is-primary {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.sb-pending-choice:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--accent) 18%, transparent);
+}
+
+.sb-pending-choice.is-selected {
+  border-color: var(--fg);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.sb-pending-choice.is-selected:disabled {
+  opacity: 1;
+  cursor: default;
+}
+
+.sb-pending-choice.is-dimmed,
+.sb-pending-choice.is-dimmed:disabled {
+  opacity: 0.38;
+}
+
+.sb-pending-choice:disabled {
+  cursor: not-allowed;
+}
+
+.sb-pending-choice.is-selected:disabled {
+  cursor: default;
+}
+
+.sb-pending-check {
+  position: absolute;
+  right: var(--space-5);
+  display: inline-grid;
+  place-items: center;
+  color: currentColor;
+  animation: sb-check-pop var(--motion-base) var(--ease-emphasized) both;
+}
+
+.sb-pending-choice:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.sb-pending-expired {
+  margin: var(--space-3) 0 0;
+  color: var(--danger);
+  font-size: var(--text-xs-plus);
+}
+
+.sb-pending.is-expired .sb-pending-icon {
+  color: var(--muted);
 }

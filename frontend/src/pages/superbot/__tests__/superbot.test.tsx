@@ -23,6 +23,8 @@ function disabledSnapshot(overrides: Partial<SuperbotSnapshot> = {}): SuperbotSn
     tasks: [],
     approvals: [],
     approvalHistory: [],
+    pending: [],
+    pendingHistory: [],
     capabilities: { version: 1, actions: [], capabilities: [] },
     ...overrides,
   }
@@ -103,6 +105,7 @@ function applyHostCommand(state: SuperbotSnapshot, request: SuperbotCommand): Su
         }),
       }
     }
+    case 'choose_pending':
     case 'steer':
     case 'activity':
     case 'visible':

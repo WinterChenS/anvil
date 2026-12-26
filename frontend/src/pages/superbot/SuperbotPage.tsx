@@ -140,6 +140,25 @@ interface BubbleChoiceEntry {
   source: 'local' | 'host'
 }
 
+// Optimistic state for a chosen pending option. The host resolves choices
+// through `choose_pending`, removes the pending item and records the choice in
+// `pendingHistory`; the real appended user message is the echo.
+interface LocalPendingChoice {
+  pending: SuperbotSnapshot['pending'][number]
+  selectedIndex: number
+  phase: 'pending' | 'selected'
+  expired: boolean
+}
+
+interface PendingBubbleEntry {
+  pending: SuperbotSnapshot['pending'][number]
+  selectedIndex: number | null
+  resolved: boolean
+  expired: boolean
+  source: 'local' | 'host'
+  optimisticEcho: string | null
+}
+
 const SYNTHETIC_APPROVAL_ATTACH = 'superbot:approval-synthetic'
 
 function TaskCard({
@@ -391,26 +410,102 @@ function ApprovalDecisionCard({
   )
 }
 
-// The single attachment slot inside an assistant bubble. Approval decisions
-// live here now; future rich attachments (HTML artifact, scheduled task,
-// image gallery, file and secure-login cards) join this same container so a
-// decision or artifact always reads as part of the Super Bot reply.
+function PendingChoiceCard({
+  pending,
+  selectedIndex,
+  resolved,
+  expired,
+  commandPending,
+  onChoose,
+  t,
+}: {
+  pending: SuperbotSnapshot['pending'][number]
+  selectedIndex: number | null
+  resolved: boolean
+  expired: boolean
+  commandPending: boolean
+  onChoose: (pending: SuperbotSnapshot['pending'][number], optionIndex: number) => void
+  t: Translate
+}) {
+  return (
+    <article
+      className={`sb-pending${expired ? ' is-expired' : ''}${resolved ? ' is-resolved' : ''}`}
+      data-testid={`superbot-pending-${pending.id}`}
+      data-expired={expired ? 'true' : 'false'}
+      data-resolved={resolved ? 'true' : 'false'}
+      data-selected-index={selectedIndex === null ? 'none' : String(selectedIndex)}
+      data-anchor={pending.anchorMessageId ?? 'synthetic'}
+    >
+      <header className="sb-pending-head">
+        <span className="sb-pending-icon" aria-hidden="true">
+          <Icon name="help" size={13} />
+        </span>
+        <h3>{pending.title}</h3>
+      </header>
+      {pending.background ? (
+        <p className="sb-pending-background selectable">{pending.background}</p>
+      ) : null}
+      <div className="sb-pending-options" role="group" aria-label={pending.title}>
+        {pending.options.map((option, index) => {
+          const selected = selectedIndex === index
+          const dimmed = selectedIndex !== null && !selected
+          return (
+            <button
+              key={`${pending.id}-option-${index}`}
+              type="button"
+              className={`sb-pending-choice is-primary${selected ? ' is-selected' : ''}${dimmed ? ' is-dimmed' : ''}`}
+              data-testid={`superbot-pending-option-${pending.id}-${index}`}
+              aria-pressed={selected}
+              disabled={expired || selectedIndex !== null || commandPending}
+              onClick={() => onChoose(pending, index)}
+            >
+              <span>{option}</span>
+              {selected ? (
+                <span className="sb-pending-check" aria-hidden="true">
+                  <Icon name="check" size={13} />
+                </span>
+              ) : null}
+            </button>
+          )
+        })}
+      </div>
+      {pending.next ? (
+        <p className="sb-pending-next" data-testid={`superbot-pending-next-${pending.id}`}>
+          {t('superbot.pending.next', { next: pending.next })}
+        </p>
+      ) : null}
+      {expired ? (
+        <p className="sb-pending-expired" role="status" data-testid={`superbot-pending-expired-${pending.id}`}>
+          {t('superbot.pending.expired')}
+        </p>
+      ) : null}
+    </article>
+  )
+}
+
+// The single attachment slot inside an assistant bubble. Approval and pending
+// decision cards live here so a decision always reads as part of the Super Bot
+// reply; task attachment cards share their own inline task bubble.
 function BubbleAttachments({
   entries,
+  pendings,
   now,
   pending,
   onDecide,
+  onChoose,
   t,
   language,
 }: {
   entries: BubbleChoiceEntry[]
+  pendings: PendingBubbleEntry[]
   now: number
   pending: Record<string, boolean>
   onDecide: (approval: SuperbotSnapshot['approvals'][number], decision: ApprovalDecision) => void
+  onChoose: (pending: SuperbotSnapshot['pending'][number], optionIndex: number) => void
   t: Translate
   language: Language
 }) {
-  if (entries.length === 0) return null
+  if (entries.length === 0 && pendings.length === 0) return null
   return (
     <div className="sb-bubble-attachments" data-testid="superbot-bubble-attachments">
       {entries.map((entry) => (
@@ -427,7 +522,24 @@ function BubbleAttachments({
           language={language}
         />
       ))}
-      <p className="sb-hint">{t('superbot.approval.hint')}</p>
+      {pendings.map((entry) => (
+        <PendingChoiceCard
+          key={entry.pending.id}
+          pending={entry.pending}
+          selectedIndex={entry.selectedIndex}
+          resolved={entry.resolved}
+          expired={entry.expired}
+          commandPending={Boolean(pending[`choose_pending:${entry.pending.id}`])}
+          onChoose={onChoose}
+          t={t}
+        />
+      ))}
+      {entries.length > 0 ? (
+        <p className="sb-hint">{t('superbot.approval.hint')}</p>
+      ) : null}
+      {pendings.length > 0 ? (
+        <p className="sb-hint">{t('superbot.pending.hint')}</p>
+      ) : null}
     </div>
   )
 }
@@ -447,6 +559,7 @@ export default function SuperbotPage() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [showJump, setShowJump] = useState(false)
   const [localChoices, setLocalChoices] = useState<Record<string, LocalChoice>>({})
+  const [localPendingChoices, setLocalPendingChoices] = useState<Record<string, LocalPendingChoice>>({})
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>('schedules')
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const [sidebarRevision, setSidebarRevision] = useState(0)
@@ -476,6 +589,8 @@ export default function SuperbotPage() {
   const hasSnapshotRef = useRef(false)
   const pendingRef = useRef<Set<string>>(new Set())
   const localChoicesRef = useRef<Record<string, LocalChoice>>({})
+  const localPendingChoicesRef = useRef<Record<string, LocalPendingChoice>>({})
+  const lastCommandErrorRef = useRef<string | null>(null)
 
   const commitSnapshot = useCallback((token: number, next: SuperbotSnapshot): boolean => {
     if (!mountedRef.current || token < appliedSeqRef.current) return false
@@ -549,13 +664,16 @@ export default function SuperbotPage() {
       const token = ++seqRef.current
       try {
         const next = await sendSuperbotCommand(command)
+        lastCommandErrorRef.current = null
         if (mountedRef.current) {
           commitSnapshot(token, next)
           setActionFailure(null)
         }
         return true
       } catch (error) {
-        if (mountedRef.current) setActionFailure(describeSuperbotError(error))
+        const message = describeSuperbotError(error)
+        lastCommandErrorRef.current = message
+        if (mountedRef.current) setActionFailure(message)
         return false
       } finally {
         if (key !== null) {
@@ -608,6 +726,47 @@ export default function SuperbotPage() {
       delete next[id]
       localChoicesRef.current = next
       setLocalChoices(next)
+    },
+    [sendCommand],
+  )
+
+  const choosePending = useCallback(
+    async (item: SuperbotSnapshot['pending'][number], optionIndex: number) => {
+      const id = item.id
+      const key = `choose_pending:${id}`
+      if (localPendingChoicesRef.current[id] || pendingRef.current.has(key)) return
+      lastCommandErrorRef.current = null
+      localPendingChoicesRef.current = {
+        ...localPendingChoicesRef.current,
+        [id]: { pending: { ...item }, selectedIndex: optionIndex, phase: 'pending', expired: false },
+      }
+      if (mountedRef.current) setLocalPendingChoices(localPendingChoicesRef.current)
+      const ok = await sendCommand(key, { type: 'choose_pending', id, optionIndex })
+      if (!mountedRef.current) return
+      const current = localPendingChoicesRef.current[id]
+      if (ok) {
+        if (current) {
+          localPendingChoicesRef.current = {
+            ...localPendingChoicesRef.current,
+            [id]: { ...current, phase: 'selected' },
+          }
+          setLocalPendingChoices(localPendingChoicesRef.current)
+        }
+        return
+      }
+      const message = lastCommandErrorRef.current ?? ''
+      if (/不存在|已处理|已选择|已失效|expired|not found/i.test(message)) {
+        localPendingChoicesRef.current = {
+          ...localPendingChoicesRef.current,
+          [id]: { pending: { ...item }, selectedIndex: -1, phase: 'selected', expired: true },
+        }
+        setLocalPendingChoices(localPendingChoicesRef.current)
+        return
+      }
+      const next = { ...localPendingChoicesRef.current }
+      delete next[id]
+      localPendingChoicesRef.current = next
+      setLocalPendingChoices(next)
     },
     [sendCommand],
   )
@@ -949,7 +1108,7 @@ export default function SuperbotPage() {
   // scrolling up into history leaves the position alone. A disabled page
   // always starts at its welcome explanation, even when old records remain.
   const streamContentKey = snapshot
-    ? `${snapshot.enabled ? 'on' : 'off'}:${snapshot.messages.length}:${snapshot.tasks.length}:${snapshot.approvals.length}`
+    ? `${snapshot.enabled ? 'on' : 'off'}:${snapshot.messages.length}:${snapshot.tasks.length}:${snapshot.approvals.length}:${snapshot.pending.length}:${snapshot.pendingHistory.length}`
     : ''
   const lastEnabledRef = useRef<boolean | null>(null)
   useEffect(() => {
@@ -1081,7 +1240,10 @@ export default function SuperbotPage() {
     snapshot.messages.length === 0 &&
     snapshot.tasks.length === 0 &&
     snapshot.approvals.length === 0 &&
-    Object.keys(localChoices).length === 0
+    snapshot.pending.length === 0 &&
+    snapshot.pendingHistory.length === 0 &&
+    Object.keys(localChoices).length === 0 &&
+    Object.keys(localPendingChoices).length === 0
 
   // Pending approvals answer the most recent Super Bot reply, so their
   // decision cards render inside that assistant bubble. A snapshot with no
@@ -1113,7 +1275,7 @@ export default function SuperbotPage() {
     lastUserIndex >= 0 &&
     !assistantAfterUser
 
-  const entriesForTarget = (targetId: string): BubbleChoiceEntry[] => {
+  const approvalEntriesForTarget = (targetId: string): BubbleChoiceEntry[] => {
     if (!snapshot) return []
     const entries: BubbleChoiceEntry[] = []
     const seen = new Set<string>()
@@ -1165,7 +1327,75 @@ export default function SuperbotPage() {
     }
     return entries
   }
-  const syntheticEntries = entriesForTarget(SYNTHETIC_APPROVAL_ATTACH)
+
+  // Pending choices attach to their captured assistant reply (or the synthetic
+  // bubble when there was none). Live choices show the optimistic selection
+  // while the real command is in flight; host history restores the resolved
+  // card after remount/restart. The echo is the real appended user message.
+  const pendingEntriesForTarget = (targetId: string): PendingBubbleEntry[] => {
+    if (!snapshot) return []
+    const entries: PendingBubbleEntry[] = []
+    const seen = new Set<string>()
+    const liveIds = new Set(snapshot.pending.map((item) => item.id))
+    const targetOf = (anchor: string | null) => anchor ?? SYNTHETIC_APPROVAL_ATTACH
+    for (const item of snapshot.pending) {
+      if (targetOf(item.anchorMessageId) !== targetId) continue
+      const local = localPendingChoices[item.id]
+      const optimisticText =
+        local && local.phase === 'pending' && !local.expired
+          ? (item.options[local.selectedIndex] ?? null)
+          : null
+      entries.push({
+        pending: item,
+        selectedIndex: local && !local.expired ? local.selectedIndex : null,
+        resolved: Boolean(local && !local.expired),
+        expired: Boolean(local?.expired),
+        source: local ? 'local' : 'host',
+        optimisticEcho: optimisticText,
+      })
+      seen.add(item.id)
+    }
+    for (const choice of Object.values(localPendingChoices)) {
+      if (seen.has(choice.pending.id)) continue
+      if (targetOf(choice.pending.anchorMessageId) !== targetId) continue
+      if (snapshot.pendingHistory.some((entry) => entry.id === choice.pending.id)) continue
+      if (choice.expired && !liveIds.has(choice.pending.id)) continue
+      entries.push({
+        pending: choice.pending,
+        selectedIndex: choice.expired ? null : choice.selectedIndex,
+        resolved: !choice.expired,
+        expired: choice.expired,
+        source: 'local',
+        optimisticEcho: null,
+      })
+      seen.add(choice.pending.id)
+    }
+    for (const entry of snapshot.pendingHistory) {
+      if (targetOf(entry.anchorMessageId) !== targetId) continue
+      if (seen.has(entry.id)) continue
+      if (liveIds.has(entry.id)) continue
+      entries.push({
+        pending: {
+          id: entry.id,
+          title: entry.title,
+          background: entry.background,
+          options: entry.options,
+          next: entry.next,
+          at: entry.at,
+          anchorMessageId: entry.anchorMessageId,
+        },
+        selectedIndex: entry.selectedIndex,
+        resolved: true,
+        expired: false,
+        source: 'host',
+        optimisticEcho: null,
+      })
+      seen.add(entry.id)
+    }
+    return entries
+  }
+  const syntheticEntries = approvalEntriesForTarget(SYNTHETIC_APPROVAL_ATTACH)
+  const syntheticPendings = pendingEntriesForTarget(SYNTHETIC_APPROVAL_ATTACH)
 
   const pageState = snapshot
     ? readFailure
@@ -1525,9 +1755,11 @@ export default function SuperbotPage() {
                         )
                       }
                       if (message.role === 'assistant') {
-                        const entries = entriesForTarget(message.id)
-                        const attachApprovals = entries.length > 0
+                        const entries = approvalEntriesForTarget(message.id)
+                        const pendings = pendingEntriesForTarget(message.id)
+                        const attachApprovals = entries.length > 0 || pendings.length > 0
                         const echoes = entries.filter((entry) => entry.selected !== null)
+                        const pendingEchoes = pendings.filter((entry) => entry.optimisticEcho !== null)
                         return (
                           <Fragment key={message.id}>
                             <li
@@ -1545,10 +1777,14 @@ export default function SuperbotPage() {
                                   {attachApprovals ? (
                                     <BubbleAttachments
                                       entries={entries}
+                                      pendings={pendings}
                                       now={now}
                                       pending={pending}
                                       onDecide={(approval, decision) =>
                                         void decideApproval(message.id, approval, decision)
+                                      }
+                                      onChoose={(item, optionIndex) =>
+                                        void choosePending(item, optionIndex)
                                       }
                                       t={t}
                                       language={language}
@@ -1576,6 +1812,23 @@ export default function SuperbotPage() {
                                           : 'superbot.approval.reject',
                                       )}
                                     </p>
+                                  </div>
+                                </div>
+                              </li>
+                            ))}
+                            {pendingEchoes.map((echo) => (
+                              <li
+                                key={`pending-echo-${echo.pending.id}`}
+                                className="sb-message sb-message-user"
+                                data-role="user"
+                                data-source="local"
+                                data-local="true"
+                                data-testid={`superbot-pending-echo-${echo.pending.id}`}
+                              >
+                                <div className="sb-bubble-wrap">
+                                  <span className="sb-sr-only sb-role">{t(ROLE_KEYS.user)}</span>
+                                  <div className="sb-bubble sb-bubble-user">
+                                    <p className="sb-message-text selectable">{echo.optimisticEcho}</p>
                                   </div>
                                 </div>
                               </li>
@@ -1643,25 +1896,37 @@ export default function SuperbotPage() {
                   </div>
                 ) : null}
 
-                {syntheticEntries.length > 0 ? (
+                {syntheticEntries.length > 0 || syntheticPendings.length > 0 ? (
                   <Fragment>
                     <div
                       className="sb-message sb-message-assistant has-attachments sb-message-approval-only"
                       data-role="assistant"
-                      data-testid="superbot-approval-message"
+                      data-testid={
+                        syntheticEntries.length > 0
+                          ? 'superbot-approval-message'
+                          : 'superbot-pending-message'
+                      }
                     >
                       <div className="sb-bubble-wrap">
                         <span className="sb-sr-only sb-role">{t(ROLE_KEYS.assistant)}</span>
                         <div className="sb-bubble sb-bubble-assistant has-attachments">
                           <p className="sb-message-text selectable">
-                            {t('superbot.approval.bubbleLead')}
+                            {t(
+                              syntheticEntries.length > 0
+                                ? 'superbot.approval.bubbleLead'
+                                : 'superbot.pending.bubbleLead',
+                            )}
                           </p>
                           <BubbleAttachments
                             entries={syntheticEntries}
+                            pendings={syntheticPendings}
                             now={now}
                             pending={pending}
                             onDecide={(approval, decision) =>
                               void decideApproval(SYNTHETIC_APPROVAL_ATTACH, approval, decision)
+                            }
+                            onChoose={(item, optionIndex) =>
+                              void choosePending(item, optionIndex)
                             }
                             t={t}
                             language={language}
@@ -1690,6 +1955,25 @@ export default function SuperbotPage() {
                                     : 'superbot.approval.reject',
                                 )}
                               </p>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    {syntheticPendings
+                      .filter((entry) => entry.optimisticEcho !== null)
+                      .map((echo) => (
+                        <div
+                          key={`pending-echo-${echo.pending.id}`}
+                          className="sb-message sb-message-user"
+                          data-role="user"
+                          data-source="local"
+                          data-local="true"
+                          data-testid={`superbot-pending-echo-${echo.pending.id}`}
+                        >
+                          <div className="sb-bubble-wrap">
+                            <span className="sb-sr-only sb-role">{t(ROLE_KEYS.user)}</span>
+                            <div className="sb-bubble sb-bubble-user">
+                              <p className="sb-message-text selectable">{echo.optimisticEcho}</p>
                             </div>
                           </div>
                         </div>

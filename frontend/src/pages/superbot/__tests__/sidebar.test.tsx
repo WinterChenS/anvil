@@ -155,6 +155,8 @@ function baseSnapshot(overrides: Partial<SuperbotSnapshot> = {}): SuperbotSnapsh
     tasks: [],
     approvals: [],
     approvalHistory: [],
+    pending: [],
+    pendingHistory: [],
     capabilities: {
       version: 1,
       actions: [{}, {}],

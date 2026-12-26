@@ -55,6 +55,33 @@ export interface SuperbotApprovalHistoryEntry {
   decidedAt: number
 }
 
+export interface SuperbotPending {
+  /** Host pending id; the `choose_pending` key and de-duplication key. */
+  id: string
+  title: string
+  background: string
+  options: string[]
+  next: string
+  /** Unix milliseconds. */
+  at: number
+  /** Assistant reply the choice card attaches to; null means a synthetic bubble. */
+  anchorMessageId: string | null
+}
+
+export interface SuperbotPendingHistoryEntry {
+  /** Pending id; the host de-duplication key. */
+  id: string
+  title: string
+  background: string
+  options: string[]
+  next: string
+  selectedIndex: number
+  selectedText: string
+  anchorMessageId: string | null
+  /** Unix milliseconds. */
+  at: number
+}
+
 export interface SuperbotSnapshot {
   enabled: boolean
   proactive: boolean
@@ -64,6 +91,8 @@ export interface SuperbotSnapshot {
   tasks: SuperbotTask[]
   approvals: SuperbotApproval[]
   approvalHistory: SuperbotApprovalHistoryEntry[]
+  pending: SuperbotPending[]
+  pendingHistory: SuperbotPendingHistoryEntry[]
   capabilities: unknown
 }
 
@@ -74,6 +103,7 @@ export type SuperbotCommand =
   | { type: 'stop'; taskId?: string }
   | { type: 'handoff'; taskId: string }
   | { type: 'decide'; id: string; approve: boolean }
+  | { type: 'choose_pending'; id: string; optionIndex: number }
   | { type: 'activity' }
   | { type: 'visible'; visible: boolean }
 
@@ -186,6 +216,54 @@ function readApprovalHistory(value: unknown, index: number): SuperbotApprovalHis
   }
 }
 
+function stringArrayField(raw: Record<string, unknown>, key: string): string[] {
+  const value = raw[key]
+  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
+    throw invalid(`${key} must be an array of strings`)
+  }
+  return [...(value as string[])]
+}
+
+function anchorField(raw: Record<string, unknown>, label: string): string | null {
+  const anchor = raw.anchorMessageId
+  if (anchor !== undefined && anchor !== null && typeof anchor !== 'string') {
+    throw invalid(`${label}.anchorMessageId must be a string or null`)
+  }
+  return typeof anchor === 'string' ? anchor : null
+}
+
+function readPending(value: unknown, index: number): SuperbotPending {
+  const raw = record(value, `pending[${index}]`)
+  return {
+    id: stringField(raw, 'id'),
+    title: stringField(raw, 'title'),
+    background: stringField(raw, 'background'),
+    options: stringArrayField(raw, 'options'),
+    next: stringField(raw, 'next'),
+    at: numberField(raw, 'at'),
+    anchorMessageId: anchorField(raw, `pending[${index}]`),
+  }
+}
+
+function readPendingHistory(value: unknown, index: number): SuperbotPendingHistoryEntry {
+  const raw = record(value, `pendingHistory[${index}]`)
+  const selectedIndex = numberField(raw, 'selectedIndex')
+  if (!Number.isInteger(selectedIndex) || selectedIndex < 0) {
+    throw invalid(`pendingHistory[${index}].selectedIndex must be a non-negative integer`)
+  }
+  return {
+    id: stringField(raw, 'id'),
+    title: stringField(raw, 'title'),
+    background: stringField(raw, 'background'),
+    options: stringArrayField(raw, 'options'),
+    next: stringField(raw, 'next'),
+    selectedIndex,
+    selectedText: stringField(raw, 'selectedText'),
+    anchorMessageId: anchorField(raw, `pendingHistory[${index}]`),
+    at: numberField(raw, 'at'),
+  }
+}
+
 /** Validate a host snapshot instead of trusting an unchecked object. */
 export function parseSuperbotSnapshot(value: unknown): SuperbotSnapshot {
   const raw = record(value, 'snapshot')
@@ -202,6 +280,15 @@ export function parseSuperbotSnapshot(value: unknown): SuperbotSnapshot {
   if (rawHistory !== undefined && !Array.isArray(rawHistory)) {
     throw invalid('approvalHistory must be an array')
   }
+  // Older hosts predate pending choices; a present field must be valid.
+  const rawPending = raw.pending
+  if (rawPending !== undefined && !Array.isArray(rawPending)) {
+    throw invalid('pending must be an array')
+  }
+  const rawPendingHistory = raw.pendingHistory
+  if (rawPendingHistory !== undefined && !Array.isArray(rawPendingHistory)) {
+    throw invalid('pendingHistory must be an array')
+  }
   if (raw.capabilities === undefined) throw invalid('capabilities is missing')
   return {
     enabled: booleanField(raw, 'enabled'),
@@ -213,6 +300,10 @@ export function parseSuperbotSnapshot(value: unknown): SuperbotSnapshot {
     approvals: raw.approvals.map(readApproval),
     approvalHistory: Array.isArray(rawHistory)
       ? rawHistory.map(readApprovalHistory)
+      : [],
+    pending: Array.isArray(rawPending) ? rawPending.map(readPending) : [],
+    pendingHistory: Array.isArray(rawPendingHistory)
+      ? rawPendingHistory.map(readPendingHistory)
       : [],
     capabilities: raw.capabilities,
   }
