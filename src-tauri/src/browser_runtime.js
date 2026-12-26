@@ -813,6 +813,22 @@
     if (el.isContentEditable) return clip(textOf(el), 200);
     return '';
   }
+  function isCheckedNode(el) {
+    return !!(el.checked || ((el.getAttribute && el.getAttribute('aria-checked') === 'true') ? true : false));
+  }
+  function isSelectedNode(el) {
+    return !!(el.selected || ((el.getAttribute && el.getAttribute('aria-selected') === 'true') ? true : false));
+  }
+  function selectedTextOf(el) {
+    if (tagOf(el) !== 'select') return '';
+    try {
+      var options = el.options || [];
+      var opt = options[el.selectedIndex >= 0 ? el.selectedIndex : 0];
+      return clip(opt ? (opt.text != null ? opt.text : opt.textContent || '') : '', 60);
+    } catch (error) {
+      return '';
+    }
+  }
   function isCandidate(el) {
     var tag = tagOf(el);
     if (tag === 'a' || tag === 'button' || tag === 'input' || tag === 'textarea' || tag === 'select' || tag === 'option' ||
@@ -866,7 +882,9 @@
         round2(rect.x), round2(rect.y), round2(rect.w), round2(rect.h),
         item.visible ? 1 : 0, item.unsup || '',
         (node.disabled || (node.getAttribute && node.getAttribute('aria-disabled') === 'true')) ? 1 : 0,
-        (node.checked || (node.getAttribute && node.getAttribute('aria-checked') === 'true')) ? 1 : 0,
+        isCheckedNode(node) ? 1 : 0,
+        isSelectedNode(node) ? 1 : 0,
+        selectedTextOf(node),
         isFocusedNode(node) ? 1 : 0,
         item.entry.path, item.entry.shadow ? 1 : 0, item.entry.frames.length,
         includeBounds ? 1 : 0
@@ -922,7 +940,9 @@
         bbox: bbox,
         visible: item2.visible,
         disabled: !!(rowNode.disabled || rowNode.getAttribute('aria-disabled') === 'true'),
-        checked: !!(rowNode.checked || rowNode.getAttribute('aria-checked') === 'true'),
+        checked: isCheckedNode(rowNode),
+        selected: isSelectedNode(rowNode),
+        selectedText: selectedTextOf(rowNode),
         focused: isFocusedNode(rowNode),
         context: e.path,
         shadow: !!e.shadow,
@@ -1519,6 +1539,13 @@
 
   function setValue(el, value) {
     var tag = tagOf(el);
+    if (el.isContentEditable && tag !== 'input' && tag !== 'textarea') {
+      try { el.focus(); } catch (error) {}
+      el.textContent = String(value == null ? '' : value);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return;
+    }
     var proto = tag === 'textarea' ? HTMLTextAreaElement.prototype
       : tag === 'select' ? HTMLSelectElement.prototype
       : HTMLInputElement.prototype;
@@ -1537,6 +1564,33 @@
       return !el.disabled && !el.readOnly;
     }
     return !!el.isContentEditable;
+  }
+  function isSelectable(el) {
+    if (!el || tagOf(el) !== 'select') return false;
+    if (el.disabled || el.readOnly) return false;
+    return !(el.getAttribute && el.getAttribute('aria-disabled') === 'true');
+  }
+  function selectOptionOrFail(el, rawValue) {
+    var want = String(rawValue == null ? '' : rawValue).replace(/\s+/g, ' ').trim();
+    if (!want) fail('param_error', 'select fill requires a non-empty option value or label');
+    var options = [];
+    try { options = Array.prototype.slice.call(el.options || []); } catch (error) { options = []; }
+    var folded = want.toLowerCase();
+    var match = null;
+    for (var i = 0; i < options.length; i++) {
+      var value = String(options[i].value == null ? '' : options[i].value).replace(/\s+/g, ' ').trim();
+      if (value === want || value.toLowerCase() === folded) { match = options[i]; break; }
+    }
+    if (!match) {
+      for (var j = 0; j < options.length; j++) {
+        var label = String((options[j].text != null ? options[j].text : options[j].textContent) || '').replace(/\s+/g, ' ').trim();
+        if (label === want || label.toLowerCase() === folded) { match = options[j]; break; }
+      }
+    }
+    if (!match) fail('option_not_found', 'select has no option matching "' + clip(want, 40) + '"');
+    var next = String(match.value == null ? (match.text || match.textContent || '') : match.value);
+    setValue(el, next);
+    return match;
   }
   function insertTextInto(el, text) {
     var tag = tagOf(el);
@@ -2443,7 +2497,8 @@
     }
     if (method === 'fill') {
       var field = resolveTarget(params);
-      if (!isEditable(field.el)) {
+      var selecting = tagOf(field.el) === 'select';
+      if (!isEditable(field.el) && !isSelectable(field.el)) {
         fail('not_editable', 'target ' + describe(field.el) + ' is not an editable field');
       }
       var fillGuard = guardFrom(params);
@@ -2455,11 +2510,11 @@
         showAction(guardedFieldBox.x + guardedFieldBox.w / 2, guardedFieldBox.y + guardedFieldBox.h / 2, fillLabel);
         return waitGuardedReady(field, fillGuard).then(function () {
           revalidateGuardedTarget(field, fillGuard);
-          if (!isEditable(field.el)) {
+          if (!isEditable(field.el) && !isSelectable(field.el)) {
             fail('not_editable', 'target ' + describe(field.el) + ' is not an editable field');
           }
           try { field.el.focus({ preventScroll: true }); } catch (error) {}
-          setValue(field.el, text);
+          if (selecting) selectOptionOrFail(field.el, text); else setValue(field.el, text);
           return describe(field.el);
         });
       }
@@ -2467,7 +2522,7 @@
       var fieldBox = topRect(field);
       showAction(fieldBox.x + fieldBox.w / 2, fieldBox.y + fieldBox.h / 2, fillLabel);
       return sleep(120).then(function () {
-        setValue(field.el, text);
+        if (selecting) selectOptionOrFail(field.el, text); else setValue(field.el, text);
         return describe(field.el);
       });
     }

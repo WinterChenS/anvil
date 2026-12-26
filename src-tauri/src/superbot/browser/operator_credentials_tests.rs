@@ -92,6 +92,9 @@ fn entry(id: &str, tag: &str, role: &str, name: &str, text: &str, kind: &str) ->
         name: name.to_string(),
         text: text.to_string(),
         kind: kind.to_string(),
+        checked: false,
+        selected: false,
+        selected_text: String::new(),
     }
 }
 

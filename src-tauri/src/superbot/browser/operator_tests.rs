@@ -77,6 +77,9 @@ fn ref_entry(id: &str, name: &str, text: &str, kind: &str) -> RefEntry {
         name: name.to_string(),
         text: text.to_string(),
         kind: kind.to_string(),
+        checked: false,
+        selected: false,
+        selected_text: String::new(),
     }
 }
 
@@ -88,6 +91,9 @@ fn input_ref(id: &str, name: &str, text: &str, kind: &str) -> RefEntry {
         name: name.to_string(),
         text: text.to_string(),
         kind: kind.to_string(),
+        checked: false,
+        selected: false,
+        selected_text: String::new(),
     }
 }
 
@@ -3108,4 +3114,81 @@ fn operator_session_with_credentials_failed_reuse_hands_off_with_sanitized_fresh
     assert_eq!(fake.cleanups(), vec![(OWNED.to_string(), true)]);
     drop(session);
     assert_eq!(fake.cleanups().len(), 1);
+}
+
+#[test]
+fn compact_observation_exposes_checked_and_selected_state_in_tool_text() {
+    let refs = vec![
+        RefEntry {
+            id: "@1".to_string(),
+            tag: "input".to_string(),
+            role: "checkbox".to_string(),
+            name: "同意条款".to_string(),
+            text: String::new(),
+            kind: "checkbox".to_string(),
+            checked: true,
+            selected: false,
+            selected_text: String::new(),
+        },
+        RefEntry {
+            id: "@2".to_string(),
+            tag: "input".to_string(),
+            role: "radio".to_string(),
+            name: "联系偏好：邮件".to_string(),
+            text: String::new(),
+            kind: "radio".to_string(),
+            checked: false,
+            selected: false,
+            selected_text: String::new(),
+        },
+        RefEntry {
+            id: "@3".to_string(),
+            tag: "button".to_string(),
+            role: "switch".to_string(),
+            name: "启用通知".to_string(),
+            text: "开".to_string(),
+            kind: String::new(),
+            checked: true,
+            selected: false,
+            selected_text: String::new(),
+        },
+        RefEntry {
+            id: "@4".to_string(),
+            tag: "select".to_string(),
+            role: "combobox".to_string(),
+            name: "分类".to_string(),
+            text: String::new(),
+            kind: String::new(),
+            checked: false,
+            selected: false,
+            selected_text: "硬件".to_string(),
+        },
+        RefEntry {
+            id: "@5".to_string(),
+            tag: "option".to_string(),
+            role: "option".to_string(),
+            name: "硬件".to_string(),
+            text: "硬件".to_string(),
+            kind: String::new(),
+            checked: false,
+            selected: true,
+            selected_text: String::new(),
+        },
+    ];
+    let observation = observation_with("https://example.test/form", "校验表单", refs);
+    let fake = FakeHost::new();
+    fake.set_observation(observation);
+    let mut core = core_with(&fake);
+    let response = call(&mut core, "snapshot", json!({}));
+    assert_eq!(response.0, 200);
+    assert_eq!(response.1["ok"], json!(true));
+    let text = text_of(&response);
+    assert!(text.contains("\"checked\":true"), "{text}");
+    assert!(text.contains("\"checked\":false"), "{text}");
+    assert!(text.contains("\"selected\":true"), "{text}");
+    assert!(text.contains("\"selectedOption\":\"硬件\""), "{text}");
+    assert!(text.chars().count() <= MAX_TOOL_TEXT_CHARS, "{text}");
+    // The tool text stays inside the single untrusted page fence.
+    assert_eq!(text.matches("<untrusted_page_data>").count(), 1, "{text}");
+    assert_eq!(text.matches("</untrusted_page_data>").count(), 1, "{text}");
 }

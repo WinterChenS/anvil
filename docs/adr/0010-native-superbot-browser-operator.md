@@ -218,3 +218,24 @@ Super Bot 现在的浏览器任务由宿主自研的 planner/control 循环驱�
   （PI-04/PI-07 复用）、`src-tauri/src/superbot/subagent.rs`、`src-tauri/src/superbot/mod.rs`、
   `src-tauri/src/superbot/browser/{host,browser,bridge}.rs`、per-task agent/扩展/绑定文件与
   真桌面验收证据。
+
+## 复杂浏览器回归能力补充（2026-12-27）
+
+真实桌面 + 真实 `magpie/auto/deepseek-v4.1-flash` 复杂 fixture 回归发现两处宿主/运行时
+能力缺口，均为**加法式安全修复**，不新增方法、不放宽敏感/交接/URL 策略，也不改普通 Agent
+浏览器路径（`/rpc`/`active_tab`/CLI）：
+
+- `browser_runtime.js` 的 `fill` 现在接受非 disabled 的原生 `<select>`：按选项 `value` 或可见
+  文本（trim/空白折叠/大小写不敏感）匹配，仍通过既有 `HTMLSelectElement.prototype.value`
+  setter 写入并派发 `input`/`change`；未匹配返回 `option_not_found`，disabled/readOnly 仍拒绝
+  `not_editable`。`isEditable` 对键盘路径的语义保持不变。
+- `browser_runtime.js` 的 `fill` 现在正确写入 `contenteditable` 区域（替换文本并派发
+  `input`/`change`），配合 `press Enter` 支持标签 chip 类输入；此前 `setValue` 误用
+  `HTMLInputElement` setter 会对非 input 元素抛错。
+- 快照行新增 `selected` / `selectedText`（`<option>`/`role=option` 与原生 `<select>`），
+  宿主紧凑观察对 checkbox/radio/switch 暴露有界 `checked`、对 option 暴露 `selected`、
+  对原生 select 暴露有界 `selectedOption`（新字段均经既有页面文本净化，旧快照负载缺字段时
+  安全默认 false/空，且参与观察指纹）；不再让模型盲猜选中状态。
+- `browser-operator` 生成提示增加一行简短用法提示（原生 select 用 `fill` 选项文本/value、
+  checkbox/radio/switch 用 `click` 并以观察行 state 字段确认、contenteditable 用 `fill` +
+  `press Enter`）。12 个允许方法、参数校验、敏感关键词/密码/验证码 handoff 与安全边界不变。

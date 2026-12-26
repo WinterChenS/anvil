@@ -176,16 +176,46 @@ Object.defineProperty(HTMLTextAreaElement.prototype, 'value', {
 class HTMLSelectElement extends FakeElement {
   constructor(ownerDocument) {
     super('select', ownerDocument);
-    this._value = '';
+    this._options = [];
+    this._selectedIndex = -1;
+  }
+  get options() {
+    return this._options;
+  }
+  get selectedIndex() {
+    if (this._selectedIndex >= 0 && this._options[this._selectedIndex]) return this._selectedIndex;
+    return this._options.length ? 0 : -1;
+  }
+  set selectedIndex(index) {
+    this._selectedIndex = Number(index);
+    this._syncSelected();
+  }
+  _syncSelected() {
+    for (let i = 0; i < this._options.length; i += 1) {
+      this._options[i].selected = i === this.selectedIndex;
+    }
+  }
+  appendChild(child) {
+    super.appendChild(child);
+    if (child.tagName === 'OPTION') {
+      this._options.push(child);
+      if (this._selectedIndex < 0) this._selectedIndex = 0;
+      this._syncSelected();
+    }
+    return child;
   }
 }
 Object.defineProperty(HTMLSelectElement.prototype, 'value', {
   configurable: true,
   get() {
-    return this._value;
+    const option = this._options[this.selectedIndex];
+    return option ? String(option.value == null ? '' : option.value) : '';
   },
   set(value) {
-    this._value = String(value);
+    const next = String(value == null ? '' : value);
+    const index = this._options.findIndex((option) => String(option.value == null ? '' : option.value) === next);
+    this._selectedIndex = index;
+    this._syncSelected();
   },
 });
 
@@ -278,6 +308,52 @@ emailInput.setAttribute('id', 'email');
 emailInput.setAttribute('type', 'text');
 emailInput.textContent = 'Email';
 body.appendChild(emailInput);
+
+function addSelect(id, label, options, { disabled = false } = {}) {
+  const select = documentObject.createElement('select');
+  select.setAttribute('id', id);
+  select.setAttribute('aria-label', label);
+  select.disabled = disabled;
+  for (const [value, text] of options) {
+    const option = documentObject.createElement('option');
+    option.setAttribute('value', value);
+    option.value = value;
+    option.textContent = text;
+    option.innerText = text;
+    select.appendChild(option);
+  }
+  body.appendChild(select);
+  return select;
+}
+const planSelect = addSelect('plan', '方案', [
+  ['', '请选择'],
+  ['pro', '专业版'],
+  ['enterprise', '企业版'],
+]);
+const lockedSelect = addSelect('locked', '锁定方案', [['a', '甲'], ['b', '乙']], { disabled: true });
+const editableNote = documentObject.createElement('div');
+editableNote.setAttribute('id', 'editable-note');
+editableNote.setAttribute('role', 'textbox');
+editableNote.isContentEditable = true;
+body.appendChild(editableNote);
+const agreeBox = documentObject.createElement('input');
+agreeBox.setAttribute('id', 'agree');
+agreeBox.setAttribute('type', 'checkbox');
+agreeBox.setAttribute('aria-label', '同意');
+agreeBox.checked = false;
+body.appendChild(agreeBox);
+const choiceRadio = documentObject.createElement('input');
+choiceRadio.setAttribute('id', 'choice');
+choiceRadio.setAttribute('type', 'radio');
+choiceRadio.setAttribute('aria-label', '单选');
+choiceRadio.checked = true;
+body.appendChild(choiceRadio);
+const switchNode = documentObject.createElement('button');
+switchNode.setAttribute('id', 'switch');
+switchNode.setAttribute('role', 'switch');
+switchNode.setAttribute('aria-label', '开关');
+switchNode.setAttribute('aria-checked', 'true');
+body.appendChild(switchNode);
 const pageTextElement = new FakeElement('p', documentObject);
 pageTextElement.textContent = '普通页面文本 Normal page text 中文内容';
 body.appendChild(pageTextElement);
@@ -474,6 +550,48 @@ const fillSummary = String((fillReply.post_state && fillReply.post_state.textSum
 assert.ok(fillSummary.includes('普通页面文本'), `fill textSummary dropped page text: ${fillSummary}`);
 assert.ok(fillSummary.includes('中文内容'), `fill textSummary dropped Chinese text: ${fillSummary}`);
 assert.ok(!fillSummary.includes('输入「'), `fill textSummary leaked action overlay label: ${fillSummary}`);
+
+// Native select fill: option label or value (normalized), guarded setter path.
+const selectLabelFill = await runAndWait(30, 'fill', { selector: '#plan', value: '专业版' });
+assert.equal(selectLabelFill.ok, true, `select label fill failed: ${JSON.stringify(selectLabelFill.error || selectLabelFill)}`);
+assert.equal(planSelect.value, 'pro', 'select label fill did not select option value');
+assert.ok(planSelect._events.includes('input') && planSelect._events.includes('change'), 'select fill did not dispatch input/change');
+assert.equal(planSelect.options[1].selected, true, 'select chosen option not marked selected');
+const selectValueFill = await runAndWait(31, 'fill', { selector: '#plan', value: '  ENTERPRISE  ' });
+assert.equal(selectValueFill.ok, true, `select normalized value fill failed: ${JSON.stringify(selectValueFill.error || selectValueFill)}`);
+assert.equal(planSelect.value, 'enterprise', 'select value fill did not apply normalized match');
+const selectMissing = await runAndWait(32, 'fill', { selector: '#plan', value: '不存在' });
+assert.equal(selectMissing.ok, false, 'unknown select option must fail');
+assert.equal(selectMissing.error.code, 'option_not_found', `unexpected option error: ${JSON.stringify(selectMissing)}`);
+assert.equal(planSelect.value, 'enterprise', 'failed select fill must not change the selection');
+const lockedFill = await runAndWait(33, 'fill', { selector: '#locked', value: 'a' });
+assert.equal(lockedFill.ok, false, 'disabled select must not be fillable');
+assert.equal(lockedFill.error.code, 'not_editable', `unexpected disabled select error: ${JSON.stringify(lockedFill)}`);
+assert.equal(lockedSelect.value, 'a', 'disabled select must keep its value');
+// Contenteditable fill replaces text and dispatches input/change.
+const editableFill = await runAndWait(34, 'fill', { selector: '#editable-note', value: 'alpha beta' });
+assert.equal(editableFill.ok, true, `contenteditable fill failed: ${JSON.stringify(editableFill.error || editableFill)}`);
+assert.equal(editableNote.textContent, 'alpha beta', 'contenteditable fill did not set text');
+assert.ok(editableNote._events.includes('input') && editableNote._events.includes('change'), 'contenteditable fill did not dispatch input/change');
+// Snapshot rows expose checked/selected/selectedText state for the host compact observation.
+const stateSnapshot = await runAndWait(35, 'snapshot', { limit: 60 });
+assert.equal(stateSnapshot.ok, true, `state snapshot failed: ${JSON.stringify(stateSnapshot.error || stateSnapshot)}`);
+const snapshotRows = Array.isArray(stateSnapshot.value) ? stateSnapshot.value : [];
+const planRow = snapshotRows.find((row) => row.tag === 'select' && row.name === '方案');
+assert.ok(planRow, `select row missing: ${JSON.stringify(snapshotRows.map((r) => [r.tag, r.name]))}`);
+assert.equal(planRow.selectedText, '企业版', 'select snapshot selectedText missing');
+const chosenOption = snapshotRows.find((row) => row.tag === 'option' && row.name === '企业版');
+assert.equal(chosenOption && chosenOption.selected, true, 'chosen option row must report selected=true');
+const unchosenOption = snapshotRows.find((row) => row.tag === 'option' && row.name === '专业版');
+assert.equal(unchosenOption && unchosenOption.selected, false, 'unchosen option row must report selected=false');
+const lockedChosen = snapshotRows.find((row) => row.tag === 'option' && row.name === '甲');
+assert.equal(lockedChosen && lockedChosen.selected, true, 'locked select default option must report selected=true');
+const agreeRow = snapshotRows.find((row) => row.tag === 'input' && row.type === 'checkbox');
+assert.equal(agreeRow && agreeRow.checked, false, 'unchecked checkbox row must report checked=false');
+const radioRow = snapshotRows.find((row) => row.tag === 'input' && row.type === 'radio');
+assert.equal(radioRow && radioRow.checked, true, 'checked radio row must report checked=true');
+const switchRow = snapshotRows.find((row) => row.role === 'switch');
+assert.equal(switchRow && switchRow.checked, true, 'aria-checked switch row must report checked=true');
 
 const storageSetReply = await runAndWait(2, 'storage', {
   authorize: true,
@@ -820,7 +938,12 @@ runLongTimers();
 assert.equal(pointerRoot.style.opacity, '0', 'ordinary action overlay must auto-hide again');
 
 const errorReplies = invocations.filter((entry) => entry.reply && entry.reply.id != null && entry.reply.ok === false);
-assert.deepEqual(errorReplies, [], `unexpected runtime errors: ${JSON.stringify(errorReplies)}`);
+const expectedErrorIds = [selectMissing.replyId || 32, lockedFill.replyId || 33];
+const unexpectedErrors = errorReplies.filter((entry) => !expectedErrorIds.includes(entry.reply.id));
+assert.deepEqual(unexpectedErrors, [], `unexpected runtime errors: ${JSON.stringify(unexpectedErrors)}`);
+assert.equal(errorReplies.length, 2, `expected two deliberate select errors, got ${JSON.stringify(errorReplies.map((e) => e.reply.id))}`);
+assert.equal(errorReplies.find((e) => e.reply.id === 32)?.reply.error.code, 'option_not_found');
+assert.equal(errorReplies.find((e) => e.reply.id === 33)?.reply.error.code, 'not_editable');
 
 console.log(
   JSON.stringify({

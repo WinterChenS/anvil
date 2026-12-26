@@ -41,6 +41,59 @@ pub(super) struct RefEntry {
     pub name: String,
     pub text: String,
     pub kind: String,
+    /// Native checked state (`checked` / `aria-checked`); exposed in compact
+    /// observations only for checkbox/radio/switch controls.
+    pub checked: bool,
+    /// Option selected state (`selected` / `aria-selected`); exposed only for
+    /// `<option>` / `role=option` refs.
+    pub selected: bool,
+    /// Current selected option label for native `<select>` refs (bounded).
+    pub selected_text: String,
+}
+
+fn ref_is_checkable(entry: &RefEntry) -> bool {
+    let tag = entry.tag.to_ascii_lowercase();
+    let role = entry.role.to_ascii_lowercase();
+    let kind = entry.kind.to_ascii_lowercase();
+    (tag == "input" && matches!(kind.as_str(), "checkbox" | "radio"))
+        || matches!(role.as_str(), "checkbox" | "radio" | "switch")
+}
+
+fn ref_is_option(entry: &RefEntry) -> bool {
+    entry.tag.eq_ignore_ascii_case("option") || entry.role.eq_ignore_ascii_case("option")
+}
+
+fn ref_is_select(entry: &RefEntry) -> bool {
+    entry.tag.eq_ignore_ascii_case("select")
+}
+
+/// Compact ref row with bounded checked/selected state metadata. State keys
+/// are additive and omitted where they carry no meaning so the bounded
+/// observation budget stays focused on actionable controls.
+fn compact_ref_json(entry: &RefEntry) -> Value {
+    let mut value = json!({
+        "ref": sanitize_page_text(&entry.id, 24),
+        "tag": sanitize_page_text(&entry.tag, 20),
+        "role": sanitize_page_text(&entry.role, 30),
+        "name": sanitize_page_text(&entry.name, 80),
+        "text": sanitize_page_text(&entry.text, 160),
+        "type": sanitize_page_text(&entry.kind, 24),
+    });
+    if let Value::Object(object) = &mut value {
+        if ref_is_checkable(entry) {
+            object.insert("checked".to_string(), json!(entry.checked));
+        }
+        if ref_is_option(entry) {
+            object.insert("selected".to_string(), json!(entry.selected));
+        }
+        if ref_is_select(entry) && !entry.selected_text.is_empty() {
+            object.insert(
+                "selectedOption".to_string(),
+                json!(sanitize_page_text(&entry.selected_text, 60)),
+            );
+        }
+    }
+    value
 }
 
 /// Page document + snapshot identity captured from the runtime's post_state.
@@ -311,6 +364,9 @@ impl Observation {
                 name: string_at(item, "name", 80),
                 text: string_at(item, "text", 160),
                 kind: string_at(item, "type", 24),
+                checked: item.get("checked").and_then(Value::as_bool).unwrap_or(false),
+                selected: item.get("selected").and_then(Value::as_bool).unwrap_or(false),
+                selected_text: string_at(item, "selectedText", 60),
             });
         }
         self.refs = refs;
@@ -401,6 +457,9 @@ impl Observation {
             entry.name.hash(&mut hasher);
             entry.text.hash(&mut hasher);
             entry.kind.hash(&mut hasher);
+            entry.checked.hash(&mut hasher);
+            entry.selected.hash(&mut hasher);
+            entry.selected_text.hash(&mut hasher);
         }
         self.has_password.hash(&mut hasher);
         self.has_captcha.hash(&mut hasher);
@@ -546,14 +605,7 @@ impl Observation {
                 "textSummary": sanitize_page_text(&text_summary, 400),
                 "passwordField": self.has_password,
                 "captcha": self.has_captcha,
-                "refs": refs.iter().map(|entry| json!({
-                    "ref": sanitize_page_text(&entry.id, 24),
-                    "tag": sanitize_page_text(&entry.tag, 20),
-                    "role": sanitize_page_text(&entry.role, 30),
-                    "name": sanitize_page_text(&entry.name, 80),
-                    "text": sanitize_page_text(&entry.text, 160),
-                    "type": sanitize_page_text(&entry.kind, 24),
-                })).collect::<Vec<_>>(),
+                "refs": refs.iter().map(compact_ref_json).collect::<Vec<_>>(),
             });
             let text = value.to_string();
             if text.chars().count() <= max_chars {
@@ -595,6 +647,9 @@ mod tests {
             name: name.to_string(),
             text: text.to_string(),
             kind: kind.to_string(),
+            checked: false,
+            selected: false,
+            selected_text: String::new(),
         }
     }
 
@@ -759,5 +814,65 @@ mod tests {
         assert_eq!(fields[5]["key"], json!("password"));
         assert_eq!(fields[5]["type"], json!("password"));
         assert_eq!(fields[5]["secret"], json!(true));
+    }
+
+    #[test]
+    fn snapshot_rows_carry_bounded_checked_and_selected_state_metadata() {
+        let mut observation = Observation::from_reply(
+            &json!({
+                "ok": true,
+                "post_state": {
+                    "url": "https://example.test/form",
+                    "title": "表单",
+                    "textSummary": "表单文本",
+                    "documentId": "doc-1",
+                    "snapshotId": 2
+                },
+                "value": [
+                    {"ref":"@1","tag":"input","role":"checkbox","name":"同意","text":"","type":"checkbox","checked":true,"selected":false,"selectedText":""},
+                    {"ref":"@2","tag":"input","role":"radio","name":"单选","text":"","type":"radio","checked":false,"selected":false,"selectedText":""},
+                    {"ref":"@3","tag":"button","role":"switch","name":"通知","text":"开","type":"","checked":true,"selected":false,"selectedText":""},
+                    {"ref":"@4","tag":"select","role":"combobox","name":"分类","text":"","type":"","checked":false,"selected":false,"selectedText":"硬件 <script>"},
+                    {"ref":"@5","tag":"option","role":"option","name":"软件","text":"软件","type":"","checked":false,"selected":true,"selectedText":""},
+                    {"ref":"@6","tag":"input","role":"textbox","name":"姓名","text":"","type":"text","checked":true,"selected":false,"selectedText":""}
+                ]
+            }),
+            &Limits::default(),
+        );
+        assert_eq!(observation.refs.len(), 6);
+        assert!(observation.refs[0].checked && !observation.refs[1].checked);
+        assert!(observation.refs[2].checked);
+        assert_eq!(observation.refs[3].selected_text, "硬件 ‹script›");
+        assert!(observation.refs[4].selected);
+        assert!(observation.refs[5].checked, "raw snapshot metadata is preserved for host tests");
+
+        let compact = observation.compact_json(4096);
+        let parsed: Value = serde_json::from_str(&compact).expect("compact json");
+        let refs = parsed["refs"].as_array().expect("refs");
+        assert_eq!(refs[0]["checked"], json!(true));
+        assert_eq!(refs[1]["checked"], json!(false));
+        assert_eq!(refs[2]["checked"], json!(true));
+        assert_eq!(refs[3]["selectedOption"], json!("硬件 ‹script›"));
+        assert!(refs[3].get("checked").is_none(), "select is not checkable");
+        assert_eq!(refs[4]["selected"], json!(true));
+        assert!(refs[4].get("checked").is_none(), "option has selected, not checked");
+        assert!(
+            refs[5].get("checked").is_none(),
+            "plain text input must not expose checked metadata"
+        );
+        assert!(refs[5].get("selectedOption").is_none());
+
+        // Old snapshot payloads without the new keys default safely.
+        let legacy = Observation::from_reply(
+            &json!({"ok":true,"value":[{"ref":"@1","tag":"input","role":"checkbox","name":"旧","text":"","type":"checkbox"}]}),
+            &Limits::default(),
+        );
+        assert!(!legacy.refs[0].checked && !legacy.refs[0].selected);
+        assert!(legacy.refs[0].selected_text.is_empty());
+
+        // State metadata participates in the observation fingerprint.
+        let before = observation.fingerprint();
+        observation.refs[0].checked = false;
+        assert_ne!(before, observation.fingerprint());
     }
 }
