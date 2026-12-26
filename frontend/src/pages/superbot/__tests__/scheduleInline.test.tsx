@@ -722,9 +722,11 @@ describe('inline schedule attachment editor', () => {
     expect(
       within(panel).getByTestId('superbot-attachment-schedule-enabled-state-sc-1'),
     ).toHaveTextContent('已暂停')
-    expect(
-      await within(panel).findByTestId('superbot-attachment-schedule-status-sc-1'),
-    ).toHaveTextContent('已暂停')
+    const pausedNotice = await within(panel).findByTestId(
+      'superbot-attachment-schedule-status-sc-1',
+    )
+    expect(pausedNotice).toHaveTextContent(/^每日站会提醒 已暂停$/)
+    expect(pausedNotice).not.toHaveTextContent('已已')
     await waitFor(() => expect(host.commands('schedule_overview').length).toBeGreaterThan(overviewBefore))
     await waitFor(() =>
       expect(screen.getByTestId('superbot-side-schedules-empty')).toHaveTextContent(
@@ -743,6 +745,14 @@ describe('inline schedule attachment editor', () => {
     expect(within(card).getByTestId('superbot-attachment-schedule-state-sc-1')).toHaveTextContent(
       '启用中',
     )
+    await waitFor(() =>
+      expect(
+        within(panel).getByTestId('superbot-attachment-schedule-status-sc-1'),
+      ).toHaveTextContent(/^每日站会提醒 启用中$/),
+    )
+    expect(
+      within(panel).getByTestId('superbot-attachment-schedule-status-sc-1'),
+    ).not.toHaveTextContent('已已')
     await waitFor(() =>
       expect(screen.getByTestId('superbot-schedule-sc-1')).toHaveTextContent('每日站会提醒'),
     )

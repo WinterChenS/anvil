@@ -3301,7 +3301,7 @@ const schedulesZh = {
   'schedules.when.next': '下次 {when}',
   'schedules.detail.outputInline': '不归档',
   'schedules.detail.neverRun': '还没有运行记录',
-  'schedules.notice.toggleLive': '{name} 已{state}',
+  'schedules.notice.toggleLive': '{name} {state}',
   'schedules.notice.pauseAllLive': '已暂停 {count} 个任务',
   'schedules.notice.runLive': '已触发运行，结束后刷新可看到结果',
   'schedules.notice.runFailed': '运行失败：{message}',
