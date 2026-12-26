@@ -40,7 +40,47 @@ export interface SuperbotFileAttachment {
   bytes?: number
 }
 
-export type SuperbotAttachment = SuperbotScheduleAttachment | SuperbotFileAttachment
+export type SuperbotCredentialFieldType =
+  | 'password'
+  | 'account'
+  | 'email'
+  | 'username'
+  | 'tel'
+  | 'otp'
+  | 'code'
+  | 'text'
+
+export interface SuperbotCredentialField {
+  key: string
+  type: SuperbotCredentialFieldType
+  label: string
+  placeholder?: string
+  required: boolean
+  secret: boolean
+}
+
+/** Host-derived login credential request attachment; never carries values. */
+export interface SuperbotCredentialAttachment {
+  kind: 'credential_request'
+  requestId: string
+  /** Canonical http/https origin the request was captured for. */
+  site: string
+  displaySite?: string
+  title?: string
+  actionLabel?: string
+  fields: SuperbotCredentialField[]
+  /** Unix milliseconds. */
+  createdAt: number
+  /** Unix milliseconds, or null while the request is still pending. */
+  resolvedAt: number | null
+  savedAt?: number
+  savedFields?: string[]
+}
+
+export type SuperbotAttachment =
+  | SuperbotScheduleAttachment
+  | SuperbotFileAttachment
+  | SuperbotCredentialAttachment
 
 export interface SuperbotTask {
   id: string
@@ -130,6 +170,23 @@ export type SuperbotCommand =
   | { type: 'choose_pending'; id: string; optionIndex: number }
   | { type: 'activity' }
   | { type: 'visible'; visible: boolean }
+
+/** Trusted-UI login credential submission; values go only to the host command. */
+export interface SuperbotCredentialSubmission {
+  requestId: string
+  site: string
+  values: Record<string, string>
+  save: boolean
+}
+
+/** Sanitized host response: saved field keys only, never field values. */
+export interface SuperbotCredentialResult {
+  ok: true
+  requestId: string
+  site: string
+  savedFields: string[]
+  savedAt: number
+}
 
 function invalid(detail: string): Error {
   return new Error(`superbot snapshot: ${detail}`)
@@ -252,9 +309,78 @@ function readAttachment(value: unknown, label: string): SuperbotAttachment | nul
     }
     return attachment
   }
-  // Forward-compatible: a future host kind (e.g. credential) is not a broken
-  // snapshot; this UI simply does not render it yet.
+  if (kind === 'credential_request') {
+    const requestId = stringField(raw, 'requestId').trim()
+    const site = stringField(raw, 'site').trim()
+    if (!requestId) throw invalid(`${label}.requestId must not be empty`)
+    if (!site) throw invalid(`${label}.site must not be empty`)
+    if (!Array.isArray(raw.fields)) throw invalid(`${label}.fields must be an array`)
+    if (raw.fields.length === 0 || raw.fields.length > 6) {
+      throw invalid(`${label}.fields must contain 1 to 6 fields`)
+    }
+    const fields = raw.fields.map((entry, index) =>
+      readCredentialField(entry, `${label}.fields[${index}]`),
+    )
+    const seenKeys = new Set<string>()
+    for (const field of fields) {
+      if (seenKeys.has(field.key)) throw invalid(`${label}.fields has duplicate key ${field.key}`)
+      seenKeys.add(field.key)
+    }
+    const createdAt = numberField(raw, 'createdAt')
+    let resolvedAt: number | null = null
+    if (raw.resolvedAt !== undefined && raw.resolvedAt !== null) {
+      resolvedAt = numberField(raw, 'resolvedAt')
+    }
+    const attachment: SuperbotCredentialAttachment = {
+      kind: 'credential_request',
+      requestId,
+      site,
+      fields,
+      createdAt,
+      resolvedAt,
+    }
+    for (const key of ['displaySite', 'title', 'actionLabel'] as const) {
+      if (raw[key] !== undefined) attachment[key] = stringField(raw, key)
+    }
+    if (raw.savedAt !== undefined) attachment.savedAt = numberField(raw, 'savedAt')
+    if (raw.savedFields !== undefined) {
+      if (!Array.isArray(raw.savedFields) || raw.savedFields.some((key) => typeof key !== 'string')) {
+        throw invalid(`${label}.savedFields must be an array of strings`)
+      }
+      attachment.savedFields = [...(raw.savedFields as string[])]
+    }
+    return attachment
+  }
+  // Forward-compatible: a future host kind is not a broken snapshot; this UI
+  // simply does not render it yet.
   return null
+}
+
+const CREDENTIAL_FIELD_TYPES: SuperbotCredentialFieldType[] = [
+  'password',
+  'account',
+  'email',
+  'username',
+  'tel',
+  'otp',
+  'code',
+  'text',
+]
+
+function readCredentialField(value: unknown, label: string): SuperbotCredentialField {
+  const raw = record(value, label)
+  const key = stringField(raw, 'key').trim()
+  if (!key) throw invalid(`${label}.key must not be empty`)
+  const type = stringField(raw, 'type') as SuperbotCredentialFieldType
+  if (!CREDENTIAL_FIELD_TYPES.includes(type)) throw invalid(`${label}.type is not valid`)
+  const text = stringField(raw, 'label').trim()
+  if (!text) throw invalid(`${label}.label must not be empty`)
+  const required = booleanField(raw, 'required')
+  const secret = booleanField(raw, 'secret')
+  if (type === 'password' && !secret) throw invalid(`${label}.password must be secret`)
+  const field: SuperbotCredentialField = { key, type, label: text, required, secret }
+  if (raw.placeholder !== undefined) field.placeholder = stringField(raw, 'placeholder')
+  return field
 }
 
 function readApproval(value: unknown, index: number): SuperbotApproval {
@@ -393,6 +519,30 @@ export async function loadSuperbotSnapshot(): Promise<SuperbotSnapshot> {
 export async function sendSuperbotCommand(command: SuperbotCommand): Promise<SuperbotSnapshot> {
   const raw = await invokeHost<unknown>('superbot_command', { request: command })
   return parseSuperbotSnapshot(raw)
+}
+
+function parseCredentialResult(value: unknown): SuperbotCredentialResult {
+  const raw = record(value, 'credential result')
+  if (!booleanField(raw, 'ok')) throw invalid('credential result did not succeed')
+  const savedFields = stringArrayField(raw, 'savedFields')
+  return {
+    ok: true,
+    requestId: stringField(raw, 'requestId'),
+    site: stringField(raw, 'site'),
+    savedFields,
+    savedAt: numberField(raw, 'savedAt'),
+  }
+}
+
+/**
+ * Submit one login credential request through the trusted host command. The
+ * host returns only saved field keys/timestamps; values are never echoed.
+ */
+export async function submitSuperbotCredential(
+  submission: SuperbotCredentialSubmission,
+): Promise<SuperbotCredentialResult> {
+  const raw = await invokeHost<unknown>('superbot_submit_credential', { request: submission })
+  return parseCredentialResult(raw)
 }
 
 export function subscribeSuperbotChanged(onChange: () => void): Promise<() => void> {

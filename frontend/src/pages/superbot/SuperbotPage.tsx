@@ -55,12 +55,16 @@ import {
   sendSuperbotCommand,
   subscribeSuperbotChanged,
   type SuperbotCommand,
+  type SuperbotCredentialAttachment,
+  type SuperbotCredentialResult,
   type SuperbotFileAttachment,
   type SuperbotScheduleAttachment,
   type SuperbotSnapshot,
   type SuperbotTask,
 } from './client'
 import { readImagePreview } from '../../workspace/client'
+import CredentialCard from './CredentialCard'
+import CredentialModal from './CredentialModal'
 import SuperbotSidebar, { type SidebarTab } from './SuperbotSidebar'
 import './superbot.css'
 
@@ -197,6 +201,9 @@ type AttachmentSegment =
   | { key: string; type: 'html'; index: number; attachment: SuperbotFileAttachment }
   | { key: string; type: 'images'; index: number; attachments: SuperbotFileAttachment[] }
   | { key: string; type: 'file'; index: number; attachment: SuperbotFileAttachment }
+  | { key: string; type: 'credential'; index: number; attachment: SuperbotCredentialAttachment }
+
+type SavedCredentialState = Record<string, { savedAt: number; savedFields: string[] }>
 
 function groupTaskAttachments(attachments: SuperbotSnapshot['tasks'][number]['attachments']): AttachmentSegment[] {
   const list = attachments ?? []
@@ -218,6 +225,10 @@ function groupTaskAttachments(attachments: SuperbotSnapshot['tasks'][number]['at
     }
     if (entry.kind === 'html') {
       segments.push({ key: `html-${index}`, type: 'html', index, attachment: entry })
+      return
+    }
+    if (entry.kind === 'credential_request') {
+      segments.push({ key: `credential-${index}`, type: 'credential', index, attachment: entry })
       return
     }
     segments.push({ key: `file-${index}`, type: 'file', index, attachment: entry })
@@ -286,10 +297,12 @@ function TaskAttachments({
   attachments,
   language,
   loadImage,
+  credentialSaved,
   onOpenHtml,
   onOpenImage,
   onOpenFile,
   onRevealFile,
+  onOpenCredential,
   navigateSchedule,
   t,
 }: {
@@ -297,10 +310,12 @@ function TaskAttachments({
   attachments: SuperbotSnapshot['tasks'][number]['attachments']
   language: Language
   loadImage: (path: string) => Promise<string>
+  credentialSaved: SavedCredentialState
   onOpenHtml: (attachment: SuperbotFileAttachment) => void
   onOpenImage: (attachment: SuperbotFileAttachment) => void
   onOpenFile: (attachment: SuperbotFileAttachment) => void
   onRevealFile: (attachment: SuperbotFileAttachment) => void
+  onOpenCredential: (attachment: SuperbotCredentialAttachment) => void
   navigateSchedule: (scheduleId: string) => void
   t: Translate
 }) {
@@ -428,6 +443,22 @@ function TaskAttachments({
             </article>
           )
         }
+        if (segment.type === 'credential') {
+          const attachment = segment.attachment
+          const resolved =
+            attachment.resolvedAt !== null || Boolean(credentialSaved[attachment.requestId])
+          return (
+            <CredentialCard
+              key={segment.key}
+              taskId={taskId}
+              index={segment.index}
+              attachment={attachment}
+              resolved={resolved}
+              onOpen={onOpenCredential}
+              t={t}
+            />
+          )
+        }
         const attachment = segment.attachment
         const missing = !attachment.path.trim()
         return (
@@ -491,10 +522,12 @@ function TaskCard({
   t,
   language,
   loadImage,
+  credentialSaved,
   onOpenHtml,
   onOpenImage,
   onOpenFile,
   onRevealFile,
+  onOpenCredential,
   navigateSchedule,
 }: {
   task: SuperbotTask
@@ -503,10 +536,12 @@ function TaskCard({
   t: (key: MessageKey, params?: Record<string, string | number>) => string
   language: Language
   loadImage: (path: string) => Promise<string>
+  credentialSaved: SavedCredentialState
   onOpenHtml: (attachment: SuperbotFileAttachment) => void
   onOpenImage: (attachment: SuperbotFileAttachment) => void
   onOpenFile: (attachment: SuperbotFileAttachment) => void
   onRevealFile: (attachment: SuperbotFileAttachment) => void
+  onOpenCredential: (attachment: SuperbotCredentialAttachment) => void
   navigateSchedule: (scheduleId: string) => void
 }) {
   const [planOpen, setPlanOpen] = useState(false)
@@ -550,10 +585,12 @@ function TaskCard({
         attachments={task.attachments}
         language={language}
         loadImage={loadImage}
+        credentialSaved={credentialSaved}
         onOpenHtml={onOpenHtml}
         onOpenImage={onOpenImage}
         onOpenFile={onOpenFile}
         onRevealFile={onRevealFile}
+        onOpenCredential={onOpenCredential}
         navigateSchedule={navigateSchedule}
         t={t}
       />
@@ -917,6 +954,8 @@ export default function SuperbotPage() {
   const [imagePreview, setImagePreview] = useState<SuperbotFileAttachment | null>(null)
   const [imagePreviewSrc, setImagePreviewSrc] = useState<string | null>(null)
   const [imagePreviewError, setImagePreviewError] = useState<string | null>(null)
+  const [credentialOpen, setCredentialOpen] = useState<SuperbotCredentialAttachment | null>(null)
+  const [credentialSaved, setCredentialSaved] = useState<SavedCredentialState>({})
   const imageCacheRef = useRef(new Map<string, Promise<string>>())
   const [browserTabs, setBrowserTabs] = useState<BrowserTabInfo[]>([])
   const [browserActiveId, setBrowserActiveId] = useState<string | null>(null)
@@ -1223,6 +1262,29 @@ export default function SuperbotPage() {
       navigate(`/schedules?schedule=${encodeURIComponent(scheduleId)}`)
     },
     [navigate],
+  )
+
+  const openCredentialRequest = useCallback(
+    (attachment: SuperbotCredentialAttachment) => {
+      if (attachment.resolvedAt !== null) return
+      setCredentialOpen(attachment)
+    },
+    [],
+  )
+
+  const onCredentialSaved = useCallback(
+    (result: SuperbotCredentialResult) => {
+      setCredentialSaved((current) => ({
+        ...current,
+        [result.requestId]: {
+          savedAt: result.savedAt,
+          savedFields: result.savedFields,
+        },
+      }))
+      setCredentialOpen(null)
+      void refresh()
+    },
+    [refresh],
   )
 
   const openAttachmentHtml = useCallback(
@@ -2443,6 +2505,7 @@ export default function SuperbotPage() {
                           t={t}
                           language={language}
                           loadImage={loadAttachmentImage}
+                          credentialSaved={credentialSaved}
                           onOpenHtml={(attachment) => void openAttachmentHtml(attachment)}
                           onOpenImage={(attachment) => setImagePreview(attachment)}
                           onOpenFile={(attachment) =>
@@ -2451,6 +2514,7 @@ export default function SuperbotPage() {
                           onRevealFile={(attachment) =>
                             void runAttachmentPathCommand('path_reveal', attachment)
                           }
+                          onOpenCredential={openCredentialRequest}
                           navigateSchedule={navigateSchedule}
                         />
                       ))}
@@ -2628,6 +2692,14 @@ export default function SuperbotPage() {
             </div>
           </div>
         </div>
+      ) : null}
+      {credentialOpen ? (
+        <CredentialModal
+          key={credentialOpen.requestId}
+          attachment={credentialOpen}
+          onCancel={() => setCredentialOpen(null)}
+          onSaved={onCredentialSaved}
+        />
       ) : null}
     </section>
   )
