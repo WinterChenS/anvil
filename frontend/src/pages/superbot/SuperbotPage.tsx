@@ -935,6 +935,9 @@ export default function SuperbotPage() {
   browserActiveIdRef.current = browserActiveId
 
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  // IME composition state: Enter inside a composition confirms candidate text
+  // and must never send or clear the draft.
+  const composingRef = useRef(false)
   const sizerRef = useRef<HTMLDivElement>(null)
   const streamRef = useRef<HTMLDivElement>(null)
   const stickToBottomRef = useRef(true)
@@ -1638,13 +1641,31 @@ export default function SuperbotPage() {
   }
 
   const sendDraft = async () => {
-    if (!snapshot?.enabled || !composer.trim()) return
+    // A submit while an IME composition is active is never a send.
+    if (composingRef.current || !snapshot?.enabled || !composer.trim()) return
     const ok = await sendCommand('send', { type: 'send', text: composer })
     if (ok && mountedRef.current) setComposer('')
   }
 
+  const onComposerCompositionStart = () => {
+    composingRef.current = true
+  }
+
+  const onComposerCompositionEnd = () => {
+    composingRef.current = false
+  }
+
+  const submitComposer = (event: FormEvent) => {
+    event.preventDefault()
+    if (composingRef.current) return
+    void sendDraft()
+  }
+
   const onComposerKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key !== 'Enter' || event.nativeEvent.isComposing) return
+    if (event.key !== 'Enter') return
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || composingRef.current) {
+      return
+    }
     if (sendShortcut === 'enter') {
       if (event.shiftKey) return
       event.preventDefault()
@@ -2354,10 +2375,7 @@ export default function SuperbotPage() {
               <form
                 className={`sb-composer${snapshot.busy ? ' is-working' : ''}`}
                 data-testid="superbot-composer-form"
-                onSubmit={(event: FormEvent) => {
-                  event.preventDefault()
-                  void sendDraft()
-                }}
+                onSubmit={submitComposer}
               >
                 <div className="sb-composer-field">
                   <div className="sb-composer-sizer" aria-hidden="true" ref={sizerRef}>
@@ -2375,6 +2393,8 @@ export default function SuperbotPage() {
                     value={composer}
                     placeholder={snapshot.enabled ? t('superbot.composer.placeholder') : t('superbot.composer.label')}
                     onChange={(event) => setComposer(event.target.value)}
+                    onCompositionStart={onComposerCompositionStart}
+                    onCompositionEnd={onComposerCompositionEnd}
                     onKeyDown={onComposerKeyDown}
                   />
                 </div>
