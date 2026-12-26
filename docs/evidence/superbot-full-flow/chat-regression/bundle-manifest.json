@@ -1,0 +1,98 @@
+{
+  "schema": 2,
+  "target": "mac-arm64",
+  "platform": "macos",
+  "arch": "arm64",
+  "nodeVersion": "24.16.0",
+  "node": "node/bin/node",
+  "piPackage": "@earendil-works/pi-coding-agent",
+  "piVersion": "1.11.0",
+  "piLicense": "MIT",
+  "cli": "pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+  "piAi": "pi/node_modules/@earendil-works/pi-ai/dist/providers/all.js",
+  "piMcp": "pi/node_modules/@earendil-works/pi-mcp/dist/index.js",
+  "subagentSource": "pi/node_modules/@earendil-works/pi-coding-agent/examples/extensions/subagent",
+  "packageDir": "pi/node_modules/@earendil-works/pi-coding-agent",
+  "subagentsPackage": "pi/node_modules/pi-subagents",
+  "subagentsVersion": "0.91.0",
+  "subagentsEntry": "pi/node_modules/pi-subagents/bundle/index.js",
+  "subagentsLicense": "MIT",
+  "subagentsLicenseFile": "pi/node_modules/pi-subagents/LICENSE",
+  "subagentsClosure": [
+    {
+      "name": "pi-subagents",
+      "version": "0.91.0",
+      "path": "pi/node_modules/pi-subagents",
+      "license": "MIT",
+      "sha256": "d3c891b186f8535cd3cf08de8d66c6ff23a3149237608a50ae1da9dd28ba1361"
+    },
+    {
+      "name": "@js-temporal/polyfill",
+      "version": "0.5.1",
+      "path": "pi/node_modules/@js-temporal/polyfill",
+      "license": "ISC",
+      "sha256": "8406de0f5b7642ee1518c01c40ee6b797da7bc97575fea406e1f17876493e9cc"
+    },
+    {
+      "name": "acorn",
+      "version": "8.18.0",
+      "path": "pi/node_modules/acorn",
+      "license": "MIT",
+      "sha256": "5c1ed7259579a7899b303f514b0194adcb9fe474fc7d136a84c6a45f10eefc84"
+    },
+    {
+      "name": "jiti",
+      "version": "2.7.0",
+      "path": "pi/node_modules/jiti",
+      "license": "MIT",
+      "sha256": "aab8aafc42d9aeec14a6e2fe0e15ea1514c0c205a624055a7e776f2ec456283c"
+    },
+    {
+      "name": "undici",
+      "version": "8.12.4",
+      "path": "pi/node_modules/undici",
+      "license": "MIT",
+      "sha256": "1c0aa5632e07578a71cd3c31fe7a75c85e7d0071ec5238a302d4b5a11aeed5b7"
+    },
+    {
+      "name": "yaml",
+      "version": "2.8.3",
+      "path": "pi/node_modules/pi-subagents/node_modules/yaml",
+      "license": "ISC",
+      "sha256": "22e05edaafe0a061ea394ed427e86de560b83151528d9c5e9ca31c30487108e0"
+    },
+    {
+      "name": "jsbi",
+      "version": "4.3.2",
+      "path": "pi/node_modules/jsbi",
+      "license": "Apache-2.0",
+      "sha256": "756c2c1b6e80e9e8488fe7ad66403a8307b115a0dc141966e69adf41eb39efc6"
+    }
+  ],
+  "licenses": [
+    "node/LICENSE",
+    "pi/THIRD_PARTY_NOTICES.txt",
+    "pi/node_modules/@js-temporal/polyfill/LICENSE",
+    "pi/node_modules/acorn/LICENSE",
+    "pi/node_modules/jiti/LICENSE",
+    "pi/node_modules/jsbi/LICENSE",
+    "pi/node_modules/pi-subagents/LICENSE",
+    "pi/node_modules/pi-subagents/node_modules/yaml/LICENSE",
+    "pi/node_modules/undici/LICENSE"
+  ],
+  "generatedAt": "unix:1798219476",
+  "sha256": {
+    "node/bin/node": "1ee75375e33b94fc34b3b19aede049e11dae90efb63b374dc96d6bdace70c4b8",
+    "pi/THIRD_PARTY_NOTICES.txt": "9ec8c24153d0efd20a10f0ad275b7fe131f95f87040932e54b5e8b2b51a722f5",
+    "pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
+    "pi/node_modules/@js-temporal/polyfill/package.json": "8406de0f5b7642ee1518c01c40ee6b797da7bc97575fea406e1f17876493e9cc",
+    "pi/node_modules/acorn/package.json": "5c1ed7259579a7899b303f514b0194adcb9fe474fc7d136a84c6a45f10eefc84",
+    "pi/node_modules/jiti/package.json": "aab8aafc42d9aeec14a6e2fe0e15ea1514c0c205a624055a7e776f2ec456283c",
+    "pi/node_modules/jsbi/package.json": "756c2c1b6e80e9e8488fe7ad66403a8307b115a0dc141966e69adf41eb39efc6",
+    "pi/node_modules/pi-subagents/LICENSE": "2d20dfacd9742706e564470dc77438608a1e54b0ed46959f080709389209093c",
+    "pi/node_modules/pi-subagents/bundle/index.js": "8d4c02350a3e79eebd13097631c0a150ae6e98e8b428943b2d8ce47fae51d57e",
+    "pi/node_modules/pi-subagents/node_modules/yaml/package.json": "22e05edaafe0a061ea394ed427e86de560b83151528d9c5e9ca31c30487108e0",
+    "pi/node_modules/pi-subagents/package.json": "d3c891b186f8535cd3cf08de8d66c6ff23a3149237608a50ae1da9dd28ba1361",
+    "pi/node_modules/undici/package.json": "1c0aa5632e07578a71cd3c31fe7a75c85e7d0071ec5238a302d4b5a11aeed5b7"
+  }
+}

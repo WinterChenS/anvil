@@ -1,0 +1,94 @@
+2026/12/26 15:50:25 theme-options: mode=system resolved=dark
+2026/12/26 15:50:25 i18n-options: language=zh-CN
+2026/12/26 15:50:25 starting: dist=/Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/dist data=/Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/run1/data webview=/Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/run1/webview
+2026/12/26 15:50:25 window-options: requested=1180x820 min=360x560
+2026/12/26 15:50:25 window-options: initialURL=/chat
+2026/12/26 15:50:25 catalog: database /Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/run1/data/catalog.sqlite
+2026/12/26 15:50:25 session: ledger /Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/run1/data/sessions.sqlite
+2026/12/26 15:50:25 starting: anvil 0.1.0 on macos aarch64
+2026/12/26 15:50:25 error: meetings: no voice-activity runtime (libonnxruntime.dylib) in /Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/AnvilChatReg.app/Contents/Resources or /Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/AnvilChatReg.app/Contents/MacOS; the live transcript will report itself unavailable
+2026/12/26 15:50:25 meetings: no bundled model found (checked /Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/AnvilChatReg.app/Contents/Resources/models/ggml-large-v3-turbo-q5_0.bin and /Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/AnvilChatReg.app/Contents/MacOS/models/ggml-large-v3-turbo-q5_0.bin)
+2026/12/26 15:50:25 window created; running
+2026/12/26 15:50:25 pi: bundled 1.11.0 (node 24.16.0) at /Volumes/work/anvil-wt/pi-subagents-20261225/.tmp/pi-subagent-02/bundle-final
+2026/12/26 15:50:25 pi: agent_dir=/Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/run1/data skill_root=/Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/run1/data/skill
+2026/12/26 15:50:25 pi: registered skill root /Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/run1/data/skill
+2026/12/26 15:50:25 shell: installed the runtime shell extension (2 file(s) in /Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/run1/data/extensions/anvil-shell)
+2026/12/26 15:50:25 pi: installed the bundled subagent extension (4 agent(s), 3 prompt(s))
+2026/12/26 15:50:25 pi: installed the background worker extension at /Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/run1/data/extensions/anvil-background
+2026/12/26 15:50:25 browser bridge listening on 127.0.0.1:63204
+2026/12/26 15:50:26 layout-probe: viewport=1180x820 scrollWidth=1180 clientWidth=1180 overflow=false
+2026/12/26 15:50:26 i18n-title: title=对话 · Anvil
+2026/12/26 15:50:26 theme-options: mode=system systemDark=true resolved=dark
+2026/12/26 15:50:26 i18n: language=zh-CN htmlLang=zh-CN
+2026/12/26 15:50:26 theme: mode=system resolved=dark bg=oklch(16% .012 255)
+2026/12/26 15:50:27 browser: page (no webview)
+2026/12/26 15:51:28 notifications: suppressed while the main window is focused and visible
+2026/12/26 15:51:28 session: pi-1798300282963-0 turn completed in 5698 ms (3 events)
+2026/12/26 15:54:17 notifications: suppressed while the main window is focused and visible
+2026/12/26 15:54:17 session: pi-1798300282963-0 turn completed in 6629 ms (11 events)
+2026/12/26 15:55:29 notifications: suppressed while the main window is focused and visible
+2026/12/26 15:55:29 session: pi-1798300282963-0 turn completed in 6660 ms (3 events)
+2026/12/26 15:56:19 notifications: suppressed while the main window is focused and visible
+2026/12/26 15:56:19 session: pi-1798300282963-0 turn completed in 9185 ms (3 events)
+2026/12/26 15:56:51 notifications: suppressed while the main window is focused and visible
+2026/12/26 15:56:51 session: pi-1798300282963-0 turn completed in 7027 ms (3 events)
+2026/12/26 15:57:01 notifications: suppressed while the main window is focused and visible
+2026/12/26 15:57:01 session: pi-1798300282963-0 turn completed in 3706 ms (3 events)
+2026/12/26 15:59:11 notifications: suppressed while the main window is focused and visible
+2026/12/26 15:59:11 session: pi-1798300282963-0 turn completed in 16554 ms (5 events)
+2026/12/26 16:02:33 notifications: suppressed while the main window is focused and visible
+2026/12/26 16:02:33 session: pi-1798300282963-0 turn completed in 6075 ms (3 events)
+2026/12/26 16:03:19 theme-options: mode=system resolved=dark
+2026/12/26 16:03:19 i18n-options: language=zh-CN
+2026/12/26 16:03:19 starting: dist=/Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/dist data=/Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/run1/data webview=/Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/run1/webview
+2026/12/26 16:03:19 window-options: requested=1180x820 min=360x560
+2026/12/26 16:03:19 window-options: initialURL=/chat
+2026/12/26 16:03:19 catalog: database /Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/run1/data/catalog.sqlite
+2026/12/26 16:03:19 session: ledger /Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/run1/data/sessions.sqlite
+2026/12/26 16:03:19 starting: anvil 0.1.0 on macos aarch64
+2026/12/26 16:03:19 error: meetings: no voice-activity runtime (libonnxruntime.dylib) in /Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/AnvilChatReg.app/Contents/Resources or /Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/AnvilChatReg.app/Contents/MacOS; the live transcript will report itself unavailable
+2026/12/26 16:03:19 meetings: no bundled model found (checked /Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/AnvilChatReg.app/Contents/Resources/models/ggml-large-v3-turbo-q5_0.bin and /Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/AnvilChatReg.app/Contents/MacOS/models/ggml-large-v3-turbo-q5_0.bin)
+2026/12/26 16:03:19 window created; running
+2026/12/26 16:03:19 pi: bundled 1.11.0 (node 24.16.0) at /Volumes/work/anvil-wt/pi-subagents-20261225/.tmp/pi-subagent-02/bundle-final
+2026/12/26 16:03:19 pi: agent_dir=/Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/run1/data skill_root=/Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/run1/data/skill
+2026/12/26 16:03:19 browser bridge listening on 127.0.0.1:63833
+2026/12/26 16:03:20 layout-probe: viewport=1180x820 scrollWidth=1180 clientWidth=1180 overflow=false
+2026/12/26 16:03:20 i18n-title: title=对话 · Anvil
+2026/12/26 16:03:20 theme-options: mode=system systemDark=true resolved=dark
+2026/12/26 16:03:20 i18n: language=zh-CN htmlLang=zh-CN
+2026/12/26 16:03:20 theme: mode=system resolved=dark bg=oklch(16% .012 255)
+2026/12/26 16:03:21 browser: page (no webview)
+2026/12/26 16:07:18 browser: settled asked 789,159 391x661; view reports 789,159 391x661
+2026/12/26 16:07:40 browser: page http://127.0.0.1:18476/start
+2026/12/26 16:08:01 browser: page http://127.0.0.1:18476/second
+2026/12/26 16:08:35 browser: settled asked 789,159 391x661; view reports 789,159 391x661
+2026/12/26 16:08:35 browser: page (no webview)
+2026/12/26 16:08:37 browser: page http://127.0.0.1:18476/start
+2026/12/26 16:08:39 browser: settled asked 789,159 391x661; view reports 789,159 391x661
+2026/12/26 16:08:40 browser: settled asked 789,159 391x661; view reports 789,159 391x661
+2026/12/26 16:08:41 browser: settled asked 789,159 391x661; view reports 789,159 391x661
+2026/12/26 16:08:41 browser: page http://127.0.0.1:18476/second
+2026/12/26 16:09:04 browser: settled asked -20000,-20000 1x1; view reports -20000,-20000 1x1
+2026/12/26 16:09:06 browser: settled asked 789,159 391x661; view reports 789,159 391x661
+2026/12/26 16:10:42 theme-options: mode=system resolved=dark
+2026/12/26 16:10:42 i18n-options: language=zh-CN
+2026/12/26 16:10:42 starting: dist=/Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/dist data=/Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/run1/data webview=/Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/run1/webview
+2026/12/26 16:10:42 window-options: requested=1180x820 min=360x560
+2026/12/26 16:10:42 window-options: initialURL=/chat
+2026/12/26 16:10:42 catalog: database /Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/run1/data/catalog.sqlite
+2026/12/26 16:10:42 session: ledger /Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/run1/data/sessions.sqlite
+2026/12/26 16:10:42 starting: anvil 0.1.0 on macos aarch64
+2026/12/26 16:10:42 error: meetings: no voice-activity runtime (libonnxruntime.dylib) in /Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/AnvilChatReg.app/Contents/Resources or /Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/AnvilChatReg.app/Contents/MacOS; the live transcript will report itself unavailable
+2026/12/26 16:10:42 meetings: no bundled model found (checked /Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/AnvilChatReg.app/Contents/Resources/models/ggml-large-v3-turbo-q5_0.bin and /Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/AnvilChatReg.app/Contents/MacOS/models/ggml-large-v3-turbo-q5_0.bin)
+2026/12/26 16:10:42 window created; running
+2026/12/26 16:10:42 pi: bundled 1.11.0 (node 24.16.0) at /Volumes/work/anvil-wt/pi-subagents-20261225/.tmp/pi-subagent-02/bundle-final
+2026/12/26 16:10:42 pi: agent_dir=/Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/run1/data skill_root=/Volumes/work/anvil-wt/pi-superbot-integration/.tmp/chat-regression/run1/data/skill
+2026/12/26 16:10:42 browser bridge listening on 127.0.0.1:64248
+2026/12/26 16:10:42 layout-probe: viewport=1180x820 scrollWidth=1180 clientWidth=1180 overflow=false
+2026/12/26 16:10:42 i18n-title: title=对话 · Anvil
+2026/12/26 16:10:42 theme-options: mode=system systemDark=true resolved=dark
+2026/12/26 16:10:42 i18n: language=zh-CN htmlLang=zh-CN
+2026/12/26 16:10:42 theme: mode=system resolved=dark bg=oklch(16% .012 255)
+2026/12/26 16:10:43 browser: page (no webview)
+2026/12/26 16:11:28 browser: settled asked 789,159 391x661; view reports 789,159 391x661
+2026/12/26 16:12:06 browser: page http://127.0.0.1:18476/start

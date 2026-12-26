@@ -1,0 +1,1197 @@
+{
+  "ax_redaction": {
+    "redacted_fields_per_file": {
+      "ax-01-blank.json": {
+        "fields_redacted": 0,
+        "nodes_visited": 99
+      },
+      "ax-02-baseline-A-turn.json": {
+        "fields_redacted": 10,
+        "nodes_visited": 115
+      },
+      "ax-03-after-switch-A-to-B.json": {
+        "fields_redacted": 13,
+        "nodes_visited": 117
+      },
+      "ax-04-after-switch-back-A.json": {
+        "fields_redacted": 13,
+        "nodes_visited": 117
+      },
+      "ax-05-switch-A-to-B-again.json": {
+        "fields_redacted": 13,
+        "nodes_visited": 117
+      },
+      "ax-06-next-request-B.json": {
+        "fields_redacted": 18,
+        "nodes_visited": 132
+      },
+      "ax-07-A-accumulated-no-compaction.json": {
+        "fields_redacted": 50,
+        "nodes_visited": 192
+      },
+      "ax-08-switch-B-before-compaction.json": {
+        "fields_redacted": 50,
+        "nodes_visited": 194
+      },
+      "ax-09-compaction-running.json": {
+        "fields_redacted": 54,
+        "nodes_visited": 207
+      },
+      "ax-10-compaction-done.json": {
+        "fields_redacted": 54,
+        "nodes_visited": 206
+      },
+      "ax-11-after-compaction-turn.json": {
+        "fields_redacted": 56,
+        "nodes_visited": 210
+      },
+      "ax-12-manual-compact-skipped.json": {
+        "fields_redacted": 56,
+        "nodes_visited": 215
+      },
+      "ax-13-restart-picker-before-fix.json": {
+        "fields_redacted": 65,
+        "nodes_visited": 237
+      },
+      "ax-14-restart-picker-after-fix.json": {
+        "fields_redacted": 65,
+        "nodes_visited": 237
+      },
+      "ax-15-restart-restored-after-fix.json": {
+        "fields_redacted": 65,
+        "nodes_visited": 228
+      },
+      "ax-16-browser-tab-start.json": {
+        "fields_redacted": 65,
+        "nodes_visited": 240
+      },
+      "ax-17-browser-link-second.json": {
+        "fields_redacted": 65,
+        "nodes_visited": 236
+      },
+      "ax-18-browser-two-tabs-selected.json": {
+        "fields_redacted": 65,
+        "nodes_visited": 253
+      },
+      "ax-19-browser-after-close.json": {
+        "fields_redacted": 65,
+        "nodes_visited": 236
+      },
+      "ax-20-browser-smoke-after-fix.json": {
+        "fields_redacted": 65,
+        "nodes_visited": 240
+      }
+    },
+    "note": "Only UI structure, labels, gauges, usage lines and model metadata remain; synthetic prompt/draft/assistant text replaced by <redacted N chars> placeholders. No thinking text or credentials are present in AX snapshots. Full-field placeholders are used where synthetic text was truncated/ellipsized by AX."
+  },
+  "gauge_snapshots": [
+    {
+      "stage": "blank /chat default model A",
+      "aria_label": "上下文 1M · 0% · 按 1M 模型窗口估算",
+      "window_label": "1M",
+      "window_tokens": 1000000,
+      "used_tokens": null,
+      "displayed_percent": 0,
+      "evidence": "ax-01-blank.json"
+    },
+    {
+      "stage": "after baseline real turn under A",
+      "aria_label": "上下文 1M · 1% · 已用 7,063 / 1M tokens",
+      "window_label": "1M",
+      "window_tokens": 1000000,
+      "used_tokens": 7063,
+      "displayed_percent": 1,
+      "evidence": "ax-02-baseline-A-turn.json"
+    },
+    {
+      "stage": "after switch A->B, no send/leave",
+      "aria_label": "上下文 5K · 100% · 已用 7,063 / 5K tokens",
+      "window_label": "5K",
+      "window_tokens": 5000,
+      "used_tokens": 7063,
+      "displayed_percent": 100,
+      "evidence": "ax-03-after-switch-A-to-B.json"
+    },
+    {
+      "stage": "after switch back B->A",
+      "aria_label": "上下文 1M · 1% · 已用 7,063 / 1M tokens",
+      "window_label": "1M",
+      "window_tokens": 1000000,
+      "used_tokens": 7063,
+      "displayed_percent": 1,
+      "evidence": "ax-04-after-switch-back-A.json"
+    },
+    {
+      "stage": "after switch A->B again",
+      "aria_label": "上下文 5K · 100% · 已用 7,063 / 5K tokens",
+      "window_label": "5K",
+      "window_tokens": 5000,
+      "used_tokens": 7063,
+      "displayed_percent": 100,
+      "evidence": "ax-05-switch-A-to-B-again.json"
+    },
+    {
+      "stage": "after next real request under B (scenario 3)",
+      "aria_label": "上下文 5K · 100% · 已用 10,781 / 5K tokens",
+      "window_label": "5K",
+      "window_tokens": 5000,
+      "used_tokens": 10781,
+      "displayed_percent": 100,
+      "evidence": "ax-06-next-request-B.json"
+    },
+    {
+      "stage": "A long prompt 1 (window 1M)",
+      "aria_label": "上下文 1M · 1% · 已用 10,993 / 1M tokens",
+      "window_label": "1M",
+      "window_tokens": 1000000,
+      "used_tokens": 10993,
+      "displayed_percent": 1,
+      "evidence": "raw: ax-22-after-long1.json"
+    },
+    {
+      "stage": "A long prompt 2 (window 1M)",
+      "aria_label": "上下文 1M · 1% · 已用 14,905 / 1M tokens",
+      "window_label": "1M",
+      "window_tokens": 1000000,
+      "used_tokens": 14905,
+      "displayed_percent": 1,
+      "evidence": "raw: ax-24-after-long2.json"
+    },
+    {
+      "stage": "A long prompt 3 (window 1M)",
+      "aria_label": "上下文 1M · 2% · 已用 18,817 / 1M tokens",
+      "window_label": "1M",
+      "window_tokens": 1000000,
+      "used_tokens": 18817,
+      "displayed_percent": 2,
+      "evidence": "raw: ax-33-after-long3.json"
+    },
+    {
+      "stage": "after A long prompt 4, settled (no compaction under A)",
+      "aria_label": "上下文 1M · 2% · 已用 22,729 / 1M tokens",
+      "window_label": "1M",
+      "window_tokens": 1000000,
+      "used_tokens": 22729,
+      "displayed_percent": 2,
+      "evidence": "ax-07-A-accumulated-no-compaction.json"
+    },
+    {
+      "stage": "after switch A->B key test, before send",
+      "aria_label": "上下文 5K · 100% · 已用 22,729 / 5K tokens",
+      "window_label": "5K",
+      "window_tokens": 5000,
+      "used_tokens": 22729,
+      "displayed_percent": 100,
+      "evidence": "ax-08-switch-B-before-compaction.json"
+    },
+    {
+      "stage": "during B turn automatic compaction running",
+      "aria_label": "上下文 5K · 100% · 已用 22,729 / 5K tokens",
+      "window_label": "5K",
+      "window_tokens": 5000,
+      "used_tokens": 22729,
+      "displayed_percent": 100,
+      "evidence": "ax-09-compaction-running.json"
+    },
+    {
+      "stage": "after automatic compaction card, before turn end",
+      "aria_label": "上下文 5K · 100% · 已用 22,729 / 5K tokens",
+      "window_label": "5K",
+      "window_tokens": 5000,
+      "used_tokens": 22729,
+      "displayed_percent": 100,
+      "evidence": "ax-10-compaction-done.json"
+    },
+    {
+      "stage": "after B turn with automatic compaction completed",
+      "aria_label": "上下文 5K · 100% · 已用 14,899 / 5K tokens",
+      "window_label": "5K",
+      "window_tokens": 5000,
+      "used_tokens": 14899,
+      "displayed_percent": 100,
+      "evidence": "ax-11-after-compaction-turn.json"
+    },
+    {
+      "stage": "after switch B->A post-compaction",
+      "aria_label": "上下文 1M · 1% · 已用 14,899 / 1M tokens",
+      "window_label": "1M",
+      "window_tokens": 1000000,
+      "used_tokens": 14899,
+      "displayed_percent": 1,
+      "evidence": "raw: ax-53-after-switch-A-after-compaction.json"
+    },
+    {
+      "stage": "back to B before manual /compact",
+      "aria_label": "上下文 5K · 100% · 已用 14,899 / 5K tokens",
+      "window_label": "5K",
+      "window_tokens": 5000,
+      "used_tokens": 14899,
+      "displayed_percent": 100,
+      "evidence": "raw: ax-56-B-before-manual-compact.json"
+    },
+    {
+      "stage": "after manual /compact under B (skipped too_small)",
+      "aria_label": "上下文 5K · 100% · 已用 14,899 / 5K tokens",
+      "window_label": "5K",
+      "window_tokens": 5000,
+      "used_tokens": 14899,
+      "displayed_percent": 100,
+      "evidence": "ax-12-manual-compact-skipped.json"
+    },
+    {
+      "stage": "after post-compaction real turn under B",
+      "aria_label": "上下文 5K · 100% · 已用 14,917 / 5K tokens",
+      "window_label": "5K",
+      "window_tokens": 5000,
+      "used_tokens": 14917,
+      "displayed_percent": 100,
+      "evidence": "raw: ax-63-post-compaction-B-final.json"
+    },
+    {
+      "stage": "before restart with draft typed",
+      "aria_label": "上下文 5K · 100% · 已用 14,917 / 5K tokens",
+      "window_label": "5K",
+      "window_tokens": 5000,
+      "used_tokens": 14917,
+      "displayed_percent": 100,
+      "evidence": "raw: ax-65-before-restart-drafted.json"
+    },
+    {
+      "stage": "after restart BEFORE fix (bug: picker showed A selected)",
+      "aria_label": "上下文 5K · 100% · 已用 14,917 / 5K tokens",
+      "window_label": "5K",
+      "window_tokens": 5000,
+      "used_tokens": 14917,
+      "displayed_percent": 100,
+      "evidence": "ax-13-restart-picker-before-fix.json"
+    },
+    {
+      "stage": "after restart AFTER fix (picker shows B selected)",
+      "aria_label": "上下文 5K · 100% · 已用 14,917 / 5K tokens",
+      "window_label": "5K",
+      "window_tokens": 5000,
+      "used_tokens": 14917,
+      "displayed_percent": 100,
+      "evidence": "ax-14-restart-picker-after-fix.json"
+    }
+  ],
+  "environment": {
+    "host": "macOS 15.4.1 arm64 (darwin), unlocked GUI session, agent-desktop 1.0.2 (tool 2.5)",
+    "worktree": "/Volumes/work/anvil-wt/pi-superbot-integration",
+    "branch": "integration/pi-superbot-candidate",
+    "integration_base_head": "ae94263 [CHAT-MODEL-CONTEXT-01] Merge context refresh fix into integration candidate",
+    "fix_commit": "67cf70d [CHAT-MODEL-CONTEXT-01] Show an opened conversation's bound model in the picker",
+    "date_local": "2026-12-26 UTC+8"
+  },
+  "build": {
+    "rust_build_cmd": "CARGO_TARGET_DIR=<tmp>/chat-regression/target RUSTUP_AUTO_INSTALL=0 cargo build --locked --offline -p anvil",
+    "rust_build_exit": 0,
+    "rust_binary_sha256": "8f858a9a7e3ed7ec9c1f92aa4c6f9fd7c1c89978f358a6cc83e2029718173073",
+    "frontend_tsc_build_exit": 0,
+    "frontend_dist_index_sha256_before_fix": "39a362381b82895c428a9fd751bceb889c20b3359e13dfde58781afa985899d8",
+    "frontend_dist_index_sha256_after_fix": "299d3752141fc8f18307921e2acd30b268359c86fcacf48f87b8f7cbcf7b6961",
+    "bundle": "staged schema-2 bundle-final, Pi 1.11.0, Node 24.16.0 (read-only)",
+    "temp_app_wrapper": "<tmp>/chat-regression/AnvilChatReg.app (copied debug binary + minimal Info.plist; /Applications/Anvil.app untouched)"
+  },
+  "isolation": {
+    "env": {
+      "HOME": "<tmp>/chat-regression/run1/home",
+      "TMPDIR": "<tmp>/chat-regression/run1/tmp",
+      "ANVIL_DATA_DIR": "<tmp>/chat-regression/run1/data",
+      "ANVIL_WEBVIEW_DATA_DIR": "<tmp>/chat-regression/run1/webview",
+      "ANVIL_FRONTEND_DIST": "<tmp>/chat-regression/dist",
+      "ANVIL_BUNDLED_PI_DIR": "<read-only staged bundle-final>",
+      "ANVIL_INITIAL_URL": "/chat"
+    },
+    "runtime_mode": "legacy default (no runtime-mode.json; no gate patch)",
+    "models_json": {
+      "provider": "magpie",
+      "baseUrl": "http://127.0.0.1:3425/v1",
+      "api": "openai-completions",
+      "apiKey": "literal local dummy key (not recorded; no real credential)",
+      "models": [
+        {
+          "id": "auto/deepseek-v4.1-flash",
+          "contextWindow": 1000000,
+          "maxTokens": 384000,
+          "reasoning": true,
+          "input": [
+            "text"
+          ]
+        },
+        {
+          "id": "auto/gpt-6.1-sol",
+          "contextWindow": 5000,
+          "maxTokens": 1000,
+          "reasoning": true,
+          "input": [
+            "text"
+          ],
+          "isolated_test_override": true,
+          "note": "TEST-ONLY small window override for deterministic fast auto-compaction; real endpoint catalog window is 922,000 (endpoint-models.json). HTTP requests still hit the real auto/gpt-6.1-sol model."
+        }
+      ]
+    },
+    "settings_json": {
+      "defaultProvider": "magpie",
+      "defaultModel": "auto/deepseek-v4.1-flash",
+      "defaultThinkingLevel": "medium",
+      "compaction": {
+        "enabled": true,
+        "reserveTokens": 1000,
+        "keepRecentTokens": 1000,
+        "note": "TEST-ONLY compaction threshold override so B window 5,000 yields threshold 4,000 and keep-recent 1,000; Pi defaults are reserveTokens 16384 / keepRecentTokens 20000. Not product config."
+      }
+    },
+    "endpoint_models_real": {
+      "endpoint": "http://127.0.0.1:3425/v1/models",
+      "http_status": 200,
+      "models": [
+        {
+          "id": "auto/deepseek-v4.1-flash",
+          "display_name": "DeepSeek V4.1 Flash",
+          "context_window": 1000000,
+          "max_output_tokens": 384000,
+          "reasoning": true,
+          "tool_call": true
+        },
+        {
+          "id": "auto/gpt-6.1-sol",
+          "display_name": "GPT-6.1 Sol",
+          "context_window": 922000,
+          "max_output_tokens": 128000,
+          "reasoning": true,
+          "tool_call": true
+        }
+      ]
+    },
+    "catalog_rows_after_discovery": [
+      {
+        "runtime": "pi",
+        "model": "auto/deepseek-v4.1-flash",
+        "origin": "discovered",
+        "enabled": 1,
+        "is_default": 1,
+        "contextWindow": 1000000,
+        "maxTokens": 384000
+      },
+      {
+        "runtime": "pi",
+        "model": "auto/gpt-6.1-sol",
+        "origin": "discovered",
+        "enabled": 1,
+        "is_default": 0,
+        "contextWindow": 5000,
+        "maxTokens": 1000
+      }
+    ],
+    "no_fixture_mock_provider": true
+  },
+  "session_db": {
+    "path": "<tmp>/chat-regression/run1/data/sessions.sqlite",
+    "sessions": [
+      {
+        "id": "pi-1798300282963-0",
+        "runtime_id": "pi",
+        "model": "auto/gpt-6.1-sol",
+        "native_id": "anvil-1798300282963",
+        "status": "idle"
+      }
+    ],
+    "messages_count": 17,
+    "messages": [
+      {
+        "seq": 1,
+        "role": "user",
+        "text_length": 10
+      },
+      {
+        "seq": 2,
+        "role": "assistant",
+        "text_length": 2
+      },
+      {
+        "seq": 3,
+        "role": "user",
+        "text_length": 10
+      },
+      {
+        "seq": 4,
+        "role": "assistant",
+        "text_length": 11
+      },
+      {
+        "seq": 5,
+        "role": "user",
+        "text_length": 25223
+      },
+      {
+        "seq": 6,
+        "role": "assistant",
+        "text_length": 2
+      },
+      {
+        "seq": 7,
+        "role": "user",
+        "text_length": 25223
+      },
+      {
+        "seq": 8,
+        "role": "assistant",
+        "text_length": 2
+      },
+      {
+        "seq": 9,
+        "role": "user",
+        "text_length": 25223
+      },
+      {
+        "seq": 10,
+        "role": "assistant",
+        "text_length": 2
+      },
+      {
+        "seq": 11,
+        "role": "user",
+        "text_length": 25223
+      },
+      {
+        "seq": 12,
+        "role": "assistant",
+        "text_length": 2
+      },
+      {
+        "seq": 13,
+        "role": "user",
+        "text_length": 10
+      },
+      {
+        "seq": 14,
+        "role": "assistant",
+        "text_length": 2
+      },
+      {
+        "seq": 15,
+        "role": "system",
+        "text_length": 29
+      },
+      {
+        "seq": 16,
+        "role": "user",
+        "text_length": 10
+      },
+      {
+        "seq": 17,
+        "role": "assistant",
+        "text_length": 2
+      }
+    ],
+    "runs_count": 8,
+    "runs": [
+      {
+        "id": "pi-1798300282963-0:r1798300282968-0",
+        "status": "completed",
+        "started_at": "2026-12-26T15:51:22Z",
+        "ended_at": "2026-12-26T15:51:28Z",
+        "error": null
+      },
+      {
+        "id": "pi-1798300282963-0:r1798300450893-1",
+        "status": "completed",
+        "started_at": "2026-12-26T15:54:10Z",
+        "ended_at": "2026-12-26T15:54:17Z",
+        "error": null
+      },
+      {
+        "id": "pi-1798300282963-0:r1798300522451-2",
+        "status": "completed",
+        "started_at": "2026-12-26T15:55:22Z",
+        "ended_at": "2026-12-26T15:55:29Z",
+        "error": null
+      },
+      {
+        "id": "pi-1798300282963-0:r1798300570735-3",
+        "status": "completed",
+        "started_at": "2026-12-26T15:56:10Z",
+        "ended_at": "2026-12-26T15:56:19Z",
+        "error": null
+      },
+      {
+        "id": "pi-1798300282963-0:r1798300604745-4",
+        "status": "completed",
+        "started_at": "2026-12-26T15:56:44Z",
+        "ended_at": "2026-12-26T15:56:51Z",
+        "error": null
+      },
+      {
+        "id": "pi-1798300282963-0:r1798300617606-5",
+        "status": "completed",
+        "started_at": "2026-12-26T15:56:57Z",
+        "ended_at": "2026-12-26T15:57:01Z",
+        "error": null
+      },
+      {
+        "id": "pi-1798300282963-0:r1798300735423-6",
+        "status": "completed",
+        "started_at": "2026-12-26T15:58:55Z",
+        "ended_at": "2026-12-26T15:59:11Z",
+        "error": null
+      },
+      {
+        "id": "pi-1798300282963-0:r1798300946981-7",
+        "status": "completed",
+        "started_at": "2026-12-26T16:02:26Z",
+        "ended_at": "2026-12-26T16:02:33Z",
+        "error": null
+      }
+    ],
+    "compaction_events": [
+      {
+        "kind": "compacted",
+        "payload": {
+          "auto": true,
+          "phase": "start",
+          "reason": "threshold"
+        }
+      },
+      {
+        "kind": "compacted",
+        "payload": {
+          "aborted": false,
+          "auto": true,
+          "phase": "end",
+          "reason": "threshold",
+          "tokensAfter": 11169,
+          "tokensBefore": 22729,
+          "willRetry": false
+        }
+      },
+      {
+        "kind": "compacted",
+        "payload": {
+          "compaction": "skipped",
+          "kept": 14,
+          "reason": "too_small"
+        }
+      }
+    ]
+  },
+  "pi_jsonl": {
+    "path_relative": "run1/data/workspace/anvil-1798300282963/<session>.jsonl",
+    "session_native_id": "anvil-1798300282963",
+    "model_change_entries": [
+      {
+        "provider": "magpie",
+        "modelId": "auto/deepseek-v4.1-flash"
+      }
+    ],
+    "assistant_messages": [
+      {
+        "timestamp": "2026-12-26T15:51:28.634Z",
+        "provider": "magpie",
+        "model": "auto/deepseek-v4.1-flash",
+        "api": "openai-completions",
+        "stopReason": "stop",
+        "usage": {
+          "input": 7060,
+          "output": 3,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "totalTokens": 7063
+        },
+        "content_parts": 1,
+        "text_chars": 2,
+        "thinking_chars": 0
+      },
+      {
+        "timestamp": "2026-12-26T15:54:17.489Z",
+        "provider": "magpie",
+        "model": "auto/gpt-6.1-sol",
+        "api": "openai-completions",
+        "stopReason": "stop",
+        "usage": {
+          "input": 10768,
+          "output": 13,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "totalTokens": 10781
+        },
+        "content_parts": 1,
+        "text_chars": 11,
+        "thinking_chars": 0
+      },
+      {
+        "timestamp": "2026-12-26T15:55:29.078Z",
+        "provider": "magpie",
+        "model": "auto/deepseek-v4.1-flash",
+        "api": "openai-completions",
+        "stopReason": "stop",
+        "usage": {
+          "input": 4078,
+          "output": 3,
+          "cacheRead": 6912,
+          "cacheWrite": 0,
+          "totalTokens": 10993
+        },
+        "content_parts": 1,
+        "text_chars": 2,
+        "thinking_chars": 0
+      },
+      {
+        "timestamp": "2026-12-26T15:56:19.885Z",
+        "provider": "magpie",
+        "model": "auto/deepseek-v4.1-flash",
+        "api": "openai-completions",
+        "stopReason": "stop",
+        "usage": {
+          "input": 4150,
+          "output": 3,
+          "cacheRead": 10752,
+          "cacheWrite": 0,
+          "totalTokens": 14905
+        },
+        "content_parts": 1,
+        "text_chars": 2,
+        "thinking_chars": 0
+      },
+      {
+        "timestamp": "2026-12-26T15:56:51.738Z",
+        "provider": "magpie",
+        "model": "auto/deepseek-v4.1-flash",
+        "api": "openai-completions",
+        "stopReason": "stop",
+        "usage": {
+          "input": 3966,
+          "output": 3,
+          "cacheRead": 14848,
+          "cacheWrite": 0,
+          "totalTokens": 18817
+        },
+        "content_parts": 1,
+        "text_chars": 2,
+        "thinking_chars": 0
+      },
+      {
+        "timestamp": "2026-12-26T15:57:01.283Z",
+        "provider": "magpie",
+        "model": "auto/deepseek-v4.1-flash",
+        "api": "openai-completions",
+        "stopReason": "stop",
+        "usage": {
+          "input": 4038,
+          "output": 3,
+          "cacheRead": 18688,
+          "cacheWrite": 0,
+          "totalTokens": 22729
+        },
+        "content_parts": 1,
+        "text_chars": 2,
+        "thinking_chars": 0
+      },
+      {
+        "timestamp": "2026-12-26T15:59:11.948Z",
+        "provider": "magpie",
+        "model": "auto/gpt-6.1-sol",
+        "api": "openai-completions",
+        "stopReason": "stop",
+        "usage": {
+          "input": 14894,
+          "output": 5,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "totalTokens": 14899
+        },
+        "content_parts": 1,
+        "text_chars": 2,
+        "thinking_chars": 0
+      },
+      {
+        "timestamp": "2026-12-26T16:02:33.023Z",
+        "provider": "magpie",
+        "model": "auto/gpt-6.1-sol",
+        "api": "openai-completions",
+        "stopReason": "stop",
+        "usage": {
+          "input": 21,
+          "output": 5,
+          "cacheRead": 14891,
+          "cacheWrite": 0,
+          "totalTokens": 14917
+        },
+        "content_parts": 1,
+        "text_chars": 2,
+        "thinking_chars": 0
+      }
+    ],
+    "compaction_entries": [
+      {
+        "timestamp": "2026-12-26T15:59:07.798Z",
+        "tokensBefore": 22729,
+        "firstKeptEntryId_present": true,
+        "summary_chars": 979,
+        "fromHook": false,
+        "usage": {
+          "input": 12189,
+          "output": 208,
+          "cacheRead": 4096,
+          "cacheWrite": 0,
+          "totalTokens": 16493
+        }
+      }
+    ]
+  },
+  "pi_children": [
+    {
+      "pid": 37824,
+      "first_seen_epoch": 1798300283.014,
+      "source": "monitor1",
+      "flags": {
+        "mode": "rpc",
+        "session_id": "anvil-1798300282963",
+        "model": "auto/deepseek-v4.1-flash",
+        "thinking": "<level>",
+        "exclude_tools": "ask_question",
+        "append_system_prompt": true,
+        "no_approve": true
+      },
+      "role": "baseline A turn"
+    },
+    {
+      "pid": 38594,
+      "first_seen_epoch": 1798300411.573,
+      "source": "monitor1",
+      "flags": {
+        "mode": "rpc",
+        "session_id": "anvil-1798300282963",
+        "model": "auto/gpt-6.1-sol",
+        "exclude_tools": "ask_question",
+        "append_system_prompt": false,
+        "no_approve": false
+      },
+      "role": "switch A->B bounded context stats"
+    },
+    {
+      "pid": 38830,
+      "first_seen_epoch": 1798300450.956,
+      "source": "monitor1",
+      "flags": {
+        "mode": "rpc",
+        "session_id": "anvil-1798300282963",
+        "model": "auto/gpt-6.1-sol",
+        "thinking": "<level>",
+        "exclude_tools": "ask_question",
+        "append_system_prompt": true,
+        "no_approve": true
+      },
+      "role": "next real turn under B"
+    },
+    {
+      "pid": 38872,
+      "first_seen_epoch": 1798300457.585,
+      "source": "monitor1",
+      "flags": {
+        "mode": "rpc",
+        "session_id": "anvil-1798300282963",
+        "model": "auto/gpt-6.1-sol",
+        "exclude_tools": "ask_question",
+        "append_system_prompt": false,
+        "no_approve": false
+      },
+      "role": "post-turn context stats under B"
+    },
+    {
+      "pid": 39032,
+      "first_seen_epoch": 1798300486.809,
+      "source": "monitor1",
+      "flags": {
+        "mode": "rpc",
+        "session_id": "anvil-1798300282963",
+        "model": "auto/deepseek-v4.1-flash",
+        "exclude_tools": "ask_question",
+        "append_system_prompt": false,
+        "no_approve": false
+      },
+      "role": "switch B->A bounded context stats"
+    },
+    {
+      "pid": 39241,
+      "first_seen_epoch": 1798300522.543,
+      "source": "monitor1",
+      "flags": {
+        "mode": "rpc",
+        "session_id": "anvil-1798300282963",
+        "model": "auto/deepseek-v4.1-flash",
+        "thinking": "<level>",
+        "exclude_tools": "ask_question",
+        "append_system_prompt": true,
+        "no_approve": true
+      },
+      "role": "A long prompt turn 1"
+    },
+    {
+      "pid": 39285,
+      "first_seen_epoch": 1798300529.202,
+      "source": "monitor1",
+      "flags": {
+        "mode": "rpc",
+        "session_id": "anvil-1798300282963",
+        "model": "auto/deepseek-v4.1-flash",
+        "exclude_tools": "ask_question",
+        "append_system_prompt": false,
+        "no_approve": false
+      },
+      "role": "post-turn context stats under A"
+    },
+    {
+      "pid": 39521,
+      "first_seen_epoch": 1798300570.843,
+      "source": "monitor1",
+      "flags": {
+        "mode": "rpc",
+        "session_id": "anvil-1798300282963",
+        "model": "auto/deepseek-v4.1-flash",
+        "thinking": "<level>",
+        "exclude_tools": "ask_question",
+        "append_system_prompt": true,
+        "no_approve": true
+      },
+      "role": "A long prompt turn 2"
+    },
+    {
+      "pid": 39578,
+      "first_seen_epoch": 1798300579.971,
+      "source": "monitor1",
+      "flags": {
+        "mode": "rpc",
+        "session_id": "anvil-1798300282963",
+        "model": "auto/deepseek-v4.1-flash",
+        "exclude_tools": "ask_question",
+        "append_system_prompt": false,
+        "no_approve": false
+      },
+      "role": "post-turn context stats under A"
+    },
+    {
+      "pid": 41238,
+      "ppid": 37502,
+      "first_seen_epoch": 1798300851.296,
+      "source": "monitor3",
+      "flags": {
+        "mode": "rpc",
+        "session_id": "anvil-1798300282963",
+        "model": "auto/deepseek-v4.1-flash",
+        "exclude_tools": "ask_question",
+        "append_system_prompt": false,
+        "no_approve": false
+      },
+      "role": "switch to A after compaction bounded context stats"
+    },
+    {
+      "pid": 41922,
+      "ppid": 37502,
+      "first_seen_epoch": 1798300910.535,
+      "source": "monitor3",
+      "flags": {
+        "mode": "rpc",
+        "session_id": "anvil-1798300282963",
+        "model": "auto/gpt-6.1-sol",
+        "exclude_tools": "ask_question",
+        "append_system_prompt": true,
+        "no_approve": false
+      },
+      "role": "manual /compact child under B (skipped too_small)"
+    },
+    {
+      "pid": 41929,
+      "ppid": 37502,
+      "first_seen_epoch": 1798300910.717,
+      "source": "monitor3",
+      "flags": {
+        "mode": "rpc",
+        "session_id": "anvil-1798300282963",
+        "model": "auto/gpt-6.1-sol",
+        "exclude_tools": "ask_question",
+        "append_system_prompt": false,
+        "no_approve": false
+      },
+      "role": "post compact context stats under B"
+    },
+    {
+      "pid": 42439,
+      "ppid": 37502,
+      "first_seen_epoch": 1798300953.131,
+      "source": "monitor3",
+      "flags": {
+        "mode": "rpc",
+        "session_id": "anvil-1798300282963",
+        "model": "auto/gpt-6.1-sol",
+        "exclude_tools": "ask_question",
+        "append_system_prompt": false,
+        "no_approve": false
+      },
+      "role": "post-compaction real turn under B"
+    },
+    {
+      "pid": 46383,
+      "ppid": 46372,
+      "first_seen_epoch": 1798301442.635,
+      "source": "monitor3",
+      "flags": {
+        "append_system_prompt": false,
+        "no_approve": false
+      },
+      "role": "unlabelled"
+    }
+  ],
+  "timings_ms": {
+    "baseline_A_turn": 5698,
+    "next_B_turn": 6629,
+    "A_long1": 6660,
+    "A_long2": 9185,
+    "A_long3": 7027,
+    "A_long4": 3706,
+    "B_auto_compaction_turn": 16554,
+    "post_compaction_B_turn": 6075,
+    "switch_A_to_B_gauge_refresh_observed_s": 0.57,
+    "compaction_running_card_seen_s": 0.44,
+    "compaction_done_card_seen_s": 12.68
+  },
+  "compaction_observations": {
+    "under_A_no_compaction_at_22729_tokens": {
+      "window": 1000000,
+      "threshold": 999000,
+      "used": 22729,
+      "jsonl_compaction_entries": 0,
+      "ui_compaction_cards": 0
+    },
+    "after_switch_to_B_before_send": {
+      "window": 5000,
+      "threshold": 4000,
+      "used": 22729,
+      "jsonl_compaction_entries": 0,
+      "ui_compaction_cards": 0
+    },
+    "B_auto_compaction_turn": {
+      "child_model": "auto/gpt-6.1-sol (DB-bound session; Pi JSONL assistant after compaction reports model auto/gpt-6.1-sol)",
+      "running_card": "上下文接近上限，正在自动压缩 (seen 0.44s)",
+      "done_card": "上下文已自动压缩 / 约 22.7k → 11.2k tokens，这一轮接着继续 (seen 12.68s)",
+      "ledger_event_start": {
+        "auto": true,
+        "phase": "start",
+        "reason": "threshold"
+      },
+      "ledger_event_end": {
+        "aborted": false,
+        "auto": true,
+        "phase": "end",
+        "reason": "threshold",
+        "tokensAfter": 11169,
+        "tokensBefore": 22729,
+        "willRetry": false
+      },
+      "pi_jsonl_compaction": [
+        {
+          "timestamp": "2026-12-26T15:59:07.798Z",
+          "tokensBefore": 22729,
+          "firstKeptEntryId_present": true,
+          "summary_chars": 979,
+          "fromHook": false,
+          "usage": {
+            "input": 12189,
+            "output": 208,
+            "cacheRead": 4096,
+            "cacheWrite": 0,
+            "totalTokens": 16493
+          }
+        }
+      ],
+      "gauge_before": 22729,
+      "gauge_after": 14899,
+      "window_before_and_after": 5000,
+      "turn_completed_log": "session: pi-1798300282963-0 turn completed in 16554 ms (5 events)",
+      "retry_or_error_lines": 0
+    },
+    "manual_compact_under_B": {
+      "command": "/compact",
+      "result": "skipped",
+      "ui": "无需压缩 / 当前上下文还不到需要压缩的体量，pi 没有改动任何内容。",
+      "ledger_event": {
+        "compaction": "skipped",
+        "kept": 14,
+        "reason": "too_small"
+      },
+      "gauge_unchanged": 14899,
+      "window": 5000,
+      "compact_child_pid": 41922,
+      "compact_child_model": "auto/gpt-6.1-sol",
+      "jsonl_compaction_entries_after_manual": 1
+    },
+    "post_compaction_B_turn": {
+      "gauge": 14917,
+      "window": 5000,
+      "child_pid": 42439,
+      "child_model": "auto/gpt-6.1-sol",
+      "child_session_id": "anvil-1798300282963",
+      "jsonl_compaction_entries": 1
+    }
+  },
+  "restart_restore": {
+    "pre_fix": {
+      "observed": "picker offered DeepSeek V4.1 Flash as selected while session DB model and gauge window were B (auto/gpt-6.1-sol, 5K)",
+      "status": "BUG_FOUND",
+      "evidence": "ax-13-restart-picker-before-fix.json"
+    },
+    "fix": "commit 67cf70d syncs picker to opened conversation bound model via useEffect on current session binding + catalog models; new test in contextSwitch.test.tsx (fail-first then pass)",
+    "post_fix": {
+      "picker_selected": "pi · auto/gpt-6.1-sol GPT-6.1 Sol (states focused,selected)",
+      "gauge": "上下文 5K · 100% · 已用 14,917 / 5K tokens",
+      "transcript_usage_lines": 8,
+      "compaction_rows": [
+        "上下文已自动压缩 / 约 22.7k → 11.2k tokens，这一轮接着继续",
+        "无需压缩 / 当前上下文还不到需要压缩的体量，pi 没有改动任何内容。"
+      ],
+      "sessions_count": 1,
+      "messages_count": 17,
+      "runs_count": 8,
+      "duplicate_messages": false,
+      "stale_pre_switch_denominator": false,
+      "draft_persisted_across_restart_observed": {
+        "observed": true,
+        "note": "webview form restoration kept synthetic draft; reported as observation, not committed draft-persistence contract"
+      },
+      "evidence": [
+        "ax-14-restart-picker-after-fix.json",
+        "ax-15-restart-restored-after-fix.json"
+      ]
+    }
+  },
+  "ordinary_agent_browser_rail": {
+    "fixture": "local loopback python http.server 127.0.0.1:18476, metadata-only request log (synthetic /start heading+link, /second)",
+    "steps": [
+      "opened /chat right rail via 右侧面板 toggle; browser tab strip and address bar rendered",
+      "新建标签页 created tab (about:blank); focused, cleared and typed http://127.0.0.1:18476/start + Enter -> fixture GET /start 200; tab title Chat Regression Rail Start; child webview heading 右栏浏览器回归起始页",
+      "clicked in-page link 进入第二页 through accessibility/active_tab path -> fixture GET /second 200; tab title Chat Regression Rail Second; address bar http://127.0.0.1:18476/second; heading 右栏浏览器回归第二页",
+      "created second tab, navigated /start (GET /start 200); selected first tab -> address /second; selected second tab -> address /start; closed second tab -> one tab remains (Chat Regression Rail Second), address /second",
+      "switched rail tabs 输出物/引用/执行 and back to 浏览器; empty states rendered; browser address retained /second",
+      "no #__anvil_action element in AX snapshots; ordinary path showed no persistent pointer overlay in window screenshots; default pointer behavior unchanged (node scripts/browser-runtime-check.mjs exit 0 + Rust tests)",
+      "after fix rebuild: quick smoke repeated new tab + navigate /start -> GET /start 200, heading 右栏浏览器回归起始页, tab strip worked, no __anvil_action in AX"
+    ],
+    "fixture_log": [
+      "1798300222.539 listening 127.0.0.1:18476",
+      "1798300223.050 GET /start 200",
+      "1798301259.699 GET /start 200",
+      "1798301280.867 GET /second 200",
+      "1798301316.775 GET /start 200",
+      "1798301525.914 GET /start 200"
+    ],
+    "app_browser_log": [
+      "browser: page (no webview)",
+      "browser: page (no webview)",
+      "browser: settled asked 789,159 391x661; view reports 789,159 391x661",
+      "browser: page http://127.0.0.1:18476/start",
+      "browser: page http://127.0.0.1:18476/second",
+      "browser: settled asked 789,159 391x661; view reports 789,159 391x661",
+      "browser: page (no webview)",
+      "browser: page http://127.0.0.1:18476/start",
+      "browser: settled asked 789,159 391x661; view reports 789,159 391x661",
+      "browser: settled asked 789,159 391x661; view reports 789,159 391x661",
+      "browser: settled asked 789,159 391x661; view reports 789,159 391x661",
+      "browser: page http://127.0.0.1:18476/second",
+      "browser: settled asked -20000,-20000 1x1; view reports -20000,-20000 1x1",
+      "browser: settled asked 789,159 391x661; view reports 789,159 391x661",
+      "browser: page (no webview)",
+      "browser: settled asked 789,159 391x661; view reports 789,159 391x661",
+      "browser: page http://127.0.0.1:18476/start"
+    ],
+    "limitations": [
+      "native child webview AX can expose page trees from both open tabs; active tab proved by address bar, app browser log, fixture request log and window screenshots",
+      "no JS execution/evaluation of #__anvil_action; absence checked via AX/screenshot plus automated default-pointer tests",
+      "optional /superbot entry check NOT_RUN in this run"
+    ]
+  },
+  "limitations": [
+    "Isolated test-only B window override 5,000 tokens (real endpoint B advertises 922,000) and isolated test-only compaction reserveTokens 1000 / keepRecentTokens 1000; used solely to trigger real Pi auto-compaction quickly/deterministically. No product config changed; all turns used real local magpie endpoint.",
+    "Gauge percent clamps to 100% for display while used tokens exceed the test window; aria-label shows exact used/window tokens and data-percent=100.0.",
+    "Pi session JSONL keeps the initial model_change entry (model A); per-turn model proof is assistant message provider/model metadata, host ledger session.model and captured Pi RPC child --model args.",
+    "A-model prompt-cache usage accounting made the first long turn increment smaller; gauge always mirrored Pi get_session_stats. Across A->B the B system prompt token accounting is ~3.8k larger than A, so a visible gauge drop needed enough old content (>~3.8k tokens) summarized; with 4 long prompts the drop was 22,729 -> 14,899.",
+    "Manual /compact under B after automatic compaction returned skipped too_small (Pi finds no older context before kept turn), so no second compaction performed; recorded as observed.",
+    "Process monitor sampling stalled in lsof mid-run; captured sanitized child args cover baseline A, A->B context stats, next B turn, switch back stats, A long 1/2, manual compact child (B), post-compaction B turn. The exact compaction-turn child args were not captured; Pi JSONL assistant metadata (model B), ledger compacted events from that Pi child, DB binding B, captured compact() child B and following send child B establish compaction ran under B.",
+    "Windows 10 / macOS x64 / Linux / real user accounts/credentials/notifications: NOT_RUN (out of scope / forbidden). Optional /superbot entry check: NOT_RUN.",
+    "Draft survived restart via WebView form restoration in this isolated run; observed, not claimed as product draft-persistence guarantee."
+  ],
+  "cleanup": {
+    "status": "complete",
+    "temp_target_removed": true,
+    "temp_app_removed": true,
+    "temp_dist_removed": true,
+    "temp_run_data_removed": true,
+    "raw_logs_kept_ignored": ".tmp/chat-regression/{logs,raw} (23 MB total incl scripts)",
+    "app_pids_stopped": [
+      37502,
+      42966,
+      46372
+    ],
+    "list_windows_check": "agent-desktop list-windows --app AnvilChatReg -> APP_NOT_FOUND",
+    "fixture_server_port_18476": "closed (lsof empty)",
+    "process_check": "no AnvilChatReg / fixture_server.py / monitor.py / monitor3.py / bundle-final cli.js processes remain",
+    "no_staged_files": true
+  },
+  "pi_children_note": "monitor3 also observed one startup non-RPC bundled-pi child on app relaunch (mode-other, no --model; excluded from model/context/compact child list).",
+  "regression_commands": [
+    {
+      "command": "cd frontend && ./node_modules/.bin/tsc -b (before fix)",
+      "exit": 0,
+      "result": "clean"
+    },
+    {
+      "command": "cd frontend && ./node_modules/.bin/vite build (before fix)",
+      "exit": 0,
+      "result": "built; dist/index.html sha256 39a36238…99d8"
+    },
+    {
+      "command": "CARGO_TARGET_DIR=$PWD/.tmp/chat-regression/target RUSTUP_AUTO_INSTALL=0 cargo build --locked --offline -p anvil",
+      "exit": 0,
+      "result": "Finished dev 19.49s; binary sha256 8f85…3073"
+    },
+    {
+      "command": "cd frontend && ./node_modules/.bin/vitest run src/pages/chat/__tests__/contextSwitch.test.tsx --maxWorkers=4 (fail-first before fix)",
+      "exit": 1,
+      "result": "1 failed | 11 passed (new bound-model picker test fails)"
+    },
+    {
+      "command": "cd frontend && ./node_modules/.bin/vitest run src/pages/chat/__tests__/contextSwitch.test.tsx --maxWorkers=4 (after fix)",
+      "exit": 0,
+      "result": "12 passed"
+    },
+    {
+      "command": "cd frontend && ./node_modules/.bin/tsc -b (after fix)",
+      "exit": 0,
+      "result": "clean"
+    },
+    {
+      "command": "cd frontend && ./node_modules/.bin/vite build (after fix)",
+      "exit": 0,
+      "result": "built; dist/index.html sha256 299d…6961"
+    },
+    {
+      "command": "cd frontend && ./node_modules/.bin/vitest run --maxWorkers=4",
+      "exit": 0,
+      "result": "141 files passed / 1315 tests passed (baseline 1314 + 1 new test)"
+    },
+    {
+      "command": "node scripts/browser-runtime-check.mjs",
+      "exit": 0,
+      "result": "ok:true"
+    },
+    {
+      "command": "CARGO_TARGET_DIR=/Volumes/work/anvil-target-integration RUSTUP_AUTO_INSTALL=0 cargo test --locked --offline --workspace",
+      "exit": 0,
+      "result": "1293 passed / 0 failed / 47 ignored"
+    },
+    {
+      "command": "GET http://127.0.0.1:3425/v1/models",
+      "exit": "HTTP 200",
+      "result": "real models A auto/deepseek-v4.1-flash 1000000/384000, B auto/gpt-6.1-sol 922000/128000"
+    }
+  ]
+}
