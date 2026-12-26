@@ -25,6 +25,23 @@
 | 界面语言 zh/en 切换与持久化 | **PASS** | 原生 select 菜单（`--surface menu` 读取 menuitem）切到 English：标题 `Settings · Anvil`、日志 `i18n-options: language=en-US` / `i18n: language=en-US htmlLang=en-US`、设置/侧栏/按钮全部英文（screenshot 05/06/07/08/09）；重启后保持 en-US（`i18n: language=en-US`）；再经菜单切回简体中文，标题/标签恢复中文（screenshot 11） |
 | closeToBackground / notifyOnCompletion 偏好持久化 | **PASS** | 通用页开关关闭 `关闭窗口时驻留后台`→preferences.json closeToBackground=false + notice `已关闭...`；关闭 `对话完成时通知`→notifyOnCompletion=false；重启后 preferences.json/开关状态保持（screenshot 10）；之后经 UI 恢复 theme=system/language=zh-CN/closeToBackground=true/notifyOnCompletion=true 验证写入（preferences.json 最终恢复；screenshot 11） |
 | Settings 模型/运行时/观测加载与自定义模型校验 | **PASS** | 模型管理显示隔离 provider `magpie` 与 catalog 2 模型（`magpie/auto/deepseek-v4.1-flash` Default、`auto/deepseek-v4.1-flash` discovered），无密钥值；自定义模型表单空 ID 时保存按钮 disabled（前端拦截），填入 `cr2b-invalid-endpoint-check` + 端点 `ftp://example.invalid` 保存被 host 拒绝 `rejected: endpoint "ftp://example.invalid" must be an http(s) URL`，表单保留且 DB 仍仅 2 行（screenshot 07/14）；运行时页加载（默认项/权限/环境变量；Pi 内置行按 e7f30264 设计不提供管理行，显示未注册外部运行时，bundled Pi 1.11.0 在 Workbench/模型供应商显示）；观测页真实账本空用量/导出按钮（screenshot 08/09） |
+| 连接器 `/connectors` 真实列表/校验/本地合成配置/切换/删除 | **PASS** | 加载真实 host 类型（邮件/Notion/钉钉文档）与空态（screenshot 16）；添加 Notion 合成连接器：空名称提示 `请填写显示名称`、缺令牌提示 `请填写集成令牌 / 个人访问令牌`（screenshot 17）；填入明显合成值、工作区备注、允许写入=禁止后保存成功，列表显示未校验/Notion/备注且不泄露令牌（raw snapshot grep 0；隔离 DB 配置仅本地，token 不在 UI；screenshot 18）；详情切换停用/启用并修复详情状态不刷新 bug（screenshot 19）；最后删除合成连接器，列表回到空态（screenshot 27；DB connectors 0） |
+| Superbot 连接器动作 `list_connectors` / `read_connector` / `write_connector` 失败关闭 | **PASS** | 真实 deepseek 提示触发 list_connectors → task-3 completed detail `连接器：共 1 个（CR2B 合成测试连接器）` 无密钥（screenshot 24）；未知连接器 read_connector/write_connector 均被 prepare 拒绝：`no connector with id cr2b-unknown-connector`，未生成审批/任务（screenshot 25）；已配置合成连接器 + 未知工具 read_connector 被拒 `cr2b_fake_tool is not a tool of connector … (available: notion_search, notion_read_page, notion_create_page)`；allowWrite=false 时 write_connector(notion_create_page) 被拒 `connector … has allowWrite disabled in settings`，均无审批卡、无网络/凭据提示 |
+| 渠道 `/channels` 真实列表/表单校验/本地合成禁用配置/删除 | **PASS** | 加载真实空态与钉钉机器人类型（screenshot 20）；表单空名称提示 `渠道名称 必填`、缺 AppKey 提示 `AppKey 必填`（screenshot 21）；填明显合成 DingTalk 值、取消勾选保存后立即启用后保存成功：卡片状态已停止/未连接，隔离 DB channels=1 enabled=0，配置为加密 blob，UI 不泄露 AppSecret（grep 0；screenshot 22）；删除二次确认后回到空态（screenshot 26；DB channels 0） |
+| Superbot 渠道动作 `list_channels` / `send_channel` 失败关闭 | **PASS** | 真实 deepseek 触发 list_channels → task-16 completed detail `渠道：共 1 个（启用 0 个）：CR2B 合成钉钉渠道` 无密钥；send_channel 未知渠道被 prepare 拒绝 `找不到渠道：cr2b-unknown-channel`，已停用合成渠道被拒 `渠道已停用：CR2B 合成钉钉渠道`；无审批卡、无外发、无网络（screenshot 25） |
+| MCP `/mcp` 本地合成 stdio fixture（添加/测试/探测/列表/移除） | **PASS** | 本地 Node stdlib JSON-RPC fixture（.tmp/comprehensive-app-other/mcp-fixture/server.mjs，无网络，声明 cr2b_echo/cr2b_status）；真实 UI 空名称校验 `请填写服务名称`、HTTP 远程非法地址校验（screenshot 29）；stdio 填入绝对 node 路径 + fixture 脚本 + 合成 env 键，测试连接返回 `连接成功，发现 2 个工具`，添加后隔离 `data/mcp.json` 持久化 env、catalog mcp state=connected、UI 显示 2 工具且 env 值不泄露（grep 0；screenshot 30/31）；卡片绑定探测再次 `连接成功，发现 2 个工具`（screenshot 32）；UI 删除二次确认后 `data/mcp.json` 清空、catalog mcp=0（screenshot 33）；无 toggle 启用/停用 UI（不支持，记录为配置增删+探测）。无外部 MCP/网络 |
+| MCP 工具经聊天运行时调用（原生模式） | **PARTIAL** | 尝试在 /chat 用真实 deepseek 调用 `mcp__cr2b_local_fixture__cr2b_echo`；native runtime 启动参数显式含 `--no-mcp`（native_subagents::native_extension_args），模型无法看到该工具，仅回报 MCP 工具未加载并执行了 2 条本地只读排查命令；未伪造成功。MCP 能力通过 catalog 添加/测试/探测/移除与 UI 工具清单验证；legacy 模式聊天加载 MCP 未在本轮切换验证（NOT_RUN，保持 native 接受构建）。原始聊天留在 ignored .tmp |
+| Skills `/skills` 本地合成 SKILL.md（创建/列表/编辑预览/搜索/无效校验/清理） | **PASS** | 空态加载真实 catalog（screenshot 34）；UI 新建 builder 空名称提示 `请填写 Skill 名称`，填名称/描述/正文创建 → 真实生成隔离 `data/skill/cr2b-synthetic-skill/SKILL.md`（YAML frontmatter），卡片列出 pi · valid + 描述 + 路径（screenshot 35）；打开编辑器显示 manifest、文件列表与正文预览（screenshot 36）；搜索过滤命中；在隔离 skill root 放入无 frontmatter 的 `cr2b-invalid-skill/SKILL.md` 后同步，catalog 标 `broken` + 原因 `SKILL.md has no YAML frontmatter`，页面不崩溃（screenshot 37）；删除无效目录再同步恢复 1 个 valid（screenshot 38）；/chat 输入 `/` 弹出命令与 Skill 菜单列出 `cr2b-synthetic-skill pi · Skill`（screenshot 39）；清理合成 skill 并同步后 catalog skills=0 / 空态 |
+
+## 4. 外部能力 BLOCKED/NOT_RUN 边界
+
+- **BLOCKED** · 真实连接器账户/OAuth/工具调用（Gmail/Outlook/IMAP/Notion/钉钉文档等）：缺真实测试账号、网络与凭据；按 AGENTS 规则不 mock/不执行真实外发；UI 校验、合成本地配置、失败关闭动作已 PASS
+- **BLOCKED** · 真实钉钉渠道连接/入站/出站消息：缺真实机器人凭据与网络；仅验证本地禁用合成配置与 list_channels/send_channel 失败关闭
+- **NOT_RUN** · 外部真实 MCP 服务/网络：只使用本地 Node stdlib synthetic stdio fixture，无网络
+
+## 5. 修复与回归
+
+- b50b931 [CR2B] Refresh connector detail after toggling so re-enable works：修复 `/connectors` 详情对话框在点击停用/启用后只更新列表 view 而不更新 detail 快照，导致状态徽标与按钮标签保持旧值且第二次点击仍发送同一翻转（无法重新启用）。修复为同步刷新 detail row；新增 connectorsLive.test.tsx 回归测试（focused 9/9 通过）；重建临时前端后在真实桌面验证 停用→已停用/启用按钮，启用→未校验/停用按钮，DB enabled 状态一致（screenshot 19）。
 
 ## 6. 命令与退出码
 
@@ -32,3 +49,12 @@
 |---|---|
 | frontend build (temp worktree) | `npm --prefix frontend run build` → exit 0 |
 | anvil build (temp worktree, shared warm target) | `CARGO_TARGET_DIR=/Volumes/work/anvil-target-integration RUSTUP_AUTO_INSTALL=0 cargo build --locked --offline -p anvil` → exit 0 (首次 101：ignored vendor/onnxruntime/lib 未复制到临时 worktree，复制缓存 dylib 后重跑 exit 0) |
+| focused connector tests | `cd frontend && npx vitest run src/pages/connectors/__tests__/connectorsLive.test.tsx --maxWorkers=2` → exit 0, 1 file / 9 tests passed |
+| frontend rebuild after fix (temp worktree) | `npm --prefix frontend run build` → exit 0 (frontend-build-fix1.exit=0) |
+
+## 7. 限制与未覆盖
+
+- Connectors/Channels 外部真实账号能力未测试，保持 BLOCKED（缺真实账号/凭据/网络）：连接器 probe 未对任何真实服务执行；渠道未启用、未连接钉钉、未收发任何消息。
+- MCP 本地 fixture 的 catalog 添加/测试/探测/移除 PASS；native 运行时聊天启动显式 `--no-mcp` 导致聊天内调用 MCP 工具不可用（PARTIAL，未切 legacy 验证）。无外部 MCP/网络服务。
+- Skills 创建/扫描/编辑预览/无效校验/斜杠菜单 PASS；未通过导入文件夹（原生文件对话框）或绑定到新 Bot 执行 Skill 指令（NOT_RUN，属可选）。
+- 临时构建首次 cargo build exit 101（ignored vendor/onnxruntime dylib 未在临时 worktree），复制既有本机缓存 dylib 后 build exit 0；生产 vendor 忽略状态未改。
