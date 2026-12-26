@@ -17,6 +17,8 @@ mod store;
 #[cfg(test)]
 mod approval_history_tests;
 #[cfg(test)]
+mod pending_choice_tests;
+#[cfg(test)]
 mod boundary_tests;
 #[cfg(test)]
 mod gate_tests;
@@ -38,7 +40,7 @@ use anvil_catalog::runtime::bundled::BundledPi;
 use serde_json::{Map, Value, json};
 
 use pi::Operation;
-use store::{ApprovalHistory, Config, Followed, Message, Pending, Persisted, Task};
+use store::{ApprovalHistory, Config, Followed, Message, Pending, PendingChoice, Persisted, Task};
 
 /// Single approval lifetime, kept equal to the action layer's host TTL
 /// (`actions/pending.rs::ACTION_TTL_MS`): five minutes. The IPC contract was
@@ -125,6 +127,7 @@ struct Inner {
     last_followup_day: Option<String>,
     resolved_approvals: Vec<String>,
     approval_history: Vec<ApprovalHistory>,
+    pending_history: Vec<PendingChoice>,
     seq: u64,
     // Runtime-only state; never persisted.
     approvals: Vec<ApprovalRecord>,
@@ -148,6 +151,7 @@ impl Inner {
             last_followup_day: persisted.last_followup_day,
             resolved_approvals: persisted.resolved_approvals,
             approval_history: persisted.approval_history,
+            pending_history: persisted.pending_history,
             seq: persisted.seq,
             approvals: Vec::new(),
             browser_controls: HashMap::new(),
@@ -170,6 +174,7 @@ impl Inner {
             last_followup_day: self.last_followup_day.clone(),
             resolved_approvals: self.resolved_approvals.clone(),
             approval_history: self.approval_history.clone(),
+            pending_history: self.pending_history.clone(),
             seq: self.seq,
         }
     }
@@ -199,6 +204,10 @@ impl Inner {
         if self.approval_history.len() > store::MAX_APPROVAL_HISTORY {
             let drain = self.approval_history.len() - store::MAX_APPROVAL_HISTORY;
             self.approval_history.drain(0..drain);
+        }
+        if self.pending_history.len() > store::MAX_PENDING_HISTORY {
+            let drain = self.pending_history.len() - store::MAX_PENDING_HISTORY;
+            self.pending_history.drain(0..drain);
         }
         for message in &mut self.messages {
             message.text = store::truncate_chars(&message.text, store::MAX_TEXT_CHARS);
@@ -345,7 +354,18 @@ impl Superbot {
 
     /// Current snapshot for the trusted UI. Never starts work or writes state.
     pub(crate) fn snapshot(&self, now: i64) -> Result<Value, String> {
-        let (enabled, proactive, idle_minutes, busy, messages, tasks, approvals, approval_history) = {
+        let (
+            enabled,
+            proactive,
+            idle_minutes,
+            busy,
+            messages,
+            tasks,
+            approvals,
+            approval_history,
+            pending,
+            pending_history,
+        ) = {
             let mut inner = self.lock();
             if expire_approvals(&mut inner, now) {
                 inner.bound();
@@ -364,6 +384,8 @@ impl Superbot {
                 })
                 .collect();
             let approval_history: Vec<Value> = approval_history_values(&inner);
+            let pending: Vec<Value> = pending_values(&inner);
+            let pending_history: Vec<Value> = pending_history_values(&inner);
             (
                 inner.config.enabled,
                 inner.config.proactive,
@@ -373,6 +395,8 @@ impl Superbot {
                 inner.tasks.clone(),
                 approvals,
                 approval_history,
+                pending,
+                pending_history,
             )
         };
         Ok(json!({
@@ -384,6 +408,8 @@ impl Superbot {
             "tasks": tasks,
             "approvals": approvals,
             "approvalHistory": approval_history,
+            "pending": pending,
+            "pendingHistory": pending_history,
             "capabilities": self.backend.catalog(),
         }))
     }
@@ -405,6 +431,7 @@ impl Superbot {
             "stop" => self.command_stop(object, now),
             "handoff" => self.command_handoff(object, now),
             "decide" => self.command_decide(object, now),
+            "choose_pending" => self.command_choose_pending(object, now),
             "activity" => self.command_activity(now),
             "visible" => self.command_visible(object, now),
             other => Err(format!("superbot: 未知 command 类型 {other}")),
@@ -479,10 +506,10 @@ impl Superbot {
                 .iter()
                 .find(|item| {
                     is_concrete_pending(item)
-                        && !inner
-                            .followed
-                            .iter()
-                            .any(|entry| entry.key == item.key)
+                        && !inner.followed.iter().any(|entry| {
+                            entry.key == item.key
+                                || entry.key == followed_key_for(&item.key)
+                        })
                 })
                 .cloned();
             let Some(candidate) = candidate else {
@@ -662,6 +689,80 @@ impl Superbot {
             inner.last_activity_ms = now;
             inner.last_observed_ms = now;
             inner.queue_user.push_back(QueuedInput { text, at: now });
+            self.persist(&inner);
+        }
+        self.wake_worker.notify_all();
+        self.emit();
+        self.snapshot(now)
+    }
+
+    /// Choose one option of a pending decision from the trusted UI. Atomic:
+    /// validate everything first, then remove the pending item, record a bounded
+    /// choice history row, append the real user message and queue one user turn
+    /// through the same path as `send`. Rejections leave no side effects.
+    fn command_choose_pending(
+        &self,
+        object: &Map<String, Value>,
+        now: i64,
+    ) -> Result<Value, String> {
+        let id = required_string(object, "id")?;
+        let raw_index = object
+            .get("optionIndex")
+            .ok_or_else(|| "superbot: choose_pending 缺少整数字段 optionIndex".to_string())?;
+        let signed = raw_index
+            .as_i64()
+            .ok_or_else(|| "superbot: choose_pending 的 optionIndex 必须是整数".to_string())?;
+        let index = usize::try_from(signed)
+            .map_err(|_| "superbot: choose_pending 的 optionIndex 超出范围".to_string())?;
+        {
+            let mut inner = self.lock();
+            if !inner.config.enabled {
+                return Err("superbot: 超级 Bot 未启用".to_string());
+            }
+            if inner.queue_user.len() >= MAX_QUEUED_USER {
+                return Err("superbot: 待处理消息队列已满".to_string());
+            }
+            let Some(position) = inner.pending.iter().position(|item| item.id == id) else {
+                return Err(format!("superbot: 待决策事项 {id} 不存在或已处理"));
+            };
+            let item = inner.pending[position].clone();
+            if inner.pending_history.iter().any(|entry| entry.id == item.id) {
+                return Err(format!("superbot: 待决策事项 {id} 已选择"));
+            }
+            let bounded = bounded_pending_options(&item);
+            let Some(selected_text) = bounded.get(index).cloned() else {
+                return Err(format!(
+                    "superbot: 待决策事项 {id} 的选项序号 {index} 无效"
+                ));
+            };
+            if selected_text.trim().is_empty() {
+                return Err(format!(
+                    "superbot: 待决策事项 {id} 的选项序号 {index} 无效"
+                ));
+            }
+            inner.pending.remove(position);
+            record_pending_choice(&mut inner, &item, index, &selected_text, now);
+            let followed_key = followed_key_for(&item.key);
+            if !inner.followed.iter().any(|entry| entry.key == followed_key) {
+                inner.followed.push(Followed {
+                    key: followed_key,
+                    at: now,
+                });
+            }
+            let message_id = inner.next_id("msg");
+            inner.messages.push(Message {
+                id: message_id,
+                role: "user".to_string(),
+                text: selected_text.clone(),
+                at: now,
+            });
+            inner.last_activity_ms = now;
+            inner.last_observed_ms = now;
+            inner.bound();
+            inner.queue_user.push_back(QueuedInput {
+                text: selected_text,
+                at: now,
+            });
             self.persist(&inner);
         }
         self.wake_worker.notify_all();
@@ -1126,7 +1227,7 @@ impl Superbot {
                     background,
                     options,
                     next,
-                } => self.add_pending(title, background, options, next, at),
+                } => self.add_pending(title, background, options, next, at, anchor.clone()),
                 Operation::ClearPending { id } => self.clear_pending(&id),
             }
         }
@@ -1256,6 +1357,7 @@ impl Superbot {
         options: Vec<String>,
         next: String,
         at: i64,
+        anchor: Option<String>,
     ) {
         let changed = {
             let mut inner = self.lock();
@@ -1266,6 +1368,9 @@ impl Superbot {
                 existing.options = options;
                 existing.next = next;
                 existing.at = at;
+                if anchor.is_some() {
+                    existing.anchor_message_id = anchor;
+                }
             } else {
                 let id = inner.next_id("pending");
                 inner.pending.push(Pending {
@@ -1276,6 +1381,7 @@ impl Superbot {
                     options,
                     next,
                     at,
+                    anchor_message_id: anchor,
                 });
             }
             inner.bound();
@@ -1783,6 +1889,104 @@ fn approval_history_values(inner: &Inner) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+/// Bounded, non-empty option list used by both the snapshot and choosing, so
+/// the UI index and the host-validated index always refer to the same list.
+fn bounded_pending_options(item: &Pending) -> Vec<String> {
+    item.options
+        .iter()
+        .take(6)
+        .map(|option| bounded_prompt_text(option, 200))
+        .collect()
+}
+
+/// Snapshot view of pending decisions: bounded, redacted and without the
+/// internal de-duplication content key.
+fn pending_values(inner: &Inner) -> Vec<Value> {
+    inner
+        .pending
+        .iter()
+        .map(|item| {
+            json!({
+                "id": item.id,
+                "title": bounded_prompt_text(&item.title, 200),
+                "background": bounded_prompt_text(&item.background, 600),
+                "options": bounded_pending_options(item),
+                "next": bounded_prompt_text(&item.next, 300),
+                "at": item.at,
+                "anchorMessageId": item.anchor_message_id,
+            })
+        })
+        .collect()
+}
+
+/// Record one chosen pending exactly once, newest last and bounded. Display
+/// fields are host-redacted and truncated; no internal key is persisted.
+fn record_pending_choice(
+    inner: &mut Inner,
+    item: &Pending,
+    selected_index: usize,
+    selected_text: &str,
+    at: i64,
+) {
+    if inner
+        .pending_history
+        .iter()
+        .any(|entry| entry.id == item.id)
+    {
+        return;
+    }
+    inner.pending_history.push(PendingChoice {
+        id: item.id.clone(),
+        title: bounded_prompt_text(&item.title, 200),
+        background: bounded_prompt_text(&item.background, 600),
+        options: bounded_pending_options(item),
+        next: bounded_prompt_text(&item.next, 300),
+        selected_index: selected_index.min(u32::MAX as usize) as u32,
+        selected_text: bounded_prompt_text(selected_text, 200),
+        anchor_message_id: item.anchor_message_id.clone(),
+        at,
+    });
+    if inner.pending_history.len() > store::MAX_PENDING_HISTORY {
+        let drain = inner.pending_history.len() - store::MAX_PENDING_HISTORY;
+        inner.pending_history.drain(0..drain);
+    }
+}
+
+/// Snapshot view of chosen pending decisions, newest first.
+fn pending_history_values(inner: &Inner) -> Vec<Value> {
+    inner
+        .pending_history
+        .iter()
+        .rev()
+        .map(|entry| {
+            json!({
+                "id": entry.id,
+                "title": bounded_prompt_text(&entry.title, 200),
+                "background": bounded_prompt_text(&entry.background, 600),
+                "options": entry
+                    .options
+                    .iter()
+                    .take(6)
+                    .map(|option| bounded_prompt_text(option, 200))
+                    .collect::<Vec<_>>(),
+                "next": bounded_prompt_text(&entry.next, 300),
+                "selectedIndex": entry.selected_index,
+                "selectedText": bounded_prompt_text(&entry.selected_text, 200),
+                "anchorMessageId": entry.anchor_message_id,
+                "at": entry.at,
+            })
+        })
+        .collect()
+}
+
+/// De-duplication marker for a chosen pending decision. The content key is
+/// stored redacted so a decision's background cannot persist a credential-like
+/// value through the follow-up ledger; matching also accepts the raw key so
+/// older followed entries keep working.
+fn followed_key_for(key: &str) -> String {
+    actions::redact_text(key, 240)
 }
 
 fn is_concrete_pending(item: &Pending) -> bool {

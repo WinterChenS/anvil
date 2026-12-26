@@ -41,6 +41,26 @@ interface SuperbotSnapshot {
     decision: 'approved' | 'rejected' | 'expired';
     decidedAt: number;      // Unix ms
   }[];
+  pending: {                // 未决事项（结构化、可点击选择）；持久化、有界（上限 50）
+    id: string;             // 待决策 id（pending-…），choose_pending 的键
+    title: string;
+    background: string;     // 快照输出前已脱敏并截断
+    options: string[];      // 最多 6 项；选项序号即 choose_pending.optionIndex
+    next: string;
+    at: number;             // Unix ms，最近一次记录时刻
+    anchorMessageId: string | null; // 记录时的 assistant 消息 id；无回复时为 null
+  }[];
+  pendingHistory: {         // 已选择的待决策历史，最新在前；持久化，上限 100
+    id: string;             // 待决策 id（去重键；同一 id 只记一条）
+    title: string;
+    background: string;     // 脱敏截断
+    options: string[];      // 脱敏截断
+    next: string;
+    selectedIndex: number;  // 0 基选项序号
+    selectedText: string;   // 所选选项文本（脱敏截断）
+    anchorMessageId: string | null;
+    at: number;             // Unix ms，选择时刻
+  }[];
   capabilities: {
     version: 1;
     scope: 'superbot_main_actions';
@@ -63,7 +83,7 @@ interface SuperbotSnapshot {
 }
 ```
 
-`messages`、`tasks` 有界（上限 200 / 100，保存与加载时裁剪最旧条目）；`approvals` 只在内存中，重启不重放，快照/决定时过期即移除。`approvalHistory` 有界（上限 100，裁剪最旧条目），由 `decide`（批准/拒绝/到期）和快照/定时过期清理写入并在该次变化时落盘；`decide` 重放或已被过期清理的审批不会产生重复历史。重启后待审批清空且不可重放，历史保留用于界面重建已选决策卡和批准记录标签页。`capabilities` 来自 `actions::catalog()`，是只读能力清单，不含凭据；动作名不得包含通用 `shell`/`invoke`/脚本入口。`approvals[].expiresAt` 与 `messages[].at` 都是 Unix 毫秒，不可误用秒。动作 `prepare` 返回的 `token` 只保存在宿主内存和内部 prepared payload 中，模型输出和 UI 均不能自行构造批准标记。
+`messages`、`tasks` 有界（上限 200 / 100，保存与加载时裁剪最旧条目）；`approvals` 只在内存中，重启不重放，快照/决定时过期即移除。`approvalHistory` 有界（上限 100，裁剪最旧条目），由 `decide`（批准/拒绝/到期）和快照/定时过期清理写入并在该次变化时落盘；`decide` 重放或已被过期清理的审批不会产生重复历史。重启后待审批清空且不可重放，历史保留用于界面重建已选决策卡和批准记录标签页。`pending` 与 `pendingHistory` 都持久化并有界（上限 50 / 100，裁剪最旧条目）；`pending` 的内部内容去重键不进入快照，快照与历史中的文本在输出/保存前脱敏并截断。`pendingHistory` 由 `choose_pending` 写入，`id` 为待决策 id（同一 id 只记一条）；重启后待选与被选状态都可恢复，已选卡片按 history 重建、用户回显是宿主真实追加的 `user` 消息，不在前端伪造第二条。`capabilities` 来自 `actions::catalog()`，是只读能力清单，不含凭据；动作名不得包含通用 `shell`/`invoke`/脚本入口。`approvals[].expiresAt` 与 `messages[].at` 都是 Unix 毫秒，不可误用秒。动作 `prepare` 返回的 `token` 只保存在宿主内存和内部 prepared payload 中，模型输出和 UI 均不能自行构造批准标记。
 
 ## command 请求
 
@@ -75,6 +95,7 @@ type SuperbotCommand =
   | { type: 'stop'; taskId?: string }       // 省略 taskId 停止超级 Bot 自己的全部活动任务
   | { type: 'handoff'; taskId: string }
   | { type: 'decide'; id: string; approve: boolean } // 仅本机 UI 可发
+  | { type: 'choose_pending'; id: string; optionIndex: number } // 仅本机 UI 可发；0 基整数
   | { type: 'activity' }                    // 仅时间戳，不携带按键/文本内容
   | { type: 'visible'; visible: boolean };  // false 时立即停止浏览器任务
 ```
@@ -85,6 +106,7 @@ type SuperbotCommand =
 - `send` 在 `enabled=false` 或队列已满（上限 32）时返回错误且不启动 Pi/不写状态；空文本（裁剪空白后）返回错误。
 - `steer`/`handoff` 只接受运行中或排队的浏览器任务；对不存在、非浏览器或已结束任务返回 `Err`。`stop` 对任意活动任务生效（browser 活动态为 queued/running；action 另含 awaiting_approval），不存在的任务或已结束任务返回 `Err`；省略 `taskId` 停止全部活动任务。
 - `decide` 一次性：审批在 `now >= expiresAt` 时返回过期错误、移除该审批并把等待确认的 action 任务标为 stopped，不执行任何副作用；拒绝同样停止任务且无副作用；批准后 action 任务变为 running 并只执行宿主保存的 prepared，`execute` 再次校验 token、动作名、公开参数、前置条件和 `approved=true`，拒绝或冲突都会消耗 token 并需要重新准备。
+- `choose_pending` 只来自本机受信主窗口（没有模型路径）。`optionIndex` 必须是 0 基 JSON 整数且在 `pending[id].options` 范围内；未启用、队列已满、id 不存在/已被选择、序号非法或重放都返回 `Err` 且无任何副作用（不删事项、不写历史、不追加消息、不入队、不落盘、不发事件）。成功时原子地：移除该 pending → 追加一条有界 `pendingHistory`（脱敏）→ 追加真实 `role:'user'` 消息（所选选项文本）→ 经与 `send` 相同的 `queue_user` 路径入队一次真实用户回合 → 落盘并返回最新快照。已选事项不再参与主动跟进（从 `pending` 移除，并把其脱敏内容键记入 `followed` 去重）。
 - `activity` 只在 `enabled && proactive` 时更新活动时间戳；不保存任何内容。
 - `visible=true` 无副作用；`visible=false` 会向浏览器任务发 `stop` 并把活动浏览器任务记录为 stopped（保留消息/任务）。窗口隐藏/最小化/退出以及离开超级 Bot 页面同样释放浏览器控制。
 - 重启时未完成任务标记 `failed`（detail 含 `interrupted by restart`），未完成审批清空，不自动重放；已有消息/任务/配置恢复。

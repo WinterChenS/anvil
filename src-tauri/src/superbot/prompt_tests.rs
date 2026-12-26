@@ -271,6 +271,7 @@ fn prompt_includes_bounded_active_tasks_approvals_and_pending_options() {
             options: vec!["选 A".to_string(), "选 B".to_string()],
             next: "请告诉我倾向".to_string(),
             at: now,
+            anchor_message_id: None,
         });
     }
     let input = QueuedInput {
@@ -399,6 +400,7 @@ fn followup_frames_concrete_decision_and_skips_vague_legacy_items() {
             options: Vec::new(),
             next: String::new(),
             at: start,
+            anchor_message_id: None,
         });
     }
     assert!(
@@ -418,6 +420,7 @@ fn followup_frames_concrete_decision_and_skips_vague_legacy_items() {
             options: vec!["选 A".to_string(), "选 B".to_string()],
             next: "请告诉我倾向".to_string(),
             at: start,
+            anchor_message_id: None,
         });
     }
     let followup = superbot

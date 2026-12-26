@@ -15,6 +15,7 @@ pub(crate) const MAX_PENDING: usize = 50;
 pub(crate) const MAX_FOLLOWED: usize = 200;
 pub(crate) const MAX_RESOLVED_APPROVALS: usize = 200;
 pub(crate) const MAX_APPROVAL_HISTORY: usize = 100;
+pub(crate) const MAX_PENDING_HISTORY: usize = 100;
 pub(crate) const MAX_TEXT_CHARS: usize = 16_000;
 
 /// Persisted switches. Defaults: enabled off, proactive off, idle 60 minutes.
@@ -77,6 +78,10 @@ pub(crate) struct Pending {
     pub options: Vec<String>,
     pub next: String,
     pub at: i64,
+    /// Assistant message the pending card was attached to when recorded;
+    /// absent on older entries and when no assistant reply exists yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_message_id: Option<String>,
 }
 
 /// De-duplication record: one pending item was already followed up at `at`.
@@ -84,6 +89,29 @@ pub(crate) struct Pending {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Followed {
     pub key: String,
+    pub at: i64,
+}
+
+/// One chosen pending decision kept for the trusted UI history.
+///
+/// Only display-safe fields: the pending card is restored from these bounded,
+/// host-redacted fields and the user's echo is the real appended user message.
+/// `id` is the pending id and de-duplication key; one pending chooses once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingChoice {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub background: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub next: String,
+    pub selected_index: u32,
+    pub selected_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_message_id: Option<String>,
     pub at: i64,
 }
 
@@ -130,6 +158,8 @@ pub(crate) struct Persisted {
     #[serde(default)]
     pub approval_history: Vec<ApprovalHistory>,
     #[serde(default)]
+    pub pending_history: Vec<PendingChoice>,
+    #[serde(default)]
     pub seq: u64,
 }
 
@@ -160,6 +190,10 @@ impl Persisted {
         if self.approval_history.len() > MAX_APPROVAL_HISTORY {
             let drain = self.approval_history.len() - MAX_APPROVAL_HISTORY;
             self.approval_history.drain(0..drain);
+        }
+        if self.pending_history.len() > MAX_PENDING_HISTORY {
+            let drain = self.pending_history.len() - MAX_PENDING_HISTORY;
+            self.pending_history.drain(0..drain);
         }
         for message in &mut self.messages {
             message.text = truncate_chars(&message.text, MAX_TEXT_CHARS);
