@@ -38,9 +38,9 @@ use std::time::{Duration, Instant};
 
 use anvil_catalog::runtime::bundled::BundledPi;
 use anvil_session::native_lifecycle::{
-    BROWSER_CONTROL_APPROVAL_MAX_TTL_MS, ControlAction, DEFAULT_TERMINATION_GRACE_MS,
-    NativeControlReceipt, NativeControlRequest, NativeResultData, NativeRunState,
-    StructuredOutcome, control_browser_session_run, now_unix_ms, read_native_result_data,
+    ControlAction, DEFAULT_TERMINATION_GRACE_MS, NativeControlReceipt, NativeControlRequest,
+    NativeResultData, NativeRunState, StructuredOutcome, control_browser_session_run,
+    now_unix_ms, read_native_result_data,
 };
 use anvil_session::native_subagents::{
     ApprovalAction, ApprovalLedger, ApprovalRequest, ApprovalSource,
@@ -72,8 +72,9 @@ const MAX_PROGRESS_DETAIL_CHARS: usize = 400;
 const MAX_OUTCOME_TEXT_CHARS: usize = 2_000;
 const MAX_TASK_CHARS: usize = super::MAX_GOAL_CHARS;
 const MAX_SETTINGS_BYTES: u64 = 1 << 20;
-/// Short one-shot approval lifetime for each host-trusted browser control.
-const BROWSER_CONTROL_APPROVAL_TTL_MS: u64 = BROWSER_CONTROL_APPROVAL_MAX_TTL_MS;
+/// Short one-shot 60s approval lifetime for each host-trusted browser control
+/// (within the helper's `BROWSER_CONTROL_APPROVAL_MAX_TTL_MS` bound).
+const BROWSER_CONTROL_APPROVAL_TTL_MS: u64 = 60_000;
 
 /// Explicit bounds for one native browser-task flow. Production uses the
 /// shared `BROWSER_OPERATOR_TIMEOUT_MS` (10 min); tests inject shorter polls

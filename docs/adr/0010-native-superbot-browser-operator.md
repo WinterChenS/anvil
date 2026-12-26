@@ -142,7 +142,7 @@ Super Bot 现在的浏览器任务由宿主自研的 planner/control 循环驱�
   `crates/anvil-session/src/native_lifecycle.rs::control_browser_session_run`。它只接受
   `superbot:browser` owner session（常量 `BROWSER_OPERATOR_OWNER_SESSION`），要求
   `confirm=true`、可信 UI `ApprovalRequest`（`ApprovalSource::UserUi`、一次性
-  ledger、短 TTL ≤60s、session/target 精确匹配）与已验证的 async browser 绑定及
+  ledger、短 TTL ≤120s（生产每次签发 60s）、session/target 精确匹配）与已验证的 async browser 绑定及
   `asyncDir`；复用既有 `evaluate_control`/`execute_steer_control`/
   `execute_upstream_stop_or_interrupt`/`execute_stop_or_interrupt`，不再写第二套协议。
   `Steer` 写 `asyncDir/control/steer-requests/` 并等待 `status.json /steering/recent`

@@ -64,9 +64,10 @@ pub const DEFAULT_TERMINATION_GRACE_MS: u64 = 1_500;
 /// Shared by the native browser dispatch/observer and the browser-only
 /// trusted host control helper.
 pub const BROWSER_OPERATOR_OWNER_SESSION: &str = "superbot:browser";
-/// Short maximum approval lifetime for one browser host control action
-/// (the production flow issues a fresh one-shot approval per steer/stop).
-pub const BROWSER_CONTROL_APPROVAL_MAX_TTL_MS: u64 = 60_000;
+/// Short maximum approval lifetime accepted by the browser host control
+/// helper (the production flow issues a fresh one-shot 60s approval per
+/// steer/stop; the helper rejects longer-lived approvals).
+pub const BROWSER_CONTROL_APPROVAL_MAX_TTL_MS: u64 = 120_000;
 /// Bound for one artifact JSON read.
 const MAX_ARTIFACT_BYTES: u64 = 1024 * 1024;
 /// Tail of `events.jsonl` inspected as hints only.
