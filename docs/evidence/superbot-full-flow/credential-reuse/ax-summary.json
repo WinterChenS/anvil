@@ -1,0 +1,29 @@
+{
+ "schema": 1,
+ "note": "Allowlisted UI label occurrence counts across raw local AX snapshots; no raw AX text, prompts, completions or values included.",
+ "counts": {
+  "启用超级 Bot": 0,
+  "停用超级 Bot": 16,
+  "发送": 16,
+  "添加": 14,
+  "已保存": 11,
+  "安全凭证存储": 27,
+  "输入": 9,
+  "取消": 9,
+  "保存到安全凭证存储": 18,
+  "显示密码": 9,
+  "隐藏密码": 0,
+  "邮箱或账号": 129,
+  "密码": 159,
+  "验证码": 30,
+  "登录": 36,
+  "Credential Reuse OK": 0,
+  "两步验证": 16,
+  "登录失败": 26,
+  "本地合成登录页（验收用）": 44,
+  "本地合成登录页（其他来源）": 2,
+  "等待接管": 25,
+  "已完成": 8,
+  "运行中": 1
+ }
+}
