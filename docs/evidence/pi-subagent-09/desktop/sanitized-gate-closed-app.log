@@ -1,0 +1,24 @@
+2026/12/26 00:35:23 theme-options: mode=system resolved=light
+2026/12/26 00:35:23 i18n-options: language=zh-CN
+2026/12/26 00:35:23 starting: dist=<worktree>/frontend/dist data=<temp-base>/closed/data webview=<temp-base>/closed/webview
+2026/12/26 00:35:23 window-options: requested=1180x820 min=360x560
+2026/12/26 00:35:23 window-options: initialURL=/chat
+2026/12/26 00:35:23 catalog: database <temp-base>/closed/data/catalog.sqlite
+2026/12/26 00:35:23 session: ledger <temp-base>/closed/data/sessions.sqlite
+2026/12/26 00:35:23 starting: anvil 0.1.0 on macos aarch64
+2026/12/26 00:35:23 error: meetings: no voice-activity runtime (libonnxruntime.dylib) in <temp-base>/AnvilDeskAccept.app/Contents/Resources or <temp-base>/AnvilDeskAccept.app/Contents/MacOS; the live transcript will report itself unavailable
+2026/12/26 00:35:23 meetings: no bundled model found (checked <temp-base>/AnvilDeskAccept.app/Contents/Resources/models/ggml-large-v3-turbo-q5_0.bin and <temp-base>/AnvilDeskAccept.app/Contents/MacOS/models/ggml-large-v3-turbo-q5_0.bin)
+2026/12/26 00:35:23 window created; running
+2026/12/26 00:35:23 pi: bundled 1.11.0 (node 24.16.0) at <bundle-final>
+2026/12/26 00:35:23 pi: agent_dir=<temp-base>/closed/data skill_root=<temp-base>/closed/data/skill
+2026/12/26 00:35:23 pi: registered skill root <temp-base>/closed/data/skill
+2026/12/26 00:35:23 pi-subagents: startup assertions passed: native pi-subagents policy 2026-12-26.6 prepared and hardened (pi 1.11.0, pi-subagents 0.91.0, executionEnabled=false, agents=["reviewer", "scout", "worker"], tools=["bash", "edit", "find", "grep", "ls", "read", "write"], policy extension sha256 14dd252e38b2ff900d00c9d4ad8559fcb0e038e6a463b23c05be3f47e371adbd, 13 arg(s))
+2026/12/26 00:35:23 shell: installed the runtime shell extension (2 file(s) in <temp-base>/closed/data/extensions/anvil-shell)
+2026/12/26 00:35:23 pi-subagents: runtime mode=native (execution stays fail-closed: native Pi subagents chat execution remains disabled: PI-SUBAGENT-05 adapter/model normalization, PI-SUBAGENT-06 UI/controls/wiring, PI-SUBAGENT-07 advanced orchestration capabilities (explicit opt-in switches default off; host-trusted steer/targeted stop/explicit resume behind switches; workflow scripts still refused) and PI-SUBAGENT-09 macOS-arm64 automated regression are implemented, but real isolated desktop acceptance is blocked by the unavailable macOS GUI session, PI-SUBAGENT-08 superbot integration is pending a user decision, and Windows/Linux cross-platform acceptance remains unverified; keep the runtime switch at legacy and native execution disabled; legacy extension install skipped)
+2026/12/26 00:35:23 browser bridge listening on 127.0.0.1:63744
+2026/12/26 00:35:24 layout-probe: viewport=1180x820 scrollWidth=1180 clientWidth=1180 overflow=false
+2026/12/26 00:35:24 i18n-title: title=对话 · Anvil
+2026/12/26 00:35:24 theme-options: mode=system systemDark=false resolved=light
+2026/12/26 00:35:24 i18n: language=zh-CN htmlLang=zh-CN
+2026/12/26 00:35:24 theme: mode=system resolved=light bg=oklch(99% .002 240)
+2026/12/26 00:35:25 browser: page (no webview)

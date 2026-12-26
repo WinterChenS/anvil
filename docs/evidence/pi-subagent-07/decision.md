@@ -2,6 +2,10 @@
 
 2026-12-26（UTC+8）· 分支 `feature/pi-subagents`（基线 `ba85592`）· **仅 macOS arm64 本机验证；Windows 10 22H2/19045 与 Linux NOT_RUN；真实隔离桌面验收仍 BLOCKED（与 06 相同的 macOS GUI 会话不可安全启动）；未改前端依赖/技术栈，未合并/推送/tag。**
 
+> **2026-12-26 更新（macOS GUI 解锁后）：** PI-SUBAGENT-07 高级能力的**真实隔离桌面控制验收已在 macOS arm64 完成**（临时 gate-open 构建 + fixture provider；未提交）：默认 off 时 steer 禁用/诚实、续跑为 `planned`（不启动新 child），目标停止为身份校验基线；显式写入临时 `capabilities.json` 后验证 steer 确认/回执（`已排队` + not-compliance，子模型后续请求含 steer 标记）、终态 steer 诚实拒绝、targetedStop 走上游 stop inbox（`cancelled`）、interrupt 走上游 interrupt inbox（`interrupted`/paused）、explicitResume 经宿主控制 Pi 创建新 child（新 binding `resumedFrom`，旧 run 保留 `interrupted`）；中英文标签、草稿/缩放与旧面板隔离同时验证。详见 `docs/evidence/pi-subagent-desktop/acceptance.md` 与 `docs/evidence/pi-subagent-09/desktop/`。**仍未验证：**真实模型/凭据、Windows/Linux/macOS x64、真实桌面旧功能全回归；**缺陷状态：**global async rail 重复行/`seal_open_subagents` 误封口（06 §5）已在代码/测试修复（`docs/evidence/pi-subagent-desktop/async-rail-fix.md`；真实桌面复验 NOT_RUN）；**门禁仍 false、默认仍 legacy、未合并/推送/tag。**
+
+> **2026-12-26 更新（真实模型单 child 桌面验收）：** 使用临时 gate-open TEST build（`81fa202`，未提交）在 macOS arm64 隔离桌面 + 真实本地 magpie 端点 `deepseek-v4.1-flash` 完成 sync/async 单 child 桌面验证（模型/thinking 证据、宿主绑定、异步严格 1 行 rail/唯一 `host_wake` ledger；`81fa202` rail 修复与 `前景回执` 标签真桌面复验；详见 `docs/evidence/pi-subagent-desktop/real-model-acceptance.md`）。高级能力（steer/targetedStop/explicitResume/streaming/fanout）本次保持默认全关，未在真实模型下触发；其桌面控制证据仍为 fixture（`acceptance.md`）。门禁/默认未改。
+
 ## 0 · 结论摘要
 
 - **PI-SUBAGENT-07 范围内实现与自动化验证 PASS（受下列限制）：**
@@ -83,6 +87,8 @@
 - 策略扩展新增：读取操作者 capabilities 文件做 boundedFanout/fanout 上限判定；模型侧 `subagent_steer`/`subagent_stop`/`subagent_resume` 一律阻断；host control bridge 仅接受 `version:1`、安全 requestId、`method:"resume"`、安全目标 id、非空有界 message 且仅由宿主环境变量指向的私有请求文件触发。`validate_policy_extension_source` 同步校验这些标记。
 
 ## 5 · 限制、未测项、阻塞与后续
+
+> **2026-12-26 真桌面验收更新：** §5 中“真实隔离桌面验收仍 BLOCKED（macOS GUI 会话不可安全启动）”已被本日验收取代：07 控制矩阵已在 macOS 隔离桌面验证（临时 gate-open 构建 + fixture provider；详见 `docs/evidence/pi-subagent-desktop/acceptance.md`）。仍需：真实模型/凭据、Windows/Linux/macOS x64、真实桌面旧功能全回归；06 发现的 async rail 重复行/`seal_open_subagents` 误封口缺陷已在代码/测试修复（`docs/evidence/pi-subagent-desktop/async-rail-fix.md`；真实桌面复验 NOT_RUN，建议补跑）；`capabilities.json` 默认仍全关、`workflowScripts` 仍拒绝、`native_execution_enabled()==false`、默认 `legacy` 未改。
 
 - **仅 macOS arm64。** Windows 10 22H2/19045 与 Linux NOT_RUN；宿主进程归属/控制 inbox/`--session` 路径与 Job Object 清理未在 Windows 验证；native 执行仍 fail closed。跨平台与真实桌面留 PI-SUBAGENT-09。
 - **真实隔离桌面验收仍 BLOCKED**（与 PI-SUBAGENT-06 相同）：本机 macOS GUI 会话不可安全启动（`agent-desktop list-displays` 为空 / `list-windows` APP_UNRESPONSIVE），未启动真实 Tauri 窗口、未做真实桌面截图；jsdom/单元/真实进程测试不冒充桌面验收。`native_execution_enabled()` 保持 `false`，默认开关 `legacy`，`SessionState` native 分支仍不启用真实对话；`explicitResume`/steer/stop 的真实证据均经隔离宿主控制 API/真实进程验证，不等于桌面 UI 验收 PASS。

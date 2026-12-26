@@ -1,0 +1,460 @@
+{
+  "schema": "anvil-pi-subagent-desktop-real-model/1",
+  "note": "Metadata only. No prompt, task, completion, thinking or credential text is recorded.",
+  "host": {
+    "os": "macOS 15.4.1 (24E263)",
+    "arch": "arm64",
+    "agent_desktop": "1.0.2 (tool 2.5)"
+  },
+  "test_build": {
+    "base_commit": "81fa202a330fe97b07159198851014065ed57dd2",
+    "base_subject": "[PI-SUBAGENT-06] Fix async native rail sealing/duplication",
+    "temp_worktree": "<temp-detached-worktree>",
+    "dedicated_target": "<dedicated-target>",
+    "gate_open_patch": "docs/evidence/pi-subagent-desktop/real-model/temp-build.diff",
+    "patch_sha256": "4a25b3e88312665f56339d58c305ca8d8cb32f8f40deb81d0551ede8d86f5802",
+    "binary_sha256": "5d2f2510164d434516d82c8e92cc23ef27807a0a0b0d1dd892fc42f4c176d8ea",
+    "startup_assertion_executionEnabled": true,
+    "policy_json_executionEnabled": true,
+    "production_source_unchanged": "native_execution_enabled() remains false on feature/pi-subagents at 81fa202; patch exists only in the temporary detached worktree."
+  },
+  "isolated_config": {
+    "models_json": {
+      "providers": {
+        "magpie": {
+          "baseUrl": "http://127.0.0.1:3425/v1",
+          "api": "openai-completions",
+          "apiKey": "<literal local dummy key; not recorded>",
+          "models": [
+            {
+              "id": "auto/deepseek-v4.1-flash",
+              "name": "DeepSeek V4.1 Flash",
+              "reasoning": true,
+              "input": [
+                "text"
+              ],
+              "contextWindow": 1048576,
+              "maxTokens": 384000,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0
+              }
+            }
+          ]
+        }
+      }
+    },
+    "settings_json": {
+      "defaultProvider": "magpie",
+      "defaultModel": "auto/deepseek-v4.1-flash",
+      "defaultThinkingLevel": "medium"
+    },
+    "runtime_mode_json": {
+      "schema": 1,
+      "mode": "native"
+    },
+    "no_fixture_or_mock_provider": true,
+    "no_external_credentials": true
+  },
+  "endpoint_probe": {
+    "url": "http://127.0.0.1:3425/v1/models",
+    "http_status": 200,
+    "model_entry": {
+      "id": "auto/deepseek-v4.1-flash",
+      "display_name": "DeepSeek V4.1 Flash",
+      "context_window": 1000000,
+      "max_output_tokens": 384000,
+      "reasoning": true,
+      "reasoning_levels": [
+        "none",
+        "low",
+        "high",
+        "max"
+      ],
+      "tool_call": true,
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ]
+      }
+    }
+  },
+  "catalog": {
+    "note": "Isolated temp data only. Auto-discovery stored raw model_id auto/deepseek-v4.1-flash; a synthetic custom row magpie/auto/deepseek-v4.1-flash was seeded so native_model_catalog split_provider_id yields provider=magpie, id=auto/deepseek-v4.1-flash. No product logic changed.",
+    "seed_sql": "UPDATE models SET enabled=0, is_default=0 WHERE runtime_id='pi' AND model_id='auto/deepseek-v4.1-flash'; INSERT/UPDATE models (runtime_id='pi', model_id='magpie/auto/deepseek-v4.1-flash', display_name='DeepSeek V4.1 Flash', origin='custom', protocol='openai-completions', endpoint='http://127.0.0.1:3425/v1', is_default=1, enabled=1, thinking_levels='[\"off\",\"minimal\",\"low\",\"medium\",\"high\"]', context_window=1048576, max_tokens=384000)",
+    "rows": [
+      {
+        "runtime_id": "pi",
+        "model_id": "auto/deepseek-v4.1-flash",
+        "origin": "discovered",
+        "enabled": 0,
+        "is_default": 0
+      },
+      {
+        "runtime_id": "pi",
+        "model_id": "magpie/auto/deepseek-v4.1-flash",
+        "origin": "custom",
+        "enabled": 1,
+        "is_default": 1
+      }
+    ]
+  },
+  "frontend_dist": {
+    "source": "<worktree>/frontend/dist (rebuilt at 81fa202; includes [PI-SUBAGENT-06] async rail fix and foreground_receipt i18n label)",
+    "index_html_sha256": "c587d50c834b63090182c76b51fb50703adbc6ac3614965d5ce262be823f912c",
+    "client_asset_sha256": "96eaa4165e0ee935fa32faeca6d82a88ebefea57eb079d7b5fe16f00766c53b4",
+    "contains_foreground_receipt_label": true,
+    "contains_foreground_receipt_label_en": true
+  },
+  "isolated_sessions_metadata": {
+    "sync": {
+      "parent": {
+        "label": "parent session (anvil-1798249928755)",
+        "model_events": [
+          {
+            "type": "model_change",
+            "provider": "magpie",
+            "modelId": "auto/deepseek-v4.1-flash"
+          },
+          {
+            "type": "thinking_level_change",
+            "thinkingLevel": "medium"
+          }
+        ],
+        "assistant_messages": [
+          {
+            "provider": "magpie",
+            "model": "auto/deepseek-v4.1-flash",
+            "thinkingLevel": "medium",
+            "stopReason": "toolUse",
+            "content_types": [
+              "thinking",
+              "toolCall"
+            ],
+            "usage": {
+              "input": 4363,
+              "output": 276,
+              "cacheRead": 256,
+              "cacheWrite": 0,
+              "reasoning": 126,
+              "totalTokens": 4895,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0,
+                "totalFromProvider": false
+              }
+            }
+          },
+          {
+            "provider": "magpie",
+            "model": "auto/deepseek-v4.1-flash",
+            "thinkingLevel": "medium",
+            "stopReason": "stop",
+            "content_types": [
+              "text"
+            ],
+            "usage": {
+              "input": 398,
+              "output": 9,
+              "cacheRead": 4608,
+              "cacheWrite": 0,
+              "reasoning": 1,
+              "totalTokens": 5015,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0,
+                "totalFromProvider": false
+              }
+            }
+          }
+        ],
+        "other_types": [
+          "session",
+          "usage"
+        ]
+      },
+      "child_isolated": {
+        "label": "child isolated session (run-0)",
+        "model_events": [
+          {
+            "type": "model_change",
+            "provider": "magpie",
+            "modelId": "auto/deepseek-v4.1-flash"
+          },
+          {
+            "type": "thinking_level_change",
+            "thinkingLevel": "low"
+          }
+        ],
+        "assistant_messages": [
+          {
+            "provider": "magpie",
+            "model": "auto/deepseek-v4.1-flash",
+            "thinkingLevel": "low",
+            "stopReason": "stop",
+            "content_types": [
+              "thinking",
+              "text"
+            ],
+            "usage": {
+              "input": 2123,
+              "output": 228,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "reasoning": 226,
+              "totalTokens": 2351,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0,
+                "totalFromProvider": false
+              }
+            }
+          }
+        ],
+        "other_types": [
+          "session",
+          "session_info"
+        ]
+      },
+      "child_meta": {
+        "runId": "307309a4-1c97-4318-b37f-767ab3a4fa65",
+        "parentSessionId": "anvil-1798249928755",
+        "agent": "scout",
+        "model": "magpie/auto/deepseek-v4.1-flash:low",
+        "requestedModel": "magpie/auto/deepseek-v4.1-flash:low",
+        "exitCode": 0,
+        "durationMs": 5343,
+        "toolCount": 0,
+        "usage": {
+          "input": 2123,
+          "output": 228,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "cost": 0,
+          "turns": 1
+        }
+      }
+    },
+    "async": {
+      "parent": {
+        "label": "parent session (anvil-1798250142162)",
+        "model_events": [
+          {
+            "type": "model_change",
+            "provider": "magpie",
+            "modelId": "auto/deepseek-v4.1-flash"
+          },
+          {
+            "type": "thinking_level_change",
+            "thinkingLevel": "medium"
+          }
+        ],
+        "assistant_messages": [
+          {
+            "provider": "magpie",
+            "model": "auto/deepseek-v4.1-flash",
+            "thinkingLevel": "medium",
+            "stopReason": "toolUse",
+            "content_types": [
+              "thinking",
+              "toolCall"
+            ],
+            "usage": {
+              "input": 4362,
+              "output": 257,
+              "cacheRead": 256,
+              "cacheWrite": 0,
+              "reasoning": 107,
+              "totalTokens": 4875,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0,
+                "totalFromProvider": false
+              }
+            }
+          },
+          {
+            "provider": "magpie",
+            "model": "auto/deepseek-v4.1-flash",
+            "thinkingLevel": "medium",
+            "stopReason": "stop",
+            "content_types": [
+              "thinking",
+              "text"
+            ],
+            "usage": {
+              "input": 355,
+              "output": 46,
+              "cacheRead": 4608,
+              "cacheWrite": 0,
+              "reasoning": 10,
+              "totalTokens": 5009,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0,
+                "totalFromProvider": false
+              }
+            }
+          },
+          {
+            "provider": "magpie",
+            "model": "auto/deepseek-v4.1-flash",
+            "thinkingLevel": "medium",
+            "stopReason": "stop",
+            "content_types": [
+              "thinking",
+              "text"
+            ],
+            "usage": {
+              "input": 308,
+              "output": 54,
+              "cacheRead": 4864,
+              "cacheWrite": 0,
+              "reasoning": 29,
+              "totalTokens": 5226,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0,
+                "totalFromProvider": false
+              }
+            }
+          }
+        ],
+        "other_types": [
+          "session",
+          "custom_message"
+        ]
+      },
+      "child_isolated": {
+        "label": "child isolated session (run-0)",
+        "model_events": [
+          {
+            "type": "model_change",
+            "provider": "magpie",
+            "modelId": "auto/deepseek-v4.1-flash"
+          },
+          {
+            "type": "thinking_level_change",
+            "thinkingLevel": "low"
+          }
+        ],
+        "assistant_messages": [
+          {
+            "provider": "magpie",
+            "model": "auto/deepseek-v4.1-flash",
+            "thinkingLevel": "low",
+            "stopReason": "stop",
+            "content_types": [
+              "thinking",
+              "text"
+            ],
+            "usage": {
+              "input": 2123,
+              "output": 141,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "reasoning": 139,
+              "totalTokens": 2264,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0,
+                "totalFromProvider": false
+              }
+            }
+          }
+        ],
+        "other_types": [
+          "session",
+          "session_info"
+        ]
+      },
+      "child_meta": {
+        "runId": "3d4cd52f-2055-47e8-9ebc-a41d644b295b",
+        "parentSessionId": "anvil-1798250142162",
+        "agent": "scout",
+        "model": "magpie/auto/deepseek-v4.1-flash:low",
+        "requestedModel": "magpie/auto/deepseek-v4.1-flash:low",
+        "exitCode": 0,
+        "durationMs": null,
+        "toolCount": null,
+        "usage": {
+          "input": 2123,
+          "output": 141,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "cost": 0,
+          "turns": 1
+        }
+      }
+    }
+  },
+  "process_socket_monitor": {
+    "note": "Metadata-only poll of descendants of the isolated app PID; lsof samples only rows connecting to TCP 127.0.0.1:3425. 75 samples across 2026-12-26T01:55:23Z..01:57:40Z; monitor matches the async run window. Sync run was not monitored live; sync proof is the isolated child session metadata above.",
+    "samples": 118,
+    "window_start": "2026-12-26T01:55:23Z",
+    "window_end": "2026-12-26T01:59:10Z",
+    "bundle_processes": [
+      {
+        "pid": "25514",
+        "command": "<worktree>/.tmp/pi-subagent-02/bundle-final/node/bin/node --import <redacted> <redacted> <redacted>",
+        "samples": 5,
+        "first_seen": "2026-12-26T01:55:48Z",
+        "last_seen": "2026-12-26T01:55:54Z"
+      }
+    ],
+    "sockets_to_127_0_0_1_3425": [
+      {
+        "pid": "25461",
+        "samples": 7,
+        "first_seen": "2026-12-26T01:55:42Z",
+        "last_seen": "2026-12-26T01:55:50Z",
+        "connections": [
+          "127.0.0.1:54365->127.0.0.1:3425->(ESTABLISHED)",
+          "127.0.0.1:54368->127.0.0.1:3425->(ESTABLISHED)"
+        ]
+      },
+      {
+        "pid": "25514",
+        "samples": 4,
+        "first_seen": "2026-12-26T01:55:49Z",
+        "last_seen": "2026-12-26T01:55:54Z",
+        "connections": [
+          "127.0.0.1:54369->127.0.0.1:3425->(ESTABLISHED)"
+        ]
+      },
+      {
+        "pid": "25625",
+        "samples": 1,
+        "first_seen": "2026-12-26T01:55:55Z",
+        "last_seen": "2026-12-26T01:55:55Z",
+        "connections": [
+          "127.0.0.1:54372->127.0.0.1:3425->(ESTABLISHED)"
+        ]
+      }
+    ]
+  }
+}

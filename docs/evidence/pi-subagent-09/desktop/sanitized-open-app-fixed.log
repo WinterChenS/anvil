@@ -1,0 +1,74 @@
+2026/12/26 00:42:39 theme-options: mode=system resolved=light
+2026/12/26 00:42:39 i18n-options: language=zh-CN
+2026/12/26 00:42:39 starting: dist=<worktree>/frontend/dist data=<temp-base>/open/data webview=<temp-base>/open/webview
+2026/12/26 00:42:39 window-options: requested=1180x820 min=360x560
+2026/12/26 00:42:39 window-options: initialURL=/chat
+2026/12/26 00:42:39 catalog: database <temp-base>/open/data/catalog.sqlite
+2026/12/26 00:42:39 session: ledger <temp-base>/open/data/sessions.sqlite
+2026/12/26 00:42:39 starting: anvil 0.1.0 on macos aarch64
+2026/12/26 00:42:39 error: meetings: no voice-activity runtime (libonnxruntime.dylib) in <temp-base>/AnvilDeskAccept.app/Contents/Resources or <temp-base>/AnvilDeskAccept.app/Contents/MacOS; the live transcript will report itself unavailable
+2026/12/26 00:42:39 meetings: no bundled model found (checked <temp-base>/AnvilDeskAccept.app/Contents/Resources/models/ggml-large-v3-turbo-q5_0.bin and <temp-base>/AnvilDeskAccept.app/Contents/MacOS/models/ggml-large-v3-turbo-q5_0.bin)
+2026/12/26 00:42:40 window created; running
+2026/12/26 00:42:40 pi: bundled 1.11.0 (node 24.16.0) at <bundle-final>
+2026/12/26 00:42:40 pi: agent_dir=<temp-base>/open/data skill_root=<temp-base>/open/data/skill
+2026/12/26 00:42:40 pi: registered skill root <temp-base>/open/data/skill
+2026/12/26 00:42:40 pi-subagents: startup assertions passed: native pi-subagents policy 2026-12-26.6 prepared and hardened (pi 1.11.0, pi-subagents 0.91.0, executionEnabled=true, agents=["reviewer", "scout", "worker"], tools=["bash", "edit", "find", "grep", "ls", "read", "write"], policy extension sha256 14dd252e38b2ff900d00c9d4ad8559fcb0e038e6a463b23c05be3f47e371adbd, 13 arg(s))
+2026/12/26 00:42:40 shell: installed the runtime shell extension (2 file(s) in <temp-base>/open/data/extensions/anvil-shell)
+2026/12/26 00:42:40 pi-subagents: runtime mode=native (execution stays fail-closed: native Pi subagents chat execution remains disabled: PI-SUBAGENT-05 adapter/model normalization, PI-SUBAGENT-06 UI/controls/wiring, PI-SUBAGENT-07 advanced orchestration capabilities (explicit opt-in switches default off; host-trusted steer/targeted stop/explicit resume behind switches; workflow scripts still refused) and PI-SUBAGENT-09 macOS-arm64 automated regression are implemented, but real isolated desktop acceptance is blocked by the unavailable macOS GUI session, PI-SUBAGENT-08 superbot integration is pending a user decision, and Windows/Linux cross-platform acceptance remains unverified; keep the runtime switch at legacy and native execution disabled; legacy extension install skipped)
+2026/12/26 00:42:40 browser bridge listening on 127.0.0.1:64465
+2026/12/26 00:42:40 layout-probe: viewport=1180x820 scrollWidth=1180 clientWidth=1180 overflow=false
+2026/12/26 00:42:40 i18n-title: title=对话 · Anvil
+2026/12/26 00:42:40 theme-options: mode=system systemDark=false resolved=light
+2026/12/26 00:42:40 i18n: language=zh-CN htmlLang=zh-CN
+2026/12/26 00:42:40 theme: mode=system resolved=light bg=oklch(99% .002 240)
+2026/12/26 00:42:41 browser: page (no webview)
+2026/12/26 00:43:32 layout-probe: viewport=1180x820 scrollWidth=1180 clientWidth=1180 overflow=false
+2026/12/26 00:43:32 i18n-title: title=Bot · Anvil
+2026/12/26 00:43:34 layout-probe: viewport=1180x820 scrollWidth=1180 clientWidth=1180 overflow=false
+2026/12/26 00:43:34 i18n-title: title=对话 · Anvil
+2026/12/26 00:43:57 session: pi-1798245835836-0 turn completed in 1184 ms (17 events)
+2026/12/26 00:45:37 session: pi-1798245835836-0 turn completed in 419 ms (4 events)
+2026/12/26 00:46:13 session: pi-1798245835836-0 turn completed in 813 ms (17 events)
+2026/12/26 00:47:25 session: pi-1798246044671-1 turn completed in 511 ms (14 events)
+2026/12/26 00:50:13 session: pi-1798246213302-2 turn completed in 487 ms (14 events)
+2026/12/26 00:51:16 session: pi-1798246275882-3 turn completed in 485 ms (14 events)
+2026/12/26 00:52:24 session: pi-1798246343587-4 turn completed in 485 ms (14 events)
+2026/12/26 00:53:33 session: pi-1798246413111-5 turn completed in 804 ms (15 events)
+2026/12/26 00:54:53 session: pi-1798246492325-6 turn completed in 826 ms (15 events)
+2026/12/26 00:55:43 session: pi-1798246543073-7 turn completed in 487 ms (15 events)
+2026/12/26 00:56:10 session: pi-1798246569671-8 turn completed in 484 ms (15 events)
+2026/12/26 00:57:59 layout-probe: viewport=1180x820 scrollWidth=1180 clientWidth=1180 overflow=false
+2026/12/26 00:57:59 i18n-title: title=设置 · Anvil
+2026/12/26 00:59:01 i18n-options: language=en-US
+2026/12/26 00:59:01 i18n-title: title=Settings · Anvil
+2026/12/26 00:59:01 i18n: language=en-US htmlLang=en-US
+2026/12/26 00:59:14 layout-probe: viewport=1180x820 scrollWidth=1180 clientWidth=1180 overflow=false
+2026/12/26 00:59:14 i18n-title: title=Chat · Anvil
+2026/12/26 01:00:52 layout-probe: viewport=900x640 scrollWidth=900 clientWidth=900 overflow=false
+2026/12/26 01:00:53 browser: settled no webview
+2026/12/26 01:00:53 layout-probe: viewport=1180x820 scrollWidth=1180 clientWidth=1180 overflow=false
+2026/12/26 01:00:54 browser: settled no webview
+2026/12/26 01:01:13 session: pi-1798246872659-9 turn completed in 493 ms (15 events)
+2026/12/26 01:04:13 theme-options: mode=system resolved=light
+2026/12/26 01:04:13 i18n-options: language=en-US
+2026/12/26 01:04:13 starting: dist=<worktree>/frontend/dist data=<temp-base>/open/data webview=<temp-base>/open/webview
+2026/12/26 01:04:13 window-options: requested=1180x820 min=360x560
+2026/12/26 01:04:13 window-options: initialURL=/chat
+2026/12/26 01:04:13 catalog: database <temp-base>/open/data/catalog.sqlite
+2026/12/26 01:04:13 session: ledger <temp-base>/open/data/sessions.sqlite
+2026/12/26 01:04:13 starting: anvil 0.1.0 on macos aarch64
+2026/12/26 01:04:13 error: meetings: no voice-activity runtime (libonnxruntime.dylib) in <temp-base>/AnvilDeskAccept.app/Contents/Resources or <temp-base>/AnvilDeskAccept.app/Contents/MacOS; the live transcript will report itself unavailable
+2026/12/26 01:04:13 meetings: no bundled model found (checked <temp-base>/AnvilDeskAccept.app/Contents/Resources/models/ggml-large-v3-turbo-q5_0.bin and <temp-base>/AnvilDeskAccept.app/Contents/MacOS/models/ggml-large-v3-turbo-q5_0.bin)
+2026/12/26 01:04:13 window created; running
+2026/12/26 01:04:13 pi: bundled 1.11.0 (node 24.16.0) at <bundle-final>
+2026/12/26 01:04:13 pi: agent_dir=<temp-base>/open/data skill_root=<temp-base>/open/data/skill
+2026/12/26 01:04:13 pi-subagents: startup assertions passed: native pi-subagents policy 2026-12-26.6 prepared and hardened (pi 1.11.0, pi-subagents 0.91.0, executionEnabled=true, agents=["reviewer", "scout", "worker"], tools=["bash", "edit", "find", "grep", "ls", "read", "write"], policy extension sha256 14dd252e38b2ff900d00c9d4ad8559fcb0e038e6a463b23c05be3f47e371adbd, 13 arg(s))
+2026/12/26 01:04:13 pi-subagents: runtime mode=native (execution stays fail-closed: native Pi subagents chat execution remains disabled: PI-SUBAGENT-05 adapter/model normalization, PI-SUBAGENT-06 UI/controls/wiring, PI-SUBAGENT-07 advanced orchestration capabilities (explicit opt-in switches default off; host-trusted steer/targeted stop/explicit resume behind switches; workflow scripts still refused) and PI-SUBAGENT-09 macOS-arm64 automated regression are implemented, but real isolated desktop acceptance is blocked by the unavailable macOS GUI session, PI-SUBAGENT-08 superbot integration is pending a user decision, and Windows/Linux cross-platform acceptance remains unverified; keep the runtime switch at legacy and native execution disabled; legacy extension install skipped)
+2026/12/26 01:04:13 browser bridge listening on 127.0.0.1:50577
+2026/12/26 01:04:13 layout-probe: viewport=1180x820 scrollWidth=1180 clientWidth=1180 overflow=false
+2026/12/26 01:04:13 i18n-title: title=Chat · Anvil
+2026/12/26 01:04:13 theme-options: mode=system systemDark=false resolved=light
+2026/12/26 01:04:13 i18n: language=en-US htmlLang=en-US
+2026/12/26 01:04:13 theme: mode=system resolved=light bg=oklch(99% .002 240)
+2026/12/26 01:04:14 browser: page (no webview)
+2026/12/26 01:04:37 session: pi-1798247076824-0 turn completed in 493 ms (15 events)

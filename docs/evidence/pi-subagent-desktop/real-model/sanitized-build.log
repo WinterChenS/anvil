@@ -1,0 +1,86 @@
+   Compiling anvil-paths v0.1.0 (<temp-worktree>/crates/anvil-paths)
+   Compiling anvil v0.1.0 (<temp-worktree>/src-tauri)
+warning: function `prefix_volume` is never used
+   --> crates/anvil-paths/src/lib.rs:461:4
+    |
+461 | fn prefix_volume(prefix: &Prefix<'_>, path: &Path) -> String {
+    |    ^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `anvil-paths` (lib) generated 1 warning
+   Compiling anvil-catalog v0.1.0 (<temp-worktree>/crates/anvil-catalog)
+   Compiling anvil-session v0.1.0 (<temp-worktree>/crates/anvil-session)
+warning: unused attribute
+   --> src-tauri/src/meetings/model.rs:260:1
+    |
+260 | #[must_use]
+    | ^^^^^^^^^^^ help: remove this attribute
+    |
+note: attribute also specified here
+   --> src-tauri/src/meetings/model.rs:258:1
+    |
+258 | #[must_use]
+    | ^^^^^^^^^^^
+    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
+    = note: `#[warn(unused_attributes)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `last_error` is never read
+    --> src-tauri/src/browser.rs:4058:52
+     |
+4058 |         let mut last_error: Option<BrowserError> = None;
+     |                                                    ^^^^
+     |
+     = help: maybe it is overwritten before being read?
+     = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `scale_x` is never read
+    --> src-tauri/src/browser.rs:4812:43
+     |
+4812 |                         let mut scale_x = 1.0;
+     |                                           ^^^
+     |
+     = help: maybe it is overwritten before being read?
+
+warning: unused variable: `buffered`
+   --> src-tauri/src/meetings/recording.rs:504:13
+    |
+504 |         let buffered = self.mic.len().max(if self.dual { self.system.len() } else { 0 });
+    |             ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_buffered`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `CRASH_MARK` is never used
+  --> src-tauri/src/meetings/live.rs:61:7
+   |
+61 | const CRASH_MARK: &str = "live-decode.running";
+   |       ^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `ProgressRelay` is never constructed
+   --> src-tauri/src/meetings/transcription.rs:737:8
+    |
+737 | struct ProgressRelay {
+    |        ^^^^^^^^^^^^^
+
+warning: static `PROGRESS_RELAY` is never used
+   --> src-tauri/src/meetings/transcription.rs:741:8
+    |
+741 | static PROGRESS_RELAY: ProgressRelay = ProgressRelay {
+    |        ^^^^^^^^^^^^^^
+
+warning: function `progress_trampoline` is never used
+   --> src-tauri/src/meetings/transcription.rs:745:22
+    |
+745 | unsafe extern "C" fn progress_trampoline(
+    |                      ^^^^^^^^^^^^^^^^^^^
+
+warning: function `is_silence` is never used
+    --> src-tauri/src/meetings/transcription.rs:1314:4
+     |
+1314 | fn is_silence(spans: &[vad::Span], rms: f32) -> bool {
+     |    ^^^^^^^^^^
+
+warning: `anvil` (lib) generated 9 warnings (run `cargo fix --lib -p anvil` to apply 2 suggestions)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 26.15s

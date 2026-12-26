@@ -845,6 +845,31 @@ function applySubAgentEvent(agent: LiveSubAgent, payload: Record<string, unknown
 }
 
 /**
+ * The launched child an async observation continues, when its own id is
+ * unknown to the live parts. The native receipt and the later notification
+ * carry the run id (and the receipt its tool call); the started child lives
+ * under `call_id#0`.
+ */
+function subAgentAliasId(payload: Record<string, unknown>, parts: TurnPart[]): string | null {
+  const isAsyncObservation = payload.asyncReceipt === true || payload.notification === true
+  if (!isAsyncObservation) return null
+  const agentParts = parts.filter(
+    (candidate): candidate is Extract<TurnPart, { kind: 'agent' }> => candidate.kind === 'agent',
+  )
+  const runId = asText(payload.runId)
+  if (runId !== '') {
+    const matches = agentParts.filter((candidate) => candidate.agent.nativeRunId === runId)
+    if (matches.length === 1) return matches[0].agent.id
+  }
+  const toolCallId = asText(payload.toolCallId)
+  if (toolCallId !== '') {
+    const matches = agentParts.filter((candidate) => candidate.agent.toolCallId === toolCallId)
+    if (matches.length === 1) return matches[0].agent.id
+  }
+  return null
+}
+
+/**
  * Fold a run's events into chronological parts.
  *
  * Every kind of output is a part, and each part ends where the runtime starts
@@ -975,10 +1000,16 @@ export function buildTurnParts(
       // parent stops talking while it works.
       flushReasoning()
       flushAnswer()
-      let part = parts.find(
-        (candidate): candidate is Extract<TurnPart, { kind: 'agent' }> =>
-          candidate.kind === 'agent' && candidate.agent.id === id,
-      )
+      const findAgentPart = (agentId: string) =>
+        parts.find(
+          (candidate): candidate is Extract<TurnPart, { kind: 'agent' }> =>
+            candidate.kind === 'agent' && candidate.agent.id === agentId,
+        )
+      let part = findAgentPart(id)
+      if (!part) {
+        const aliasId = subAgentAliasId(event.payload, parts)
+        if (aliasId !== null) part = findAgentPart(aliasId)
+      }
       if (!part) {
         part = { kind: 'agent', key: `${event.runId}:agent:${id}`, agent: emptySubAgent(id) }
         parts.push(part)

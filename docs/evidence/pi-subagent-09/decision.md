@@ -2,6 +2,10 @@
 
 2026-12-26（UTC+8）· 分支 `feature/pi-subagents`（基线 `a7dfd3f`；代码修复提交 `5e2cbae`；此前 01–07：`b7e63d1`、`4f46156`、`647a7a4`、`d8c8439`、`8234db3`、`ba85592`、`a7dfd3f`）· **仅 macOS arm64 自动化验证；真实隔离桌面验收、真实模型/凭据、Windows 10 22H2/19045 与 Linux 真机均未通过（BLOCKED/NOT_RUN）；未合并/推送/tag；未改默认 legacy，未开启 native 执行门禁，未新增依赖/前端技术栈。**
 
+> **2026-12-26 更新（macOS GUI 解锁后）：** 真实隔离桌面验收的 macOS GUI 阻塞已解除；PI-SUBAGENT-06/07/09 的**macOS arm64 隔离桌面验收已完成**（提交构建门禁关闭 fail-closed 检查 + 临时 gate-open 构建的 sync/async UI、模型证据分层、默认/显式能力控制、中英文、草稿/缩放、旧面板隔离；fixture provider）。详见 `docs/evidence/pi-subagent-desktop/acceptance.md` 与 `docs/evidence/pi-subagent-09/desktop/`。发现并修复 `3431bf0`（过滤 pi-subagents async TUI snapshot widget JSON，真桌面复验）；发现 native async rail 重复行/`seal_open_subagents` 误封口缺陷（随后在代码/测试修复：`docs/evidence/pi-subagent-desktop/async-rail-fix.md`；真实桌面复验 NOT_RUN）。**仍未验证：**真实模型/凭据、Windows 10 22H2/19045、Linux/macOS x64、真实桌面旧功能全回归；PI-SUBAGENT-08 仍待用户决定；`native_execution_enabled()==false`、默认 `legacy`、未合并/推送/tag 均不变。
+
+> **2026-12-26 更新（真实模型桌面验收）：** 在 macOS arm64 隔离桌面以临时 gate-open TEST build（基线 `81fa202`，2 行补丁未提交）连接真实本地 magpie 端点 `http://127.0.0.1:3425/v1` 的 `magpie/auto/deepseek-v4.1-flash`（无 fixture/mock、无真实用户凭据；隔离 `.tmp` data/HOME/TMP/webview）完成 sync/async 单 child 桌面验收：requested/effective/resolved/observed 模型均 `magpie/auto/deepseek-v4.1-flash`、thinking `low`、核对一致/已回报；异步严格 1 行 rail（无匿名重复、无 `interrupted`/`the run ended before the agent reported back`）、唯一 `host_wake` delivery ledger 与 1 条 wake run、无自动续跑；`81fa202` async rail 修复与同步 `前景回执` 标签获真桌面复验。详见 `docs/evidence/pi-subagent-desktop/real-model-acceptance.md` 与 `docs/evidence/pi-subagent-desktop/real-model/`。**仍未验证/边界：**真实生产门禁 `native_execution_enabled()==false`、默认 `legacy`、`policy.json executionEnabled:false` 未改，临时补丁未提交；真实用户凭据、Windows 10 22H2/19045、Linux/macOS x64、真实桌面旧功能全回归、PI-SUBAGENT-08 仍 NOT_RUN/待用户决定；隔离 catalog 需 custom 行 `magpie/auto/deepseek-v4.1-flash`（`native_model_catalog` provider 前缀观察，见验收文档 §4）。
+
 ## 0 · 结论摘要
 
 - **PI-SUBAGENT-09 自动化范围内 PASS（macOS arm64）**：legacy 基线、native 新增单元/契约/宿主/隔离真实进程套件、前端 `tsc/vitest/vite`、全 workspace `cargo test --locked --offline` 全部实际重跑通过；旧测试无删除/放宽（见 §2 基线对比）。真实进程套件仅使用 `.tmp/pi-subagent-02/bundle-final` 的 **Anvil 内置** Node 24.16.0 / Pi 1.11.0 / pi-subagents 0.91.0 + 临时 data/HOME/TMP/workspace + loopback 确定性 provider；未读取/触碰用户 `~/.pi`、`~/.anvil`、PATH 外部 Pi、nvm/npm、`/Applications/Anvil.app`、真实凭据/桥/连接器或未拥有进程。
@@ -130,6 +134,14 @@ Windows 10 22H2（build 19045）与 Linux 真机在本机无法执行；**native
 - 未改前端、依赖、ACL、旧扩展/旧 worker/旧数据、用户环境；未合并/推送/tag。
 
 ## 8 · 未测项与残余风险
+
+> **2026-12-26 真桌面验收更新：** §5.2 的“真实隔离桌面验收 BLOCKED（agent-desktop session_id:null/list-displays:[]）”已被本日用户解锁 GUI 后的真实桌面验收取代；macOS arm64 隔离桌面（fixture provider；临时 gate-open 构建未提交）完成了 06/07 UI/控制/模型证据与门禁关闭 fail-closed 检查，证据见 `docs/evidence/pi-subagent-desktop/acceptance.md`、`docs/evidence/pi-subagent-09/desktop/`。新增修复提交 `3431bf0`（`[PI-SUBAGENT-06] Filter pi-subagents async snapshot widget notices`，不翻门）。
+>
+> **当前仍 BLOCKED/NOT_RUN：** (1) 真实用户模型/凭据与真实服务商模型/thinking 证据；(2) 真实桌面旧功能全回归（旧聊天队列/流式/停止/通知、真实 `background_worker` 活动行、连接器/渠道/会议/定时/浏览器、迁移/回滚）；(3) Windows 10 22H2/19045、Linux、macOS x64 真机；(4) PI-SUBAGENT-08 待用户决定。
+>
+> **产品缺陷（随后已在代码/测试修复）：** native async 运行在父 turn 结束时被 `seal_open_subagents` 封成 `interrupted`/`the run ended before the agent reported back`，面板出现重复 2 行（匿名 `子 Bot`）且与宿主绑定状态并存；已在独立提交 `[PI-SUBAGENT-06] Fix async native rail sealing/duplication` 修复（`docs/evidence/pi-subagent-desktop/async-rail-fix.md`；后端 `anvil-session --lib` 345 passed、前端 130 files/1197 passed、tsc/vite build 通过；真实桌面复验 NOT_RUN）。`modeSource=foreground_receipt` UI 映射同提交补齐；explicit resume 新 binding 无独立 evidence 文件观察仍为未修复残余项。
+>
+> **门禁/默认未改：** `native_execution_enabled()==false`、`policy.json executionEnabled:false`、默认运行时开关 `legacy`；本 Task 未合并/推送/tag/发布。
 
 - **BLOCKED**：真实隔离桌面验收（06/07/09，macOS GUI 会话 `session_id:null`/`list-displays:[]`）；真实用户模型/凭据与真实 provider 的模型/thinking 证据；真实桌面中英文 UI 与交互截图；真实桥/连接器/渠道/会议/定时/浏览器桌面回归。
 - **NOT_RUN**：Windows 10 22H2/19045 真机（路径含空格/Node 资源/Job Object/升级回退/真实桌面与模型）；Linux 真机；macOS x64；PI-SUBAGENT-08 超级 Bot/浏览器边界接入（待用户决定）；非 macOS 平台上的 `#[cfg(not(unix))]` 分支编译/运行。

@@ -1,0 +1,22 @@
+diff --git a/crates/anvil-session/src/native_subagents.rs b/crates/anvil-session/src/native_subagents.rs
+index cb4f1cf..1e6c12d 100644
+--- a/crates/anvil-session/src/native_subagents.rs
++++ b/crates/anvil-session/src/native_subagents.rs
+@@ -354,7 +354,7 @@ pub fn write_mode(data_dir: &Path, mode: SubagentRuntimeMode) -> Result<(), Stri
+ /// must fail closed in real conversations.
+ #[must_use]
+ pub const fn native_execution_enabled() -> bool {
+-    false
++    true
+ }
+ 
+ /// Reason real conversations fail closed when native mode is selected.
+@@ -2470,7 +2470,7 @@ pub fn preflight_native_policy(
+     {
+         return Err("native launch args do not load the host policy extension".to_string());
+     }
+-    if state.policy.get("executionEnabled") != Some(&Value::Bool(false)) {
++    if state.policy.get("executionEnabled") != Some(&Value::Bool(native_execution_enabled())) {
+         return Err("native policy must keep executionEnabled=false until real isolated desktop acceptance and PI-SUBAGENT-09 pass (PI-SUBAGENT-06 UI/controls/wiring are recorded)".to_string());
+     }
+     if state.policy.get("lifecycleEnabled") != Some(&Value::Bool(true))

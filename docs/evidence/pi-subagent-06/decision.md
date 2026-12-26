@@ -2,6 +2,10 @@
 
 2026-12-26（UTC+8）· 分支 `feature/pi-subagents`（基线 `8234db3`）· **仅 macOS arm64 本机验证；Windows 10 22H2/19045 与 Linux NOT_RUN；真实隔离桌面验收 BLOCKED（macOS GUI 会话不可安全启动）；未改前端依赖/技术栈，未合并/推送/tag。**
 
+> **2026-12-26 更新（macOS GUI 解锁后）：** PI-SUBAGENT-06 的**真实隔离桌面验收已在 macOS arm64 完成**（bundled Pi 1.11.0 + pi-subagents 0.91.0 + loopback 确定性 fixture provider；**临时 gate-open 测试构建，未提交**），覆盖同步/异步单 child UI、模式徽标、请求/实际/上游 resolved/宿主观测模型与 thinking 分层、未确认/冲突、折叠正文、默认禁用 steer、停止/中断确认与回执、默认 off 的续跑计划、显式开启后的 steer/targetedStop/interrupt/explicitResume、中英文标签、草稿/缩放与旧面板隔离；门禁关闭提交构建也做了真实桌面 fail-closed 检查。详见 `docs/evidence/pi-subagent-desktop/acceptance.md` 与 `docs/evidence/pi-subagent-09/desktop/`。**仍未验证：**真实模型/凭据、Windows 10 22H2/19045、Linux/macOS x64、真实桌面旧功能全回归。**发现真实原生异步 UI 缺陷（随后已在代码/测试修复）：**父 turn 结束时 `seal_open_subagents` 把 async rail 行封为 `interrupted`/`the run ended before the agent reported back`，造成异步重复 2 行（匿名 `子 Bot`）且错误文本与宿主绑定状态并存；已在独立提交 `[PI-SUBAGENT-06] Fix async native rail sealing/duplication` 修复（见 `docs/evidence/pi-subagent-desktop/async-rail-fix.md`；真实桌面复验 NOT_RUN）。已修复并复验的缺陷：pi-subagents `PI_SUBAGENT_ASYNC_JSON:` 内部 widget JSON 不应渲染为聊天提示（提交 `3431bf0`）。生产 `native_execution_enabled()` 仍为 `false`，默认开关仍 `legacy`，未合并/推送/tag。
+
+> **2026-12-26 更新（真实模型 → deepseek-v4.1-flash 桌面验收）：** 真实模型桌面验收已在 macOS arm64 完成（临时 gate-open TEST build from `81fa202`，真实本地 magpie 端点 `http://127.0.0.1:3425/v1`，模型 `magpie/auto/deepseek-v4.1-flash`；隔离数据/HOME/TMP/webview，无 fixture provider、无外部凭据）：sync/async 单 child 均完成；请求/有效/上游解析/宿主观测模型均 `magpie/auto/deepseek-v4.1-flash`、思考 `low`、核对一致/已回报；异步严格 1 行 rail（无匿名重复、无 `interrupted`/`the run ended before the agent reported back`），唯一 `host_wake` delivery ledger 与 1 条 wake run；**`81fa202` async rail 修复与 `foreground_receipt`→`前景回执` 标签均获真实桌面复验 PASS**。详见 `docs/evidence/pi-subagent-desktop/real-model-acceptance.md` 与 `docs/evidence/pi-subagent-desktop/real-model/`。**边界未变：**真实生产门禁 `native_execution_enabled()==false`、默认 `legacy`、临时补丁未提交；真实用户凭据、Windows/Linux/macOS x64、真实桌面旧功能全回归仍 NOT_RUN；隔离 catalog 写入 custom 行 `magpie/auto/deepseek-v4.1-flash` 的测试种子事实见验收文档 §4。
+
 ## 0 · 结论摘要
 
 - **PI-SUBAGENT-06 范围内实现与自动化验证 PASS（受下列边界限制）：** `frontend/src/pages/chat/SubAgents.tsx`、`ChatPage.tsx`、`client.ts`、`useChatSession.ts`、新的 `useNativeSubagents.ts` 和 zh/en `i18n` 现在按 PI-SUBAGENT-05 的稳定后端值展示：真实显式 `sync`/`async`/`unspecified` 模式（不从工具名/卡片推断）、角色、请求模型 vs 上游 effective / resolved / 宿主 child-assistant 观测（明确未确认/冲突/迟到，绝不把请求值当实测值）、请求 thinking vs 有效级别、状态/错误来源。旧 `background_worker` 面板、旧 rail 记录与 legacy 1.8.0 形状保持原样；native 宿主运行单独分区，native 与 legacy/worker 不混行；外部 Pi 任务不会被伪造成应用内运行。
@@ -121,6 +125,14 @@
 - **翻转 `native_execution_enabled()` 的精确剩余步骤：** (1) 在可用的 macOS GUI 会话中启动隔离数据根 + 隔离 HOME/TMP 的 Anvil 构建（`ANVIL_DATA_DIR`/`ANVIL_BUNDLED_PI_DIR` 指向 staged bundle，禁止触碰 `/Applications/Anvil.app`、`~/.pi`、`~/.anvil`），写入显式 `native` 开关；(2) 在真实桌面完成 bundled Pi 1.11.0 + pi-subagents 0.91.0 sync/async 单 child 真实运行、请求/effective/resolved/宿主观测模型与 thinking 展示、reachable 控制（stop/interrupt、resume 计划、steer 不可用）中英文截图/证据；(3) 记录真实模型（仅用户授权凭据）与不泄露正文/thinking 的脱敏证据；(4) 通过 PI-SUBAGENT-09 全回归与跨平台门禁后再由用户决定是否翻门/改默认；在此之前保持 `native_execution_enabled()=false` 和默认 legacy。
 
 ## 6 · 限制、未测项与下一步
+
+> **2026-12-26 真桌面验收更新（取代下面 §5/§6 中仅有的“macOS GUI 阻塞”状态）：** 真实隔离桌面验收已在 macOS arm64 完成（临时 gate-open 构建 + fixture provider；细节见 `docs/evidence/pi-subagent-desktop/acceptance.md`、截图/AX/元数据 `docs/evidence/pi-subagent-09/desktop/`）。
+>
+> - **门禁关闭提交构建真桌面检查 PASS：** native 模式 `/chat` 可见 fail-closed 原因、0 Pi child、历史可读；默认 legacy 启动不生成 `data/pi-subagents`。直接执行 debug 二进制时 Tauri `resource_dir()` 为 `unknown path` 会先于 `ANVIL_BUNDLED_PI_DIR` 失败（开发态事实，用临时 `.app` 包装启动解决，未改安装）。
+> - **疑似旧阻塞记录保留为历史；当前 06 真桌面范围：** sync/async UI/模型证据、控制确认/回执、中英文、草稿/缩放、旧面板隔离均已真桌面验证（fixture provider，无真实模型/凭据）。
+> - **仍 OPEN / 后续：** native async rail 重复行与 `seal_open_subagents` 误封口缺陷已在代码/测试修复（§5 截图 `08/09/24`；`docs/evidence/pi-subagent-desktop/async-rail-fix.md`；真实桌面复验 NOT_RUN，建议补跑）；真实模型/服务商凭据；真实桌面旧聊天/worker/连接器/渠道/会议/定时/浏览器全回归；Windows/Linux/macOS x64。
+> - **已修复：** `3431bf0` 过滤 pi-subagents async TUI snapshot widget JSON；tmp gate-open 构建重建后真桌面复验 `PI_SUBAGENT_ASYNC_JSON` 0 次（`30-fixed-async-no-widget-json.png`）。
+> - **门禁/默认未改：** `native_execution_enabled()` 仍 `false`，默认 `legacy`；未合并/推送/tag。
 
 - **仅 macOS arm64 验证控件、自动接线与夹具真实进程；Windows 10 22H2/19045 与 Linux NOT_RUN。** Windows 无 Job Object/native async 清理实现，native 保持禁用；跨平台路径/资源/清理留 09。
 - **真实桌面验收 BLOCKED**（见 §5）；没有真实桌面 PASS、没有真实用户模型/凭据测试（真实进程证据仅 bundled Pi + 确定性 loopback fixture provider）。

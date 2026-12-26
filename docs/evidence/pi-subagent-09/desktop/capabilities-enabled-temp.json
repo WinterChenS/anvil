@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "streamingProgress": true,
+  "steer": true,
+  "targetedStop": true,
+  "explicitResume": true,
+  "boundedFanout": false,
+  "workflowScripts": false
+}

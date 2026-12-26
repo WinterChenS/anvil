@@ -154,7 +154,17 @@ export function mergeSubAgents(
     merged.push(fromRail(agent))
   }
   for (const agent of live ?? []) {
-    const position = index.get(agent.id)
+    let position = index.get(agent.id)
+    if (position === undefined && agent.nativeRunId) {
+      // A late async notification arrives under the native run id after the
+      // child was launched under its `call_id#0` identity. It continues that
+      // row instead of adding an anonymous duplicate.
+      const alternate = merged.findIndex((entry) => entry.nativeRunId === agent.nativeRunId)
+      if (alternate >= 0) {
+        position = alternate
+        index.set(agent.id, position)
+      }
+    }
     if (position === undefined) {
       index.set(agent.id, merged.length)
       merged.push(subAgentFromLive(agent))
@@ -239,6 +249,7 @@ const KNOWN_SOURCES = [
   'child_session_assistant',
   'subagent_notify',
   'legacy_foreground_receipt',
+  'foreground_receipt',
   'tool_receipt',
   'tool_receipt_async_dir',
   'binding',

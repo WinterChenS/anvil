@@ -2100,6 +2100,208 @@ mod tests {
         assert_eq!(error.code(), "not_found");
     }
 
+    /// PI-SUBAGENT-06 desktop defect: an async native child outlives the parent
+    /// turn that launched it. The turn-end seal must not overwrite its running
+    /// observation with `interrupted` / "the run ended before the agent
+    /// reported back", and the later notify must complete the same row once.
+    struct AsyncNativeProbe;
+
+    impl SessionAdapter for AsyncNativeProbe {
+        fn id(&self) -> &str {
+            "pi"
+        }
+
+        fn capabilities(&self) -> SessionCapabilities {
+            SessionCapabilities::full()
+        }
+
+        fn open(&self, _context: &SessionContext, spec: &SessionSpec) -> Result<OpenedSession> {
+            Ok(OpenedSession {
+                runtime_id: spec.runtime_id.clone(),
+                native_id: "native-async".into(),
+                model: spec.model.clone(),
+                cwd: spec.cwd.clone(),
+                allow_tools: spec.allow_tools,
+                tools: spec.tools.clone(),
+                ..Default::default()
+            })
+        }
+
+        fn send(
+            &self,
+            _context: &SessionContext,
+            _opened: &OpenedSession,
+            _prompt: &str,
+            _cancel: &Cancel,
+            sink: &mut dyn FnMut(AdapterEvent),
+        ) -> Result<RunOutcome> {
+            sink(AdapterEvent::new(
+                EventKind::SubAgent,
+                serde_json::json!({
+                    "agentId": "call_fixture_1#0", "name": "scout", "task": "fixture task",
+                    "model": "fixture/family/model-a", "status": "running", "phase": "started",
+                    "mode": "async", "operation": "single", "toolCallId": "call_fixture_1"
+                }),
+            ));
+            sink(AdapterEvent::new(
+                EventKind::SubAgent,
+                serde_json::json!({
+                    "agentId": "7552f957-0d68-4283-b77b-b4d6d1e395e2",
+                    "status": "running", "phase": "status",
+                    "mode": "async", "modeSource": "tool_receipt_async_dir", "operation": "single",
+                    "runId": "7552f957-0d68-4283-b77b-b4d6d1e395e2",
+                    "toolCallId": "call_fixture_1", "asyncId": "7552f957-0d68-4283-b77b-b4d6d1e395e2",
+                    "asyncReceipt": true,
+                    "asyncDir": "/tmp/isolated/async-subagent-runs/7552f957-0d68-4283-b77b-b4d6d1e395e2",
+                    "deadlineAt": 1790000090000u64, "timeoutMs": 90000
+                }),
+            ));
+            Ok(RunOutcome::completed("PARENT_DONE", None))
+        }
+    }
+
+    fn service_with(adapter: std::sync::Arc<dyn SessionAdapter>) -> SessionService {
+        let mut registry = Registry::new();
+        registry.register(adapter).expect("register");
+        SessionService::new(
+            Store::open_in_memory().expect("store"),
+            registry,
+            SessionContext {
+                state_dir: std::path::PathBuf::from(".tmp/test/session"),
+                run_timeout: Some(std::time::Duration::from_secs(5)),
+            },
+        )
+    }
+
+    #[test]
+    fn an_async_native_child_is_not_sealed_when_its_parent_turn_ends() {
+        const RUN: &str = "7552f957-0d68-4283-b77b-b4d6d1e395e2";
+        let mut service = service_with(std::sync::Arc::new(AsyncNativeProbe));
+        let session = service.open(&spec()).expect("open");
+        let outcome = service.send(&session.id, "ASYNC_ONE").expect("send");
+        assert_eq!(outcome.run.status, RunStatus::Completed);
+
+        let sealed = service.events(&session.id).expect("events");
+        assert!(
+            sealed.iter().all(|event| {
+                event.kind != EventKind::SubAgent
+                    || event.payload.get("status").and_then(serde_json::Value::as_str)
+                        != Some("interrupted")
+            }),
+            "parent turn end must not invent an interrupted observation"
+        );
+        let rail = service.rail(&session.id).expect("rail");
+        assert_eq!(rail.subagents.len(), 1, "{:?}", rail.subagents);
+        let child = &rail.subagents[0];
+        assert_eq!(child.id, "call_fixture_1#0");
+        assert_eq!(child.name, "scout");
+        assert_eq!(child.status, "running");
+        assert!(child.error.is_empty(), "no contradictory error text: {}", child.error);
+        assert_eq!(child.native_run_id.as_deref(), Some(RUN));
+        assert_eq!(child.async_receipt, Some(true));
+
+        // The host wake turn later receives the notification; a duplicate
+        // transcript of the same message must stay one row with the final
+        // status.
+        let wake_run = "wake-run-1";
+        service
+            .store_mut()
+            .start_run(&Run {
+                id: wake_run.into(),
+                session_id: session.id.clone(),
+                status: RunStatus::Running,
+                started_at: "2099-01-01T00:00:00Z".into(),
+                ended_at: None,
+                error: None,
+                prompt: "worker finished".into(),
+            })
+            .expect("wake run");
+        for _ in 0..2 {
+            service
+                .store_mut()
+                .append_event(
+                    &session.id,
+                    wake_run,
+                    EventKind::SubAgent,
+                    &serde_json::json!({
+                        "agentId": RUN, "name": "scout", "status": "completed",
+                        "phase": "status", "notification": true, "source": "subagent_notify",
+                        "runId": RUN, "mode": "async", "modeSource": "subagent_notify",
+                        "durationMs": 3106
+                    }),
+                )
+                .expect("notify");
+        }
+        let rail = service.rail(&session.id).expect("rail");
+        assert_eq!(rail.subagents.len(), 1, "{:?}", rail.subagents);
+        let child = &rail.subagents[0];
+        assert_eq!(child.id, "call_fixture_1#0", "the launched row is updated once");
+        assert_eq!(child.status, "completed");
+        assert!(child.error.is_empty());
+        assert_eq!(child.mode_source.as_deref(), Some("subagent_notify"));
+        assert_eq!(child.notification, Some(true));
+        assert_eq!(child.turn, 1);
+    }
+
+    /// A foreground child that never reported back is still sealed by the
+    /// turn-end sweep; only async runs are left to the notification/host
+    /// lifecycle.
+    struct StuckForegroundProbe;
+
+    impl SessionAdapter for StuckForegroundProbe {
+        fn id(&self) -> &str {
+            "pi"
+        }
+
+        fn capabilities(&self) -> SessionCapabilities {
+            SessionCapabilities::full()
+        }
+
+        fn open(&self, _context: &SessionContext, spec: &SessionSpec) -> Result<OpenedSession> {
+            Ok(OpenedSession {
+                runtime_id: spec.runtime_id.clone(),
+                native_id: "native-stuck".into(),
+                model: spec.model.clone(),
+                cwd: spec.cwd.clone(),
+                allow_tools: spec.allow_tools,
+                tools: spec.tools.clone(),
+                ..Default::default()
+            })
+        }
+
+        fn send(
+            &self,
+            _context: &SessionContext,
+            _opened: &OpenedSession,
+            _prompt: &str,
+            _cancel: &Cancel,
+            sink: &mut dyn FnMut(AdapterEvent),
+        ) -> Result<RunOutcome> {
+            sink(AdapterEvent::new(
+                EventKind::SubAgent,
+                serde_json::json!({
+                    "agentId": "call_legacy#0", "name": "worker", "status": "running",
+                    "phase": "started"
+                }),
+            ));
+            Ok(RunOutcome::completed("done", None))
+        }
+    }
+
+    #[test]
+    fn a_foreground_child_without_a_report_is_still_sealed_at_turn_end() {
+        let mut service = service_with(std::sync::Arc::new(StuckForegroundProbe));
+        let session = service.open(&spec()).expect("open");
+        service.send(&session.id, "SYNC").expect("send");
+        let rail = service.rail(&session.id).expect("rail");
+        assert_eq!(rail.subagents.len(), 1, "{:?}", rail.subagents);
+        assert_eq!(rail.subagents[0].status, "interrupted");
+        assert_eq!(
+            rail.subagents[0].error,
+            "the run ended before the agent reported back"
+        );
+    }
+
     /// A process that died mid-turn leaves more than a stuck run: the child
     /// agents of that turn are recorded only as observations, and the last one
     /// said "running". Reopening the conversation must not show a worker that
