@@ -507,9 +507,24 @@ impl GeneratedOperatorFiles {
 
         let agent_path = write_private_file(&root, AGENT_RELATIVE_PATH, markdown.as_bytes())?;
         let written_extension =
-            write_private_file(&root, EXTENSION_RELATIVE_PATH, source.as_bytes())?;
+            match write_private_file(&root, EXTENSION_RELATIVE_PATH, source.as_bytes()) {
+                Ok(path) => path,
+                Err(error) => {
+                    let _ = unlink_owned(&root, AGENT_RELATIVE_PATH);
+                    return Err(error);
+                }
+            };
         let written_binding =
-            write_private_file(&root, BINDING_RELATIVE_PATH, binding.as_bytes())?;
+            match write_private_file(&root, BINDING_RELATIVE_PATH, binding.as_bytes()) {
+                Ok(path) => path,
+                Err(error) => {
+                    let _ = unlink_owned(&root, AGENT_RELATIVE_PATH);
+                    let _ = unlink_owned(&root, EXTENSION_RELATIVE_PATH);
+                    let _ = unlink_owned(&root, BINDING_RELATIVE_PATH);
+                    remove_owned_extension_dir(&root);
+                    return Err(error);
+                }
+            };
         Ok(Self {
             root,
             agent_path,

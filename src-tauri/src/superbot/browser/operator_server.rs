@@ -171,6 +171,9 @@ fn read_head(stream: &mut TcpStream) -> std::io::Result<HeadOutcome> {
         status,
         body: error_body(code, message).to_string(),
     };
+    if header_end > MAX_HEADER_BYTES {
+        return Ok(rejected(431, "bad_request", "HTTP header exceeds limit"));
+    }
     let Ok(head_text) = std::str::from_utf8(&buffer[..header_end]) else {
         return Ok(rejected(400, "bad_request", "malformed HTTP header"));
     };

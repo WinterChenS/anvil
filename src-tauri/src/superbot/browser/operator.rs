@@ -984,4 +984,11 @@ impl BrowserOperatorHost {
     pub(crate) fn cleanup(&self, keep_open: bool) {
         self.inner.cleanup(keep_open);
     }
+
+    /// Remove stale generated browser-operator files under the isolated agent
+    /// dir (startup/restart cleanup in B3). Only the three owned relative
+    /// paths are touched and symlinked dir components fail closed.
+    pub(crate) fn cleanup_stale(data_dir: &Path) -> Result<(), String> {
+        super::operator_extension::cleanup_stale_files(data_dir)
+    }
 }

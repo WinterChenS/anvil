@@ -1284,6 +1284,18 @@ fn loopback_server_enforces_token_route_method_and_bounds() {
         assert_eq!(parsed["code"], json!("bad_request"), "{raw}");
     }
 
+    // An oversized HTTP header is refused before it can grow the read buffer.
+    let huge_header = format!(
+        "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "a".repeat(9000)
+    );
+    let (status_header, body_header) = raw_exchange(port, huge_header.as_bytes());
+    assert_eq!(status_header, 431, "{body_header}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body_header).unwrap()["code"],
+        json!("bad_request")
+    );
+
     assert!(server.is_running());
     server.stop();
     assert!(!server.is_running());
@@ -1821,6 +1833,24 @@ fn generated_inputs_reject_unsafe_endpoints_paths_and_tokens() {
     assert!(agent_markdown(Path::new("/tmp/colon space: x/ext.mjs")).is_err());
     assert!(agent_markdown(Path::new("/tmp/hash # comment/ext.mjs")).is_err());
     assert!(agent_markdown(&PathBuf::from("/tmp/plain/ext.mjs")).is_ok());
+
+    // A failed generation rolls back files already written: here the
+    // extension dir slot is occupied by a regular file.
+    let data_dir = scratch_dir("rollback");
+    let root = data_dir.join("pi-subagents").join("agent");
+    std::fs::create_dir_all(root.join("extensions")).expect("extensions");
+    std::fs::write(root.join("extensions").join("superbot-browser"), "blocker")
+        .expect("blocker file");
+    let error = GeneratedOperatorFiles::write(&data_dir, &ok_endpoint, LOCKED_TOKEN)
+        .err()
+        .expect("blocked extension dir");
+    assert!(error.contains("browser operator"), "{error}");
+    assert!(
+        !root.join(AGENT_REL).exists(),
+        "no partially written agent markdown remains"
+    );
+    assert!(!root.join(EXTENSION_REL).exists());
+    assert!(!root.join(BINDING_REL).exists());
 }
 
 #[test]
@@ -1835,6 +1865,15 @@ fn b3_surface_uses_the_shared_timeout_and_agent_name() {
     assert_eq!(BROWSER_OPERATOR_AGENT, "browser-operator");
     assert_eq!(EXTENSION_FETCH_TIMEOUT_MS, 20_000);
     assert!(EXTENSION_FETCH_TIMEOUT_MS < BROWSER_OPERATOR_TIMEOUT_MS);
+
+    // B3 startup/restart cleanup helper is reachable through the host handle.
+    let data_dir = scratch_dir("b3-stale");
+    BrowserOperatorHost::cleanup_stale(&data_dir).expect("stale cleanup");
+    let root = data_dir.join("pi-subagents").join("agent");
+    std::fs::create_dir_all(root.join("agents")).expect("agents");
+    std::fs::write(root.join(AGENT_REL), "stale").expect("stale");
+    BrowserOperatorHost::cleanup_stale(&data_dir).expect("stale cleanup removes owned files");
+    assert!(!root.join(AGENT_REL).exists());
 }
 
 #[cfg(unix)]
