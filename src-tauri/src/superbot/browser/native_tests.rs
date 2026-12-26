@@ -678,6 +678,7 @@ fn native_flow_dispatches_exact_host_request_and_cleans_up_on_done() {
         title: "Checkout token=SECRET_TITLE_TOKEN".to_string(),
         url: "https://example.test/secret/path?token=SECRET_QUERY#SECRET_FRAGMENT".to_string(),
         steps: 2,
+        notice: None,
     });
 
     let (_tx, rx) = mpsc::channel::<Value>();
@@ -1225,6 +1226,7 @@ fn stop_during_observation_stops_child_and_closes_tab() {
         title: String::new(),
         url: String::new(),
         steps: 1,
+        notice: None,
     });
     let (tx, rx) = mpsc::channel::<Value>();
     let sender = tx.clone();
@@ -2224,4 +2226,79 @@ fn native_browser_startup_reconciles_restart_and_cleans_stale_files_without_auto
 
     state.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_flow_saved_credential_login_success_completes_without_credential_card() {
+    let runtime = FakeRuntime::new();
+    runtime.push_launch(LaunchScript::Immediate(Ok("run-saved-ok".to_string())));
+    runtime.push_tick(TickScript::Ok(running()));
+    runtime.push_tick(TickScript::Ok(completed(None)));
+    runtime.set_result_data(Ok(Some(done_data("已使用已保存凭证登录并读取页面"))));
+    let operator = runtime.operator();
+    operator.lock().unwrap().progress = Some(OperatorProgress {
+        method: "snapshot".to_string(),
+        ok: true,
+        title: "控制台".to_string(),
+        url: "https://accounts.example.test/home".to_string(),
+        steps: 1,
+        notice: Some("已使用已保存凭证登录".to_string()),
+    });
+
+    let (_tx, rx) = mpsc::channel::<Value>();
+    let progress_values = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&progress_values);
+    let mut progress = |value: Value| captured.lock().unwrap().push(value);
+    let spec = test_spec("登录后读取控制台");
+    let config = test_config();
+    let result = run(&runtime, &rx, &mut progress, &config, &spec).expect("saved login done");
+
+    assert_eq!(result["summary"], json!("已使用已保存凭证登录并读取页面"));
+    assert!(result.get("handoff").is_none(), "{result}");
+    assert!(result.get("credentialRequest").is_none(), "no credential card on success");
+    assert_eq!(result["tabId"], json!("tab-owned-1"));
+    assert_eq!(runtime.cleanup_calls(), vec![false], "close only the owned tab");
+    assert!(runtime.stop_calls().is_empty(), "completed run needs no stop");
+    assert_eq!(runtime.tick_calls(), 2);
+    let values = progress_values.lock().unwrap().clone();
+    let serialized = serde_json::to_string(&values).unwrap();
+    assert!(
+        values.iter().any(|value| value["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("已使用已保存凭证登录"))),
+        "safe saved-login progress notice expected: {values:?}"
+    );
+    assert!(!serialized.contains("credentialRequest"), "{serialized}");
+    assert!(!serialized.contains("SYNTHETIC-PASSWORD"), "{serialized}");
+}
+
+#[test]
+fn native_flow_failed_saved_credential_reuse_hands_off_keeps_tab_and_safe_request() {
+    let reason = "已保存凭证自动填写失败，未提交登录，不会重试，需要用户接管";
+    let runtime = FakeRuntime::new();
+    runtime.push_launch(LaunchScript::Immediate(Ok("run-saved-fail".to_string())));
+    runtime.push_tick(TickScript::RunningAndForceHandoff {
+        reason: reason.to_string(),
+        credential: Some(credential_request()),
+    });
+    runtime.push_tick(TickScript::Ok(completed(None)));
+    runtime.set_result_data(Ok(Some(done_data("should not be used"))));
+
+    let (_tx, rx) = mpsc::channel::<Value>();
+    let mut progress = |_value: Value| {};
+    let spec = test_spec("登录后读取控制台");
+    let config = test_config();
+    let result = run(&runtime, &rx, &mut progress, &config, &spec).expect("saved login handoff");
+
+    assert_eq!(result["handoff"], json!(true));
+    assert_eq!(result["summary"], json!(reason));
+    assert_eq!(result["credentialRequest"], credential_request());
+    for field in result["credentialRequest"]["fields"].as_array().unwrap() {
+        assert!(field.get("value").is_none(), "{field}");
+    }
+    assert_eq!(runtime.cleanup_calls(), vec![true], "keep owned tab open");
+    assert_eq!(runtime.stop_calls(), vec!["run-saved-fail".to_string()]);
+    assert_eq!(runtime.tick_calls(), 1, "forced handoff stops before another tick");
+    let serialized = serde_json::to_string(&result).unwrap();
+    assert!(!serialized.contains("SYNTHETIC"), "{serialized}");
 }

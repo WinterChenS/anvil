@@ -1,0 +1,715 @@
+//! Host-only saved credential reuse helper tests: temp isolated catalog DBs,
+//! synthetic values only, no Tauri app, browser tab, Pi process or GUI.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::json;
+
+use super::observation::{Observation, RefEntry};
+use super::operator_credentials::{
+    self, MAX_SAVED_CREDENTIAL_CIPHERTEXT_BYTES, SavedCredential, SavedCredentialRejection,
+    choose_login_submit,
+};
+
+const SITE: &str = "https://accounts.example.test";
+const EMAIL_SECRET: &str = "SYNTHETIC-EMAIL-CRED-SENTINEL-111";
+const PASSWORD_SECRET: &str = "SYNTHETIC-PASSWORD-CRED-SENTINEL-222";
+const OTP_SECRET: &str = "SYNTHETIC-OTP-CRED-SENTINEL-333";
+
+struct ScratchDir(PathBuf);
+
+impl std::ops::Deref for ScratchDir {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+impl AsRef<Path> for ScratchDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(name: &str) -> ScratchDir {
+    let dir = std::env::temp_dir().join(format!(
+        "anvil-browser-cred-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    ScratchDir(dir)
+}
+
+fn db_path(dir: &ScratchDir) -> PathBuf {
+    dir.join("data").join("catalog.sqlite")
+}
+
+fn store_raw(db: &Path, name: &str, ciphertext: &[u8]) {
+    let mut store = anvil_catalog::Store::open(db).expect("open catalog");
+    store
+        .store_credential(name, ciphertext, "2026-01-01T00:00:00Z")
+        .expect("store credential");
+}
+
+fn store_payload(db: &Path, name: &str, payload: &str) {
+    let mut store = anvil_catalog::Store::open(db).expect("open catalog");
+    let dir = store.dir().to_path_buf();
+    let ciphertext = anvil_catalog::secrets::protect(&dir, payload).expect("protect");
+    store
+        .store_credential(name, &ciphertext, "2026-01-01T00:00:00Z")
+        .expect("store credential");
+}
+
+fn seed_fields(db: &Path, site: &str, fields: &[(&str, &str)]) {
+    let mut map = serde_json::Map::new();
+    for (key, value) in fields {
+        map.insert((*key).to_string(), json!(value));
+    }
+    let payload = json!({
+        "site": site,
+        "requestId": "cred-task-1",
+        "savedAt": 1_700_000_000_000i64,
+        "fields": map,
+    })
+    .to_string();
+    store_payload(db, &format!("superbot-login:{site}"), &payload);
+}
+
+fn entry(id: &str, tag: &str, role: &str, name: &str, text: &str, kind: &str) -> RefEntry {
+    RefEntry {
+        id: id.to_string(),
+        tag: tag.to_string(),
+        role: role.to_string(),
+        name: name.to_string(),
+        text: text.to_string(),
+        kind: kind.to_string(),
+    }
+}
+
+fn email_refs() -> Vec<RefEntry> {
+    vec![
+        entry("@1", "input", "textbox", "邮箱", "", "email"),
+        entry("@2", "input", "textbox", "密码", "输入密码", "password"),
+    ]
+}
+
+fn page_observation(url: &str, refs: Vec<RefEntry>) -> Observation {
+    let mut observation = Observation {
+        url: url.to_string(),
+        title: "登录".to_string(),
+        text_summary: "页面文本".to_string(),
+        focused: String::new(),
+        refs,
+        has_password: false,
+        has_captcha: false,
+        document_id: "doc-1".to_string(),
+        snapshot_id: "snap-1".to_string(),
+    };
+    let lower = |text: &str| text.to_lowercase();
+    observation.has_password = observation.refs.iter().any(|entry| {
+        entry.kind.eq_ignore_ascii_case("password")
+            || (entry.tag.eq_ignore_ascii_case("input")
+                && (lower(&entry.name).contains("密码")
+                    || lower(&entry.name).contains("password")
+                    || lower(&entry.text).contains("密码")
+                    || lower(&entry.text).contains("password")))
+    });
+    observation.has_captcha = observation.refs.iter().any(|entry| {
+        super::plan::contains_captcha_keyword(&entry.name)
+            || super::plan::contains_captcha_keyword(&entry.text)
+    });
+    observation
+}
+
+fn login_observation(url: &str) -> Observation {
+    page_observation(url, email_refs())
+}
+
+#[test]
+fn saved_credential_loads_only_for_the_exact_canonical_origin() {
+    let dir = scratch("exact-origin");
+    let db = db_path(&dir);
+    seed_fields(
+        &db,
+        SITE,
+        &[("email", EMAIL_SECRET), ("password", PASSWORD_SECRET)],
+    );
+
+    let observation = login_observation("https://Accounts.Example.test:443/signin?next=%2Fhome");
+    let saved = SavedCredential::for_observation(Some(&db), &observation).expect("exact match");
+    assert_eq!(saved.site(), SITE);
+    assert_eq!(saved.fields().get("email").map(String::as_str), Some(EMAIL_SECRET));
+    assert_eq!(
+        saved.fields().get("password").map(String::as_str),
+        Some(PASSWORD_SECRET)
+    );
+    let fills = saved
+        .fill_refs_for_observation(&observation)
+        .expect("deterministic fill plan");
+    assert_eq!(fills.len(), 2);
+    assert_eq!(fills[0].key, "email");
+    assert_eq!(fills[0].ref_id, "@1");
+    assert_eq!(fills[0].value, EMAIL_SECRET);
+    assert!(!fills[0].secret);
+    assert_eq!(fills[1].key, "password");
+    assert_eq!(fills[1].ref_id, "@2");
+    assert_eq!(fills[1].value, PASSWORD_SECRET);
+    assert!(fills[1].secret && fills[1].required);
+
+    // Scheme, host, port, subdomain and userinfo must never wildcard-match.
+    for url in [
+        "http://accounts.example.test/signin",
+        "https://accounts.example.test:8443/signin",
+        "https://sub.accounts.example.test/signin",
+        "https://accounts.example.test.evil.test/signin",
+        "https://accounts.example.test@evil.test/signin",
+        "https://user:pass@accounts.example.test/signin",
+        "file:///accounts.example.test/signin",
+        "https://accounts.example.test%2f.evil.test/signin",
+    ]
+    {
+        let wrong = login_observation(&url);
+        assert!(
+            SavedCredential::for_observation(Some(&db), &wrong).is_none(),
+            "url {url:?} must not match exact saved origin"
+        );
+    }
+
+    // No database / absent database file / empty row are safe fallbacks and
+    // never create a catalog file.
+    assert!(SavedCredential::for_observation(None, &observation).is_none());
+    let missing = dir.join("absent").join("catalog.sqlite");
+    assert!(SavedCredential::for_observation(Some(&missing), &observation).is_none());
+    assert!(!missing.exists(), "lookup must not create a catalog DB");
+    let empty_dir = scratch("empty-store");
+    let empty_db = db_path(&empty_dir);
+    let empty_store = anvil_catalog::Store::open(&empty_db).expect("store");
+    drop(empty_store);
+    assert!(SavedCredential::for_observation(Some(&empty_db), &observation).is_none());
+    // A directory is not a catalog database.
+    assert!(SavedCredential::for_observation(Some(&dir), &observation).is_none());
+}
+
+#[test]
+fn corrupt_ciphertext_payload_schema_bounds_and_wrong_site_fail_closed() {
+    let dir = scratch("corrupt");
+    let db = db_path(&dir);
+    let name = format!("superbot-login:{SITE}");
+    let observation = login_observation("https://accounts.example.test/signin");
+
+    let assert_none = |label: &str| {
+        assert!(
+            SavedCredential::for_observation(Some(&db), &observation).is_none(),
+            "{label} must fail closed"
+        );
+    };
+
+    store_raw(&db, &name, b"not-a-valid-ciphertext-blob");
+    assert_none("corrupt ciphertext");
+
+    store_payload(&db, &name, "{not json");
+    assert_none("corrupt JSON");
+
+    store_payload(
+        &db,
+        &name,
+        &json!({
+            "site": "https://evil.example.test",
+            "requestId": "cred-1",
+            "savedAt": 1,
+            "fields": { "email": EMAIL_SECRET, "password": PASSWORD_SECRET },
+        })
+        .to_string(),
+    );
+    assert_none("payload site mismatch");
+
+    store_payload(
+        &db,
+        &name,
+        &json!({
+            "site": SITE,
+            "requestId": "cred-1",
+            "savedAt": 1,
+            "fields": { "email": EMAIL_SECRET, "password": PASSWORD_SECRET },
+            "extra": "unknown",
+        })
+        .to_string(),
+    );
+    assert_none("unknown top-level key");
+
+    store_payload(
+        &db,
+        &name,
+        &json!({
+            "site": SITE,
+            "savedAt": 1,
+            "fields": { "email": EMAIL_SECRET, "password": PASSWORD_SECRET },
+        })
+        .to_string(),
+    );
+    assert_none("missing requestId");
+
+    store_payload(
+        &db,
+        &name,
+        &json!({
+            "site": SITE,
+            "requestId": "cred-1",
+            "savedAt": -1,
+            "fields": { "email": EMAIL_SECRET, "password": PASSWORD_SECRET },
+        })
+        .to_string(),
+    );
+    assert_none("negative savedAt");
+
+    store_payload(
+        &db,
+        &name,
+        &json!({
+            "site": SITE,
+            "requestId": "cred-1",
+            "savedAt": 1,
+            "fields": { "email": 123, "password": PASSWORD_SECRET },
+        })
+        .to_string(),
+    );
+    assert_none("non-string field value");
+
+    store_payload(
+        &db,
+        &name,
+        &json!({
+            "site": SITE,
+            "requestId": "cred-1",
+            "savedAt": 1,
+            "fields": { "bad key": EMAIL_SECRET, "password": PASSWORD_SECRET },
+        })
+        .to_string(),
+    );
+    assert_none("invalid field key");
+
+    store_payload(
+        &db,
+        &name,
+        &json!({
+            "site": SITE,
+            "requestId": "cred-1",
+            "savedAt": 1,
+            "fields": { "email": EMAIL_SECRET, "password": "" },
+        })
+        .to_string(),
+    );
+    assert_none("empty field value");
+
+    store_payload(
+        &db,
+        &name,
+        &json!({
+            "site": SITE,
+            "requestId": "cred-1",
+            "savedAt": 1,
+            "fields": {},
+        })
+        .to_string(),
+    );
+    assert_none("empty fields");
+
+    // Seven saved fields exceed the max of six.
+    let mut many = serde_json::Map::new();
+    for index in 0..7 {
+        many.insert(format!("field-{index}"), json!(format!("value-{index}")));
+    }
+    store_payload(
+        &db,
+        &name,
+        &json!({ "site": SITE, "requestId": "cred-1", "savedAt": 1, "fields": many }).to_string(),
+    );
+    assert_none("too many fields");
+
+    // One value over 4096 chars fails.
+    let oversized_value = format!("SYNTHETIC-{}", "x".repeat(4100));
+    store_payload(
+        &db,
+        &name,
+        &json!({
+            "site": SITE,
+            "requestId": "cred-1",
+            "savedAt": 1,
+            "fields": { "email": oversized_value, "password": PASSWORD_SECRET },
+        })
+        .to_string(),
+    );
+    assert_none("oversized field value");
+
+    // Total over 16384 chars across fields fails.
+    let big = "y".repeat(4000);
+    let mut total = serde_json::Map::new();
+    total.insert("email".to_string(), json!(big));
+    total.insert("password".to_string(), json!(PASSWORD_SECRET));
+    total.insert("username".to_string(), json!("z".repeat(4000)));
+    total.insert("account".to_string(), json!("z".repeat(4000)));
+    total.insert("field".to_string(), json!("z".repeat(4000)));
+    total.insert("field-2".to_string(), json!("z".repeat(4000)));
+    store_payload(
+        &db,
+        &name,
+        &json!({ "site": SITE, "requestId": "cred-1", "savedAt": 1, "fields": total }).to_string(),
+    );
+    assert_none("oversized total value length");
+
+    // Oversized ciphertext blob is rejected before decrypt.
+    store_raw(
+        &db,
+        &name,
+        &vec![0u8; MAX_SAVED_CREDENTIAL_CIPHERTEXT_BYTES + 1],
+    );
+    assert_none("oversized ciphertext");
+}
+
+#[test]
+fn fill_mapping_requires_required_fields_rejects_extra_and_blocks_captcha_otp() {
+    let dir = scratch("mapping");
+    let db = db_path(&dir);
+    let observation = login_observation(SITE);
+
+    // Missing required password -> reject.
+    seed_fields(&db, SITE, &[("email", EMAIL_SECRET)]);
+    let saved = SavedCredential::for_observation(Some(&db), &observation).expect("saved");
+    assert_eq!(
+        saved.fill_refs_for_observation(&observation).err(),
+        Some(SavedCredentialRejection::MissingRequiredField)
+    );
+
+    // Extra saved key not in current observation -> reject.
+    seed_fields(
+        &db,
+        SITE,
+        &[
+            ("email", EMAIL_SECRET),
+            ("password", PASSWORD_SECRET),
+            ("legacy", "extra"),
+        ],
+    );
+    let saved = SavedCredential::for_observation(Some(&db), &observation).expect("saved");
+    assert_eq!(
+        saved.fill_refs_for_observation(&observation).err(),
+        Some(SavedCredentialRejection::UnknownSavedField)
+    );
+
+    // Optional field may be omitted, and present optional fields are mapped.
+    seed_fields(
+        &db,
+        SITE,
+        &[("email", EMAIL_SECRET), ("password", PASSWORD_SECRET)],
+    );
+    let optional = page_observation(
+        SITE,
+        vec![
+            entry("@1", "input", "textbox", "邮箱", "", "email"),
+            entry("@2", "input", "textbox", "密码", "", "password"),
+            entry("@3", "input", "textbox", "备注（可选）", "", "text"),
+        ],
+    );
+    let saved = SavedCredential::for_observation(Some(&db), &optional).expect("saved");
+    let fills = saved.fill_refs_for_observation(&optional).expect("optional omitted");
+    assert_eq!(
+        fills.iter().map(|fill| fill.key.as_str()).collect::<Vec<_>>(),
+        vec!["email", "password"]
+    );
+    seed_fields(
+        &db,
+        SITE,
+        &[
+            ("email", EMAIL_SECRET),
+            ("password", PASSWORD_SECRET),
+            ("field", "SYNTHETIC-NOTE-SENTINEL"),
+        ],
+    );
+    let observation_with_note = page_observation(
+        SITE,
+        vec![
+            entry("@1", "input", "textbox", "邮箱", "", "email"),
+            entry("@2", "input", "textbox", "密码", "", "password"),
+            entry("@3", "input", "textbox", "备注（可选）", "", "text"),
+        ],
+    );
+    let saved =
+        SavedCredential::for_observation(Some(&db), &observation_with_note).expect("saved");
+    let fills = saved
+        .fill_refs_for_observation(&observation_with_note)
+        .expect("optional present");
+    assert_eq!(
+        fills.iter().map(|fill| fill.key.as_str()).collect::<Vec<_>>(),
+        vec!["email", "password", "field"]
+    );
+
+    // Captcha and OTP/verification pages never map, even with matching fields.
+    seed_fields(
+        &db,
+        SITE,
+        &[("password", PASSWORD_SECRET)],
+    );
+    let captcha = page_observation(
+        SITE,
+        vec![
+            entry("@1", "input", "textbox", "邮箱", "", "email"),
+            entry("@2", "input", "textbox", "密码", "", "password"),
+            entry("@3", "img", "img", "人机验证 captcha", "", "image"),
+        ],
+    );
+    assert!(captcha.has_captcha);
+    let saved = SavedCredential::for_observation(Some(&db), &captcha).expect("site matches");
+    assert_eq!(
+        saved.fill_refs_for_observation(&captcha).err(),
+        Some(SavedCredentialRejection::CaptchaPresent)
+    );
+
+    seed_fields(
+        &db,
+        SITE,
+        &[("password", PASSWORD_SECRET), ("otp", OTP_SECRET)],
+    );
+    let otp = page_observation(
+        SITE,
+        vec![
+            entry("@1", "input", "textbox", "密码", "", "password"),
+            entry("@2", "input", "textbox", "一次性动态码", "", "text"),
+        ],
+    );
+    assert!(otp.has_verification_field());
+    assert!(!otp.has_captcha);
+    let saved = SavedCredential::for_observation(Some(&db), &otp).expect("site matches");
+    assert_eq!(
+        saved.fill_refs_for_observation(&otp).err(),
+        Some(SavedCredentialRejection::VerificationPresent)
+    );
+
+    // Non-login page and field plan without refs fail closed.
+    let normal = page_observation(
+        SITE,
+        vec![entry("@1", "button", "button", "查看详情", "查看", "button")],
+    );
+    let saved = SavedCredential::for_observation(Some(&db), &normal).expect("site matches");
+    assert_eq!(
+        saved.fill_refs_for_observation(&normal).err(),
+        Some(SavedCredentialRejection::NotLoginPage)
+    );
+    let mut blind = page_observation(SITE, vec![]);
+    blind.has_password = true;
+    seed_fields(&db, SITE, &[("account", EMAIL_SECRET), ("password", PASSWORD_SECRET)]);
+    let saved = SavedCredential::for_observation(Some(&db), &blind).expect("site matches");
+    assert_eq!(
+        saved.fill_refs_for_observation(&blind).err(),
+        Some(SavedCredentialRejection::UnmappedField)
+    );
+}
+
+#[test]
+fn field_slots_match_credential_request_algorithm_and_keep_deterministic_refs() {
+    let cases = vec![
+        (
+            vec![
+                entry("@1", "input", "textbox", "邮箱", "", "email"),
+                entry("@2", "input", "textbox", "密码", "输入密码", "password"),
+            ],
+            vec![("email", "@1"), ("password", "@2")],
+        ),
+        (
+            vec![
+                entry("@1", "input", "textbox", "账号", "", "text"),
+                entry("@2", "input", "textbox", "密码", "", "password"),
+            ],
+            vec![("account", "@1"), ("password", "@2")],
+        ),
+        (
+            vec![
+                entry("@1", "input", "textbox", "手机号", "", "tel"),
+                entry("@2", "input", "textbox", "密码", "", "password"),
+                entry("@3", "input", "textbox", "短信验证码", "", "text"),
+            ],
+            vec![("phone", "@1"), ("password", "@2"), ("otp", "@3")],
+        ),
+        (
+            vec![
+                entry("@1", "input", "textbox", "用户名", "", "text"),
+                entry("@2", "input", "textbox", "密码", "", "password"),
+                entry("@3", "input", "textbox", "备注（可选）", "", "text"),
+            ],
+            vec![
+                ("username", "@1"),
+                ("password", "@2"),
+                ("field", "@3"),
+            ],
+        ),
+    ];
+    for (refs, expected) in cases {
+        let observation = page_observation(SITE, refs);
+        let request = observation
+            .credential_request("cred-1", 1_700_000_000_000)
+            .expect("request");
+        let slots = observation.credential_field_slots();
+        assert_eq!(slots.len(), expected.len());
+        let fields = request["fields"].as_array().expect("fields");
+        assert_eq!(fields.len(), slots.len());
+        for (index, ((key, ref_id), slot)) in expected.iter().zip(&slots).enumerate() {
+            assert_eq!(slot.key, *key);
+            assert_eq!(slot.ref_id.as_deref(), Some(*ref_id));
+            assert_eq!(fields[index]["key"], json!(key));
+            assert_eq!(fields[index]["type"], json!(slot.field_type));
+            assert_eq!(fields[index]["label"], json!(slot.label));
+            assert_eq!(fields[index]["placeholder"], json!(slot.placeholder));
+            assert_eq!(fields[index]["required"], json!(slot.required));
+            assert_eq!(fields[index]["secret"], json!(slot.secret));
+            // Request metadata never carries a ref or value key.
+            assert!(fields[index].get("ref").is_none());
+            assert!(fields[index].get("value").is_none());
+        }
+        // Deterministic across repeated calls.
+        assert_eq!(observation.credential_field_slots(), slots);
+    }
+}
+
+#[test]
+fn choose_login_submit_prefers_one_safe_button_else_bounded_enter_press() {
+    let observation = page_observation(
+        SITE,
+        vec![
+            entry("@1", "a", "link", "登录帮助", "登录帮助", ""),
+            entry("@2", "button", "button", "注册", "注册", "submit"),
+            entry("@3", "input", "textbox", "邮箱", "", "email"),
+            entry("@4", "input", "textbox", "密码", "", "password"),
+            entry("@5", "button", "button", "登录", "登录", "submit"),
+            entry("@6", "button", "button", "登录并支付", "登录并支付", "submit"),
+        ],
+    );
+    let step = choose_login_submit(&observation, Some("@4"), "t-owned").expect("control");
+    assert_eq!(step.method, "click");
+    assert_eq!(step.tab_id, "t-owned");
+    assert_eq!(step.params, json!({ "ref": "@5" }));
+    assert!(!step.params.to_string().contains("登录"));
+
+    // Explicit submit input with sign-in text is eligible.
+    let submit_input = page_observation(
+        SITE,
+        vec![
+            entry("@1", "input", "textbox", "Password", "", "password"),
+            entry("@2", "input", "button", "Sign in", "Sign in", "submit"),
+        ],
+    );
+    let step = choose_login_submit(&submit_input, Some("@1"), "t-owned").expect("submit input");
+    assert_eq!(step.method, "click");
+    assert_eq!(step.params, json!({ "ref": "@2" }));
+
+    // Only disqualified/destructive or link controls -> bounded Enter on the
+    // password ref, never a click on a link or secondary action.
+    let no_button = page_observation(
+        SITE,
+        vec![
+            entry("@1", "input", "textbox", "Password", "", "password"),
+            entry("@2", "button", "button", "登录并支付", "登录并支付", "submit"),
+            entry("@3", "a", "link", "Sign in", "Sign in", ""),
+        ],
+    );
+    let step = choose_login_submit(&no_button, Some("@1"), "t-owned").expect("enter fallback");
+    assert_eq!(step.method, "press");
+    assert_eq!(step.params, json!({ "key": "Enter", "ref": "@1" }));
+    assert_eq!(step.tab_id, "t-owned");
+    assert!(choose_login_submit(&no_button, None, "t-owned").is_none());
+}
+
+#[test]
+fn post_login_handoff_detects_remaining_login_captcha_otp_error_and_risk() {
+    let dashboard = page_observation(
+        "https://accounts.example.test/home",
+        vec![entry("@1", "button", "button", "退出", "退出", "button")],
+    );
+    assert_eq!(operator_credentials::post_login_handoff_reason(&dashboard), None);
+
+    // Cross-origin redirect after successful login is accepted.
+    let redirected = page_observation(
+        "https://app.example.test/dashboard",
+        vec![entry("@1", "button", "button", "设置", "设置", "button")],
+    );
+    assert_eq!(operator_credentials::post_login_handoff_reason(&redirected), None);
+
+    let still_login = login_observation(SITE);
+    assert!(
+        operator_credentials::post_login_handoff_reason(&still_login)
+            .unwrap()
+            .contains("密码")
+    );
+    let captcha = page_observation(
+        "https://accounts.example.test/home",
+        vec![entry("@1", "img", "img", "人机验证", "", "image")],
+    );
+    assert!(
+        operator_credentials::post_login_handoff_reason(&captcha)
+            .unwrap()
+            .contains("验证码")
+    );
+    let otp = page_observation(
+        "https://accounts.example.test/verify",
+        vec![entry("@1", "input", "textbox", "短信验证码", "", "text")],
+    );
+    assert!(
+        operator_credentials::post_login_handoff_reason(&otp)
+            .unwrap()
+            .contains("验证")
+    );
+    let mut error = page_observation(
+        "https://accounts.example.test/home",
+        vec![entry("@1", "button", "button", "重试", "重试", "button")],
+    );
+    error.title = "登录失败".to_string();
+    assert!(
+        operator_credentials::post_login_handoff_reason(&error)
+            .unwrap()
+            .contains("登录失败")
+    );
+    let risk = page_observation(
+        "https://accounts.example.test/home",
+        vec![entry("@1", "text", "text", "二次验证", "二次验证", "")],
+    );
+    assert!(
+        operator_credentials::post_login_handoff_reason(&risk)
+            .unwrap()
+            .contains("二次验证")
+    );
+    let bad_url = page_observation(
+        "javascript:alert(1)",
+        vec![entry("@1", "button", "button", "下一步", "下一步", "button")],
+    );
+    assert!(operator_credentials::post_login_handoff_reason(&bad_url).is_some());
+}
+
+// Keep the synthetic constants referenced so a regression that drops one
+// sentinel from the fixtures is still caught.
+#[test]
+fn sentinels_are_synthetic_and_absent_from_helper_debug_texts() {
+    let dir = scratch("sentinel");
+    let db = db_path(&dir);
+    seed_fields(
+        &db,
+        SITE,
+        &[("email", EMAIL_SECRET), ("password", PASSWORD_SECRET), ("otp", OTP_SECRET)],
+    );
+    let observation = login_observation(SITE);
+    let saved = SavedCredential::for_observation(Some(&db), &observation).expect("saved");
+    let rejection = saved.fill_refs_for_observation(&observation).err();
+    let debug = format!("{:?} {:?}", rejection, saved.site());
+    for secret in [EMAIL_SECRET, PASSWORD_SECRET, OTP_SECRET] {
+        assert!(!debug.contains(secret), "{debug}");
+    }
+    let step = choose_login_submit(&observation, Some("@2"), "t-owned").expect("press");
+    let step_debug = format!("{:?}", step);
+    assert!(!step_debug.contains(EMAIL_SECRET) && !step_debug.contains(PASSWORD_SECRET));
+}

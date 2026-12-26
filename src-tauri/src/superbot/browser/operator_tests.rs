@@ -1882,7 +1882,9 @@ fn b3_surface_uses_the_shared_timeout_and_agent_name() {
     let _prepare: fn(
         &tauri::AppHandle,
         &Path,
-    ) -> Result<BrowserOperatorHost, String> = BrowserOperatorHost::prepare;
+    ) -> Result<BrowserOperatorHost, String> = |app: &tauri::AppHandle, data_dir: &Path| {
+        BrowserOperatorHost::prepare(app, data_dir, None)
+    };
     assert_eq!(BROWSER_OPERATOR_TIMEOUT_MS, 600_000);
     assert!(BROWSER_OPERATOR_TIMEOUT_MS <= 30 * 60 * 1000);
     assert!(BROWSER_OPERATOR_TIMEOUT_MS > 180_000, "not the legacy 180s budget");
@@ -1908,4 +1910,951 @@ fn entropy_tokens_are_hex_and_unique() {
     assert_eq!(first.len(), 64);
     assert!(first.chars().all(|ch| ch.is_ascii_hexdigit()));
     assert_ne!(first, second);
+}
+
+// ------------------------------------------------- saved credential reuse
+
+const SAVED_SITE: &str = "https://accounts.example.test";
+const SAVED_EMAIL_SENTINEL: &str = "SYNTHETIC-EMAIL-LOGIN-SENTINEL-111";
+const SAVED_PASSWORD_SENTINEL: &str = "SYNTHETIC-PASSWORD-LOGIN-SENTINEL-222";
+const SAVED_OTP_SENTINEL: &str = "SYNTHETIC-OTP-LOGIN-SENTINEL-333";
+
+fn seed_saved_credential(dir: &Path, site: &str, fields: &[(&str, &str)]) -> PathBuf {
+    let db = dir.join("data").join("catalog.sqlite");
+    let mut map = serde_json::Map::new();
+    for (key, value) in fields {
+        map.insert((*key).to_string(), json!(value));
+    }
+    let payload = json!({
+        "site": site,
+        "requestId": "cred-test-task",
+        "savedAt": 1_700_000_000_000i64,
+        "fields": map,
+    })
+    .to_string();
+    let mut store = anvil_catalog::Store::open(&db).expect("catalog");
+    let store_dir = store.dir().to_path_buf();
+    let ciphertext = anvil_catalog::secrets::protect(&store_dir, &payload).expect("protect");
+    store
+        .store_credential(
+            &format!("superbot-login:{site}"),
+            &ciphertext,
+            "2026-01-01T00:00:00Z",
+        )
+        .expect("store credential");
+    db
+}
+
+fn saved_observation(
+    url: &str,
+    title: &str,
+    document_id: &str,
+    snapshot_id: &str,
+    email_ref: &str,
+    password_ref: &str,
+    button_ref: &str,
+) -> Observation {
+    let mut observation = observation_with(
+        url,
+        title,
+        vec![
+            input_ref(email_ref, "邮箱", "", "email"),
+            input_ref(password_ref, "密码", "输入密码", "password"),
+            ref_entry(button_ref, "登录", "登录", "button"),
+        ],
+    );
+    observation.document_id = document_id.to_string();
+    observation.snapshot_id = snapshot_id.to_string();
+    observation
+}
+
+fn saved_login_base() -> Observation {
+    saved_observation(
+        "https://accounts.example.test/signin?token=URLSECRET",
+        "登录",
+        "doc-1",
+        "snap-1",
+        "@1",
+        "@2",
+        "@3",
+    )
+}
+
+fn saved_dashboard() -> Observation {
+    let mut observation = observation_with(
+        "https://accounts.example.test/home",
+        "控制台",
+        vec![ref_entry("@1", "退出", "退出", "button")],
+    );
+    observation.document_id = "doc-2".to_string();
+    observation.snapshot_id = "snap-final".to_string();
+    observation
+}
+
+fn saved_core(fake: &FakeHost, db: &Path) -> OperatorCore<FakeHost> {
+    OperatorCore::with_credentials(fake.clone(), Limits::default(), Some(db.to_path_buf()))
+}
+
+fn assert_no_sentinels(label: &str, haystack: &str) {
+    for secret in [
+        SAVED_EMAIL_SENTINEL,
+        SAVED_PASSWORD_SENTINEL,
+        SAVED_OTP_SENTINEL,
+    ] {
+        assert!(!haystack.contains(secret), "{label} leaked {secret}: {haystack}");
+    }
+}
+
+#[test]
+fn saved_login_success_fills_exact_fresh_refs_submits_once_and_clears_handoff() {
+    let scratch = scratch_dir("saved-success");
+    let db = seed_saved_credential(
+        &scratch,
+        SAVED_SITE,
+        &[
+            ("email", SAVED_EMAIL_SENTINEL),
+            ("password", SAVED_PASSWORD_SENTINEL),
+        ],
+    );
+    let fake = FakeHost::new();
+    // Every re-observation changes snapshot and ref ids: the host must remap
+    // fields deterministically from the fresh observation and pin fresh refs.
+    fake.push_observation(Ok(saved_login_base()));
+    fake.push_observation(Ok(saved_observation(
+        "https://accounts.example.test/signin",
+        "登录",
+        "doc-1",
+        "snap-2",
+        "@11",
+        "@12",
+        "@13",
+    )));
+    fake.push_observation(Ok(saved_observation(
+        "https://accounts.example.test/signin",
+        "登录",
+        "doc-1",
+        "snap-3",
+        "@21",
+        "@22",
+        "@23",
+    )));
+    fake.push_observation(Ok(saved_observation(
+        "https://accounts.example.test/signin",
+        "登录",
+        "doc-1",
+        "snap-4",
+        "@31",
+        "@32",
+        "@33",
+    )));
+    fake.push_observation(Ok(saved_dashboard()));
+
+    let mut core = saved_core(&fake, &db);
+    let response = call(&mut core, "snapshot", json!({}));
+    assert_eq!(response.0, 200);
+    assert_eq!(response.1["ok"], json!(true));
+    assert!(!is_handoff(&response), "{:?}", response.1);
+    assert!(core.forced_handoff().is_none());
+    assert!(core.credential_request().is_none());
+
+    let executed = fake.executed();
+    assert_eq!(executed.len(), 3, "two fills + one controlled submit");
+    assert_eq!(executed[0].method, "fill");
+    assert_eq!(executed[0].tab_id, OWNED);
+    assert_eq!(
+        executed[0].params,
+        json!({ "ref": "@11", "value": SAVED_EMAIL_SENTINEL })
+    );
+    assert_eq!(executed[1].method, "fill");
+    assert_eq!(executed[1].tab_id, OWNED);
+    assert_eq!(
+        executed[1].params,
+        json!({ "ref": "@22", "value": SAVED_PASSWORD_SENTINEL })
+    );
+    assert_eq!(executed[2].method, "click");
+    assert_eq!(executed[2].tab_id, OWNED);
+    assert_eq!(executed[2].params, json!({ "ref": "@33" }));
+    for step in &executed {
+        let object = step.params.as_object().expect("object");
+        assert!(!object.contains_key("tabId") && !object.contains_key("tab"));
+        assert!(!object.contains_key("__guard"));
+        assert!(!object.contains_key("inputMode") && !object.contains_key("trusted"));
+        assert!(!object.contains_key("confirm") && !object.contains_key("authorize"));
+    }
+    assert_eq!(
+        fake.observed_tabs(),
+        vec![OWNED.to_string(); 5],
+        "initial + per-fill + pre-submit + single post-submit observe"
+    );
+
+    let text = text_of(&response);
+    assert!(text.contains("已使用已保存凭证登录"), "{text}");
+    assert!(text.contains("<untrusted_page_data>"), "{text}");
+    assert!(text.contains("控制台"), "{text}");
+    assert!(!text.contains("输入密码"), "old login metadata gone: {text}");
+    let progress = core.last_progress().expect("progress");
+    assert_eq!(progress.method, "snapshot");
+    assert!(progress.ok);
+    assert_eq!(
+        progress.notice.as_deref(),
+        Some("已使用已保存凭证登录")
+    );
+    assert_eq!(progress.url, "https://accounts.example.test/home");
+    assert!(!progress.url.contains("URLSECRET"));
+
+    // Child follow-up calls continue from the new safe page.
+    fake.push_observation(Ok(saved_dashboard()));
+    let follow = call(&mut core, "snapshot", json!({}));
+    assert_eq!(follow.1["ok"], json!(true), "{:?}", follow.1);
+    assert!(!is_handoff(&follow));
+    assert_eq!(fake.executed().len(), 3, "follow-up runs no saved-login actions");
+
+    let observable = format!(
+        "{} {} {:?} {:?} {:?}",
+        response.1,
+        follow.1,
+        progress,
+        core.forced_handoff(),
+        core.credential_request()
+    );
+    assert_no_sentinels("saved login success outputs", &observable);
+
+    // A second login page later in the same task never gets a second automatic
+    // attempt: one attempt per login page/task, then the existing handoff.
+    fake.push_observation(Ok(saved_login_base()));
+    let second = call(&mut core, "snapshot", json!({}));
+    assert!(is_handoff(&second), "{:?}", second.1);
+    assert!(reason_of(&second).contains("密码"));
+    assert_eq!(fake.executed().len(), 3, "no second fill or submit");
+    let credential = core.credential_request().expect("fresh request");
+    assert_eq!(credential["resolvedAt"], Value::Null);
+    assert_eq!(credential["site"], json!(SAVED_SITE));
+    assert_no_sentinels("second handoff outputs", &format!("{}", second.1));
+}
+
+#[test]
+fn saved_login_without_button_uses_one_bounded_enter_press_on_the_password_ref() {
+    let scratch = scratch_dir("saved-enter");
+    let db = seed_saved_credential(
+        &scratch,
+        SAVED_SITE,
+        &[
+            ("email", SAVED_EMAIL_SENTINEL),
+            ("password", SAVED_PASSWORD_SENTINEL),
+        ],
+    );
+    let login_without_button = |snapshot: &str, password_ref: &str| {
+        let mut observation = observation_with(
+            "https://accounts.example.test/signin",
+            "登录",
+            vec![
+                input_ref("@1", "邮箱", "", "email"),
+                input_ref(password_ref, "密码", "", "password"),
+            ],
+        );
+        observation.document_id = "doc-1".to_string();
+        observation.snapshot_id = snapshot.to_string();
+        observation
+    };
+    let fake = FakeHost::new();
+    fake.push_observation(Ok(login_without_button("snap-1", "@2")));
+    fake.push_observation(Ok(login_without_button("snap-2", "@2")));
+    fake.push_observation(Ok(login_without_button("snap-3", "@2")));
+    fake.push_observation(Ok(login_without_button("snap-4", "@2")));
+    fake.push_observation(Ok(saved_dashboard()));
+    let mut core = saved_core(&fake, &db);
+    let response = call(&mut core, "snapshot", json!({}));
+    assert_eq!(response.1["ok"], json!(true), "{:?}", response.1);
+    assert!(!is_handoff(&response));
+    let executed = fake.executed();
+    assert_eq!(executed.len(), 3);
+    assert_eq!(executed[0].method, "fill");
+    assert_eq!(executed[1].method, "fill");
+    assert_eq!(executed[2].method, "press");
+    assert_eq!(executed[2].tab_id, OWNED);
+    assert_eq!(
+        executed[2].params,
+        json!({ "key": "Enter", "ref": "@2" }),
+        "one bounded Enter press on the fresh password ref, no click"
+    );
+    assert!(executed.iter().filter(|step| step.method == "press").count() == 1);
+    assert!(executed.iter().all(|step| step.method != "click"));
+    assert_no_sentinels(
+        "enter fallback outputs",
+        &format!("{} {:?}", response.1, core.last_progress()),
+    );
+}
+
+#[test]
+fn saved_login_success_during_pre_act_grounding_does_not_run_the_stale_model_action() {
+    let scratch = scratch_dir("saved-preact");
+    let db = seed_saved_credential(
+        &scratch,
+        SAVED_SITE,
+        &[
+            ("email", SAVED_EMAIL_SENTINEL),
+            ("password", SAVED_PASSWORD_SENTINEL),
+        ],
+    );
+    let fake = FakeHost::new();
+    fake.push_observation(Ok(saved_login_base()));
+    fake.push_observation(Ok(saved_login_base()));
+    fake.push_observation(Ok(saved_login_base()));
+    fake.push_observation(Ok(saved_login_base()));
+    fake.push_observation(Ok(saved_dashboard()));
+    let mut core = saved_core(&fake, &db);
+    // The model planned a click on the old login page; host login succeeds
+    // while grounding the action, so the stale click must not execute.
+    let response = call(&mut core, "click", json!({ "ref": "@1" }));
+    assert_eq!(response.1["ok"], json!(true), "{:?}", response.1);
+    assert!(!is_handoff(&response));
+    assert!(core.forced_handoff().is_none());
+    assert!(core.credential_request().is_none());
+    let executed = fake.executed();
+    assert_eq!(
+        executed.iter().map(|step| step.method.as_str()).collect::<Vec<_>>(),
+        vec!["fill", "fill", "click"],
+        "only host login fills + one submit click, never the stale model click"
+    );
+    assert_eq!(executed[2].params, json!({ "ref": "@3" }));
+    let text = text_of(&response);
+    assert!(text.contains("已使用已保存凭证登录"), "{text}");
+    assert!(text.contains("控制台"), "{text}");
+    assert_no_sentinels(
+        "pre-act saved login outputs",
+        &format!("{} {:?}", response.1, core.last_progress()),
+    );
+}
+
+#[test]
+fn saved_login_fill_and_submit_failures_force_handoff_fresh_request_no_retry_or_secret() {
+    for (case, expected_methods) in [
+        ("fill", vec!["fill"]),
+        ("submit", vec!["fill", "fill", "click"]),
+    ] {
+        let scratch = scratch_dir(&format!("saved-fail-{case}"));
+        let db = seed_saved_credential(
+            &scratch,
+            SAVED_SITE,
+            &[
+                ("email", SAVED_EMAIL_SENTINEL),
+                ("password", SAVED_PASSWORD_SENTINEL),
+            ],
+        );
+        let fake = FakeHost::new();
+        fake.push_observation(Ok(saved_login_base()));
+        fake.push_observation(Ok(saved_login_base()));
+        if case == "submit" {
+            fake.push_observation(Ok(saved_login_base()));
+            fake.push_observation(Ok(saved_login_base()));
+            fake.push_reply(success_reply());
+            fake.push_reply(success_reply());
+            fake.push_reply(failure_reply(
+                "confirmation_required",
+                "not_delivered",
+                "safe",
+                "action requires confirmation",
+            ));
+        } else {
+            fake.push_reply(failure_reply(
+                "confirmation_required",
+                "not_delivered",
+                "safe",
+                "action requires confirmation",
+            ));
+        }
+        let mut core = saved_core(&fake, &db);
+        let response = call(&mut core, "snapshot", json!({}));
+        assert!(is_handoff(&response), "{case}: {:?}", response.1);
+        assert!(core.forced_handoff().is_some());
+        let reason = reason_of(&response);
+        assert!(reason.contains("失败") || reason.contains("确认"), "{case}: {reason}");
+        let methods: Vec<String> = fake.executed_methods();
+        assert_eq!(methods, expected_methods, "{case}");
+        // Only one controlled submit ever appears.
+        assert!(methods.iter().filter(|method| *method == "click").count() <= 1);
+        let credential = core.credential_request().expect("fresh request");
+        assert_eq!(credential["kind"], json!("credential_request"));
+        assert_eq!(credential["resolvedAt"], Value::Null);
+        assert_eq!(credential["site"], json!(SAVED_SITE));
+        assert!(credential["requestId"].is_string());
+        for field in credential["fields"].as_array().expect("fields") {
+            assert!(field.get("value").is_none(), "{field}");
+        }
+        // A follow-up call is refused as a handoff and executes nothing.
+        let executed_before = fake.executed().len();
+        let observed_before = fake.observed_tabs().len();
+        let follow = call(&mut core, "snapshot", json!({}));
+        assert!(is_handoff(&follow), "{case}: {:?}", follow.1);
+        assert_eq!(fake.executed().len(), executed_before, "{case}: no retry");
+        assert_eq!(fake.observed_tabs().len(), observed_before, "{case}");
+        let observable = format!(
+            "{} {:?} {:?} {:?} {:?}",
+            response.1,
+            follow.1,
+            core.last_progress(),
+            core.forced_handoff(),
+            core.credential_request()
+        );
+        assert_no_sentinels(&format!("saved login {case} failure"), &observable);
+    }
+}
+
+#[test]
+fn saved_login_post_submit_otp_captcha_error_or_still_login_forces_handoff_fresh_request() {
+    enum PostPage {
+        StillLoginError,
+        OtpOnly,
+        CaptchaOnly,
+        LoginErrorPage,
+    }
+    let cases = [
+        PostPage::StillLoginError,
+        PostPage::OtpOnly,
+        PostPage::CaptchaOnly,
+        PostPage::LoginErrorPage,
+    ];
+    for (index, case) in cases.into_iter().enumerate() {
+        let scratch = scratch_dir(&format!("saved-post-{index}"));
+        let db = seed_saved_credential(
+            &scratch,
+            SAVED_SITE,
+            &[
+                ("email", SAVED_EMAIL_SENTINEL),
+                ("password", SAVED_PASSWORD_SENTINEL),
+            ],
+        );
+        let fake = FakeHost::new();
+        fake.push_observation(Ok(saved_login_base()));
+        fake.push_observation(Ok(saved_login_base()));
+        fake.push_observation(Ok(saved_login_base()));
+        fake.push_observation(Ok(saved_login_base()));
+        let after = match case {
+            PostPage::StillLoginError => {
+                let mut page = saved_login_base();
+                page.title = "密码错误".to_string();
+                page.snapshot_id = "snap-after".to_string();
+                page
+            }
+            PostPage::OtpOnly => {
+                let mut page = observation_with(
+                    "https://accounts.example.test/verify",
+                    "验证",
+                    vec![input_ref("@1", "一次性动态码", "", "text")],
+                );
+                page.document_id = "doc-2".to_string();
+                page.snapshot_id = "snap-after".to_string();
+                page
+            }
+            PostPage::CaptchaOnly => {
+                let mut page = observation_with(
+                    "https://accounts.example.test/verify",
+                    "验证",
+                    vec![ref_entry("@1", "人机验证", "人机验证", "image")],
+                );
+                page.has_captcha = true;
+                page.document_id = "doc-2".to_string();
+                page.snapshot_id = "snap-after".to_string();
+                page
+            }
+            PostPage::LoginErrorPage => {
+                let mut page = observation_with(
+                    "https://accounts.example.test/home",
+                    "登录失败",
+                    vec![ref_entry("@1", "重试", "重试", "button")],
+                );
+                page.document_id = "doc-2".to_string();
+                page.snapshot_id = "snap-after".to_string();
+                page
+            }
+        };
+        fake.push_observation(Ok(after));
+
+        let mut core = saved_core(&fake, &db);
+        let response = call(&mut core, "snapshot", json!({}));
+        assert!(is_handoff(&response), "case {index}: {:?}", response.1);
+        assert_eq!(fake.executed_methods(), vec!["fill", "fill", "click"]);
+        let reason = reason_of(&response);
+        assert!(
+            reason.contains("密码")
+                || reason.contains("验证")
+                || reason.contains("登录失败"),
+            "case {index}: {reason}"
+        );
+        let credential = core.credential_request().expect("fresh credential request");
+        assert_eq!(credential["resolvedAt"], Value::Null, "case {index}");
+        assert_eq!(credential["site"], json!(SAVED_SITE), "case {index}");
+        for field in credential["fields"].as_array().expect("fields") {
+            assert!(field.get("value").is_none(), "case {index}: {field}");
+        }
+        // Follow-up never retries.
+        let before = fake.executed().len();
+        let follow = call(&mut core, "snapshot", json!({}));
+        assert!(is_handoff(&follow), "case {index}");
+        assert_eq!(fake.executed().len(), before, "case {index}");
+        let observable = format!(
+            "{} {} {:?} {:?} {:?}",
+            response.1,
+            follow.1,
+            core.last_progress(),
+            core.forced_handoff(),
+            core.credential_request()
+        );
+        assert_no_sentinels(&format!("saved login post-submit case {index}"), &observable);
+    }
+}
+
+#[test]
+fn saved_login_origin_document_or_guard_mismatch_aborts_without_wrong_origin_fill() {
+    // Each case starts from a valid saved credential and login page, then the
+    // page identity changes at a defined point.
+    enum Mismatch {
+        OriginBeforeFirstFill,
+        OriginBetweenFills,
+        DocumentBetweenFills,
+        GuardMissingBetweenFills,
+        GuardMissingOnBase,
+    }
+    let cases = [
+        (Mismatch::OriginBeforeFirstFill, 0usize),
+        (Mismatch::OriginBetweenFills, 1usize),
+        (Mismatch::DocumentBetweenFills, 1usize),
+        (Mismatch::GuardMissingBetweenFills, 1usize),
+        (Mismatch::GuardMissingOnBase, 0usize),
+    ];
+    for (index, (case, expected_fills)) in cases.into_iter().enumerate() {
+        let scratch = scratch_dir(&format!("saved-mismatch-{index}"));
+        let db = seed_saved_credential(
+            &scratch,
+            SAVED_SITE,
+            &[
+                ("email", SAVED_EMAIL_SENTINEL),
+                ("password", SAVED_PASSWORD_SENTINEL),
+            ],
+        );
+        let fake = FakeHost::new();
+        match case {
+            Mismatch::OriginBeforeFirstFill => {
+                fake.push_observation(Ok(saved_login_base()));
+                fake.push_observation(Ok(saved_observation(
+                    "https://evil.example.test/signin",
+                    "登录",
+                    "doc-1",
+                    "snap-2",
+                    "@11",
+                    "@12",
+                    "@13",
+                )));
+            }
+            Mismatch::OriginBetweenFills => {
+                fake.push_observation(Ok(saved_login_base()));
+                fake.push_observation(Ok(saved_observation(
+                    "https://accounts.example.test/signin",
+                    "登录",
+                    "doc-1",
+                    "snap-2",
+                    "@11",
+                    "@12",
+                    "@13",
+                )));
+                fake.push_observation(Ok(saved_observation(
+                    "https://evil.example.test/signin",
+                    "登录",
+                    "doc-1",
+                    "snap-3",
+                    "@21",
+                    "@22",
+                    "@23",
+                )));
+            }
+            Mismatch::DocumentBetweenFills => {
+                fake.push_observation(Ok(saved_login_base()));
+                fake.push_observation(Ok(saved_observation(
+                    "https://accounts.example.test/signin",
+                    "登录",
+                    "doc-1",
+                    "snap-2",
+                    "@11",
+                    "@12",
+                    "@13",
+                )));
+                fake.push_observation(Ok(saved_observation(
+                    "https://accounts.example.test/signin",
+                    "登录",
+                    "doc-2",
+                    "snap-3",
+                    "@21",
+                    "@22",
+                    "@23",
+                )));
+            }
+            Mismatch::GuardMissingBetweenFills => {
+                fake.push_observation(Ok(saved_login_base()));
+                fake.push_observation(Ok(saved_observation(
+                    "https://accounts.example.test/signin",
+                    "登录",
+                    "doc-1",
+                    "snap-2",
+                    "@11",
+                    "@12",
+                    "@13",
+                )));
+                fake.push_observation(Ok(saved_observation(
+                    "https://accounts.example.test/signin",
+                    "登录",
+                    "",
+                    "",
+                    "@21",
+                    "@22",
+                    "@23",
+                )));
+            }
+            Mismatch::GuardMissingOnBase => {
+                fake.push_observation(Ok(saved_observation(
+                    "https://accounts.example.test/signin",
+                    "登录",
+                    "",
+                    "",
+                    "@1",
+                    "@2",
+                    "@3",
+                )));
+            }
+        }
+        let mut core = saved_core(&fake, &db);
+        let response = call(&mut core, "snapshot", json!({}));
+        assert!(is_handoff(&response), "case {index}: {:?}", response.1);
+        let fills = fake
+            .executed()
+            .into_iter()
+            .filter(|step| step.method == "fill")
+            .collect::<Vec<_>>();
+        assert_eq!(fills.len(), expected_fills, "case {index}");
+        assert!(
+            fake.executed_methods().iter().all(|method| method == "fill"),
+            "case {index}: no click after mismatch"
+        );
+        for step in &fills {
+            // Only the pre-mismatch correct-origin fill is allowed.
+            assert_eq!(step.tab_id, OWNED);
+            assert_eq!(step.params["ref"], json!("@11"));
+            assert_eq!(step.params["value"], json!(SAVED_EMAIL_SENTINEL));
+        }
+        let reason = reason_of(&response);
+        assert!(
+            reason.contains("来源") || reason.contains("文档") || reason.contains("守卫"),
+            "case {index}: {reason}"
+        );
+        let credential = core.credential_request().expect("fresh request");
+        assert_eq!(credential["resolvedAt"], Value::Null, "case {index}");
+        for field in credential["fields"].as_array().expect("fields") {
+            assert!(field.get("value").is_none());
+        }
+        let observable = format!(
+            "{} {:?} {:?} {:?} {:?}",
+            response.1,
+            core.last_progress(),
+            core.forced_handoff(),
+            core.credential_request(),
+            fake.executed_methods()
+        );
+        assert_no_sentinels(&format!("saved login mismatch case {index}"), &observable);
+    }
+}
+
+#[test]
+fn saved_login_hidden_or_lost_target_aborts_and_hands_off_without_retry() {
+    for (label, states, expected_fills) in [
+        (
+            "hidden-before-fill",
+            vec![TabState::Ready, TabState::Ready, TabState::Hidden("应用窗口已隐藏".to_string())],
+            0usize,
+        ),
+        (
+            "lost-after-first-fill",
+            vec![
+                TabState::Ready,
+                TabState::Ready,
+                TabState::Ready,
+                TabState::Ready,
+                TabState::Ready,
+                TabState::Lost("专属标签已关闭".to_string()),
+            ],
+            1usize,
+        ),
+    ] {
+        let scratch = scratch_dir(&format!("saved-{label}"));
+        let db = seed_saved_credential(
+            &scratch,
+            SAVED_SITE,
+            &[
+                ("email", SAVED_EMAIL_SENTINEL),
+                ("password", SAVED_PASSWORD_SENTINEL),
+            ],
+        );
+        let fake = FakeHost::new();
+        fake.push_observation(Ok(saved_login_base()));
+        fake.push_observation(Ok(saved_login_base()));
+        if expected_fills == 1 {
+            fake.push_observation(Ok(saved_login_base()));
+        }
+        fake.push_checks(&states);
+        let mut core = saved_core(&fake, &db);
+        let response = call(&mut core, "snapshot", json!({}));
+        assert!(is_handoff(&response), "{label}: {:?}", response.1);
+        assert_eq!(
+            fake.executed_methods()
+                .iter()
+                .filter(|method| *method == "fill")
+                .count(),
+            expected_fills,
+            "{label}"
+        );
+        assert!(fake.executed_methods().iter().all(|method| method == "fill"));
+        let credential = core.credential_request().expect("fresh request");
+        assert_eq!(credential["resolvedAt"], Value::Null);
+        let before = fake.executed().len();
+        let follow = call(&mut core, "snapshot", json!({}));
+        assert!(is_handoff(&follow), "{label}");
+        assert_eq!(fake.executed().len(), before, "{label}: no retry");
+        let observable = format!(
+            "{} {} {:?} {:?} {:?}",
+            response.1,
+            follow.1,
+            core.last_progress(),
+            core.forced_handoff(),
+            core.credential_request()
+        );
+        assert_no_sentinels(label, &observable);
+    }
+}
+
+#[test]
+fn saved_login_unavailable_captcha_otp_incomplete_or_wrong_origin_falls_back_untouched() {
+    let scratch = scratch_dir("saved-unavailable");
+    let valid_db = seed_saved_credential(
+        &scratch,
+        SAVED_SITE,
+        &[
+            ("email", SAVED_EMAIL_SENTINEL),
+            ("password", SAVED_PASSWORD_SENTINEL),
+        ],
+    );
+    let incomplete_scratch = scratch_dir("saved-incomplete");
+    let incomplete_db = seed_saved_credential(
+        &incomplete_scratch,
+        SAVED_SITE,
+        &[("email", SAVED_EMAIL_SENTINEL)],
+    );
+
+    // Captcha page with saved credential: no host fill/click at all.
+    let fake_captcha = FakeHost::new();
+    let mut captcha = saved_login_base();
+    captcha.refs.push(ref_entry("@4", "人机验证", "captcha", "image"));
+    captcha.has_captcha = true;
+    fake_captcha.push_observation(Ok(captcha));
+    let mut core_captcha = saved_core(&fake_captcha, &valid_db);
+    let response = call(&mut core_captcha, "snapshot", json!({}));
+    assert!(is_handoff(&response), "{:?}", response.1);
+    assert!(fake_captcha.executed().is_empty());
+    assert_eq!(fake_captcha.observed_tabs().len(), 1, "no extra host observe");
+    assert_no_sentinels("captcha fallback", &format!("{}", response.1));
+
+    // OTP field present with saved OTP: still never auto-attempted.
+    let otp_scratch = scratch_dir("saved-otp");
+    let otp_db = seed_saved_credential(
+        &otp_scratch,
+        SAVED_SITE,
+        &[
+            ("email", SAVED_EMAIL_SENTINEL),
+            ("password", SAVED_PASSWORD_SENTINEL),
+            ("otp", SAVED_OTP_SENTINEL),
+        ],
+    );
+    let fake_otp = FakeHost::new();
+    let mut otp = saved_login_base();
+    otp.refs
+        .push(input_ref("@4", "一次性动态码", "", "text"));
+    fake_otp.push_observation(Ok(otp));
+    let mut core_otp = saved_core(&fake_otp, &otp_db);
+    let response = call(&mut core_otp, "snapshot", json!({}));
+    assert!(is_handoff(&response), "{:?}", response.1);
+    assert!(fake_otp.executed().is_empty());
+    assert_eq!(fake_otp.observed_tabs().len(), 1);
+    let credential = core_otp.credential_request().expect("request with otp");
+    assert!(credential["fields"]
+        .as_array()
+        .expect("fields")
+        .iter()
+        .any(|field| field["type"] == json!("otp")));
+    assert_no_sentinels("otp fallback", &format!("{}", response.1));
+
+    // Incomplete saved credential -> fallback handoff without host actions.
+    let fake_incomplete = FakeHost::new();
+    fake_incomplete.push_observation(Ok(saved_login_base()));
+    let mut core_incomplete = saved_core(&fake_incomplete, &incomplete_db);
+    let response = call(&mut core_incomplete, "snapshot", json!({}));
+    assert!(is_handoff(&response), "{:?}", response.1);
+    assert!(fake_incomplete.executed().is_empty());
+    assert_eq!(fake_incomplete.observed_tabs().len(), 1);
+    let credential = core_incomplete.credential_request().expect("fresh request");
+    assert_eq!(credential["resolvedAt"], Value::Null);
+    assert_eq!(credential["site"], json!(SAVED_SITE));
+    assert_no_sentinels("incomplete fallback", &format!("{}", response.1));
+
+    // Wrong-origin login page with an otherwise valid credential -> fallback.
+    let fake_wrong = FakeHost::new();
+    fake_wrong.push_observation(Ok(saved_observation(
+        "https://other.example.test/login",
+        "登录",
+        "doc-1",
+        "snap-1",
+        "@1",
+        "@2",
+        "@3",
+    )));
+    let mut core_wrong = saved_core(&fake_wrong, &valid_db);
+    let response = call(&mut core_wrong, "snapshot", json!({}));
+    assert!(is_handoff(&response), "{:?}", response.1);
+    assert!(fake_wrong.executed().is_empty());
+    assert_eq!(fake_wrong.observed_tabs().len(), 1);
+    let credential = core_wrong.credential_request().expect("fresh request");
+    assert_eq!(credential["site"], json!("https://other.example.test"));
+    assert_no_sentinels("wrong origin fallback", &format!("{}", response.1));
+}
+
+#[test]
+fn operator_session_with_credentials_success_clears_handoff_and_hides_secret_end_to_end() {
+    let data_dir = scratch_dir("session-saved-success");
+    let db = seed_saved_credential(
+        &data_dir,
+        SAVED_SITE,
+        &[
+            ("email", SAVED_EMAIL_SENTINEL),
+            ("password", SAVED_PASSWORD_SENTINEL),
+        ],
+    );
+    let fake = FakeHost::new();
+    fake.push_observation(Ok(saved_login_base()));
+    fake.push_observation(Ok(saved_login_base()));
+    fake.push_observation(Ok(saved_login_base()));
+    fake.push_observation(Ok(saved_login_base()));
+    fake.push_observation(Ok(saved_dashboard()));
+    let session =
+        OperatorSession::prepare_with_credentials(fake.clone(), &data_dir, Some(db.clone()))
+            .expect("prepare session");
+
+    // The host tool protocol still exposes only the legacy 12 methods; the
+    // child/model cannot request or name saved credentials.
+    for method in ["credential", "savedCredential", "savedLogin", "secrets"] {
+        let body = json!({ "method": method, "params": {} }).to_string();
+        let (code, reply) = session_request(&session, &body);
+        assert_eq!(code, 400, "{method}: {reply}");
+        assert_eq!(reply["code"], json!("method_not_allowed"), "{method}");
+        assert!(fake.executed().is_empty());
+    }
+
+    let (code, reply) = session_request(&session, r#"{"method":"snapshot","params":{}}"#);
+    assert_eq!(code, 200, "{reply}");
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    assert_eq!(reply["handoff"], json!(false), "{reply}");
+    let text = reply["text"].as_str().expect("text");
+    assert!(text.contains("已使用已保存凭证登录"), "{text}");
+    assert!(text.contains("控制台"), "{text}");
+    let status = session.status_snapshot();
+    assert!(status.forced_handoff.is_none());
+    assert!(status.credential_request.is_none());
+    let progress = session.last_progress().expect("progress");
+    assert_eq!(progress.notice.as_deref(), Some("已使用已保存凭证登录"));
+    assert_eq!(progress.url, "https://accounts.example.test/home");
+    assert_eq!(fake.executed_methods(), vec!["fill", "fill", "click"]);
+
+    let observable = format!("{} {:?} {:?}", reply, status, session.last_progress());
+    assert_no_sentinels("session saved login success outputs", &observable);
+
+    // Child follow-up continues; cleanup closes only the owned tab.
+    fake.push_observation(Ok(saved_dashboard()));
+    let (code, reply) = session_request(&session, r#"{"method":"snapshot","params":{}}"#);
+    assert_eq!(code, 200, "{reply}");
+    assert_eq!(reply["handoff"], json!(false));
+    session.cleanup(false);
+    assert_eq!(fake.cleanups(), vec![(OWNED.to_string(), false)]);
+    let root = data_dir.join("pi-subagents").join("agent");
+    assert!(!root.join(AGENT_REL).exists());
+    assert!(!root.join(EXTENSION_REL).exists());
+    assert!(!root.join(BINDING_REL).exists());
+    drop(session);
+    assert_eq!(fake.cleanups().len(), 1);
+}
+
+#[test]
+fn operator_session_with_credentials_failed_reuse_hands_off_with_sanitized_fresh_request() {
+    let data_dir = scratch_dir("session-saved-fail");
+    let db = seed_saved_credential(
+        &data_dir,
+        SAVED_SITE,
+        &[
+            ("email", SAVED_EMAIL_SENTINEL),
+            ("password", SAVED_PASSWORD_SENTINEL),
+        ],
+    );
+    let fake = FakeHost::new();
+    fake.push_observation(Ok(saved_login_base()));
+    fake.push_observation(Ok(saved_login_base()));
+    fake.push_observation(Ok(saved_login_base()));
+    fake.push_observation(Ok(saved_login_base()));
+    let mut after = saved_login_base();
+    after.title = "密码错误".to_string();
+    after.snapshot_id = "snap-after".to_string();
+    fake.push_observation(Ok(after));
+    let session =
+        OperatorSession::prepare_with_credentials(fake.clone(), &data_dir, Some(db.clone()))
+            .expect("prepare session");
+
+    let (code, reply) = session_request(&session, r#"{"method":"snapshot","params":{}}"#);
+    assert_eq!(code, 200, "{reply}");
+    assert_eq!(reply["handoff"], json!(true), "{reply}");
+    assert_eq!(fake.executed_methods(), vec!["fill", "fill", "click"]);
+    let forced = session.forced_handoff().expect("forced handoff");
+    let request = session.credential_request().expect("fresh request");
+    assert_eq!(request["kind"], json!("credential_request"));
+    assert_eq!(request["site"], json!(SAVED_SITE));
+    assert_eq!(request["resolvedAt"], Value::Null);
+    assert!(request["requestId"].is_string());
+    let handoff = session.take_handoff().expect("handoff snapshot");
+    assert_eq!(handoff.reason, forced);
+    assert_eq!(handoff.credential_request.as_ref(), Some(&request));
+
+    // The existing finish_browser_task sanitizer produces the unresolved card
+    // attachment without any value-bearing keys or synthetic secret.
+    let attachment = crate::superbot::credential::sanitize_runner_request(
+        &request,
+        "task-saved-fail",
+        1_700_000_000_000,
+    )
+    .expect("sanitized attachment");
+    assert_eq!(attachment["requestId"], json!("cred-task-saved-fail"));
+    assert_eq!(attachment["site"], json!(SAVED_SITE));
+    assert_eq!(attachment["resolvedAt"], Value::Null);
+    assert!(attachment.get("value").is_none());
+    let attachment_text = attachment.to_string();
+    assert_no_sentinels("sanitized attachment", &attachment_text);
+
+    // Follow-up after handoff is refused and executes nothing.
+    let executed_before = fake.executed().len();
+    let (code, follow) = session_request(&session, r#"{"method":"snapshot","params":{}}"#);
+    assert_eq!(code, 200, "{follow}");
+    assert_eq!(follow["handoff"], json!(true));
+    assert_eq!(fake.executed().len(), executed_before);
+
+    let status = session.status_snapshot();
+    let observable = format!(
+        "{} {} {:?} {:?} {:?} {}",
+        reply, follow, status, session.last_progress(), forced, attachment_text
+    );
+    assert_no_sentinels("session saved login failure outputs", &observable);
+    session.cleanup(true);
+    assert_eq!(fake.cleanups(), vec![(OWNED.to_string(), true)]);
+    drop(session);
+    assert_eq!(fake.cleanups().len(), 1);
 }

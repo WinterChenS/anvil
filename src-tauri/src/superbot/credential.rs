@@ -14,14 +14,14 @@ use url::Url;
 
 /// Upper bounds shared with the browser builder and the modal.
 pub(crate) const MAX_CREDENTIAL_FIELDS: usize = 6;
-const MAX_REQUEST_ID_CHARS: usize = 120;
-const MAX_SITE_CHARS: usize = 200;
-const MAX_FIELD_KEY_CHARS: usize = 32;
+pub(crate) const MAX_REQUEST_ID_CHARS: usize = 120;
+pub(crate) const MAX_SITE_CHARS: usize = 200;
+pub(crate) const MAX_FIELD_KEY_CHARS: usize = 32;
 const MAX_FIELD_LABEL_CHARS: usize = 80;
 const MAX_FIELD_PLACEHOLDER_CHARS: usize = 80;
 const MAX_OPTIONAL_TEXT_CHARS: usize = 80;
-const MAX_VALUE_CHARS: usize = 4096;
-const MAX_TOTAL_VALUE_CHARS: usize = 16_384;
+pub(crate) const MAX_VALUE_CHARS: usize = 4096;
+pub(crate) const MAX_TOTAL_VALUE_CHARS: usize = 16_384;
 const MAX_CREDENTIAL_NAME_CHARS: usize = 240;
 
 fn clean_text(raw: &str, max_chars: usize) -> Option<String> {
@@ -47,7 +47,7 @@ fn field_type_allowed(raw: &str) -> bool {
     )
 }
 
-fn field_key_allowed(raw: &str) -> bool {
+pub(crate) fn field_key_allowed(raw: &str) -> bool {
     !raw.is_empty()
         && raw.chars().count() <= MAX_FIELD_KEY_CHARS
         && raw

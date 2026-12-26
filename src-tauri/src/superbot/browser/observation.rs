@@ -21,6 +21,18 @@ const MAX_CREDENTIAL_FIELD_LABEL_CHARS: usize = 80;
 const MAX_CREDENTIAL_FIELD_PLACEHOLDER_CHARS: usize = 80;
 const MAX_CREDENTIAL_SITE_CHARS: usize = 200;
 
+/// 观察字段到当前 DOM 引用的确定性映射槽（宿主内部使用，不含任何值）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CredentialFieldSlot {
+    pub key: String,
+    pub field_type: &'static str,
+    pub label: String,
+    pub placeholder: String,
+    pub required: bool,
+    pub secret: bool,
+    pub ref_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RefEntry {
     pub id: String,
@@ -104,7 +116,7 @@ struct CredentialFieldDraft {
 
 /// 从观察 URL 解析登录站点：只接受 http/https，拒绝 userinfo、空主机和
 /// 无法解析的地址；`site` 是用于提交校验的来源，`displaySite` 面向界面显示。
-fn credential_site(raw_url: &str) -> Option<(String, String)> {
+pub(super) fn credential_site(raw_url: &str) -> Option<(String, String)> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return None;
@@ -409,6 +421,77 @@ impl Observation {
         })
     }
 
+    /// 确定性的字段槽映射：凭证请求构造与宿主自动填写共用同一算法与顺序，
+    /// 返回每个请求字段对应的当前观察引用（绝不含输入值）。
+    pub(super) fn credential_field_slots(&self) -> Vec<CredentialFieldSlot> {
+        let mut fields: Vec<CredentialFieldSlot> = Vec::new();
+        let mut used_keys: HashSet<String> = HashSet::new();
+        for entry in &self.refs {
+            if fields.len() >= MAX_CREDENTIAL_FIELDS {
+                break;
+            }
+            let Some(draft) = credential_field_from_ref(entry) else {
+                continue;
+            };
+            let key = unique_credential_key(&draft.key, &mut used_keys);
+            fields.push(CredentialFieldSlot {
+                key,
+                field_type: draft.kind,
+                label: draft.label,
+                placeholder: draft.placeholder,
+                required: draft.required,
+                secret: draft.secret,
+                ref_id: Some(entry.id.clone()),
+            });
+        }
+        if fields.is_empty() {
+            // 页面没有可用的输入框标签：退回最常见的账号/邮箱 + 密码两栏。
+            fields.push(CredentialFieldSlot {
+                key: "account".to_string(),
+                field_type: "account",
+                label: "邮箱或账号".to_string(),
+                placeholder: String::new(),
+                required: true,
+                secret: false,
+                ref_id: None,
+            });
+            fields.push(CredentialFieldSlot {
+                key: "password".to_string(),
+                field_type: "password",
+                label: "密码".to_string(),
+                placeholder: String::new(),
+                required: true,
+                secret: true,
+                ref_id: None,
+            });
+        } else if !fields.iter().any(|field| field.secret) {
+            if fields.len() >= MAX_CREDENTIAL_FIELDS {
+                fields.truncate(MAX_CREDENTIAL_FIELDS - 1);
+            }
+            let key = unique_credential_key("password", &mut used_keys);
+            fields.push(CredentialFieldSlot {
+                key,
+                field_type: "password",
+                label: "密码".to_string(),
+                placeholder: String::new(),
+                required: true,
+                secret: true,
+                ref_id: None,
+            });
+        }
+        fields.truncate(MAX_CREDENTIAL_FIELDS);
+        fields
+    }
+
+    /// 观察中是否存在验证码/二次验证类输入字段（宿主自动登录资格判定）。
+    pub(super) fn has_verification_field(&self) -> bool {
+        self.refs.iter().any(|entry| {
+            credential_field_from_ref(entry).is_some_and(|draft| {
+                matches!(draft.kind, "otp" | "code")
+            })
+        })
+    }
+
     /// 确定性的登录凭证请求构造器：只在观察同时带密码输入框且页面地址是
     /// 合法 http/https 来源时生成；字段只来自观察到的输入框元数据（标签、
     /// 占位提示），绝不读取或携带输入框的当前值。
@@ -421,61 +504,20 @@ impl Observation {
             return None;
         }
         let (site, display_site) = credential_site(&self.url)?;
-        let mut fields: Vec<Value> = Vec::new();
-        let mut used_keys: HashSet<String> = HashSet::new();
-        for entry in &self.refs {
-            if fields.len() >= MAX_CREDENTIAL_FIELDS {
-                break;
-            }
-            let Some(draft) = credential_field_from_ref(entry) else {
-                continue;
-            };
-            let key = unique_credential_key(&draft.key, &mut used_keys);
-            fields.push(json!({
-                "key": key,
-                "type": draft.kind,
-                "label": draft.label,
-                "placeholder": draft.placeholder,
-                "required": draft.required,
-                "secret": draft.secret,
-            }));
-        }
-        if fields.is_empty() {
-            // 页面没有可用的输入框标签：退回最常见的账号/邮箱 + 密码两栏。
-            fields.push(json!({
-                "key": "account",
-                "type": "account",
-                "label": "邮箱或账号",
-                "placeholder": "",
-                "required": true,
-                "secret": false,
-            }));
-            fields.push(json!({
-                "key": "password",
-                "type": "password",
-                "label": "密码",
-                "placeholder": "",
-                "required": true,
-                "secret": true,
-            }));
-        } else if !fields
-            .iter()
-            .any(|field| field.get("secret").and_then(Value::as_bool) == Some(true))
-        {
-            if fields.len() >= MAX_CREDENTIAL_FIELDS {
-                fields.truncate(MAX_CREDENTIAL_FIELDS - 1);
-            }
-            let key = unique_credential_key("password", &mut used_keys);
-            fields.push(json!({
-                "key": key,
-                "type": "password",
-                "label": "密码",
-                "placeholder": "",
-                "required": true,
-                "secret": true,
-            }));
-        }
-        fields.truncate(MAX_CREDENTIAL_FIELDS);
+        let fields = self
+            .credential_field_slots()
+            .into_iter()
+            .map(|slot| {
+                json!({
+                    "key": slot.key,
+                    "type": slot.field_type,
+                    "label": slot.label,
+                    "placeholder": slot.placeholder,
+                    "required": slot.required,
+                    "secret": slot.secret,
+                })
+            })
+            .collect::<Vec<_>>();
         Some(json!({
             "kind": "credential_request",
             "requestId": sanitize_page_text(request_id.trim(), 120),

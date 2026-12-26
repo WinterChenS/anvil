@@ -1082,13 +1082,15 @@ fn native_browser_outcomes_map_to_completed_handoff_and_failed_without_queue() {
             "requestId": "",
             "site": "https://accounts.example.test",
             "displaySite": "accounts.example.test",
+            "value": "SYNTHETIC-CREDENTIAL-HANDOFF-SENTINEL",
             "fields": [{
                 "key": "password",
                 "type": "password",
                 "label": "密码",
                 "placeholder": "",
                 "required": true,
-                "secret": true
+                "secret": true,
+                "value": "SYNTHETIC-CREDENTIAL-HANDOFF-SENTINEL"
             }]
         }
     }));
@@ -1114,6 +1116,13 @@ fn native_browser_outcomes_map_to_completed_handoff_and_failed_without_queue() {
     assert_eq!(attachment["requestId"], json!(format!("cred-{task_id}")));
     assert_eq!(attachment["site"], json!("https://accounts.example.test"));
     assert_eq!(attachment["resolvedAt"], Value::Null);
+    assert!(attachment.get("value").is_none(), "extra value dropped: {attachment}");
+    assert!(attachment["fields"][0].get("value").is_none(), "{attachment}");
+    let handoff_serialized = serde_json::to_string(&handoff).unwrap();
+    assert!(
+        !handoff_serialized.contains("SYNTHETIC-CREDENTIAL-HANDOFF-SENTINEL"),
+        "{handoff_serialized}"
+    );
     assert!(
         !requests
             .lock()

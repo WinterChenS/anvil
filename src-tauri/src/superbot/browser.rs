@@ -19,6 +19,8 @@ mod observation;
 #[allow(dead_code)]
 pub(crate) mod operator;
 #[allow(dead_code)]
+mod operator_credentials;
+#[allow(dead_code)]
 mod operator_extension;
 #[allow(dead_code)]
 mod operator_server;
@@ -32,6 +34,8 @@ mod guard_tests;
 mod loop_tests;
 #[cfg(test)]
 mod native_tests;
+#[cfg(test)]
+mod operator_credentials_tests;
 #[cfg(test)]
 mod operator_tests;
 

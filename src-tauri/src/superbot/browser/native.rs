@@ -531,6 +531,13 @@ fn progress_detail_from_operator(update: &OperatorProgress) -> String {
         detail.push_str(" · ");
         detail.push_str(url);
     }
+    if let Some(notice) = update.notice.as_deref() {
+        let notice = notice.trim();
+        if !notice.is_empty() {
+            detail.push_str(" · ");
+            detail.push_str(notice);
+        }
+    }
     detail
 }
 
@@ -1210,7 +1217,11 @@ impl NativeBrowserRuntime for AppRuntime<'_> {
     }
 
     fn prepare_operator(&self) -> Result<Box<dyn OperatorSessionHandle>, String> {
-        let host = BrowserOperatorHost::prepare(self.app, &self.data_dir)?;
+        let host = BrowserOperatorHost::prepare(
+            self.app,
+            &self.data_dir,
+            Some(self.session.catalog_database()),
+        )?;
         Ok(Box::new(host))
     }
 

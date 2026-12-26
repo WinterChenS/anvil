@@ -24,7 +24,7 @@
 //!   values, page text and credentials are never logged or kept.
 //!
 //! B3 wiring points (all `pub(crate)` on [`BrowserOperatorHost`]):
-//! `BrowserOperatorHost::prepare(app, data_dir)` opens the dedicated tab
+//! `BrowserOperatorHost::prepare(app, data_dir, catalog_database)` opens the dedicated tab
 //! (`AppHost::prepare`), starts the tool server and writes the generated
 //! agent/extension/binding; on any failure the owned tab is closed and no
 //! server/files remain. While the native child runs, B3 polls
@@ -36,7 +36,7 @@
 //! [`BROWSER_OPERATOR_TIMEOUT_MS`] is shared with B3 for the dispatch deadline.
 //! No Superbot dispatch, PI-04 lifecycle or UI wiring lives here.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anvil_session::clock::unix_millis;
@@ -46,6 +46,7 @@ use url::Url;
 
 use super::host::{AppHost, Host, TabState, preflight_step};
 use super::observation::{self, Observation};
+use super::operator_credentials::{self, SavedCredential, SavedCredentialFill};
 use super::operator_extension::GeneratedOperatorFiles;
 use super::operator_server::{MAX_REQUEST_BODY_BYTES, ToolHandler, ToolServer, random_token};
 use super::plan::{self, Step};
@@ -69,6 +70,8 @@ const FENCE_OPEN: &str = "<untrusted_page_data>\n";
 const FENCE_CLOSE: &str = "\n</untrusted_page_data>";
 
 const ALLOWED_TOP_KEYS: &[&str] = &["method", "params"];
+/// Safe host notice for a successful saved-credential login (never a value).
+pub(super) const SAVED_LOGIN_NOTICE: &str = "已使用已保存凭证登录";
 
 /// Bounded host progress for one browser task (B3 task detail source).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +81,9 @@ pub(crate) struct OperatorProgress {
     pub title: String,
     pub url: String,
     pub steps: u64,
+    /// Safe optional host notice (for example a saved-credential login); never
+    /// page text, field metadata or credential values.
+    pub notice: Option<String>,
 }
 
 /// Host-side forced handoff plus the observed credential request (if any).
@@ -413,6 +419,54 @@ fn build_text(prefix: &str, observation: Option<&Observation>) -> String {
     }
 }
 
+enum SavedLoginOutcome {
+    Unavailable,
+    Succeeded(Observation),
+    Failed {
+        reason: String,
+        observation: Observation,
+    },
+}
+
+/// Verify a re-observed login page is still the same document and exact
+/// origin, has a usable document/snapshot guard, carries no captcha/OTP and
+/// maps the same deterministic field slots; returns the fresh slot->ref plan
+/// so every host fill/submit binds to the latest snapshot guard.
+fn verified_login_fills(
+    fresh: &Observation,
+    base_document_id: &str,
+    saved: &SavedCredential,
+    planned: &[SavedCredentialFill],
+) -> Result<Vec<SavedCredentialFill>, String> {
+    let origin = observation::credential_site(&fresh.url).map(|(site, _)| site);
+    if origin.as_deref() != Some(saved.site()) {
+        return Err("登录页来源已变化，已中止自动填写/提交，交还用户".to_string());
+    }
+    if fresh.page_guard().is_none() {
+        return Err("登录页缺少文档/快照守卫，已中止自动填写/提交，交还用户".to_string());
+    }
+    if fresh.document_id != base_document_id {
+        return Err("登录页文档已变化，已中止自动填写/提交，交还用户".to_string());
+    }
+    if fresh.has_captcha || fresh.has_verification_field() {
+        return Err("登录页出现验证码/二次验证，已中止自动登录，交还用户".to_string());
+    }
+    let fresh_fills = saved
+        .fill_refs_for_observation(fresh)
+        .map_err(|_| "登录页字段已变化，已中止自动填写/提交，交还用户".to_string())?;
+    let same_plan = fresh_fills.len() == planned.len()
+        && fresh_fills.iter().zip(planned).all(|(fresh, planned)| {
+            fresh.key == planned.key
+                && fresh.field_type == planned.field_type
+                && fresh.required == planned.required
+                && fresh.secret == planned.secret
+        });
+    if !same_plan {
+        return Err("登录页字段已变化，已中止自动填写/提交，交还用户".to_string());
+    }
+    Ok(fresh_fills)
+}
+
 /// The pure safety state machine over an injected `Host`. Tests drive it with
 /// a fake host; production wraps `AppHost`.
 pub(super) struct OperatorCore<H: Host> {
@@ -425,10 +479,25 @@ pub(super) struct OperatorCore<H: Host> {
     steps: u64,
     last_progress: Option<OperatorProgress>,
     cleaned: bool,
+    /// Host catalog database used for exact-origin saved credential lookup;
+    /// `None` disables reuse and preserves the existing password handoff.
+    credential_database: Option<PathBuf>,
+    /// At most one saved-credential login attempt per browser task/page.
+    saved_login_attempted: bool,
+    /// One-shot safe notice consumed by the next tool response/progress.
+    saved_login_notice: Option<String>,
 }
 
 impl<H: Host> OperatorCore<H> {
     pub(super) fn new(host: H, limits: Limits) -> Self {
+        Self::with_credentials(host, limits, None)
+    }
+
+    pub(super) fn with_credentials(
+        host: H,
+        limits: Limits,
+        credential_database: Option<PathBuf>,
+    ) -> Self {
         let tab_id = host.tab_id().to_string();
         Self {
             host,
@@ -440,6 +509,9 @@ impl<H: Host> OperatorCore<H> {
             steps: 0,
             last_progress: None,
             cleaned: false,
+            credential_database,
+            saved_login_attempted: false,
+            saved_login_notice: None,
         }
     }
 
@@ -484,7 +556,13 @@ impl<H: Host> OperatorCore<H> {
         }
     }
 
-    fn record_progress(&mut self, method: &str, ok: bool, observation: Option<&Observation>) {
+    fn record_progress(
+        &mut self,
+        method: &str,
+        ok: bool,
+        observation: Option<&Observation>,
+        notice: Option<&str>,
+    ) {
         let (title, url) = match observation {
             Some(observation) => (
                 bounded_text(&observation.title, MAX_PROGRESS_TITLE_CHARS),
@@ -498,6 +576,7 @@ impl<H: Host> OperatorCore<H> {
             title,
             url,
             steps: self.steps,
+            notice: notice.map(|text| bounded_text(text, 80)),
         });
     }
 
@@ -511,7 +590,7 @@ impl<H: Host> OperatorCore<H> {
         );
         let observation = self.observation.clone();
         let text = build_text(&prefix, observation.as_ref());
-        self.record_progress(method, false, observation.as_ref());
+        self.record_progress(method, false, observation.as_ref(), None);
         (
             200,
             json!({
@@ -569,7 +648,7 @@ impl<H: Host> OperatorCore<H> {
             MAX_TOOL_TEXT_CHARS,
         );
         let observation = self.observation.clone();
-        self.record_progress(method, false, observation.as_ref());
+        self.record_progress(method, false, observation.as_ref(), None);
         (
             200,
             json!({
@@ -592,9 +671,13 @@ impl<H: Host> OperatorCore<H> {
         observation: &Observation,
         refreshed: bool,
     ) -> (u16, Value) {
-        let prefix = format!("browser: {method} ok step={}", self.steps);
+        let notice = self.saved_login_notice.take();
+        let prefix = match notice.as_deref() {
+            Some(notice) => format!("browser: {method} ok step={} ({notice})", self.steps),
+            None => format!("browser: {method} ok step={}", self.steps),
+        };
         let text = build_text(&prefix, Some(observation));
-        self.record_progress(method, true, Some(observation));
+        self.record_progress(method, true, Some(observation), notice.as_deref());
         (
             200,
             json!({
@@ -611,7 +694,11 @@ impl<H: Host> OperatorCore<H> {
     }
 
     /// Accept a fresh observation: store it, derive a credential request when
-    /// the page has password fields, then re-check host state and handoff rules.
+    /// the page has password fields, re-check host state and handoff rules.
+    /// On a login page with an exact-origin saved host credential, the host
+    /// itself (before a forced password handoff) fills and submits once, then
+    /// re-observes; success returns `None` so the caller answers with the new
+    /// safe observation, failure forces a handoff with a fresh request.
     fn accept_observation(
         &mut self,
         method: &str,
@@ -623,14 +710,244 @@ impl<H: Host> OperatorCore<H> {
             self.credential_request = Some(request);
         }
         let handoff_reason = observation.requires_handoff();
-        self.observation = Some(observation);
+        self.observation = Some(observation.clone());
         if let Some(reason) = self.host_block_reason() {
             return Some(self.force_handoff(method, &reason, None));
         }
         if let Some(reason) = handoff_reason {
+            if observation.has_password && !self.saved_login_attempted {
+                match self.try_saved_login(&observation) {
+                    SavedLoginOutcome::Unavailable => {
+                        return Some(self.force_handoff(method, &reason, None));
+                    }
+                    SavedLoginOutcome::Succeeded(after) => {
+                        self.credential_request = None;
+                        self.observation = Some(after);
+                        if let Some(block) = self.host_block_reason() {
+                            return Some(self.force_handoff(method, &block, None));
+                        }
+                        self.saved_login_notice = Some(SAVED_LOGIN_NOTICE.to_string());
+                        return None;
+                    }
+                    SavedLoginOutcome::Failed { reason, observation } => {
+                        return Some(self.force_handoff_saved_login_failure(
+                            method,
+                            &reason,
+                            &observation,
+                        ));
+                    }
+                }
+            }
             return Some(self.force_handoff(method, &reason, None));
         }
         None
+    }
+
+    /// Host-only saved-credential login attempt. Returns `Unavailable` without
+    /// touching the host when the store is absent/unreadable, the credential
+    /// is missing/malformed/incomplete, or the page is not an eligible exact
+    /// origin login page. Once host actions begin, `saved_login_attempted` is
+    /// set so one page/task never loops or retries.
+    fn try_saved_login(&mut self, base: &Observation) -> SavedLoginOutcome {
+        let Some(saved) =
+            SavedCredential::for_observation(self.credential_database.as_deref(), base)
+        else {
+            return SavedLoginOutcome::Unavailable;
+        };
+        let fills = match saved.fill_refs_for_observation(base) {
+            Ok(fills) => fills,
+            Err(_) => return SavedLoginOutcome::Unavailable,
+        };
+        if base.page_guard().is_none() || base.document_id.is_empty() {
+            self.saved_login_attempted = true;
+            return SavedLoginOutcome::Failed {
+                reason: "登录页缺少文档/快照守卫，未自动填写，交还用户".to_string(),
+                observation: base.clone(),
+            };
+        }
+        let base_document_id = base.document_id.clone();
+        self.saved_login_attempted = true;
+
+        for fill in &fills {
+            if let Some(reason) = self.host_block_reason() {
+                return SavedLoginOutcome::Failed {
+                    reason,
+                    observation: base.clone(),
+                };
+            }
+            let fresh = match self.host.observe(&self.tab_id, &self.limits) {
+                Ok(observation) => observation,
+                Err(error) => {
+                    return SavedLoginOutcome::Failed {
+                        reason: format!(
+                            "自动填写前无法重新观察登录页（{}），已安全中止，需要用户接管",
+                            bounded_text(&error, 120)
+                        ),
+                        observation: base.clone(),
+                    };
+                }
+            };
+            if let Some(reason) = self.host_block_reason() {
+                return SavedLoginOutcome::Failed {
+                    reason,
+                    observation: fresh,
+                };
+            }
+            let fresh_fills =
+                match verified_login_fills(&fresh, &base_document_id, &saved, &fills) {
+                    Ok(fresh_fills) => fresh_fills,
+                    Err(reason) => {
+                        return SavedLoginOutcome::Failed {
+                            reason,
+                            observation: fresh,
+                        };
+                    }
+                };
+            let Some(fresh_fill) = fresh_fills.iter().find(|candidate| candidate.key == fill.key)
+            else {
+                return SavedLoginOutcome::Failed {
+                    reason: "登录页字段已变化，已中止自动填写/提交，交还用户".to_string(),
+                    observation: fresh,
+                };
+            };
+            let step = Step {
+                method: "fill".to_string(),
+                params: json!({ "ref": fresh_fill.ref_id, "value": fresh_fill.value }),
+                tab_id: self.tab_id.clone(),
+            };
+            let reply = self.host.execute(&step);
+            if let Some(reason) = self.host_block_reason() {
+                return SavedLoginOutcome::Failed {
+                    reason,
+                    observation: fresh,
+                };
+            }
+            if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+                return SavedLoginOutcome::Failed {
+                    reason: "已保存凭证自动填写失败，未提交登录，不会重试，需要用户接管"
+                        .to_string(),
+                    observation: fresh,
+                };
+            }
+        }
+
+        if let Some(reason) = self.host_block_reason() {
+            return SavedLoginOutcome::Failed {
+                reason,
+                observation: base.clone(),
+            };
+        }
+        let fresh = match self.host.observe(&self.tab_id, &self.limits) {
+            Ok(observation) => observation,
+            Err(error) => {
+                return SavedLoginOutcome::Failed {
+                    reason: format!(
+                        "登录提交前无法重新观察登录页（{}），已安全中止，需要用户接管",
+                        bounded_text(&error, 120)
+                    ),
+                    observation: base.clone(),
+                };
+            }
+        };
+        if let Some(reason) = self.host_block_reason() {
+            return SavedLoginOutcome::Failed {
+                reason,
+                observation: fresh,
+            };
+        }
+        let fresh_fills = match verified_login_fills(&fresh, &base_document_id, &saved, &fills) {
+            Ok(fresh_fills) => fresh_fills,
+            Err(reason) => {
+                return SavedLoginOutcome::Failed {
+                    reason,
+                    observation: fresh,
+                };
+            }
+        };
+        let password_ref = fresh_fills
+            .iter()
+            .find(|fill| fill.secret && fill.field_type == "password")
+            .map(|fill| fill.ref_id.as_str());
+        let Some(submit_step) =
+            operator_credentials::choose_login_submit(&fresh, password_ref, &self.tab_id)
+        else {
+            return SavedLoginOutcome::Failed {
+                reason: "未找到唯一的登录提交控件，未提交登录，需要用户接管".to_string(),
+                observation: fresh,
+            };
+        };
+        if let Some(reason) = self.host_block_reason() {
+            return SavedLoginOutcome::Failed {
+                reason,
+                observation: fresh,
+            };
+        }
+        let reply = self.host.execute(&submit_step);
+        if let Some(reason) = self.host_block_reason() {
+            return SavedLoginOutcome::Failed {
+                reason,
+                observation: fresh,
+            };
+        }
+        if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+            return SavedLoginOutcome::Failed {
+                reason: "登录提交失败或结果未确认，不会重试，需要用户接管".to_string(),
+                observation: fresh,
+            };
+        }
+        // Bounded single re-observation after the one controlled submit.
+        let after = match self.host.observe(&self.tab_id, &self.limits) {
+            Ok(observation) => observation,
+            Err(error) => {
+                return SavedLoginOutcome::Failed {
+                    reason: format!(
+                        "登录提交后无法重新观察页面（{}），需要用户接管",
+                        bounded_text(&error, 120)
+                    ),
+                    observation: fresh,
+                };
+            }
+        };
+        if let Some(reason) = self.host_block_reason() {
+            return SavedLoginOutcome::Failed {
+                reason,
+                observation: after,
+            };
+        }
+        if let Some(reason) = operator_credentials::post_login_handoff_reason(&after) {
+            return SavedLoginOutcome::Failed {
+                reason,
+                observation: after,
+            };
+        }
+        SavedLoginOutcome::Succeeded(after)
+    }
+
+    /// Force a handoff after a failed saved-login attempt with a fresh
+    /// host-derived unresolved credential request (never old values).
+    fn force_handoff_saved_login_failure(
+        &mut self,
+        method: &str,
+        reason: &str,
+        latest: &Observation,
+    ) -> (u16, Value) {
+        // `latest` always reflects the most recent host observation; when it no
+        // longer has a password field (for example an OTP/captcha page), fall
+        // back to the login observation still stored in `self.observation` for
+        // a fresh unresolved request. Never reuse the previously stored one.
+        let source_has_password = latest.has_password;
+        let fresh = if source_has_password {
+            latest.credential_request("", unix_millis())
+        } else {
+            self.observation
+                .as_ref()
+                .filter(|observation| observation.has_password)
+                .and_then(|observation| observation.credential_request("", unix_millis()))
+        };
+        if let Some(request) = fresh {
+            self.credential_request = Some(request);
+        }
+        self.force_handoff(method, reason, Some(latest.clone()))
     }
 
     fn observation_failure(&mut self, method: &str, error: &str) -> (u16, Value) {
@@ -749,6 +1066,13 @@ impl<H: Host> OperatorCore<H> {
             }
             Err(error) => return self.observation_failure(method, &error),
         }
+        if self.saved_login_notice.is_some() {
+            // The host completed the saved-credential login while grounding
+            // this action; the child action was planned for the old login page,
+            // so return the fresh safe observation instead of executing it.
+            let observation = self.observation.clone().expect("observation");
+            return self.ok_response(method, &observation, true);
+        }
         if let Err(error) = preflight_step(&self.tab_id, step) {
             return (400, error_response("param_error", &error));
         }
@@ -801,13 +1125,28 @@ impl<H: Host + Send + 'static> OperatorSession<H> {
     /// agent dir. On failure the owned tab is closed and no server/files
     /// remain (fail-closed).
     pub(super) fn prepare_with(host: H, data_dir: &Path) -> Result<Self, String> {
+        Self::prepare_with_credentials(host, data_dir, None)
+    }
+
+    /// Prepare one session with an optional host catalog database used for
+    /// exact-origin saved credential lookup. `None` keeps the legacy password
+    /// handoff path unchanged.
+    pub(super) fn prepare_with_credentials(
+        host: H,
+        data_dir: &Path,
+        credential_database: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let tab_id = host.tab_id().to_string();
         if tab_id.trim().is_empty() {
             let mut host = host;
             host.cleanup(&tab_id, false);
             return Err("browser operator: owned tab id is empty".to_string());
         }
-        let core = Arc::new(Mutex::new(OperatorCore::new(host, Limits::default())));
+        let core = Arc::new(Mutex::new(OperatorCore::with_credentials(
+            host,
+            Limits::default(),
+            credential_database,
+        )));
         let fail = |core: &Arc<Mutex<OperatorCore<H>>>, tab_id: &str| {
             let mut guard = core
                 .lock()
@@ -942,9 +1281,17 @@ impl BrowserOperatorHost {
     /// session. `data_dir` is the app data dir; every generated file lands
     /// under `<data_dir>/pi-subagents/agent`. On failure the owned tab is
     /// closed and no server or generated file remains.
-    pub(crate) fn prepare(app: &AppHandle, data_dir: &Path) -> Result<Self, String> {
+    pub(crate) fn prepare(
+        app: &AppHandle,
+        data_dir: &Path,
+        catalog_database: Option<&Path>,
+    ) -> Result<Self, String> {
         let host = AppHost::prepare(app)?;
-        let inner = OperatorSession::prepare_with(host, data_dir)?;
+        let inner = OperatorSession::prepare_with_credentials(
+            host,
+            data_dir,
+            catalog_database.map(Path::to_path_buf),
+        )?;
         Ok(Self { inner })
     }
 
