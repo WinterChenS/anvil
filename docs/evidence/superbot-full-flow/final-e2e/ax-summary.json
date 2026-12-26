@@ -1,0 +1,182 @@
+{
+  "_note": "Sanitized allowlisted evidence-token counts derived from raw ignored accessibility snapshots; raw text/prompt/completion/thinking is not committed.",
+  "snapshots": [
+    {
+      "file": "snap-c3-approval.json",
+      "native_nodes": 26,
+      "allowlisted_token_counts": {
+        "定时任务": 3,
+        "早间站会提醒": 3,
+        "已启用 0 项": 1,
+        "还没有启用的预定任务。": 1,
+        "确认动作：create_schedule": 2,
+        "批准执行": 1,
+        "拒绝": 1,
+        "Asia/Shanghai": 3,
+        "只读": 2,
+        "已启用": 2
+      }
+    },
+    {
+      "file": "snap-c6b.json",
+      "native_nodes": 46,
+      "allowlisted_token_counts": {
+        "定时任务": 4,
+        "早间站会提醒": 6,
+        "收起预定任务": 1,
+        "保存修改": 1,
+        "取消": 1,
+        "启用中": 3,
+        "已启用 1 项": 1,
+        "确认动作：create_schedule": 2,
+        "批准执行": 2,
+        "拒绝": 1,
+        "规则 0 9 * * 1-5": 1,
+        "下次运行 12/28 17:00": 1,
+        "Asia/Shanghai": 4,
+        "只读": 3,
+        "已启用": 2
+      }
+    },
+    {
+      "file": "snap-save2.json",
+      "native_nodes": 45,
+      "allowlisted_token_counts": {
+        "定时任务": 4,
+        "早间站会提醒": 3,
+        "站会提醒-已编辑": 4,
+        "收起预定任务": 1,
+        "保存修改": 1,
+        "取消": 1,
+        "已保存「站会提醒-已编辑」": 1,
+        "启用中": 3,
+        "已启用 1 项": 1,
+        "确认动作：create_schedule": 2,
+        "批准执行": 2,
+        "拒绝": 1,
+        "规则 30 8 * * 1-5": 1,
+        "下次运行 12/28 08:30": 1,
+        "Asia/Tokyo": 1,
+        "Asia/Shanghai": 3,
+        "只读": 3,
+        "已启用": 2
+      }
+    },
+    {
+      "file": "snap-toggle-off-2.json",
+      "native_nodes": 44,
+      "allowlisted_token_counts": {
+        "定时任务": 4,
+        "早间站会提醒": 3,
+        "站会提醒-已编辑": 3,
+        "收起预定任务": 1,
+        "保存修改": 1,
+        "取消": 1,
+        "已暂停": 5,
+        "已启用 0 项": 1,
+        "还没有启用的预定任务。": 1,
+        "确认动作：create_schedule": 2,
+        "批准执行": 2,
+        "拒绝": 1,
+        "规则 30 8 * * 1-5": 1,
+        "Asia/Tokyo": 1,
+        "Asia/Shanghai": 3,
+        "只读": 3,
+        "站会提醒-已编辑 已已暂停": 1,
+        "已启用": 2
+      }
+    },
+    {
+      "file": "snap-rtoggle-on-2.json",
+      "native_nodes": 45,
+      "allowlisted_token_counts": {
+        "定时任务": 4,
+        "早间站会提醒": 3,
+        "站会提醒-已编辑": 4,
+        "收起预定任务": 1,
+        "保存修改": 1,
+        "取消": 1,
+        "启用中": 4,
+        "已启用 1 项": 1,
+        "确认动作：create_schedule": 2,
+        "批准执行": 2,
+        "拒绝": 1,
+        "规则 30 8 * * 1-5": 1,
+        "下次运行 12/28 08:30": 1,
+        "Asia/Tokyo": 1,
+        "Asia/Shanghai": 3,
+        "只读": 3,
+        "站会提醒-已编辑 启用中": 1,
+        "已启用": 2
+      }
+    },
+    {
+      "file": "snap-rtoggle-off-2.json",
+      "native_nodes": 44,
+      "allowlisted_token_counts": {
+        "定时任务": 4,
+        "早间站会提醒": 3,
+        "站会提醒-已编辑": 3,
+        "收起预定任务": 1,
+        "保存修改": 1,
+        "取消": 1,
+        "已暂停": 5,
+        "已启用 0 项": 1,
+        "还没有启用的预定任务。": 1,
+        "确认动作：create_schedule": 2,
+        "批准执行": 2,
+        "拒绝": 1,
+        "规则 30 8 * * 1-5": 1,
+        "Asia/Tokyo": 1,
+        "Asia/Shanghai": 3,
+        "只读": 3,
+        "站会提醒-已编辑 已暂停": 1,
+        "已启用": 2
+      }
+    },
+    {
+      "file": "snap-cancel-after.json",
+      "native_nodes": 26,
+      "allowlisted_token_counts": {
+        "定时任务": 4,
+        "早间站会提醒": 3,
+        "站会提醒-已编辑": 2,
+        "查看预定任务": 1,
+        "已暂停": 1,
+        "已启用 0 项": 1,
+        "还没有启用的预定任务。": 1,
+        "确认动作：create_schedule": 2,
+        "批准执行": 2,
+        "拒绝": 1,
+        "规则 30 8 * * 1-5": 1,
+        "Asia/Tokyo": 1,
+        "Asia/Shanghai": 3,
+        "只读": 2,
+        "已启用": 2
+      }
+    },
+    {
+      "file": "snap-reopen1.json",
+      "native_nodes": 44,
+      "allowlisted_token_counts": {
+        "定时任务": 4,
+        "早间站会提醒": 3,
+        "站会提醒-已编辑": 2,
+        "收起预定任务": 1,
+        "保存修改": 1,
+        "取消": 1,
+        "已暂停": 4,
+        "已启用 0 项": 1,
+        "还没有启用的预定任务。": 1,
+        "确认动作：create_schedule": 2,
+        "批准执行": 2,
+        "拒绝": 1,
+        "规则 30 8 * * 1-5": 1,
+        "Asia/Tokyo": 1,
+        "Asia/Shanghai": 3,
+        "只读": 3,
+        "已启用": 2
+      }
+    }
+  ]
+}

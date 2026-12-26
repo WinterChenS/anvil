@@ -26,7 +26,8 @@ This record is cumulative and committed after each scenario; sections are marked
 |---|---|---|
 | A. U1 busy emoji + dot cycle (real UI) | **PASS** | see §3 |
 | B. U2 persistent pointer + tabs intact/cleanup (real UI) | **PASS** | see §4 |
-| C. Schedule card inline expand/edit on real `/superbot` | pending | recorded in later commit |
+| C. Schedule card inline expand/edit on real `/superbot` | **PASS** | see §5 |
+| C-fix. Real-desktop bug found (toggle notice duplicated `已`) | **FIXED** | source commit `d4319d6` + tests; re-verified live after dist rebuild/restart (`§5.6`, `§7`) |
 | D. V1 notification focus gate + Super Bot hook (desktop best effort) | pending | recorded in later commit |
 | E. Cleanup + final regression | pending | recorded in later commit |
 
@@ -55,19 +56,61 @@ Method: enabled Super Bot on `/superbot`; sent synthetic prompt asking for a rea
 - Cleanup/absence checks: `pi-subagents/agent/agents` empty (no `browser-operator.md`), `extensions` only pre-existing `subagent` (no `superbot-browser`), no child runner processes from the staged bundle after handoff, fixture server metadata log contains only `GET /slow 200` lines. (`superbot/browser/dedicated-blank.html` is the host-owned blank document, unchanged.)
 - Ordinary `/chat` browser GUI verification: NOT_RUN in this run (no real model/UI scenario for ordinary chat; code/tests unchanged and covered by existing frontend/Rust tests).
 
-## 5. Commands / exit codes (cumulative)
+## 5. Scenario C — Schedule card inline expand/edit on real `/superbot`
+
+Method (no fallback seed): real main Bot emitted a real `create_schedule` action through the real deepseek endpoint; the host prepared the approval card; the approval was clicked in the local UI; the real host executed `create_schedule` and persisted the schedule; the inline editor then used real `schedule_overview` / `schedule_save` / `schedule_toggle` calls. Synthetic prompt only (explicit name/cron/timeZone/prompt; no quotes), no real user data.
+
+### 5.1 Real create_schedule + approval
+
+- Assistant message `msg-15` requested `create_schedule`; host created approval `ap-17` title `确认动作：create_schedule` (preview: readonly schedule, Bot `Default Agent`, UTC offset 0) and task `task-16` (`action`, awaiting approval) with the confirmation card rendered inside the assistant bubble (`screenshots/08-schedule-approval-card.png`: 批准执行 / 拒绝, expiry/remaining).
+- Clicked `批准执行` at 22:56:22 local; `approvalHistory` recorded `ap-17` `approved` (decidedAt `1798296982392`), live approvals empty; `task-16` became `completed` (`已完成`) and attached a real `schedule` attachment: `scheduleId sch-1798296982394-20255-0`, name `早间站会提醒`, cron `0 9 * * 1-5`, detail `Asia/Shanghai`, nextRunAt `2026-12-28T09:00:00Z` (`screenshots/09-schedule-after-approve.png`, sidebar `已启用 1 项` + item).
+- Isolated `sessions.sqlite` `schedules` row: `id sch-1798296982394-20255-0`, `enabled 1`, `permission readonly`, `agent_id default` / `Default Agent`, `runtime_id pi` / `model auto/deepseek-v4.1-flash`, `time_zone Asia/Shanghai`, `utc_offset_minutes 0`, `next_run_at 2026-12-28T09:00:00Z`, `created_at 2026-12-26T14:56:22Z`.
+
+### 5.2 Inline expand (no route navigation)
+
+- Clicked the card button `查看预定任务` in the task bubble. Route marker stayed `SUPERBOT timeline · /superbot` before and after; no `/schedules` route, no hardcoded navigation; sidebar remained visible. Panel expanded inline (`loading` -> `ready` from real `schedule_overview`).
+- Fields reflected the real host row: 任务名称 `早间站会提醒`, 计划（cron） `0 9 * * 1-5`, 时区 `Asia/Shanghai`, 执行指令 `汇总今日站会待办并给出简短提醒。`, 启用状态 checked/启用中; facts Bot `Default Agent · default`, 模型 `pi/auto/deepseek-v4.1-flash`, 权限 `只读`, 输出位置 `—`, 下次运行 `12/28 17:00`, 上次运行 `—`, 上次状态 `—`, 任务 ID `sch-1798296982394-20255-0` (`screenshots/10-schedule-inline-expanded-edited.png`).
+- No raw i18n keys in any AX snapshot (`superbot.attachment.schedule` / `schedules.*` literal keys absent; `ax-summary.json` token counts only).
+
+### 5.3 Edit + real schedule_save + sidebar refresh
+
+- Edited all four fields in the inline panel via real keyboard input: name `站会提醒-已编辑`, cron `30 8 * * 1-5`, timezone `Asia/Tokyo`, prompt `汇总今日站会待办并提醒跟进。`. Composer draft `草稿保持可用` was typed while the panel was open and remained enabled/present.
+- Clicked `保存修改` at 22:59:47 local -> real `schedule_save`. Inline notice `已保存「站会提醒-已编辑」`; card heading/summary updated to `规则 30 8 * * 1-5 · 下次运行 12/28 08:30 · Asia/Tokyo`, cron hint `下次运行：12/28 08:30`; panel fields updated; sidebar 预定任务 refreshed: `已启用 1 项`, item `站会提醒-已编辑` / `30 8 * * 1-5` / `下次 12月28日 08:30` (`screenshots/11-schedule-inline-saved.png`).
+- Isolated `schedules` row after save: `name 站会提醒-已编辑`, `cron 30 8 * * 1-5`, `time_zone Asia/Tokyo`, `utc_offset_minutes 480`, `prompt 汇总今日站会待办并提醒跟进。`, `next_run_at 2026-12-28T00:30:00Z`, `updated_at 2026-12-26T14:59:47Z`, `created_at` unchanged. Observed behavior (existing schedules contract, not changed): inline save writes the current system UTC offset into `utcOffsetMinutes` (0 -> 480) and recomputes next run; `timeZone` is the stored display label. Composer draft still `草稿保持可用`.
+
+### 5.4 Toggle via real schedule_toggle (and real-desktop bug found)
+
+- Clicked the enabled switch: real `schedule_toggle enabled=false`; checkbox became unchecked/已暂停; sidebar refreshed to `已启用 0 项` + `还没有启用的预定任务。`; DB `enabled 0`, `next_run_at ''`.
+- **Bug observed in the real UI**: the inline notice read `站会提醒-已编辑 已已暂停` (AX token count; screenshot `12-schedule-toggle-paused-before-fix.png`) because `schedules.notice.toggleLive` zh template `{name} 已{state}` already had `已` and the state value is `已暂停`. This was pre-existing observation O6 in `docs/evidence/live-ui-report.md`; this run fixed it in source commit `d4319d6` (see §7) and re-verified live (below).
+- Fix re-verification: rebuilt frontend dist (index SHA `f1c11728…`), copied to temp worktree, restarted the same isolated app (same data; temp binary unchanged; `ANVIL_FRONTEND_DIST` override). Reopened the schedule panel from the persisted task: real row restored (edited values, 已暂停). Toggled on -> notice `站会提醒-已编辑 启用中`, sidebar `已启用 1 项` (`screenshots/14-schedule-toggle-enabled-after-fix.png`); toggled off -> notice `站会提醒-已编辑 已暂停`, sidebar `已启用 0 项` + empty copy (`screenshots/13-schedule-toggle-paused-after-fix.png`); DB `enabled 0`, `next_run_at ''` (`updated_at 2026-12-26T15:05:08Z`).
+
+### 5.5 Cancel discards + composer draft stays enabled
+
+- With the panel open, typed composer draft `草稿保持可用-2` and changed the name field to unsaved `不应保存的名称`. Clicked `取消`: panel collapsed back to the `查看预定任务` button, no save notice, no `schedule_save`; reopened panel shows saved name `站会提醒-已编辑`; DB unchanged (`站会提醒-已编辑` / `30 8 * * 1-5` / `Asia/Tokyo` / 480 / enabled 0); sidebar unchanged (`已启用 0 项` listing paused item); composer draft preserved and enabled (`screenshots/15-schedule-cancel-collapsed.png`, `16-schedule-reopened-saved.png`); draft cleared afterwards.
+
+### 5.6 Restart restore (supporting check)
+
+- After TERM + relaunch with the same isolated data (`screenshots/19-schedule-restart-restored.png`), timeline/task/approval/sidebar restored; expanding the persisted schedule attachment reloaded the real edited row from `schedule_overview`.
+
+## 6. Commands / exit codes (cumulative)
 
 | Command | Exit | Result |
 |---|---|---|
 | `CARGO_TARGET_DIR=/Volumes/work/anvil-target-final-e2e RUSTUP_AUTO_INSTALL=0 cargo build --locked --offline -p anvil` | 0 | Finished dev 27.14s; binary SHA recorded above |
 | `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3425/v1/models` | 0 | HTTP 200 real local endpoint |
 | `curl http://127.0.0.1:18475/start` | 0 | fixture HTTP 200 |
-| desktop interactions via `agent-desktop` (`snapshot --compact`, `click`, `type --headed`, `screenshot --window-id`, `focus-window`, `resize-window`) | — | scenario A/B checks as above |
+| desktop interactions via `agent-desktop` (`snapshot --compact`, `click`, `type --headed`, `screenshot --window-id`, `focus-window`, `resize-window`) | — | scenarios A/B/C checks as above |
+| `cd frontend && ./node_modules/.bin/vitest run src/pages/superbot/__tests__/scheduleInline.test.tsx src/i18n/__tests__/catalogue.test.ts src/pages/schedules/__tests__ --maxWorkers=2` (after fix) | 0 | 7 files / 95 tests passed (strengthened toggle notice assertions) |
+| `cd frontend && ./node_modules/.bin/tsc -b` (after fix) | 0 | clean |
+| `cd frontend && ./node_modules/.bin/vite build` (after fix) | 0 | built; dist index SHA `f1c11728…`; copied into temp worktree |
 
-## 6. Limitations
+## 7. Limitations
 
 - macOS arm64 isolated temp gate-open build only; production gate remains `false`/default `legacy`; Windows/Linux/macOS x64 not tested in this final run.
 - Catalog seed uses isolated DB provider-qualified row (known B4/PI-09 pattern); product catalog logic unchanged.
 - UI handoff task remains in `等待接管` status as in B4; kept-open tab was closed via the tab close button (no resume).
 - Ordinary `/chat` browser GUI verification NOT_RUN (no source changes to that path in this run; automated tests cover tab strip).
+- C: `timeZone` in the schedules contract is a stored display label; inline save writes the current system UTC offset to `utcOffsetMinutes` and recomputes next run (observed 0 -> 480 when saved from Asia/Shanghai system against Asia/Tokyo label). Existing schedules behavior, unchanged.
+- C: task attachment snapshot keeps the creation-time summary until the inline panel loads the real row (expanded panel and sidebar always show the real host row); persisted refresh covered by restart check.
+- C: no fake/seed method was needed — `create_schedule` was executed by the real model and host approval.
 - Screenshots are window-only images of the isolated synthetic fixture and local Super Bot UI (synthetic prompts/model replies only). Raw AX snapshots, raw logs, isolated DBs, temp `.app`/worktrees remain ignored locally and are not committed.

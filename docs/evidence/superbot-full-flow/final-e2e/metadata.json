@@ -6,11 +6,13 @@
   "temp_gate_patch": "temp-build.diff (2 lines: native_execution_enabled false->true and preflight executionEnabled matches constant; NOT committed)",
   "build": {
     "binary_sha256": "8ae39453881407c037b06e6f82a91b78b806f6f59ea20eb3f26036d10b9d8c57",
-    "frontend_index_sha256": "7caa3f6182baa035e5f500c12c7b97fba235d3fe9a3bd0ec46818a6f444b48b4",
     "pi_version": "1.11.0",
     "pi_subagents_version": "0.91.0",
     "node_version": "24.16.0",
-    "build_exit": 0
+    "build_exit": 0,
+    "frontend_index_sha256_pre_fix": "7caa3f6182baa035e5f500c12c7b97fba235d3fe9a3bd0ec46818a6f444b48b4",
+    "frontend_index_sha256_after_fix": "f1c11728d5190fc7ac6fbb62358de274f76de06e9dcd3a25146eb5b03bb94acb",
+    "frontend_note": "A/B and first C steps ran with dist built at b732816 (index 7caa3f61...); after one-line i18n copy fix, dist rebuilt (index f1c11728...) and copied into temp worktree; app restarted with same isolated data (ANVIL_FRONTEND_DIST runtime override; binary unchanged)."
   },
   "config": {
     "provider": "magpie",
@@ -191,7 +193,179 @@
     "04-pointer-persistent-11s.png": "05c5db7758cc714cfba96f69abbdb4c5dfbbd84683fc4c1bc38f5f610f42f492",
     "05-handoff-running-arrow.png": "17c4da1b024cbcf9b6ccab86c219e6d5b12be935eea0092de90d955638625f2f",
     "06-after-handoff-tab-normal.png": "4daee51d9169c7b1d6d0e0c818958b23b6d9a8b44336ca862f5f89e71ce67a72",
-    "07-after-close-clean.png": "4b5687fc32571856264e7f9ed8929bafd3e95e7d9a88dfd29037b3622da738ce"
+    "07-after-close-clean.png": "4b5687fc32571856264e7f9ed8929bafd3e95e7d9a88dfd29037b3622da738ce",
+    "08-schedule-approval-card.png": "bc91c19973718ce462b931fa2ed0daef31130f96b553a56960e493a4dd16b80e",
+    "09-schedule-after-approve.png": "e6527860106051e8361fc1087d08d35ab22e0f93d1bf5f445082294097b76529",
+    "10-schedule-inline-expanded-edited.png": "97e37c1337a048efd04e157bbbbb4f37dfb0a4a7c4b6097c6c74d6a7bbf4429f",
+    "11-schedule-inline-saved.png": "83272176fa63f286ce66d23d8870e125e83e0d224a6bf9c31dab579be4e9457a",
+    "12-schedule-toggle-paused-before-fix.png": "f28757e51a4598e941795cf7980f55a8202a83ee14644f7875fbe31d168e2e7e",
+    "13-schedule-toggle-paused-after-fix.png": "5ac94b7d8d3e9120bcc7b837d07bc1c778a8f725863628bc6c8e2e028c95e82f",
+    "14-schedule-toggle-enabled-after-fix.png": "c8d5a93ce600c336f6c5b7fae2bb679405d23c1361ca56501bb3eeff2d17b229",
+    "15-schedule-cancel-collapsed.png": "60507990fed14d320f178b7f475d32e4fff4bb966d586330d57950bd2f90aa74",
+    "16-schedule-reopened-saved.png": "0494543e4d9b097fb69570cd060aa04021c9cd0d970b2ee35b280214c740b191",
+    "19-schedule-restart-restored.png": "be1809d24175694aa0f647a7b84bddd6f2b86c1dcd3d139534191c2f73078aa5"
   },
-  "privacy": "Window-only screenshots of the isolated synthetic fixture and local Super Bot UI; synthetic prompts/model replies only (no real user data, no credentials, no API keys, no raw AX/meta, no prompt/completion logs committed)."
+  "privacy": "Window-only screenshots of the isolated synthetic fixture and local Super Bot UI; synthetic prompts/model replies only (no real user data, no credentials, no API keys, no raw AX/meta, no prompt/completion logs committed).",
+  "integration_heads": {
+    "base_build_head": "b732816fae8a67c2ade68fded2ac13e2800b02fb",
+    "fix_commit": "d4319d6"
+  },
+  "product_fix": {
+    "commit": "d4319d6",
+    "subject": "[SUPERBOT-FINAL] Fix duplicated status particle in schedule toggle notice",
+    "bug": "Real desktop inline schedule toggle notice rendered \"站会提醒-已编辑 已已暂停\" (zh template {name} 已{state} doubled the particle with state 已暂停; pre-existing observation O6 in docs/evidence/live-ui-report.md).",
+    "change": [
+      "frontend/src/i18n/catalogue.ts: schedules.notice.toggleLive zh template {name} 已{state} -> {name} {state}",
+      "frontend/src/pages/superbot/__tests__/scheduleInline.test.tsx: toggle notice exact-string assertions for 已暂停/启用中 plus negative 已已 assertions"
+    ],
+    "reverified": "after rebuilt dist + app restart: toggle on -> 站会提醒-已编辑 启用中, toggle off -> 站会提醒-已编辑 已暂停 in real UI; screenshots 12..14"
+  },
+  "scenario_c": {
+    "status": "PASS",
+    "name": "Schedule card inline expand/edit on real /superbot",
+    "method": "real main Bot create_schedule action via real deepseek endpoint (NOT seeded/fake): synthetic prompt with explicit name/cron/timeZone/prompt -> assistant msg-15 -> host approval card -> clicked 批准执行 -> real schedule_save/toggle via inline panel",
+    "create": {
+      "prompt_synthetic": true,
+      "assistant_message_id": "msg-15",
+      "approval_id": "ap-17",
+      "approval_title": "确认动作：create_schedule",
+      "approval_preview_observed": true,
+      "approval_decision": "approved",
+      "approval_clicked_local": "22:56:22",
+      "task_id": "task-16",
+      "task_kind": "action",
+      "task_title": "动作 create_schedule",
+      "task_status": "completed",
+      "task_detail": "已完成",
+      "attachment": {
+        "kind": "schedule",
+        "scheduleId": "sch-1798296982394-20255-0",
+        "name": "早间站会提醒",
+        "cron": "0 9 * * 1-5",
+        "detail": "Asia/Shanghai",
+        "nextRunAt": "2026-12-28T09:00:00Z"
+      },
+      "schedule_row_after_create": {
+        "id": "sch-1798296982394-20255-0",
+        "name": "早间站会提醒",
+        "cron": "0 9 * * 1-5",
+        "time_zone": "Asia/Shanghai",
+        "utc_offset_minutes": 0,
+        "agent_id": "default",
+        "agent_name": "Default Agent",
+        "runtime_id": "pi",
+        "model": "auto/deepseek-v4.1-flash",
+        "permission": "readonly",
+        "output_target": "",
+        "enabled": 1,
+        "next_run_at": "2026-12-28T09:00:00Z",
+        "created_at": "2026-12-26T14:56:22Z"
+      },
+      "screenshot": "screenshots/08-schedule-approval-card.png"
+    },
+    "inline_expand": {
+      "clicked": "查看预定任务",
+      "route_marker_before_and_after": "SUPERBOT timeline · /superbot",
+      "route_navigation": "none (URL route marker unchanged; no /schedules route; sidebar remained visible)",
+      "loading_state": "transient; panel data-load ready observed (facts rendered from schedule_overview)",
+      "fields_reflect_real_row": {
+        "任务名称": "早间站会提醒",
+        "计划（cron）": "0 9 * * 1-5",
+        "时区": "Asia/Shanghai",
+        "执行指令": "汇总今日站会待办并给出简短提醒。",
+        "enabled": true
+      },
+      "facts": {
+        "Bot": "Default Agent · default",
+        "模型": "pi/auto/deepseek-v4.1-flash",
+        "权限": "只读",
+        "输出位置": "—",
+        "下次运行": "12/28 17:00 (from 2026-12-28T09:00:00Z)",
+        "上次运行": "—",
+        "上次状态": "—",
+        "任务 ID": "sch-1798296982394-20255-0"
+      },
+      "screenshot": "screenshots/10-schedule-inline-expanded-edited.png"
+    },
+    "edit_save": {
+      "edited": {
+        "name": "站会提醒-已编辑",
+        "cron": "30 8 * * 1-5",
+        "timeZone": "Asia/Tokyo",
+        "prompt": "汇总今日站会待办并提醒跟进。"
+      },
+      "save_notice": "已保存「站会提醒-已编辑」",
+      "card_summary_after": "规则 30 8 * * 1-5 · 下次运行 12/28 08:30 · Asia/Tokyo",
+      "cron_hint_after": "分 时 日 月 周 · 下次运行：12/28 08:30",
+      "sidebar_after": "已启用 1 项; item 站会提醒-已编辑; 30 8 * * 1-5; 下次 12月28日 08:30",
+      "fields_after": {
+        "任务名称": "站会提醒-已编辑",
+        "计划（cron）": "30 8 * * 1-5",
+        "时区": "Asia/Tokyo",
+        "执行指令": "汇总今日站会待办并提醒跟进。"
+      },
+      "schedule_row_after_save": {
+        "id": "sch-1798296982394-20255-0",
+        "name": "站会提醒-已编辑",
+        "cron": "30 8 * * 1-5",
+        "time_zone": "Asia/Tokyo",
+        "utc_offset_minutes": 480,
+        "prompt": "汇总今日站会待办并提醒跟进。",
+        "enabled": 1,
+        "next_run_at": "2026-12-28T00:30:00Z",
+        "updated_at": "2026-12-26T14:59:47Z",
+        "created_at": "2026-12-26T14:56:22Z"
+      },
+      "observed_behavior_note": "inline save uses current system UTC offset for utcOffsetMinutes (0 -> 480) and recomputes next_run_at accordingly; timeZone is the stored display label (existing schedules contract, not changed).",
+      "screenshot": "screenshots/11-schedule-inline-saved.png"
+    },
+    "toggle": {
+      "pre_fix": {
+        "real_call": "schedule_toggle enabled=false",
+        "notice_ax": "站会提醒-已编辑 已已暂停",
+        "sidebar_after": "已启用 0 项; 还没有启用的预定任务。",
+        "db_after": {
+          "enabled": 0,
+          "next_run_at": ""
+        },
+        "screenshot": "screenshots/12-schedule-toggle-paused-before-fix.png"
+      },
+      "post_fix_restart": {
+        "same_isolated_data": "real row restored in panel (fields/edited values/paused)",
+        "toggle_on": {
+          "real_call": "schedule_toggle enabled=true",
+          "notice": "站会提醒-已编辑 启用中",
+          "sidebar": "已启用 1 项",
+          "screenshot": "screenshots/14-schedule-toggle-enabled-after-fix.png"
+        },
+        "toggle_off": {
+          "real_call": "schedule_toggle enabled=false",
+          "notice": "站会提醒-已编辑 已暂停",
+          "sidebar": "已启用 0 项; 还没有启用的预定任务。",
+          "screenshot": "screenshots/13-schedule-toggle-paused-after-fix.png"
+        }
+      }
+    },
+    "cancel": {
+      "unsaved_name_in_field": "不应保存的名称",
+      "save_notice_present": false,
+      "panel_collapsed": true,
+      "reopen_name_field": "站会提醒-已编辑",
+      "db_row_unchanged": true,
+      "sidebar_unchanged": "已启用 0 项; 站会提醒-已编辑 listed as paused",
+      "composer_draft_before_cancel": "草稿保持可用-2",
+      "composer_draft_after_cancel_and_reopen": "草稿保持可用-2",
+      "composer_enabled_during_panel": "yes (draft retained; cleared after check)",
+      "screenshots": [
+        "screenshots/15-schedule-cancel-collapsed.png",
+        "screenshots/16-schedule-reopened-saved.png"
+      ]
+    },
+    "i18n_raw_keys_in_ax": 0,
+    "hardcoded_route_navigation": false,
+    "restart_restored_schedule_state": {
+      "screenshot": "screenshots/19-schedule-restart-restored.png",
+      "note": "app restarted (TERM/relaunch) with same isolated data; task/approval/schedule persisted; row reloaded from schedule_overview"
+    }
+  }
 }
