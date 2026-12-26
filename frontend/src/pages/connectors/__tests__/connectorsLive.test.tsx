@@ -139,6 +139,42 @@ describe('live connector cards', () => {
     finish(view)
     await waitFor(() => expect(screen.getAllByTestId('connector-card')).toHaveLength(2))
   })
+
+  it('refreshes the open detail after toggling so the next press re-enables it', async () => {
+    const user = userEvent.setup()
+    let enabled = true
+    const toggles: Array<{ id?: string; enabled?: boolean }> = []
+    const row = () => ({ ...view, connectors: [record({ id: 'cn-toggle', name: '可切换连接器', enabled, state: 'declared', probedAt: null, calls: 0, lastCallAt: null })] })
+    ;(window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__ = {
+      invoke: async (command: string, args?: Record<string, unknown>) => {
+        if (command === 'connectors_overview') return row()
+        if (command === 'connector_toggle') {
+          toggles.push(args as { id?: string; enabled?: boolean })
+          enabled = Boolean(args?.enabled)
+          return row()
+        }
+        if (command === 'session_list') return { sessions: [], total: 0 }
+        if (command === 'session_projects') return []
+        return null
+      },
+    } as unknown as TauriInternals
+    renderPage()
+    await waitFor(() => expect(screen.getAllByTestId('connector-card')).toHaveLength(1))
+    await user.click(screen.getByTestId('connector-action-cn-toggle'))
+    let dialog = await screen.findByTestId('connector-dialog')
+    expect(dialog).toHaveTextContent('未校验')
+    expect(within(dialog).getByTestId('connector-toggle')).toHaveTextContent('停用')
+
+    await user.click(within(dialog).getByTestId('connector-toggle'))
+    await waitFor(() => expect(within(dialog).getByTestId('connector-toggle')).toHaveTextContent('启用'))
+    expect(dialog).toHaveTextContent('已停用')
+    expect(toggles[0]).toMatchObject({ id: 'cn-toggle', enabled: false })
+
+    await user.click(within(dialog).getByTestId('connector-toggle'))
+    await waitFor(() => expect(within(dialog).getByTestId('connector-toggle')).toHaveTextContent('停用'))
+    expect(dialog).toHaveTextContent('未校验')
+    expect(toggles[1]).toMatchObject({ id: 'cn-toggle', enabled: true })
+  })
 })
 
 describe('the sample connector page keeps its own layout', () => {

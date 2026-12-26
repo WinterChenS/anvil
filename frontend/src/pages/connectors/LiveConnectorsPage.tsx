@@ -258,6 +258,14 @@ export default function LiveConnectorsPage() {
     try {
       const next = await toggleConnector(connector.id, !connector.enabled)
       setView(next)
+      // The detail dialog renders its own snapshot of the row. Without this it
+      // kept the pre-toggle state, so its status text stayed stale and a second
+      // press sent the same flip again instead of re-enabling the connector.
+      setDetail((current) =>
+        current && current.id === connector.id
+          ? next.connectors.find((row) => row.id === current.id) ?? null
+          : current,
+      )
       setNotice(t(connector.enabled ? 'connectors.notice.disabled' : 'connectors.notice.enabled', { name: connector.name }))
     } catch (error) {
       setNotice(t('connectors.notice.failed', { message: error instanceof Error ? error.message : String(error) }))
