@@ -329,10 +329,11 @@ fn choose_pending_rejects_disabled_and_full_queue_without_touching_pending() {
         )
         .is_err()
     );
-    sb.command(json!({ "type": "configure", "enabled": true }), now + 2)
-        .expect("enable");
+    // Enable and fill the queue under one lock without waking the worker, so
+    // the full-queue guard is deterministic.
     {
         let mut inner = sb.lock();
+        inner.config.enabled = true;
         for index in 0..MAX_QUEUED_USER {
             inner.queue_user.push_back(QueuedInput {
                 text: format!("queued-{index}"),
