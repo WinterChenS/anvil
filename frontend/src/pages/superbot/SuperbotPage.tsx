@@ -1094,6 +1094,25 @@ export default function SuperbotPage() {
       .reverse()
       .find((message) => message.role === 'assistant')?.id ?? null
 
+  // A single animated emoji placeholder stands at the start of the pending
+  // assistant reply while a turn after the latest user message is still busy.
+  // It exposes no tool, action, thought or search-process text; task cards and
+  // approvals remain separate real records. It disappears as soon as the next
+  // assistant reply lands, the bot settles, is disabled or the read errors.
+  const lastUserIndex = snapshot
+    ? snapshot.messages.reduce((index, message, at) => (message.role === 'user' ? at : index), -1)
+    : -1
+  const assistantAfterUser =
+    snapshot !== null &&
+    lastUserIndex >= 0 &&
+    snapshot.messages.slice(lastUserIndex + 1).some((message) => message.role === 'assistant')
+  const showThinking =
+    snapshot?.enabled === true &&
+    snapshot.busy &&
+    readFailure === null &&
+    lastUserIndex >= 0 &&
+    !assistantAfterUser
+
   const entriesForTarget = (targetId: string): BubbleChoiceEntry[] => {
     if (!snapshot) return []
     const entries: BubbleChoiceEntry[] = []
@@ -1601,6 +1620,27 @@ export default function SuperbotPage() {
                       )
                     })}
                   </ol>
+                ) : null}
+
+                {showThinking ? (
+                  <div
+                    className="sb-message sb-message-assistant sb-message-thinking"
+                    data-role="assistant"
+                    data-testid="superbot-thinking-placeholder"
+                  >
+                    <div className="sb-bubble-wrap">
+                      <span className="sb-sr-only sb-role">{t('superbot.role.assistant')}</span>
+                      <div
+                        className="sb-bubble sb-bubble-assistant sb-thinking-bubble"
+                        role="status"
+                      >
+                        <span className="sb-thinking-emoji" aria-hidden="true">
+                          ✨
+                        </span>
+                        <span className="sb-sr-only">{t('superbot.thinking')}</span>
+                      </div>
+                    </div>
+                  </div>
                 ) : null}
 
                 {syntheticEntries.length > 0 ? (

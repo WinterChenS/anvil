@@ -1203,6 +1203,7 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.enable` | 启用超级 Bot | Enable Super Bot |
 | `superbot.disable` | 停用超级 Bot | Disable Super Bot |
 | `superbot.busy` | 超级 Bot 正在工作 | Super Bot is working |
+| `superbot.thinking` | 正在处理… | Working… |
 | `superbot.status.disabled` | 未启用 | Off |
 | `superbot.status.ready` | 已启用 | Ready |
 | `superbot.status.busy` | 工作中 | Working |

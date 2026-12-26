@@ -486,6 +486,7 @@ html[data-window-chrome="linux"] .sb-topbar {
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: var(--space-10) 0 var(--space-8);
+  scroll-behavior: smooth;
   scrollbar-gutter: stable;
 }
 
@@ -619,6 +620,33 @@ html[data-window-chrome="linux"] .sb-topbar {
   line-height: 1.65;
 }
 
+/* Subtle, transform/opacity-only entrances: no layout shift or overflow. */
+@keyframes sb-user-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes sb-assistant-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.sb-message-thinking {
+  align-items: flex-start;
+}
+
 .sb-role {
   font-weight: 600;
   letter-spacing: 0.01em;
@@ -628,16 +656,52 @@ html[data-window-chrome="linux"] .sb-topbar {
   border-radius: 18px;
   background: var(--accent-soft);
   color: var(--fg);
+  animation: sb-user-enter var(--motion-slow) var(--ease-emphasized) both;
 }
 
 .sb-bubble-assistant {
   border-radius: 18px;
   background: var(--surface-2);
   color: var(--fg);
+  animation: sb-assistant-enter var(--motion-slow) var(--ease-emphasized) both;
 }
 
 .sb-bubble-assistant.has-attachments {
   width: 100%;
+}
+
+/* Pending assistant reply: one quiet emoji placeholder, no process text. */
+.sb-thinking-bubble {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 52px;
+  padding: var(--space-3) var(--space-6);
+  line-height: 1;
+}
+
+.sb-thinking-emoji {
+  display: inline-block;
+  font-size: var(--text-xl);
+  line-height: 1.2;
+  will-change: transform;
+  animation: sb-thinking-bounce 1.4s var(--ease-standard) infinite;
+}
+
+@keyframes sb-thinking-bounce {
+  0%,
+  100% {
+    opacity: 0.72;
+    transform: translateY(0) scale(0.98);
+  }
+  45% {
+    opacity: 1;
+    transform: translateY(-4px) scale(1.04);
+  }
+  60% {
+    opacity: 1;
+    transform: translateY(-1px) rotate(-4deg) scale(1.02);
+  }
 }
 
 .sb-bubble-followup {
@@ -999,7 +1063,8 @@ html[data-window-chrome="linux"] .sb-topbar {
     background var(--motion-fast) var(--ease-standard),
     border-color var(--motion-fast) var(--ease-standard),
     color var(--motion-fast) var(--ease-standard),
-    opacity var(--motion-fast) var(--ease-standard);
+    opacity var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-standard);
 }
 
 .sb-approval-choice:hover:not(:disabled) {
@@ -1052,6 +1117,22 @@ html[data-window-chrome="linux"] .sb-topbar {
   display: inline-grid;
   place-items: center;
   color: currentColor;
+  animation: sb-check-pop var(--motion-base) var(--ease-emphasized) both;
+}
+
+@keyframes sb-check-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.7);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
 }
 
 .sb-approval-choice:focus-visible {
@@ -1792,8 +1873,20 @@ html[data-window-chrome="linux"] .sb-topbar {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .sb-stream {
+    scroll-behavior: auto;
+  }
+
   .sb-presence[data-status="busy"]::before,
-  .sb-settings-pop {
+  .sb-settings-pop,
+  .sb-message-user .sb-bubble-user,
+  .sb-message-assistant .sb-bubble-assistant,
+  .sb-thinking-emoji,
+  .sb-approval-check {
     animation: none;
+  }
+
+  .sb-approval-choice {
+    transition: none;
   }
 }
