@@ -73,7 +73,9 @@ html[data-window-chrome="linux"] .main {
    column into the header; leaving both would draw the column's own background
    as a band above a header of a different colour. */
 html[data-window-chrome="macos"] .main[data-route="chat"],
-html[data-window-chrome="linux"] .main[data-route="chat"] {
+html[data-window-chrome="linux"] .main[data-route="chat"],
+html[data-window-chrome="macos"] .main[data-route="superbot"],
+html[data-window-chrome="linux"] .main[data-route="superbot"] {
   padding-top: 0;
 }
 

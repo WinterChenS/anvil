@@ -1,21 +1,26 @@
-// The independent Super Bot timeline.
+// The independent Super Bot timeline, laid out as a chat-first page.
 //
-// One page, one timeline. The host owns state and authorizations; this page
-// only reads snapshots, sends explicit commands, shows read/command failures
-// and hands browser control back when the page is hidden, blurred or unmounted.
-// It never polls while disabled and never collects keystroke contents.
+// One page, one persistent conversation: a compact identity bar, one centred
+// scrollable stream whose bubbles and inline work cards carry the whole story,
+// and a composer anchored to the bottom. The host owns state and
+// authorizations; this page only reads snapshots, sends explicit commands,
+// shows read/command failures and hands browser control back when the page is
+// hidden, blurred or unmounted. It never polls while disabled and never
+// collects keystroke contents.
 
 import {
+  Fragment,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
   type FormEvent,
-  type KeyboardEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
 } from 'react'
 import { useI18n } from '../../i18n/LanguageProvider'
 import type { Language, MessageKey } from '../../i18n/catalogue'
+import Icon from '../../shell/Icon'
 import {
   BROWSER_SHOW_EVENT,
   BROWSER_TABS_EVENT,
@@ -38,6 +43,7 @@ import {
 } from '../../chat/client'
 import { browserPaneMode } from '../chat/browserPane'
 import { LiveBrowser } from '../chat/ChatRail'
+import { useAutoGrow } from '../chat/useAutoGrow'
 import { useSendShortcut } from '../../preferences/flags'
 import { SUPERBOT_ROUTE } from '../../shell/routes'
 import {
@@ -81,6 +87,13 @@ const TASK_STATUS_KEYS: Record<string, MessageKey> = {
 const ACTION_LIVE_STATUSES = ['queued', 'running', 'awaiting_approval']
 const BROWSER_LIVE_STATUSES = ['queued', 'running']
 
+/** Prompt starters only fill the composer; they never send on their own. */
+const STARTER_KEYS: MessageKey[] = [
+  'superbot.starter.models',
+  'superbot.starter.bots',
+  'superbot.starter.tasks',
+]
+
 function isLiveTask(task: SuperbotTask): boolean {
   return task.kind === 'browser'
     ? BROWSER_LIVE_STATUSES.includes(task.status)
@@ -105,6 +118,27 @@ function formatRemaining(remainingMs: number): string {
 }
 
 type RunCommand = (key: string | null, command: SuperbotCommand) => Promise<boolean>
+type ApprovalDecision = 'approve' | 'reject'
+
+// Optimistic, session-only state for a selected approval choice. The host
+// resolves approvals through `decide`; until a host-persisted resolved-choice
+// history exists, this keeps the original choice visible in its selected
+// state and echoes the selected label as a user bubble for this page session
+// only (never written to host state, cleared on unmount/reload).
+interface LocalChoice {
+  approval: SuperbotSnapshot['approvals'][number]
+  decision: ApprovalDecision
+  attachTo: string
+  phase: 'pending' | 'selected'
+}
+
+interface BubbleChoiceEntry {
+  approval: SuperbotSnapshot['approvals'][number]
+  selected: ApprovalDecision | null
+  resolved: boolean
+}
+
+const SYNTHETIC_APPROVAL_ATTACH = 'superbot:approval-synthetic'
 
 function TaskCard({
   task,
@@ -138,8 +172,12 @@ function TaskCard({
       className={`sb-task${live ? ' is-live' : ''}`}
       data-testid={`superbot-task-${task.id}`}
       data-status={task.status}
+      data-kind={task.kind}
     >
       <header className="sb-task-head">
+        <span className="sb-task-kind" aria-hidden="true">
+          <Icon name={task.kind === 'browser' ? 'globe' : 'zap'} size={14} />
+        </span>
         <h3>{task.title}</h3>
         <span className="sb-task-badges">
           <span className="sb-badge">{t(TASK_KIND_KEYS[task.kind])}</span>
@@ -249,6 +287,146 @@ function TaskCard({
   )
 }
 
+type Translate = (key: MessageKey, params?: Record<string, string | number>) => string
+
+function ApprovalDecisionCard({
+  approval,
+  now,
+  pending,
+  selected,
+  resolved,
+  onDecide,
+  t,
+  language,
+}: {
+  approval: SuperbotSnapshot['approvals'][number]
+  now: number
+  pending: Record<string, boolean>
+  selected: ApprovalDecision | null
+  resolved: boolean
+  onDecide: (approval: SuperbotSnapshot['approvals'][number], decision: ApprovalDecision) => void
+  t: Translate
+  language: Language
+}) {
+  const expired = selected === null && now >= approval.expiresAt
+  const decideKey = `decide:${approval.id}`
+  const locked = selected !== null || Boolean(pending[decideKey])
+  const approveSelected = selected === 'approve'
+  const rejectSelected = selected === 'reject'
+  return (
+    <article
+      className={`sb-approval${expired ? ' is-expired' : ''}${selected !== null ? ' is-resolved' : ''}`}
+      data-testid={`superbot-approval-${approval.id}`}
+      data-expired={expired ? 'true' : 'false'}
+      data-selected={selected ?? 'none'}
+      data-resolved={resolved ? 'true' : 'false'}
+    >
+      <header className="sb-approval-head">
+        <span className="sb-approval-icon" aria-hidden="true">
+          <Icon name="shield" size={13} />
+        </span>
+        <h3>{approval.title}</h3>
+      </header>
+      <p className="sb-approval-preview selectable">{approval.preview}</p>
+      {selected === null ? (
+        <p className="sb-approval-meta">
+          <time dateTime={new Date(approval.expiresAt).toISOString()}>
+            {t('superbot.approval.expires', {
+              time: formatClock(approval.expiresAt, language),
+            })}
+          </time>
+          <span className="sb-approval-sep" aria-hidden="true">
+            ·
+          </span>
+          <span
+            className="sb-approval-remaining"
+            role="timer"
+            data-testid={`superbot-approval-remaining-${approval.id}`}
+          >
+            {expired
+              ? t('superbot.approval.expired')
+              : t('superbot.approval.remaining', {
+                  remaining: formatRemaining(approval.expiresAt - now),
+                })}
+          </span>
+        </p>
+      ) : null}
+      <div className="sb-approval-actions">
+        <button
+          type="button"
+          className={`sb-approval-choice is-primary${approveSelected ? ' is-selected' : ''}${selected === 'reject' ? ' is-dimmed' : ''}`}
+          data-testid={`superbot-approve-${approval.id}`}
+          aria-pressed={approveSelected}
+          disabled={expired || locked}
+          onClick={() => onDecide(approval, 'approve')}
+        >
+          <span>{t('superbot.approval.approve')}</span>
+          {approveSelected ? (
+            <span className="sb-approval-check" aria-hidden="true">
+              <Icon name="check" size={13} />
+            </span>
+          ) : null}
+        </button>
+        <button
+          type="button"
+          className={`sb-approval-choice${rejectSelected ? ' is-selected' : ''}${selected === 'approve' ? ' is-dimmed' : ''}`}
+          data-testid={`superbot-reject-${approval.id}`}
+          aria-pressed={rejectSelected}
+          disabled={expired || locked}
+          onClick={() => onDecide(approval, 'reject')}
+        >
+          <span>{t('superbot.approval.reject')}</span>
+          {rejectSelected ? (
+            <span className="sb-approval-check" aria-hidden="true">
+              <Icon name="check" size={13} />
+            </span>
+          ) : null}
+        </button>
+      </div>
+    </article>
+  )
+}
+
+// The single attachment slot inside an assistant bubble. Approval decisions
+// live here now; future rich attachments (HTML artifact, scheduled task,
+// image gallery, file and secure-login cards) join this same container so a
+// decision or artifact always reads as part of the Super Bot reply.
+function BubbleAttachments({
+  entries,
+  now,
+  pending,
+  onDecide,
+  t,
+  language,
+}: {
+  entries: BubbleChoiceEntry[]
+  now: number
+  pending: Record<string, boolean>
+  onDecide: (approval: SuperbotSnapshot['approvals'][number], decision: ApprovalDecision) => void
+  t: Translate
+  language: Language
+}) {
+  if (entries.length === 0) return null
+  return (
+    <div className="sb-bubble-attachments" data-testid="superbot-bubble-attachments">
+      {entries.map((entry) => (
+        <ApprovalDecisionCard
+          key={entry.approval.id}
+          approval={entry.approval}
+          now={now}
+          pending={pending}
+          selected={entry.selected}
+          resolved={entry.resolved}
+          onDecide={onDecide}
+          t={t}
+          language={language}
+        />
+      ))}
+      <p className="sb-hint">{t('superbot.approval.hint')}</p>
+    </div>
+  )
+}
+
 export default function SuperbotPage() {
   const { t, language } = useI18n()
   const [sendShortcut] = useSendShortcut()
@@ -261,6 +439,9 @@ export default function SuperbotPage() {
   const [idleDraft, setIdleDraft] = useState('')
   const [idleError, setIdleError] = useState(false)
   const [now, setNow] = useState(() => Date.now())
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [showJump, setShowJump] = useState(false)
+  const [localChoices, setLocalChoices] = useState<Record<string, LocalChoice>>({})
   const [browserPaneOpen, setBrowserPaneOpen] = useState(false)
   const [browserTabs, setBrowserTabs] = useState<BrowserTabInfo[]>([])
   const [browserActiveId, setBrowserActiveId] = useState<string | null>(null)
@@ -271,11 +452,21 @@ export default function SuperbotPage() {
   browserTabsRef.current = browserTabs
   browserActiveIdRef.current = browserActiveId
 
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const sizerRef = useRef<HTMLDivElement>(null)
+  const streamRef = useRef<HTMLDivElement>(null)
+  const stickToBottomRef = useRef(true)
+  const settingsAnchorRef = useRef<HTMLDivElement>(null)
+  const settingsButtonRef = useRef<HTMLButtonElement>(null)
+
+  useAutoGrow(textareaRef, sizerRef, composer)
+
   const mountedRef = useRef(true)
   const seqRef = useRef(0)
   const appliedSeqRef = useRef(0)
   const hasSnapshotRef = useRef(false)
   const pendingRef = useRef<Set<string>>(new Set())
+  const localChoicesRef = useRef<Record<string, LocalChoice>>({})
 
   const commitSnapshot = useCallback((token: number, next: SuperbotSnapshot): boolean => {
     if (!mountedRef.current || token < appliedSeqRef.current) return false
@@ -369,6 +560,45 @@ export default function SuperbotPage() {
       }
     },
     [commitSnapshot],
+  )
+
+  const decideApproval = useCallback(
+    async (
+      attachTo: string,
+      approval: SuperbotSnapshot['approvals'][number],
+      decision: ApprovalDecision,
+    ) => {
+      const id = approval.id
+      const key = `decide:${id}`
+      if (localChoicesRef.current[id] || pendingRef.current.has(key)) return
+      localChoicesRef.current = {
+        ...localChoicesRef.current,
+        [id]: { approval: { ...approval }, decision, attachTo, phase: 'pending' },
+      }
+      if (mountedRef.current) setLocalChoices(localChoicesRef.current)
+      const ok = await sendCommand(key, {
+        type: 'decide',
+        id,
+        approve: decision === 'approve',
+      })
+      if (!mountedRef.current) return
+      const current = localChoicesRef.current[id]
+      if (ok) {
+        if (current) {
+          localChoicesRef.current = {
+            ...localChoicesRef.current,
+            [id]: { ...current, phase: 'selected' },
+          }
+          setLocalChoices(localChoicesRef.current)
+        }
+        return
+      }
+      const next = { ...localChoicesRef.current }
+      delete next[id]
+      localChoicesRef.current = next
+      setLocalChoices(next)
+    },
+    [sendCommand],
   )
 
   const commitBrowserTabs = useCallback(
@@ -674,6 +904,78 @@ export default function SuperbotPage() {
     return () => window.clearInterval(timer)
   }, [approvalCount])
 
+  // Settings are a local popover: opening or closing it never reads or writes
+  // host state. Outside clicks and Escape dismiss it, and Escape only returns
+  // focus to the trigger when focus was inside settings, so a draft in the
+  // composer keeps its focus otherwise.
+  useEffect(() => {
+    if (!settingsOpen) return
+    const onPointerDown = (event: Event) => {
+      const anchor = settingsAnchorRef.current
+      if (anchor && event.target instanceof Node && anchor.contains(event.target)) return
+      setSettingsOpen(false)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      const anchor = settingsAnchorRef.current
+      const active = document.activeElement
+      if (anchor && active instanceof Node && anchor.contains(active)) {
+        event.preventDefault()
+        event.stopPropagation()
+        settingsButtonRef.current?.focus()
+      }
+      setSettingsOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [settingsOpen])
+
+  // The conversation follows new work while the reader stays near the tail;
+  // scrolling up into history leaves the position alone. A disabled page
+  // always starts at its welcome explanation, even when old records remain.
+  const streamContentKey = snapshot
+    ? `${snapshot.enabled ? 'on' : 'off'}:${snapshot.messages.length}:${snapshot.tasks.length}:${snapshot.approvals.length}`
+    : ''
+  const lastEnabledRef = useRef<boolean | null>(null)
+  useEffect(() => {
+    const stream = streamRef.current
+    if (!stream || !snapshot) return
+    if (!snapshot.enabled) {
+      stream.scrollTop = 0
+      lastEnabledRef.current = false
+      setShowJump(false)
+      return
+    }
+    if (lastEnabledRef.current !== true) {
+      stickToBottomRef.current = true
+      lastEnabledRef.current = true
+    }
+    if (stickToBottomRef.current) {
+      stream.scrollTop = stream.scrollHeight
+      setShowJump(false)
+    }
+  }, [streamContentKey])
+
+  const onStreamScroll = () => {
+    const stream = streamRef.current
+    if (!stream) return
+    const distance = stream.scrollHeight - stream.scrollTop - stream.clientHeight
+    stickToBottomRef.current = distance <= 80
+    setShowJump(distance > 160 && stream.scrollHeight > stream.clientHeight + 80)
+  }
+
+  const jumpToLatest = () => {
+    const stream = streamRef.current
+    if (!stream) return
+    stream.scrollTop = stream.scrollHeight
+    stickToBottomRef.current = true
+    setShowJump(false)
+  }
+
   const toggleEnabled = () => {
     if (!snapshot || pendingRef.current.has('enable')) return
     void sendCommand('enable', { type: 'configure', enabled: !snapshot.enabled })
@@ -696,7 +998,7 @@ export default function SuperbotPage() {
     if (ok && mountedRef.current) setComposer('')
   }
 
-  const onComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+  const onComposerKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key !== 'Enter' || event.nativeEvent.isComposing) return
     if (sendShortcut === 'enter') {
       if (event.shiftKey) return
@@ -710,6 +1012,11 @@ export default function SuperbotPage() {
     }
   }
 
+  const pickStarter = (key: MessageKey) => {
+    setComposer(t(key))
+    textareaRef.current?.focus()
+  }
+
   // Running/queued browser tasks pin the pane open: the sub-agent must have a
   // visible right-side view to act on. A handed-off task is terminal for the
   // host, so the pane stays open only while the user keeps it open and may be
@@ -721,6 +1028,75 @@ export default function SuperbotPage() {
     ) ?? false
   const showBrowserPane = enabled && (browserTaskRunning || browserPaneOpen)
 
+  const liveTasks = snapshot ? snapshot.tasks.filter(isLiveTask) : []
+  const hasLiveTasks = liveTasks.length > 0
+
+  // An `awaiting_approval` action task is the host's bookkeeping twin of the
+  // approval card rendered inside the latest assistant bubble. Showing both
+  // repeats one decision as two cards, so the task card yields to the
+  // in-bubble approval while approvals exist; a task with no approval (older
+  // or partial snapshot) still shows its own card.
+  const inlineTasks = snapshot
+    ? snapshot.tasks.filter(
+        (task) => !(task.status === 'awaiting_approval' && snapshot.approvals.length > 0),
+      )
+    : []
+
+  const presenceStatus = !snapshot
+    ? 'disabled'
+    : !snapshot.enabled
+      ? 'disabled'
+      : snapshot.busy
+        ? 'busy'
+        : 'ready'
+  const presenceKey: MessageKey =
+    presenceStatus === 'busy'
+      ? 'superbot.status.busy'
+      : presenceStatus === 'ready'
+        ? 'superbot.status.ready'
+        : 'superbot.status.disabled'
+
+  const showEmptyWelcome =
+    snapshot?.enabled === true &&
+    snapshot.messages.length === 0 &&
+    snapshot.tasks.length === 0 &&
+    snapshot.approvals.length === 0 &&
+    Object.keys(localChoices).length === 0
+
+  // Pending approvals answer the most recent Super Bot reply, so their
+  // decision cards render inside that assistant bubble. A snapshot with no
+  // assistant message still gets an assistant bubble carrying the decision.
+  // Locally selected choices stay attached to the reply they were chosen on,
+  // so the original card remains visible in its selected state.
+  const lastAssistantId =
+    snapshot?.messages
+      .slice()
+      .reverse()
+      .find((message) => message.role === 'assistant')?.id ?? null
+
+  const entriesForTarget = (targetId: string): BubbleChoiceEntry[] => {
+    if (!snapshot) return []
+    const entries: BubbleChoiceEntry[] = []
+    const currentTarget = lastAssistantId ?? SYNTHETIC_APPROVAL_ATTACH
+    if (targetId === currentTarget) {
+      for (const approval of snapshot.approvals) {
+        const local = localChoices[approval.id]
+        entries.push({
+          approval,
+          selected: local?.phase === 'pending' ? local.decision : null,
+          resolved: false,
+        })
+      }
+    }
+    for (const choice of Object.values(localChoices)) {
+      if (choice.attachTo !== targetId) continue
+      if (snapshot.approvals.some((approval) => approval.id === choice.approval.id)) continue
+      entries.push({ approval: choice.approval, selected: choice.decision, resolved: true })
+    }
+    return entries
+  }
+  const syntheticEntries = entriesForTarget(SYNTHETIC_APPROVAL_ATTACH)
+
   const pageState = snapshot
     ? readFailure
       ? 'stale'
@@ -730,6 +1106,40 @@ export default function SuperbotPage() {
     : readFailure
       ? 'error'
       : 'loading'
+
+  const staleAlert =
+    snapshot !== null && readFailure !== null ? (
+      <div className="sb-alert sb-alert-warn" role="alert" data-testid="superbot-error" data-stale="true">
+        <span>
+          {readFailure.kind === 'host'
+            ? t('superbot.hostUnavailable')
+            : t('superbot.refreshFailed', { message: readFailure.message })}
+        </span>
+        <button
+          type="button"
+          className="sb-btn sb-btn-sm"
+          data-testid="superbot-retry"
+          onClick={() => void refresh()}
+        >
+          {t('superbot.retry')}
+        </button>
+      </div>
+    ) : null
+
+  const actionAlert =
+    actionFailure !== null ? (
+      <div className="sb-alert sb-alert-danger" role="alert" data-testid="superbot-action-error">
+        <span>{t('superbot.actionFailed', { message: actionFailure })}</span>
+        <button
+          type="button"
+          className="sb-btn sb-btn-sm sb-btn-ghost"
+          aria-label={t('superbot.error.dismiss')}
+          onClick={() => setActionFailure(null)}
+        >
+          {t('superbot.dismiss')}
+        </button>
+      </div>
+    ) : null
 
   return (
     <section
@@ -742,21 +1152,159 @@ export default function SuperbotPage() {
       <span className="sb-sr-only" id="route-marker" data-testid="page-marker">
         {SUPERBOT_ROUTE.marker}
       </span>
-      <header className="sb-head">
-        <div className="sb-head-copy">
-          <h1>{t('page.superbot.title')}</h1>
-          <p className="sb-subtitle">{t('superbot.subtitle')}</p>
+      <header className="sb-topbar" data-testid="superbot-topbar">
+        <div className="sb-topbar-id">
+          <span className="sb-brand-mark" aria-hidden="true">
+            <Icon name="sparkle" size={15} />
+          </span>
+          <div className="sb-topbar-title">
+            <h1>{t('page.superbot.title')}</h1>
+            {snapshot ? (
+              <span
+                className="sb-presence"
+                data-status={presenceStatus}
+                data-testid="superbot-presence"
+              >
+                {t(presenceKey)}
+              </span>
+            ) : null}
+          </div>
         </div>
         {snapshot ? (
-          <div className="sb-head-actions">
+          <div className="sb-topbar-actions">
             {snapshot.busy ? (
               <span className="sb-status-pill" role="status" data-testid="superbot-busy">
                 {t('superbot.busy')}
               </span>
             ) : null}
+            {snapshot.enabled && hasLiveTasks ? (
+              <button
+                type="button"
+                className="sb-btn sb-btn-sm sb-btn-danger"
+                data-testid="superbot-stop-all"
+                disabled={Boolean(pending['stop-all'])}
+                onClick={() => void sendCommand('stop-all', { type: 'stop' })}
+              >
+                <Icon name="stop" size={12} />
+                <span>{t('superbot.task.stopAll')}</span>
+              </button>
+            ) : null}
+            <div className="sb-settings-wrap" ref={settingsAnchorRef}>
+              <button
+                ref={settingsButtonRef}
+                type="button"
+                className="sb-btn sb-btn-sm sb-btn-ghost"
+                data-testid="superbot-settings-toggle"
+                aria-haspopup="dialog"
+                aria-expanded={settingsOpen}
+                aria-controls="sb-settings-panel"
+                onClick={() => setSettingsOpen((open) => !open)}
+              >
+                <Icon name="settings" size={13} />
+                <span className="sb-settings-label">{t('superbot.settings.button')}</span>
+              </button>
+              {settingsOpen ? (
+                <div
+                  className="sb-settings-pop"
+                  id="sb-settings-panel"
+                  role="dialog"
+                  aria-modal="false"
+                  aria-labelledby="sb-settings-title"
+                  data-testid="superbot-settings-popover"
+                >
+                  <header className="sb-settings-head">
+                    <h2 id="sb-settings-title">{t('superbot.settings.title')}</h2>
+                    <button
+                      type="button"
+                      className="sb-iconbtn"
+                      aria-label={t('superbot.settings.close')}
+                      data-testid="superbot-settings-close"
+                      onClick={() => {
+                        settingsButtonRef.current?.focus()
+                        setSettingsOpen(false)
+                      }}
+                    >
+                      <Icon name="x" size={14} />
+                    </button>
+                  </header>
+                  <div className="sb-setting-row">
+                    <div className="sb-setting-copy">
+                      <span id="sb-proactive-label" className="sb-setting-label">
+                        {t('superbot.proactive.label')}
+                      </span>
+                      <p id="sb-proactive-hint" className="sb-hint">
+                        {t('superbot.proactive.hint')}
+                      </p>
+                    </div>
+                    <button
+                      id="sb-proactive-switch"
+                      type="button"
+                      role="switch"
+                      className={`sb-switch${snapshot.proactive ? ' is-on' : ''}`}
+                      aria-checked={snapshot.proactive}
+                      aria-labelledby="sb-proactive-label"
+                      aria-describedby="sb-proactive-hint"
+                      data-testid="superbot-proactive-toggle"
+                      disabled={!snapshot.enabled || Boolean(pending['proactive'])}
+                      onClick={() => {
+                        if (pendingRef.current.has('proactive')) return
+                        void sendCommand('proactive', { type: 'configure', proactive: !snapshot.proactive })
+                      }}
+                    >
+                      <span aria-hidden="true" />
+                    </button>
+                  </div>
+                  <form
+                    className="sb-setting-row sb-idle-form"
+                    data-testid="superbot-idle-form"
+                    noValidate
+                    onSubmit={(event: FormEvent) => {
+                      event.preventDefault()
+                      submitIdle()
+                    }}
+                  >
+                    <div className="sb-setting-copy">
+                      <label htmlFor="sb-idle-input" className="sb-setting-label">
+                        {t('superbot.idle.label')}
+                      </label>
+                    </div>
+                    <div className="sb-idle-controls">
+                      <input
+                        id="sb-idle-input"
+                        className="sb-input sb-input-number"
+                        type="number"
+                        min={1}
+                        max={1440}
+                        step={1}
+                        data-testid="superbot-idle-input"
+                        value={idleDraft}
+                        disabled={!snapshot.enabled || Boolean(pending['idle'])}
+                        aria-invalid={idleError}
+                        onChange={(event) => {
+                          setIdleError(false)
+                          setIdleDraft(event.target.value)
+                        }}
+                      />
+                      <button
+                        type="submit"
+                        className="sb-btn sb-btn-sm"
+                        disabled={!snapshot.enabled || Boolean(pending['idle'])}
+                      >
+                        {t('superbot.idle.apply')}
+                      </button>
+                    </div>
+                    {idleError ? (
+                      <p className="sb-error-inline" role="alert" data-testid="superbot-idle-error">
+                        {t('superbot.idle.invalid')}
+                      </p>
+                    ) : null}
+                  </form>
+                </div>
+              ) : null}
+            </div>
             <button
               type="button"
-              className={`sb-btn${snapshot.enabled ? '' : ' sb-btn-primary'}`}
+              className={`sb-btn sb-btn-sm${snapshot.enabled ? '' : ' sb-btn-primary'}`}
               data-testid="superbot-enable-toggle"
               disabled={Boolean(pending['enable'])}
               onClick={toggleEnabled}
@@ -767,38 +1315,14 @@ export default function SuperbotPage() {
         ) : null}
       </header>
 
-      {readFailure && snapshot === null ? (
-        <div className="sb-alert sb-alert-danger" role="alert" data-testid="superbot-error">
-          <span>
-            {readFailure.kind === 'host'
-              ? t('superbot.hostUnavailable')
-              : t('superbot.readFailed', { message: readFailure.message })}
-          </span>
-          <button
-            type="button"
-            className="sb-btn sb-btn-sm"
-            data-testid="superbot-retry"
-            onClick={() => void refresh()}
-          >
-            {t('superbot.retry')}
-          </button>
-        </div>
-      ) : null}
-
-      {loading && snapshot === null && readFailure === null ? (
-        <div className="sb-loading" role="status" data-testid="superbot-loading">
-          {t('superbot.loading')}
-        </div>
-      ) : null}
-
-      {snapshot !== null ? (
-        <div className="sb-body">
-          {readFailure !== null ? (
-            <div className="sb-alert sb-alert-warn" role="alert" data-testid="superbot-error" data-stale="true">
+      {snapshot === null ? (
+        <div className="sb-state">
+          {readFailure ? (
+            <div className="sb-alert sb-alert-danger" role="alert" data-testid="superbot-error">
               <span>
                 {readFailure.kind === 'host'
                   ? t('superbot.hostUnavailable')
-                  : t('superbot.refreshFailed', { message: readFailure.message })}
+                  : t('superbot.readFailed', { message: readFailure.message })}
               </span>
               <button
                 type="button"
@@ -810,312 +1334,380 @@ export default function SuperbotPage() {
               </button>
             </div>
           ) : null}
-
-          {actionFailure !== null ? (
-            <div className="sb-alert sb-alert-danger" role="alert" data-testid="superbot-action-error">
-              <span>{t('superbot.actionFailed', { message: actionFailure })}</span>
-              <button
-                type="button"
-                className="sb-btn sb-btn-sm sb-btn-ghost"
-                aria-label={t('superbot.error.dismiss')}
-                onClick={() => setActionFailure(null)}
-              >
-                {t('superbot.dismiss')}
-              </button>
+          {loading && readFailure === null ? (
+            <div className="sb-loading" role="status" data-testid="superbot-loading">
+              {t('superbot.loading')}
             </div>
           ) : null}
-
-          {!snapshot.enabled ? (
-            <div className="sb-banner" role="status" data-testid="superbot-disabled">
-              <strong>{t('superbot.disabled.title')}</strong>
-              <p>{t('superbot.disabled.body')}</p>
-            </div>
-          ) : null}
-
-          <section className="sb-settings" aria-labelledby="sb-settings-title">
-            <h2 id="sb-settings-title">{t('superbot.settings.title')}</h2>
-            <div className="sb-setting-row">
-              <div className="sb-setting-copy">
-                <span id="sb-proactive-label" className="sb-setting-label">
-                  {t('superbot.proactive.label')}
-                </span>
-                <p id="sb-proactive-hint" className="sb-hint">
-                  {t('superbot.proactive.hint')}
-                </p>
+        </div>
+      ) : (
+        <div className={`sb-layout${showBrowserPane ? ' has-browser' : ''}`} data-testid="superbot-layout">
+          <div className="sb-chat-col">
+            {staleAlert || actionAlert ? (
+              <div className="sb-notices">
+                {staleAlert}
+                {actionAlert}
               </div>
-              <button
-                id="sb-proactive-switch"
-                type="button"
-                role="switch"
-                className={`sb-switch${snapshot.proactive ? ' is-on' : ''}`}
-                aria-checked={snapshot.proactive}
-                aria-labelledby="sb-proactive-label"
-                aria-describedby="sb-proactive-hint"
-                data-testid="superbot-proactive-toggle"
-                disabled={!snapshot.enabled || Boolean(pending['proactive'])}
-                onClick={() => {
-                  if (pendingRef.current.has('proactive')) return
-                  void sendCommand('proactive', { type: 'configure', proactive: !snapshot.proactive })
-                }}
-              >
-                <span aria-hidden="true" />
-              </button>
-            </div>
-            <form
-              className="sb-setting-row sb-idle-form"
-              data-testid="superbot-idle-form"
-              noValidate
-              onSubmit={(event: FormEvent) => {
-                event.preventDefault()
-                submitIdle()
-              }}
+            ) : null}
+            <div
+              className="sb-stream"
+              role="region"
+              aria-label={t('superbot.timeline.title')}
+              data-testid="superbot-timeline"
+              ref={streamRef}
+              onScroll={onStreamScroll}
             >
-              <div className="sb-setting-copy">
-                <label htmlFor="sb-idle-input" className="sb-setting-label">
-                  {t('superbot.idle.label')}
-                </label>
-              </div>
-              <div className="sb-idle-controls">
-                <input
-                  id="sb-idle-input"
-                  className="sb-input sb-input-number"
-                  type="number"
-                  min={1}
-                  max={1440}
-                  step={1}
-                  data-testid="superbot-idle-input"
-                  value={idleDraft}
-                  disabled={!snapshot.enabled || Boolean(pending['idle'])}
-                  aria-invalid={idleError}
-                  onChange={(event) => {
-                    setIdleError(false)
-                    setIdleDraft(event.target.value)
-                  }}
-                />
-                <button
-                  type="submit"
-                  className="sb-btn sb-btn-sm"
-                  disabled={!snapshot.enabled || Boolean(pending['idle'])}
-                >
-                  {t('superbot.idle.apply')}
-                </button>
-              </div>
-              {idleError ? (
-                <p className="sb-error-inline" role="alert" data-testid="superbot-idle-error">
-                  {t('superbot.idle.invalid')}
-                </p>
-              ) : null}
-            </form>
-          </section>
+              <div className="sb-stream-inner">
+                {!snapshot.enabled ? (
+                  <div className="sb-welcome" data-testid="superbot-welcome" data-mode="disabled">
+                    <div className="sb-welcome-card sb-welcome-disabled" role="status" data-testid="superbot-disabled">
+                      <span className="sb-welcome-icon" aria-hidden="true">
+                        <Icon name="sparkle" size={22} />
+                      </span>
+                      <h2>{t('superbot.disabled.title')}</h2>
+                      <p>{t('superbot.disabled.body')}</p>
+                      <button
+                        type="button"
+                        className="sb-btn sb-btn-primary"
+                        data-testid="superbot-enable-cta"
+                        disabled={Boolean(pending['enable'])}
+                        onClick={toggleEnabled}
+                      >
+                        {t('superbot.enableCta')}
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
 
-          <div className={`sb-columns${showBrowserPane ? ' has-browser' : ''}`}>
-            <section className="sb-panel sb-timeline" data-testid="superbot-timeline" aria-labelledby="sb-timeline-title">
-              <h2 id="sb-timeline-title">{t('superbot.timeline.title')}</h2>
-              {snapshot.messages.length === 0 ? (
-                <p className="sb-empty" data-testid="superbot-timeline-empty">
-                  {t('superbot.timeline.empty')}
-                </p>
-              ) : (
-                <ol className="sb-messages">
-                  {snapshot.messages.map((message) => (
-                    <li
-                      key={message.id}
-                      className={`sb-message sb-message-${message.role}`}
-                      data-role={message.role}
-                      data-testid={`superbot-message-${message.id}`}
-                    >
-                      <div className="sb-message-meta">
-                        <span className="sb-role">{t(ROLE_KEYS[message.role])}</span>
-                        <time dateTime={new Date(message.at).toISOString()}>
-                          {formatClock(message.at, language)}
-                        </time>
+                {showEmptyWelcome ? (
+                  <div className="sb-welcome" data-testid="superbot-welcome" data-mode="empty">
+                    <div className="sb-welcome-card" data-testid="superbot-timeline-empty">
+                      <span className="sb-welcome-icon" aria-hidden="true">
+                        <Icon name="message" size={22} />
+                      </span>
+                      <h2>{t('superbot.welcome.title')}</h2>
+                      <p>{t('superbot.welcome.body')}</p>
+                      <div className="sb-starters">
+                        {STARTER_KEYS.map((key) => (
+                          <button
+                            key={key}
+                            type="button"
+                            className="sb-starter"
+                            onClick={() => pickStarter(key)}
+                          >
+                            {t(key)}
+                          </button>
+                        ))}
                       </div>
-                      <p className="sb-message-text selectable">{message.text}</p>
-                    </li>
-                  ))}
-                </ol>
-              )}
+                    </div>
+                  </div>
+                ) : null}
 
+                {snapshot.messages.length > 0 ? (
+                  <ol className="sb-messages" data-testid="superbot-messages">
+                    {snapshot.messages.map((message) => {
+                      const clock = formatClock(message.at, language)
+                      const timestamp = (
+                        <time
+                          className="sb-sr-only"
+                          dateTime={new Date(message.at).toISOString()}
+                        >
+                          {clock}
+                        </time>
+                      )
+                      if (message.role === 'user') {
+                        return (
+                          <li
+                            key={message.id}
+                            className="sb-message sb-message-user"
+                            data-role="user"
+                            data-testid={`superbot-message-${message.id}`}
+                          >
+                            <div className="sb-bubble-wrap">
+                              <span className="sb-sr-only sb-role">{t(ROLE_KEYS.user)}</span>
+                              {timestamp}
+                              <div className="sb-bubble sb-bubble-user">
+                                <p className="sb-message-text selectable">{message.text}</p>
+                              </div>
+                            </div>
+                          </li>
+                        )
+                      }
+                      if (message.role === 'assistant') {
+                        const entries = entriesForTarget(message.id)
+                        const attachApprovals = entries.length > 0
+                        const echoes = entries.filter((entry) => entry.selected !== null)
+                        return (
+                          <Fragment key={message.id}>
+                            <li
+                              className={`sb-message sb-message-assistant${attachApprovals ? ' has-attachments' : ''}`}
+                              data-role="assistant"
+                              data-testid={`superbot-message-${message.id}`}
+                            >
+                              <div className="sb-bubble-wrap">
+                                <span className="sb-sr-only sb-role">{t(ROLE_KEYS.assistant)}</span>
+                                {timestamp}
+                                <div
+                                  className={`sb-bubble sb-bubble-assistant${attachApprovals ? ' has-attachments' : ''}`}
+                                >
+                                  <p className="sb-message-text selectable">{message.text}</p>
+                                  {attachApprovals ? (
+                                    <BubbleAttachments
+                                      entries={entries}
+                                      now={now}
+                                      pending={pending}
+                                      onDecide={(approval, decision) =>
+                                        void decideApproval(message.id, approval, decision)
+                                      }
+                                      t={t}
+                                      language={language}
+                                    />
+                                  ) : null}
+                                </div>
+                              </div>
+                            </li>
+                            {echoes.map((echo) => (
+                              <li
+                                key={`choice-echo-${echo.approval.id}`}
+                                className="sb-message sb-message-user"
+                                data-role="user"
+                                data-local="true"
+                                data-testid={`superbot-choice-echo-${echo.approval.id}`}
+                              >
+                                <div className="sb-bubble-wrap">
+                                  <span className="sb-sr-only sb-role">{t(ROLE_KEYS.user)}</span>
+                                  <div className="sb-bubble sb-bubble-user">
+                                    <p className="sb-message-text selectable">
+                                      {t(
+                                        echo.selected === 'approve'
+                                          ? 'superbot.approval.approve'
+                                          : 'superbot.approval.reject',
+                                      )}
+                                    </p>
+                                  </div>
+                                </div>
+                              </li>
+                            ))}
+                          </Fragment>
+                        )
+                      }
+                      if (message.role === 'followup') {
+                        return (
+                          <li
+                            key={message.id}
+                            className="sb-message sb-message-followup"
+                            data-role="followup"
+                            data-testid={`superbot-message-${message.id}`}
+                          >
+                            <div className="sb-bubble-wrap">
+                              {timestamp}
+                              <div className="sb-bubble sb-bubble-followup">
+                                <span className="sb-followup-badge">
+                                  <Icon name="zap" size={12} />
+                                  <span className="sb-role">{t(ROLE_KEYS.followup)}</span>
+                                </span>
+                                <p className="sb-message-text selectable">{message.text}</p>
+                              </div>
+                            </div>
+                          </li>
+                        )
+                      }
+                      return (
+                        <li
+                          key={message.id}
+                          className="sb-message sb-message-system"
+                          data-role="system"
+                          data-testid={`superbot-message-${message.id}`}
+                        >
+                          <div className="sb-system-chip">
+                            <span className="sb-sr-only sb-role">{t(ROLE_KEYS.system)}</span>
+                            <p className="sb-system-text selectable">{message.text}</p>
+                            {timestamp}
+                          </div>
+                        </li>
+                      )
+                    })}
+                  </ol>
+                ) : null}
+
+                {syntheticEntries.length > 0 ? (
+                  <Fragment>
+                    <div
+                      className="sb-message sb-message-assistant has-attachments sb-message-approval-only"
+                      data-role="assistant"
+                      data-testid="superbot-approval-message"
+                    >
+                      <div className="sb-bubble-wrap">
+                        <span className="sb-sr-only sb-role">{t(ROLE_KEYS.assistant)}</span>
+                        <div className="sb-bubble sb-bubble-assistant has-attachments">
+                          <p className="sb-message-text selectable">
+                            {t('superbot.approval.bubbleLead')}
+                          </p>
+                          <BubbleAttachments
+                            entries={syntheticEntries}
+                            now={now}
+                            pending={pending}
+                            onDecide={(approval, decision) =>
+                              void decideApproval(SYNTHETIC_APPROVAL_ATTACH, approval, decision)
+                            }
+                            t={t}
+                            language={language}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                    {syntheticEntries
+                      .filter((entry) => entry.selected !== null)
+                      .map((echo) => (
+                        <div
+                          key={`choice-echo-${echo.approval.id}`}
+                          className="sb-message sb-message-user"
+                          data-role="user"
+                          data-local="true"
+                          data-testid={`superbot-choice-echo-${echo.approval.id}`}
+                        >
+                          <div className="sb-bubble-wrap">
+                            <span className="sb-sr-only sb-role">{t(ROLE_KEYS.user)}</span>
+                            <div className="sb-bubble sb-bubble-user">
+                              <p className="sb-message-text selectable">
+                                {t(
+                                  echo.selected === 'approve'
+                                    ? 'superbot.approval.approve'
+                                    : 'superbot.approval.reject',
+                                )}
+                              </p>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                  </Fragment>
+                ) : null}
+
+                {inlineTasks.length > 0 ? (
+                  <section
+                    className="sb-inline-group sb-inline-tasks"
+                    data-testid="superbot-inline-tasks"
+                    aria-label={t('superbot.tasks.title')}
+                  >
+                    <h2 className="sb-sr-only">{t('superbot.tasks.title')}</h2>
+                    <div className="sb-task-list">
+                      {inlineTasks.map((task) => (
+                        <TaskCard key={task.id} task={task} pending={pending} onCommand={sendCommand} t={t} />
+                      ))}
+                    </div>
+                  </section>
+                ) : null}
+              </div>
+            </div>
+
+            <div className="sb-composer-wrap">
+              {showJump ? (
+                <button
+                  type="button"
+                  className="sb-jump-latest"
+                  data-testid="superbot-jump-latest"
+                  onClick={jumpToLatest}
+                >
+                  <Icon name="chevDown" size={13} />
+                  <span>{t('superbot.jump.latest')}</span>
+                </button>
+              ) : null}
               <form
-                className="sb-composer"
+                className={`sb-composer${snapshot.busy ? ' is-working' : ''}`}
                 data-testid="superbot-composer-form"
                 onSubmit={(event: FormEvent) => {
                   event.preventDefault()
                   void sendDraft()
                 }}
               >
-                <label className="sb-sr-only" htmlFor="sb-composer">
-                  {t('superbot.composer.label')}
-                </label>
-                <textarea
-                  id="sb-composer"
-                  className="sb-composer-input selectable"
-                  data-testid="superbot-composer"
-                  rows={2}
-                  value={composer}
-                  placeholder={snapshot.enabled ? t('superbot.composer.placeholder') : t('superbot.send.disabledHint')}
-                  onChange={(event) => setComposer(event.target.value)}
-                  onKeyDown={onComposerKeyDown}
-                />
+                <div className="sb-composer-field">
+                  <div className="sb-composer-sizer" aria-hidden="true" ref={sizerRef}>
+                    {composer || ' '}
+                  </div>
+                  <label className="sb-sr-only" htmlFor="sb-composer">
+                    {t('superbot.composer.label')}
+                  </label>
+                  <textarea
+                    ref={textareaRef}
+                    id="sb-composer"
+                    className="sb-composer-input selectable"
+                    data-testid="superbot-composer"
+                    rows={2}
+                    value={composer}
+                    placeholder={snapshot.enabled ? t('superbot.composer.placeholder') : t('superbot.composer.label')}
+                    onChange={(event) => setComposer(event.target.value)}
+                    onKeyDown={onComposerKeyDown}
+                  />
+                </div>
                 <div className="sb-composer-bar">
-                  {!snapshot.enabled ? (
-                    <span className="sb-hint" data-testid="superbot-send-hint">
-                      {t('superbot.send.disabledHint')}
-                    </span>
-                  ) : (
-                    <span className="sb-hint">{t('superbot.composer.hint')}</span>
-                  )}
+                  <div className="sb-composer-hints">
+                    {!snapshot.enabled ? (
+                      <span className="sb-hint" data-testid="superbot-send-hint">
+                        {t('superbot.send.disabledHint')}
+                      </span>
+                    ) : (
+                      <span className="sb-kbd-hint">
+                        {sendShortcut === 'enter'
+                          ? t('superbot.composer.shortcutEnter')
+                          : t('superbot.composer.shortcutCtrl')}
+                      </span>
+                    )}
+                  </div>
                   <button
                     type="submit"
-                    className="sb-btn sb-btn-primary"
+                    className="sb-btn sb-btn-primary sb-send-btn"
                     data-testid="superbot-send"
+                    aria-label={t('superbot.send')}
+                    title={t('superbot.send')}
                     disabled={!snapshot.enabled || !composer.trim() || Boolean(pending['send'])}
                   >
-                    {t('superbot.send')}
+                    <Icon name="send" size={14} />
                   </button>
                 </div>
               </form>
-            </section>
-
-            <div className="sb-side">
-              <section className="sb-panel sb-tasks" data-testid="superbot-tasks" aria-labelledby="sb-tasks-title">
-                <header className="sb-panel-head">
-                  <h2 id="sb-tasks-title">{t('superbot.tasks.title')}</h2>
-                  {snapshot.enabled ? (
-                    <button
-                      type="button"
-                      className="sb-btn sb-btn-sm sb-btn-danger"
-                      data-testid="superbot-stop-all"
-                      disabled={!snapshot.tasks.some(isLiveTask) || Boolean(pending['stop-all'])}
-                      onClick={() => void sendCommand('stop-all', { type: 'stop' })}
-                    >
-                      {t('superbot.task.stopAll')}
-                    </button>
-                  ) : null}
-                </header>
-                {snapshot.tasks.length === 0 ? (
-                  <p className="sb-empty" data-testid="superbot-tasks-empty">
-                    {t('superbot.tasks.empty')}
-                  </p>
-                ) : (
-                  <div className="sb-task-list">
-                    {snapshot.tasks.map((task) => (
-                      <TaskCard key={task.id} task={task} pending={pending} onCommand={sendCommand} t={t} />
-                    ))}
-                  </div>
-                )}
-              </section>
-
-              {snapshot.approvals.length > 0 ? (
-                <section
-                  className="sb-panel sb-approvals"
-                  data-testid="superbot-approvals"
-                  aria-labelledby="sb-approvals-title"
-                >
-                  <h2 id="sb-approvals-title">{t('superbot.approvals.title')}</h2>
-                  {snapshot.approvals.map((approval) => {
-                    const expired = now >= approval.expiresAt
-                    const decideKey = `decide:${approval.id}`
-                    return (
-                      <article
-                        key={approval.id}
-                        className={`sb-approval${expired ? ' is-expired' : ''}`}
-                        data-testid={`superbot-approval-${approval.id}`}
-                        data-expired={expired ? 'true' : 'false'}
-                      >
-                        <h3>{approval.title}</h3>
-                        <pre className="sb-approval-preview selectable">{approval.preview}</pre>
-                        <p className="sb-approval-expiry">
-                          <time dateTime={new Date(approval.expiresAt).toISOString()}>
-                            {t('superbot.approval.expires', {
-                              time: formatClock(approval.expiresAt, language),
-                            })}
-                          </time>
-                        </p>
-                        <p
-                          className="sb-approval-remaining"
-                          role="timer"
-                          data-testid={`superbot-approval-remaining-${approval.id}`}
-                        >
-                          {expired
-                            ? t('superbot.approval.expired')
-                            : t('superbot.approval.remaining', {
-                                remaining: formatRemaining(approval.expiresAt - now),
-                              })}
-                        </p>
-                        <div className="sb-approval-actions">
-                          <button
-                            type="button"
-                            className="sb-btn sb-btn-primary"
-                            data-testid={`superbot-approve-${approval.id}`}
-                            disabled={expired || Boolean(pending[decideKey])}
-                            onClick={() =>
-                              void sendCommand(decideKey, { type: 'decide', id: approval.id, approve: true })
-                            }
-                          >
-                            {t('superbot.approval.approve')}
-                          </button>
-                          <button
-                            type="button"
-                            className="sb-btn sb-btn-danger"
-                            data-testid={`superbot-reject-${approval.id}`}
-                            disabled={expired || Boolean(pending[decideKey])}
-                            onClick={() =>
-                              void sendCommand(decideKey, { type: 'decide', id: approval.id, approve: false })
-                            }
-                          >
-                            {t('superbot.approval.reject')}
-                          </button>
-                        </div>
-                      </article>
-                    )
-                  })}
-                  <p className="sb-hint">{t('superbot.approval.hint')}</p>
-                </section>
-              ) : null}
             </div>
-
-            {showBrowserPane ? (
-              <aside
-                className="sb-panel sb-browser-panel"
-                data-testid="superbot-browser-pane"
-                aria-label={t('superbot.browser.title')}
-              >
-                <header className="sb-panel-head">
-                  <h2>{t('superbot.browser.title')}</h2>
-                  {browserTaskRunning ? null : (
-                    <button
-                      type="button"
-                      className="sb-btn sb-btn-sm"
-                      data-testid="superbot-browser-close"
-                      onClick={() => setBrowserPaneOpen(false)}
-                    >
-                      {t('superbot.browser.close')}
-                    </button>
-                  )}
-                </header>
-                {browserTaskRunning ? (
-                  <p className="sb-hint" data-testid="superbot-browser-hint">
-                    {t('superbot.browser.activeHint')}
-                  </p>
-                ) : null}
-                <div className="sb-browser-body">
-                  <LiveBrowser
-                    view={null}
-                    browser={browserControl}
-                    url={browserUrl}
-                    browserTabs={browserTabs}
-                    browserActiveId={browserActiveId}
-                    onTabNew={newBrowserTab}
-                    onTabSelect={selectBrowserTab}
-                    onTabClose={closeBrowserTab}
-                  />
-                </div>
-              </aside>
-            ) : null}
           </div>
+
+          {showBrowserPane ? (
+            <aside
+              className="sb-browser-panel"
+              data-testid="superbot-browser-pane"
+              aria-label={t('superbot.browser.title')}
+            >
+              <header className="sb-panel-head">
+                <h2>{t('superbot.browser.title')}</h2>
+                {browserTaskRunning ? null : (
+                  <button
+                    type="button"
+                    className="sb-btn sb-btn-sm"
+                    data-testid="superbot-browser-close"
+                    onClick={() => setBrowserPaneOpen(false)}
+                  >
+                    {t('superbot.browser.close')}
+                  </button>
+                )}
+              </header>
+              {browserTaskRunning ? (
+                <p className="sb-hint" data-testid="superbot-browser-hint">
+                  {t('superbot.browser.activeHint')}
+                </p>
+              ) : null}
+              <div className="sb-browser-body">
+                <LiveBrowser
+                  view={null}
+                  browser={browserControl}
+                  url={browserUrl}
+                  browserTabs={browserTabs}
+                  browserActiveId={browserActiveId}
+                  onTabNew={newBrowserTab}
+                  onTabSelect={selectBrowserTab}
+                  onTabClose={closeBrowserTab}
+                />
+              </div>
+            </aside>
+          ) : null}
         </div>
-      ) : null}
+      )}
     </section>
   )
 }

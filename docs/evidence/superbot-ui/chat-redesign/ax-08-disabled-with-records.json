@@ -1,0 +1,223 @@
+{
+  "evidence": "Sanitized interactive-only AX snapshot from the isolated AnvilDeskSuperbotUI window (w-49808). Static text is omitted by -i; non-trivial text-field values are reduced to lengths; only UI labels, roles, states and DOM ids remain.",
+  "windowId": "w-49808",
+  "windowBounds": {
+    "width": 900,
+    "height": 640
+  },
+  "source": ".tmp/superbot-ui-redesign/final/ax/32-disabled-with-records.json (ignored worktree log)",
+  "roleCounts": {
+    "button": 7,
+    "combobox": 2,
+    "complementary": 1,
+    "group": 3,
+    "link": 4,
+    "main": 1,
+    "menu": 1,
+    "scrollarea": 1,
+    "status": 1,
+    "textfield": 1,
+    "webarea": 1,
+    "window": 1
+  },
+  "controls": [
+    {
+      "role": "button",
+      "name": "搜索"
+    },
+    {
+      "role": "link",
+      "name": "工作台"
+    },
+    {
+      "role": "link",
+      "name": "对话"
+    },
+    {
+      "role": "link",
+      "name": "会议"
+    },
+    {
+      "role": "link",
+      "name": "超级 Bot"
+    },
+    {
+      "role": "combobox",
+      "name": "工具与自动化",
+      "states": [
+        "readonly"
+      ]
+    },
+    {
+      "role": "combobox",
+      "name": "设置",
+      "states": [
+        "readonly"
+      ]
+    },
+    {
+      "role": "button",
+      "name": "启用超级 Bot"
+    },
+    {
+      "role": "status"
+    },
+    {
+      "role": "button",
+      "name": "启用并开始对话"
+    },
+    {
+      "role": "textfield",
+      "name": "给超级 Bot 的消息"
+    },
+    {
+      "role": "button",
+      "name": "发送",
+      "states": [
+        "disabled"
+      ]
+    },
+    {
+      "role": "button",
+      "name": "Close"
+    },
+    {
+      "role": "button",
+      "name": "Full Screen"
+    },
+    {
+      "role": "button",
+      "name": "Minimize"
+    }
+  ],
+  "tree": {
+    "role": "window",
+    "name": "Anvil",
+    "children": [
+      {
+        "role": "group",
+        "children": [
+          {
+            "role": "group",
+            "children": [
+              {
+                "role": "scrollarea",
+                "children": [
+                  {
+                    "role": "webarea",
+                    "name": "超级 Bot · Anvil",
+                    "states": [
+                      "focused"
+                    ],
+                    "children": [
+                      {
+                        "role": "complementary",
+                        "domId": "sidebar",
+                        "children": [
+                          {
+                            "role": "button",
+                            "name": "搜索",
+                            "domId": "sidebar-search"
+                          },
+                          {
+                            "role": "link",
+                            "name": "工作台",
+                            "domId": "nav-workbench"
+                          },
+                          {
+                            "role": "link",
+                            "name": "对话",
+                            "domId": "nav-chat"
+                          },
+                          {
+                            "role": "link",
+                            "name": "会议",
+                            "domId": "nav-meetings"
+                          },
+                          {
+                            "role": "link",
+                            "name": "超级 Bot",
+                            "domId": "nav-superbot"
+                          },
+                          {
+                            "role": "combobox",
+                            "name": "工具与自动化",
+                            "states": [
+                              "readonly"
+                            ],
+                            "domId": "nav-tools-trigger"
+                          },
+                          {
+                            "role": "menu",
+                            "name": "工具与自动化",
+                            "domId": "tools-menu"
+                          }
+                        ]
+                      },
+                      {
+                        "role": "main",
+                        "name": "主内容",
+                        "children": [
+                          {
+                            "role": "combobox",
+                            "name": "设置",
+                            "states": [
+                              "readonly"
+                            ]
+                          },
+                          {
+                            "role": "button",
+                            "name": "启用超级 Bot"
+                          },
+                          {
+                            "role": "group",
+                            "name": "时间线",
+                            "children": [
+                              {
+                                "role": "status",
+                                "children": [
+                                  {
+                                    "role": "button",
+                                    "name": "启用并开始对话"
+                                  }
+                                ]
+                              }
+                            ]
+                          },
+                          {
+                            "role": "textfield",
+                            "name": "给超级 Bot 的消息",
+                            "domId": "sb-composer"
+                          },
+                          {
+                            "role": "button",
+                            "name": "发送",
+                            "states": [
+                              "disabled"
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "role": "button",
+        "name": "Close"
+      },
+      {
+        "role": "button",
+        "name": "Full Screen"
+      },
+      {
+        "role": "button",
+        "name": "Minimize"
+      }
+    ]
+  }
+}

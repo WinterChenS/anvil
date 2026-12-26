@@ -1203,7 +1203,13 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.enable` | 启用超级 Bot | Enable Super Bot |
 | `superbot.disable` | 停用超级 Bot | Disable Super Bot |
 | `superbot.busy` | 超级 Bot 正在工作 | Super Bot is working |
+| `superbot.status.disabled` | 未启用 | Off |
+| `superbot.status.ready` | 已启用 | Ready |
+| `superbot.status.busy` | 工作中 | Working |
+| `superbot.enableCta` | 启用并开始对话 | Enable and start chatting |
 | `superbot.settings.title` | 运行设置 | Run settings |
+| `superbot.settings.button` | 设置 | Settings |
+| `superbot.settings.close` | 关闭运行设置 | Close run settings |
 | `superbot.proactive.label` | 主动跟进 | Proactive follow-ups |
 | `superbot.proactive.hint` | 仅在启用后生效：空闲时针对未决事项提醒一次，夜间免打扰且每天最多一次。 | Only active after enabling: one reminder for unresolved items after idle time, quiet at night and at most once a day. |
 | `superbot.idle.label` | 空闲分钟数（1–1440） | Idle minutes (1–1440) |
@@ -1211,6 +1217,11 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.idle.invalid` | 空闲分钟数必须是 1 到 1440 的整数。 | Idle minutes must be a whole number from 1 to 1440. |
 | `superbot.timeline.title` | 时间线 | Timeline |
 | `superbot.timeline.empty` | 还没有消息。输入一条消息开始，或等待主动跟进。 | No messages yet. Send one to start, or wait for a proactive follow-up. |
+| `superbot.welcome.title` | 和超级 Bot 聊聊 | Chat with Super Bot |
+| `superbot.welcome.body` | 它常驻在这里帮你协调任务、跟进进展，并在需要时请求你确认。直接输入一条消息开始。 | It stays here to coordinate tasks, follow up on progress and ask for your confirmation when needed. Type a message to start. |
+| `superbot.starter.models` | 列出可用的模型 | List the available models |
+| `superbot.starter.bots` | 查看我的 Bot 列表 | Show my bots |
+| `superbot.starter.tasks` | 检查进行中的任务 | Check active tasks |
 | `superbot.role.user` | 你 | You |
 | `superbot.role.assistant` | 超级 Bot | Super Bot |
 | `superbot.role.followup` | 主动跟进 | Proactive follow-up |
@@ -1218,7 +1229,10 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.composer.label` | 给超级 Bot 的消息 | Message to Super Bot |
 | `superbot.composer.placeholder` | 补充要求或新目标；运行中也可以继续发送。 | Add requirements or a new goal; you can keep sending while it works. |
 | `superbot.composer.hint` | 运行中也可以继续发送，输入框保持可用。 | You can keep sending while it works; the composer stays available. |
+| `superbot.composer.shortcutEnter` | Enter 发送 · Shift+Enter 换行 | Enter to send · Shift+Enter for a new line |
+| `superbot.composer.shortcutCtrl` | Ctrl/⌘+Enter 发送 | Ctrl/⌘+Enter to send |
 | `superbot.send` | 发送 | Send |
+| `superbot.jump.latest` | 回到最新 | Jump to latest |
 | `superbot.send.disabledHint` | 启用后才能发送。 | Enable Super Bot to send. |
 | `superbot.tasks.title` | 任务 | Tasks |
 | `superbot.tasks.empty` | 当前没有任务。 | No tasks yet. |
@@ -1252,6 +1266,7 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.approval.approve` | 批准执行 | Approve |
 | `superbot.approval.reject` | 拒绝 | Reject |
 | `superbot.approval.hint` | 确认只来自本机界面；批准按宿主保存的具体动作执行一次。 | Confirmation comes only from this local UI; approval runs the host-held prepared action once. |
+| `superbot.approval.bubbleLead` | 请确认下面的操作： | Please confirm the action below: |
 | `superbot.actionFailed` | 操作失败：{message} | Action failed: {message} |
 | `superbot.dismiss` | 关闭 | Dismiss |
 | `superbot.error.dismiss` | 关闭错误提示 | Dismiss error |

@@ -121,6 +121,9 @@ export const CHANNELS_ROUTE: ShellRoute = {
  * Super Bot: a persistent coordinator with its own independent timeline and
  * route. Off by default. It sits in the primary sidebar at the Bot position; the
  * old Bot settings page keeps `/agents` and moves into the tools menu.
+ *
+ * Its chrome is `chat`: the page is a full-height chat surface that owns its
+ * top edge and scrolls only its own conversation stream, like `/chat`.
  */
 export const SUPERBOT_ROUTE: ShellRoute = {
   id: 'superbot',
@@ -135,7 +138,7 @@ export const SUPERBOT_ROUTE: ShellRoute = {
   group: 'primary',
   breadcrumbParent: '智能体',
   topbarActions: [],
-  chrome: 'shell',
+  chrome: 'chat',
   futureTask: 'SUPERBOT-UI',
   marker: 'SUPERBOT timeline · /superbot',
 }

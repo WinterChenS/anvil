@@ -1,5 +1,10 @@
 # SUPERBOT-UI evidence (2026-12-26)
 
+> Follow-up: the chat-first Muse-style redesign is recorded in
+> [chat-first-redesign.md](chat-first-redesign.md) with desktop screenshots/AX under
+> [`chat-redesign/`](chat-redesign/). The original timeline-page evidence below remains the
+> baseline for routing, IPC client, states and wiring.
+
 Worktree: `/Volumes/work/anvil-wt/superbot-isolated`, branch `feature/superbot-isolated`,
 base `22a1ae7` (`[SUPERBOT-WEB-GUARD] Pin dedicated browser target/generation and guard refs/actions`).
 
