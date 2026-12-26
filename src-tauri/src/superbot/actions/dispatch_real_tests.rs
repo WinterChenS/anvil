@@ -24,7 +24,7 @@ use anvil_catalog::Store as CatalogStore;
 use anvil_catalog::model::ModelRecord;
 use anvil_catalog::runtime::bundled::BundledPi;
 use anvil_session::native_lifecycle::{
-    list_bindings, list_processes, load_binding, read_delivery, NativeRunState,
+    list_bindings, list_processes, load_binding, read_delivery, NativeRunMode, NativeRunState,
 };
 use anvil_session::native_subagents::{roots, write_mode, SubagentRuntimeMode};
 use anvil_session::subagents::{
@@ -430,6 +430,71 @@ fn bundle_dir() -> PathBuf {
     )
 }
 
+const REAL_MAGPIE_MODEL: &str = "magpie/auto/deepseek-v4.1-flash";
+const REAL_MAGPIE_MODEL_ID: &str = "auto/deepseek-v4.1-flash";
+const REAL_BRIEF: &str = "Reply with the single word OK and do not use tools.";
+
+/// Real-model prerequisite check for the local magpie endpoint. Real-model
+/// tests must fail (never silently skip) when the endpoint or
+/// `deepseek-v4.1-flash` is unavailable. Failure messages carry only status and
+/// counts; response bodies, prompts, completions and thinking are never
+/// printed or persisted.
+fn require_real_magpie_model() {
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], 3425));
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(3)).unwrap_or_else(|error| {
+        panic!(
+            "REAL_MAGPIE_UNAVAILABLE endpoint=http://127.0.0.1:3425/v1 reason=connect_failed error_kind={:?}; real-model tests require local magpie {REAL_MAGPIE_MODEL_ID} and must fail instead of skipping",
+            error.kind()
+        )
+    });
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    stream
+        .write_all(b"GET /v1/models HTTP/1.0\r\nHost: 127.0.0.1:3425\r\nAccept: application/json\r\n\r\n")
+        .expect("write real-model endpoint precheck request");
+    let mut raw = String::new();
+    stream
+        .read_to_string(&mut raw)
+        .expect("read real-model endpoint precheck response");
+    let (headers, body) = raw.split_once("\r\n\r\n").unwrap_or(("", ""));
+    let status_ok = headers
+        .lines()
+        .next()
+        .map(|line| line.starts_with("HTTP/1.0 200") || line.starts_with("HTTP/1.1 200"))
+        .unwrap_or(false);
+    assert!(
+        status_ok,
+        "REAL_MAGPIE_UNAVAILABLE endpoint=http://127.0.0.1:3425/v1 reason=non_200_models_status response_bytes={}",
+        raw.len()
+    );
+    let parsed: Value = serde_json::from_str(body).unwrap_or_else(|error| {
+        panic!(
+            "REAL_MAGPIE_UNAVAILABLE endpoint=http://127.0.0.1:3425/v1 reason=invalid_models_json parse_category={:?} body_bytes={}",
+            error.classify(),
+            body.len()
+        )
+    });
+    let Some(models) = parsed.get("data").and_then(Value::as_array) else {
+        panic!(
+            "REAL_MAGPIE_UNAVAILABLE endpoint=http://127.0.0.1:3425/v1 reason=models_data_missing body_bytes={}",
+            body.len()
+        );
+    };
+    let target = models
+        .iter()
+        .find(|model| model.get("id").and_then(Value::as_str) == Some(REAL_MAGPIE_MODEL_ID));
+    let Some(target) = target else {
+        panic!(
+            "REAL_MAGPIE_MODEL_UNAVAILABLE endpoint=http://127.0.0.1:3425/v1 model={REAL_MAGPIE_MODEL_ID} advertised_models={} reason=model_not_advertised; deepseek-v4.1-flash is required and must not be substituted",
+            models.len()
+        );
+    };
+    assert!(
+        target.get("tool_call").and_then(Value::as_bool) != Some(false),
+        "REAL_MAGPIE_MODEL_UNAVAILABLE endpoint=http://127.0.0.1:3425/v1 model={REAL_MAGPIE_MODEL_ID} reason=tool_calls_disabled"
+    );
+}
+
 fn seed_catalog(catalog: &Path) {
     let mut store = CatalogStore::open(catalog).expect("open catalog");
     let stamp = "2026-01-01T00:00:00Z";
@@ -443,6 +508,16 @@ fn seed_catalog(catalog: &Path) {
             "fixture/family/model-b",
             vec!["off".to_string(), "low".to_string(), "high".to_string()],
         ),
+        (
+            REAL_MAGPIE_MODEL,
+            vec![
+                "off".to_string(),
+                "minimal".to_string(),
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+            ],
+        ),
     ]
     .into_iter()
     .map(|(model_id, thinking_levels)| ModelRecord {
@@ -451,7 +526,11 @@ fn seed_catalog(catalog: &Path) {
         display_name: format!("Model {model_id}"),
         origin: "discovered".to_string(),
         protocol: Some("openai".to_string()),
-        endpoint: Some("http://127.0.0.1:1/v1".to_string()),
+        endpoint: Some(if model_id == REAL_MAGPIE_MODEL {
+            "http://127.0.0.1:3425/v1".to_string()
+        } else {
+            "http://127.0.0.1:1/v1".to_string()
+        }),
         verified: true,
         verified_at: Some(stamp.to_string()),
         is_default: false,
@@ -477,6 +556,17 @@ struct Scenario {
 
 impl Scenario {
     fn prepare(tag: &str, behavior: FixtureBehavior) -> Self {
+        Self::prepare_with_magpie(tag, behavior, false)
+    }
+
+    /// Real-model scenario: mounts the local magpie `deepseek-v4.1-flash`
+    /// provider with a literal dummy local key in addition to the fixture
+    /// provider used by the untouched loopback fixture tests.
+    fn prepare_real_model(tag: &str, behavior: FixtureBehavior) -> Self {
+        Self::prepare_with_magpie(tag, behavior, true)
+    }
+
+    fn prepare_with_magpie(tag: &str, behavior: FixtureBehavior, include_real_magpie: bool) -> Self {
         let root = scratch(tag);
         let t0 = Arc::new(Instant::now());
         let data_dir = root.join("data");
@@ -488,47 +578,66 @@ impl Scenario {
         assert_eq!(bundle.subagents_version, "0.91.0", "bundled pi-subagents version");
         write_mode(&data_dir, SubagentRuntimeMode::Native).expect("native switch");
         let server = FixtureServer::start(behavior, Arc::clone(&t0));
+        let mut providers = serde_json::Map::new();
+        providers.insert(
+            "fixture".to_string(),
+            json!({
+                "baseUrl": format!("http://127.0.0.1:{}/v1", server.port),
+                "api": "openai-completions",
+                "apiKey": "fixture-dummy-key",
+                "models": [
+                    {
+                        "id": "deterministic-1",
+                        "name": "Deterministic Fixture",
+                        "reasoning": false,
+                        "input": ["text"],
+                        "contextWindow": 128000,
+                        "maxTokens": 4096,
+                        "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+                    },
+                    {
+                        "id": "family/model-a",
+                        "name": "Fixture Family A",
+                        "reasoning": true,
+                        "input": ["text"],
+                        "contextWindow": 128000,
+                        "maxTokens": 4096,
+                        "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+                    },
+                    {
+                        "id": "family/model-b",
+                        "name": "Fixture Family B",
+                        "reasoning": true,
+                        "input": ["text"],
+                        "contextWindow": 128000,
+                        "maxTokens": 4096,
+                        "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+                    }
+                ]
+            }),
+        );
+        if include_real_magpie {
+            providers.insert(
+                "magpie".to_string(),
+                json!({
+                    "baseUrl": "http://127.0.0.1:3425/v1",
+                    "api": "openai-completions",
+                    "apiKey": "local-dummy-key",
+                    "models": [{
+                        "id": REAL_MAGPIE_MODEL_ID,
+                        "name": "DeepSeek V4.1 Flash",
+                        "reasoning": true,
+                        "input": ["text"],
+                        "contextWindow": 1048576,
+                        "maxTokens": 384000,
+                        "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+                    }]
+                }),
+            );
+        }
         std::fs::write(
             data_dir.join("models.json"),
-            json!({
-                "providers": {
-                    "fixture": {
-                        "baseUrl": format!("http://127.0.0.1:{}/v1", server.port),
-                        "api": "openai-completions",
-                        "apiKey": "fixture-dummy-key",
-                        "models": [
-                            {
-                                "id": "deterministic-1",
-                                "name": "Deterministic Fixture",
-                                "reasoning": false,
-                                "input": ["text"],
-                                "contextWindow": 128000,
-                                "maxTokens": 4096,
-                                "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
-                            },
-                            {
-                                "id": "family/model-a",
-                                "name": "Fixture Family A",
-                                "reasoning": true,
-                                "input": ["text"],
-                                "contextWindow": 128000,
-                                "maxTokens": 4096,
-                                "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
-                            },
-                            {
-                                "id": "family/model-b",
-                                "name": "Fixture Family B",
-                                "reasoning": true,
-                                "input": ["text"],
-                                "contextWindow": 128000,
-                                "maxTokens": 4096,
-                                "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
-                            }
-                        ]
-                    }
-                }
-            })
-            .to_string(),
+            json!({ "providers": Value::Object(providers) }).to_string(),
         )
         .expect("models.json");
         let state = Arc::new(SessionState::new(
@@ -1150,5 +1259,480 @@ fn real_superbot_sync_stop_reaps_dispatcher_and_children() {
     assert!(list_bindings(&scenario.data_dir).expect("bindings").is_empty());
     scenario.assert_temp_policy_cleaned();
     println!("SUMMARY real_superbot_sync_stop cancelled=true residual=0");
+    scenario.close();
+}
+
+fn real_model_action_args(mode: &str, label: &str, timeout_ms: u64) -> Value {
+    json!({
+        "mode": mode,
+        "agent": "scout",
+        "brief": REAL_BRIEF,
+        "model": REAL_MAGPIE_MODEL,
+        "thinking": "low",
+        "label": label,
+        "timeoutMs": timeout_ms
+    })
+}
+
+/// Real-model Super Bot sync dispatch: the gate-open host service prepares and
+/// executes `dispatch_subagent` with the local magpie `deepseek-v4.1-flash`
+/// model (`thinking: low`); the dispatcher and child both run on the real
+/// endpoint through the bundled Pi 1.11.0 + pi-subagents 0.91.0 runtime.
+#[test]
+#[ignore = "requires local magpie deepseek-v4.1-flash endpoint + staged bundle"]
+fn real_model_dispatch_subagent_sync() {
+    require_real_magpie_model();
+    let started = Instant::now();
+    let scenario = Scenario::prepare_real_model(
+        "real-model-superbot-sync",
+        FixtureBehavior::new(json!({}), 0),
+    );
+    let now = pending::now_ms();
+    let prepared = host::prepare_with_gate(
+        &scenario.state,
+        "dispatch_subagent",
+        &real_model_action_args("sync", "real-superbot-sync", 180000),
+        now,
+        ACTION_TTL_MS,
+        true,
+    )
+    .expect("prepare gate-open real-model sync dispatch");
+    let executed = host::execute_with_task(
+        &scenario.state,
+        &NoExternal,
+        Some("task-real-sync"),
+        &prepared,
+        true,
+        now,
+    )
+    .unwrap_or_else(|error| {
+        panic!(
+            "real-model sync dispatch failed (error_bytes={})",
+            error.len()
+        )
+    });
+    assert_eq!(
+        executed["ok"],
+        json!(true),
+        "real-model sync ok=false state={} error_present={}",
+        executed["state"].as_str().unwrap_or("?"),
+        !executed["error"].is_null()
+    );
+    assert_eq!(executed["kind"], json!("subagent"));
+    assert_eq!(executed["mode"], json!("sync"));
+    assert_eq!(executed["state"], json!("completed"));
+    assert_eq!(executed["ownerSession"], json!(subagent::OWNER_SESSION));
+    assert_eq!(executed["agent"], json!("scout"));
+    assert_eq!(executed["model"], json!(REAL_MAGPIE_MODEL));
+    assert_eq!(executed["thinking"], json!("low"));
+    let text_chars = executed["text"]
+        .as_str()
+        .map(|text| text.chars().count())
+        .unwrap_or(0);
+    assert!(
+        text_chars > 0,
+        "completed real-model sync dispatch must carry bounded child output (chars={text_chars})"
+    );
+    let run_id = executed["runId"].as_str().expect("run id").to_string();
+
+    let bindings = list_bindings(&scenario.data_dir).expect("real-model bindings");
+    assert_eq!(bindings.len(), 1, "one host binding expected (got {})", bindings.len());
+    let binding = &bindings[0];
+    assert_eq!(binding.run_id, run_id);
+    assert_eq!(binding.owner_session, subagent::OWNER_SESSION);
+    assert_eq!(binding.mode, NativeRunMode::Sync);
+    assert_eq!(binding.agents, vec!["scout".to_string()]);
+    assert_eq!(binding.requested.model.as_deref(), Some(REAL_MAGPIE_MODEL));
+    assert_eq!(binding.requested.thinking.as_deref(), Some("low"));
+    assert_eq!(
+        binding.state,
+        NativeRunState::Completed,
+        "real-model sync binding state={} reason={:?}",
+        binding.state.as_str(),
+        binding.state_reason
+    );
+    assert_eq!(
+        binding.cwd,
+        scenario.workspace.to_string_lossy().to_string(),
+        "child cwd must be the isolated superbot workspace"
+    );
+    assert!(binding.parent.is_some(), "real-model sync parent identity captured while alive");
+    assert!(
+        read_delivery(&scenario.data_dir, &run_id)
+            .expect("real-model ledger")
+            .is_none(),
+        "sync runs never write a host-wake ledger"
+    );
+
+    let evidence = load_model_evidence(&scenario.data_dir, &run_id)
+        .expect("load real-model sync evidence")
+        .expect("real-model sync evidence document");
+    assert_eq!(evidence.owner_session, subagent::OWNER_SESSION);
+    assert_eq!(
+        evidence.status,
+        EVIDENCE_STATUS_REPORTED,
+        "real-model sync evidence conflicts={}",
+        evidence.conflicts.len()
+    );
+    assert_eq!(evidence.requested_model.source, SOURCE_EXPLICIT_TOOL_ARG);
+    assert_eq!(evidence.requested_model.value.as_deref(), Some(REAL_MAGPIE_MODEL));
+    assert_eq!(evidence.requested_thinking.source, SOURCE_MODEL_SUFFIX);
+    assert_eq!(evidence.requested_thinking.value.as_deref(), Some("low"));
+    assert_eq!(
+        evidence.children.len(),
+        1,
+        "real-model sync must evidence exactly one child (got {})",
+        evidence.children.len()
+    );
+    let child = &evidence.children[0];
+    assert_eq!(child.agent.as_deref(), Some("scout"));
+    assert_eq!(child.requested_vs_reported, "match", "requested/reported mismatch status");
+    assert_eq!(child.thinking_vs_requested, "match", "requested/effective thinking mismatch status");
+    assert_eq!(child.effective_model.as_ref().map(|m| m.provider.as_str()), Some("magpie"));
+    assert_eq!(child.effective_model.as_ref().map(|m| m.model.as_str()), Some("auto/deepseek-v4.1-flash"));
+    assert_eq!(
+        child.effective_thinking.as_ref().and_then(|value| value.value.as_deref()),
+        Some("low"),
+        "effective thinking must match the explicit low level"
+    );
+    assert!(child.conflicts.is_empty(), "real-model sync child conflicts={}", child.conflicts.len());
+    assert!(
+        !child.observed_assistant.is_empty(),
+        "real-model sync host observed assistant metadata missing"
+    );
+    let mismatched = child
+        .observed_assistant
+        .iter()
+        .filter(|row| row.provider != "magpie" || row.model != "auto/deepseek-v4.1-flash")
+        .count();
+    assert_eq!(mismatched, 0, "real-model sync observed assistant mismatch rows={mismatched}");
+    let raw = std::fs::read_to_string(
+        evidence_root(&scenario.data_dir)
+            .expect("evidence root")
+            .join(format!("{run_id}.json")),
+    )
+    .expect("real-model sync raw evidence");
+    assert!(
+        !raw.contains(REAL_BRIEF),
+        "real-model sync evidence must not contain the brief text (bytes={})",
+        raw.len()
+    );
+    assert!(
+        !raw.contains("Call the subagent tool exactly once"),
+        "real-model sync evidence must not contain the dispatcher prompt (bytes={})",
+        raw.len()
+    );
+    assert!(
+        !raw.contains("\"content\""),
+        "real-model sync evidence must not contain content fields (bytes={})",
+        raw.len()
+    );
+
+    scenario.assert_temp_policy_cleaned();
+    let left = scenario.wait_residual_zero(Duration::from_secs(10));
+    assert!(left.is_empty(), "real-model sync residual processes={}", left.len());
+    println!(
+        "SUMMARY real_model_dispatch_subagent_sync run_id={run_id} binding_state={} requested_source={} thinking_source={} effective_thinking={:?} thinking_vs_requested={} observed_assistant={} child_count=1 deliveries=0 elapsed_ms={} residual=0",
+        binding.state.as_str(),
+        evidence.requested_model.source,
+        evidence.requested_thinking.source,
+        child.effective_thinking.as_ref().and_then(|value| value.value.as_deref()),
+        child.thinking_vs_requested,
+        child.observed_assistant.len(),
+        started.elapsed().as_millis()
+    );
+    scenario.close();
+}
+
+/// Real-model Super Bot async dispatch: `dispatch_subagent` returns
+/// `started`, the detached runner completes on the real magpie
+/// `deepseek-v4.1-flash` model, and the host observer claims exactly one
+/// `host_wake` delivery with no duplicate tick and no replay.
+#[test]
+#[ignore = "requires local magpie deepseek-v4.1-flash endpoint + staged bundle"]
+fn real_model_dispatch_subagent_async_wake_once() {
+    require_real_magpie_model();
+    let started = Instant::now();
+    let scenario = Scenario::prepare_real_model(
+        "real-model-superbot-async",
+        FixtureBehavior::new(json!({}), 0),
+    );
+    let now = pending::now_ms();
+    let prepared = host::prepare_with_gate(
+        &scenario.state,
+        "dispatch_subagent",
+        &real_model_action_args("async", "real-superbot-async", 180000),
+        now,
+        ACTION_TTL_MS,
+        true,
+    )
+    .expect("prepare gate-open real-model async dispatch");
+    let executed = host::execute_with_task(
+        &scenario.state,
+        &NoExternal,
+        Some("task-real-async"),
+        &prepared,
+        true,
+        now,
+    )
+    .unwrap_or_else(|error| {
+        panic!(
+            "real-model async dispatch failed to start (error_bytes={})",
+            error.len()
+        )
+    });
+    assert_eq!(
+        executed["ok"],
+        json!(true),
+        "real-model async ok=false state={} error_present={}",
+        executed["state"].as_str().unwrap_or("?"),
+        !executed["error"].is_null()
+    );
+    assert_eq!(executed["kind"], json!("subagent"));
+    assert_eq!(executed["mode"], json!("async"));
+    assert_eq!(executed["state"], json!("started"));
+    let run_id = executed["runId"].as_str().expect("run id").to_string();
+    let binding = load_binding(&scenario.data_dir, &run_id).expect("real-model async binding");
+    assert_eq!(binding.owner_session, subagent::OWNER_SESSION);
+    assert_eq!(binding.mode, NativeRunMode::Async);
+    assert_eq!(binding.agents, vec!["scout".to_string()]);
+    assert_eq!(binding.requested.model.as_deref(), Some(REAL_MAGPIE_MODEL));
+    assert_eq!(binding.requested.thinking.as_deref(), Some("low"));
+    assert!(binding.parent.is_some(), "real-model async parent identity attached for delivery");
+    assert!(binding.runner.is_some(), "real-model async verified detached runner bound before return");
+    assert!(
+        read_delivery(&scenario.data_dir, &run_id)
+            .expect("real-model ledger")
+            .is_none(),
+        "no delivery ledger before completion"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(240);
+    let mut delivered = Vec::new();
+    let mut final_state = binding.state;
+    let mut tick_count = 0usize;
+    while Instant::now() < deadline {
+        let tick = subagent::tick(&scenario.state, &run_id).expect("real-model host observer tick");
+        tick_count += 1;
+        let terminal = tick.terminal;
+        let delivered_now = tick.delivered;
+        if let Ok(current) = load_binding(&scenario.data_dir, &run_id) {
+            final_state = current.state;
+        }
+        if terminal && delivered_now {
+            delivered.push(tick);
+        }
+        if final_state == NativeRunState::Completed && !delivered.is_empty() {
+            break;
+        }
+        if terminal && !delivered_now {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    if final_state != NativeRunState::Completed || delivered.is_empty() {
+        let _ = subagent::cancel(&scenario.state, Some("task-real-async"), Some(&run_id));
+        let _ = wait_residual_zero_path(&scenario.root, Duration::from_secs(5));
+    }
+    assert_eq!(
+        final_state,
+        NativeRunState::Completed,
+        "real-model async final state={} tick_count={tick_count}",
+        final_state.as_str()
+    );
+    assert_eq!(
+        delivered.len(),
+        1,
+        "real-model async must deliver exactly one host wake (got {} tick_count={tick_count})",
+        delivered.len()
+    );
+    assert!(delivered[0].ok, "real-model async wake reports success=false");
+    let ledger = read_delivery(&scenario.data_dir, &run_id)
+        .expect("real-model ledger")
+        .expect("real-model host wake ledger");
+    assert_eq!(
+        ledger.channel,
+        anvil_session::native_lifecycle::DeliveryChannel::HostWake
+    );
+    let second = subagent::tick(&scenario.state, &run_id).expect("real-model second tick");
+    assert!(
+        !second.delivered,
+        "real-model second tick must not duplicate delivery (terminal={} ok={})",
+        second.terminal,
+        second.ok
+    );
+    let ledger_dir = anvil_session::native_lifecycle::lifecycle_root(&scenario.data_dir)
+        .expect("lifecycle root")
+        .join("deliveries");
+    let ledger_files = std::fs::read_dir(&ledger_dir)
+        .expect("deliveries dir")
+        .count();
+    assert_eq!(
+        ledger_files, 1,
+        "real-model async exactly one delivery ledger entry (got {ledger_files})"
+    );
+    if let Ok(entries) = std::fs::read_dir(&ledger_dir) {
+        for entry in entries.flatten() {
+            if let Ok(ledger_raw) = std::fs::read_to_string(entry.path()) {
+                assert!(
+                    !ledger_raw.contains(REAL_BRIEF),
+                    "real-model delivery ledger must not contain the brief text"
+                );
+                assert!(
+                    !ledger_raw.contains("\"text\""),
+                    "real-model delivery ledger must not contain result text fields"
+                );
+            }
+        }
+    }
+    let bindings = list_bindings(&scenario.data_dir).expect("real-model bindings");
+    assert_eq!(bindings.len(), 1, "one host binding expected (got {})", bindings.len());
+    let evidence = load_model_evidence(&scenario.data_dir, &run_id)
+        .expect("load real-model async evidence")
+        .expect("real-model async evidence document");
+    assert_eq!(evidence.owner_session, subagent::OWNER_SESSION);
+    assert_eq!(
+        evidence.status,
+        EVIDENCE_STATUS_REPORTED,
+        "real-model async evidence conflicts={}",
+        evidence.conflicts.len()
+    );
+    assert_eq!(evidence.requested_model.source, SOURCE_EXPLICIT_TOOL_ARG);
+    assert_eq!(evidence.requested_model.value.as_deref(), Some(REAL_MAGPIE_MODEL));
+    assert_eq!(evidence.requested_thinking.source, SOURCE_MODEL_SUFFIX);
+    assert_eq!(evidence.requested_thinking.value.as_deref(), Some("low"));
+    assert_eq!(
+        evidence.children.len(),
+        1,
+        "real-model async must evidence exactly one child (got {})",
+        evidence.children.len()
+    );
+    let child = &evidence.children[0];
+    assert_eq!(child.agent.as_deref(), Some("scout"));
+    assert_eq!(child.requested_vs_reported, "match", "requested/reported mismatch status");
+    assert_eq!(child.thinking_vs_requested, "match", "requested/effective thinking mismatch status");
+    assert_eq!(child.effective_model.as_ref().map(|m| m.provider.as_str()), Some("magpie"));
+    assert_eq!(child.effective_model.as_ref().map(|m| m.model.as_str()), Some("auto/deepseek-v4.1-flash"));
+    assert_eq!(
+        child.effective_thinking.as_ref().and_then(|value| value.value.as_deref()),
+        Some("low"),
+        "effective thinking must match the explicit low level"
+    );
+    assert!(child.conflicts.is_empty(), "real-model async child conflicts={}", child.conflicts.len());
+    assert!(
+        !child.observed_assistant.is_empty(),
+        "real-model async host observed assistant metadata missing"
+    );
+    let mismatched = child
+        .observed_assistant
+        .iter()
+        .filter(|row| row.provider != "magpie" || row.model != "auto/deepseek-v4.1-flash")
+        .count();
+    assert_eq!(mismatched, 0, "real-model async observed assistant mismatch rows={mismatched}");
+    let raw = std::fs::read_to_string(
+        evidence_root(&scenario.data_dir)
+            .expect("evidence root")
+            .join(format!("{run_id}.json")),
+    )
+    .expect("real-model async raw evidence");
+    assert!(
+        !raw.contains(REAL_BRIEF),
+        "real-model async evidence must not contain the brief text (bytes={})",
+        raw.len()
+    );
+    assert!(
+        !raw.contains("Call the subagent tool exactly once"),
+        "real-model async evidence must not contain the dispatcher prompt (bytes={})",
+        raw.len()
+    );
+    assert!(
+        !raw.contains("\"content\""),
+        "real-model async evidence must not contain content fields (bytes={})",
+        raw.len()
+    );
+    scenario.assert_temp_policy_cleaned();
+    let left = scenario.wait_residual_zero(Duration::from_secs(10));
+    assert!(left.is_empty(), "real-model async residual processes={}", left.len());
+    println!(
+        "SUMMARY real_model_dispatch_subagent_async run_id={run_id} binding_state={} deliveries=1 channel={} requested_source={} thinking_source={} effective_thinking={:?} thinking_vs_requested={} observed_assistant={} tick_count={tick_count} child_count=1 elapsed_ms={} residual=0",
+        final_state.as_str(),
+        ledger.channel.as_str(),
+        evidence.requested_model.source,
+        evidence.requested_thinking.source,
+        child.effective_thinking.as_ref().and_then(|value| value.value.as_deref()),
+        child.thinking_vs_requested,
+        child.observed_assistant.len(),
+        started.elapsed().as_millis()
+    );
+    scenario.close();
+}
+
+/// Real-config pre-spawn guard: the mounted magpie `deepseek-v4.1-flash`
+/// catalog entry validates `low`, refuses an unsupported level before any
+/// process can spawn, and keeps the real provider config isolated.
+#[test]
+#[ignore = "requires local magpie deepseek-v4.1-flash endpoint + staged bundle"]
+fn real_model_dispatch_prepare_rejects_unsupported_thinking_before_spawn() {
+    require_real_magpie_model();
+    let scenario = Scenario::prepare_real_model(
+        "real-model-superbot-prepare",
+        FixtureBehavior::new(json!({}), 0),
+    );
+    let now = pending::now_ms();
+    let mut bad_args = real_model_action_args("sync", "real-model-reject", 30000);
+    bad_args["thinking"] = json!("xhigh");
+    let error = host::prepare_with_gate(
+        &scenario.state,
+        "dispatch_subagent",
+        &bad_args,
+        now,
+        ACTION_TTL_MS,
+        true,
+    )
+    .expect_err("unsupported thinking must be refused before spawn");
+    assert!(
+        error.contains("not supported"),
+        "real-model prepare refusal must report unsupported thinking (reason_bytes={})",
+        error.len()
+    );
+    assert!(
+        list_bindings(&scenario.data_dir)
+            .expect("real-model bindings")
+            .is_empty(),
+        "refused prepare must not create a binding"
+    );
+    let evidence_dir = evidence_root(&scenario.data_dir).expect("evidence root");
+    assert!(
+        !evidence_dir.exists()
+            || std::fs::read_dir(&evidence_dir)
+                .expect("evidence dir")
+                .next()
+                .is_none(),
+        "refused prepare must not write evidence"
+    );
+    assert_eq!(scenario.server.child_requests(), 0, "refused prepare must not spawn a child");
+    let prepared = host::prepare_with_gate(
+        &scenario.state,
+        "dispatch_subagent",
+        &real_model_action_args("sync", "real-model-prepare-ok", 30000),
+        now,
+        ACTION_TTL_MS,
+        true,
+    )
+    .expect("valid real-model request must prepare against the magpie catalog entry");
+    assert_eq!(prepared["requiresApproval"], json!(true));
+    assert!(prepared["token"].as_str().is_some());
+    assert_eq!(prepared["args"]["model"], json!(REAL_MAGPIE_MODEL));
+    assert_eq!(prepared["args"]["thinking"], json!("low"));
+    assert!(
+        list_bindings(&scenario.data_dir)
+            .expect("real-model bindings")
+            .is_empty(),
+        "prepare alone must not spawn a child"
+    );
+    scenario.assert_temp_policy_cleaned();
+    let left = scenario.wait_residual_zero(Duration::from_secs(5));
+    assert!(left.is_empty(), "real-model prepare residual processes={}", left.len());
+    println!("SUMMARY real_model_dispatch_prepare_guard error_class=unsupported_thinking valid_prepare=ok bindings=0 child_spawn=0 residual=0");
     scenario.close();
 }
