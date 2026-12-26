@@ -50,6 +50,9 @@ describe('settings sections', () => {
     expect(screen.getAllByLabelText('界面语言')).toHaveLength(1)
     expect(screen.getByTestId('settings-notify-completion')).toHaveAttribute('aria-checked', 'true')
     expect(screen.getByTestId('settings-notify-test')).toHaveTextContent('发送测试通知')
+    expect(screen.getByTestId('settings-notifications')).toHaveTextContent(
+      '仅当 Anvil 不在前台（其他应用聚焦、窗口最小化或隐藏）才发送系统通知',
+    )
     expect(screen.getByLabelText('本地工作区名称')).toBeDisabled()
     expect(screen.queryByTestId('settings-provider-row')).toBeNull()
     // Time follows the machine; a second clock to configure was only a place
@@ -98,6 +101,9 @@ describe('settings sections', () => {
     expect(screen.getByRole('heading', { level: 1, name: 'System settings' })).toBeInTheDocument()
     expect(screen.getByRole('switch', { name: 'Notify when a turn finishes' })).toHaveAttribute('aria-checked', 'true')
     expect(screen.getByTestId('settings-notify-test')).toHaveTextContent('Send test notification')
+    expect(screen.getByTestId('settings-notifications')).toHaveTextContent(
+      'only while Anvil is in the background (another app focused, or the window minimized or hidden)',
+    )
   })
 
   it('lets the reader hide the token counts under each reply', async () => {
@@ -212,7 +218,7 @@ describe('settings notifications live controls', () => {
       notifyOnCompletion: true,
     })
     expect(toggle).toHaveAttribute('aria-checked', 'true')
-    expect(screen.getByTestId('settings-notice')).toHaveTextContent('已开启：对话完成时发送系统通知。')
+    expect(screen.getByTestId('settings-notice')).toHaveTextContent('已开启：对话完成且 Anvil 不在前台时发送系统通知。')
 
     await user.click(screen.getByTestId('settings-notify-test'))
     await waitFor(() =>
