@@ -95,6 +95,10 @@ pub(crate) trait Backend: Send + Sync {
     /// no-op so test doubles and hosts without a notification service keep
     /// compiling; production binds it to the shared notification path.
     fn notify_assistant(&self, _message_id: &str, _text: &str) {}
+    /// One proactive follow-up was appended to the timeline. The default is a
+    /// no-op so test doubles and hosts without a notification service keep
+    /// compiling; production binds it to the shared notification path.
+    fn notify_followup(&self, _message_id: &str, _text: &str) {}
     /// One host observation/wake tick for a generic subagent run.
     fn tick_subagent(&self, _task_id: &str, _run_id: &str) -> Result<SubagentTick, String> {
         Err("superbot: generic subagent observer is unavailable".to_string())
@@ -649,6 +653,12 @@ impl Superbot {
             message
         };
         self.emit();
+        if !message.text.trim().is_empty() {
+            // Notify after the coordinator lock is released, the timeline is
+            // persisted and the UI has been told to refresh; a host delivery
+            // failure can never affect the proactive turn.
+            self.backend.notify_followup(&message.id, &message.text);
+        }
         Ok(Some(serde_json::to_value(&message).unwrap_or_else(|_| json!({}))))
     }
 

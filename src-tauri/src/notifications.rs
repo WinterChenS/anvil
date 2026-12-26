@@ -12,11 +12,12 @@
 //! routing differs too much between macOS, Windows and Linux, so this module
 //! only pops the notification.
 //!
-//! Automatic notifications (turn completion and Super Bot assistant replies)
-//! are suppressed while the user is looking at the main window: visible,
-//! not minimized and focused. Every other state, including a missing window or
-//! an unreadable window property, fails open so a notification is not missed.
-//! The manual test notification bypasses both the preference and this gate.
+//! Automatic notifications (turn completion, Super Bot assistant replies and
+//! proactive Super Bot follow-ups) are suppressed while the user is looking at
+//! the main window: visible, not minimized and focused. Every other state,
+//! including a missing window or an unreadable window property, fails open so a
+//! notification is not missed. The manual test notification bypasses both the
+//! preference and this gate.
 //!
 //! Platform implementations:
 //! * macOS: `NSUserNotification` / `NSUserNotificationCenter`, delivered on the
@@ -175,6 +176,23 @@ pub fn assistant_notification(text: &str, language: &str) -> Option<Notification
     }
     Some(Notification {
         title: format_title("Super Bot", RunStatus::Completed, language),
+        body: format_body(RunStatus::Completed, None, text, language),
+    })
+}
+
+/// Builds the notification for one proactive Super Bot follow-up. An empty or
+/// control-only follow-up stays silent, matching the empty-reply rule.
+pub fn followup_notification(text: &str, language: &str) -> Option<Notification> {
+    if sanitize_text(text).is_empty() {
+        return None;
+    }
+    let title = if is_english(language) {
+        "Super Bot · Follow-up"
+    } else {
+        "Super Bot · 主动跟进"
+    };
+    Some(Notification {
+        title: String::from(title),
         body: format_body(RunStatus::Completed, None, text, language),
     })
 }
@@ -345,6 +363,28 @@ pub(crate) fn deliver_run_completion_notification<F: FnOnce(&Notification)>(
     )
 }
 
+/// Shared Super Bot delivery: assistant replies and proactive follow-ups both
+/// use the `superbot:<messageId>` dedupe namespace, so one timeline message can
+/// never notify twice through two different hooks.
+fn deliver_superbot_notification<F: FnOnce(&Notification)>(
+    notification: Option<Notification>,
+    message_id: &str,
+    notify_on_completion: bool,
+    window_allows: bool,
+    log: &HostLog,
+    deliver: F,
+) -> bool {
+    let dedupe_id = format!("superbot:{message_id}");
+    deliver_automatic_notification(
+        notification,
+        &dedupe_id,
+        notify_on_completion,
+        window_allows,
+        log,
+        deliver,
+    )
+}
+
 /// Delivery path for a Super Bot assistant reply with injectable decisions.
 /// The stable per-message id keeps the same message from notifying twice on a
 /// snapshot refresh, remount or replay.
@@ -357,10 +397,29 @@ pub(crate) fn deliver_assistant_notification<F: FnOnce(&Notification)>(
     log: &HostLog,
     deliver: F,
 ) -> bool {
-    let dedupe_id = format!("superbot:{message_id}");
-    deliver_automatic_notification(
+    deliver_superbot_notification(
         assistant_notification(text, language),
-        &dedupe_id,
+        message_id,
+        notify_on_completion,
+        window_allows,
+        log,
+        deliver,
+    )
+}
+
+/// Delivery path for a proactive Super Bot follow-up with injectable decisions.
+pub(crate) fn deliver_followup_notification<F: FnOnce(&Notification)>(
+    message_id: &str,
+    text: &str,
+    language: &str,
+    notify_on_completion: bool,
+    window_allows: bool,
+    log: &HostLog,
+    deliver: F,
+) -> bool {
+    deliver_superbot_notification(
+        followup_notification(text, language),
+        message_id,
         notify_on_completion,
         window_allows,
         log,
@@ -403,21 +462,19 @@ pub fn notify_run_finished(
     );
 }
 
-/// Entry point for Super Bot assistant replies. Shares the turn-completion
-/// preference, foreground gate, localization and host logging.
-pub fn notify_assistant_message(
+/// Shared async entry for Super Bot conversation output: resolves the live
+/// foreground window once and hands the notification to platform delivery.
+fn deliver_superbot_message_async(
     app: &AppHandle,
+    notification: Option<Notification>,
     message_id: &str,
-    text: &str,
-    language: &str,
     notify_on_completion: bool,
     log: &HostLog,
-) {
+) -> bool {
     let window_allows = main_window_allows_notification(app);
-    deliver_assistant_notification(
+    deliver_superbot_notification(
+        notification,
         message_id,
-        text,
-        language,
         notify_on_completion,
         window_allows,
         log,
@@ -429,6 +486,44 @@ pub fn notify_assistant_message(
                 log.clone(),
             );
         },
+    )
+}
+
+/// Entry point for Super Bot assistant replies. Shares the turn-completion
+/// preference, foreground gate, localization and host logging.
+pub fn notify_assistant_message(
+    app: &AppHandle,
+    message_id: &str,
+    text: &str,
+    language: &str,
+    notify_on_completion: bool,
+    log: &HostLog,
+) {
+    deliver_superbot_message_async(
+        app,
+        assistant_notification(text, language),
+        message_id,
+        notify_on_completion,
+        log,
+    );
+}
+
+/// Entry point for proactive Super Bot follow-ups. Shares the assistant-reply
+/// preference, foreground gate, dedupe namespace, localization and logging.
+pub fn notify_followup_message(
+    app: &AppHandle,
+    message_id: &str,
+    text: &str,
+    language: &str,
+    notify_on_completion: bool,
+    log: &HostLog,
+) {
+    deliver_superbot_message_async(
+        app,
+        followup_notification(text, language),
+        message_id,
+        notify_on_completion,
+        log,
     );
 }
 
@@ -1140,6 +1235,206 @@ mod tests {
             |item| delivered.push(item.clone()),
         ));
         assert_eq!(delivered.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn followup_notification_uses_super_bot_title_and_localized_copy() {
+        assert_eq!(
+            followup_notification("  待决策事项\n请选择  ", "zh-CN"),
+            Some(Notification {
+                title: String::from("Super Bot · 主动跟进"),
+                body: String::from("待决策事项 请选择"),
+            })
+        );
+        assert_eq!(
+            followup_notification("Pending decision", "en-US"),
+            Some(Notification {
+                title: String::from("Super Bot · Follow-up"),
+                body: String::from("Pending decision"),
+            })
+        );
+        assert_eq!(followup_notification("", "zh-CN"), None);
+        assert_eq!(followup_notification(" \n\t\u{0007} ", "en-US"), None);
+        let long = "汉".repeat(200);
+        let body = followup_notification(&long, "zh-CN").expect("long follow-up notifies");
+        assert_eq!(body.body.chars().count(), BODY_MAX_CHARS);
+        assert!(body.body.ends_with('…'));
+    }
+
+    #[test]
+    fn followup_delivery_respects_preference_focus_dedupe_and_language() {
+        let (log, dir) = test_log("followup-gate");
+        let mut delivered = Vec::new();
+        let message_id = format!("msg-followup-test-{}", std::process::id());
+
+        // Preference off: no delivery even when the window is in the background.
+        assert!(!deliver_followup_notification(
+            &message_id,
+            "待决策事项",
+            "zh-CN",
+            false,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert!(delivered.is_empty());
+
+        // Focused window: suppressed, without writing follow-up text to the log.
+        assert!(!deliver_followup_notification(
+            &message_id,
+            "待决策事项",
+            "zh-CN",
+            true,
+            false,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert!(delivered.is_empty());
+        let logged = std::fs::read_to_string(log.path()).expect("read host log");
+        assert!(logged.contains(SUPPRESSED_LOG));
+        assert!(!logged.contains("待决策事项"));
+
+        // Unfocused: delivers once for this message id, then dedupes repeats.
+        assert!(deliver_followup_notification(
+            &message_id,
+            "待决策事项",
+            "zh-CN",
+            true,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert!(!deliver_followup_notification(
+            &message_id,
+            "待决策事项",
+            "zh-CN",
+            true,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].title, "Super Bot · 主动跟进");
+        assert_eq!(delivered[0].body, "待决策事项");
+
+        // English locale uses the localized follow-up title.
+        let english_id = format!("msg-followup-en-{}", std::process::id());
+        assert!(deliver_followup_notification(
+            &english_id,
+            "Pending item",
+            "en-US",
+            true,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert_eq!(delivered.len(), 2);
+        assert_eq!(delivered[1].title, "Super Bot · Follow-up");
+        assert_eq!(delivered[1].body, "Pending item");
+
+        // Empty or control-only follow-ups never notify and do not claim the id.
+        let empty_id = format!("msg-followup-empty-{}", std::process::id());
+        assert!(!deliver_followup_notification(
+            &empty_id,
+            " \n\t\u{0007} ",
+            "en-US",
+            true,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert_eq!(delivered.len(), 2);
+        assert!(deliver_followup_notification(
+            &empty_id,
+            "Now with content",
+            "en-US",
+            true,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert_eq!(delivered.len(), 3);
+        assert_eq!(delivered[2].title, "Super Bot · Follow-up");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn assistant_and_followup_hooks_share_one_dedupe_namespace() {
+        let (log, dir) = test_log("superbot-shared-dedupe");
+        let mut delivered = Vec::new();
+
+        // The first hook to announce one message id wins; the other hook for the
+        // same timeline message never duplicates it.
+        let shared_id = format!("msg-shared-{}", std::process::id());
+        assert!(deliver_assistant_notification(
+            &shared_id,
+            "同一内容",
+            "zh-CN",
+            true,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert!(!deliver_followup_notification(
+            &shared_id,
+            "同一内容",
+            "zh-CN",
+            true,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].title, "Super Bot · 已完成");
+
+        // Reverse order: the shared `superbot:<id>` namespace dedupes too.
+        let reverse_id = format!("msg-reverse-{}", std::process::id());
+        assert!(deliver_followup_notification(
+            &reverse_id,
+            "反向",
+            "en-US",
+            true,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert!(!deliver_assistant_notification(
+            &reverse_id,
+            "反向",
+            "en-US",
+            true,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert_eq!(delivered.len(), 2);
+        assert_eq!(delivered[1].title, "Super Bot · Follow-up");
+
+        // Distinct message ids deliver separately with their own titles.
+        let assistant_id = format!("msg-distinct-assistant-{}", std::process::id());
+        let followup_id = format!("msg-distinct-followup-{}", std::process::id());
+        assert!(deliver_assistant_notification(
+            &assistant_id,
+            "回复",
+            "zh-CN",
+            true,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert!(deliver_followup_notification(
+            &followup_id,
+            "跟进",
+            "zh-CN",
+            true,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert_eq!(delivered.len(), 4);
+        assert_eq!(delivered[2].title, "Super Bot · 已完成");
+        assert_eq!(delivered[3].title, "Super Bot · 主动跟进");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
