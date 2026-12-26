@@ -165,6 +165,22 @@ pub(super) const ACTIONS: &[ActionDef] = &[
         requires_approval: true,
         allowed_keys: &["channel", "peer", "text"],
     },
+    ActionDef {
+        name: "dispatch_subagent",
+        description: "通过宿主受限服务分派一个通用只读子代理：显式 sync/async、显式模型/思考、fresh 简报、父会话隔离；需本机 UI 一次性确认，不暴露浏览器/连接器/宿主 shell，原生执行门禁关闭时明确失败。",
+        category: "subagents",
+        permission: "approval",
+        requires_approval: true,
+        allowed_keys: &[
+            "mode",
+            "agent",
+            "brief",
+            "model",
+            "thinking",
+            "label",
+            "timeoutMs",
+        ],
+    },
 ];
 
 pub(super) fn action(name: &str) -> Option<&'static ActionDef> {
@@ -285,6 +301,19 @@ fn parameters_for(name: &str) -> Value {
                 "text": { "type": "string", "maxLength": 4000 }
             }
         }),
+        "dispatch_subagent" => json!({
+            "type": "object", "additionalProperties": false,
+            "required": ["mode", "brief", "model", "thinking"],
+            "properties": {
+                "mode": { "type": "string", "enum": ["sync", "async"] },
+                "agent": { "type": "string", "enum": ["scout", "reviewer"] },
+                "brief": { "type": "string", "maxLength": 4000 },
+                "model": { "type": "string", "maxLength": 160 },
+                "thinking": { "type": "string", "enum": ["off","minimal","low","medium","high","xhigh","max"] },
+                "label": { "type": "string", "maxLength": 80 },
+                "timeoutMs": { "type": "integer", "minimum": 1000, "maximum": 1800000 }
+            }
+        }),
         _ => json!({ "type": "object", "additionalProperties": false, "properties": {} }),
     }
 }
@@ -385,6 +414,11 @@ pub(super) fn capabilities_value() -> Value {
             "id": "models", "title": "模型", "access": "read",
             "actions": ["list_models"],
             "note": "可读取目录中的模型状态；新增、探测、设默认等修改仅由设置页操作。"
+        },
+        {
+            "id": "subagents", "title": "子代理", "access": "confirm",
+            "actions": ["dispatch_subagent"],
+            "note": "通过宿主受限服务分派只读通用子代理（scout/reviewer、fresh 简报、显式 sync/async、显式模型/思考）；需一次性确认；原生执行门禁关闭或平台未验证时明确失败关闭，不提供浏览器/连接器/shell/脚本入口。"
         },
         {
             "id": "settings", "title": "设置", "access": "guide",

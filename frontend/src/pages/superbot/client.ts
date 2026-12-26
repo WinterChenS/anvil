@@ -10,7 +10,7 @@ import { invokeHost, listenHost, isTauriHost } from '../../host/tauri'
 export const SUPERBOT_CHANGED_EVENT = 'anvil://superbot-changed'
 
 export type SuperbotMessageRole = 'user' | 'assistant' | 'followup' | 'system'
-export type SuperbotTaskKind = 'browser' | 'action'
+export type SuperbotTaskKind = 'browser' | 'action' | 'subagent'
 
 export interface SuperbotMessage {
   id: string
@@ -29,6 +29,7 @@ export interface SuperbotTask {
   plan?: string[]
   step?: number
   tabId?: string
+  runId?: string
 }
 
 export interface SuperbotApproval {
@@ -108,7 +109,7 @@ function readMessage(value: unknown, index: number): SuperbotMessage {
 function readTask(value: unknown, index: number): SuperbotTask {
   const raw = record(value, `tasks[${index}]`)
   const kind = stringField(raw, 'kind')
-  if (kind !== 'browser' && kind !== 'action') {
+  if (kind !== 'browser' && kind !== 'action' && kind !== 'subagent') {
     throw invalid(`tasks[${index}].kind is not valid`)
   }
   const task: SuperbotTask = {
@@ -134,6 +135,10 @@ function readTask(value: unknown, index: number): SuperbotTask {
   if (raw.tabId !== undefined) {
     if (typeof raw.tabId !== 'string') throw invalid(`tasks[${index}].tabId must be a string`)
     task.tabId = raw.tabId
+  }
+  if (raw.runId !== undefined) {
+    if (typeof raw.runId !== 'string') throw invalid(`tasks[${index}].runId must be a string`)
+    task.runId = raw.runId
   }
   return task
 }

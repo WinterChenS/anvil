@@ -172,6 +172,12 @@ impl SessionState {
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
+    /// Enabled `pi` models from the live host catalog, used to validate
+    /// explicit per-task model/thinking before any generic subagent starts.
+    pub(crate) fn native_model_catalog(&self) -> Vec<anvil_session::subagents::ModelCatalogEntry> {
+        native_model_catalog(&self.catalog_database)
+    }
+
     /// Reject a session id that is not in the ledger before any native status
     /// or control read. This keeps "invalid target / non-session" explicit
     /// instead of looking like an empty native run list.
@@ -318,7 +324,11 @@ impl SessionState {
         let bindings = anvil_session::native_lifecycle::list_bindings(&data_dir)?;
         let mut owners: BTreeSet<String> = BTreeSet::new();
         for binding in bindings {
-            if !binding.owner_session.trim().is_empty() {
+            // PI-SUBAGENT-08: Super Bot generic subagent bindings are owned and
+            // ticked by the Super Bot observer, not the ordinary chat observer.
+            if !binding.owner_session.trim().is_empty()
+                && !binding.owner_session.starts_with("superbot:")
+            {
                 owners.insert(binding.owner_session);
             }
         }

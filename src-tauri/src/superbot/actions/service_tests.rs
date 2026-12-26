@@ -2523,7 +2523,7 @@ fn capability_catalog_lists_every_action_and_no_privileged_surface() {
         .collect();
     let defined: Vec<&str> = schema::ACTIONS.iter().map(|def| def.name).collect();
     assert_eq!(names, defined);
-    assert_eq!(names.len(), 16);
+    assert_eq!(names.len(), 17);
 
     let readonly = [
         "list_bots",
@@ -2544,6 +2544,7 @@ fn capability_catalog_lists_every_action_and_no_privileged_surface() {
         "write_connector",
         "create_schedule",
         "send_channel",
+        "dispatch_subagent",
     ];
     for name in readonly {
         assert!(defined.contains(&name), "{name}");

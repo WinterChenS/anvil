@@ -566,6 +566,36 @@ describe('timeline and task interaction', () => {
     expect(within(card).queryByTestId('superbot-steer-a1')).toBeNull()
     expect(within(card).queryByTestId('superbot-handoff-a1')).toBeNull()
   })
+
+  it('shows generic subagent tasks honestly with only an explicit stop control', async () => {
+    const host = installHost({
+      snapshot: disabledSnapshot({
+        enabled: true,
+        tasks: [
+          {
+            id: 's1',
+            kind: 'subagent',
+            title: '子代理：fixture-label（scout/async）',
+            status: 'running',
+            detail: '子代理运行中（scout fixture/family/model-a low，runId=run-1）',
+            runId: 'run-1',
+          },
+        ],
+      }),
+    })
+    const user = userEvent.setup()
+    renderAt()
+    const card = await screen.findByTestId('superbot-task-s1')
+    expect(within(card).getByText('子代理')).toBeInTheDocument()
+    expect(within(card).getByText('运行中')).toBeInTheDocument()
+    expect(within(card).queryByTestId('superbot-steer-s1')).toBeNull()
+    expect(within(card).queryByTestId('superbot-handoff-s1')).toBeNull()
+    await user.click(within(card).getByTestId('superbot-stop-s1'))
+    await waitFor(() =>
+      expect(host.commandCalls()).toContainEqual({ type: 'stop', taskId: 's1' }),
+    )
+    await waitFor(() => expect(screen.getByTestId('superbot-task-s1')).toHaveTextContent('已停止'))
+  })
 })
 
 describe('approvals', () => {

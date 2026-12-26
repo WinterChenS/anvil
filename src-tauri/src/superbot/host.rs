@@ -20,7 +20,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::session::SessionState;
 use crate::state::HostState;
 
-use super::{Backend, ReasonRequest, Reasoner, Superbot, actions, browser, pi};
+use super::{Backend, ReasonRequest, Reasoner, SubagentTick, Superbot, actions, browser, pi, subagent};
 
 /// Invalidation event only: the UI must read a fresh snapshot, never treat the
 /// payload as a business result.
@@ -45,6 +45,30 @@ impl Backend for HostBackend {
 
     fn execute(&self, prepared: &Value, approved: bool) -> Result<Value, String> {
         actions::execute(&self.app, prepared, approved)
+    }
+
+    fn perform(&self, task_id: &str, prepared: &Value, approved: bool) -> Result<Value, String> {
+        actions::execute_task(&self.app, Some(task_id), prepared, approved)
+    }
+
+    fn tick_subagent(&self, _task_id: &str, run_id: &str) -> Result<SubagentTick, String> {
+        let Some(state) = self.app.try_state::<SessionState>() else {
+            return Err("superbot: session service is not ready".to_string());
+        };
+        let outcome = subagent::tick(&state, run_id)?;
+        Ok(SubagentTick {
+            terminal: outcome.terminal,
+            delivered: outcome.delivered,
+            ok: outcome.ok,
+            detail: outcome.detail,
+        })
+    }
+
+    fn cancel_subagent(&self, task_id: &str, run_id: Option<&str>) -> Result<(), String> {
+        let Some(state) = self.app.try_state::<SessionState>() else {
+            return Ok(());
+        };
+        subagent::cancel(&state, Some(task_id), run_id)
     }
 
     fn browser_run(

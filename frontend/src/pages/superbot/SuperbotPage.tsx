@@ -66,6 +66,7 @@ const ROLE_KEYS: Record<SuperbotSnapshot['messages'][number]['role'], MessageKey
 const TASK_KIND_KEYS: Record<SuperbotTask['kind'], MessageKey> = {
   browser: 'superbot.task.kind.browser',
   action: 'superbot.task.kind.action',
+  subagent: 'superbot.task.kind.subagent',
 }
 
 const TASK_STATUS_KEYS: Record<string, MessageKey> = {

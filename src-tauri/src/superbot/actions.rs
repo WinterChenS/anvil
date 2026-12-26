@@ -13,6 +13,10 @@ mod host;
 mod pending;
 mod schema;
 #[cfg(test)]
+mod dispatch_real_tests;
+#[cfg(test)]
+mod dispatch_tests;
+#[cfg(test)]
 mod service_tests;
 #[cfg(test)]
 mod tests;
@@ -69,11 +73,33 @@ pub(super) fn execute(app: &AppHandle, prepared: &Value, approved: bool) -> Resu
         .try_state::<SessionState>()
         .ok_or_else(|| "superbot actions: session service is not ready".to_string())?;
     let external = AppExternal { app };
-    host::execute_with(
+    host::execute_with(&state, &external, prepared, approved, pending::now_ms())
+}
+
+/// Same as [`execute`], carrying the coordinator task id so a generic subagent
+/// dispatch can be cancelled explicitly while its sync launch is in flight.
+pub(super) fn execute_task(
+    app: &AppHandle,
+    task_id: Option<&str>,
+    prepared: &Value,
+    approved: bool,
+) -> Result<Value, String> {
+    let state = app
+        .try_state::<SessionState>()
+        .ok_or_else(|| "superbot actions: session service is not ready".to_string())?;
+    let external = AppExternal { app };
+    host::execute_with_task(
         &state,
         &external,
+        task_id,
         prepared,
         approved,
         pending::now_ms(),
     )
+}
+
+/// Bounded host redaction for generic subagent result text before it enters
+/// the timeline queue or task detail.
+pub(crate) fn redact_output(text: &str, max_chars: usize) -> String {
+    schema::redact_text(text, max_chars)
 }

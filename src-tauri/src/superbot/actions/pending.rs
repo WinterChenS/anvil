@@ -33,6 +33,9 @@ pub(super) struct Pending {
     pub requires_approval: bool,
     pub preview: String,
     pub expires_at_ms: i64,
+    /// Explicit gate-open seam provenance for `dispatch_subagent`. Production
+    /// prepare always records false; only tests pass true with a temp policy.
+    pub dispatch_gate_open: bool,
 }
 
 fn table() -> &'static Mutex<HashMap<String, Pending>> {

@@ -51,7 +51,7 @@ pub(crate) struct Message {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Task {
     pub id: String,
-    /// `browser` | `action`.
+    /// `browser` | `action` | `subagent`.
     pub kind: String,
     pub title: String,
     pub status: String,
@@ -62,6 +62,9 @@ pub(crate) struct Task {
     pub step: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tab_id: Option<String>,
+    /// Host-owned native run id for a generic subagent task, when started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
 
 /// A pending decision recorded by the main bot for proactive follow-up.

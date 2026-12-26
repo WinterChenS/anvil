@@ -1224,6 +1224,7 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.tasks.empty` | 当前没有任务。 | No tasks yet. |
 | `superbot.task.kind.browser` | 浏览器 | Browser |
 | `superbot.task.kind.action` | 应用动作 | App action |
+| `superbot.task.kind.subagent` | 子代理 | Subagent |
 | `superbot.task.status.queued` | 排队中 | Queued |
 | `superbot.task.status.running` | 运行中 | Running |
 | `superbot.task.status.awaiting_approval` | 等待确认 | Awaiting approval |

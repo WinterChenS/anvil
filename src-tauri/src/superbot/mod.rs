@@ -13,11 +13,14 @@ pub(crate) mod actions;
 pub(crate) mod browser;
 mod pi;
 mod store;
+pub(super) mod subagent;
 
 #[cfg(test)]
 mod boundary_tests;
 #[cfg(test)]
 mod gate_tests;
+#[cfg(test)]
+mod subagent_tests;
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use anvil_catalog::runtime::bundled::BundledPi;
 use serde_json::{Map, Value, json};
@@ -53,6 +57,19 @@ pub(crate) trait Backend: Send + Sync {
     fn context(&self, query: &str) -> Value;
     fn prepare(&self, name: &str, args: &Value) -> Result<Value, String>;
     fn execute(&self, prepared: &Value, approved: bool) -> Result<Value, String>;
+    /// Execute one prepared action for a coordinator task; defaults to
+    /// [`Backend::execute`] so existing backends keep their exact semantics.
+    fn perform(&self, _task_id: &str, prepared: &Value, approved: bool) -> Result<Value, String> {
+        self.execute(prepared, approved)
+    }
+    /// One host observation/wake tick for a generic subagent run.
+    fn tick_subagent(&self, _task_id: &str, _run_id: &str) -> Result<SubagentTick, String> {
+        Err("superbot: generic subagent observer is unavailable".to_string())
+    }
+    /// Explicit host cancel for one generic subagent task (stop/disable/exit).
+    fn cancel_subagent(&self, _task_id: &str, _run_id: Option<&str>) -> Result<(), String> {
+        Ok(())
+    }
     fn browser_run(
         &self,
         goal: &str,
@@ -75,6 +92,16 @@ pub(crate) struct ReasonRequest {
 /// Structured reasoning. Production runs the bundled Pi; tests script replies.
 pub(crate) trait Reasoner: Send + Sync {
     fn reason(&self, request: &ReasonRequest) -> Result<String, String>;
+}
+
+/// One host observation result for a Super Bot generic subagent run.
+#[derive(Debug, Clone)]
+pub(crate) struct SubagentTick {
+    pub terminal: bool,
+    /// True only when the observer claimed the single host-wake ledger entry.
+    pub delivered: bool,
+    pub ok: bool,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone)]
@@ -216,6 +243,7 @@ pub struct Superbot {
     executor: Mutex<Option<JoinHandle<()>>>,
     execute_tx: Mutex<Option<Sender<ExecuteJob>>>,
     browser_threads: Mutex<Vec<JoinHandle<()>>>,
+    subagent_threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Superbot {
@@ -256,6 +284,7 @@ impl Superbot {
             executor: Mutex::new(None),
             execute_tx: Mutex::new(None),
             browser_threads: Mutex::new(Vec::new()),
+            subagent_threads: Mutex::new(Vec::new()),
         });
         if interrupted {
             let inner = superbot.lock();
@@ -477,11 +506,16 @@ impl Superbot {
         if self.shutdown.swap(true, Ordering::SeqCst) {
             return;
         }
-        {
+        let subagent_cancels = {
             let mut inner = self.lock();
+            let cancels = live_subagent_targets(&inner);
             if cancel_all_work(&mut inner) {
                 self.persist(&inner);
             }
+            cancels
+        };
+        for (task_id, run_id) in subagent_cancels {
+            let _ = self.backend.cancel_subagent(&task_id, run_id.as_deref());
         }
         self.wake_worker.notify_all();
         let worker = self
@@ -520,6 +554,16 @@ impl Superbot {
             std::mem::take(&mut *handles)
         };
         for handle in browsers {
+            let _ = handle.join();
+        }
+        let subagents: Vec<JoinHandle<()>> = {
+            let mut handles = self
+                .subagent_threads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *handles)
+        };
+        for handle in subagents {
             let _ = handle.join();
         }
     }
@@ -569,6 +613,7 @@ impl Superbot {
             }
         };
         let supplied = enabled.is_some() || proactive.is_some() || idle_minutes.is_some();
+        let mut subagent_cancels: Vec<(String, Option<String>)> = Vec::new();
         {
             let mut inner = self.lock();
             if let Some(value) = enabled {
@@ -583,12 +628,16 @@ impl Superbot {
             inner.last_activity_ms = now;
             inner.last_observed_ms = now;
             if !inner.config.enabled {
+                subagent_cancels = live_subagent_targets(&inner);
                 cancel_all_work(&mut inner);
             }
             inner.bound();
             if supplied {
                 self.persist(&inner);
             }
+        }
+        for (task_id, run_id) in subagent_cancels {
+            let _ = self.backend.cancel_subagent(&task_id, run_id.as_deref());
         }
         if supplied {
             self.wake_worker.notify_all();
@@ -819,7 +868,19 @@ impl Superbot {
 
     fn executor_loop(self: Arc<Self>, receiver: Receiver<ExecuteJob>) {
         while let Ok(job) = receiver.recv() {
-            let result = self.backend.execute(&job.prepared, true);
+            let result = self.backend.perform(&job.task_id, &job.prepared, true);
+            let subagent_result = result
+                .as_ref()
+                .ok()
+                .filter(|value| {
+                    value.get("kind").and_then(Value::as_str) == Some("subagent")
+                })
+                .cloned();
+            if let Some(value) = subagent_result {
+                self.finish_subagent_execution(&job.task_id, &value, job.at);
+                self.wake_worker.notify_all();
+                continue;
+            }
             let (ok, detail) = match result {
                 Ok(value) => (
                     true,
@@ -853,6 +914,248 @@ impl Superbot {
             }
             self.emit();
             self.wake_worker.notify_all();
+        }
+    }
+
+    fn finish_subagent_execution(self: &Arc<Self>, task_id: &str, value: &Value, at: i64) {
+        let mode = value.get("mode").and_then(Value::as_str).unwrap_or("");
+        let state = value.get("state").and_then(Value::as_str).unwrap_or("");
+        let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let run_id = value
+            .get("runId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if mode == "async" && state == "started" {
+            let Some(run_id) = run_id else {
+                self.finish_subagent_task(
+                    task_id,
+                    false,
+                    "generic subagent async start lacked a host run id".to_string(),
+                    at,
+                );
+                return;
+            };
+            let (stopped, detail) = {
+                let mut inner = self.lock();
+                inner.executions_in_flight = inner.executions_in_flight.saturating_sub(1);
+                let Some(task) = inner.tasks.iter_mut().find(|task| task.id == task_id) else {
+                    inner.bound();
+                    self.persist(&inner);
+                    return;
+                };
+                if task.status == "stopped" {
+                    (true, String::new())
+                } else {
+                    task.status = "running".to_string();
+                    task.run_id = Some(run_id.clone());
+                    task.detail = store::truncate_chars(
+                        &format!(
+                            "子代理运行中（{} {} {}，runId={run_id}）",
+                            value.get("agent").and_then(Value::as_str).unwrap_or(""),
+                            value.get("model").and_then(Value::as_str).unwrap_or(""),
+                            value.get("thinking").and_then(Value::as_str).unwrap_or("")
+                        ),
+                        MAX_TASK_DETAIL_CHARS,
+                    );
+                    (false, task.detail.clone())
+                }
+            };
+            {
+                let mut inner = self.lock();
+                inner.bound();
+                self.persist(&inner);
+            }
+            let _ = detail;
+            self.emit();
+            if stopped {
+                let _ = self.backend.cancel_subagent(task_id, Some(run_id.as_str()));
+            } else {
+                self.spawn_subagent_observer(task_id.to_string(), run_id);
+            }
+            return;
+        }
+        // Sync terminal result (also any unexpected non-started async reply).
+        let text = value
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| value.get("error").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_default();
+        let detail = value
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| if ok { "已完成".to_string() } else { "失败".to_string() });
+        let queued = if ok {
+            if text.trim().is_empty() {
+                detail.clone()
+            } else {
+                text.clone()
+            }
+        } else if text.trim().is_empty() {
+            format!("失败：{detail}")
+        } else {
+            format!("失败：{text}")
+        };
+        let (stopped, title) = {
+            let mut inner = self.lock();
+            inner.executions_in_flight = inner.executions_in_flight.saturating_sub(1);
+            let Some(task) = inner.tasks.iter_mut().find(|task| task.id == task_id) else {
+                inner.bound();
+                self.persist(&inner);
+                return;
+            };
+            let title = task.title.clone();
+            if task.status == "stopped" {
+                inner.bound();
+                self.persist(&inner);
+                (true, title)
+            } else {
+                task.status = if ok { "completed" } else { "failed" }.to_string();
+                task.detail = store::truncate_chars(&detail, MAX_TASK_DETAIL_CHARS);
+                inner.bound();
+                self.persist(&inner);
+                (false, title)
+            }
+        };
+        if !stopped {
+            let mut inner = self.lock();
+            if inner.queue_result.len() >= MAX_QUEUED_RESULTS {
+                inner.queue_result.pop_front();
+            }
+            let payload = store::truncate_chars(
+                &format!("子代理结果（{title}）：{queued}"),
+                MAX_TASK_DETAIL_CHARS,
+            );
+            inner.queue_result.push_back(QueuedInput {
+                text: payload,
+                at,
+            });
+            inner.bound();
+            self.persist(&inner);
+        }
+        self.emit();
+        self.wake_worker.notify_all();
+    }
+
+    fn finish_subagent_task(&self, task_id: &str, ok: bool, detail: String, at: i64) {
+        let queued = {
+            let mut inner = self.lock();
+            let title = {
+                let Some(task) = inner.tasks.iter_mut().find(|task| task.id == task_id) else {
+                    return;
+                };
+                if task.status == "stopped" {
+                    return;
+                }
+                task.status = if ok { "completed" } else { "failed" }.to_string();
+                task.detail = store::truncate_chars(&detail, MAX_TASK_DETAIL_CHARS);
+                task.title.clone()
+            };
+            let body = if ok {
+                if detail.trim().is_empty() {
+                    "已完成".to_string()
+                } else {
+                    detail.clone()
+                }
+            } else if detail.trim().is_empty() {
+                "子代理执行失败".to_string()
+            } else {
+                format!("失败：{detail}")
+            };
+            if inner.queue_result.len() >= MAX_QUEUED_RESULTS {
+                inner.queue_result.pop_front();
+            }
+            let payload =
+                store::truncate_chars(&format!("子代理结果（{title}）：{body}"), MAX_TASK_DETAIL_CHARS);
+            inner.queue_result.push_back(QueuedInput {
+                text: payload,
+                at,
+            });
+            inner.bound();
+            self.persist(&inner);
+            true
+        };
+        let _ = queued;
+        self.emit();
+        self.wake_worker.notify_all();
+    }
+
+    fn spawn_subagent_observer(self: &Arc<Self>, task_id: String, run_id: String) {
+        let backend = Arc::clone(&self.backend);
+        let superbot = Arc::clone(self);
+        let thread_task = task_id.clone();
+        let thread_run = run_id.clone();
+        let spawned = thread::Builder::new()
+            .name(format!("anvil-superbot-subagent-{task_id}"))
+            .spawn(move || {
+                let mut errors = 0u32;
+                loop {
+                    if superbot.shutdown.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    {
+                        let inner = superbot.lock();
+                        if !inner.config.enabled {
+                            break;
+                        }
+                        let Some(task) = inner.tasks.iter().find(|task| task.id == thread_task) else {
+                            break;
+                        };
+                        if task.status != "running" {
+                            break;
+                        }
+                    }
+                    match backend.tick_subagent(&thread_task, &thread_run) {
+                        Ok(tick) if tick.terminal => {
+                            if tick.delivered {
+                                superbot.finish_subagent_task(
+                                    &thread_task,
+                                    tick.ok,
+                                    tick.detail,
+                                    anvil_session::clock::unix_millis(),
+                                );
+                            }
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            errors = errors.saturating_add(1);
+                            if errors >= 3 {
+                                superbot.finish_subagent_task(
+                                    &thread_task,
+                                    false,
+                                    format!(
+                                        "observer failed: {}",
+                                        store::truncate_chars(&error, 300)
+                                    ),
+                                    anvil_session::clock::unix_millis(),
+                                );
+                                let _ = backend.cancel_subagent(&thread_task, Some(&thread_run));
+                                break;
+                            }
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(120));
+                }
+            });
+        match spawned {
+            Ok(handle) => {
+                let mut handles = self
+                    .subagent_threads
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                handles.retain(|handle| !handle.is_finished());
+                handles.push(handle);
+            }
+            Err(error) => {
+                self.finish_subagent_task(
+                    &task_id,
+                    false,
+                    format!("observer failed to start: {error}"),
+                    anvil_session::clock::unix_millis(),
+                );
+            }
         }
     }
 
@@ -1049,6 +1352,23 @@ impl Superbot {
     }
 
     fn apply_action(&self, name: &str, args: &Value, at: i64) {
+        if name == "dispatch_subagent" {
+            let active = {
+                let inner = self.lock();
+                inner.tasks.iter().any(|task| {
+                    task.kind == "subagent"
+                        && matches!(task.status.as_str(), "queued" | "running" | "awaiting_approval")
+                })
+            };
+            if active {
+                self.append_message(
+                    "system",
+                    "superbot: 已有一个子代理任务在运行或等待确认，请先停止或等待它完成".to_string(),
+                    at,
+                );
+                return;
+            }
+        }
         let prepared = match self.backend.prepare(name, args) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -1069,19 +1389,44 @@ impl Superbot {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        let kind = if name == "dispatch_subagent" {
+            "subagent"
+        } else {
+            "action"
+        };
+        let title = if name == "dispatch_subagent" {
+            let args = prepared.get("args").and_then(Value::as_object);
+            let agent = args
+                .and_then(|map| map.get("agent"))
+                .and_then(Value::as_str)
+                .unwrap_or("scout");
+            let mode = args
+                .and_then(|map| map.get("mode"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match args.and_then(|map| map.get("label")).and_then(Value::as_str) {
+                Some(label) if !label.trim().is_empty() => {
+                    format!("子代理：{}（{agent}/{mode}）", store::truncate_chars(label, 80))
+                }
+                _ => format!("子代理：{agent}（{mode}）"),
+            }
+        } else {
+            format!("动作 {name}")
+        };
         if requires_approval {
             let (task_id, approval_id) = {
                 let mut inner = self.lock();
                 let task_id = inner.next_id("task");
                 inner.tasks.push(Task {
                     id: task_id.clone(),
-                    kind: "action".to_string(),
-                    title: format!("动作 {name}"),
+                    kind: kind.to_string(),
+                    title: title.clone(),
                     status: "awaiting_approval".to_string(),
                     detail: "等待用户确认".to_string(),
                     plan: None,
                     step: None,
                     tab_id: None,
+                    run_id: None,
                 });
                 let approval_id = inner.next_id("ap");
                 inner.approvals.push(ApprovalRecord {
@@ -1104,20 +1449,21 @@ impl Superbot {
                 let task_id = inner.next_id("task");
                 inner.tasks.push(Task {
                     id: task_id.clone(),
-                    kind: "action".to_string(),
-                    title: format!("动作 {name}"),
+                    kind: kind.to_string(),
+                    title: title.clone(),
                     status: "running".to_string(),
                     detail: String::new(),
                     plan: None,
                     step: None,
                     tab_id: None,
+                    run_id: None,
                 });
                 inner.bound();
                 self.persist(&inner);
                 task_id
             };
             self.emit();
-            let result = self.backend.execute(&prepared, false);
+            let result = self.backend.perform(&task_id, &prepared, false);
             self.finish_action_task(&task_id, result, at);
         }
     }
@@ -1224,6 +1570,7 @@ impl Superbot {
                 plan: None,
                 step: None,
                 tab_id: None,
+                run_id: None,
             });
             inner.browser_controls.insert(task_id.clone(), sender);
             inner.bound();
@@ -1438,6 +1785,7 @@ impl Superbot {
 
     fn stop_task(&self, task_id: Option<&str>) -> Result<(), String> {
         let mut changed = false;
+        let mut subagent_cancels: Vec<(String, Option<String>)> = Vec::new();
         {
             let mut inner = self.lock();
             match task_id {
@@ -1456,12 +1804,16 @@ impl Superbot {
                     if !live {
                         return Err(format!("superbot: 任务 {id} 已结束（{status}）"));
                     }
+                    let run_id = inner.tasks[position].run_id.clone();
                     inner.tasks[position].status = "stopped".to_string();
                     inner.tasks[position].detail = "已停止".to_string();
                     if kind == "browser" {
                         if let Some(sender) = inner.browser_controls.remove(id) {
                             let _ = sender.send(json!({ "type": "stop" }));
                         }
+                    }
+                    if kind == "subagent" {
+                        subagent_cancels.push((id.to_string(), run_id));
                     }
                     inner.approvals.retain(|approval| approval.task_id != id);
                     inner.bound();
@@ -1487,6 +1839,9 @@ impl Superbot {
                             if task.kind == "browser" {
                                 browser_stops.push(task.id.clone());
                             }
+                            if task.kind == "subagent" {
+                                subagent_cancels.push((task.id.clone(), task.run_id.clone()));
+                            }
                             changed = true;
                         }
                     }
@@ -1504,6 +1859,9 @@ impl Superbot {
                     }
                 }
             }
+        }
+        for (task_id, run_id) in subagent_cancels {
+            let _ = self.backend.cancel_subagent(&task_id, run_id.as_deref());
         }
         if changed {
             self.emit();
@@ -1578,13 +1936,26 @@ fn cancel_browser_tasks(inner: &mut Inner) -> bool {
     changed
 }
 
+/// Live generic subagent tasks with their host run ids (if known).
+fn live_subagent_targets(inner: &Inner) -> Vec<(String, Option<String>)> {
+    inner
+        .tasks
+        .iter()
+        .filter(|task| {
+            task.kind == "subagent"
+                && matches!(task.status.as_str(), "queued" | "running" | "awaiting_approval")
+        })
+        .map(|task| (task.id.clone(), task.run_id.clone()))
+        .collect()
+}
+
 /// Disable path: stop browser work, stop pending action tasks, drop memory-only
 /// approvals and queued inputs, while keeping the recorded timeline/tasks.
 fn cancel_all_work(inner: &mut Inner) -> bool {
     let mut changed = cancel_browser_tasks(inner);
     let mut stopped_ids: Vec<String> = Vec::new();
     for task in &mut inner.tasks {
-        let live = if task.kind == "action" {
+        let live = if task.kind == "action" || task.kind == "subagent" {
             matches!(
                 task.status.as_str(),
                 "queued" | "running" | "awaiting_approval"

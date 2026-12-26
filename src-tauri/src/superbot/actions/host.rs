@@ -21,6 +21,8 @@ use serde_json::{Map, Value, json};
 use tauri::AppHandle;
 
 use crate::session::{SendReport, SessionState};
+use crate::superbot::subagent;
+use super::redact_output;
 
 use super::pending::{self, ACTION_TTL_MS, Pending};
 use super::schema::{
@@ -276,13 +278,28 @@ fn draft(
     }
 }
 
-/// Prepare one action against the given session state and clock.
+/// Prepare one action against the given session state and clock. Production
+/// always calls this with the native execution gate closed.
 pub(super) fn prepare_with(
     session: &SessionState,
     name: &str,
     args: &Value,
     now_ms: i64,
     ttl_ms: i64,
+) -> Result<Value, String> {
+    prepare_with_gate(session, name, args, now_ms, ttl_ms, false)
+}
+
+/// Same as [`prepare_with`], with an explicit gate-open seam used only by the
+/// isolated real-process tests. Platform, switch, policy and model validation
+/// are still enforced inside `ensure_gate`/`validate_model_thinking`.
+pub(super) fn prepare_with_gate(
+    session: &SessionState,
+    name: &str,
+    args: &Value,
+    now_ms: i64,
+    ttl_ms: i64,
+    dispatch_gate_open: bool,
 ) -> Result<Value, String> {
     let def = schema::action(name).ok_or_else(|| format!("unknown action: {name}"))?;
     let map = object_args(args)?;
@@ -303,6 +320,9 @@ pub(super) fn prepare_with(
         "create_schedule" => prepare_create_schedule(session, &map)?,
         "list_channels" => prepare_list_channels(&map)?,
         "send_channel" => prepare_send_channel(session, &map)?,
+        "dispatch_subagent" => {
+            prepare_dispatch_subagent(session, &map, dispatch_gate_open)?
+        }
         other => return Err(format!("unknown action: {other}")),
     };
     let expires_at_ms = now_ms.saturating_add(ttl_ms);
@@ -314,6 +334,7 @@ pub(super) fn prepare_with(
         requires_approval: def.requires_approval,
         preview: draft.preview.clone(),
         expires_at_ms,
+        dispatch_gate_open,
     })?;
     Ok(json!({
         "name": name,
@@ -331,6 +352,19 @@ pub(super) fn prepare_with(
 pub(super) fn execute_with(
     session: &SessionState,
     external: &dyn External,
+    prepared: &Value,
+    approved: bool,
+    now_ms: i64,
+) -> Result<Value, String> {
+    execute_with_task(session, external, None, prepared, approved, now_ms)
+}
+
+/// Same as [`execute_with`], carrying the coordinator task id for generic
+/// subagent cancellation.
+pub(super) fn execute_with_task(
+    session: &SessionState,
+    external: &dyn External,
+    task_id: Option<&str>,
     prepared: &Value,
     approved: bool,
     now_ms: i64,
@@ -387,8 +421,211 @@ pub(super) fn execute_with(
         "send_channel" => {
             execute_send_channel(session, external, args, &record.preconditions)
         }
+        "dispatch_subagent" => execute_dispatch_subagent(
+            session,
+            args,
+            &record.preconditions,
+            task_id,
+            record.dispatch_gate_open,
+        ),
         other => Err(format!("unknown action: {other}")),
     }
+}
+
+fn prepare_dispatch_subagent(
+    session: &SessionState,
+    map: &Map<String, Value>,
+    gate_open: bool,
+) -> Result<Draft, String> {
+    let mode_raw = required_text(map, "mode", 16)?;
+    let mode = subagent::DispatchMode::parse(&mode_raw).ok_or_else(|| {
+        "mode must be explicitly \"sync\" or \"async\" (no default switch)".to_string()
+    })?;
+    let agent = optional_text(map, "agent", 32)?.unwrap_or_else(|| "scout".to_string());
+    if !subagent::ALLOWED_DISPATCH_AGENTS.contains(&agent.as_str()) {
+        return Err(format!(
+            "agent {agent:?} is not allowed for generic Super Bot dispatch; only readonly roles {:?} are allowed (worker/writes/fork/worktree/external CLI disabled)",
+            subagent::ALLOWED_DISPATCH_AGENTS
+        ));
+    }
+    anvil_session::native_subagents::validate_native_role(&agent)?;
+    let brief = required_prompt(map, "brief", subagent::MAX_BRIEF_CHARS)?;
+    if brief.chars().any(|c| c == '\0') {
+        return Err("brief must not contain NUL".to_string());
+    }
+    let model = required_text(map, "model", 160)?;
+    let thinking = required_text(map, "thinking", 16)?;
+    let label = optional_text(map, "label", subagent::MAX_LABEL_CHARS)?;
+    if let Some(label) = &label {
+        if label.chars().any(char::is_control) {
+            return Err("label must be printable".to_string());
+        }
+    }
+    let timeout_ms = optional_i64(
+        map,
+        "timeoutMs",
+        subagent::DEFAULT_TIMEOUT_MS as i64,
+        1_000,
+        subagent::MAX_TIMEOUT_MS as i64,
+    )? as u64;
+    let validated = subagent::validate_model_thinking(session, &model, &thinking)?;
+    // Production fails closed while the host native execution gate is closed;
+    // the test seam still validates platform, native switch, policy lifecycle.
+    subagent::ensure_gate(session, gate_open)?;
+
+    let args = json!({
+        "mode": mode.as_str(),
+        "agent": agent,
+        "brief": brief,
+        "model": validated.full_id,
+        "thinking": validated.thinking,
+        "label": label,
+        "timeoutMs": timeout_ms,
+    });
+    let preconditions = json!({
+        "action": "dispatch_subagent",
+        "ownerSession": subagent::OWNER_SESSION,
+        "mode": mode.as_str(),
+        "agent": agent,
+        "model": validated.full_id,
+        "modelProvider": validated.provider,
+        "modelId": validated.model,
+        "thinking": validated.thinking,
+        "briefDigest": subagent::sha256_hex(brief.as_bytes()),
+        "briefChars": brief.chars().count() as i64,
+        "label": label,
+        "timeoutMs": timeout_ms,
+        "freshContext": true,
+        "dispatchVersion": 1,
+    });
+    let verb = match mode {
+        subagent::DispatchMode::Sync => "同步",
+        subagent::DispatchMode::Async => "异步",
+    };
+    let label_note = label
+        .as_deref()
+        .map(|value| format!("，标签“{}”", redact_text(value, 80)))
+        .unwrap_or_default();
+    let preview = format!(
+        "分派{verb}子代理（模式 {}，只读角色 {agent}，fresh 上下文）：模型 {}，思考 {}，超时 {timeout_ms}ms{label_note}；任务简报：{}。仅使用 Anvil 内置 Pi 与硬化的原生策略，不继承主 Bot 工具/浏览器/连接器/凭据；需本机 UI 一次性确认，原生执行门禁关闭时明确失败。",
+        mode.as_str(),
+        validated.full_id,
+        validated.thinking,
+        truncate(&redact_text(&brief, 500), 500),
+    );
+    Ok(draft(args, preconditions, preview))
+}
+
+fn execute_dispatch_subagent(
+    session: &SessionState,
+    args: &Map<String, Value>,
+    preconditions: &Value,
+    task_id: Option<&str>,
+    gate_open: bool,
+) -> Result<Value, String> {
+    let mode_raw = required_text(args, "mode", 16)?;
+    let mode = subagent::DispatchMode::parse(&mode_raw)
+        .ok_or_else(|| "prepared dispatch mode is not sync/async".to_string())?;
+    let agent = optional_text(args, "agent", 32)?.unwrap_or_else(|| "scout".to_string());
+    let brief = required_prompt(args, "brief", subagent::MAX_BRIEF_CHARS)?;
+    let model = required_text(args, "model", 160)?;
+    let thinking = required_text(args, "thinking", 16)?;
+    let label = optional_text(args, "label", subagent::MAX_LABEL_CHARS)?;
+    let timeout_ms = optional_i64(
+        args,
+        "timeoutMs",
+        subagent::DEFAULT_TIMEOUT_MS as i64,
+        1_000,
+        subagent::MAX_TIMEOUT_MS as i64,
+    )? as u64;
+    if preconditions.get("action").and_then(Value::as_str) != Some("dispatch_subagent")
+        || preconditions.get("ownerSession").and_then(Value::as_str)
+            != Some(subagent::OWNER_SESSION)
+        || preconditions.get("mode").and_then(Value::as_str) != Some(mode.as_str())
+        || preconditions.get("agent").and_then(Value::as_str) != Some(agent.as_str())
+        || preconditions.get("model").and_then(Value::as_str) != Some(model.as_str())
+        || preconditions.get("thinking").and_then(Value::as_str) != Some(thinking.as_str())
+        || preconditions.get("label") != Some(&json!(label))
+        || preconditions.get("timeoutMs").and_then(Value::as_u64) != Some(timeout_ms)
+        || preconditions.get("freshContext") != Some(&json!(true))
+        || preconditions.get("briefDigest").and_then(Value::as_str)
+            != Some(subagent::sha256_hex(brief.as_bytes()).as_str())
+        || preconditions.get("briefChars").and_then(Value::as_i64)
+            != Some(brief.chars().count() as i64)
+    {
+        return Err("prepared dispatch binding is inconsistent; confirm again".to_string());
+    }
+    let validated = subagent::validate_model_thinking(session, &model, &thinking)?;
+    if validated.full_id != model
+        || preconditions.get("modelProvider").and_then(Value::as_str)
+            != Some(validated.provider.as_str())
+        || preconditions.get("modelId").and_then(Value::as_str)
+            != Some(validated.model.as_str())
+    {
+        return Err("prepared dispatch model binding changed; confirm again".to_string());
+    }
+    let request = subagent::DispatchRequest {
+        mode,
+        agent,
+        brief,
+        model: validated.full_id.clone(),
+        provider: validated.provider.clone(),
+        model_id: validated.model.clone(),
+        thinking: validated.thinking.clone(),
+        label,
+        timeout_ms,
+        gate_open,
+    };
+    let outcome = subagent::dispatch(session, &request, task_id)?;
+    let text = truncate(&redact_output(&outcome.text, 4_000), 4_000);
+    let error = outcome
+        .error
+        .as_ref()
+        .map(|value| truncate(&redact_output(value, 600), 600));
+    let ok = outcome.state == "completed" || outcome.state == "started";
+    let summary = if outcome.state == "started" {
+        format!(
+            "子代理已启动（{} {} {}，runId={}）",
+            outcome.mode.as_str(),
+            request.agent,
+            request.model,
+            outcome.run_id
+        )
+    } else if ok {
+        format!(
+            "子代理完成（{} {} {}，runId={}）：{}",
+            outcome.mode.as_str(),
+            request.agent,
+            request.model,
+            outcome.run_id,
+            truncate(&text, 120)
+        )
+    } else {
+        format!(
+            "子代理失败（{} {} {}，runId={}）：{}",
+            outcome.mode.as_str(),
+            request.agent,
+            request.model,
+            outcome.run_id,
+            error.as_deref().unwrap_or("unknown")
+        )
+    };
+    Ok(json!({
+        "ok": ok,
+        "action": "dispatch_subagent",
+        "kind": "subagent",
+        "mode": outcome.mode.as_str(),
+        "state": outcome.state,
+        "runId": outcome.run_id,
+        "ownerSession": subagent::OWNER_SESSION,
+        "agent": request.agent,
+        "model": request.model,
+        "thinking": request.thinking,
+        "timeoutMs": request.timeout_ms,
+        "text": text,
+        "error": error,
+        "summary": truncate(&redact_output(&summary, 600), 600),
+    }))
 }
 
 // ---- prepare: read actions ------------------------------------------------
