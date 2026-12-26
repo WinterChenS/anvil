@@ -1,0 +1,408 @@
+{
+  "_note": "Sanitized evidence-token counts derived from raw ignored accessibility snapshots; raw text/prompt/completion/thinking is not committed.",
+  "snapshots": [
+    {
+      "file": "ax/00-superbot-enabled.snapshot.json",
+      "native_nodes": 16,
+      "evidence_token_counts": {
+        "超级 Bot": 30,
+        "浏览器": 48,
+        "已完成": 10,
+        "等待接管": 4,
+        "已停止": 4,
+        "失败": 2,
+        "交还给我": 2,
+        "密码": 8,
+        "上次运行在重启时中断，未自动重放。": 2,
+        "Anvil Browser B4 Done": 4,
+        "B4-SUCCESS-7319": 4,
+        "项目": 4,
+        "历史会话": 6,
+        "预定任务": 6,
+        "批准记录": 1,
+        "人设": 1,
+        "记忆": 1
+      }
+    },
+    {
+      "file": "ax/02-success-running.snapshot.json",
+      "native_nodes": 12,
+      "evidence_token_counts": {
+        "超级 Bot": 18,
+        "浏览器面板": 5,
+        "浏览器": 20,
+        "运行中": 4,
+        "补充": 5,
+        "停止任务": 1,
+        "交还给我": 1,
+        "Anvil Browser B4 Start": 6,
+        "项目": 4,
+        "历史会话": 6
+      }
+    },
+    {
+      "file": "ax/03-success-page.snapshot.json",
+      "native_nodes": 14,
+      "evidence_token_counts": {
+        "超级 Bot": 18,
+        "浏览器面板": 5,
+        "浏览器": 20,
+        "运行中": 4,
+        "补充": 5,
+        "停止任务": 1,
+        "交还给我": 1,
+        "Anvil Browser B4 Start": 6,
+        "项目": 4,
+        "历史会话": 6
+      }
+    },
+    {
+      "file": "ax/04-success-completed.snapshot.json",
+      "native_nodes": 10,
+      "evidence_token_counts": {
+        "超级 Bot": 18,
+        "浏览器面板": 5,
+        "浏览器": 15,
+        "运行中": 2,
+        "已完成": 4,
+        "补充": 2,
+        "Anvil Browser B4 Done": 4,
+        "B4-SUCCESS-7319": 4,
+        "项目": 4,
+        "历史会话": 6
+      }
+    },
+    {
+      "file": "ax/05-login-running.snapshot.json",
+      "native_nodes": 12,
+      "evidence_token_counts": {
+        "超级 Bot": 22,
+        "浏览器面板": 5,
+        "浏览器": 25,
+        "运行中": 4,
+        "已完成": 4,
+        "补充": 5,
+        "停止任务": 1,
+        "交还给我": 3,
+        "邮箱或账号": 5,
+        "密码": 9,
+        "Anvil Browser B4 Done": 4,
+        "B4-SUCCESS-7319": 4,
+        "合成登录页": 3,
+        "项目": 4,
+        "历史会话": 6
+      }
+    },
+    {
+      "file": "ax/06-login-handoff.snapshot.json",
+      "native_nodes": 12,
+      "evidence_token_counts": {
+        "超级 Bot": 20,
+        "浏览器面板": 5,
+        "浏览器": 23,
+        "运行中": 2,
+        "已完成": 4,
+        "等待接管": 2,
+        "补充": 2,
+        "交还给我": 2,
+        "邮箱或账号": 5,
+        "密码": 11,
+        "Anvil Browser B4 Done": 4,
+        "B4-SUCCESS-7319": 4,
+        "合成登录页": 3,
+        "项目": 4,
+        "历史会话": 6
+      }
+    },
+    {
+      "file": "ax/07-credential-modal.snapshot.json",
+      "native_nodes": 5,
+      "evidence_token_counts": {
+        "超级 Bot": 1,
+        "安全凭证存储": 8,
+        "邮箱或账号": 10,
+        "密码": 12,
+        "保存到安全凭证存储": 3,
+        "合成登录页": 3
+      }
+    },
+    {
+      "file": "ax/08-slow-running.snapshot.json",
+      "native_nodes": 13,
+      "evidence_token_counts": {
+        "超级 Bot": 24,
+        "浏览器面板": 5,
+        "浏览器": 33,
+        "运行中": 4,
+        "已完成": 4,
+        "等待接管": 2,
+        "补充": 5,
+        "停止任务": 1,
+        "交还给我": 3,
+        "邮箱或账号": 5,
+        "密码": 11,
+        "Anvil Browser B4 Done": 4,
+        "B4-SUCCESS-7319": 4,
+        "慢速验收第": 3,
+        "合成登录页": 3,
+        "项目": 4,
+        "历史会话": 6
+      }
+    },
+    {
+      "file": "ax/09-after-steer.snapshot.json",
+      "native_nodes": 13,
+      "evidence_token_counts": {
+        "超级 Bot": 24,
+        "浏览器面板": 5,
+        "浏览器": 33,
+        "运行中": 4,
+        "已完成": 4,
+        "等待接管": 2,
+        "补充": 5,
+        "停止任务": 1,
+        "交还给我": 3,
+        "邮箱或账号": 5,
+        "密码": 11,
+        "Anvil Browser B4 Done": 4,
+        "B4-SUCCESS-7319": 4,
+        "慢速验收第": 3,
+        "合成登录页": 3,
+        "项目": 4,
+        "历史会话": 6
+      }
+    },
+    {
+      "file": "ax/09-steer-typed.snapshot.json",
+      "native_nodes": 13,
+      "evidence_token_counts": {
+        "超级 Bot": 24,
+        "浏览器面板": 5,
+        "浏览器": 33,
+        "运行中": 4,
+        "已完成": 4,
+        "等待接管": 2,
+        "补充": 6,
+        "停止任务": 1,
+        "交还给我": 3,
+        "邮箱或账号": 5,
+        "密码": 11,
+        "Anvil Browser B4 Done": 4,
+        "B4-SUCCESS-7319": 4,
+        "慢速验收第": 3,
+        "合成登录页": 3,
+        "项目": 4,
+        "历史会话": 6
+      }
+    },
+    {
+      "file": "ax/10-before-stop.snapshot.json",
+      "native_nodes": 13,
+      "evidence_token_counts": {
+        "超级 Bot": 28,
+        "浏览器面板": 5,
+        "浏览器": 43,
+        "运行中": 4,
+        "已完成": 10,
+        "等待接管": 2,
+        "补充": 5,
+        "停止任务": 1,
+        "交还给我": 3,
+        "邮箱或账号": 5,
+        "密码": 11,
+        "Anvil Browser B4 Done": 4,
+        "B4-SUCCESS-7319": 4,
+        "慢速验收第": 3,
+        "合成登录页": 3,
+        "项目": 4,
+        "历史会话": 6
+      }
+    },
+    {
+      "file": "ax/10-steer2.snapshot.json",
+      "native_nodes": 13,
+      "evidence_token_counts": {
+        "超级 Bot": 24,
+        "浏览器面板": 5,
+        "浏览器": 33,
+        "运行中": 4,
+        "已完成": 4,
+        "等待接管": 2,
+        "补充": 6,
+        "停止任务": 1,
+        "交还给我": 3,
+        "邮箱或账号": 5,
+        "密码": 11,
+        "Anvil Browser B4 Done": 4,
+        "B4-SUCCESS-7319": 4,
+        "慢速验收第": 3,
+        "合成登录页": 3,
+        "项目": 4,
+        "历史会话": 6
+      }
+    },
+    {
+      "file": "ax/11-after-stop.snapshot.json",
+      "native_nodes": 12,
+      "evidence_token_counts": {
+        "超级 Bot": 26,
+        "浏览器面板": 5,
+        "浏览器": 41,
+        "运行中": 2,
+        "已完成": 10,
+        "等待接管": 2,
+        "已停止": 4,
+        "补充": 2,
+        "交还给我": 2,
+        "邮箱或账号": 5,
+        "密码": 11,
+        "Anvil Browser B4 Done": 4,
+        "B4-SUCCESS-7319": 4,
+        "合成登录页": 3,
+        "项目": 4,
+        "历史会话": 6
+      }
+    },
+    {
+      "file": "ax/12-before-UI-handoff.snapshot.json",
+      "native_nodes": 13,
+      "evidence_token_counts": {
+        "超级 Bot": 30,
+        "浏览器面板": 5,
+        "浏览器": 49,
+        "运行中": 4,
+        "已完成": 10,
+        "等待接管": 2,
+        "已停止": 4,
+        "补充": 5,
+        "停止任务": 1,
+        "交还给我": 3,
+        "邮箱或账号": 5,
+        "密码": 11,
+        "Anvil Browser B4 Done": 4,
+        "B4-SUCCESS-7319": 4,
+        "慢速验收第": 3,
+        "合成登录页": 3,
+        "项目": 4,
+        "历史会话": 6
+      }
+    },
+    {
+      "file": "ax/13-after-UI-handoff.snapshot.json",
+      "native_nodes": 13,
+      "evidence_token_counts": {
+        "超级 Bot": 28,
+        "浏览器面板": 5,
+        "浏览器": 47,
+        "运行中": 2,
+        "已完成": 10,
+        "等待接管": 4,
+        "已停止": 4,
+        "补充": 2,
+        "交还给我": 2,
+        "邮箱或账号": 5,
+        "密码": 11,
+        "Anvil Browser B4 Done": 4,
+        "B4-SUCCESS-7319": 4,
+        "慢速验收第": 3,
+        "合成登录页": 3,
+        "项目": 4,
+        "历史会话": 6
+      }
+    },
+    {
+      "file": "ax/14-before-restart-kill.snapshot.json",
+      "native_nodes": 14,
+      "evidence_token_counts": {
+        "超级 Bot": 32,
+        "浏览器面板": 5,
+        "浏览器": 55,
+        "运行中": 4,
+        "已完成": 10,
+        "等待接管": 4,
+        "已停止": 4,
+        "补充": 5,
+        "停止任务": 1,
+        "交还给我": 3,
+        "邮箱或账号": 5,
+        "密码": 13,
+        "Anvil Browser B4 Done": 4,
+        "B4-SUCCESS-7319": 4,
+        "慢速验收第": 6,
+        "合成登录页": 3,
+        "项目": 4,
+        "历史会话": 6
+      }
+    },
+    {
+      "file": "ax/15-restart-restored.snapshot.json",
+      "native_nodes": 16,
+      "evidence_token_counts": {
+        "超级 Bot": 30,
+        "浏览器": 48,
+        "运行中": 2,
+        "已完成": 10,
+        "等待接管": 4,
+        "已停止": 4,
+        "失败": 2,
+        "补充": 2,
+        "交还给我": 2,
+        "密码": 8,
+        "上次运行在重启时中断，未自动重放。": 2,
+        "Anvil Browser B4 Done": 4,
+        "B4-SUCCESS-7319": 4,
+        "项目": 4,
+        "历史会话": 6,
+        "预定任务": 6,
+        "批准记录": 1,
+        "人设": 1,
+        "记忆": 1
+      }
+    },
+    {
+      "file": "ax/16-post-restart-new-task.snapshot.json",
+      "native_nodes": 10,
+      "evidence_token_counts": {
+        "超级 Bot": 34,
+        "浏览器面板": 5,
+        "浏览器": 59,
+        "运行中": 4,
+        "已完成": 10,
+        "等待接管": 4,
+        "已停止": 4,
+        "失败": 2,
+        "补充": 5,
+        "停止任务": 1,
+        "交还给我": 3,
+        "密码": 8,
+        "上次运行在重启时中断，未自动重放。": 2,
+        "Anvil Browser B4 Done": 4,
+        "B4-SUCCESS-7319": 4,
+        "项目": 4,
+        "历史会话": 6
+      }
+    },
+    {
+      "file": "ax/17-post-restart-stopped.snapshot.json",
+      "native_nodes": 10,
+      "evidence_token_counts": {
+        "超级 Bot": 32,
+        "浏览器面板": 5,
+        "浏览器": 57,
+        "运行中": 2,
+        "已完成": 10,
+        "等待接管": 4,
+        "已停止": 8,
+        "失败": 2,
+        "补充": 2,
+        "交还给我": 2,
+        "密码": 8,
+        "上次运行在重启时中断，未自动重放。": 2,
+        "Anvil Browser B4 Done": 4,
+        "B4-SUCCESS-7319": 4,
+        "项目": 4,
+        "历史会话": 6
+      }
+    }
+  ]
+}

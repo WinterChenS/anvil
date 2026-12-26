@@ -1,0 +1,565 @@
+{
+  "date": "2026-12-26",
+  "platform": "macOS arm64 (isolated temp app; production source gate unchanged)",
+  "branch": "integration/pi-superbot-candidate",
+  "commits": [
+    "ca4d7e3",
+    "ba10fe8",
+    "60ddbda",
+    "98ab723",
+    "9a5fda0"
+  ],
+  "temp_gate_patch": "temp-build.diff (2 lines: native_execution_enabled false->true and preflight executionEnabled matches constant; NOT committed)",
+  "build": {
+    "binary_sha256": "1bf6858bb000cdacb2ce5e4b002ee3710cf7868a492b45cda253e5482e8e9bb6",
+    "frontend_index_sha256": "4d15cc9b729b3f59940e8c509785149199ab79d15e2c6480097f3b4cdfaff9ca",
+    "pi_version": "1.11.0",
+    "pi_subagents_version": "0.91.0",
+    "node_version": "24.16.0",
+    "build_exit": 0
+  },
+  "config": {
+    "provider": "magpie",
+    "model": "auto/deepseek-v4.1-flash",
+    "thinking": "medium",
+    "browser_operator_timeout_ms": 600000,
+    "runtime_mode": "native (temp gate-open)",
+    "initial_url": "/superbot",
+    "isolated_data_dir": "temp ignored dir",
+    "fixture_origin": "http://127.0.0.1:18471",
+    "catalog_seed": "provider-qualified isolated custom row magpie/auto/deepseek-v4.1-flash (PI-09 pattern); product catalog logic unchanged"
+  },
+  "tasks": [
+    {
+      "id": "task-3",
+      "kind": "browser",
+      "status": "completed",
+      "step": 11,
+      "tabId": "t1",
+      "detailChars": 160,
+      "attachments": []
+    },
+    {
+      "id": "task-7",
+      "kind": "browser",
+      "status": "handoff",
+      "step": 1,
+      "tabId": "t2",
+      "detailChars": 18,
+      "attachments": [
+        {
+          "kind": "credential_request",
+          "site": "http://127.0.0.1:18471",
+          "displaySite": "127.0.0.1:18471",
+          "fieldKeys": [
+            [
+              "email",
+              "email",
+              false
+            ],
+            [
+              "password",
+              "password",
+              true
+            ]
+          ],
+          "resolvedAt": null
+        }
+      ]
+    },
+    {
+      "id": "task-10",
+      "kind": "browser",
+      "status": "completed",
+      "step": 21,
+      "tabId": "t3",
+      "detailChars": 133,
+      "attachments": []
+    },
+    {
+      "id": "task-16",
+      "kind": "browser",
+      "status": "stopped",
+      "step": 1,
+      "tabId": "t4",
+      "detailChars": 3,
+      "attachments": []
+    },
+    {
+      "id": "task-19",
+      "kind": "browser",
+      "status": "handoff",
+      "step": 1,
+      "tabId": "t5",
+      "detailChars": 7,
+      "attachments": []
+    },
+    {
+      "id": "task-22",
+      "kind": "browser",
+      "status": "failed",
+      "step": 4,
+      "tabId": "t6",
+      "detailChars": 22,
+      "attachments": []
+    },
+    {
+      "id": "task-25",
+      "kind": "browser",
+      "status": "stopped",
+      "step": 0,
+      "tabId": "t1",
+      "detailChars": 3,
+      "attachments": []
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "chars": 130
+    },
+    {
+      "role": "assistant",
+      "chars": 63
+    },
+    {
+      "role": "assistant",
+      "chars": 164
+    },
+    {
+      "role": "user",
+      "chars": 111
+    },
+    {
+      "role": "assistant",
+      "chars": 54
+    },
+    {
+      "role": "user",
+      "chars": 115
+    },
+    {
+      "role": "assistant",
+      "chars": 87
+    },
+    {
+      "role": "system",
+      "chars": 50
+    },
+    {
+      "role": "user",
+      "chars": 115
+    },
+    {
+      "role": "assistant",
+      "chars": 177
+    },
+    {
+      "role": "user",
+      "chars": 133
+    },
+    {
+      "role": "assistant",
+      "chars": 97
+    },
+    {
+      "role": "user",
+      "chars": 114
+    },
+    {
+      "role": "assistant",
+      "chars": 94
+    },
+    {
+      "role": "user",
+      "chars": 107
+    },
+    {
+      "role": "assistant",
+      "chars": 124
+    },
+    {
+      "role": "user",
+      "chars": 97
+    },
+    {
+      "role": "assistant",
+      "chars": 73
+    }
+  ],
+  "bindings": [
+    {
+      "runId": "34ba49ea-213c-42b7-9cc2-d947f4e04362",
+      "ownerSession": "superbot:browser",
+      "mode": "async",
+      "operation": "single",
+      "agents": [
+        "browser-operator"
+      ],
+      "label": "browser:task",
+      "state": "cancelled",
+      "stateReason": "stopped by trusted UI user action; no retry",
+      "deliveryChannel": null,
+      "requiresUserAction": true,
+      "requested": {
+        "model": "magpie/auto/deepseek-v4.1-flash",
+        "thinking": "medium",
+        "timeoutMs": 600000
+      },
+      "runnerPidAtEnd": 45664
+    },
+    {
+      "runId": "3930e12e-dc83-4257-9b06-1581d816eb6b",
+      "ownerSession": "superbot:browser",
+      "mode": "async",
+      "operation": "single",
+      "agents": [
+        "browser-operator"
+      ],
+      "label": "browser:task",
+      "state": "cancelled",
+      "stateReason": "stopped by trusted UI user action (upstream stop inbox); no retry",
+      "deliveryChannel": null,
+      "requiresUserAction": true,
+      "requested": {
+        "model": "magpie/auto/deepseek-v4.1-flash",
+        "thinking": "medium",
+        "timeoutMs": 600000
+      },
+      "runnerPidAtEnd": 48626
+    },
+    {
+      "runId": "40eae7c8-c13b-42ca-bd5d-7e4fc1385a87",
+      "ownerSession": "superbot:browser",
+      "mode": "async",
+      "operation": "single",
+      "agents": [
+        "browser-operator"
+      ],
+      "label": "browser:task",
+      "state": "interrupted",
+      "stateReason": "host-restart: run state from the previous host process is not trusted; marked interrupted and requires explicit user action (never auto-resumed, replayed or woken)",
+      "deliveryChannel": null,
+      "requiresUserAction": true,
+      "requested": {
+        "model": "magpie/auto/deepseek-v4.1-flash",
+        "thinking": "medium",
+        "timeoutMs": 600000
+      },
+      "runnerPidAtEnd": 48896
+    },
+    {
+      "runId": "49c74b53-0021-45a9-8a9c-2b5ed0ad25e0",
+      "ownerSession": "superbot:browser",
+      "mode": "async",
+      "operation": "single",
+      "agents": [
+        "browser-operator"
+      ],
+      "label": "browser:task",
+      "state": "completed",
+      "stateReason": "observed terminal state from status-snapshot",
+      "deliveryChannel": "host_wake",
+      "requiresUserAction": false,
+      "requested": {
+        "model": "magpie/auto/deepseek-v4.1-flash",
+        "thinking": "medium",
+        "timeoutMs": 600000
+      },
+      "runnerPidAtEnd": 44644
+    },
+    {
+      "runId": "8439beed-34a1-4f17-bcba-b0a74da17b09",
+      "ownerSession": "superbot:browser",
+      "mode": "async",
+      "operation": "single",
+      "agents": [
+        "browser-operator"
+      ],
+      "label": "browser:task",
+      "state": "cancelled",
+      "stateReason": "stopped by trusted UI user action (upstream stop inbox); no retry",
+      "deliveryChannel": null,
+      "requiresUserAction": true,
+      "requested": {
+        "model": "magpie/auto/deepseek-v4.1-flash",
+        "thinking": "medium",
+        "timeoutMs": 600000
+      },
+      "runnerPidAtEnd": 48056
+    },
+    {
+      "runId": "a05a79a0-0df9-486e-ab66-e988c755c45b",
+      "ownerSession": "superbot:browser",
+      "mode": "async",
+      "operation": "single",
+      "agents": [
+        "browser-operator"
+      ],
+      "label": "browser:task",
+      "state": "completed",
+      "stateReason": "observed terminal state from status-snapshot",
+      "deliveryChannel": "host_wake",
+      "requiresUserAction": false,
+      "requested": {
+        "model": "magpie/auto/deepseek-v4.1-flash",
+        "thinking": "medium",
+        "timeoutMs": 600000
+      },
+      "runnerPidAtEnd": 45953
+    }
+  ],
+  "deliveries": [
+    {
+      "runId": "49c74b53-0021-45a9-8a9c-2b5ed0ad25e0",
+      "channel": "host_wake",
+      "state": "completed",
+      "claimedAtMs": 1798286732076
+    },
+    {
+      "runId": "a05a79a0-0df9-486e-ab66-e988c755c45b",
+      "channel": "host_wake",
+      "state": "completed",
+      "claimedAtMs": 1798287151715
+    }
+  ],
+  "results": [
+    {
+      "runId": "3930e12e-dc83-4257-9b06-1581d816eb6b",
+      "state": "stopped",
+      "success": false,
+      "outcome": null,
+      "hasStructuredOutput": false,
+      "summaryChars": null,
+      "reasonChars": 0
+    },
+    {
+      "runId": "40eae7c8-c13b-42ca-bd5d-7e4fc1385a87",
+      "state": "complete",
+      "success": true,
+      "outcome": "blocked",
+      "hasStructuredOutput": true,
+      "summaryChars": 446,
+      "reasonChars": 163
+    },
+    {
+      "runId": "49c74b53-0021-45a9-8a9c-2b5ed0ad25e0",
+      "state": "complete",
+      "success": true,
+      "outcome": "done",
+      "hasStructuredOutput": true,
+      "summaryChars": 160,
+      "reasonChars": 0
+    },
+    {
+      "runId": "8439beed-34a1-4f17-bcba-b0a74da17b09",
+      "state": "stopped",
+      "success": false,
+      "outcome": null,
+      "hasStructuredOutput": false,
+      "summaryChars": null,
+      "reasonChars": 0
+    },
+    {
+      "runId": "a05a79a0-0df9-486e-ab66-e988c755c45b",
+      "state": "complete",
+      "success": true,
+      "outcome": "done",
+      "hasStructuredOutput": true,
+      "summaryChars": 133,
+      "reasonChars": 0
+    }
+  ],
+  "steer_events": [
+    {
+      "runId": "a05a79a0-0df9-486e-ab66-e988c755c45b",
+      "counts": {
+        "subagent.steer.requested": 2,
+        "subagent.steer.routed": 2,
+        "subagent.steer.queued": 2,
+        "subagent.steer.delivered": 2
+      }
+    }
+  ],
+  "steer_recent": [
+    {
+      "runId": "a05a79a0-0df9-486e-ab66-e988c755c45b",
+      "state": "complete",
+      "recent": [
+        {
+          "id": "steer-f9d83af9d2f0ecbb-4d88e79b",
+          "source": "anvil-host-ui",
+          "targets": [
+            [
+              0,
+              "delivered"
+            ]
+          ]
+        },
+        {
+          "id": "steer-06255cbe08a704fc-0a8944c1",
+          "source": "anvil-host-ui",
+          "targets": [
+            [
+              0,
+              "delivered"
+            ]
+          ]
+        }
+      ]
+    }
+  ],
+  "screenshots": [
+    {
+      "file": "screenshots/01-superbot-enabled.png",
+      "bytes": 192044,
+      "sha256": "03f9097f63ae37c324ae3734a4f06a91b075356a25521787ce7df5b92a23a064"
+    },
+    {
+      "file": "screenshots/02-success-running.png",
+      "bytes": 295839,
+      "sha256": "fa2116d5a635c338562ad47e5b5689601ccb15c41d8a6c6d9cb1ce41212bf45a"
+    },
+    {
+      "file": "screenshots/03-success-page.png",
+      "bytes": 294674,
+      "sha256": "155dba0f18578ac86354c24a6ba3639a9d4453a87ed62acf02dd0f349d688b5f"
+    },
+    {
+      "file": "screenshots/04-success-completed.png",
+      "bytes": 280423,
+      "sha256": "dd3cc0f1a4da5d7620347aff13940c8b4190ac1b9b5f68b57419441a17ad3b88"
+    },
+    {
+      "file": "screenshots/05-login-running.png",
+      "bytes": 351639,
+      "sha256": "62163cba9d3311ff75a0f154f7c55948d0bceed56bbe8b4feccf5587f9600faf"
+    },
+    {
+      "file": "screenshots/06-login-handoff.png",
+      "bytes": 340387,
+      "sha256": "367b3b4c70ee847ed0de23359be9ac34e2e5dcde71dd4df09a89369355897aab"
+    },
+    {
+      "file": "screenshots/07-credential-modal.png",
+      "bytes": 322947,
+      "sha256": "1f26c2310addbd4e495560218526d929f60b8b73e146cd1300352833a778a233"
+    },
+    {
+      "file": "screenshots/08-slow-running.png",
+      "bytes": 314530,
+      "sha256": "c57f0e5ea7c1ff445ae51915db8fde6a3ddd0666494b8ca80a3ccb02cb64cea5"
+    },
+    {
+      "file": "screenshots/09-after-steer.png",
+      "bytes": 305529,
+      "sha256": "cc781753c77e2566e95cab7735a7edb5e26c2841585269d14356971a4fb1c6af"
+    },
+    {
+      "file": "screenshots/10-before-stop.png",
+      "bytes": 346343,
+      "sha256": "30212f9ad1acbf18ba84a6731dfd8b508e932efa1f9c88c6ea7c1b02fed6a5f1"
+    },
+    {
+      "file": "screenshots/11-after-stop.png",
+      "bytes": 327316,
+      "sha256": "c090f012534df099b6646777161cd9eb97700facbd35a88962a4288b815615ee"
+    },
+    {
+      "file": "screenshots/12-before-UI-handoff.png",
+      "bytes": 342047,
+      "sha256": "7a58f70efe8570f3512bdbe55b7c492e61cc0516a2f93658b5cfb16795f188c6"
+    },
+    {
+      "file": "screenshots/13-after-UI-handoff.png",
+      "bytes": 322208,
+      "sha256": "2148d287e30c4670a18b76a14b7757ebffeed18db0ae679aa6a2afbfb46a8435"
+    },
+    {
+      "file": "screenshots/14-before-restart-kill.png",
+      "bytes": 345808,
+      "sha256": "f8697b76ae9b1f70b26a8f635e442d61a2aa0cc6ce18cc29408cc2318f0d7098"
+    },
+    {
+      "file": "screenshots/15-restart-restored.png",
+      "bytes": 309102,
+      "sha256": "859eb4a99aabca21cb84a61b01dcce07fc91fed12a5cbf6e0d3f5481f158ce72"
+    },
+    {
+      "file": "screenshots/16-post-restart-new-task.png",
+      "bytes": 316262,
+      "sha256": "1dbc9b49624674612734d8a7f7048aa8482c9145cf80c7ddf45653d6bbdca881"
+    },
+    {
+      "file": "screenshots/17-post-restart-stopped.png",
+      "bytes": 294601,
+      "sha256": "93524c11f625d66f03e92367a6288ae09e89b70681f28320cd33ee982e56df9a"
+    }
+  ],
+  "screenshot_count": 17,
+  "checks": {
+    "generated_browser_files_absent_after_run": true,
+    "anvil_log_pattern_counts": {
+      "B4-SUCCESS-7319": 0,
+      "b4-note-1042": 0,
+      "password": 0,
+      "superbot-browser/": 0,
+      "Authorization": 0,
+      "apiKey": 0
+    },
+    "anvil_log_mentions_executionEnabled_true": true,
+    "residual_pid_files_alive": []
+  },
+  "tests": {
+    "host_bugfix_browser": {
+      "command": "cargo test ... superbot::browser::host",
+      "exit": 0,
+      "passed": 7,
+      "failed": 0
+    },
+    "host_bugfix_superbot": {
+      "command": "cargo test ... superbot::host",
+      "exit": 0,
+      "passed": 2,
+      "failed": 0
+    },
+    "full_workspace": {
+      "exit": 0,
+      "passed": 1258,
+      "failed": 0,
+      "ignored": 47
+    },
+    "frontend_full": {
+      "exit": 0,
+      "files": 140,
+      "tests": 1297,
+      "failed": 0
+    },
+    "real_model_superbot": {
+      "exit": 0,
+      "passed": 4,
+      "failed": 0
+    },
+    "real_model_dispatch_serial": {
+      "exit": 0,
+      "passed": 8,
+      "failed": 0,
+      "note": "--test-threads=1; parallel run hit existing test-only global single-active-dispatch lock contention, see decision.md"
+    },
+    "real_model_lifecycle": {
+      "exit": 0,
+      "passed": 3,
+      "failed": 0
+    }
+  },
+  "limitations": [
+    "macOS arm64 isolated temp gate-open build only; production native_execution_enabled()==false and default legacy unchanged",
+    "Windows 10 22H2/Linux/macOS x64 not verified; non-Unix tool-server token entropy fails closed in B2",
+    "isolated catalog provider-qualified row seeded like PI-09; real deployment catalog qualification remains a follow-up decision",
+    "pre-restart slow task upstream structuredOutput outcome=blocked around host kill; binding reconciled interrupted and no replay/wake",
+    "post-restart new task stopped at step 0; no lifecycle binding persisted; cleanup clean",
+    "one transient main-Bot non-JSON model output during a follow-up turn was rejected by existing parser; next completion succeeded (visible in screenshot 11)",
+    "no real external websites/accounts/credentials; no saved credential submission/reuse tested; handoff modal opened without values",
+    "raw AX/meta contain synthetic prompt/completion UI text and remain ignored; committed AX is allowlisted token-count summary only"
+  ]
+}
