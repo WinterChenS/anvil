@@ -1,0 +1,389 @@
+{
+  "evidence": "Synthetic-window chronology: selected approval card (拒绝 ✓) and selected pending card (选 B ✓) stay inside the original assistant reply bubble; task create_schedule with its schedule attachment sits inline before later messages; the real pending echo \"选 B\", the later assistant reply and the real host approval echo \"拒绝\" appear in chronological order below.",
+  "windowBounds": null,
+  "source": "ignored worktree capture (discarded after sanitizing)",
+  "roleCounts": {
+    "article": 4,
+    "button": 10,
+    "combobox": 2,
+    "complementary": 2,
+    "group": 10,
+    "link": 4,
+    "main": 1,
+    "menu": 1,
+    "radiobutton": 4,
+    "scrollarea": 1,
+    "switch": 5,
+    "tablist": 1,
+    "tabpanel": 1,
+    "textfield": 2,
+    "webarea": 1,
+    "window": 1
+  },
+  "controls": [
+    {
+      "role": "window",
+      "name": "Anvil",
+      "states": [
+        "focused",
+        "offscreen"
+      ]
+    },
+    {
+      "role": "group",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "group",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "scrollarea",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "webarea",
+      "name": "超级 Bot · Anvil",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "complementary",
+      "domId": "sidebar",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "button",
+      "name": "搜索",
+      "domId": "sidebar-search",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "link",
+      "name": "工作台",
+      "domId": "nav-workbench",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "link",
+      "name": "对话",
+      "domId": "nav-chat",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "link",
+      "name": "会议",
+      "domId": "nav-meetings",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "link",
+      "name": "超级 Bot",
+      "domId": "nav-superbot",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "combobox",
+      "name": "工具与自动化",
+      "domId": "nav-tools-trigger",
+      "states": [
+        "readonly",
+        "offscreen"
+      ]
+    },
+    {
+      "role": "menu",
+      "name": "工具与自动化",
+      "domId": "tools-menu",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "group",
+      "name": "历史会话",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "button",
+      "name": "新会话",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "group",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "textfield",
+      "name": "搜索会话或项目…",
+      "domId": "chat-history-search",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "switch",
+      "name": "显示已归档",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "main",
+      "name": "主内容",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "combobox",
+      "name": "设置",
+      "states": [
+        "readonly",
+        "offscreen"
+      ]
+    },
+    {
+      "role": "button",
+      "name": "隐藏侧栏",
+      "states": [
+        "expanded",
+        "offscreen"
+      ]
+    },
+    {
+      "role": "button",
+      "name": "停用超级 Bot",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "group",
+      "name": "时间线",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "group",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "group",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "article",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "switch",
+      "name": "批准执行",
+      "states": [
+        "disabled",
+        "offscreen"
+      ]
+    },
+    {
+      "role": "switch",
+      "name": "拒绝",
+      "states": [
+        "disabled",
+        "checked",
+        "offscreen"
+      ]
+    },
+    {
+      "role": "article",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "group",
+      "name": "选择供应商",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "switch",
+      "name": "选 A",
+      "states": [
+        "disabled",
+        "offscreen"
+      ]
+    },
+    {
+      "role": "switch",
+      "name": "选 B",
+      "states": [
+        "disabled",
+        "checked",
+        "offscreen"
+      ]
+    },
+    {
+      "role": "group",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "group",
+      "name": "任务",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "article",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "article",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "button",
+      "name": "查看预定任务",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "textfield",
+      "name": "给超级 Bot 的消息",
+      "domId": "sb-composer",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "button",
+      "name": "发送",
+      "states": [
+        "disabled",
+        "offscreen"
+      ]
+    },
+    {
+      "role": "complementary",
+      "name": "快捷面板",
+      "domId": "sb-sidebar",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "tablist",
+      "name": "快捷面板标签"
+    },
+    {
+      "role": "radiobutton",
+      "name": "预定任务",
+      "domId": "sb-side-tab-schedules",
+      "states": [
+        "checked",
+        "selected",
+        "offscreen"
+      ]
+    },
+    {
+      "role": "radiobutton",
+      "name": "批准记录",
+      "domId": "sb-side-tab-approvals",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "radiobutton",
+      "name": "人设",
+      "domId": "sb-side-tab-persona",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "radiobutton",
+      "name": "记忆",
+      "domId": "sb-side-tab-memory",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "tabpanel",
+      "name": "预定任务",
+      "domId": "sb-side-panel-schedules",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "button",
+      "name": "查看所有预定任务",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "button",
+      "name": "Close",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "button",
+      "name": "Full Screen",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "button",
+      "name": "Minimize",
+      "states": [
+        "offscreen"
+      ]
+    }
+  ]
+}
