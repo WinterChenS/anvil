@@ -184,6 +184,8 @@ struct FakeState {
     observed_tabs: Vec<String>,
     checks: usize,
     cleanups: Vec<(String, bool)>,
+    pointer_modes: Vec<bool>,
+    events: Vec<String>,
 }
 
 /// Cloneable fake host handle: tests keep a handle to inspect what the core
@@ -212,6 +214,8 @@ impl FakeHost {
                 observed_tabs: Vec::new(),
                 checks: 0,
                 cleanups: Vec::new(),
+                pointer_modes: Vec::new(),
+                events: Vec::new(),
             })),
         }
     }
@@ -262,6 +266,14 @@ impl FakeHost {
     fn check_calls(&self) -> usize {
         self.lock().checks
     }
+
+    fn pointer_modes(&self) -> Vec<bool> {
+        self.lock().pointer_modes.clone()
+    }
+
+    fn events(&self) -> Vec<String> {
+        self.lock().events.clone()
+    }
 }
 
 impl Host for FakeHost {
@@ -281,6 +293,7 @@ impl Host for FakeHost {
     fn execute(&mut self, step: &Step) -> Value {
         let mut state = self.lock();
         state.executed.push(step.clone());
+        state.events.push(format!("execute:{}", step.method));
         let popped = state.replies.pop_front();
         popped.unwrap_or_else(|| state.default_reply.clone())
     }
@@ -293,12 +306,21 @@ impl Host for FakeHost {
                 "观察请求的标签 {tab_id} 不属于本任务的专属标签"
             ));
         }
+        state.events.push("observe".to_string());
         let popped = state.observations.pop_front();
         popped.unwrap_or_else(|| Ok(state.default_observation.clone()))
     }
 
     fn cleanup(&mut self, tab_id: &str, keep_open: bool) {
-        self.lock().cleanups.push((tab_id.to_string(), keep_open));
+        let mut state = self.lock();
+        state.cleanups.push((tab_id.to_string(), keep_open));
+        state.events.push(format!("cleanup:{keep_open}"));
+    }
+
+    fn set_persistent_pointer(&mut self, enabled: bool) {
+        let mut state = self.lock();
+        state.pointer_modes.push(enabled);
+        state.events.push(format!("pointer:{enabled}"));
     }
 }
 
@@ -322,6 +344,30 @@ fn core_with(fake: &FakeHost) -> OperatorCore<FakeHost> {
 
 fn is_handoff(response: &(u16, Value)) -> bool {
     response.0 == 200 && response.1.get("handoff").and_then(Value::as_bool) == Some(true)
+}
+
+/// Persistent pointer must be switched off before the host cleanup (tab close
+/// or handoff keep-open) so a kept-open tab behaves like an ordinary tab.
+fn assert_pointer_disabled_before_cleanup(fake: &FakeHost, keep_open: bool) {
+    assert_eq!(
+        fake.pointer_modes().last(),
+        Some(&false),
+        "last pointer call must disable the persistent overlay"
+    );
+    let events = fake.events();
+    let pointer_off = events
+        .iter()
+        .rposition(|event| event == "pointer:false")
+        .unwrap_or_else(|| panic!("missing pointer:false in {events:?}"));
+    let expected_cleanup = format!("cleanup:{keep_open}");
+    let cleanup = events
+        .iter()
+        .rposition(|event| event == &expected_cleanup)
+        .unwrap_or_else(|| panic!("missing {expected_cleanup} in {events:?}"));
+    assert!(
+        pointer_off < cleanup,
+        "pointer must be disabled before cleanup({keep_open}): {events:?}"
+    );
 }
 
 fn text_of(response: &(u16, Value)) -> String {
@@ -1098,6 +1144,8 @@ fn cleanup_is_idempotent_and_restricts_closes_to_owned_tab() {
     let mut core = core_with(&fake);
     core.close_owned(false);
     assert_eq!(fake.cleanups(), vec![(OWNED.to_string(), false)]);
+    assert_eq!(fake.pointer_modes(), vec![false]);
+    assert_pointer_disabled_before_cleanup(&fake, false);
     core.close_owned(false);
     core.close_owned(true);
     assert_eq!(
@@ -1105,10 +1153,149 @@ fn cleanup_is_idempotent_and_restricts_closes_to_owned_tab() {
         1,
         "first cleanup wins and repeats are no-ops"
     );
+    assert_eq!(
+        fake.pointer_modes(),
+        vec![false],
+        "repeated cleanup adds no second pointer call"
+    );
     assert!(core.is_cleaned());
     let closed = call(&mut core, "snapshot", json!({}));
     assert_eq!(closed.0, 400);
     assert_eq!(closed.1["code"], json!("closed"));
+}
+
+#[test]
+fn persistent_pointer_tracks_task_steps_and_is_disabled_before_cleanup() {
+    let fake = FakeHost::new();
+    let mut core = core_with(&fake);
+
+    let snapshot = call(&mut core, "snapshot", json!({}));
+    assert_eq!(snapshot.1["ok"], json!(true));
+    assert_eq!(fake.pointer_modes(), vec![true]);
+    assert_eq!(
+        fake.events(),
+        vec!["observe".to_string(), "pointer:true".to_string()],
+        "first observation enables the persistent pointer"
+    );
+
+    // A read before an action re-asserts the pointer once the runtime answers.
+    let read = call(&mut core, "text", json!({}));
+    assert_eq!(read.1["ok"], json!(true));
+    assert_eq!(fake.pointer_modes(), vec![true, true]);
+    assert_eq!(fake.events().last().map(String::as_str), Some("pointer:true"));
+
+    let click = call(&mut core, "click", json!({ "ref": "@1" }));
+    assert_eq!(click.1["ok"], json!(true), "{:?}", click.1);
+    assert_eq!(
+        fake.pointer_modes(),
+        vec![true, true, true, true],
+        "pre-act and post-act observations both re-assert the pointer"
+    );
+    assert!(fake.pointer_modes().iter().all(|enabled| *enabled));
+
+    let before_navigate = fake.pointer_modes().len();
+    let navigate = call(
+        &mut core,
+        "navigate",
+        json!({ "url": "https://example.test/next" }),
+    );
+    assert_eq!(navigate.1["ok"], json!(true), "{:?}", navigate.1);
+    assert_eq!(
+        fake.pointer_modes().len(),
+        before_navigate + 2,
+        "navigate pre/post observations re-enable the pointer after a page reload"
+    );
+    assert!(fake.pointer_modes().iter().all(|enabled| *enabled));
+
+    core.close_owned(true);
+    assert_eq!(fake.cleanups(), vec![(OWNED.to_string(), true)]);
+    assert_pointer_disabled_before_cleanup(&fake, true);
+    let disabled_calls = fake.pointer_modes().iter().filter(|enabled| !**enabled).count();
+    assert_eq!(disabled_calls, 1, "handoff cleanup disables once");
+    let events_before = fake.events();
+    core.close_owned(false);
+    core.close_owned(true);
+    assert_eq!(fake.cleanups().len(), 1, "first cleanup wins");
+    assert_eq!(fake.events(), events_before, "repeated cleanup is a no-op");
+}
+
+#[test]
+fn persistent_pointer_stays_until_forced_handoff_cleanup_disables_it() {
+    // Hidden/Lost tab state forces a handoff on the next action; the pointer
+    // stays visible until the host cleans up the handed-off tab.
+    for (label, state, expected_reason) in [
+        (
+            "hidden",
+            TabState::Hidden("应用窗口已隐藏".to_string()),
+            "应用窗口已隐藏",
+        ),
+        (
+            "lost",
+            TabState::Lost("专属标签已关闭".to_string()),
+            "专属标签已关闭",
+        ),
+    ] {
+        let fake = FakeHost::new();
+        let mut core = core_with(&fake);
+        assert_eq!(call(&mut core, "snapshot", json!({})).1["ok"], json!(true));
+        assert_eq!(fake.pointer_modes(), vec![true]);
+        fake.push_checks(&[state]);
+        let forced = call(&mut core, "click", json!({ "ref": "@1" }));
+        assert!(is_handoff(&forced), "{label}: {:?}", forced.1);
+        assert!(reason_of(&forced).contains(expected_reason), "{label}");
+        assert_eq!(fake.pointer_modes(), vec![true], "{label}: no cleanup yet");
+        core.close_owned(true);
+        assert_eq!(
+            fake.cleanups(),
+            vec![(OWNED.to_string(), true)],
+            "{label}"
+        );
+        assert_pointer_disabled_before_cleanup(&fake, true);
+    }
+
+    // A confirmation-required bridge failure forces a handoff; cleanup hides.
+    let fake = FakeHost::new();
+    let mut core = core_with(&fake);
+    assert_eq!(call(&mut core, "snapshot", json!({})).1["ok"], json!(true));
+    fake.push_reply(failure_reply(
+        "confirmation_required",
+        "not_delivered",
+        "safe",
+        "action requires confirmation",
+    ));
+    let forced = call(&mut core, "click", json!({ "ref": "@1" }));
+    assert!(is_handoff(&forced), "{:?}", forced.1);
+    assert!(fake.pointer_modes().iter().all(|enabled| *enabled));
+    core.close_owned(true);
+    assert_eq!(fake.cleanups(), vec![(OWNED.to_string(), true)]);
+    assert_pointer_disabled_before_cleanup(&fake, true);
+}
+
+#[test]
+fn protocol_never_exposes_pointer_mode_and_extension_source_is_unchanged() {
+    let pointer_body = r#"{"method":"pointerMode","params":{"enabled":true}}"#;
+    let error = parse_request(pointer_body).expect_err("pointerMode must be rejected");
+    assert_eq!(error.status, 400);
+    assert_eq!(error.code, "method_not_allowed");
+    assert!(error.message.contains("pointerMode"), "{}", error.message);
+
+    let top_level = r#"{"method":"snapshot","params":{},"pointerMode":true}"#;
+    let error = parse_request(top_level).expect_err("top-level pointerMode must be rejected");
+    assert_eq!(error.code, "bad_request");
+
+    let unknown = r#"{"method":"unknown","params":{}}"#;
+    let error = parse_request(unknown).expect_err("unknown method stays rejected");
+    assert_eq!(error.code, "method_not_allowed");
+
+    let endpoint = format!("http://127.0.0.1:9/superbot-browser/{LOCKED_TOKEN}");
+    let source = extension_source(&endpoint).expect("extension");
+    assert!(
+        !source.contains("pointerMode"),
+        "extension must not expose pointerMode: {source}"
+    );
+    assert!(!source.contains("persistentPointer"), "{source}");
+    let markdown = agent_markdown(Path::new("/tmp/anvil-pointer-operator/ext.mjs")).expect("markdown");
+    assert!(!markdown.contains("pointerMode"), "{markdown}");
 }
 
 #[test]
@@ -1512,9 +1699,26 @@ fn dropping_a_handed_off_session_keeps_the_owned_tab_open() {
     assert_eq!(reply["handoff"], json!(true));
     drop(session);
     assert_eq!(fake.cleanups(), vec![(OWNED.to_string(), true)]);
+    assert_pointer_disabled_before_cleanup(&fake, true);
     let root = data_dir.join("pi-subagents").join("agent");
     assert!(!root.join(AGENT_REL).exists());
     assert!(!root.join(EXTENSION_REL).exists());
+}
+
+#[test]
+fn dropping_an_unclean_session_without_handoff_closes_and_hides_pointer() {
+    let (data_dir, fake, session) = session_fixture("session-drop-close");
+    let (code, reply) = session_request(&session, r#"{"method":"snapshot","params":{}}"#);
+    assert_eq!(code, 200);
+    assert_eq!(reply["handoff"], json!(false));
+    assert_eq!(fake.pointer_modes(), vec![true]);
+    drop(session);
+    assert_eq!(fake.cleanups(), vec![(OWNED.to_string(), false)]);
+    assert_pointer_disabled_before_cleanup(&fake, false);
+    let root = data_dir.join("pi-subagents").join("agent");
+    assert!(!root.join(AGENT_REL).exists());
+    assert!(!root.join(EXTENSION_REL).exists());
+    assert!(!root.join(BINDING_REL).exists());
 }
 
 #[test]
@@ -2130,6 +2334,15 @@ fn saved_login_success_fills_exact_fresh_refs_submits_once_and_clears_handoff() 
     assert_eq!(credential["resolvedAt"], Value::Null);
     assert_eq!(credential["site"], json!(SAVED_SITE));
     assert_no_sentinels("second handoff outputs", &format!("{}", second.1));
+    assert!(
+        fake.pointer_modes().len() >= 6,
+        "every saved-login observation keeps the pointer on: {:?}",
+        fake.pointer_modes()
+    );
+    assert!(fake.pointer_modes().iter().all(|enabled| *enabled));
+    core.close_owned(true);
+    assert_eq!(fake.cleanups(), vec![(OWNED.to_string(), true)]);
+    assert_pointer_disabled_before_cleanup(&fake, true);
 }
 
 #[test]
@@ -2297,6 +2510,18 @@ fn saved_login_fill_and_submit_failures_force_handoff_fresh_request_no_retry_or_
             core.credential_request()
         );
         assert_no_sentinels(&format!("saved login {case} failure"), &observable);
+        assert!(
+            !fake.pointer_modes().is_empty()
+                && fake.pointer_modes().iter().all(|enabled| *enabled),
+            "{case}: saved login failure keeps the pointer on until cleanup"
+        );
+        core.close_owned(true);
+        assert_eq!(
+            fake.cleanups(),
+            vec![(OWNED.to_string(), true)],
+            "{case}"
+        );
+        assert_pointer_disabled_before_cleanup(&fake, true);
     }
 }
 
@@ -2626,6 +2851,18 @@ fn saved_login_hidden_or_lost_target_aborts_and_hands_off_without_retry() {
             core.credential_request()
         );
         assert_no_sentinels(label, &observable);
+        assert!(
+            !fake.pointer_modes().is_empty()
+                && fake.pointer_modes().iter().all(|enabled| *enabled),
+            "{label}: hidden/lost handoff keeps the pointer until cleanup"
+        );
+        core.close_owned(true);
+        assert_eq!(
+            fake.cleanups(),
+            vec![(OWNED.to_string(), true)],
+            "{label}"
+        );
+        assert_pointer_disabled_before_cleanup(&fake, true);
     }
 }
 

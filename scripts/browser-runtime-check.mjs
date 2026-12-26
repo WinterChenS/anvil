@@ -287,12 +287,31 @@ const listeners = Object.create(null);
 const pendingReplies = new Map();
 const invocations = [];
 
+const longTimers = new Map();
+let nextLongTimerId = 1;
+
 function fakeSetTimeout(fn, ms) {
   const delay = Number(ms) || 0;
-  // Action overlay hide timers (3.2s) are irrelevant to the assertions and
-  // would otherwise keep the Node process alive.
-  if (delay > 1000) return 0;
+  // Action overlay hide timers (3.2s) are irrelevant to the older assertions
+  // and would otherwise keep the Node process alive; keep them invocable on
+  // demand for the persistent-pointer checks below.
+  if (delay > 1000) {
+    const id = nextLongTimerId++;
+    longTimers.set(id, { fn, delay });
+    return id;
+  }
   return setTimeout(fn, delay);
+}
+
+function fakeClearTimeout(id) {
+  if (longTimers.delete(id)) return;
+  clearTimeout(id);
+}
+
+function runLongTimers() {
+  const pending = [...longTimers.values()];
+  longTimers.clear();
+  for (const entry of pending) entry.fn();
 }
 
 const nativeDialogCalls = { alert: [], confirm: [], prompt: [] };
@@ -325,7 +344,7 @@ const windowObject = {
     if (index !== -1) list.splice(index, 1);
   },
   setTimeout: fakeSetTimeout,
-  clearTimeout,
+  clearTimeout: fakeClearTimeout,
   setInterval() {
     return 0;
   },
@@ -404,7 +423,7 @@ const sandbox = {
   CSS: { escape: (value) => String(value) },
   getComputedStyle: windowObject.getComputedStyle,
   setTimeout: fakeSetTimeout,
-  clearTimeout,
+  clearTimeout: fakeClearTimeout,
   setInterval: windowObject.setInterval,
   clearInterval: windowObject.clearInterval,
 };
@@ -719,6 +738,86 @@ assert.ok(passwordRow, 'snapshot missing password input row');
 assert.equal(passwordRow.value, '••••', `snapshot password value not masked: ${passwordRow.value}`);
 assert.equal(passwordRow.name, '账户密码', `snapshot password name leaked value: ${passwordRow.name}`);
 assert.equal(passwordRow.text, '', `snapshot password text should be empty: ${passwordRow.text}`);
+
+// --- U2: persistent browser pointer overlay ---
+// Host-only runtime command; default ordinary behavior stays auto-hide.
+longTimers.clear();
+const pointerReset = await runAndWait(24, 'pointerMode', { enabled: false });
+assert.equal(pointerReset.ok, true, JSON.stringify(pointerReset.error || pointerReset));
+assert.deepEqual(plain(pointerReset.value), { enabled: false, persistent: false, visible: false });
+const pointerRoot = documentObject.querySelector('#__anvil_action');
+assert.ok(pointerRoot, 'action overlay missing after pointerMode(false)');
+assert.equal(pointerRoot.style.opacity, '0');
+assert.ok(String(pointerRoot.style.cssText).includes('pointer-events:none'), pointerRoot.style.cssText);
+const pointerArrow = documentObject.querySelector('#__anvil_arrow');
+const pointerBubble = documentObject.querySelector('#__anvil_bubble');
+assert.ok(pointerArrow && pointerBubble, 'pointer arrow/bubble missing');
+
+// Enabling with no prior action puts the arrow at the viewport center and
+// keeps an empty hidden label bubble.
+const pointerOn = await runAndWait(25, 'pointerMode', { enabled: true });
+assert.equal(pointerOn.ok, true, JSON.stringify(pointerOn.error || pointerOn));
+assert.deepEqual(plain(pointerOn.value), {
+  enabled: true,
+  persistent: true,
+  visible: true,
+  x: 512,
+  y: 384,
+});
+assert.equal(pointerRoot.style.opacity, '1');
+assert.equal(pointerArrow.style.transform, 'translate(512px,384px)');
+assert.equal(pointerBubble.style.opacity, '0');
+assert.equal(String(pointerBubble.textContent), '');
+
+// A real page action moves the persistent arrow; the hold timer expires only
+// the label bubble, never the arrow overlay.
+longTimers.clear();
+const pointerClickReply = await runAndWait(26, 'click', { selector: '#email' });
+assert.equal(
+  pointerClickReply.ok,
+  true,
+  `pointer click failed: ${JSON.stringify(pointerClickReply.error || pointerClickReply)}`
+);
+const movedArrow = String(pointerArrow.style.transform || '');
+assert.match(movedArrow, /^translate\(\d+px,\d+px\)$/, movedArrow);
+assert.notEqual(movedArrow, 'translate(512px,384px)', 'persistent arrow did not move to the action point');
+assert.equal(pointerRoot.style.opacity, '1');
+assert.equal(pointerBubble.style.opacity, '1');
+assert.ok(String(pointerBubble.textContent).length > 0, 'action label bubble missing');
+assert.ok(longTimers.size >= 1, 'persistent hold timer was not scheduled');
+runLongTimers();
+assert.equal(pointerRoot.style.opacity, '1', 'persistent arrow overlay hid after hold');
+assert.equal(pointerBubble.style.opacity, '0', 'label bubble did not expire after hold');
+assert.equal(String(pointerArrow.style.transform || ''), movedArrow, 'arrow moved when bubble hid');
+
+// Re-enabling resumes at the last action point instead of the viewport center.
+const pointerAgain = await runAndWait(27, 'pointerMode', { enabled: true });
+assert.equal(pointerAgain.ok, true, JSON.stringify(pointerAgain.error || pointerAgain));
+const movedMatch = movedArrow.match(/translate\((\d+)px,(\d+)px\)/);
+assert.equal(pointerAgain.value.x, Number(movedMatch[1]));
+assert.equal(pointerAgain.value.y, Number(movedMatch[2]));
+assert.equal(pointerRoot.style.opacity, '1');
+
+// Missing/invalid enabled defaults to disabled (never throws) and restores
+// the ordinary auto-hide behavior for later actions.
+const pointerInvalid = await runAndWait(28, 'pointerMode', {});
+assert.equal(pointerInvalid.ok, true, JSON.stringify(pointerInvalid.error || pointerInvalid));
+assert.deepEqual(plain(pointerInvalid.value), { enabled: false, persistent: false, visible: false });
+assert.equal(pointerRoot.style.opacity, '0');
+assert.equal(pointerBubble.style.opacity, '');
+assert.equal(String(pointerBubble.textContent), '');
+
+longTimers.clear();
+const ordinaryClickReply = await runAndWait(29, 'click', { selector: '#email' });
+assert.equal(
+  ordinaryClickReply.ok,
+  true,
+  `ordinary click failed: ${JSON.stringify(ordinaryClickReply.error || ordinaryClickReply)}`
+);
+assert.equal(pointerRoot.style.opacity, '1', 'ordinary action did not show the overlay');
+assert.equal(pointerBubble.style.opacity, '', 'ordinary label bubble stayed hidden');
+runLongTimers();
+assert.equal(pointerRoot.style.opacity, '0', 'ordinary action overlay must auto-hide again');
 
 const errorReplies = invocations.filter((entry) => entry.reply && entry.reply.id != null && entry.reply.ok === false);
 assert.deepEqual(errorReplies, [], `unexpected runtime errors: ${JSON.stringify(errorReplies)}`);

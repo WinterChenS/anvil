@@ -21,6 +21,12 @@ use super::Limits;
 /// returning an explainable refusal instead of acting on an unstable target.
 pub(super) const DEDICATED_GUARD_WAIT_MS: u64 = 250;
 
+/// Bound for the best-effort persistent pointer sync (`pointerMode`). The page
+/// runtime answers in milliseconds once an observation has succeeded; a
+/// stalled page (for example mid-navigation) must never block an observation,
+/// a handoff or cleanup.
+const POINTER_MODE_TIMEOUT: Duration = Duration::from_millis(900);
+
 /// Bounded handshake after asking the page to show the pane: the Tauri
 /// `browser-show` event is delivered to the trusted page, which mounts the
 /// pane and reports its rect through `browser_bounds`, and only then does the
@@ -303,6 +309,11 @@ pub(super) trait Host {
     fn execute(&mut self, step: &Step) -> Value;
     fn observe(&mut self, tab_id: &str, limits: &Limits) -> Result<Observation, String>;
     fn cleanup(&mut self, tab_id: &str, keep_open: bool);
+    /// Best-effort sync of the synthetic action pointer overlay: `true` keeps
+    /// the arrow visible while this task is active, `false` restores the normal
+    /// auto-hide behavior before a tab is closed or handed back. Never fails
+    /// the step; fake/legacy hosts keep the default no-op.
+    fn set_persistent_pointer(&mut self, _enabled: bool) {}
 }
 
 pub(super) struct AppHost {
@@ -437,6 +448,19 @@ impl Host for AppHost {
             let _ = self.browser.close_tab(&self.app, tab_id);
         }
     }
+
+    fn set_persistent_pointer(&mut self, enabled: bool) {
+        // Host-only runtime command pinned to the owned target: it never goes
+        // through the bridge allow-list, the operator protocol or the active
+        // tab. Errors (page reloading, target lost) are dropped and retried on
+        // the next observation; the reply is never logged or surfaced.
+        let _ = self.browser.call_on_target_with_timeout(
+            &self.target,
+            "pointerMode",
+            &json!({ "enabled": enabled }),
+            POINTER_MODE_TIMEOUT,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -569,6 +593,14 @@ mod tests {
         assert!(should_close_tab("t2", "t2", false));
         assert!(!should_close_tab("t2", "t2", true));
         assert!(!should_close_tab("t2", "t1", false));
+    }
+
+    #[test]
+    fn pointer_mode_sync_is_bounded_below_the_ordinary_command_timeout() {
+        // The best-effort pointer sync must never add a full command timeout to
+        // an observation, a handoff or cleanup.
+        assert!(POINTER_MODE_TIMEOUT > Duration::from_millis(100));
+        assert!(POINTER_MODE_TIMEOUT < crate::browser::COMMAND_TIMEOUT);
     }
 
     #[test]

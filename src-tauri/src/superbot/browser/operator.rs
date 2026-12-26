@@ -545,7 +545,23 @@ impl<H: Host> OperatorCore<H> {
             return;
         }
         self.cleaned = true;
+        // Restore the normal auto-hide overlay before the tab is closed or
+        // kept open for the user, so a handed-back tab is an ordinary tab.
+        self.host.set_persistent_pointer(false);
         self.host.cleanup(&self.tab_id, keep_open);
+    }
+
+    /// Observe through the host, then best-effort re-assert the persistent
+    /// pointer overlay. Observations only succeed after the current document's
+    /// page runtime answered, so this shows the pointer on the first snapshot
+    /// and re-enables it after every action, navigation or reload. A pointer
+    /// failure is dropped and retried on the next observation.
+    fn observe_with_pointer(&mut self) -> Result<Observation, String> {
+        let outcome = self.host.observe(&self.tab_id, &self.limits);
+        if outcome.is_ok() {
+            self.host.set_persistent_pointer(true);
+        }
+        outcome
     }
 
     fn host_block_reason(&mut self) -> Option<String> {
@@ -775,7 +791,7 @@ impl<H: Host> OperatorCore<H> {
                     observation: base.clone(),
                 };
             }
-            let fresh = match self.host.observe(&self.tab_id, &self.limits) {
+            let fresh = match self.observe_with_pointer() {
                 Ok(observation) => observation,
                 Err(error) => {
                     return SavedLoginOutcome::Failed {
@@ -837,7 +853,7 @@ impl<H: Host> OperatorCore<H> {
                 observation: base.clone(),
             };
         }
-        let fresh = match self.host.observe(&self.tab_id, &self.limits) {
+        let fresh = match self.observe_with_pointer() {
             Ok(observation) => observation,
             Err(error) => {
                 return SavedLoginOutcome::Failed {
@@ -896,7 +912,7 @@ impl<H: Host> OperatorCore<H> {
             };
         }
         // Bounded single re-observation after the one controlled submit.
-        let after = match self.host.observe(&self.tab_id, &self.limits) {
+        let after = match self.observe_with_pointer() {
             Ok(observation) => observation,
             Err(error) => {
                 return SavedLoginOutcome::Failed {
@@ -1014,7 +1030,7 @@ impl<H: Host> OperatorCore<H> {
     }
 
     fn execute_snapshot(&mut self, method: &str) -> (u16, Value) {
-        let outcome = self.host.observe(&self.tab_id, &self.limits);
+        let outcome = self.observe_with_pointer();
         self.steps = self.steps.saturating_add(1);
         match outcome {
             Ok(observation) => match self.accept_observation(method, observation) {
@@ -1043,6 +1059,9 @@ impl<H: Host> OperatorCore<H> {
                 FailureClass::ToolError { code, message } => self.tool_error(method, &code, &message),
             };
         }
+        // A successful read proves the page runtime answered; re-assert the
+        // pointer in case a wait crossed a navigation.
+        self.host.set_persistent_pointer(true);
         let mut observation = self.observation.clone().unwrap_or_default();
         observation.apply_reply(&reply, &self.limits);
         match self.accept_observation(method, observation) {
@@ -1058,7 +1077,7 @@ impl<H: Host> OperatorCore<H> {
         // Every action starts from a fresh host observation of the owned tab:
         // it grounds refs/guard, re-checks password/captcha, and updates the
         // host page guard before `Host::execute` injects `__guard`.
-        match self.host.observe(&self.tab_id, &self.limits) {
+        match self.observe_with_pointer() {
             Ok(observation) => {
                 if let Some(response) = self.accept_observation(method, observation) {
                     return response;
@@ -1096,7 +1115,7 @@ impl<H: Host> OperatorCore<H> {
         // Re-observe through the bound bridge after the change so the child
         // gets fresh refs and the host re-checks a sensitive page even when
         // the action navigated. Failure to re-observe fails closed to handoff.
-        match self.host.observe(&self.tab_id, &self.limits) {
+        match self.observe_with_pointer() {
             Ok(observation) => match self.accept_observation(method, observation) {
                 Some(response) => response,
                 None => {
