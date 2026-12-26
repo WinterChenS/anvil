@@ -1,0 +1,386 @@
+{
+  "task": "CHAT-MODEL-CONTEXT-01 real macOS desktop verification",
+  "commit_tested": "2f0a153aecb5e6f7a62270a30b03d5284f7f4e00",
+  "baseline": "1995baf",
+  "host": {
+    "os": "macOS 15.4.1 (24E263)",
+    "arch": "arm64",
+    "display": "1920x1080"
+  },
+  "binary": {
+    "path": "/Volumes/work/anvil-target-chat-desktop/debug/anvil",
+    "sha256": "5afc161b95788de6eb8e3230391e521865ea1b9720460e542fdb310526c51663",
+    "temp_wrapper": ".tmp/chat-desktop/AnvilDeskChat.app/Contents/MacOS/anvil (same sha256; /Applications/Anvil.app untouched)"
+  },
+  "frontend": {
+    "dist_index_sha256": "d1c2d210faeae95d136cf1116ad8df671ba4b4b5d0dd7f4344092f59e0ab0978",
+    "built_at": "2026-12-26 (vite build from worktree)"
+  },
+  "endpoint": {
+    "endpoint": "http://127.0.0.1:3425/v1/models",
+    "http_status": 200,
+    "models": [
+      {
+        "id": "auto/deepseek-v4.1-flash",
+        "display_name": "DeepSeek V4.1 Flash",
+        "context_window": 1000000,
+        "max_output_tokens": 384000,
+        "reasoning": true,
+        "tool_call": true
+      },
+      {
+        "id": "auto/gpt-6.1-sol",
+        "display_name": "GPT-6.1 Sol",
+        "context_window": 922000,
+        "max_output_tokens": 128000,
+        "reasoning": true,
+        "tool_call": true
+      }
+    ]
+  },
+  "isolated_config": {
+    "models_json": "providers.magpie = { name: Magpie Local, baseUrl: http://127.0.0.1:3425/v1, api: openai-completions, apiKey: literal local dummy key (value not recorded) }, two models auto/deepseek-v4.1-flash (contextWindow 1000000, maxTokens 384000, reasoning true) and auto/gpt-6.1-sol (contextWindow 922000, maxTokens 128000, reasoning true); cost zeros; input [\"text\"]",
+    "settings_json": "defaultProvider=magpie, defaultModel=auto/deepseek-v4.1-flash, defaultThinkingLevel=medium",
+    "runtime_mode_json": "absent (legacy default)",
+    "fixture_or_mock_provider": false,
+    "home_data_webview_workspace": "all under <worktree>/.tmp/chat-desktop/run/"
+  },
+  "bundled_pi_bundle": {
+    "schema": 1,
+    "target": "mac-arm64",
+    "platform": "macos",
+    "arch": "arm64",
+    "nodeVersion": "24.16.0",
+    "piVersion": "1.8.0",
+    "node": "node/bin/node",
+    "cli": "pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+    "piAi": "pi/node_modules/@earendil-works/pi-ai/dist/providers/all.js",
+    "subagentSource": "pi/node_modules/@earendil-works/pi-coding-agent/examples/extensions/subagent",
+    "staged_from": "/Volumes/work/anvil-wt/artifacts/pi-subagent-01/runtime/node + supply/pi-1.8.0 (read-only; APFS clone)"
+  },
+  "app_startup": {
+    "bundled_pi_line": "pi: bundled 1.8.0 (node 24.16.0) at <staged-bundle>",
+    "bundled_runtime_unavailable_lines": 0,
+    "error_lines": 0
+  },
+  "app_run": {
+    "pid": 38299,
+    "window_id": "w-49614",
+    "window_bounds": "1180x820",
+    "app_name": "AnvilDeskChat",
+    "initial_url": "/chat"
+  },
+  "desktop_catalog_rows": [
+    {
+      "runtime_id": "pi",
+      "model_id": "auto/deepseek-v4.1-flash",
+      "display_name": "DeepSeek V4.1 Flash",
+      "origin": "discovered",
+      "enabled": 1,
+      "is_default": 1,
+      "protocol": "openai-completions",
+      "context_window": 1000000,
+      "max_tokens": 384000
+    },
+    {
+      "runtime_id": "pi",
+      "model_id": "auto/gpt-6.1-sol",
+      "display_name": "GPT-6.1 Sol",
+      "origin": "discovered",
+      "enabled": 1,
+      "is_default": 0,
+      "protocol": "openai-completions",
+      "context_window": 922000,
+      "max_tokens": 128000
+    }
+  ],
+  "session_db": {
+    "sessions": [
+      {
+        "id": "pi-1798252379706-0",
+        "runtime_id": "pi",
+        "title": "<redacted 19 chars>",
+        "title_chars": 19,
+        "status": "idle",
+        "model": "auto/deepseek-v4.1-flash",
+        "native_id": "anvil-1798252379707"
+      }
+    ],
+    "runs": [
+      {
+        "id": "pi-1798252379706-0:r1798252379714-0",
+        "session_id": "pi-1798252379706-0",
+        "status": "completed",
+        "prompt_chars": 19,
+        "started_at": "2026-12-26T02:32:59Z",
+        "ended_at": "2026-12-26T02:33:04Z"
+      },
+      {
+        "id": "pi-1798252379706-0:r1798252582735-1",
+        "session_id": "pi-1798252379706-0",
+        "status": "completed",
+        "prompt_chars": 19,
+        "started_at": "2026-12-26T02:36:22Z",
+        "ended_at": "2026-12-26T02:36:28Z"
+      }
+    ],
+    "messages_chars_only": [
+      {
+        "id": "pi-1798252379706-0:m1",
+        "session_id": "pi-1798252379706-0",
+        "run_id": "pi-1798252379706-0:r1798252379714-0",
+        "role": "user",
+        "chars": 19,
+        "seq": 1
+      },
+      {
+        "id": "pi-1798252379706-0:m2",
+        "session_id": "pi-1798252379706-0",
+        "run_id": "pi-1798252379706-0:r1798252379714-0",
+        "role": "assistant",
+        "chars": 2,
+        "seq": 2
+      },
+      {
+        "id": "pi-1798252379706-0:m3",
+        "session_id": "pi-1798252379706-0",
+        "run_id": "pi-1798252379706-0:r1798252582735-1",
+        "role": "user",
+        "chars": 19,
+        "seq": 3
+      },
+      {
+        "id": "pi-1798252379706-0:m4",
+        "session_id": "pi-1798252379706-0",
+        "run_id": "pi-1798252379706-0:r1798252582735-1",
+        "role": "assistant",
+        "chars": 2,
+        "seq": 4
+      }
+    ]
+  },
+  "pi_session_jsonl_metadata": [
+    {
+      "file_basename": "2026-12-26T02-32-59-941Z_anvil-1798252379707.jsonl",
+      "entries": [
+        {
+          "index": 0,
+          "type": "session"
+        },
+        {
+          "index": 1,
+          "type": "model_change",
+          "provider": "magpie",
+          "modelId": "auto/deepseek-v4.1-flash"
+        },
+        {
+          "index": 2,
+          "type": "thinking_level_change",
+          "thinkingLevel": "medium"
+        },
+        {
+          "index": 3,
+          "type": "message",
+          "role": "system",
+          "content_chars": 0
+        },
+        {
+          "index": 4,
+          "type": "message",
+          "role": "user",
+          "content_parts": [
+            {
+              "type": "text",
+              "text_chars": 19,
+              "thinking_chars": null
+            }
+          ]
+        },
+        {
+          "index": 5,
+          "type": "message",
+          "msg_provider": "magpie",
+          "msg_model": "auto/deepseek-v4.1-flash",
+          "msg_thinkingLevel": "medium",
+          "role": "assistant",
+          "usage": {
+            "input": 7012,
+            "output": 3,
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "reasoning": 1,
+            "totalTokens": 7015
+          },
+          "stopReason": "stop",
+          "content_parts": [
+            {
+              "type": "text",
+              "text_chars": 2,
+              "thinking_chars": null
+            }
+          ]
+        },
+        {
+          "index": 6,
+          "type": "message",
+          "role": "user",
+          "content_parts": [
+            {
+              "type": "text",
+              "text_chars": 19,
+              "thinking_chars": null
+            }
+          ]
+        },
+        {
+          "index": 7,
+          "type": "message",
+          "msg_provider": "magpie",
+          "msg_model": "auto/gpt-6.1-sol",
+          "msg_thinkingLevel": "medium",
+          "role": "assistant",
+          "usage": {
+            "input": 10723,
+            "output": 5,
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "reasoning": 0,
+            "totalTokens": 10728
+          },
+          "stopReason": "stop",
+          "content_parts": [
+            {
+              "type": "text",
+              "text_chars": 2,
+              "thinking_chars": null
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "gauge_observations": [
+    {
+      "stage": "blank_initial",
+      "ax_label": "context 1M · 0% · estimated from the 1M model window",
+      "zh_ax_label": "上下文 1M · 0% · 按 1M 模型窗口估算",
+      "source": "ax-01-blank-model-menu.json"
+    },
+    {
+      "stage": "after_turn_A_model_A",
+      "ax_label": "上下文 1M · 1% · 已用 7,015 / 1M tokens",
+      "window": "1M",
+      "tokens": 7015,
+      "percent_displayed": "1%",
+      "source": "ax-02-before-switch-modelA.json"
+    },
+    {
+      "stage": "after_switch_to_model_B_no_send",
+      "ax_label": "上下文 922K · 1% · 已用 7,015 / 922K tokens",
+      "window": "922K",
+      "tokens": 7015,
+      "percent_displayed": "1%",
+      "source": "ax-03-after-switch-modelB.json"
+    },
+    {
+      "stage": "after_switch_back_to_model_A",
+      "ax_label": "上下文 1M · 1% · 已用 7,015 / 1M tokens",
+      "window": "1M",
+      "tokens": 7015,
+      "percent_displayed": "1%",
+      "source": "ax-04-switch-back-modelA-toast.json"
+    },
+    {
+      "stage": "after_next_real_request_under_model_B",
+      "ax_label": "上下文 922K · 1% · 已用 10,728 / 922K tokens",
+      "window": "922K",
+      "tokens": 10728,
+      "percent_displayed": "1%",
+      "source": "ax-06-after-next-request-modelB.json"
+    },
+    {
+      "stage": "after_final_switch_back_to_model_A",
+      "ax_label": "上下文 1M · 1% · 已用 10,728 / 1M tokens",
+      "window": "1M",
+      "tokens": 10728,
+      "percent_displayed": "1%",
+      "source": "ax-07-after-tight-switch-modelA.json"
+    }
+  ],
+  "toast_observed": "已切换模型：这条会话的下一条消息会使用新模型。 (success toast on model switches; no failure toast)",
+  "spawn_observations": {
+    "turn_A_model_A": {
+      "samples_total": 57,
+      "samples_with_child": 10,
+      "samples_none": 47,
+      "distinct_child_pids": [
+        "42104"
+      ],
+      "first_child_epoch": 1798252380,
+      "last_child_epoch": 1798252384,
+      "pid_notes": {
+        "42104": "rpc turn child (10 samples at 0.4s interval; fewer samples than turn B because monitor started ~0.3s before click and child lifetime ~4.6s; post-turn stats child not sampled at this interval)"
+      }
+    },
+    "switch_A_to_B_first": {
+      "samples_total": 62,
+      "samples_with_child": 0,
+      "samples_none": 62,
+      "distinct_child_pids": [],
+      "first_child_epoch": null,
+      "last_child_epoch": null
+    },
+    "switch_B_to_A_first": {
+      "samples_total": 46,
+      "samples_with_child": 0,
+      "samples_none": 46,
+      "distinct_child_pids": [],
+      "first_child_epoch": null,
+      "last_child_epoch": null
+    },
+    "switch_A_to_B_second": {
+      "samples_total": 29,
+      "samples_with_child": 1,
+      "samples_none": 28,
+      "distinct_child_pids": [
+        "43773"
+      ],
+      "first_child_epoch": 1798252550,
+      "last_child_epoch": 1798252550
+    },
+    "tight_switch_B_to_A_final": {
+      "state_changes": 2,
+      "states_with_child": 1,
+      "distinct_child_pids": [
+        "48102"
+      ],
+      "raw_lines": [
+        "1798252687.915405000 children=[48102,]  pid=48102 args=pi            files=",
+        "1798252687.981382000 children=[]"
+      ]
+    },
+    "turn_B_model_B": {
+      "samples_total": 57,
+      "samples_with_child": 16,
+      "samples_none": 41,
+      "distinct_child_pids": [
+        "47290",
+        "47546"
+      ],
+      "first_child_epoch": 1798252582,
+      "last_child_epoch": 1798252588,
+      "pid_notes": {
+        "47290": "rpc turn child: bundled node + bundled Pi CLI --mode rpc --session-id anvil-1798252379707 --model auto/gpt-6.1-sol (15 samples, ~5.8s)",
+        "47546": "one sample at turn completion (epoch 1798252588): post-turn refreshContext short-lived get_session_stats child (existing behavior, same refreshContext call site as baseline)"
+      }
+    },
+    "turn_B_child_first_full_args_sample": "1798252582 child=47290 args=/Volumes/work/anvil-wt/chat-stability-20261225/.tmp/chat-desktop/bundle/node/bin/node /Volumes/work/anvil-wt/chat-stability-20261225/.tmp/chat-desktop/bundle/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js --mode rpc --session-id anvil-1798252379707 --session-dir /Volumes/work/anvil-wt/chat-stability-20261225/.tmp/chat-desktop/run/data/workspace/anvil-1798252379707 --model auto/gpt-6.1-sol --exclude-tools ask_question --no-approve --append-system-prompt ## M-eM--M^P agentM-oM- files=cwd /Volumes/work/anvil-wt/chat-stability-20261225/.tmp/chat-desktop/run/home/.anvil/workspace;txt /Volumes/work/anvil-wt/chat-stability-20261225/.tmp/chat-desktop/bundle/node/bin/node;7r /System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/Resources/default.metallib;",
+    "notes": [
+      "App log turn completion lines: session pi-1798252379706-0 completed in 4618 ms (3 events) and 5610 ms (3 events).",
+      "Backend session_context (crates/anvil-session/src/adapters/pi.rs context_usage) spawns a short-lived Pi child that asks get_session_stats. That is the expected single bounded stats read after a model switch; desktop polling at 0.3 s missed it on switches that returned no child sample and caught it once on two switches; tight 20 ms polling around the final switch observed exactly one child PID 48102 for ~66 ms, then no children for the remainder of the sampling window.",
+      "No periodic Pi spawns were observed while idle; no extra spawns occurred on input or ordinary refresh beyond the single post-switch stats read and the existing post-turn refreshContext stats read.",
+      "The model switch never created a new session or run: sessions table has one row with the same id/native id across all switches; runs table has exactly two runs, one for each real send."
+    ]
+  },
+  "app_log_evidence": "app.log (sanitized; no prompt/completion/thinking/keys)"
+}
