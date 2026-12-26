@@ -836,6 +836,35 @@ fn login_password_observation_hands_off_before_planning() {
     assert_eq!(value["metrics"]["handoffs"], json!(1));
     assert_eq!(host.cleanups, vec![(OWNED.to_string(), true)]);
     assert_eq!(last_status(&events), "handoff");
+    // The host handoff carries a site-bound credential request with the
+    // observed password field metadata and never any input value.
+    let request = value.get("credentialRequest").expect("credentialRequest");
+    assert_eq!(request["kind"], json!("credential_request"));
+    assert_eq!(request["site"], json!("https://example.test"));
+    assert_eq!(request["displaySite"], json!("example.test"));
+    assert_eq!(request["resolvedAt"], Value::Null);
+    let fields = request["fields"].as_array().expect("fields");
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0]["key"], json!("password"));
+    assert_eq!(fields[0]["type"], json!("password"));
+    assert_eq!(fields[0]["label"], json!("密码"));
+    assert_eq!(fields[0]["secret"], json!(true));
+    assert!(fields[0].get("value").is_none());
+    assert!(request.to_string().find("value").is_none());
+}
+
+#[test]
+fn non_login_handoffs_do_not_carry_a_credential_request() {
+    let (tx, rx) = mpsc::channel::<Value>();
+    let host = FakeHost::new();
+    let planner = FakePlanner::new(Vec::new())
+        .with_control(tx)
+        .send_before_poll(vec![json!({ "type": "handoff", "reason": "需要用户登录" })]);
+    let limits = Limits::default();
+    let (result, _events, _host, _planner) = run_script(host, planner, &rx, &limits);
+    let value = result.expect("handoff is an honest Ok result");
+    assert_eq!(value.get("handoff").and_then(Value::as_bool), Some(true));
+    assert!(value.get("credentialRequest").is_none());
 }
 
 #[test]

@@ -205,6 +205,20 @@ impl Persisted {
             message.text = truncate_chars(&message.text, MAX_TEXT_CHARS);
         }
         for task in &mut self.tasks {
+            let task_id = task.id.clone();
+            task.attachments = task
+                .attachments
+                .drain(..)
+                .filter_map(|attachment| {
+                    if attachment.get("kind").and_then(serde_json::Value::as_str)
+                        == Some("credential_request")
+                    {
+                        super::credential::sanitize_persisted_attachment(&attachment, &task_id)
+                    } else {
+                        Some(attachment)
+                    }
+                })
+                .collect();
             task.attachments.truncate(MAX_TASK_ATTACHMENTS);
         }
     }

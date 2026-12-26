@@ -11,6 +11,7 @@ pub mod host;
 
 pub(crate) mod actions;
 pub(crate) mod browser;
+mod credential;
 mod pi;
 mod store;
 
@@ -18,6 +19,8 @@ mod store;
 mod approval_history_tests;
 #[cfg(test)]
 mod attachment_tests;
+#[cfg(test)]
+mod credential_tests;
 #[cfg(test)]
 mod pending_choice_tests;
 #[cfg(test)]
@@ -441,6 +444,76 @@ impl Superbot {
             "visible" => self.command_visible(object, now),
             other => Err(format!("superbot: 未知 command 类型 {other}")),
         }
+    }
+
+    /// Submit one login credential request from the trusted local UI.
+    ///
+    /// The host validates the submission against the stored, unresolved task
+    /// attachment, encrypts the values through `store` (the catalog credential
+    /// store) and only then marks the request resolved. Errors never contain a
+    /// submitted value, and replay/wrong-site/unknown-field/`save=false`
+    /// attempts fail closed without calling `store` or touching state.
+    pub(crate) fn submit_credential<F>(
+        &self,
+        submission: &Value,
+        at: i64,
+        store: F,
+    ) -> Result<Value, String>
+    where
+        F: FnOnce(&str, &str) -> Result<(), String>,
+    {
+        let parsed = credential::parse_submission(submission)?;
+        let mut inner = self.lock();
+        let mut target: Option<(usize, usize)> = None;
+        let mut already_resolved = false;
+        'search: for (task_index, task) in inner.tasks.iter().enumerate() {
+            for (attachment_index, attachment) in task.attachments.iter().enumerate() {
+                if attachment.get("kind").and_then(Value::as_str) != Some("credential_request") {
+                    continue;
+                }
+                if attachment.get("requestId").and_then(Value::as_str)
+                    != Some(parsed.request_id.as_str())
+                {
+                    continue;
+                }
+                if attachment
+                    .get("resolvedAt")
+                    .is_some_and(|value| !value.is_null())
+                {
+                    already_resolved = true;
+                    continue;
+                }
+                target = Some((task_index, attachment_index));
+                break 'search;
+            }
+        }
+        let Some((task_index, attachment_index)) = target else {
+            return if already_resolved {
+                Err("superbot: 该凭证请求已保存或已失效，不会重复写入".to_string())
+            } else {
+                Err("superbot: 凭证请求不存在或已失效".to_string())
+            };
+        };
+        let attachment = inner.tasks[task_index].attachments[attachment_index].clone();
+        let validated = credential::validate_for_request(&attachment, &parsed, at)?;
+        // The closure runs while the coordinator lock is held so a concurrent
+        // replay cannot pass validation before the request is marked resolved.
+        store(&validated.credential_name, &validated.payload)?;
+        let attachment = &mut inner.tasks[task_index].attachments[attachment_index];
+        attachment["resolvedAt"] = json!(at);
+        attachment["savedAt"] = json!(at);
+        attachment["savedFields"] = json!(validated.saved_fields);
+        inner.bound();
+        self.persist(&inner);
+        drop(inner);
+        self.emit();
+        Ok(json!({
+            "ok": true,
+            "requestId": validated.request_id,
+            "site": validated.site,
+            "savedFields": validated.saved_fields,
+            "savedAt": at,
+        }))
     }
 
     /// Proactive follow-up tick, driven by the host scheduler (or tests with a
@@ -1542,6 +1615,15 @@ impl Superbot {
                 return;
             }
             let title = inner.tasks[index].title.clone();
+            let observed_at = inner.last_observed_ms;
+            let credential_attachment = match &result {
+                Ok(value) => value
+                    .get("credentialRequest")
+                    .and_then(|request| {
+                        credential::sanitize_runner_request(request, task_id, observed_at)
+                    }),
+                Err(_) => None,
+            };
             let mut queued_text: Option<String> = None;
             match result {
                 Ok(value) => {
@@ -1568,6 +1650,9 @@ impl Superbot {
                         inner.tasks[index].detail =
                             store::truncate_chars(&summary_text, MAX_TASK_DETAIL_CHARS);
                         queued_text = Some(format!("子任务结果（{title}）：{summary_text}"));
+                    }
+                    if let Some(attachment) = credential_attachment {
+                        inner.tasks[index].attachments = vec![attachment];
                     }
                 }
                 Err(error) => {

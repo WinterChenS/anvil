@@ -51,16 +51,21 @@ fn default_superbot_is_disabled_and_load_has_no_side_effects() {
         !data.join("superbot").exists(),
         "disabled/load path must not create storage"
     );
-    // Only the two validated SUPERBOT host IPC commands are registered, and
-    // the default state above stays disabled with no storage side effects.
+    // Only the validated SUPERBOT host IPC commands are registered (snapshot,
+    // validated command and the encrypted credential submission), and the
+    // default state above stays disabled with no storage side effects.
     let superbot_commands: Vec<&&str> = crate::APP_COMMANDS
         .iter()
         .filter(|name| name.contains("superbot"))
         .collect();
     assert_eq!(
         superbot_commands,
-        vec![&"superbot_snapshot", &"superbot_command"],
-        "only the snapshot and validated command entry may be registered"
+        vec![
+            &"superbot_snapshot",
+            &"superbot_command",
+            &"superbot_submit_credential"
+        ],
+        "only the snapshot, validated command and credential submission entries may be registered"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

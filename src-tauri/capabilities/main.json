@@ -199,6 +199,7 @@
     "allow-meeting-export-audio",
     "allow-meeting-install-skill",
     "allow-superbot-snapshot",
-    "allow-superbot-command"
+    "allow-superbot-command",
+    "allow-superbot-submit-credential"
   ]
 }

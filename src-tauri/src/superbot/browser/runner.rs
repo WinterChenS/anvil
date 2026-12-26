@@ -37,7 +37,10 @@ struct Metrics {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LoopOutcome {
     Completed { summary: String },
-    Handoff { reason: String },
+    Handoff {
+        reason: String,
+        credential_request: Option<Value>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,13 +82,22 @@ pub(super) fn run_agent<H: Host, P: Planner>(
             "plan": state.plan,
             "tabId": tab_id,
         })),
-        Ok(LoopOutcome::Handoff { reason }) => Ok(json!({
-            "handoff": true,
-            "summary": reason,
-            "metrics": metrics_value(&state.metrics),
-            "plan": state.plan,
-            "tabId": tab_id,
-        })),
+        Ok(LoopOutcome::Handoff {
+            reason,
+            credential_request,
+        }) => {
+            let mut value = json!({
+                "handoff": true,
+                "summary": reason,
+                "metrics": metrics_value(&state.metrics),
+                "plan": state.plan,
+                "tabId": tab_id,
+            });
+            if let Some(request) = credential_request {
+                value["credentialRequest"] = request;
+            }
+            Ok(value)
+        }
         Err(error) => Err(error),
     }
 }
@@ -247,6 +259,7 @@ struct LoopState<'a> {
     same_state_failures: u32,
     pending_reobserve_reason: Option<String>,
     note: Option<String>,
+    credential_request: Option<Value>,
 }
 
 impl<'a> LoopState<'a> {
@@ -272,7 +285,18 @@ impl<'a> LoopState<'a> {
             same_state_failures: 0,
             pending_reobserve_reason: None,
             note: None,
+            credential_request: None,
         }
+    }
+
+    /// 观察刷新后同步登录凭证请求：只有当前页面出现密码输入框且地址是
+    /// 合法 http/https 来源时才带上，其余接管原因不携带。
+    fn sync_credential_request(&mut self, observation: &Observation) {
+        self.credential_request = if observation.has_password {
+            observation.credential_request("", anvil_session::clock::unix_millis())
+        } else {
+            None
+        };
     }
 
     fn report(
@@ -301,7 +325,10 @@ impl<'a> LoopState<'a> {
             cleaned => cleaned,
         };
         self.report(progress, "handoff", &reason, Some(self.metrics.steps));
-        Ok(LoopOutcome::Handoff { reason })
+        Ok(LoopOutcome::Handoff {
+            reason,
+            credential_request: self.credential_request.clone(),
+        })
     }
 
     fn stopped(
@@ -433,6 +460,7 @@ impl<'a> LoopState<'a> {
                         if let Some(outcome) = self.gate_host(host, progress) {
                             return outcome;
                         }
+                        self.sync_credential_request(&observation);
                         if let Some(reason) = observation.requires_handoff() {
                             return self.handoff(progress, reason);
                         }
@@ -763,6 +791,7 @@ impl<'a> LoopState<'a> {
                 && !observation.url.is_empty()
                 && observation.url != before_url;
             let observation_handoff = observation.requires_handoff();
+            self.sync_credential_request(&observation);
             self.observation = Some(observation);
             if let Some(reason) = observation_handoff {
                 return BatchEnd::Handoff(reason);

@@ -2,7 +2,7 @@
 
 2026-12-25 立项；2026-12-26 SUPERBOT-GATE 按已落地实现核对更新。本文是宿主、前端与合约测试共同的契约说明，不再使用“草案默认 10 分钟”“命令未注册”“前端未写”等停工现场的过期描述。实现核对范围：`src-tauri/src/superbot/`、`src-tauri/src/lib.rs`、`src-tauri/src/desktop.rs`、`src-tauri/permissions/anvil.toml`、`src-tauri/capabilities/main.json`、`src-tauri/tests/host_contract.rs`、`frontend/src/pages/superbot/`。
 
-- **命令已注册且只授信主窗口**：`superbot_snapshot`、`superbot_command` 在 `desktop.rs` 的 invoke handler 与 `lib.rs::APP_COMMANDS` 中登记；`permissions/anvil.toml` 只新增最小权限 `allow-superbot-snapshot`、`allow-superbot-command`，`capabilities/main.json` 只把它们授给 `main` webview（浏览器子 webview 没有权限），`tests/host_contract.rs` 断言三处清单一致。
+- **命令已注册且只授信主窗口**：`superbot_snapshot`、`superbot_command`、`superbot_submit_credential` 在 `desktop.rs` 的 invoke handler 与 `lib.rs::APP_COMMANDS` 中登记；`permissions/anvil.toml` 只新增最小权限 `allow-superbot-snapshot`、`allow-superbot-command`、`allow-superbot-submit-credential`，`capabilities/main.json` 只把它们授给 `main` webview（浏览器子 webview 没有权限），`tests/host_contract.rs` 断言三处清单一致。
 - **`anvil://superbot-changed` 只是失效信号**：宿主在配置、消息、任务、审批变化或工作取消后发出；UI 收到后重新调用 `superbot_snapshot()`，不从事件负载读取业务结果。读取失败必须可见，不把未知展示成空/0，也不静默重试写操作。
 - **审批时限统一为 5 分钟**：CORE 的 `APPROVAL_TTL_MS` 与动作层的 `ACTION_TTL_MS` 都等于 5 分钟（`300000 ms`）。`actions::prepare` 按实际准备时刻生成 `expiresAt`（Unix ms）并保存宿主持有的一次性 prepared token；协调器优先使用 `prepared.expiresAt`，缺失时才退回“输入时间 + TTL”（测试用可控时钟）。批准只来自本机 UI 的 `decide`，模型、网页和子任务结果都不能提供或伪造批准。审批只在内存中，重启清空不重放。
 - **默认关闭无副作用**：未启用时不启动 Pi、不跑调度 tick、不读会话账本、不创建 `<dataDir>/superbot/state.json`；退出时只有真正取消/改变了任务才写存储。
@@ -30,9 +30,29 @@ interface SuperbotSnapshot {
     plan?: string[];
     step?: number;
     tabId?: string;
-    attachments?: (            // 仅由宿主真实动作结果派生；上限 8，旧任务可无
+    attachments?: (            // 仅由宿主真实动作结果/浏览器登录交接派生；上限 8，旧任务可无
       | { kind: 'schedule'; scheduleId: string; name: string; cron?: string; nextRunAt?: string; detail?: string; recurrence?: string }
       | { kind: 'html' | 'image' | 'file'; name: string; path: string; relative?: string; ext?: string; typeLabel: string; bytes?: number }
+      | {
+          kind: 'credential_request';
+          requestId: string;          // 宿主持久化的稳定编号 `cred-<taskId>`
+          site: string;               // 规范化 http/https 来源（origin）
+          displaySite?: string;       // 界面显示的主机名（可带端口）
+          title?: string;
+          actionLabel?: string;
+          fields: {                   // 1..=6 项；只含元数据，绝不含输入值
+            key: string;              // 提交时 values 的键，唯一
+            type: 'password' | 'account' | 'email' | 'username' | 'tel' | 'otp' | 'code' | 'text';
+            label: string;
+            placeholder?: string;
+            required: boolean;
+            secret: boolean;          // password 强制为 true；前端显示显示/隐藏切换
+          }[];
+          createdAt: number;          // Unix ms
+          resolvedAt: number | null;  // 未保存为 null；保存后为宿主时刻
+          savedAt?: number;           // 仅保存成功后由宿主写入
+          savedFields?: string[];     // 仅保存成功的字段键，绝不含值
+        }
     )[];
   }[];
   approvals: { id: string; title: string; preview: string; expiresAt: number }[]; // expiresAt=Unix ms，5 分钟
@@ -87,7 +107,8 @@ interface SuperbotSnapshot {
 }
 ```
 
-`messages`、`tasks` 有界（上限 200 / 100，保存与加载时裁剪最旧条目）；`tasks[].attachments` 只来自宿主真实动作结果（每个任务最多 8 条，空数组不序列化），协调器在动作完成后写回并持久化：`create_schedule` 从真实返回的 `schedule` 对象生成 `kind:'schedule'` 卡（`scheduleId/name/cron/nextRunAt/detail(=timeZone)/recurrence` 仅在可用时给出）；`read_session` 在结果中返回由会话账本 `anvil_session::rail::artifact_files` 计算、再次 canonicalize 校验且限定在会话项目目录内、仍存在且非 scratch 的最近最多 8 个产物，映射为 `html`（`.html/.htm`）、`image`（png/jpg/jpeg/gif/webp/bmp/avif/svg）或 `file`，并带 `name/relative/ext/typeLabel/bytes`。协调器只接受已知 `kind`、绝对且不含 `..` 的真实路径；未知 kind、相对路径和失败动作都不会产生附件，也绝不接受模型文本里的路径。`approvals` 只在内存中，重启不重放，快照/决定时过期即移除。`approvalHistory` 有界（上限 100，裁剪最旧条目），由 `decide`（批准/拒绝/到期）和快照/定时过期清理写入并在该次变化时落盘；`decide` 重放或已被过期清理的审批不会产生重复历史。重启后待审批清空且不可重放，历史保留用于界面重建已选决策卡和批准记录标签页。`pending` 与 `pendingHistory` 都持久化并有界（上限 50 / 100，裁剪最旧条目）；`pending` 的内部内容去重键不进入快照，快照与历史中的文本在输出/保存前脱敏并截断。`pendingHistory` 由 `choose_pending` 写入，`id` 为待决策 id（同一 id 只记一条）；重启后待选与被选状态都可恢复，已选卡片按 history 重建、用户回显是宿主真实追加的 `user` 消息，不在前端伪造第二条。`capabilities` 来自 `actions::catalog()`，是只读能力清单，不含凭据；动作名不得包含通用 `shell`/`invoke`/脚本入口。`approvals[].expiresAt` 与 `messages[].at` 都是 Unix 毫秒，不可误用秒。动作 `prepare` 返回的 `token` 只保存在宿主内存和内部 prepared payload 中，模型输出和 UI 均不能自行构造批准标记。
+`messages`、`tasks` 有界（上限 200 / 100，保存与加载时裁剪最旧条目）；`tasks[].attachments` 只来自宿主真实动作结果或浏览器登录交接（每个任务最多 8 条，空数组不序列化），协调器在动作完成后写回并持久化：`create_schedule` 从真实返回的 `schedule` 对象生成 `kind:'schedule'` 卡（`scheduleId/name/cron/nextRunAt/detail(=timeZone)/recurrence` 仅在可用时给出）；`read_session` 在结果中返回由会话账本 `anvil_session::rail::artifact_files` 计算、再次 canonicalize 校验且限定在会话项目目录内、仍存在且非 scratch 的最近最多 8 个产物，映射为 `html`（`.html/.htm`）、`image`（png/jpg/jpeg/gif/webp/bmp/avif/svg）或 `file`，并带 `name/relative/ext/typeLabel/bytes`。协调器只接受已知 `kind`、绝对且不含 `..` 的真实路径；未知 kind、相对路径和失败动作都不会产生附件，也绝不接受模型文本里的路径。- **登录凭证交接卡**：浏览器专用子代理的观察在出现密码输入框且当前 URL 是可解析的 http/https 来源（拒绝 file/javascript/相对地址/userinfo/空主机）时，确定性地由观察到的输入框元数据构造 `credentialRequest`：password → `password`（secret），email/邮箱 → `email`，account/账号 → `account`，username/用户名 → `username`，手机/电话/tel → `phone`（type `tel`），验证码/otp/verification/2fa → `otp`，code/pin → `code`，其余有标签的普通文本框 → `text`；键去重、字段最多 6 个、标签/占位符净化截断，绝不读取或携带输入值；无可用标签时回退 `account + password`。runner 仅在登录接管的返回值中附带该 `credentialRequest`（其余接管原因不带）。协调器 `finish_browser_task` 重新校验并把 `requestId` 固定为 `cred-<taskId>`、`createdAt` 记为宿主观察时刻、`resolvedAt` 强制为 `null`，只保留已知字段的 `key/type/label/placeholder/required/secret`，丢弃额外键与任何传入值；未知 kind、非法站点/字段/类型、重复键、超 6 字段、空字段都 fail closed（不产生附件）。加载 `state.json` 时再次按所属任务重校验 `requestId` 并丢弃值字段，因此失败/损坏/伪造的附件不会被展示或持久化。
+`approvals` 只在内存中，重启不重放，快照/决定时过期即移除。`approvalHistory` 有界（上限 100，裁剪最旧条目），由 `decide`（批准/拒绝/到期）和快照/定时过期清理写入并在该次变化时落盘；`decide` 重放或已被过期清理的审批不会产生重复历史。重启后待审批清空且不可重放，历史保留用于界面重建已选决策卡和批准记录标签页。`pending` 与 `pendingHistory` 都持久化并有界（上限 50 / 100，裁剪最旧条目）；`pending` 的内部内容去重键不进入快照，快照与历史中的文本在输出/保存前脱敏并截断。`pendingHistory` 由 `choose_pending` 写入，`id` 为待决策 id（同一 id 只记一条）；重启后待选与被选状态都可恢复，已选卡片按 history 重建、用户回显是宿主真实追加的 `user` 消息，不在前端伪造第二条。`capabilities` 来自 `actions::catalog()`，是只读能力清单，不含凭据；动作名不得包含通用 `shell`/`invoke`/脚本入口。`approvals[].expiresAt` 与 `messages[].at` 都是 Unix 毫秒，不可误用秒。动作 `prepare` 返回的 `token` 只保存在宿主内存和内部 prepared payload 中，模型输出和 UI 均不能自行构造批准标记。
 
 ## command 请求
 
@@ -114,6 +135,30 @@ type SuperbotCommand =
 - `activity` 只在 `enabled && proactive` 时更新活动时间戳；不保存任何内容。
 - `visible=true` 无副作用；`visible=false` 会向浏览器任务发 `stop` 并把活动浏览器任务记录为 stopped（保留消息/任务）。窗口隐藏/最小化/退出以及离开超级 Bot 页面同样释放浏览器控制。
 - 重启时未完成任务标记 `failed`（detail 含 `interrupted by restart`），未完成审批清空，不自动重放；已有消息/任务/配置恢复。
+
+## 登录凭证提交（`superbot_submit_credential`，仅本机受信主窗口）
+
+```ts
+// invokeHost('superbot_submit_credential', { request: { requestId, site, values, save } })
+interface SuperbotCredentialSubmission {
+  requestId: string;                 // 必须是当前 state 中未解决的 `cred-<taskId>`
+  site: string;                      // 必须与请求附件中的 site 完全一致
+  values: Record<string, string>;    // 键集合必须与请求 fields 完全一致
+  save: boolean;                     // 未勾选保存时传 false，宿主 fail closed 拒绝
+}
+interface SuperbotCredentialResult { // 成功返回值只有这些，不含任何输入值
+  ok: true;
+  requestId: string;
+  site: string;
+  savedFields: string[];             // 实际写入的字段键
+  savedAt: number;                   // Unix ms
+}
+```
+
+- **校验与边界**：提交必须是仅含 `requestId/site/values/save` 的 JSON 对象；`save` 必须为 `true`（`false` 返回 `未勾选保存到安全凭证存储，未写入任何凭据`）；`requestId` 必须对应当前未解决的任务凭证附件且站点完全一致；`values` 键集合与请求字段完全一致（未知键/缺键/非字符串都拒绝），必填字段非空，可选字段可为空且空值不写入密文载荷；单字段最多 4096 字符、总值最多 16384 字符，拒绝 NUL、无效字段名与超过上限的载荷；未知顶层字段拒绝。所有错误只包含字段键/标签等元数据，绝不回显任何提交值。
+- **一次性与无副作用失败**：请求不存在、已解决（重放）、站点不匹配、字段非法、`save=false` 或加密/写库失败都返回 `Err`，不调用凭证存储、不修改附件状态、不落盘、不发事件；成功后在同一协调器锁内把附件标记 `resolvedAt`/`savedAt`/`savedFields`（仅键）并持久化，随后再次提交同一 `requestId` 一律拒绝。重启后已解决状态保留，重放仍拒绝。
+- **加密存储**：宿主把 `{site, requestId, savedAt, fields:{key:value}}` 序列化为 JSON，经现有 `anvil_catalog::secrets::protect(<catalog 目录>)` 加密后调用 `anvil_catalog::Store::store_credential("superbot-login:<site>", ciphertext, nowRFC3339)` 写入现有 catalog 凭证表；不新增表、不引入依赖。`state.json`、快照、返回值、日志和错误里都不含明文或密文；测试校验 `catalog.sqlite` 字节中无明文、`unprotect` 往返一致。
+- **无模型路径**：该命令只授给 `main` webview（`allow-superbot-submit-credential`），浏览器子 webview 与其他窗口没有权限；主 Bot/子代理/网页不能调用，提交值不会进入任何模型提示、对话消息或任务附件。前端只在本机模态框中收集输入，提交失败在模态框内联显示并保留表单，复选框未勾选时禁用提交并明确提示不会写入或自动填充。
 
 ## 主 Bot 结构化输出（宿主校验，模型只能提交操作请求）
 
