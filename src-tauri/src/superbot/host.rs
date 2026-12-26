@@ -257,6 +257,24 @@ pub async fn superbot_snapshot(app: AppHandle) -> Result<Value, String> {
     superbot.snapshot(anvil_session::clock::unix_millis())
 }
 
+/// A UI `{type:"visible",visible:false}` command is real only when the main
+/// window actually left the foreground. Moving focus into the embedded browser
+/// pane inside the same window fires the page's `blur` while the OS window stays
+/// focused and visible; treating that as leaving cancelled every live browser
+/// task (the native flow closed its own tab right after the first page load).
+fn visibility_false_is_spurious(
+    request: &Value,
+    window_focused: bool,
+    window_visible: bool,
+    window_minimized: bool,
+) -> bool {
+    request.get("type").and_then(Value::as_str) == Some("visible")
+        && request.get("visible").and_then(Value::as_bool) == Some(false)
+        && window_focused
+        && window_visible
+        && !window_minimized
+}
+
 /// Send one UI command. Only this trusted window can call it; approval
 /// execution still uses the host-held prepared token from `prepare`.
 #[tauri::command]
@@ -265,7 +283,23 @@ pub async fn superbot_command(app: AppHandle, request: Value) -> Result<Value, S
         .try_state::<SuperbotState>()
         .ok_or_else(|| "superbot: coordinator is not available".to_string())?;
     let superbot = state.coordinator();
-    superbot.command(request, anvil_session::clock::unix_millis())
+    let now = anvil_session::clock::unix_millis();
+    if request.get("type").and_then(Value::as_str) == Some("visible")
+        && request.get("visible").and_then(Value::as_bool) == Some(false)
+    {
+        let (focused, visible, minimized) = match app.get_window("main") {
+            Some(window) => (
+                window.is_focused().unwrap_or(false),
+                window.is_visible().unwrap_or(false),
+                window.is_minimized().unwrap_or(false),
+            ),
+            None => (false, false, false),
+        };
+        if visibility_false_is_spurious(&request, focused, visible, minimized) {
+            return superbot.snapshot(now);
+        }
+    }
+    superbot.command(request, now)
 }
 
 /// Encrypt one credential payload with the catalog's existing secret store
@@ -317,5 +351,29 @@ mod tests {
         assert_eq!(CHANGED_EVENT, "anvil://superbot-changed");
         let offset = local_offset_minutes();
         assert!((-840..=840).contains(&offset));
+    }
+
+    #[test]
+    fn in_app_blur_is_ignored_while_main_window_stays_active() {
+        let hide = json!({ "type": "visible", "visible": false });
+        // Focus moved into the embedded browser pane: OS window still active.
+        assert!(visibility_false_is_spurious(&hide, true, true, false));
+        // Real app switch / minimize / hide must still reach the coordinator.
+        assert!(!visibility_false_is_spurious(&hide, false, true, false));
+        assert!(!visibility_false_is_spurious(&hide, true, false, false));
+        assert!(!visibility_false_is_spurious(&hide, true, true, true));
+        // Only visible=false is filtered; everything else passes through.
+        assert!(!visibility_false_is_spurious(
+            &json!({ "type": "visible", "visible": true }),
+            true,
+            true,
+            false
+        ));
+        assert!(!visibility_false_is_spurious(
+            &json!({ "type": "stop" }),
+            true,
+            true,
+            false
+        ));
     }
 }

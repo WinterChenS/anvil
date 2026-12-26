@@ -4,6 +4,7 @@
 //! 审计与截图链路，不新增 HTTP 入口，也不绕开旧校验。子代理每一步都要求
 //! 精确的专属 tabId，并在执行前后检查该标签仍是前台活动标签、面板可见。
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,70 @@ pub(super) const DEDICATED_GUARD_WAIT_MS: u64 = 250;
 /// sleep or retry loop.
 pub(super) const PANEL_ATTACH_WAIT: Duration = Duration::from_secs(3);
 pub(super) const PANEL_ATTACH_POLL: Duration = Duration::from_millis(25);
+
+/// Host-owned placeholder page opened in a fresh dedicated tab. A real file
+/// document (not `about:blank`) is required on macOS: the embedded WKWebView
+/// never runs the injected page runtime or reports a finished load on
+/// `about:blank`, so the very first observation timed out and forced a handoff.
+pub(super) const DEDICATED_BLANK_PAGE_HTML: &str = concat!(
+    "<!doctype html>\n",
+    "<html><head><meta charset=\"utf-8\"><title>Anvil Browser</title></head><body></body></html>\n"
+);
+const DEDICATED_BLANK_PAGE_RELATIVE: &[&str] = &["superbot", "browser", "dedicated-blank.html"];
+
+/// Write the host-owned blank placeholder under the isolated data dir and
+/// return its `file://` URL. Refuses a planted symlink/non-regular leaf so a
+/// link can never redirect this host write; the stable file is rewritten per
+/// dedicated task and never exposed to the model as a navigation target.
+pub(super) fn dedicated_blank_page_url(data_dir: &Path) -> Result<String, String> {
+    if data_dir.as_os_str().is_empty() {
+        return Err("browser operator: data directory is unavailable".to_string());
+    }
+    let mut path = data_dir.to_path_buf();
+    for (index, component) in DEDICATED_BLANK_PAGE_RELATIVE.iter().enumerate() {
+        path.push(component);
+        if index + 1 < DEDICATED_BLANK_PAGE_RELATIVE.len() {
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                    return Err(format!(
+                        "browser operator: refusing non-directory placeholder path {}",
+                        path.display()
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir_all(&path).map_err(|error| {
+                        format!("browser operator: create {}: {error}", path.display())
+                    })?;
+                }
+                Err(error) => {
+                    return Err(format!("browser operator: stat {}: {error}", path.display()));
+                }
+            }
+        }
+    }
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(format!(
+                "browser operator: refusing non-regular placeholder file {}",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("browser operator: stat {}: {error}", path.display())),
+    }
+    std::fs::write(&path, DEDICATED_BLANK_PAGE_HTML)
+        .map_err(|error| format!("browser operator: write {}: {error}", path.display()))?;
+    tauri::Url::from_file_path(&path)
+        .map(|url| url.to_string())
+        .map_err(|()| {
+            format!(
+                "browser operator: placeholder path {} is not absolute",
+                path.display()
+            )
+        })
+}
 
 /// Wait for the pane to attach its child webview within one deadline. A
 /// bounded state wait: returns immediately when the view is already open.
@@ -255,15 +320,21 @@ impl AppHost {
             .try_state::<BrowserHandle>()
             .map(|handle| handle.get())
             .ok_or_else(|| "浏览器运行时尚未就绪".to_string())?;
+        let data_dir = app
+            .try_state::<crate::state::HostState>()
+            .map(|state| state.config.data_dir.clone())
+            .filter(|path| !path.as_os_str().is_empty())
+            .ok_or_else(|| "浏览器数据目录尚未就绪".to_string())?;
+        let blank_url = dedicated_blank_page_url(&data_dir)?;
         let target = browser.new_dedicated_tab(
             app,
-            Some("about:blank".to_string()),
+            Some(blank_url.clone()),
             BrowserProfile::Isolated,
         )?;
         let _ = app.emit(
             SHOW_EVENT,
             json!({
-                "url": "about:blank",
+                "url": blank_url,
                 "tabId": target.tab_id,
                 "profile": target.profile.as_str(),
             }),
@@ -522,5 +593,43 @@ mod tests {
         ));
         assert!(started.elapsed() >= Duration::from_millis(25));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn dedicated_blank_page_is_a_host_file_document_with_a_file_url() {
+        let root = std::env::temp_dir().join(format!(
+            "anvil-browser-host-blank-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        let data = root.join("data");
+        let url = dedicated_blank_page_url(&data).expect("blank page url");
+        assert!(url.starts_with("file://"), "{url}");
+        assert!(url.ends_with("dedicated-blank.html"), "{url}");
+        let path = data
+            .join("superbot")
+            .join("browser")
+            .join("dedicated-blank.html");
+        let text = std::fs::read_to_string(&path).expect("blank page file");
+        assert_eq!(text, DEDICATED_BLANK_PAGE_HTML);
+        assert!(text.contains("<title>Anvil Browser</title>"));
+        // Rewriting the stable file is allowed (next dedicated task).
+        assert_eq!(dedicated_blank_page_url(&data).expect("rewrite"), url);
+        // An empty data dir fails closed instead of writing to a relative path.
+        assert!(dedicated_blank_page_url(Path::new("")).is_err());
+        // A planted symlinked leaf is refused, never followed.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&path).expect("remove blank");
+            let target = root.join("outside.html");
+            std::fs::write(&target, "outside").expect("outside");
+            std::os::unix::fs::symlink(&target, &path).expect("symlink");
+            assert!(dedicated_blank_page_url(&data).is_err());
+            assert_eq!(std::fs::read_to_string(&target).expect("outside"), "outside");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
