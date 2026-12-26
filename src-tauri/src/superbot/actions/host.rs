@@ -1215,6 +1215,20 @@ fn execute_list_bots(session: &SessionState, args: &Map<String, Value>) -> Resul
         })
         .collect();
     let total = matched.len();
+    let mut summary = format!("Bot 列表：匹配 {total} 个");
+    if total > 0 {
+        let names: Vec<String> = matched
+            .iter()
+            .take(limit.min(8))
+            .map(|agent| truncate(&redact_text(&agent.name, 60), 60))
+            .collect();
+        summary.push_str(&format!("（显示 {} 个）：{}", names.len(), names.join("、")));
+        if total > names.len() {
+            summary.push_str("…");
+        }
+    } else {
+        summary.push_str("（无）");
+    }
     let bots: Vec<Value> = matched
         .into_iter()
         .take(limit)
@@ -1226,6 +1240,7 @@ fn execute_list_bots(session: &SessionState, args: &Map<String, Value>) -> Resul
         "bots": bots,
         "total": total,
         "truncated": total > bots.len(),
+        "summary": truncate(&summary, 600),
     }))
 }
 
@@ -1250,6 +1265,28 @@ fn execute_list_models(
         })
         .collect();
     let total = matched.len();
+    let mut summary = format!("模型目录：{total} 个匹配");
+    if total > 0 {
+        let entries: Vec<String> = matched
+            .iter()
+            .take(limit.min(6))
+            .map(|model| {
+                let default_mark = if model.is_default { "（默认）" } else { "" };
+                format!(
+                    "{}/{}{}",
+                    truncate(&redact_text(&model.runtime_id, 32), 32),
+                    truncate(&redact_text(&model.model_id, 80), 80),
+                    default_mark
+                )
+            })
+            .collect();
+        summary.push_str(&format!("（显示 {} 个）：{}", entries.len(), entries.join("、")));
+        if total > entries.len() {
+            summary.push_str("…");
+        }
+    } else {
+        summary.push_str("（无）");
+    }
     let list: Vec<Value> = matched
         .into_iter()
         .take(limit)
@@ -1261,6 +1298,7 @@ fn execute_list_models(
         "models": list,
         "total": total,
         "truncated": total > list.len(),
+        "summary": truncate(&summary, 600),
     }))
 }
 
@@ -1279,6 +1317,25 @@ fn execute_search_sessions(
             })
             .map_err(|error| error.to_wire().to_string())
     })?;
+    let total = page.total;
+    let mut summary = format!("会话检索：匹配 {total} 条");
+    if !page.sessions.is_empty() {
+        let entries: Vec<String> = page
+            .sessions
+            .iter()
+            .take(5)
+            .map(|item| {
+                let title = truncate(&redact_text(&item.title, 40), 40);
+                format!("{}（{} 条消息）", title, item.message_count)
+            })
+            .collect();
+        summary.push_str(&format!("（显示 {} 条）：{}", entries.len(), entries.join("、")));
+        if total > entries.len() as i64 || page.next_cursor.is_some() {
+            summary.push_str("…");
+        }
+    } else {
+        summary.push_str("（无）");
+    }
     let sessions: Vec<Value> = page
         .sessions
         .into_iter()
@@ -1299,8 +1356,9 @@ fn execute_search_sessions(
         "ok": true,
         "action": "search_sessions",
         "sessions": sessions,
-        "total": page.total,
+        "total": total,
         "truncated": page.next_cursor.is_some(),
+        "summary": truncate(&summary, 600),
     }))
 }
 
@@ -1391,6 +1449,32 @@ fn execute_read_session(
             "text": text,
         }));
     }
+    let mut read_summary = format!(
+        "会话 {}：返回 {} 条消息（共 {} 条）",
+        summary.id,
+        out.len(),
+        summary.message_count
+    );
+    if truncated {
+        read_summary.push_str("，已截断");
+    }
+    let previews: Vec<String> = out
+        .iter()
+        .rev()
+        .take(3)
+        .filter_map(|row| {
+            let role = row.get("role").and_then(Value::as_str)?;
+            let text = row.get("text").and_then(Value::as_str)?;
+            Some(format!(
+                "[{role}] {}",
+                truncate(&redact_text(text, 80), 80)
+            ))
+        })
+        .collect();
+    if !previews.is_empty() {
+        read_summary.push('：');
+        read_summary.push_str(&previews.join(" ｜ "));
+    }
     Ok(json!({
         "ok": true,
         "action": "read_session",
@@ -1398,6 +1482,7 @@ fn execute_read_session(
         "messages": out,
         "truncated": truncated,
         "attachments": attachments,
+        "summary": truncate(&read_summary, 600),
     }))
 }
 
@@ -1508,6 +1593,7 @@ fn execute_search_memory(
             "memories": [],
             "truncated": false,
             "notice": "memory injection is disabled in settings",
+            "summary": "记忆检索：注入已关闭，返回 0 条",
         }));
     }
     let enabled: Vec<_> = rows
@@ -1515,6 +1601,24 @@ fn execute_search_memory(
         .filter(|row| row.scope == "user" && row.enabled)
         .collect();
     let total = enabled.len();
+    let mut summary = format!("记忆检索：匹配 {total} 条");
+    if total > 0 {
+        let entries: Vec<String> = enabled
+            .iter()
+            .take(limit.min(5))
+            .map(|row| {
+                let kind = truncate(&redact_text(&row.kind, 20), 20);
+                let text = truncate(&redact_text(&row.text, 60), 60);
+                format!("{kind}：{text}")
+            })
+            .collect();
+        summary.push_str(&format!("（显示 {} 条）：{}", entries.len(), entries.join(" ｜ ")));
+        if total > entries.len() {
+            summary.push_str("…");
+        }
+    } else {
+        summary.push_str("（无）");
+    }
     let memories: Vec<Value> = enabled
         .into_iter()
         .take(limit)
@@ -1535,6 +1639,7 @@ fn execute_search_memory(
         "inject": true,
         "memories": memories,
         "truncated": total > limit,
+        "summary": truncate(&summary, 600),
     }))
 }
 
@@ -1543,6 +1648,17 @@ fn execute_list_connectors(session: &SessionState) -> Result<Value, String> {
     let rows = store
         .connectors()
         .map_err(|error| error.to_wire().to_string())?;
+    let total = rows.len();
+    let names: Vec<String> = rows
+        .iter()
+        .take(6)
+        .map(|row| truncate(&redact_text(&row.name, 40), 40))
+        .collect();
+    let summary = if total == 0 {
+        "连接器：共 0 个".to_string()
+    } else {
+        format!("连接器：共 {total} 个（{}）", names.join("、"))
+    };
     let connectors: Vec<Value> = rows
         .into_iter()
         .map(|row| {
@@ -1577,6 +1693,7 @@ fn execute_list_connectors(session: &SessionState) -> Result<Value, String> {
         "ok": true,
         "action": "list_connectors",
         "connectors": connectors,
+        "summary": truncate(&summary, 600),
     }))
 }
 
@@ -1585,6 +1702,24 @@ fn execute_list_schedules(session: &SessionState) -> Result<Value, String> {
         schedule::list(store.raw()).map_err(|error| error.to_wire().to_string())
     })?;
     let total = rows.len();
+    let enabled = rows.iter().filter(|row| row.enabled).count();
+    let mut summary = format!("定时任务：共 {total} 个（启用 {enabled} 个）");
+    if total > 0 {
+        let entries: Vec<String> = rows
+            .iter()
+            .take(6)
+            .map(|row| {
+                let name = truncate(&redact_text(&row.name, 40), 40);
+                let cron = truncate(&redact_text(&row.cron, 40), 40);
+                let state = if row.enabled { "启用" } else { "暂停" };
+                format!("{name}（{cron}/{state}）")
+            })
+            .collect();
+        summary.push_str(&format!("：{}", entries.join("、")));
+        if total > entries.len() {
+            summary.push_str("…");
+        }
+    }
     let schedules: Vec<Value> = rows
         .into_iter()
         .take(100)
@@ -1610,6 +1745,7 @@ fn execute_list_schedules(session: &SessionState) -> Result<Value, String> {
         "schedules": schedules,
         "total": total,
         "truncated": total > schedules.len(),
+        "summary": truncate(&summary, 600),
     }))
 }
 
@@ -1618,6 +1754,20 @@ fn execute_list_channels(session: &SessionState) -> Result<Value, String> {
     let rows = store
         .channels()
         .map_err(|error| error.to_wire().to_string())?;
+    let total = rows.len();
+    let enabled = rows.iter().filter(|row| row.enabled).count();
+    let mut summary = format!("渠道：共 {total} 个（启用 {enabled} 个）");
+    if total > 0 {
+        let names: Vec<String> = rows
+            .iter()
+            .take(6)
+            .map(|row| truncate(&redact_text(&row.name, 40), 40))
+            .collect();
+        summary.push_str(&format!("：{}", names.join("、")));
+        if total > names.len() {
+            summary.push_str("…");
+        }
+    }
     let mut channels = Vec::new();
     for row in rows {
         let peers = store
@@ -1646,6 +1796,7 @@ fn execute_list_channels(session: &SessionState) -> Result<Value, String> {
         "ok": true,
         "action": "list_channels",
         "channels": channels,
+        "summary": truncate(&summary, 600),
     }))
 }
 

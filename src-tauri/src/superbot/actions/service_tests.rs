@@ -1335,6 +1335,13 @@ fn session_creation_reads_and_history_are_bounded_and_redacted() {
         total_chars += text.chars().count();
     }
     assert!(total_chars <= 12_001, "total bound exceeded: {total_chars}");
+    let summary = executed["summary"].as_str().expect("read summary");
+    assert!(summary.contains("会话 history-session：返回"), "{summary}");
+    assert!(summary.contains("已截断"), "{summary}");
+    assert!(!summary.contains("LEAK"), "secret leaked in summary: {summary}");
+    assert!(!summary.contains("TOK"), "token leaked in summary: {summary}");
+    assert!(!summary.contains("Bearer"), "auth scheme leaked in summary: {summary}");
+    assert!(summary.chars().count() <= 600, "summary bound exceeded: {summary}");
 
     let prepared = prepare(
         &state,
@@ -1391,6 +1398,10 @@ fn session_creation_reads_and_history_are_bounded_and_redacted() {
     assert_eq!(executed["sessions"].as_array().unwrap().len(), 1);
     assert_eq!(executed["truncated"], json!(true));
     assert_eq!(executed["total"], json!(2));
+    let summary = executed["summary"].as_str().expect("search summary");
+    assert!(summary.contains("会话检索：匹配 2 条"), "{summary}");
+    assert!(summary.contains("显示 1 条"), "{summary}");
+    assert!(summary.chars().count() <= 600, "summary bound exceeded: {summary}");
 
     // Bot/model listings report matched totals, remain bounded and never leak
     // prompts, writable directories or endpoints.
@@ -1461,6 +1472,12 @@ fn session_creation_reads_and_history_are_bounded_and_redacted() {
     assert_eq!(executed["bots"].as_array().unwrap().len(), 1);
     assert_eq!(executed["total"], json!(2));
     assert_eq!(executed["truncated"], json!(true));
+    let summary = executed["summary"].as_str().expect("list bots summary");
+    assert!(summary.contains("Bot 列表：匹配 2 个"), "{summary}");
+    assert!(summary.contains("Match One"), "{summary}");
+    assert!(summary.contains("…"), "{summary}");
+    assert!(!summary.contains("SECRET-SYSTEM-PROMPT"), "{summary}");
+    assert!(summary.chars().count() <= 600, "summary bound exceeded: {summary}");
 
     let prepared = prepare(
         &state,
@@ -1486,6 +1503,12 @@ fn session_creation_reads_and_history_are_bounded_and_redacted() {
     let executed = execute(&state, &ext, &prepared, false, now).expect("models");
     assert_eq!(executed["total"], json!(1), "total must count matches, not the whole catalog");
     assert_eq!(executed["truncated"], json!(false));
+    let summary = executed["summary"].as_str().expect("list models summary");
+    assert!(summary.contains("模型目录：1 个匹配"), "{summary}");
+    assert!(summary.contains("pi/test-model"), "{summary}");
+    assert!(!summary.contains("endpoint-secret"), "{summary}");
+    assert!(!summary.contains("credential"), "{summary}");
+    assert!(summary.chars().count() <= 600, "summary bound exceeded: {summary}");
     let rendered = executed.to_string();
     assert!(!rendered.contains("endpoint-secret"));
     assert!(!rendered.contains("hasCredential"));
@@ -1576,6 +1599,10 @@ fn connectors_classify_read_write_enforce_guards_and_redact() {
     let prepared = prepare(&state, "list_connectors", &json!({}), now).expect("prepare list");
     assert_eq!(prepared["requiresApproval"], json!(false));
     let executed = execute(&state, &ext, &prepared, false, now).expect("list");
+    let summary = executed["summary"].as_str().expect("connector summary");
+    assert!(summary.starts_with("连接器：共 ") && summary.contains("Mail"), "{summary}");
+    assert!(!summary.contains("MAIL-PASS"), "{summary}");
+    assert!(!summary.contains("NOTION-SECRET"), "{summary}");
     let rendered = executed.to_string();
     assert!(!rendered.contains("MAIL-PASS"), "{rendered}");
     assert!(!rendered.contains("NOTION-SECRET"), "{rendered}");
@@ -1918,6 +1945,7 @@ fn schedule_creation_is_readonly_validated_and_revalidated() {
     let prepared = prepare(&state, "list_schedules", &json!({}), now).expect("prepare list");
     let executed = execute(&state, &ext, &prepared, false, now).expect("list");
     assert_eq!(executed["schedules"], json!([]));
+    assert_eq!(executed["summary"], json!("定时任务：共 0 个（启用 0 个）"));
 
     // Invalid cron and privilege/unsupported keys fail at prepare.
     for cron in ["not a cron", "0 9 * *", "0 9 * * * *", "99 9 * * *", "0 9 32 * *"] {
@@ -2006,6 +2034,10 @@ fn schedule_creation_is_readonly_validated_and_revalidated() {
     let prepared = prepare(&state, "list_schedules", &json!({}), now).expect("prepare list");
     let executed = execute(&state, &ext, &prepared, false, now).expect("list");
     assert_eq!(executed["total"], json!(1));
+    let summary = executed["summary"].as_str().expect("schedule summary");
+    assert!(summary.contains("定时任务：共 1 个（启用 1 个）"), "{summary}");
+    assert!(summary.contains("Morning digest"), "{summary}");
+    assert!(!summary.contains("SCHEDSECRET"), "{summary}");
     assert_eq!(executed["schedules"][0]["permission"], json!("readonly"));
     assert_eq!(executed["schedules"][0]["outputTarget"], json!(""));
     assert!(!executed.to_string().contains("SCHEDSECRET"));
@@ -2158,6 +2190,10 @@ fn channel_send_requires_approval_running_target_and_redacts() {
     let prepared = prepare(&state, "list_channels", &json!({}), now).expect("prepare list");
     assert_eq!(prepared["requiresApproval"], json!(false));
     let executed = execute(&state, &ext, &prepared, false, now).expect("list");
+    let summary = executed["summary"].as_str().expect("channel summary");
+    assert!(summary.starts_with("渠道：共 ") && summary.contains("启用 "), "{summary}");
+    assert!(!summary.contains("CHANNEL-SECRET"), "{summary}");
+    assert!(!summary.contains("channel-key"), "{summary}");
     let rendered = executed.to_string();
     assert!(!rendered.contains("CHANNEL-SECRET"), "{rendered}");
     assert!(!rendered.contains("channel-key"), "{rendered}");
@@ -2436,6 +2472,12 @@ fn memory_search_and_context_obey_switches_and_bounds() {
     let memories = executed["memories"].as_array().expect("memories");
     assert_eq!(memories.len(), 1);
     assert_eq!(memories[0]["pinned"], json!(true));
+    let summary = executed["summary"].as_str().expect("memory summary");
+    assert!(summary.contains("记忆检索：匹配 1 条"), "{summary}");
+    assert!(summary.contains("preference："), "{summary}");
+    assert!(!summary.contains("MEMSECRET"), "{summary}");
+    assert!(summary.contains("token=***"), "{summary}");
+    assert!(summary.chars().count() <= 600, "summary bound exceeded: {summary}");
     let rendered = executed.to_string();
     assert!(!rendered.contains("MEMSECRET"), "{rendered}");
     assert!(rendered.contains("token=***"), "{rendered}");
@@ -2465,6 +2507,7 @@ fn memory_search_and_context_obey_switches_and_bounds() {
     let executed = execute(&state, &ext, &prepared, false, now).expect("search off");
     assert_eq!(executed["inject"], json!(false));
     assert_eq!(executed["memories"], json!([]));
+    assert_eq!(executed["summary"], json!("记忆检索：注入已关闭，返回 0 条"));
     assert!(!executed.to_string().contains("MEMSECRET"));
     let context = host::context_with(&state, "unique-keyword");
     assert_eq!(context["inject"], json!(false));
