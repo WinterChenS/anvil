@@ -17,7 +17,6 @@ import {
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react'
-import { useNavigate } from 'react-router-dom'
 import { useI18n } from '../../i18n/LanguageProvider'
 import type { Language, MessageKey } from '../../i18n/catalogue'
 import Icon from '../../shell/Icon'
@@ -64,6 +63,11 @@ import {
 import { readImagePreview } from '../../workspace/client'
 import CredentialCard from './CredentialCard'
 import CredentialModal from './CredentialModal'
+import ScheduleAttachmentCard from './ScheduleAttachmentCard'
+import {
+  useScheduleInlineController,
+  type ScheduleInlineController,
+} from './scheduleInline'
 import SuperbotSidebar, { type SidebarTab } from './SuperbotSidebar'
 import {
   buildSuperbotTimeline,
@@ -151,18 +155,6 @@ function formatAttachmentBytes(bytes: number): string {
     index += 1
   }
   return `${value >= 10 ? Math.round(value) : value.toFixed(1)} ${units[index]}`
-}
-
-function formatAttachmentRunAt(stamp: string | undefined, language: Language): string {
-  if (!stamp) return ''
-  const time = Date.parse(stamp)
-  if (!Number.isFinite(time)) return stamp
-  return new Intl.DateTimeFormat(language, {
-    month: 'numeric',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  }).format(new Date(time))
 }
 
 type AttachmentSegment =
@@ -272,7 +264,7 @@ function TaskAttachments({
   onOpenFile,
   onRevealFile,
   onOpenCredential,
-  navigateSchedule,
+  scheduleInline,
   t,
 }: {
   taskId: string
@@ -285,7 +277,7 @@ function TaskAttachments({
   onOpenFile: (attachment: SuperbotFileAttachment) => void
   onRevealFile: (attachment: SuperbotFileAttachment) => void
   onOpenCredential: (attachment: SuperbotCredentialAttachment) => void
-  navigateSchedule: (scheduleId: string) => void
+  scheduleInline: ScheduleInlineController
   t: Translate
 }) {
   const segments = groupTaskAttachments(attachments)
@@ -294,51 +286,14 @@ function TaskAttachments({
     <div className="sb-attachments" data-testid={`superbot-task-attachments-${taskId}`}>
       {segments.map((segment) => {
         if (segment.type === 'schedule') {
-          const attachment = segment.attachment
-          const details: string[] = []
-          if (attachment.cron) {
-            details.push(t('superbot.attachment.schedule.cron', { cron: attachment.cron }))
-          }
-          if (attachment.nextRunAt) {
-            const when = formatAttachmentRunAt(attachment.nextRunAt, language)
-            if (when) details.push(t('superbot.attachment.schedule.next', { time: when }))
-          }
-          if (attachment.detail) details.push(attachment.detail)
           return (
-            <article
+            <ScheduleAttachmentCard
               key={segment.key}
-              className="sb-attach sb-attach-schedule"
-              data-kind="schedule"
-              data-testid={`superbot-attachment-schedule-${attachment.scheduleId}`}
-            >
-              <header className="sb-attach-schedule-head">
-                <span className="sb-attach-schedule-icon" aria-hidden="true">
-                  <Icon name="calendar" size={20} />
-                  <span className="sb-attach-schedule-badge">
-                    <Icon name="clock" size={9} />
-                  </span>
-                </span>
-                <div className="sb-attach-schedule-copy">
-                  <span className="sb-attach-schedule-label">
-                    {t('superbot.attachment.schedule.label')}
-                  </span>
-                  <h4 title={attachment.name}>{attachment.name}</h4>
-                </div>
-              </header>
-              {details.length > 0 ? (
-                <p className="sb-attach-schedule-desc">{details.join(' · ')}</p>
-              ) : null}
-              <button
-                type="button"
-                className="sb-btn sb-btn-primary sb-attach-schedule-view"
-                data-testid={`superbot-attachment-schedule-view-${attachment.scheduleId}`}
-                onClick={() =>
-                  navigateSchedule(attachment.scheduleId)
-                }
-              >
-                {t('superbot.attachment.schedule.view')}
-              </button>
-            </article>
+              attachment={segment.attachment}
+              controller={scheduleInline}
+              language={language}
+              t={t}
+            />
           )
         }
         if (segment.type === 'html') {
@@ -497,7 +452,7 @@ function TaskCard({
   onOpenFile,
   onRevealFile,
   onOpenCredential,
-  navigateSchedule,
+  scheduleInline,
 }: {
   task: SuperbotTask
   pending: Record<string, boolean>
@@ -511,7 +466,7 @@ function TaskCard({
   onOpenFile: (attachment: SuperbotFileAttachment) => void
   onRevealFile: (attachment: SuperbotFileAttachment) => void
   onOpenCredential: (attachment: SuperbotCredentialAttachment) => void
-  navigateSchedule: (scheduleId: string) => void
+  scheduleInline: ScheduleInlineController
 }) {
   const [planOpen, setPlanOpen] = useState(false)
   const [steerText, setSteerText] = useState('')
@@ -560,7 +515,7 @@ function TaskCard({
         onOpenFile={onOpenFile}
         onRevealFile={onRevealFile}
         onOpenCredential={onOpenCredential}
-        navigateSchedule={navigateSchedule}
+        scheduleInline={scheduleInline}
         t={t}
       />
       {interrupted ? (
@@ -901,7 +856,6 @@ function BubbleAttachments({
 
 export default function SuperbotPage() {
   const { t, language } = useI18n()
-  const navigate = useNavigate()
   const [sendShortcut] = useSendShortcut()
   const [snapshot, setSnapshot] = useState<SuperbotSnapshot | null>(null)
   const [loading, setLoading] = useState(true)
@@ -934,6 +888,11 @@ export default function SuperbotPage() {
   const localTabSeqRef = useRef(0)
   browserTabsRef.current = browserTabs
   browserActiveIdRef.current = browserActiveId
+
+  const bumpScheduleSidebar = useCallback(() => {
+    setSidebarRevision((value) => value + 1)
+  }, [])
+  const scheduleInline = useScheduleInlineController(bumpScheduleSidebar)
 
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   // IME composition state: Enter inside a composition confirms candidate text
@@ -1228,13 +1187,6 @@ export default function SuperbotPage() {
     })
     return request
   }, [])
-
-  const navigateSchedule = useCallback(
-    (scheduleId: string) => {
-      navigate(`/schedules?schedule=${encodeURIComponent(scheduleId)}`)
-    },
-    [navigate],
-  )
 
   const openCredentialRequest = useCallback(
     (attachment: SuperbotCredentialAttachment) => {
@@ -1893,7 +1845,7 @@ export default function SuperbotPage() {
                     void runAttachmentPathCommand('path_reveal', attachment)
                   }
                   onOpenCredential={openCredentialRequest}
-                  navigateSchedule={navigateSchedule}
+                  scheduleInline={scheduleInline}
                 />
               ))}
             </div>

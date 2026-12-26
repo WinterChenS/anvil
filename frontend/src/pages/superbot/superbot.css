@@ -1881,6 +1881,7 @@ html[data-window-chrome="linux"] .sb-topbar {
 
   .sb-presence[data-status="busy"]::before,
   .sb-settings-pop,
+  .sb-attach-schedule-panel,
   .sb-message-user .sb-bubble-user,
   .sb-message-assistant .sb-bubble-assistant,
   .sb-thinking-emoji,
@@ -2140,6 +2141,249 @@ html[data-window-chrome="linux"] .sb-topbar {
 .sb-attach-schedule-view {
   width: 100%;
   margin-top: var(--space-4);
+  justify-content: center;
+  border-radius: var(--r-full);
+}
+
+.sb-attach-schedule.is-expanded {
+  border-color: color-mix(in oklab, var(--accent) 22%, transparent);
+}
+
+.sb-attach-schedule-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.sb-attach-schedule-state {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 var(--space-2);
+  border-radius: var(--r-full);
+  background: color-mix(in oklab, var(--fg) 7%, transparent);
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sb-attach-schedule-state.is-enabled {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* Inline detail/edit panel inside the quiet schedule card. */
+.sb-attach-schedule-panel {
+  display: grid;
+  gap: var(--space-4);
+  margin-top: var(--space-4);
+  padding-top: var(--space-4);
+  border-top: 1px solid color-mix(in oklab, var(--fg) 8%, transparent);
+  animation: sb-schedule-panel-in var(--motion-fast) var(--ease-standard);
+}
+
+@keyframes sb-schedule-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.sb-attach-schedule-loading {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-xs-plus);
+  line-height: 1.45;
+}
+
+.sb-attach-schedule-load-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid color-mix(in oklab, var(--danger) 35%, var(--border));
+  border-radius: var(--r-sm);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: var(--text-xs-plus);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.sb-attach-schedule-facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3) var(--space-4);
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid color-mix(in oklab, var(--fg) 8%, transparent);
+  border-radius: var(--r-sm);
+  background: color-mix(in oklab, var(--surface) 70%, transparent);
+}
+
+.sb-attach-schedule-fact {
+  min-width: 0;
+}
+
+.sb-attach-schedule-fact dt {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.sb-attach-schedule-fact dd {
+  margin: var(--space-1) 0 0;
+  color: var(--fg);
+  font-size: var(--text-xs-plus);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.sb-attach-schedule-fact code {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+}
+
+.sb-attach-schedule-editor {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.sb-attach-schedule-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3) var(--space-4);
+}
+
+.sb-attach-schedule-field {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.sb-attach-schedule-field > span,
+.sb-attach-schedule-field > label > span {
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+.sb-attach-schedule-field > label {
+  display: block;
+}
+
+.sb-attach-schedule-field .sb-input {
+  width: 100%;
+}
+
+.sb-attach-schedule-field-wide {
+  grid-column: 1 / -1;
+}
+
+.sb-attach-schedule-mono {
+  font-family: var(--font-mono);
+}
+
+.sb-attach-schedule-textarea {
+  width: 100%;
+  min-height: 68px;
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--fg);
+  font-family: var(--font-body);
+  font-size: var(--text-base);
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.sb-attach-schedule-textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.sb-attach-schedule-textarea:disabled {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+.sb-attach-schedule-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.sb-attach-schedule-check {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) 0;
+  cursor: pointer;
+}
+
+.sb-attach-schedule-check input {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  accent-color: var(--accent);
+}
+
+.sb-attach-schedule-check input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.sb-attach-schedule-check-copy {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.sb-attach-schedule-check-title {
+  color: var(--fg);
+  font-size: var(--text-xs-plus);
+  font-weight: 500;
+}
+
+.sb-attach-schedule-error {
+  margin: 0;
+  color: var(--danger);
+  font-size: var(--text-xs-plus);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.sb-attach-schedule-status {
+  margin: 0;
+  color: var(--accent);
+  font-size: var(--text-xs-plus);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.sb-attach-schedule-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.sb-attach-schedule-actions .sb-btn {
+  min-width: 76px;
   justify-content: center;
   border-radius: var(--r-full);
 }
@@ -2693,6 +2937,15 @@ html[data-window-chrome="linux"] .sb-topbar {
 
   .sb-attach-file-actions {
     width: 100%;
+  }
+
+  .sb-attach-schedule-grid,
+  .sb-attach-schedule-facts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .sb-attach-schedule-actions .sb-btn {
+    flex: 1;
   }
 
   .sb-attach-html-open {
