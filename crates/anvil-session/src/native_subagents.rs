@@ -6,6 +6,14 @@
 //! native execution stays blocked until PI-SUBAGENT-03 (permission hardening)
 //! and PI-SUBAGENT-04 (host-owned lifecycle) pass their gates.
 //!
+//! ADR 0010 adds the `browser-operator` native role and its single host-pinned
+//! `browser` tool allowance. The capability ceiling keeps `denyExtensions:false`
+//! so the host-generated per-task `subagentOnlyExtensions` browser provider can
+//! load; ambient extensions remain denied by `defaultExtensions: []`, every
+//! role's `extensions: []` override, the disabled `extension-bindings` feature,
+//! the untrusted project scope and the policy extension. The native execution
+//! gate stays closed and the default runtime stays `legacy`.
+//!
 //! Everything this module writes lives under `<data_dir>/pi-subagents/`. It
 //! never edits the legacy `extensions/subagent` source, user agents/prompts,
 //! `preferences.json`, project `.pi` trees, or `~/.pi`.
@@ -37,7 +45,7 @@ pub const POLICY_EXTENSION_FILE: &str = "anvil-native-policy.mjs";
 pub const HOME_DIR: &str = "home";
 /// Policy revision; bumping it requires an explicit migration, never a silent
 /// overwrite of an existing config.
-pub const POLICY_VERSION: &str = "2026-12-26.6";
+pub const POLICY_VERSION: &str = "2026-12-26.7";
 pub const EXPECTED_PI_VERSION: &str = "1.11.0";
 pub const EXPECTED_PI_SUBAGENTS_VERSION: &str = "0.91.0";
 
@@ -45,16 +53,22 @@ pub const EXPECTED_PI_SUBAGENTS_VERSION: &str = "0.91.0";
 pub const RETENTION_ARTIFACT_DAYS: u64 = 7;
 pub const RETENTION_TEMP_HOURS: u64 = 24;
 
-/// Fixed, validated Anvil role catalog for native capability ceilings. These are
-/// canonical builtin names from bundled `pi-subagents 0.91.0`; external CLI
-/// profiles, web-tool roles, `delegate`, and fork-oriented `oracle` are excluded.
-pub const NATIVE_ALLOWED_AGENTS: [&str; 3] = ["reviewer", "scout", "worker"];
-/// Fixed child tool allowlist shared by every native role. `subagent` (nested
-/// fanout), `mcp:*`, ambient extension tools, `contact_supervisor`, and
-/// `tool_search` are deliberately absent.
-pub const NATIVE_ALLOWED_TOOLS: [&str; 7] = ["bash", "edit", "find", "grep", "ls", "read", "write"];
+/// Fixed, validated Anvil role catalog for native capability ceilings.
+/// `reviewer`, `scout` and `worker` are canonical builtin names from bundled
+/// `pi-subagents 0.91.0`; `browser-operator` is the host-generated native
+/// browser role (ADR 0010) whose per-task agent file pins one browser-only
+/// extension. External CLI profiles, web-tool roles, `delegate`, and
+/// fork-oriented `oracle` are excluded.
+pub const NATIVE_ALLOWED_AGENTS: [&str; 4] = ["browser-operator", "reviewer", "scout", "worker"];
+/// Fixed child tool allowlist used by the capability ceiling. `browser` is
+/// mapped only to `browser-operator` in [`NATIVE_ROLE_TOOLS`]; `subagent`
+/// (nested fanout), `mcp:*`, ambient extension tools, `contact_supervisor`,
+/// and `tool_search` are deliberately absent.
+pub const NATIVE_ALLOWED_TOOLS: [&str; 8] = ["bash", "browser", "edit", "find", "grep", "ls", "read", "write"];
 /// Per-role tool allowlists written to `agent/settings.json` `agentOverrides`.
-pub const NATIVE_ROLE_TOOLS: [(&str, &[&str]); 3] = [
+/// Non-browser roles keep their exact read/write tool sets without `browser`.
+pub const NATIVE_ROLE_TOOLS: [(&str, &[&str]); 4] = [
+    ("browser-operator", &["browser"]),
     ("reviewer", &["bash", "find", "grep", "ls", "read"]),
     ("scout", &["bash", "find", "grep", "ls", "read"]),
     ("worker", &["bash", "edit", "find", "grep", "ls", "read", "write"]),
@@ -110,7 +124,7 @@ pub const APPROVAL_MAX_TTL_MS: u64 = 10 * 60 * 1000;
 /// for real isolated desktop acceptance, PI-SUBAGENT-08 superbot integration
 /// is pending a user decision, and Windows/Linux cross-platform acceptance is
 /// unverified. The default runtime switch stays `legacy`.
-pub const EXECUTION_BLOCKED_REASON: &str = "native Pi subagents chat execution remains disabled: PI-SUBAGENT-05 adapter/model normalization, PI-SUBAGENT-06 UI/controls/wiring, PI-SUBAGENT-07 advanced orchestration capabilities (explicit opt-in switches default off; host-trusted steer/targeted stop/explicit resume behind switches; workflow scripts still refused) and PI-SUBAGENT-09 macOS-arm64 automated regression are implemented, but real isolated desktop acceptance is blocked by the unavailable macOS GUI session, PI-SUBAGENT-08 superbot integration is pending a user decision, and Windows/Linux cross-platform acceptance remains unverified; keep the runtime switch at legacy and native execution disabled";
+pub const EXECUTION_BLOCKED_REASON: &str = "native Pi subagents chat execution remains disabled: PI-SUBAGENT-05 adapter/model normalization, PI-SUBAGENT-06 UI/controls/wiring, PI-SUBAGENT-07 advanced orchestration capabilities (explicit opt-in switches default off; host-trusted steer/targeted stop/explicit resume behind switches; workflow scripts still refused) and PI-SUBAGENT-09 macOS-arm64 automated regression are implemented, but real isolated desktop acceptance is blocked by the unavailable macOS GUI session, PI-SUBAGENT-08 superbot integration and the ADR 0010 native browser-operator runtime wiring/acceptance are pending a user decision, and Windows/Linux cross-platform acceptance remains unverified; keep the runtime switch at legacy and native execution disabled";
 
 /// Reason native execution fails closed on platforms where host-supervised
 /// runner ownership and cleanup are not implemented and verified.
@@ -672,8 +686,10 @@ pub struct NativeCapabilityCeiling {
     pub deny_extensions: bool,
 }
 
-/// Default native capability ceiling: only fixed bundled roles/tools, ambient
-/// extensions denied.
+/// Default native capability ceiling: only fixed native roles/tools. The
+/// canonical ceiling keeps `denyExtensions` false so the host-generated
+/// per-task `browser-operator` extension provider can load (ADR 0010); ambient
+/// extensions stay denied by settings and agent overrides and the policy extension.
 #[must_use]
 pub fn native_capability_ceiling() -> NativeCapabilityCeiling {
     let mut allowed_agents: Vec<String> =
@@ -685,7 +701,11 @@ pub fn native_capability_ceiling() -> NativeCapabilityCeiling {
     NativeCapabilityCeiling {
         allowed_agents,
         allowed_tools,
-        deny_extensions: true,
+        // ADR 0010: false is the canonical host policy so the per-task
+        // `subagentOnlyExtensions` browser provider can load. Ambient
+        // extensions stay denied by settings and agent overrides and the policy
+        // extension; true remains valid as a stricter nested/requested ceiling.
+        deny_extensions: false,
     }
 }
 
@@ -733,11 +753,14 @@ pub fn validate_native_tool(tool: &str) -> Result<(), String> {
     ))
 }
 
-/// Strict validation of a capability ceiling (fixed roles/tools, denyExtensions).
+/// Strict validation of a capability ceiling (fixed roles/tools).
+///
+/// Both `denyExtensions` values are accepted for nested/requested ceilings:
+/// `true` is a stricter ceiling that disables extension provider loading, while
+/// the canonical host ceiling must be `false` (ADR 0010, enforced by policy
+/// preflight) so the host-generated `browser-operator` extension can load.
+/// Unknown roles/tools, escalations and duplicates fail closed.
 pub fn validate_capability_ceiling(ceiling: &NativeCapabilityCeiling) -> Result<(), String> {
-    if !ceiling.deny_extensions {
-        return Err("capability ceiling denyExtensions must remain true in native policy".to_string());
-    }
     let mut seen = HashSet::new();
     for role in &ceiling.allowed_agents {
         validate_native_role(role)?;
@@ -2193,7 +2216,7 @@ pub fn prepare_native_state(data_dir: &Path) -> Result<NativePolicyState, String
         "capabilityCeiling": &ceiling,
         "allowedAgents": &ceiling.allowed_agents,
         "allowedTools": &ceiling.allowed_tools,
-        "denyExtensions": true,
+        "denyExtensions": ceiling.deny_extensions,
         "intercomBridge": "off",
         "projectTrust": "untrusted",
         "nestedSubagents": "disabled",
@@ -2435,6 +2458,26 @@ pub fn preflight_native_policy(
     let state = prepare_native_state(data_dir)?;
     let ceiling = native_capability_ceiling();
     validate_capability_ceiling(&ceiling)?;
+    // ADR 0010: the canonical host ceiling must not strip the host-generated
+    // per-task browser provider, and must expose exactly the browser role/tool.
+    if ceiling.deny_extensions {
+        return Err(
+            "canonical native capability ceiling must keep denyExtensions=false for the host-generated browser-operator extension provider (ADR 0010); ambient extensions are denied by settings and agent overrides and the policy extension"
+                .to_string(),
+        );
+    }
+    if !ceiling.allowed_agents.iter().any(|role| role == "browser-operator") {
+        return Err(
+            "canonical native capability ceiling must allow the browser-operator role (ADR 0010)"
+                .to_string(),
+        );
+    }
+    if !ceiling.allowed_tools.iter().any(|tool| tool == "browser") {
+        return Err(
+            "canonical native capability ceiling must allow the browser tool for browser-operator (ADR 0010)"
+                .to_string(),
+        );
+    }
     let policy_extension = policy_extension_path(data_dir)?;
     let source = std::fs::read_to_string(&policy_extension).map_err(|error| {
         format!(
@@ -2723,6 +2766,41 @@ mod tests {
         let settings = std::fs::read_to_string(data.join("pi-subagents/agent/settings.json")).expect("settings");
         let settings: Value = serde_json::from_str(&settings).expect("settings json");
         assert_eq!(settings["subagents"]["defaultExtensions"], json!([]));
+        assert_eq!(
+            settings["subagents"]["agentOverrides"]["browser-operator"],
+            json!({
+                "tools": ["browser"],
+                "allowNestedSubagents": false,
+                "allowedAgents": [],
+                "extensions": [],
+                "inheritProjectContext": false,
+                "inheritGlobalContext": false,
+                "inheritSkills": false,
+            })
+        );
+        assert_eq!(
+            settings["subagents"]["agentOverrides"].as_object().map(serde_json::Map::len),
+            Some(4)
+        );
+        // ADR 0010: canonical policy allows the browser-operator role/tool only
+        // through the host-generated extension, with ambient extensions denied
+        // and extension bindings still disabled.
+        assert_eq!(state.policy["ambientExtensions"], Value::String("deny".to_string()));
+        assert_eq!(state.policy["extensionBindings"], Value::Null);
+        assert_eq!(
+            state.policy["disabledFeatures"].as_array().map(|items| items.iter().any(|item| item == "extension-bindings")),
+            Some(true)
+        );
+        assert_eq!(state.policy["denyExtensions"], Value::Bool(false));
+        assert_eq!(state.policy["capabilityCeiling"]["denyExtensions"], Value::Bool(false));
+        assert_eq!(
+            state.policy["allowedAgents"],
+            json!(["browser-operator", "reviewer", "scout", "worker"])
+        );
+        assert_eq!(
+            state.policy["allowedTools"],
+            json!(["bash", "browser", "edit", "find", "grep", "ls", "read", "write"])
+        );
         assert!(
             state
                 .roots
@@ -3148,22 +3226,57 @@ mod tests {
     }
 
     #[test]
-    fn capability_ceiling_enforces_fixed_roles_tools_and_deny_extensions() {
+    fn capability_ceiling_enforces_fixed_roles_tools_and_extension_policy() {
         let ceiling = native_capability_ceiling();
         validate_capability_ceiling(&ceiling).expect("default ceiling valid");
-        assert!(ceiling.deny_extensions);
-        assert_eq!(ceiling.allowed_agents, vec!["reviewer", "scout", "worker"]);
+        assert!(
+            !ceiling.deny_extensions,
+            "canonical ceiling must keep denyExtensions=false so the host-generated browser-operator extension can load (ADR 0010)"
+        );
+        assert_eq!(
+            ceiling.allowed_agents,
+            vec!["browser-operator", "reviewer", "scout", "worker"]
+        );
         assert_eq!(
             ceiling.allowed_tools,
-            vec!["bash", "edit", "find", "grep", "ls", "read", "write"]
+            vec!["bash", "browser", "edit", "find", "grep", "ls", "read", "write"]
         );
         let json = serde_json::to_value(&ceiling).expect("ceiling json");
-        assert_eq!(json["denyExtensions"], Value::Bool(true));
+        assert_eq!(json["denyExtensions"], Value::Bool(false));
         assert!(json["allowedAgents"].is_array());
         assert!(json["allowedTools"].is_array());
 
+        // The browser-operator role gets exactly the browser tool; other roles
+        // keep their original tool sets without browser access.
+        validate_native_role("browser-operator").expect("browser-operator role is allowed");
+        validate_native_tool("browser").expect("browser tool is allowed for browser-operator");
+        assert_eq!(
+            NATIVE_ROLE_TOOLS
+                .iter()
+                .find(|(role, _)| *role == "browser-operator")
+                .map(|(_, tools)| *tools),
+            Some(&["browser"][..])
+        );
+        for role in ["reviewer", "scout", "worker"] {
+            let tools = NATIVE_ROLE_TOOLS
+                .iter()
+                .find(|(name, _)| *name == role)
+                .map(|(_, tools)| *tools)
+                .expect("role mapping");
+            assert!(!tools.contains(&"browser"), "{role} must not receive the browser tool");
+        }
+
         // Unknown, aliased, external and out-of-policy roles fail closed.
-        for role in ["planner", "developer", "advisor", "claude-code", "pkg.worker", "unknown"] {
+        for role in [
+            "planner",
+            "developer",
+            "advisor",
+            "claude-code",
+            "browser",
+            "browseroperator",
+            "pkg.worker",
+            "unknown",
+        ] {
             let error = validate_native_role(role).expect_err("role must be rejected");
             assert!(error.contains(role) || error.contains("role"), "{role}: {error}");
         }
@@ -3185,11 +3298,13 @@ mod tests {
                 "{tool}: {error}"
             );
         }
-        // denyExtensions cannot be relaxed.
-        let mut relaxed = ceiling.clone();
-        relaxed.deny_extensions = false;
-        let error = validate_capability_ceiling(&relaxed).expect_err("denyExtensions must stay true");
-        assert!(error.contains("denyExtensions"), "{error}");
+        // Both denyExtensions values are valid for nested/requested ceilings;
+        // true is just the stricter ceiling.
+        for deny in [false, true] {
+            let mut candidate = ceiling.clone();
+            candidate.deny_extensions = deny;
+            validate_capability_ceiling(&candidate).expect("both ceiling modes validate");
+        }
         // Duplicates and tool escalation are rejected.
         let mut dup = ceiling.clone();
         dup.allowed_agents.push("worker".to_string());
@@ -3209,7 +3324,21 @@ mod tests {
         let narrowed = narrow_capability_ceiling(&parent, &narrower).expect("narrowing ok");
         assert_eq!(narrowed.allowed_agents, vec!["reviewer", "scout"]);
         assert_eq!(narrowed.allowed_tools, vec!["grep", "read"]);
-        assert!(narrowed.deny_extensions);
+        assert!(!narrowed.deny_extensions, "canonical ceiling keeps denyExtensions=false");
+
+        // A stricter requested ceiling is accepted and intersection keeps the
+        // stricter denyExtensions=true; it can never relax a true parent.
+        let mut stricter_request = narrower.clone();
+        stricter_request.deny_extensions = true;
+        let narrowed_stricter = narrow_capability_ceiling(&parent, &stricter_request)
+            .expect("stricter denyExtensions accepted");
+        assert!(narrowed_stricter.deny_extensions);
+        let mut strict_parent = parent.clone();
+        strict_parent.deny_extensions = true;
+        let relaxed_request = parent.clone();
+        let narrowed_strict = narrow_capability_ceiling(&strict_parent, &relaxed_request)
+            .expect("true parent stays strict");
+        assert!(narrowed_strict.deny_extensions);
 
         // Attempts to add a valid role or tool outside a narrower parent set fail
         // as escalation; unknown/escalating names fail validation.
@@ -3241,7 +3370,11 @@ mod tests {
         let both = intersect_capability_ceilings(&parent, &other).expect("intersect");
         assert_eq!(both.allowed_agents, vec!["scout", "worker"]);
         assert_eq!(both.allowed_tools, vec!["read", "write"]);
-        assert!(both.deny_extensions);
+        assert!(!both.deny_extensions);
+        let mut strict_other = other.clone();
+        strict_other.deny_extensions = true;
+        let both_strict = intersect_capability_ceilings(&parent, &strict_other).expect("intersect");
+        assert!(both_strict.deny_extensions, "stricter denyExtensions wins");
         // An empty intersection means no caller-facing tools/agents, never unrestricted.
         let mut empty = parent.clone();
         empty.allowed_agents = vec!["reviewer".to_string()];
@@ -3306,6 +3439,23 @@ mod tests {
         // Host settings reject permissions, widened overrides and unknown roles.
         let settings = settings_value();
         validate_settings_value(&settings).expect("generated settings valid");
+        assert_eq!(settings["subagents"]["defaultExtensions"], json!([]));
+        assert_eq!(
+            settings["subagents"]["agentOverrides"].as_object().map(serde_json::Map::len),
+            Some(4)
+        );
+        assert_eq!(
+            settings["subagents"]["agentOverrides"]["browser-operator"],
+            json!({
+                "tools": ["browser"],
+                "allowNestedSubagents": false,
+                "allowedAgents": [],
+                "extensions": [],
+                "inheritProjectContext": false,
+                "inheritGlobalContext": false,
+                "inheritSkills": false,
+            })
+        );
         let mut permissions = settings.clone();
         permissions["subagents"]["permissions"] = json!({"rules": {"write": "ask"}});
         assert!(validate_settings_value(&permissions).is_err());
@@ -3313,13 +3463,44 @@ mod tests {
         widened["subagents"]["agentOverrides"]["worker"]["tools"] = json!(["read", "bash", "subagent"]);
         let error = validate_settings_value(&widened).expect_err("widened tools");
         assert!(error.contains("tools"), "{error}");
+        let mut widened_browser = settings.clone();
+        widened_browser["subagents"]["agentOverrides"]["browser-operator"]["tools"] =
+            json!(["browser", "bash"]);
+        let error = validate_settings_value(&widened_browser).expect_err("widened browser tools");
+        assert!(error.contains("tools"), "{error}");
         let mut nested = settings.clone();
         nested["subagents"]["agentOverrides"]["worker"]["allowNestedSubagents"] = json!(true);
         assert!(validate_settings_value(&nested).is_err());
+        let mut nested_browser = settings.clone();
+        nested_browser["subagents"]["agentOverrides"]["browser-operator"]["allowNestedSubagents"] =
+            json!(true);
+        assert!(validate_settings_value(&nested_browser).is_err());
         let mut ambient = settings.clone();
         ambient["subagents"]["agentOverrides"]["scout"]["extensions"] =
             json!(["/tmp/ambient-extension.ts"]);
         assert!(validate_settings_value(&ambient).is_err());
+        let mut ambient_browser = settings.clone();
+        ambient_browser["subagents"]["agentOverrides"]["browser-operator"]["extensions"] =
+            json!(["/tmp/ambient-extension.ts"]);
+        assert!(validate_settings_value(&ambient_browser).is_err());
+        let mut browser_inherit = settings.clone();
+        browser_inherit["subagents"]["agentOverrides"]["browser-operator"]
+            ["inheritProjectContext"] = json!(true);
+        assert!(validate_settings_value(&browser_inherit).is_err());
+        let mut browser_extension_bindings = settings.clone();
+        browser_extension_bindings["subagents"]["agentOverrides"]["browser-operator"]
+            ["subagentOnlyExtensions"] = json!(["/tmp/extension.ts"]);
+        let error = validate_settings_value(&browser_extension_bindings)
+            .expect_err("subagentOnlyExtensions is not an allowed settings override key");
+        assert!(error.contains("not allowed"), "{error}");
+        let mut missing_browser = settings.clone();
+        assert!(missing_browser["subagents"]["agentOverrides"]
+            .as_object_mut()
+            .expect("overrides")
+            .remove("browser-operator")
+            .is_some());
+        let error = validate_settings_value(&missing_browser).expect_err("missing browser role");
+        assert!(error.contains("agentOverrides"), "{error}");
         let mut nonempty_default = settings.clone();
         nonempty_default["subagents"]["defaultExtensions"] = json!(["/tmp/ext.ts"]);
         assert!(validate_settings_value(&nonempty_default).is_err());
@@ -3789,7 +3970,9 @@ mod tests {
         let source = native_policy_extension_source(&ceiling).expect("source");
         assert!(source.contains("registerSubagentCapabilityCeiling"));
         assert!(source.contains("\"anvil-native-policy\""));
-        assert!(source.contains("\"denyExtensions\":true"));
+        assert!(source.contains("\"denyExtensions\":false"));
+        assert!(source.contains("\"browser-operator\""));
+        assert!(source.contains("\"browser\""));
         assert!(source.contains("pi.on(\"tool_call\""));
         assert!(source.contains("FORBIDDEN_OPTION_KEYS"));
         assert!(source.contains("subagentPolicyReason"));
@@ -3803,10 +3986,15 @@ mod tests {
         assert!(NATIVE_FORBIDDEN_PARENT_TOOLS.contains(&"tool_search"));
         assert!(NATIVE_FORBIDDEN_PARENT_TOOLS.contains(&"subagent_child_command"));
         validate_policy_extension_source(&source, &ceiling).expect("valid source");
+        let mut stricter = ceiling.clone();
+        stricter.deny_extensions = true;
+        let stricter_source = native_policy_extension_source(&stricter).expect("stricter source");
+        assert!(stricter_source.contains("\"denyExtensions\":true"));
+        validate_policy_extension_source(&stricter_source, &stricter).expect("stricter source valid");
         for needle in [
             "registerSubagentCapabilityCeiling",
             "pi.on(\"tool_call\"",
-            "\"denyExtensions\":true",
+            "\"denyExtensions\":false",
         ] {
             let broken = source.replace(needle, "REMOVED");
             let error = validate_policy_extension_source(&broken, &ceiling)
@@ -3819,9 +4007,11 @@ mod tests {
         let preflight = preflight_native_policy(&bundle, &data).expect("preflight");
         assert!(!preflight.execution_enabled);
         assert!(!native_execution_enabled());
+        assert!(!preflight.deny_extensions);
         assert_eq!(preflight.allowed_agents, ceiling.allowed_agents);
         assert_eq!(preflight.allowed_tools, ceiling.allowed_tools);
-        assert!(preflight.deny_extensions);
+        assert!(preflight.allowed_agents.iter().any(|role| role == "browser-operator"));
+        assert!(preflight.allowed_tools.iter().any(|tool| tool == "browser"));
         assert!(!preflight.policy_extension_sha256.is_empty());
         assert!(preflight.args.iter().any(|arg| arg == "--no-approve"));
         let state = prepare_native_state(&data).expect("state");
@@ -3831,8 +4021,22 @@ mod tests {
         assert_eq!(state.policy["blockedBy"], json!(["PI-SUBAGENT-06-desktop-acceptance", "PI-SUBAGENT-07-desktop-acceptance", "PI-SUBAGENT-08", "PI-SUBAGENT-09"]));
         assert_eq!(state.policy["intercomBridge"], "off");
         assert_eq!(state.policy["projectTrust"], "untrusted");
+        assert_eq!(state.policy["ambientExtensions"], "deny");
+        assert_eq!(
+            state.policy["disabledFeatures"].as_array().map(|items| items.iter().any(|item| item == "extension-bindings")),
+            Some(true)
+        );
         assert_eq!(state.policy["policyExtensionSha256"], preflight.policy_extension_sha256);
-        assert_eq!(state.policy["capabilityCeiling"]["denyExtensions"], Value::Bool(true));
+        assert_eq!(state.policy["capabilityCeiling"]["denyExtensions"], Value::Bool(false));
+        assert_eq!(state.policy["denyExtensions"], Value::Bool(false));
+        assert_eq!(
+            state.policy["capabilityCeiling"]["allowedAgents"],
+            json!(["browser-operator", "reviewer", "scout", "worker"])
+        );
+        assert_eq!(
+            state.policy["capabilityCeiling"]["allowedTools"],
+            json!(["bash", "browser", "edit", "find", "grep", "ls", "read", "write"])
+        );
         let reason = execution_block_reason(&data);
         assert!(reason.contains("PI-SUBAGENT-05") && reason.contains("PI-SUBAGENT-06"), "{reason}");
         // PI-SUBAGENT-07: an unsupported workflow capability switch and an

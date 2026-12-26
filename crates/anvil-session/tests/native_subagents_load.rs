@@ -519,7 +519,9 @@ export default function (pi) {
         serde_json::to_value(&ceiling.allowed_tools).expect("tools"),
         "{probe}"
     );
-    assert_eq!(probe["ceiling"]["denyExtensions"], serde_json::Value::Bool(true), "{probe}");
+    assert_eq!(probe["ceiling"]["denyExtensions"], serde_json::Value::Bool(false), "{probe}");
+    assert!(ceiling.allowed_agents.iter().any(|role| role == "browser-operator"));
+    assert!(ceiling.allowed_tools.iter().any(|tool| tool == "browser"));
     assert!(
         probe["ceiling"]["sources"]
             .as_array()

@@ -1,0 +1,151 @@
+# ADR 0010：Super Bot 浏览器任务改用宿主管控的原生 `browser-operator` 子代理
+
+- 日期：2026-12-26
+- 状态：已采纳（B1 只落 ADR 与原生策略/角色允许；运行时接线在 B2/B3，生产原生门禁保持关闭）
+- 取代：无（替换 Super Bot 自研浏览器 planner/control 循环的后续方向；普通 Agent 浏览器路径不变）
+- 影响任务：SUPERBOT-BROWSER-01（本 ADR + 策略/角色/补偿控制 + 测试），后续 B2/B3 运行时接线与真桌面验收
+
+## 背景
+
+Super Bot 现在的浏览器任务由宿主自研的 planner/control 循环驱动：`superbot/browser/pi.rs`
+（`PiPlanner`/`TurnAccumulator`）、`browser/plan.rs`（JSON plan/batch）、大部分
+`browser/runner.rs` 与 `browser/control.rs` 自己定义了一套规划、轮次、控制与协议。
+它既重复了 Pi 已提供的多轮 agent loop，又难以复用 `pi-subagents 0.91.0` 的后台 runner
+所有权、生命周期与可控性。
+
+2026-12-26 的隔离运行探针（bundled Pi 1.11.0 + pi-subagents 0.91.0）确认：
+
+- 原生 async `browser-operator` child 是完整的多轮 agent loop；宿主关闭父 RPC、父进程退出
+  甚至父进程被 SIGKILL 后，detached runner 仍继续到终态并保留结果文件；重启不会自动续跑。
+- per-task agent markdown（`tools: browser`、`extensions:` 空、`subagentOnlyExtensions:`
+  指向宿主生成的 per-task 扩展、`outputSchema` `{outcome:"done"|"handoff"|"blocked", summary}`、
+  `context: fresh`、`inherit*: false`、`async: true`）在 settings 覆盖
+  （`subagents.defaultExtensions: []` + 每角色 `extensions: []`）下可用；child 只看到声明的
+  `browser` 工具 + 内部 `structured_output`，ambient 扩展从不加载，`extensionBindings` 仍禁用。
+- 当前原生 capability ceiling 的 `denyExtensions:true` 会剥掉 `subagentOnlyExtensions`
+  provider（child 只剩 `structured_output` 并失败）；`denyExtensions:false` 配合上述
+  settings/角色覆盖时，child 仍只看到声明扩展工具 + `structured_output`。
+- `outcome:"handoff"` 在上游仍是 `complete`，宿主必须检查 `structuredOutput.outcome`；
+  缺失 structured output 时上游自动补一轮后 `failed`，不可当成功、也不自动重试。
+- 宿主可直接写 `asyncDir/control/steer-requests|stop-requests` 文件 inbox 控制后台 child，
+  无需长驻父会话；PI-07 的 `control_session_run_with` 等已有宿主路径可复用。
+- 文件路径与完整证据：`.tmp/browser-probe/SUMMARY.md`（探针脚本 `probe{1,2,3}-*.mjs`、日志
+  `.tmp/browser-probe/logs/`）。该目录是本地产物（ignored），不包含真实模型、用户 `~/.pi`、
+  `~/.anvil`、GUI 或真实凭证。
+
+## 决策
+
+1. **浏览器任务改用宿主管控的原生 async `browser-operator` child。** 主 Bot 保持
+   JSON-only/tool-less；宿主负责专属隔离标签页、固定 `BrowserTarget`（`dispatch_for_target`）、
+   仅浏览器工具的宿主扩展、PI-04 生命周期/一次性 ledger/宿主 deadline/清理，以及 PI-07
+   文件 inbox steer/stop（仅受信任宿主审批；后续阶段接线）。
+2. **工具与终态由宿主钉死。** `browser-operator` 角色只允许单个 `browser` 工具；浏览器工具
+   扩展由宿主在隔离 native agent 目录按任务生成，并带 per-task token/绑定文件，只连到该任务
+   专属隔离标签页/目标，不回退到 `active_tab`，也不加载到普通 Pi。子代理返回结构化
+   `outcome: done | handoff | blocked`：`done` → 完成；`handoff` → 保留标签页、不排主 Bot
+   结果；`blocked` → 失败；缺失/非法 structured output 一律失败，不假成功、不自动重试。
+3. **本 ADR 的策略/安全改动只限原生 `pi-subagents` 策略面（B1）。**
+   - `NATIVE_ALLOWED_AGENTS` 新增 `browser-operator`；`NATIVE_ROLE_TOOLS` 仅给它
+     `["browser"]`；`NATIVE_ALLOWED_TOOLS` 新增 `browser`。`reviewer`/`scout`/`worker`
+     原有工具集完全不变，且不获得 `browser`。
+   - 规范 `native_capability_ceiling()` 的 `denyExtensions` 从 `true` 改为 `false`，
+     **唯一目的**是允许宿主生成的 per-task `subagentOnlyExtensions` 浏览器 provider 加载
+     （上游在 `denyExtensions:true` 下会将其剥掉）。`validate_capability_ceiling` 对嵌套/请求
+     ceiling 同时接受 `false`/`true`（`true` 只是更严格），但规范宿主 ceiling 必须为
+     `false`，由 `preflight_native_policy` 明确校验；`policy.json` 的 `denyExtensions` 改为
+     来自 `ceiling.deny_extensions`（`false`）。
+   - 补偿控制（必须同时成立，见下方测试与预检）：`subagents.defaultExtensions: []`；
+     所有角色（含 `browser-operator`）`agentOverrides.*.extensions: []`、
+     `allowNestedSubagents:false`、`allowedAgents:[]`、继承上下文/skills 全 `false`；
+     `policy.json` 的 `ambientExtensions:"deny"`；`DISABLED_FEATURES` 仍含
+     `extension-bindings`；`NATIVE_FORBIDDEN_OPTION_KEYS` 仍含 `extensionBindings`；
+     项目信任仍是 untrusted（`--no-approve`、`projectTrust:"untrusted"`）；策略扩展仍拒绝
+     越权父工具/启动选项/模型发起的 resume/steer/stop；浏览器扩展只允许宿主生成在隔离 native
+     目录并带 per-task 绑定；`NATIVE_ALLOWED_PARENT_TOOLS` 不新增 browser/steer/stop；
+     原生执行门禁 `native_execution_enabled()==false`、默认运行时 `legacy`、`autoResume:false`、
+     高级能力默认关闭、平台门禁仅 macOS arm64 均保持不变。
+   - `POLICY_VERSION` 升到 `2026-12-26.7`，标记这次策略修订；旧 `policy.json`/`settings.json`
+     仍按既有 fail-closed 规则拒绝静默覆盖，需要显式迁移。
+4. **普通 Agent 浏览器路径 100% 不变。** `/rpc`、`active_tab`、`anvil-browser` CLI、风险/审计/
+   配置、普通 Agent 的工具/扩展加载全部不改；`browser-operator` 只是原生 policy/ceiling 中
+   的新角色，不进入 Super Bot 通用 `ALLOWED_DISPATCH_AGENTS`（仍为 `scout`/`reviewer`），
+   也不影响普通浏览器逻辑。
+5. **旧自研 planner 在原生门禁关闭期间保留 fallback。** 在用户明确决定、B2/B3 运行时接线与
+   真桌面验收完成前，默认仍走 legacy 规划器；原生门禁不打开。之后按验收结果决定切换或移除
+   旧 planner/control 代码。
+6. **B1 不做运行时接线。** 本任务只落 ADR、策略/角色/补偿控制与单元测试；per-task agent
+   markdown、宿主浏览器工具扩展/loopback 绑定、native dispatch/终态映射、steer/stop 接线
+   与真桌面/真实模型验收在 B2/B3 实现。
+
+## 安全与策略变化
+
+| 项 | 变化（B1） | 补偿/边界 |
+|---|---|---|
+| `NATIVE_ALLOWED_AGENTS` | 新增 `browser-operator` | 仅宿主生成的 per-task 角色文件可用；`validate_native_role` 仍拒绝未知/别名/外部 CLI/提权角色 |
+| `NATIVE_ALLOWED_TOOLS` / `NATIVE_ROLE_TOOLS` | 新增 `browser`，只映射给 `browser-operator` | 其他角色工具精确不变（不获得 `browser`）；settings 校验按角色精确工具集 |
+| `capabilityCeiling.denyExtensions` | 规范值 `true` → `false` | 只允许宿主生成的 per-task `subagentOnlyExtensions` provider；ambient 仍由 `defaultExtensions:[]`、各角色 `extensions:[]`、`ambientExtensions:"deny"`、`extension-bindings` 禁用、untrusted 与策略扩展拒绝；preflight 强制规范值为 `false` 且嵌套 `true` 仍更严格 |
+| `subagents.defaultExtensions` / 角色 `extensions` | 保持 `[]` | `validate_settings_value` 精确角色集合/工具/`[]` 校验是承重测试；拒绝非空扩展、`subagentOnlyExtensions` 覆盖键、未知角色、扩大工具、nested/inherit 放松 |
+| `extension-bindings` / `extensionBindings` | 保持禁用/拒绝 | 每任务走 agent 文件 + `subagentOnlyExtensions` 路径，不需重新开启 extensionBindings |
+| 父工具与项目信任 | 不变 | 策略扩展仍白名单父工具、拒绝 forbidden launch options、`--no-approve`、`projectTrust:"untrusted"` |
+| 原生执行门禁/平台 | 不变 | `native_execution_enabled()==false`、默认 `legacy`、平台仅 macOS arm64、Windows/Linux deferred |
+| 普通 Agent 浏览器 | 不变 | `/rpc`、active_tab、`anvil-browser` CLI、风险/审计/配置不动 |
+
+## 后果与风险
+
+- **正面**：浏览器 child 获得真正的多轮规划/操作 loop、detached runner 生命周期的宿主收尾、
+  结构化终态与 PI-07 控制路径；不再维护自研 planner/control 协议；主 Bot 保持无工具隔离。
+- **风险：ambient 拒绝依赖 settings/agent 校验与策略预检。** 上游 ceiling 在
+  `denyExtensions:false` 下不再剥扩展，因此 `validate_settings_value`、
+  `defaultExtensions:[]`、每角色 `extensions:[]`、`DISABLED_FEATURES`、
+  `NATIVE_FORBIDDEN_OPTION_KEYS` 与 `preflight_native_policy` 的规范 ceiling 断言都是承重控制；
+  测试必须覆盖扩权/未知角色/非空扩展/嵌套/继承的拒绝路径。
+- **风险：per-task 文件与绑定。** B2/B3 必须把 per-task agent markdown 和浏览器工具扩展
+  写在隔离 native agent 目录（0700/0600、无符号链接/越界），并用 per-task token/绑定文件把
+  工具调用固定到该任务专属隔离标签页与 `BrowserTarget`，不得回退 `active_tab` 或普通浏览器
+  通道。
+- **风险：终态与取消/超时。** 宿主必须检查 `structuredOutput.outcome`（`handoff`/`blocked`
+  不被上游自动映射），缺失/非法 structured output 必须失败且不自动重试；宿主 deadline、
+  一次性 ledger、清理自有 runner/tab、重启标中断不续跑由 PI-04 与 B3 验证。
+- **风险：超时与慢模型。** `timeoutMs` 需显式设置且不超过宿主 30 分钟上限（不能沿用旧
+  180s/主 Bot 120s）；`httpIdleTimeoutMs` 必须适配慢本地模型（探针显示 1.5s 会 abort 请求）。
+- **风险：凭证自动填充。** 已保存凭证的宿主自动填充/复用（后续 §3B）必须留在宿主侧按精确
+  origin 解密并填入匹配字段，不暴露给模型/planner/观察/事件/快照/日志；缺字段/OTP/失败则
+  handoff。
+- **风险：门禁与平台未决。** 生产 `native_execution_enabled()` 仍 `false`、平台仍仅
+  macOS arm64；开 gate 与 Windows 10 验收口径需用户明确决定。未来如需 Windows/Linux 原生
+  执行，必须先实现并验证对应平台监督/清理机制，不得静默放宽。
+- **回滚**：撤掉本 ADR 与策略改动（`browser-operator`/`browser` 允许、`denyExtensions:false`、
+  `POLICY_VERSION`）即可回到 PI-SUBAGENT-03 的 `denyExtensions:true` 规范 ceiling；原生门禁
+  本就关闭，回滚不影响 legacy 浏览器 planner 与普通 Agent 浏览器路径。
+
+## 旧 planner 回退/移除计划
+
+- **当前（B1）**：默认 `legacy`，旧 Super Bot 浏览器 planner/control 保持原状作为 fallback。
+- **B2/B3**：实现宿主浏览器工具桥、per-task agent/扩展/绑定、native async dispatch、
+  `structuredOutput.outcome` 终态映射、PI-04 生命周期/ledger/deadline/清理与 PI-07 steer/stop；
+  用 gate seam/临时验收构建验证，默认门禁仍关闭。
+- **后续**：用户明确决定并完成真桌面/真实模型验收后，再按任务决定切换默认路径及移除
+  `superbot/browser/pi.rs`、`browser/plan.rs` 与大部分 `runner.rs`/`control.rs`；在那之前不删。
+
+## 为什么不选其它方案
+
+| 方案 | 不选的原因 |
+|---|---|
+| 继续扩展自研 planner/control 循环 | 重复 Pi 已有的多轮 agent loop，生命周期/后台控制/结构化终态都需自己维护，难以达到原生 child 的连续操作与 detached runner 语义 |
+| 让主 Bot 直接拥有浏览器工具 | 主 Bot 必须保持 JSON-only/tool-less；工具权限与用户确认链会绕过宿主隔离/审计边界 |
+| 保持 `denyExtensions:true` 并重新开启 `extensionBindings` | 上游 `denyExtensions:true` 会剥掉 `subagentOnlyExtensions`（探针实测 child 只剩 structured_output 失败）；`extensionBindings` 是既定禁用能力，不能重开 |
+| 把浏览器工具塞进 ambient/全局扩展 | 会把工具暴露给所有 child/Pi 会话，违反普通 Agent 浏览器隔离与 ambient 拒绝 |
+| 由子代理 shell 调用 `anvil-browser`/`bash` | 探针确认隔离 child 没有 `anvil-browser`，且会扩大 shell/MCP 面；不能复用宿主 `dispatch_for_target` 风险/URL/确认链 |
+| 在 B1 顺手打开原生执行门禁 | 违反“先策略/ADR，再运行时接线与真桌面验收”的顺序，且平台/用户决定未决 |
+
+## 证据与影响文件
+
+- 探针摘要：`.tmp/browser-probe/SUMMARY.md`；日志：`.tmp/browser-probe/logs/`（本地隔离产物）。
+- 策略与测试：`crates/anvil-session/src/native_subagents.rs`、
+  `crates/anvil-session/tests/native_subagents_load.rs`。
+- Super Bot 通用 dispatch 既有断言随策略变更调整（仍只允许 `scout`/`reviewer`）：
+  `src-tauri/src/superbot/actions/dispatch_tests.rs`。
+- 后续 B2/B3 影响面（本 ADR 明确但不在此实现）：`crates/anvil-session/src/native_lifecycle.rs`
+  （PI-04/PI-07 复用）、`src-tauri/src/superbot/subagent.rs`、`src-tauri/src/superbot/mod.rs`、
+  `src-tauri/src/superbot/browser/{host,browser,bridge}.rs`、per-task agent/扩展/绑定文件与
+  真桌面验收证据。

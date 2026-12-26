@@ -524,7 +524,7 @@ fn dispatch_execute_requires_one_time_approval_and_revalidates_live_state() {
 }
 
 #[test]
-fn dispatch_policy_source_and_native_state_have_no_ambient_or_browser_surface() {
+fn dispatch_policy_source_stays_narrow_and_native_state_keeps_extension_controls() {
     let dir = scratch("policy-surface");
     let (_state, data) = gate_open_state(&dir);
     anvil_session::native_subagents::prepare_native_state(&data).expect("native state");
@@ -532,7 +532,10 @@ fn dispatch_policy_source_and_native_state_have_no_ambient_or_browser_surface() 
 
     // Native config/policy: fresh context, ambient extensions denied, all
     // dangerous features and extension bindings disabled, no extensionBindings
-    // or browser/connector/bridge/worker tool surface in the policy state.
+    // launch option, and no generic browser/connector/bridge/worker parent tool
+    // surface. ADR 0010 adds browser-operator only as a restricted native
+    // capability-ceiling role with the single browser tool; the generic Super
+    // Bot dispatcher allowlist stays scout/reviewer.
     let config_text = std::fs::read_to_string(PathBuf::from(&roots.native_root).join("config.json"))
         .expect("config.json");
     let config: Value = serde_json::from_str(&config_text).expect("config json");
@@ -564,13 +567,33 @@ fn dispatch_policy_source_and_native_state_have_no_ambient_or_browser_surface() 
     assert_eq!(policy["executionEnabled"], json!(false));
     assert_eq!(policy["defaultSubagentContext"], json!("fresh"));
     assert_eq!(policy["ambientExtensions"], json!("deny"));
-    assert_eq!(policy["capabilityCeiling"]["denyExtensions"], json!(true));
+    assert_eq!(policy["capabilityCeiling"]["denyExtensions"], json!(false));
+    assert_eq!(policy["denyExtensions"], json!(false));
+    assert!(
+        policy["capabilityCeiling"]["allowedAgents"]
+            .as_array()
+            .is_some_and(|agents| agents.iter().any(|agent| agent == "browser-operator")),
+        "ADR 0010 browser-operator role must be in the ceiling: {policy}"
+    );
+    assert!(
+        policy["capabilityCeiling"]["allowedTools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|tool| tool == "browser")),
+        "ADR 0010 browser tool must be in the ceiling: {policy}"
+    );
+    assert!(
+        policy["disabledFeatures"]
+            .as_array()
+            .is_some_and(|features| features.iter().any(|feature| feature == "extension-bindings")),
+        "extension-bindings must stay disabled: {policy}"
+    );
     assert_eq!(policy["autoResume"], json!(false));
     assert_eq!(policy["worktree"], json!("disabled"));
     assert_eq!(policy["nestedSubagents"], json!("disabled"));
     assert_eq!(policy["projectTrust"], json!("untrusted"));
     assert_eq!(policy["approvalPolicy"], json!("trusted-ui-user-only"));
     assert!(!policy_text.contains("extensionBindings"));
+    assert!(!policy_text.contains("subagentOnlyExtensions"));
 
     // The generated native extension args keep all isolation flags and never
     // load ambient extensions/MCP/skills/project trust/session.
@@ -661,8 +684,9 @@ fn dispatch_policy_source_and_native_state_have_no_ambient_or_browser_surface() 
         );
     }
     assert!(
-        !subagent::ALLOWED_DISPATCH_AGENTS.contains(&"worker"),
-        "writes/worker role stay disabled for the generic Super Bot dispatcher"
+        !subagent::ALLOWED_DISPATCH_AGENTS.contains(&"worker")
+            && !subagent::ALLOWED_DISPATCH_AGENTS.contains(&"browser-operator"),
+        "worker/browser-operator stay disabled for the generic Super Bot dispatcher"
     );
     assert_eq!(subagent::ALLOWED_DISPATCH_AGENTS, ["scout", "reviewer"]);
 
