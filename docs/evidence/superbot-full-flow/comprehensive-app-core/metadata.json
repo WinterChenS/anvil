@@ -1,0 +1,939 @@
+{
+  "date": "2026-12-27",
+  "platform": "macOS arm64 isolated temp gate-open app (production gate unchanged false/default legacy)",
+  "branch": "integration/pi-superbot-candidate",
+  "code_head": "b54ffc0",
+  "commits": [
+    "b54ffc0",
+    "8d1d63f"
+  ],
+  "temp_build": {
+    "binary_initial_sha256": "860c4e23d03e336a17e1c3ff677f480b694dd8f6bbbf5ffb1961209f41f27e7d",
+    "binary_fix_sha256": "007bd8d3dbb7d3b55450e54f7dc8d130bef32fa9845b45b1dfd76b4095b0a183",
+    "temp_patch": "temp-build.diff",
+    "build_initial_exit": 101,
+    "build_fix_exit": 0
+  },
+  "config": {
+    "provider": "magpie",
+    "model": "auto/deepseek-v4.1-flash",
+    "thinking_default": "medium",
+    "endpoint": "http://127.0.0.1:3425/v1",
+    "runtime_mode": "native (temp gate-open)",
+    "isolated_data": "ignored .tmp/comprehensive-app-core/run1",
+    "catalog_seed": "provider-qualified custom row + default bare row; product catalog logic unchanged"
+  },
+  "scenarios": {
+    "chat": {
+      "status": "PASS",
+      "reply_code": "CR2A-CHAT-OK",
+      "turn_ms": 6360,
+      "model_switch_menus": true,
+      "thinking_low": true,
+      "restart_transcript_restored": true,
+      "search_filtered": true
+    },
+    "normal_bot_ui": {
+      "status": "PASS",
+      "created": "CR2A synthetic bot (deleted at end)",
+      "edit_saved": true,
+      "bot_chat_reply": "CR2A-BOT-OK",
+      "deleted_cleanup": true,
+      "remaining_agents": [
+        {
+          "id": "default",
+          "name": "Default Agent",
+          "runtime_id": "pi",
+          "model_id": "auto/deepseek-v4.1-flash",
+          "enabled": 1
+        }
+      ]
+    },
+    "superbot_create_bot": {
+      "status": "PASS",
+      "task": "task-3",
+      "approval": "approved",
+      "list_bots_task": "task-7",
+      "list_bots_summary_chars": 12
+    },
+    "delegate_to_bot": {
+      "status": "PASS",
+      "task": "task-10",
+      "approval": "approved",
+      "result_code": "CR2A-DELEGATE-OK",
+      "session_id": "pi-1798309423527-2"
+    },
+    "sessions": {
+      "status": "PASS",
+      "create_session_task": "task-18",
+      "send_existing_task": "task-22",
+      "result_code": "CR2A-EXIST-OK",
+      "search_task": "task-14",
+      "read_task": "task-15",
+      "search_later_task": "task-57",
+      "read_later_task": "task-58",
+      "read_fix_commit": "b54ffc0"
+    },
+    "dispatch_subagent": {
+      "status": "PASS",
+      "task": "task-26",
+      "approval": "approved",
+      "agent": "scout",
+      "mode": "sync",
+      "result_code": "CR2A-SUBAGENT-OK",
+      "dispatch": [
+        {
+          "runId": "6591bcde-5899-4272-9e15-11458d55797b",
+          "agent": "scout",
+          "model": "magpie/auto/deepseek-v4.1-flash:low",
+          "exitCode": 0,
+          "toolCount": 0,
+          "durationMs": 6826,
+          "usage": {
+            "input": 2128,
+            "output": 260,
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "cost": 0,
+            "turns": 1
+          }
+        }
+      ],
+      "bindings": [
+        {
+          "runId": "6591bcde-5899-4272-9e15-11458d55797b",
+          "ownerSession": "superbot:main",
+          "mode": "sync",
+          "agents": [
+            "scout"
+          ],
+          "state": "completed",
+          "requested": {
+            "model": "magpie/auto/deepseek-v4.1-flash",
+            "thinking": "low",
+            "timeoutMs": 120000
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "runId": "6591bcde-5899-4272-9e15-11458d55797b",
+          "mode": "sync",
+          "operation": "single",
+          "status": "reported",
+          "requestedModel": {
+            "value": "magpie/auto/deepseek-v4.1-flash",
+            "source": "explicit_tool_arg",
+            "raw": "magpie/auto/deepseek-v4.1-flash:low"
+          },
+          "requestedThinking": {
+            "value": "low",
+            "source": "explicit_model_suffix",
+            "raw": ":low"
+          },
+          "children": [
+            {
+              "agent": "scout",
+              "effectiveModel": {
+                "provider": "magpie",
+                "model": "auto/deepseek-v4.1-flash",
+                "source": "upstream_result",
+                "observedAtMs": 1798309572535
+              },
+              "effectiveThinking": {
+                "value": "low",
+                "source": "upstream_result",
+                "raw": "low"
+              },
+              "requestedVsReported": "match",
+              "thinkingVsRequested": "match"
+            }
+          ]
+        }
+      ],
+      "subagent_interrupted_by_restart_task": "task-48"
+    },
+    "schedules": {
+      "status": "PASS",
+      "ui_create_edit_toggle_runnow_validate_delete": true,
+      "run_now_session": "pi-1798309727819-4",
+      "run_now_turn_ms": 105943,
+      "superbot_list_task": "task-31",
+      "superbot_create_task": "task-34",
+      "inline_expand": true,
+      "cleanup_deleted": true,
+      "final_schedules": [],
+      "final_occurrences": []
+    },
+    "memory": {
+      "status": "PASS",
+      "added_settings": "CR2A synthetic fact",
+      "search_memory_tasks": [
+        "task-38",
+        "task-59",
+        "task-68",
+        "task-71"
+      ],
+      "inject_off_notice": true,
+      "deleted": true,
+      "final_session_rows": [
+        {
+          "n": 5
+        }
+      ],
+      "final_user_rows": [
+        {
+          "n": 0
+        }
+      ]
+    },
+    "approvals_pending_sidebar": {
+      "status": "PASS",
+      "approvalHistory": [
+        {
+          "id": "ap-4",
+          "taskId": "task-3",
+          "title": "确认动作：create_bot",
+          "decision": "approved",
+          "decidedAt": 1798309257152
+        },
+        {
+          "id": "ap-11",
+          "taskId": "task-10",
+          "title": "确认动作：delegate_to_bot",
+          "decision": "approved",
+          "decidedAt": 1798309423524
+        },
+        {
+          "id": "ap-19",
+          "taskId": "task-18",
+          "title": "确认动作：create_session",
+          "decision": "approved",
+          "decidedAt": 1798309483808
+        },
+        {
+          "id": "ap-23",
+          "taskId": "task-22",
+          "title": "确认动作：send_existing_session",
+          "decision": "approved",
+          "decidedAt": 1798309508187
+        },
+        {
+          "id": "ap-27",
+          "taskId": "task-26",
+          "title": "确认动作：dispatch_subagent",
+          "decision": "approved",
+          "decidedAt": 1798309558529
+        },
+        {
+          "id": "ap-35",
+          "taskId": "task-34",
+          "title": "确认动作：create_schedule",
+          "decision": "approved",
+          "decidedAt": 1798309917237
+        },
+        {
+          "id": "ap-42",
+          "taskId": "task-41",
+          "title": "确认动作：create_session",
+          "decision": "rejected",
+          "decidedAt": 1798310091102
+        }
+      ],
+      "pendingHistory": [
+        {
+          "id": "pending-45",
+          "title": "选择巡检范围",
+          "selectedIndex": 0,
+          "selectedText": "仅核心模块",
+          "at": 1798310137839
+        }
+      ],
+      "rejected_create_session_task": "task-41",
+      "pending_chosen": "pending-45",
+      "sidebar_tabs": [
+        "schedules",
+        "approvals",
+        "persona",
+        "memory"
+      ],
+      "sidebar_collapse_expand": true
+    },
+    "restart": {
+      "status": "PASS",
+      "restored": true,
+      "in_flight_subagent_task": "task-48 interrupted by restart",
+      "chat_transcript_restored": true,
+      "sidebar_tabs_restored": true,
+      "screenshots": [
+        "33-restart-restored.png",
+        "34-restart-chat-restored.png",
+        "35-restart-chat-transcript.png"
+      ]
+    },
+    "settings_models_runtime_persona": {
+      "status": "PASS",
+      "settings_models": [
+        {
+          "runtime_id": "pi",
+          "model_id": "auto/deepseek-v4.1-flash",
+          "origin": "discovered",
+          "is_default": 0,
+          "enabled": 1,
+          "context_window": 1048576,
+          "max_tokens": 384000
+        },
+        {
+          "runtime_id": "pi",
+          "model_id": "magpie/auto/deepseek-v4.1-flash",
+          "origin": "custom",
+          "is_default": 1,
+          "enabled": 1,
+          "context_window": 1048576,
+          "max_tokens": 384000
+        }
+      ],
+      "runtimes": [
+        {
+          "runtime_id": "pi",
+          "display_name": "Pi Agent",
+          "version": "1.11.0",
+          "install_source": "bundled",
+          "status": "available"
+        }
+      ],
+      "persona_tab": true
+    }
+  },
+  "tasks": [
+    {
+      "id": "task-3",
+      "kind": "action",
+      "title": "动作 create_bot",
+      "status": "completed",
+      "detailChars": 3,
+      "attachments": 0
+    },
+    {
+      "id": "task-7",
+      "kind": "action",
+      "title": "动作 list_bots",
+      "status": "completed",
+      "detailChars": 3,
+      "attachments": 0
+    },
+    {
+      "id": "task-10",
+      "kind": "action",
+      "title": "动作 delegate_to_bot",
+      "status": "completed",
+      "detailChars": 16,
+      "attachments": 0
+    },
+    {
+      "id": "task-14",
+      "kind": "action",
+      "title": "动作 search_sessions",
+      "status": "completed",
+      "detailChars": 3,
+      "attachments": 0
+    },
+    {
+      "id": "task-15",
+      "kind": "action",
+      "title": "动作 read_session",
+      "status": "completed",
+      "detailChars": 3,
+      "attachments": 0
+    },
+    {
+      "id": "task-18",
+      "kind": "action",
+      "title": "动作 create_session",
+      "status": "completed",
+      "detailChars": 3,
+      "attachments": 0
+    },
+    {
+      "id": "task-22",
+      "kind": "action",
+      "title": "动作 send_existing_session",
+      "status": "completed",
+      "detailChars": 13,
+      "attachments": 0
+    },
+    {
+      "id": "task-26",
+      "kind": "subagent",
+      "title": "子代理：scout（sync）",
+      "status": "completed",
+      "detailChars": 214,
+      "attachments": 0
+    },
+    {
+      "id": "task-31",
+      "kind": "action",
+      "title": "动作 list_schedules",
+      "status": "completed",
+      "detailChars": 3,
+      "attachments": 0
+    },
+    {
+      "id": "task-34",
+      "kind": "action",
+      "title": "动作 create_schedule",
+      "status": "completed",
+      "detailChars": 3,
+      "attachments": 1
+    },
+    {
+      "id": "task-38",
+      "kind": "action",
+      "title": "动作 search_memory",
+      "status": "completed",
+      "detailChars": 3,
+      "attachments": 0
+    },
+    {
+      "id": "task-41",
+      "kind": "action",
+      "title": "动作 create_session",
+      "status": "stopped",
+      "detailChars": 4,
+      "attachments": 0
+    },
+    {
+      "id": "task-48",
+      "kind": "subagent",
+      "title": "子代理：CR2A 核心模块巡检（scout/sync）",
+      "status": "failed",
+      "detailChars": 22,
+      "attachments": 0
+    },
+    {
+      "id": "task-52",
+      "kind": "action",
+      "title": "动作 list_models",
+      "status": "completed",
+      "detailChars": 85,
+      "attachments": 0
+    },
+    {
+      "id": "task-53",
+      "kind": "action",
+      "title": "动作 list_bots",
+      "status": "completed",
+      "detailChars": 60,
+      "attachments": 0
+    },
+    {
+      "id": "task-54",
+      "kind": "action",
+      "title": "动作 list_schedules",
+      "status": "completed",
+      "detailChars": 78,
+      "attachments": 0
+    },
+    {
+      "id": "task-57",
+      "kind": "action",
+      "title": "动作 search_sessions",
+      "status": "completed",
+      "detailChars": 54,
+      "attachments": 0
+    },
+    {
+      "id": "task-58",
+      "kind": "action",
+      "title": "动作 read_session",
+      "status": "completed",
+      "detailChars": 99,
+      "attachments": 0
+    },
+    {
+      "id": "task-59",
+      "kind": "action",
+      "title": "动作 search_memory",
+      "status": "completed",
+      "detailChars": 51,
+      "attachments": 0
+    },
+    {
+      "id": "task-68",
+      "kind": "action",
+      "title": "动作 search_memory",
+      "status": "completed",
+      "detailChars": 17,
+      "attachments": 0
+    },
+    {
+      "id": "task-71",
+      "kind": "action",
+      "title": "动作 search_memory",
+      "status": "completed",
+      "detailChars": 14,
+      "attachments": 0
+    }
+  ],
+  "approvals": [
+    {
+      "id": "ap-4",
+      "taskId": "task-3",
+      "title": "确认动作：create_bot",
+      "decision": "approved",
+      "decidedAt": 1798309257152
+    },
+    {
+      "id": "ap-11",
+      "taskId": "task-10",
+      "title": "确认动作：delegate_to_bot",
+      "decision": "approved",
+      "decidedAt": 1798309423524
+    },
+    {
+      "id": "ap-19",
+      "taskId": "task-18",
+      "title": "确认动作：create_session",
+      "decision": "approved",
+      "decidedAt": 1798309483808
+    },
+    {
+      "id": "ap-23",
+      "taskId": "task-22",
+      "title": "确认动作：send_existing_session",
+      "decision": "approved",
+      "decidedAt": 1798309508187
+    },
+    {
+      "id": "ap-27",
+      "taskId": "task-26",
+      "title": "确认动作：dispatch_subagent",
+      "decision": "approved",
+      "decidedAt": 1798309558529
+    },
+    {
+      "id": "ap-35",
+      "taskId": "task-34",
+      "title": "确认动作：create_schedule",
+      "decision": "approved",
+      "decidedAt": 1798309917237
+    },
+    {
+      "id": "ap-42",
+      "taskId": "task-41",
+      "title": "确认动作：create_session",
+      "decision": "rejected",
+      "decidedAt": 1798310091102
+    }
+  ],
+  "pending": [
+    {
+      "id": "pending-45",
+      "title": "选择巡检范围",
+      "selectedIndex": 0,
+      "selectedText": "仅核心模块",
+      "at": 1798310137839
+    }
+  ],
+  "sessions": [
+    {
+      "id": "pi-1798308938727-0",
+      "runtime_id": "pi",
+      "model": "magpie/auto/deepseek-v4.1-flash",
+      "agent_id": "",
+      "thinking": "",
+      "status": "idle",
+      "created_at": "2026-12-26T18:15:38Z"
+    },
+    {
+      "id": "pi-1798309170933-1",
+      "runtime_id": "pi",
+      "model": "magpie/auto/deepseek-v4.1-flash",
+      "agent_id": "cr2a-inspect",
+      "thinking": "low",
+      "status": "idle",
+      "created_at": "2026-12-26T18:19:30Z"
+    },
+    {
+      "id": "pi-1798309423527-2",
+      "runtime_id": "pi",
+      "model": "magpie/auto/deepseek-v4.1-flash",
+      "agent_id": "cr2a-inspect",
+      "thinking": "low",
+      "status": "idle",
+      "created_at": "2026-12-26T18:23:43Z"
+    },
+    {
+      "id": "pi-1798309483815-3",
+      "runtime_id": "pi",
+      "model": "magpie/auto/deepseek-v4.1-flash",
+      "agent_id": "cr2a-inspect",
+      "thinking": "low",
+      "status": "idle",
+      "created_at": "2026-12-26T18:24:43Z"
+    },
+    {
+      "id": "pi-1798309727819-4",
+      "runtime_id": "pi",
+      "model": "magpie/auto/deepseek-v4.1-flash",
+      "agent_id": "cr2a-inspect",
+      "thinking": "low",
+      "status": "idle",
+      "created_at": "2026-12-26T18:28:47Z"
+    }
+  ],
+  "runs": [
+    {
+      "id": "pi-1798308938727-0:r1798308938732-0",
+      "session_id": "pi-1798308938727-0",
+      "status": "completed",
+      "error": null
+    },
+    {
+      "id": "pi-1798309170933-1:r1798309170938-1",
+      "session_id": "pi-1798309170933-1",
+      "status": "completed",
+      "error": null
+    },
+    {
+      "id": "pi-1798309423527-2:r1798309423529-2",
+      "session_id": "pi-1798309423527-2",
+      "status": "completed",
+      "error": null
+    },
+    {
+      "id": "pi-1798309483815-3:r1798309508189-3",
+      "session_id": "pi-1798309483815-3",
+      "status": "completed",
+      "error": null
+    },
+    {
+      "id": "pi-1798309727819-4:r1798309727821-4",
+      "session_id": "pi-1798309727819-4",
+      "status": "completed",
+      "error": null
+    }
+  ],
+  "models": [
+    {
+      "runtime_id": "pi",
+      "model_id": "auto/deepseek-v4.1-flash",
+      "origin": "discovered",
+      "is_default": 0,
+      "enabled": 1,
+      "context_window": 1048576,
+      "max_tokens": 384000
+    },
+    {
+      "runtime_id": "pi",
+      "model_id": "magpie/auto/deepseek-v4.1-flash",
+      "origin": "custom",
+      "is_default": 1,
+      "enabled": 1,
+      "context_window": 1048576,
+      "max_tokens": 384000
+    }
+  ],
+  "runtimes": [
+    {
+      "runtime_id": "pi",
+      "display_name": "Pi Agent",
+      "version": "1.11.0",
+      "install_source": "bundled",
+      "status": "available"
+    }
+  ],
+  "superbot_counts": {
+    "messages": 41,
+    "tasks": 21,
+    "approvalHistory": 7,
+    "pending": 0,
+    "pendingHistory": 1
+  },
+  "screenshots": [
+    {
+      "file": "screenshots/01-chat-reply.png",
+      "bytes": 215295,
+      "sha256": "66f944e11cd1362ed8fb412dc7da1a7ac320223d7951b701b6c138c16064a5b1"
+    },
+    {
+      "file": "screenshots/02-agents-bot-created.png",
+      "bytes": 254011,
+      "sha256": "d4a319faebc41f918dcd58671f52c0baa4cb5c7eb278844ed33a08d2c24d395a"
+    },
+    {
+      "file": "screenshots/03-chat-bot-reply.png",
+      "bytes": 201508,
+      "sha256": "459c07dd4b79d4c52fb9347fd4cec9c87ff542b30388bd36cea864c7d70f5734"
+    },
+    {
+      "file": "screenshots/04-superbot-createbot-approval.png",
+      "bytes": 260084,
+      "sha256": "c545c6817d2cebd6de0b88bf6e67f69193ae3067f97afb8568ddf863f398cfca"
+    },
+    {
+      "file": "screenshots/05-superbot-createbot-approved.png",
+      "bytes": 265286,
+      "sha256": "d301bcdbcc16d0d59251d112792f8c749aa1beff0ea302799f27534e0ea06a86"
+    },
+    {
+      "file": "screenshots/06-superbot-listbots.png",
+      "bytes": 276924,
+      "sha256": "a1ca046ed2d54fedf8862cddec3ee853a13affcc39713659250730389e0333f7"
+    },
+    {
+      "file": "screenshots/07-superbot-delegate-approval.png",
+      "bytes": 284898,
+      "sha256": "fea0135c71676cfbefd4384b939b53bee13fb99ad01b9801c1e15ccae29cc335"
+    },
+    {
+      "file": "screenshots/08-superbot-delegate-done.png",
+      "bytes": 291897,
+      "sha256": "ab49583176a56975a5f558fe41333410c8db7a1a232b9571184b8e0baa8e6bb8"
+    },
+    {
+      "file": "screenshots/09-superbot-createsession-approval.png",
+      "bytes": 303038,
+      "sha256": "030fd636e77dcf71e8babf97a06ca4860726a026437363a3830fcfa0d2a475d6"
+    },
+    {
+      "file": "screenshots/10-superbot-createsession-done.png",
+      "bytes": 284774,
+      "sha256": "81fd411baf48298a323f2f6bff300e0021ad4ede5547b3208495eab3e3816afe"
+    },
+    {
+      "file": "screenshots/11-superbot-sendexist-approval.png",
+      "bytes": 296529,
+      "sha256": "972c4ff32f1deec2624a01b97d838a5b02ca644a899657fb1496939a9bf711be"
+    },
+    {
+      "file": "screenshots/12-superbot-sendexist-done.png",
+      "bytes": 297069,
+      "sha256": "29680d86a293c3beb9d12677d1411e3d56caf35fecf368c916053a8f0a52072b"
+    },
+    {
+      "file": "screenshots/13-superbot-dispatch-approval.png",
+      "bytes": 308516,
+      "sha256": "927e582e0f4d4cc8c8dcf7f089b0b2c4bf458c86e627ad91ff2dd54588994372"
+    },
+    {
+      "file": "screenshots/14-superbot-dispatch-done.png",
+      "bytes": 320563,
+      "sha256": "dd6c3621e397eee7ea9d5053c3ead02a8bfb6a86e47b609c239912d52860e7eb"
+    },
+    {
+      "file": "screenshots/15-schedules-created.png",
+      "bytes": 266574,
+      "sha256": "b69af15ba45c54224e06599c3c4aabab25a6a18c5f54563e26fa35e627fa8e67"
+    },
+    {
+      "file": "screenshots/16-schedules-edited.png",
+      "bytes": 268273,
+      "sha256": "cfdcb3e8eea81e947831352ecf9a746e1001e994936705b8c0854d012fef7df9"
+    },
+    {
+      "file": "screenshots/17-schedules-toggled-on.png",
+      "bytes": 267708,
+      "sha256": "63734fdf98136a4232e93fceb1ef93a6f5d036e73ee3727c4cb93a459a014a45"
+    },
+    {
+      "file": "screenshots/18-schedules-runnow-start.png",
+      "bytes": 275195,
+      "sha256": "b914205095a57a0aa61982f3e16df56086cd2dd9d10c8c985ce56b1a98056810"
+    },
+    {
+      "file": "screenshots/19-schedules-runnow-done.png",
+      "bytes": 275293,
+      "sha256": "17e63ce7addbc81d450de93e1b149408edbe5c23f2e5401a5c0e3fa76cc51290"
+    },
+    {
+      "file": "screenshots/20-schedules-runnow-success.png",
+      "bytes": 278890,
+      "sha256": "e236640d2a9d4b62ef59af77ff2cd4928b005cc6813dd69e30d66fb66f03c646"
+    },
+    {
+      "file": "screenshots/22-superbot-createschedule-approval.png",
+      "bytes": 325455,
+      "sha256": "8cfeed4c4248746e446e18950051f8ad34d432d7f6f310ba96febfcf43ec3fc2"
+    },
+    {
+      "file": "screenshots/23-superbot-createschedule-done.png",
+      "bytes": 363036,
+      "sha256": "c9b1463a09a5a29807cb18d2ba2dee000e671964f5873eefea9b8ede440a6070"
+    },
+    {
+      "file": "screenshots/24-superbot-schedule-inline.png",
+      "bytes": 367333,
+      "sha256": "942ee3d05c7c9eb4b4505cde8bdf97f5d462167f9d378ac781f987fd2e0d06e3"
+    },
+    {
+      "file": "screenshots/25-settings-memory-added.png",
+      "bytes": 297059,
+      "sha256": "e413d0fc8e394a454c2aaa970944883cd257bf649505809d75f5e3439ae43de9"
+    },
+    {
+      "file": "screenshots/26-superbot-sidebar-memory.png",
+      "bytes": 390139,
+      "sha256": "f85ac6a1b116ca3e3bac047ab3cafd1f0693ee634b3df502f056ddf5d9275802"
+    },
+    {
+      "file": "screenshots/27-superbot-sidebar-persona.png",
+      "bytes": 371837,
+      "sha256": "932c34c054d49eeaf128c1281032cc1c47a5a6d1f1c03827c4178ad3767310c2"
+    },
+    {
+      "file": "screenshots/28-superbot-reject-approval.png",
+      "bytes": 344718,
+      "sha256": "26b54ee5583232c9d450fbc1fd83339d13549c630aae170e53be50e52c4102a2"
+    },
+    {
+      "file": "screenshots/29-superbot-reject-done.png",
+      "bytes": 337491,
+      "sha256": "2a8fe67c645b01dc995ba106da337bb3cf2202316e6fa3c2fd3b16f364934df7"
+    },
+    {
+      "file": "screenshots/30-superbot-pending.png",
+      "bytes": 340144,
+      "sha256": "a0e39516906a1ca89c157633324d971897010ba919db0c10ddbe4cd2ca08d800"
+    },
+    {
+      "file": "screenshots/31-superbot-pending-chosen.png",
+      "bytes": 331344,
+      "sha256": "a41565eca5296d87533745084c70678bdcd5beaf430783998240c8479eb723f1"
+    },
+    {
+      "file": "screenshots/32-settings-models.png",
+      "bytes": 310992,
+      "sha256": "9caa69c677a3336baf7ac46acb2e4ac28318a8bdef516f51a7a4c36c3f86cb82"
+    },
+    {
+      "file": "screenshots/33-restart-restored.png",
+      "bytes": 310282,
+      "sha256": "3272fbeef60232b44d51d0664d227feec8c2563072a7e9a8984efff074b4326b"
+    },
+    {
+      "file": "screenshots/34-restart-chat-restored.png",
+      "bytes": 199523,
+      "sha256": "d95d90e923c3933e444b9ccc49fb7f0b0d44101e1a437a4f47d8470d38225373"
+    },
+    {
+      "file": "screenshots/35-restart-chat-transcript.png",
+      "bytes": 220478,
+      "sha256": "479ffbcb29395a0efa8cde08570dfb5df56e9591ee35c07324eb9259499d80fa"
+    },
+    {
+      "file": "screenshots/36-fix-read-actions-1.png",
+      "bytes": 334468,
+      "sha256": "35df05fbb2b8c447aed99344c174b97e04aea53f1297e7decf7795a8d2984035"
+    },
+    {
+      "file": "screenshots/37-fix-read-actions-2.png",
+      "bytes": 342301,
+      "sha256": "69e405f93034bc04fda1cae2745ea37f5588adb7175874fd3f3df1c3c4a3f313"
+    },
+    {
+      "file": "screenshots/38-fix-read-actions-verified.png",
+      "bytes": 359656,
+      "sha256": "73e4d26d5ed9d366e9a399d3a47b0208d0b68bdfd228820bb8a60639d199a5f6"
+    },
+    {
+      "file": "screenshots/39-schedules-invalid-cron.png",
+      "bytes": 302104,
+      "sha256": "fb2c93ce769ccd27bbb99f1403f3bf7cde8dff8df3af6e928dabbbd4d3cfbd74"
+    },
+    {
+      "file": "screenshots/40-schedules-delete-confirm.png",
+      "bytes": 284687,
+      "sha256": "e6a02ce1c56a7251839b5d598a138b87e88720f2c6943deadde7ee20871078a8"
+    },
+    {
+      "file": "screenshots/41-superbot-memory-inject-off.png",
+      "bytes": 340062,
+      "sha256": "68b0298c724ebf11482c00305e21ed710622455426a7cbc2589a0fd84c9f76d1"
+    },
+    {
+      "file": "screenshots/42-settings-memory-deleted.png",
+      "bytes": 291369,
+      "sha256": "d14a3b434890d6dd638c4c2f33c1ce7cb1b0b128e6fcae0029acbfea720b0c0c"
+    },
+    {
+      "file": "screenshots/43-superbot-memory-deleted-search.png",
+      "bytes": 359841,
+      "sha256": "3ea9967e9e78c3341a899b050a20cf3bbd7b0b1bc3f21c9350f8b8b88b549eca"
+    },
+    {
+      "file": "screenshots/44-agents-cleaned.png",
+      "bytes": 267481,
+      "sha256": "7f4ff551191cf63caf35df2de6314236f6921c52e3497b1c55e1dacfcdb683be"
+    },
+    {
+      "file": "screenshots/45-superbot-sidebar-approvals.png",
+      "bytes": 463363,
+      "sha256": "a930e0a1d175e2664b7c31d40596db8a390b58b331d32af8fd6337683ac2e995"
+    },
+    {
+      "file": "screenshots/46-superbot-sidebar-persona.png",
+      "bytes": 360989,
+      "sha256": "d0ad034c5d6cb91cdf21fa947bc9c45ed80f47e64eea965d37d73b6d3caca62c"
+    },
+    {
+      "file": "screenshots/47-superbot-sidebar-memory.png",
+      "bytes": 358799,
+      "sha256": "3e399663b7f1e7341014de8197542bbde1857b5516421c0a97582a72ff1e913b"
+    },
+    {
+      "file": "screenshots/48-superbot-sidebar-schedules.png",
+      "bytes": 325198,
+      "sha256": "8caf044239a2ac0ea6f2fd2e49b0da2d8263e95a071487627727bfc6ffdb0c08"
+    }
+  ],
+  "tests": {
+    "build_fix_exit": 0,
+    "fix_service_tests": {
+      "exit": 0,
+      "passed": 11,
+      "failed": 0
+    },
+    "tsc_exit": 0,
+    "vite_exit": 0,
+    "vitest_first": {
+      "exit": 1,
+      "failed": 1,
+      "total": 1315,
+      "cause": "pre-existing paste.test.ts same-millisecond File signature flake (paste focused rerun 4 passed)"
+    },
+    "vitest_rerun": {
+      "exit": 0,
+      "files": 141,
+      "passed": 1315,
+      "failed": 0
+    },
+    "rust_workspace": {
+      "exit": 0,
+      "suites": 28,
+      "passed": 1296,
+      "failed": 0,
+      "ignored": 47
+    },
+    "runtime_check_exit": 0
+  },
+  "limitations": [
+    "macOS arm64 isolated temp gate-open build only; production native_execution_enabled()==false/default legacy unchanged",
+    "real external connectors/channels/meetings/skills/library/MCP/prefs/theme/notifications cross-platform are CR2B scope or BLOCKED without real accounts/hardware",
+    "schedule run-now used real model and local library/no notify channel (no external IM/mail notify); synthetic schedule deleted at cleanup",
+    "superbot response details include synthetic codes/lengths only; raw prompts/completions remain ignored in .tmp",
+    "chat model switch/compaction fix regression covered separately in docs/evidence/superbot-full-flow/chat-regression",
+    "one pre-existing frontend flake paste.test.ts failed only in first full run; focused 4 passed and full rerun 141/1315 passed; no product change",
+    "proactive followup tick and OS Notification Center not exercised in GUI; covered by prior tests/final-e2e evidence",
+    "a second sync dispatch_subagent task-48 was in-flight at app restart and correctly marked interrupted by restart (no replay)"
+  ],
+  "cleanup": {
+    "app_pid_dead": true,
+    "orphan_agent_desktop_terminated": true,
+    "temp_worktree_removed": true,
+    "temp_target_removed": true,
+    "temp_app_removed": true,
+    "process_scan_clear": true,
+    "integration_clean_after_commit": true
+  }
+}
