@@ -29,7 +29,7 @@ This record is cumulative and committed after each scenario; sections are marked
 | C. Schedule card inline expand/edit on real `/superbot` | **PASS** | see §5 |
 | C-fix. Real-desktop bug found (toggle notice duplicated `已`) | **FIXED** | source commit `d4319d6` + tests; re-verified live after dist rebuild/restart (`§5.6`, `§7`) |
 | D. V1 notification focus gate + Super Bot hook (desktop best effort) | **PARTIAL** | see §6: focused suppression PASS; background gate PARTIAL (host log + unfocused state observed; OS Notification Center entry not observable); test button PASS (UI notice + host log)
-| E. Cleanup + final regression | pending | recorded in later commit |
+| E. Cleanup + final regression | **PASS** | full frontend 140 files / 1303 tests, Rust workspace 1293 passed / 0 failed / 47 ignored, runtime check exit 0, tsc/build exit 0; temp worktree/target/.app/processes removed/clean (`§7.1`, `§9`) |
 
 ## 3. Scenario A — U1 busy emoji + dot cycle (real UI)
 
@@ -125,6 +125,19 @@ Read `docs/evidence/system-notify/notification.md` + `src-tauri/src/notification
 | `cd frontend && ./node_modules/.bin/tsc -b` (after fix) | 0 | clean |
 | `cd frontend && ./node_modules/.bin/vite build` (after fix) | 0 | built; dist index SHA `f1c11728…`; copied into temp worktree |
 
+### 7.1 Final regression after fix (timed-out child work completed from artifacts)
+
+| Command | Exit | Result |
+|---|---:|---|
+| `cd frontend && ./node_modules/.bin/tsc -b` | 0 | clean |
+| `cd frontend && ./node_modules/.bin/vite build` | 0 | built |
+| `cd frontend && ./node_modules/.bin/vitest run --maxWorkers=4` | 0 | **140 files / 1303 tests passed**, 0 failed, 121.71s |
+| `CARGO_TARGET_DIR=/Volumes/work/anvil-target-integration RUSTUP_AUTO_INSTALL=0 cargo test --locked --offline --workspace` | 0 | **28 suites: 1293 passed / 0 failed / 47 ignored** |
+| `node scripts/browser-runtime-check.mjs` | 0 | ok |
+| fix focused `vitest run src/pages/superbot/__tests__/scheduleInline.test.tsx src/i18n/__tests__/catalogue.test.ts src/pages/schedules/__tests__ --maxWorkers=2` | 0 | 7 files / 95 tests passed (toggle notice assertions strengthened) |
+
+Logs under ignored `.tmp/final-e2e/logs/{fix,regression}/` (not committed).
+
 ## 8. Limitations
 
 - macOS arm64 isolated temp gate-open build only; production gate remains `false`/default `legacy`; Windows/Linux/macOS x64 not tested in this final run.
@@ -137,3 +150,8 @@ Read `docs/evidence/system-notify/notification.md` + `src-tauri/src/notification
 - D: OS-level notification banner/Notification Center entry could not be captured (`agent-desktop list-notifications --headed` returned count 0 with ok true; Notification Center DB intentionally untouched). Focused suppression and the manual test button are proven by host log + UI; the background gate decision is proven by the absence of the suppression line together with verified unfocused/minimized window state, but OS delivery itself is not claimed as observed.
 - D: preference-off path and proactive-follow-up tick were not exercised in the GUI; both are covered by Rust tests (`notifications::`, `superbot::tests::`).
 - Screenshots are window-only images of the isolated synthetic fixture and local Super Bot UI (synthetic prompts/model replies only). Raw AX snapshots, raw logs, isolated DBs, temp `.app`/worktrees remain ignored locally and are not committed.
+
+## 9. Cleanup confirmation
+
+- Temp gate-open worktree `/Volumes/work/anvil-wt/anvil-final-e2e` removed (not present in `git worktree list`); dedicated target `/Volumes/work/anvil-target-final-e2e` removed; temp app `.tmp/final-e2e/AnvilFinalE2E.app` removed; own App PID `25841` and fixture server PID `20142` are not alive (pid files left only as ignored metadata); `ps` scan shows no `AnvilFinalE2E` / `anvil-final-e2e` / fixture / staged-bundle child runner; no UI windows left.
+- Integration worktree clean at `927976e` plus this evidence completion commit; no push/merge main/tag; real `/Applications/Anvil.app`, `~/.anvil`, `~/.pi`, real accounts/credentials/bridge/connectors/notifications untouched.
