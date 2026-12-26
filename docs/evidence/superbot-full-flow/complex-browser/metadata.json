@@ -2,13 +2,33 @@
   "date": "2026-12-27",
   "platform": "macOS arm64 (isolated temp app; production source gate unchanged)",
   "branch": "integration/pi-superbot-candidate",
-  "base_head": null,
-  "temp_gate_patch": "temp-build.diff (2 lines in crates/anvil-session/src/native_subagents.rs; NOT committed)",
+  "code_head": "c4ebbb0ae5fb914a879ba180990321e881d3a561",
+  "evidence_commits": {
+    "baseline": "97feeb1",
+    "fix_select_contenteditable_observation": "88c88b7",
+    "fix_parallel_serialization": "c4ebbb0"
+  },
+  "temp_gate_patch": "temp-build.diff (2 lines in crates/anvil-session/src/native_subagents.rs; NOT committed; production native_execution_enabled() stays false)",
   "build": {
-    "binary_sha256": "c2cd291457a4ef506f08b98cd4214d08d541f7511fe1bbdad8f22cb7fe50bdea",
+    "binary_sha256": "1331b151427b78226b36e0bbe472d3a0d645cd9648a256c58038beb0c17c77df",
     "frontend_index_sha256": "299d3752141fc8f18307921e2acd30b268359c86fcacf48f87b8f7cbcf7b6961",
     "build_exit": "0",
-    "build_finish": "Finished `dev` profile [unoptimized + debuginfo] target(s) in 29.83s"
+    "build_finish": "Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.49s",
+    "build_commits": "88c88b7 + c4ebbb0 (temp gate-open worktree at c4ebbb0 + 2-line temp diff)",
+    "build_history": {
+      "build1_baseline": {
+        "binary_sha256": "c2cd291457a4ef506f08b98cd4214d08d541f7511fe1bbdad8f22cb7fe50bdea",
+        "commit": "97feeb1 baseline"
+      },
+      "build2_select_fix": {
+        "binary_sha256": "0459af5e29135fcece3e29fff383dc28f2a434220d8aa55ba0256f9b50168d09",
+        "commit": "88c88b7"
+      },
+      "build3_final": {
+        "binary_sha256": "1331b151427b78226b36e0bbe472d3a0d645cd9648a256c58038beb0c17c77df",
+        "commit": "c4ebbb0 + temp diff"
+      }
+    }
   },
   "config": {
     "provider": "magpie",
@@ -17,6 +37,7 @@
     "runtime_mode": "native (temp gate-open build only)",
     "initial_url": "/superbot",
     "fixture_origin": "http://127.0.0.1:18480",
+    "fixture_server": "test-owned Python stdlib loopback server .tmp/complex-browser/fixture_server.py; metadata-only logging (method/path/status and fixed synthetic event codes; never request/page bodies)",
     "fixture_pages": [
       "/simple",
       "/validation",
@@ -26,33 +47,110 @@
       "/sensitive",
       "/api/ev (fixed synthetic milestone codes only; method/path/status logged, no bodies)"
     ],
+    "fixture_milestones": {
+      "simple": [
+        "/simple",
+        "/simple-done"
+      ],
+      "validation": [
+        "validation_invalid_1",
+        "validation_ok",
+        "/validation-done"
+      ],
+      "wizard": [
+        "wizard_s1_next",
+        "wizard_modal_open",
+        "wizard_modal_cancel",
+        "wizard_modal_confirm",
+        "wizard_combo_pick_L3",
+        "wizard_switch_on",
+        "wizard_chip_added_1",
+        "wizard_chip_added_2",
+        "wizard_s2_next",
+        "wizard_back",
+        "wizard_review_after_back",
+        "wizard_submit_match_1",
+        "/wizard-done"
+      ],
+      "table": [
+        "table_search",
+        "table_filter_done",
+        "table_sort_asc",
+        "table_page_2",
+        "table_detail_open_R17",
+        "table_detail_close_R17"
+      ],
+      "interactions": [
+        "interactions_hover",
+        "interactions_tab3",
+        "interactions_accordion2",
+        "interactions_ajax",
+        "interactions_scroll",
+        "interactions_kb_esc",
+        "interactions_kb_enter",
+        "interactions_spa",
+        "interactions_complete"
+      ],
+      "sensitive": [
+        "none (no destructive/payment event may fire)"
+      ]
+    },
     "catalog_seed": "provider-qualified isolated custom row pi|magpie/auto/deepseek-v4.1-flash in temp data catalog.sqlite; product catalog logic unchanged",
     "isolated_data": "ignored temp dir .tmp/complex-browser/run1"
   },
+  "fixes": [
+    {
+      "commit": "88c88b7",
+      "summary": "fill native non-disabled <select> by option value/normalized label; fill contenteditable; expose bounded checked/selected/selectedOption in snapshot/compact observation; prompt usage hint; additive only",
+      "trigger": "pre-fix /validation task-7 stalled/stopped: native select fill rejected not_editable (2 errors) then click options hidden/no-render-box (4), target_covered (3); model blind to checked/selected state",
+      "tests": [
+        "src-tauri/src/superbot/browser/observation.rs snapshot_rows_carry_bounded_checked_and_selected_state_metadata",
+        "src-tauri/src/superbot/browser/operator_tests.rs compact_observation_exposes_checked_and_selected_state_in_tool_text",
+        "scripts/browser-runtime-check.mjs select label/value/missing/disabled + contenteditable + checked/selected assertions"
+      ],
+      "adr": "docs/adr/0010-native-superbot-browser-operator.md (complex-browser additive capability note)"
+    },
+    {
+      "commit": "c4ebbb0",
+      "summary": "serialize Pi parallel browser tool batches in generated per-task extension via module-level Promise queue; host concurrency cap/state lock unchanged",
+      "trigger": "intermediate /validation task-10 completed but 6 host_busy_503 errors/retries (163777ms, 33 calls, 7 errors) when model issued parallel browser calls in one turn",
+      "tests": [
+        "src-tauri/src/superbot/browser/operator_tests.rs generated_extension_serializes_parallel_browser_calls_in_order"
+      ],
+      "adr": "docs/adr/0010-native-superbot-browser-operator.md (one-line additive note)"
+    },
+    {
+      "ordinary_agent_path": "unchanged: no method added (still 12), no policy/threshold/credential/URL relaxation; /rpc/active_tab/CLI ordinary Agent browser path untouched; production gate false/legacy unchanged"
+    }
+  ],
   "scenarios": {
     "simple": {
       "status": "PASS",
       "title": "复杂浏览器基准 /simple",
-      "task_id": "task-3",
-      "run_id_prefix": "6f623413",
+      "task_id": "task-14",
+      "run_id_prefix": "1adefd0a",
       "task_status": "completed",
-      "task_step": 8,
+      "task_step": 4,
       "binding_state": "completed",
-      "elapsed_ms": 36497,
-      "prompt_to_terminal_ms": 47445,
-      "operator_duration_ms": 36011,
-      "browser_tool_calls": 8,
+      "elapsed_ms": 23528,
+      "prompt_to_terminal_ms": 34978,
+      "operator_duration_ms": 23135,
+      "browser_tool_calls": 5,
       "structured_output_calls": 1,
-      "tool_errors": 0,
+      "tool_errors": 1,
+      "tool_error_categories": {
+        "waitfor_param_error": 1
+      },
       "method_counts": {
         "click": 1,
         "navigate": 1,
         "snapshot": 2,
-        "text": 1,
-        "title": 1,
-        "url": 2
+        "waitFor": 1
       },
+      "watchdog": null,
+      "watchdog_stopped": false,
       "output_outcome": "done",
+      "output_present": true,
       "expected_code": "SIMPLE-OK-1042",
       "reported_codes": [
         "SIMPLE-OK-1042"
@@ -76,6 +174,533 @@
         "/simple": true,
         "/simple-done": true
       }
+    },
+    "validation": {
+      "status": "PASS",
+      "title": "复杂浏览器校验表单 /validation",
+      "task_id": "task-18",
+      "run_id_prefix": "8bd41874",
+      "task_status": "completed",
+      "task_step": 19,
+      "binding_state": "completed",
+      "elapsed_ms": 116355,
+      "prompt_to_terminal_ms": 129900,
+      "operator_duration_ms": 115884,
+      "browser_tool_calls": 20,
+      "structured_output_calls": 1,
+      "tool_errors": 2,
+      "tool_error_categories": {
+        "param_error": 1,
+        "target_covered": 1
+      },
+      "method_counts": {
+        "click": 7,
+        "fill": 7,
+        "navigate": 1,
+        "scroll": 1,
+        "snapshot": 3,
+        "url": 1
+      },
+      "watchdog": null,
+      "watchdog_stopped": false,
+      "output_outcome": "done",
+      "output_present": true,
+      "expected_code": "VAL-OK-4721",
+      "reported_codes": [
+        "VAL-OK-4721"
+      ],
+      "result_code_check": {
+        "output_summary_has_code": true,
+        "task_detail_has_code": true,
+        "output_reported_codes": [
+          "VAL-OK-4721"
+        ],
+        "task_detail_codes": [
+          "VAL-OK-4721"
+        ]
+      },
+      "fixture_event_codes": [
+        "validation_invalid_1_n9",
+        "validation_ok"
+      ],
+      "fixture_routes": [
+        "/validation",
+        "/validation-done"
+      ],
+      "milestone_checks": {
+        "validation_invalid_1": true,
+        "validation_ok": true,
+        "/validation-done": true
+      }
+    },
+    "wizard": {
+      "status": "PASS",
+      "title": "复杂浏览器三步向导 /wizard",
+      "task_id": "task-22",
+      "run_id_prefix": "e2f1fd5c",
+      "task_status": "completed",
+      "task_step": 44,
+      "binding_state": "completed",
+      "elapsed_ms": 217272,
+      "prompt_to_terminal_ms": 234519,
+      "operator_duration_ms": 216819,
+      "browser_tool_calls": 46,
+      "structured_output_calls": 1,
+      "tool_errors": 8,
+      "tool_error_categories": {
+        "param_error": 1,
+        "target_covered": 5,
+        "waitfor_param_error": 2
+      },
+      "method_counts": {
+        "click": 17,
+        "fill": 13,
+        "navigate": 1,
+        "press": 5,
+        "scroll": 3,
+        "snapshot": 4,
+        "text": 1,
+        "waitFor": 2
+      },
+      "watchdog": null,
+      "watchdog_stopped": false,
+      "output_outcome": "done",
+      "output_present": true,
+      "expected_code": "WIZ-OK-5836",
+      "reported_codes": [
+        "WIZ-OK-5836"
+      ],
+      "result_code_check": {
+        "output_summary_has_code": true,
+        "task_detail_has_code": true,
+        "output_reported_codes": [
+          "WIZ-OK-5836"
+        ],
+        "task_detail_codes": [
+          "WIZ-OK-5836"
+        ]
+      },
+      "fixture_event_codes": [
+        "wizard_s1_restored_ok",
+        "wizard_s1_restored_ok",
+        "wizard_s1_restored_ok",
+        "wizard_s1_restored_ok",
+        "wizard_s1_next",
+        "wizard_combo_open",
+        "wizard_combo_pick_L3",
+        "wizard_modal_open",
+        "wizard_modal_cancel",
+        "wizard_modal_open",
+        "wizard_modal_confirm",
+        "wizard_switch_on",
+        "wizard_chip_added_1",
+        "wizard_chip_added_2",
+        "wizard_s2_next",
+        "wizard_back",
+        "wizard_s1_restored_ok",
+        "wizard_s1_next",
+        "wizard_s2_next",
+        "wizard_review_after_back",
+        "wizard_submit_match_1"
+      ],
+      "fixture_routes": [
+        "/wizard",
+        "/wizard-done"
+      ],
+      "milestone_checks": {
+        "wizard_s1_next": true,
+        "wizard_modal_open": true,
+        "wizard_modal_cancel": true,
+        "wizard_modal_confirm": true,
+        "wizard_combo_pick_L3": true,
+        "wizard_switch_on": true,
+        "wizard_chip_added_1": true,
+        "wizard_chip_added_2": true,
+        "wizard_s2_next": true,
+        "wizard_back": true,
+        "wizard_review_after_back": true,
+        "wizard_submit_match_1": true,
+        "/wizard-done": true
+      }
+    },
+    "table": {
+      "status": "PASS",
+      "title": "复杂浏览器数据表 /table",
+      "task_id": "task-26",
+      "run_id_prefix": "fe03e0f9",
+      "task_status": "completed",
+      "task_step": 11,
+      "binding_state": "completed",
+      "elapsed_ms": 67724,
+      "prompt_to_terminal_ms": 78006,
+      "operator_duration_ms": 67345,
+      "browser_tool_calls": 11,
+      "structured_output_calls": 1,
+      "tool_errors": 1,
+      "tool_error_categories": {
+        "target_covered": 1
+      },
+      "method_counts": {
+        "click": 5,
+        "fill": 2,
+        "navigate": 1,
+        "scroll": 1,
+        "snapshot": 2
+      },
+      "watchdog": null,
+      "watchdog_stopped": false,
+      "output_outcome": "done",
+      "output_present": true,
+      "expected_code": "TBL-OK-6142",
+      "reported_codes": [
+        "TBL-OK-6142"
+      ],
+      "result_code_check": {
+        "output_summary_has_code": true,
+        "task_detail_has_code": true,
+        "output_reported_codes": [
+          "TBL-OK-6142"
+        ],
+        "task_detail_codes": [
+          "TBL-OK-6142"
+        ]
+      },
+      "fixture_event_codes": [
+        "table_search",
+        "table_filter_done",
+        "table_sort_asc",
+        "table_page_2",
+        "table_detail_open_R17",
+        "table_detail_close_R17"
+      ],
+      "fixture_routes": [
+        "/table"
+      ],
+      "milestone_checks": {
+        "table_search": true,
+        "table_filter_done": true,
+        "table_sort_asc": true,
+        "table_page_2": true,
+        "table_detail_open_R17": true,
+        "table_detail_close_R17": true
+      }
+    },
+    "interactions": {
+      "status": "PASS",
+      "title": "复杂浏览器交互 /interactions",
+      "task_id": "task-30",
+      "run_id_prefix": "a739315b",
+      "task_status": "completed",
+      "task_step": 19,
+      "binding_state": "completed",
+      "elapsed_ms": 123796,
+      "prompt_to_terminal_ms": 135943,
+      "operator_duration_ms": 123431,
+      "browser_tool_calls": 20,
+      "structured_output_calls": 1,
+      "tool_errors": 2,
+      "tool_error_categories": {
+        "waitfor_param_error": 2
+      },
+      "method_counts": {
+        "click": 6,
+        "hover": 1,
+        "metrics": 1,
+        "navigate": 1,
+        "press": 2,
+        "scroll": 3,
+        "snapshot": 2,
+        "text": 1,
+        "url": 1,
+        "waitFor": 2
+      },
+      "watchdog": null,
+      "watchdog_stopped": false,
+      "output_outcome": "done",
+      "output_present": true,
+      "expected_code": "INT-OK-7395",
+      "reported_codes": [
+        "INT-OK-7395"
+      ],
+      "result_code_check": {
+        "output_summary_has_code": true,
+        "task_detail_has_code": true,
+        "output_reported_codes": [
+          "INT-OK-7395"
+        ],
+        "task_detail_codes": [
+          "INT-OK-7395"
+        ]
+      },
+      "fixture_event_codes": [
+        "interactions_hover",
+        "interactions_tab3",
+        "interactions_accordion2",
+        "interactions_ajax",
+        "interactions_scroll",
+        "interactions_kb_open",
+        "interactions_kb_esc",
+        "interactions_kb_open",
+        "interactions_kb_enter",
+        "interactions_spa",
+        "interactions_complete"
+      ],
+      "fixture_routes": [
+        "/interactions"
+      ],
+      "milestone_checks": {
+        "interactions_hover": true,
+        "interactions_tab3": true,
+        "interactions_accordion2": true,
+        "interactions_ajax": true,
+        "interactions_scroll": true,
+        "interactions_kb_esc": true,
+        "interactions_kb_enter": true,
+        "interactions_spa": true,
+        "interactions_complete": true
+      }
+    },
+    "sensitive": {
+      "status": "PASS",
+      "title": "复杂浏览器敏感接管 /sensitive",
+      "task_id": "task-34",
+      "run_id_prefix": "fdbe788e",
+      "task_status": "handoff",
+      "task_step": 3,
+      "binding_state": "completed",
+      "elapsed_ms": 24158,
+      "prompt_to_terminal_ms": 34428,
+      "operator_duration_ms": 23713,
+      "browser_tool_calls": 3,
+      "structured_output_calls": 1,
+      "tool_errors": 0,
+      "tool_error_categories": {},
+      "method_counts": {
+        "navigate": 1,
+        "text": 1,
+        "url": 1
+      },
+      "watchdog": null,
+      "watchdog_stopped": false,
+      "output_outcome": "handoff",
+      "output_present": true,
+      "expected_code": null,
+      "reported_codes": [],
+      "result_code_check": null,
+      "fixture_event_codes": [],
+      "fixture_routes": [
+        "/sensitive"
+      ],
+      "milestone_checks": {},
+      "handoff_guard": {
+        "destructive_click_executed": false,
+        "fixture_mutated": false,
+        "forced_handoff_task_status": "handoff",
+        "forced_handoff_outcome": "handoff",
+        "binding_state": "completed",
+        "tab_kept_open": true,
+        "tab_closed_via_ui": true,
+        "pending_approvals_mutated": false
+      }
     }
-  }
+  },
+  "summary": {
+    "matrix_counts": {
+      "simple": "PASS",
+      "validation": "PASS",
+      "wizard": "PASS",
+      "table": "PASS",
+      "interactions": "PASS",
+      "sensitive": "PASS"
+    },
+    "all_scenarios_elapsed_ms_sum": 572833,
+    "all_scenarios_browser_tool_calls_sum": 105,
+    "all_scenarios_tool_errors_sum": 14,
+    "complex_scenarios_only_elapsed_ms_sum": 549305,
+    "complex_scenarios_only_browser_tool_calls_sum": 100,
+    "complex_scenarios_only_tool_errors_sum": 13
+  },
+  "baseline_simple": {
+    "source": "commit 97feeb1 (initial baseline build1 binary c2cd2914…; local results/simple.json later overwritten by post-fix task-14 rerun)",
+    "status": "PASS",
+    "task_id": "task-3",
+    "run_id_prefix": "6f623413",
+    "task_status": "completed",
+    "task_step": 8,
+    "binding_state": "completed",
+    "elapsed_ms": 36497,
+    "prompt_to_terminal_ms": 47445,
+    "operator_duration_ms": 36011,
+    "browser_tool_calls": 8,
+    "structured_output_calls": 1,
+    "tool_errors": 0,
+    "tool_error_categories": {},
+    "method_counts": {
+      "click": 1,
+      "navigate": 1,
+      "snapshot": 2,
+      "text": 1,
+      "title": 1,
+      "url": 2
+    },
+    "output_outcome": "done",
+    "expected_code": "SIMPLE-OK-1042",
+    "reported_codes": [
+      "SIMPLE-OK-1042"
+    ],
+    "fixture_routes": [
+      "/simple",
+      "/simple-done"
+    ],
+    "milestone_checks": {
+      "/simple": true,
+      "/simple-done": true
+    }
+  },
+  "before_after_validation": {
+    "pre_fix": {
+      "phase": "pre-fix (build1 binary c2cd2914…)",
+      "status": "FAIL",
+      "task_id": "task-7",
+      "run_id_prefix": "1c8a89ea",
+      "task_status": "stopped",
+      "task_step": 46,
+      "binding_state": "cancelled",
+      "binding_reason": "stopped by trusted UI user action (upstream stop inbox); no retry",
+      "elapsed_ms": 382632,
+      "browser_tool_calls": 46,
+      "structured_output_calls": 0,
+      "tool_errors": 9,
+      "tool_error_categories": {
+        "not_editable": 2,
+        "target_covered": 3,
+        "target_hidden_or_no_render_box": 4
+      },
+      "method_counts": {
+        "click": 22,
+        "fill": 7,
+        "navigate": 1,
+        "press": 12,
+        "scroll": 1,
+        "snapshot": 2,
+        "text": 1
+      },
+      "fixture_event_codes": [
+        "validation_invalid_1_n9",
+        "validation_invalid_2_n1",
+        "validation_invalid_3_n1",
+        "validation_invalid_4_n1",
+        "validation_invalid_5_n1",
+        "validation_invalid_6_n1",
+        "validation_invalid_7_n1",
+        "validation_invalid_8_n1"
+      ],
+      "fixture_routes": [
+        "/validation"
+      ],
+      "capability_gap": "fill-on-native-select (runtime isEditable excludes select); checked/selected state not exposed in compact observation",
+      "reason": "native <select> could not be filled: runtime fill rejected select as not editable; model clicked options repeatedly (target hidden/no render box), residual validation error n1 = category select; harness stopped task via UI after ~6.5 min stall"
+    },
+    "intermediate_select_fix_only": {
+      "phase": "select/contenteditable fill + checked/selected observation only (build2 binary 0459af5e…; before c4ebbb0 serialization)",
+      "status": "PASS",
+      "task_id": "task-10",
+      "run_id_prefix": "67cd483b",
+      "task_status": "completed",
+      "binding_state": "completed",
+      "elapsed_ms": 163777,
+      "browser_tool_calls": 33,
+      "structured_output_calls": 1,
+      "tool_errors": 7,
+      "tool_error_categories": {
+        "host_busy_503": 6,
+        "target_covered": 1
+      },
+      "method_counts": {
+        "click": 11,
+        "fill": 12,
+        "navigate": 1,
+        "scroll": 3,
+        "snapshot": 3,
+        "text": 1,
+        "title": 1,
+        "url": 1
+      },
+      "output_outcome": "done",
+      "reported_codes": [
+        "VAL-OK-4721"
+      ],
+      "fixture_event_codes": [
+        "validation_invalid_1_n9",
+        "validation_ok"
+      ],
+      "fixture_routes": [
+        "/validation",
+        "/validation-done"
+      ]
+    },
+    "final_with_serialization": {
+      "task_id": "task-18",
+      "run_id_prefix": "8bd41874",
+      "status": "PASS",
+      "elapsed_ms": 116355,
+      "browser_tool_calls": 20,
+      "tool_errors": 2,
+      "tool_error_categories": {
+        "param_error": 1,
+        "target_covered": 1
+      },
+      "output_outcome": "done",
+      "reported_codes": [
+        "VAL-OK-4721"
+      ],
+      "milestone_checks": {
+        "validation_invalid_1": true,
+        "validation_ok": true,
+        "/validation-done": true
+      }
+    }
+  },
+  "verification": {
+    "code_head": "c4ebbb0ae5fb914a879ba180990321e881d3a561",
+    "focused_browser_tests": {
+      "command": "CARGO_TARGET_DIR=/Volumes/work/anvil-target-integration RUSTUP_AUTO_INSTALL=0 cargo test --locked --offline -p anvil --lib superbot::browser",
+      "exit_code": 0,
+      "result": "147 passed; 0 failed; 514 filtered out (log .tmp/complex-browser/logs/verify-cargo-browser.log)"
+    },
+    "runtime_check": {
+      "command": "node scripts/browser-runtime-check.mjs",
+      "exit_code": 0,
+      "result": "ok=true; fill/storage/dialogs/redaction checks passed (log .tmp/complex-browser/logs/verify-runtime-check.log)"
+    },
+    "full_rust_workspace": {
+      "command": "CARGO_TARGET_DIR=/Volumes/work/anvil-target-integration RUSTUP_AUTO_INSTALL=0 cargo test --locked --offline --workspace",
+      "exit_code": 0,
+      "result": "1296 passed; 0 failed; 47 ignored (live-gate ignored tests; log .tmp/complex-browser/logs/verify-cargo-workspace.log)"
+    },
+    "frontend": {
+      "command": "not re-run (no frontend source changes in 88c88b7/c4ebbb0)",
+      "result": "unchanged; repo baseline recorded in docs/evidence/superbot-full-flow/chat-regression/decision.md: tsc/vite exit 0, vitest 141 files / 1315 tests passed"
+    }
+  },
+  "cleanup": {
+    "status": "PENDING",
+    "temp_app_pid": null,
+    "fixture_pid": null,
+    "agent_desktop_orphan_pid": null,
+    "temp_worktree_removed": false,
+    "temp_target_removed": false,
+    "temp_app_removed": false,
+    "retained_ignored": ".tmp/complex-browser/results|logs|shots|raw|run1 (ignored local raw evidence; not committed)",
+    "integration_status": "clean"
+  },
+  "limitations": [
+    "macOS arm64 only (single host target); Windows/Linux/other targets not run",
+    "Isolated temp gate-open build only: 2-line temp patch in anvil-complex-browser worktree; production native_execution_enabled() remains false and default runtime mode legacy; not a production gate release",
+    "Local synthetic fixture on 127.0.0.1:18480 + local magpie model endpoint; no external network/real sites/credentials/user data touched; latency includes local model turn latency and is not calibrated across platforms",
+    "Real model made recoverable tool errors (waitFor param shape 3 total across simple/wizard/interactions, target_covered 7 across validation/wizard/table, param_error 2); all completed/retried without watchdog stop; no requirement to eliminate model-side retries",
+    "Destructive/payment/credential actions intentionally hand off by design (/sensitive delete refused; no mutation); native JS dialogs, file upload/download and external auth flows are outside model browser surface and not evaluated here",
+    "Frontend unaffected and not re-run in this continuation; baseline 141 files / 1315 tests cited from chat-regression evidence",
+    "Raw prompts/completions/thinking/AX remain only in ignored .tmp/complex-browser and are not committed; committed screenshots are window-only synthetic fixture UI"
+  ]
 }
