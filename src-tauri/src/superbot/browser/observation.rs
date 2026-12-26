@@ -4,13 +4,22 @@
 //! 页面伪造 `</untrusted_page_data>` 之类的围栏逃逸；同时检测密码输入框和
 //! 验证码/人机验证元素，交由宿主立即移交用户。
 
+use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use serde_json::{Value, json};
+use url::Url;
 
 use super::Limits;
 use super::plan::contains_captcha_keyword;
+
+/// 登录凭证请求最多携带的字段数。
+pub(super) const MAX_CREDENTIAL_FIELDS: usize = 6;
+const MAX_CREDENTIAL_FIELD_KEY_CHARS: usize = 32;
+const MAX_CREDENTIAL_FIELD_LABEL_CHARS: usize = 80;
+const MAX_CREDENTIAL_FIELD_PLACEHOLDER_CHARS: usize = 80;
+const MAX_CREDENTIAL_SITE_CHARS: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RefEntry {
@@ -82,6 +91,179 @@ fn string_at(value: &Value, key: &str, max_chars: usize) -> String {
         .and_then(Value::as_str)
         .map(|text| sanitize_page_text(text, max_chars))
         .unwrap_or_default()
+}
+
+struct CredentialFieldDraft {
+    key: String,
+    kind: &'static str,
+    label: String,
+    placeholder: String,
+    required: bool,
+    secret: bool,
+}
+
+/// 从观察 URL 解析登录站点：只接受 http/https，拒绝 userinfo、空主机和
+/// 无法解析的地址；`site` 是用于提交校验的来源，`displaySite` 面向界面显示。
+fn credential_site(raw_url: &str) -> Option<(String, String)> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let site = parsed.origin().ascii_serialization();
+    if site.is_empty() || site.chars().count() > MAX_CREDENTIAL_SITE_CHARS {
+        return None;
+    }
+    let display_site = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    };
+    Some((site, display_site))
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
+fn unique_credential_key(base: &str, used: &mut HashSet<String>) -> String {
+    let cleaned = sanitize_page_text(base.trim(), MAX_CREDENTIAL_FIELD_KEY_CHARS);
+    let base = if cleaned.is_empty() {
+        "field".to_string()
+    } else {
+        cleaned
+    };
+    if used.insert(base.clone()) {
+        return base;
+    }
+    for suffix in 2..=99u32 {
+        let suffix_text = format!("-{suffix}");
+        let keep = MAX_CREDENTIAL_FIELD_KEY_CHARS.saturating_sub(suffix_text.chars().count());
+        let prefix: String = base.chars().take(keep).collect();
+        let candidate = format!("{prefix}{suffix_text}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    let fallback = format!("field-{}", used.len().saturating_add(1));
+    used.insert(fallback.clone());
+    fallback
+}
+
+fn credential_field_from_ref(entry: &RefEntry) -> Option<CredentialFieldDraft> {
+    let kind = entry.kind.to_ascii_lowercase();
+    let tag = entry.tag.to_ascii_lowercase();
+    let role = entry.role.to_ascii_lowercase();
+    let password_kind = kind == "password";
+    let input_like = password_kind
+        || tag == "input"
+        || tag == "textarea"
+        || matches!(role.as_str(), "textbox" | "combobox" | "spinbutton");
+    if !input_like {
+        return None;
+    }
+    if !password_kind {
+        if matches!(
+            kind.as_str(),
+            "hidden"
+                | "submit"
+                | "button"
+                | "reset"
+                | "image"
+                | "checkbox"
+                | "radio"
+                | "file"
+                | "range"
+                | "color"
+                | "search"
+                | "date"
+                | "datetime-local"
+                | "month"
+                | "week"
+                | "time"
+        ) {
+            return None;
+        }
+        if matches!(role.as_str(), "searchbox" | "button" | "checkbox" | "radio") {
+            return None;
+        }
+    }
+    let label_source = sanitize_page_text(entry.name.trim(), MAX_CREDENTIAL_FIELD_LABEL_CHARS)
+        .trim()
+        .to_string();
+    let placeholder_source = sanitize_page_text(entry.text.trim(), MAX_CREDENTIAL_FIELD_PLACEHOLDER_CHARS)
+        .trim()
+        .to_string();
+    let haystack = format!("{} {} {}", entry.name, entry.text, kind).to_lowercase();
+    let optional = contains_any(&haystack, &["optional", "可选", "选填"]);
+    let (base_key, field_kind, default_label, secret) = if password_kind
+        || contains_any(&haystack, &["password", "passwd", "密码"])
+    {
+        ("password", "password", "密码", true)
+    } else if kind == "email" || contains_any(&haystack, &["email", "e-mail", "邮箱", "邮件"]) {
+        ("email", "email", "邮箱", false)
+    } else if kind == "tel"
+        || contains_any(&haystack, &["phone", "mobile", "手机", "电话", "telephone", "tel:"])
+    {
+        ("phone", "tel", "手机号", false)
+    } else if contains_any(
+        &haystack,
+        &[
+            "otp",
+            "one-time",
+            "one time",
+            "2fa",
+            "two-factor",
+            "two factor",
+            "verification",
+            "验证码",
+            "动态码",
+            "校验码",
+        ],
+    ) {
+        ("otp", "otp", "验证码", false)
+    } else if contains_any(&haystack, &["code", "pin"]) {
+        ("code", "code", "验证码", false)
+    } else if contains_any(&haystack, &["username", "user name", "用户名"]) {
+        ("username", "username", "用户名", false)
+    } else if contains_any(&haystack, &["account", "账号", "帐号", "账户"]) {
+        ("account", "account", "账号", false)
+    } else {
+        ("field", "text", "输入内容", false)
+    };
+    if field_kind == "text" && label_source.is_empty() && placeholder_source.is_empty() {
+        // 没有标签的普通文本框不猜测含义；密码框始终保留，最终至少回退密码栏。
+        return None;
+    }
+    let label = if !label_source.is_empty() {
+        label_source
+    } else if !placeholder_source.is_empty() {
+        placeholder_source.clone()
+    } else {
+        default_label.to_string()
+    };
+    let placeholder = if placeholder_source == label {
+        String::new()
+    } else {
+        placeholder_source
+    };
+    Some(CredentialFieldDraft {
+        key: base_key.to_string(),
+        kind: field_kind,
+        label,
+        placeholder,
+        required: secret || !optional,
+        secret,
+    })
 }
 
 impl Observation {
@@ -227,6 +409,84 @@ impl Observation {
         })
     }
 
+    /// 确定性的登录凭证请求构造器：只在观察同时带密码输入框且页面地址是
+    /// 合法 http/https 来源时生成；字段只来自观察到的输入框元数据（标签、
+    /// 占位提示），绝不读取或携带输入框的当前值。
+    pub(super) fn credential_request(
+        &self,
+        request_id: &str,
+        created_at: i64,
+    ) -> Option<Value> {
+        if !self.has_password {
+            return None;
+        }
+        let (site, display_site) = credential_site(&self.url)?;
+        let mut fields: Vec<Value> = Vec::new();
+        let mut used_keys: HashSet<String> = HashSet::new();
+        for entry in &self.refs {
+            if fields.len() >= MAX_CREDENTIAL_FIELDS {
+                break;
+            }
+            let Some(draft) = credential_field_from_ref(entry) else {
+                continue;
+            };
+            let key = unique_credential_key(&draft.key, &mut used_keys);
+            fields.push(json!({
+                "key": key,
+                "type": draft.kind,
+                "label": draft.label,
+                "placeholder": draft.placeholder,
+                "required": draft.required,
+                "secret": draft.secret,
+            }));
+        }
+        if fields.is_empty() {
+            // 页面没有可用的输入框标签：退回最常见的账号/邮箱 + 密码两栏。
+            fields.push(json!({
+                "key": "account",
+                "type": "account",
+                "label": "邮箱或账号",
+                "placeholder": "",
+                "required": true,
+                "secret": false,
+            }));
+            fields.push(json!({
+                "key": "password",
+                "type": "password",
+                "label": "密码",
+                "placeholder": "",
+                "required": true,
+                "secret": true,
+            }));
+        } else if !fields
+            .iter()
+            .any(|field| field.get("secret").and_then(Value::as_bool) == Some(true))
+        {
+            if fields.len() >= MAX_CREDENTIAL_FIELDS {
+                fields.truncate(MAX_CREDENTIAL_FIELDS - 1);
+            }
+            let key = unique_credential_key("password", &mut used_keys);
+            fields.push(json!({
+                "key": key,
+                "type": "password",
+                "label": "密码",
+                "placeholder": "",
+                "required": true,
+                "secret": true,
+            }));
+        }
+        fields.truncate(MAX_CREDENTIAL_FIELDS);
+        Some(json!({
+            "kind": "credential_request",
+            "requestId": sanitize_page_text(request_id.trim(), 120),
+            "site": site,
+            "displaySite": display_site,
+            "fields": fields,
+            "createdAt": created_at,
+            "resolvedAt": null,
+        }))
+    }
+
     /// 供模型提示使用的紧凑 JSON，带长度上限且字段均已净化。
     pub(super) fn compact_json(&self, max_chars: usize) -> String {
         let max_chars = max_chars.max(160);
@@ -278,5 +538,184 @@ impl Observation {
             }
             return text;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, tag: &str, role: &str, name: &str, text: &str, kind: &str) -> RefEntry {
+        RefEntry {
+            id: id.to_string(),
+            tag: tag.to_string(),
+            role: role.to_string(),
+            name: name.to_string(),
+            text: text.to_string(),
+            kind: kind.to_string(),
+        }
+    }
+
+    fn login_observation(url: &str, refs: Vec<RefEntry>) -> Observation {
+        let mut observation = Observation {
+            url: url.to_string(),
+            title: "登录".to_string(),
+            text_summary: "页面正文".to_string(),
+            refs,
+            ..Default::default()
+        };
+        observation.set_flags();
+        observation
+    }
+
+    fn keys(request: &Value) -> Vec<String> {
+        request["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|field| field["key"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn email_and_password_login_builds_a_bounded_site_bound_request() {
+        let observation = login_observation(
+            "https://Accounts.Example.test:443/signin?next=%2Fhome",
+            vec![
+                entry("@1", "input", "textbox", "邮箱", "", "email"),
+                entry("@2", "input", "textbox", "密码", "输入密码", "password"),
+            ],
+        );
+        assert!(observation.has_password);
+        let request = observation
+            .credential_request("cred-1", 1_700_000_000_000)
+            .expect("request");
+        assert_eq!(request["kind"], json!("credential_request"));
+        assert_eq!(request["requestId"], json!("cred-1"));
+        assert_eq!(request["site"], json!("https://accounts.example.test"));
+        assert_eq!(request["displaySite"], json!("accounts.example.test"));
+        assert_eq!(request["createdAt"], json!(1_700_000_000_000i64));
+        assert_eq!(request["resolvedAt"], Value::Null);
+        let fields = request["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0]["key"], json!("email"));
+        assert_eq!(fields[0]["type"], json!("email"));
+        assert_eq!(fields[0]["label"], json!("邮箱"));
+        assert_eq!(fields[0]["placeholder"], json!(""));
+        assert_eq!(fields[0]["required"], json!(true));
+        assert_eq!(fields[0]["secret"], json!(false));
+        assert_eq!(fields[1]["key"], json!("password"));
+        assert_eq!(fields[1]["type"], json!("password"));
+        assert_eq!(fields[1]["label"], json!("密码"));
+        assert_eq!(fields[1]["placeholder"], json!("输入密码"));
+        assert_eq!(fields[1]["required"], json!(true));
+        assert_eq!(fields[1]["secret"], json!(true));
+        // No field ever carries a value, and the page body never enters the request.
+        assert!(request.to_string().find("value").is_none());
+        assert!(!request.to_string().contains("页面正文"));
+    }
+
+    #[test]
+    fn phone_password_and_otp_login_maps_each_field_type() {
+        let observation = login_observation(
+            "https://login.example.test/",
+            vec![
+                entry("@1", "input", "textbox", "手机号", "", "tel"),
+                entry("@2", "input", "textbox", "密码", "", "password"),
+                entry("@3", "input", "textbox", "短信验证码", "", "text"),
+            ],
+        );
+        let request = observation.credential_request("cred-1", 1).expect("request");
+        assert_eq!(keys(&request), vec!["phone", "password", "otp"]);
+        let fields = request["fields"].as_array().unwrap();
+        assert_eq!(fields[0]["type"], json!("tel"));
+        assert_eq!(fields[0]["label"], json!("手机号"));
+        assert_eq!(fields[1]["type"], json!("password"));
+        assert_eq!(fields[1]["secret"], json!(true));
+        assert_eq!(fields[2]["type"], json!("otp"));
+        assert_eq!(fields[2]["label"], json!("短信验证码"));
+        assert_eq!(fields[2]["required"], json!(true));
+    }
+
+    #[test]
+    fn password_only_login_keeps_only_password_and_blank_refs_fall_back() {
+        let password_only = login_observation(
+            "https://accounts.example.test/login",
+            vec![entry("@1", "input", "textbox", "密码", "", "password")],
+        );
+        let request = password_only
+            .credential_request("cred-1", 1)
+            .expect("request");
+        assert_eq!(keys(&request), vec!["password"]);
+
+        let mut fallback = login_observation("https://accounts.example.test/login", vec![]);
+        fallback.has_password = true;
+        let request = fallback.credential_request("cred-1", 1).expect("fallback");
+        assert_eq!(keys(&request), vec!["account", "password"]);
+        assert_eq!(request["fields"][0]["label"], json!("邮箱或账号"));
+        assert_eq!(request["fields"][1]["secret"], json!(true));
+    }
+
+    #[test]
+    fn invalid_urls_and_non_login_observations_fail_closed() {
+        for url in [
+            "",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://",
+            "http://",
+            "not a url",
+            "https://user:pass@accounts.example.test/",
+        ] {
+            let observation = login_observation(
+                url,
+                vec![entry("@1", "input", "textbox", "密码", "", "password")],
+            );
+            assert!(
+                observation.credential_request("cred-1", 1).is_none(),
+                "url {url:?} must fail closed"
+            );
+        }
+        let normal = login_observation(
+            "https://example.test/page",
+            vec![entry("@1", "button", "button", "查看详情", "查看", "button")],
+        );
+        assert!(!normal.has_password);
+        assert!(normal.credential_request("cred-1", 1).is_none());
+    }
+
+    #[test]
+    fn field_keys_are_deduped_bounded_and_text_is_sanitized() {
+        let mut refs = Vec::new();
+        for index in 0..6 {
+            refs.push(entry(
+                &format!("@{index}"),
+                "input",
+                "textbox",
+                &format!("备注{index}<script>"),
+                "",
+                "text",
+            ));
+        }
+        refs.push(entry("@9", "input", "textbox", "密码", "", "password"));
+        let observation = login_observation("https://accounts.example.test/login", refs);
+        let request = observation.credential_request("cred-1", 1).expect("request");
+        let fields = request["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), MAX_CREDENTIAL_FIELDS);
+        let mut unique: HashSet<String> = HashSet::new();
+        for field in fields {
+            let key = field["key"].as_str().unwrap();
+            assert!(unique.insert(key.to_string()), "duplicate key {key}");
+            assert!(key.chars().count() <= MAX_CREDENTIAL_FIELD_KEY_CHARS);
+            assert!(
+                !field["label"].as_str().unwrap().contains('<'),
+                "label must be sanitized: {field}"
+            );
+        }
+        assert_eq!(fields[0]["key"], json!("field"));
+        assert_eq!(fields[1]["key"], json!("field-2"));
+        assert_eq!(fields[5]["key"], json!("password"));
+        assert_eq!(fields[5]["type"], json!("password"));
+        assert_eq!(fields[5]["secret"], json!(true));
     }
 }

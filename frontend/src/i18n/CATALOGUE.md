@@ -1203,7 +1203,14 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.enable` | 启用超级 Bot | Enable Super Bot |
 | `superbot.disable` | 停用超级 Bot | Disable Super Bot |
 | `superbot.busy` | 超级 Bot 正在工作 | Super Bot is working |
+| `superbot.thinking` | 正在处理… | Working… |
+| `superbot.status.disabled` | 未启用 | Off |
+| `superbot.status.ready` | 已启用 | Ready |
+| `superbot.status.busy` | 工作中 | Working |
+| `superbot.enableCta` | 启用并开始对话 | Enable and start chatting |
 | `superbot.settings.title` | 运行设置 | Run settings |
+| `superbot.settings.button` | 设置 | Settings |
+| `superbot.settings.close` | 关闭运行设置 | Close run settings |
 | `superbot.proactive.label` | 主动跟进 | Proactive follow-ups |
 | `superbot.proactive.hint` | 仅在启用后生效：空闲时针对未决事项提醒一次，夜间免打扰且每天最多一次。 | Only active after enabling: one reminder for unresolved items after idle time, quiet at night and at most once a day. |
 | `superbot.idle.label` | 空闲分钟数（1–1440） | Idle minutes (1–1440) |
@@ -1211,6 +1218,11 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.idle.invalid` | 空闲分钟数必须是 1 到 1440 的整数。 | Idle minutes must be a whole number from 1 to 1440. |
 | `superbot.timeline.title` | 时间线 | Timeline |
 | `superbot.timeline.empty` | 还没有消息。输入一条消息开始，或等待主动跟进。 | No messages yet. Send one to start, or wait for a proactive follow-up. |
+| `superbot.welcome.title` | 和超级 Bot 聊聊 | Chat with Super Bot |
+| `superbot.welcome.body` | 它常驻在这里帮你协调任务、跟进进展，并在需要时请求你确认。直接输入一条消息开始。 | It stays here to coordinate tasks, follow up on progress and ask for your confirmation when needed. Type a message to start. |
+| `superbot.starter.models` | 列出可用的模型 | List the available models |
+| `superbot.starter.bots` | 查看我的 Bot 列表 | Show my bots |
+| `superbot.starter.tasks` | 检查进行中的任务 | Check active tasks |
 | `superbot.role.user` | 你 | You |
 | `superbot.role.assistant` | 超级 Bot | Super Bot |
 | `superbot.role.followup` | 主动跟进 | Proactive follow-up |
@@ -1218,7 +1230,10 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.composer.label` | 给超级 Bot 的消息 | Message to Super Bot |
 | `superbot.composer.placeholder` | 补充要求或新目标；运行中也可以继续发送。 | Add requirements or a new goal; you can keep sending while it works. |
 | `superbot.composer.hint` | 运行中也可以继续发送，输入框保持可用。 | You can keep sending while it works; the composer stays available. |
+| `superbot.composer.shortcutEnter` | Enter 发送 · Shift+Enter 换行 | Enter to send · Shift+Enter for a new line |
+| `superbot.composer.shortcutCtrl` | Ctrl/⌘+Enter 发送 | Ctrl/⌘+Enter to send |
 | `superbot.send` | 发送 | Send |
+| `superbot.jump.latest` | 回到最新 | Jump to latest |
 | `superbot.send.disabledHint` | 启用后才能发送。 | Enable Super Bot to send. |
 | `superbot.tasks.title` | 任务 | Tasks |
 | `superbot.tasks.empty` | 当前没有任务。 | No tasks yet. |
@@ -1253,6 +1268,67 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.approval.approve` | 批准执行 | Approve |
 | `superbot.approval.reject` | 拒绝 | Reject |
 | `superbot.approval.hint` | 确认只来自本机界面；批准按宿主保存的具体动作执行一次。 | Confirmation comes only from this local UI; approval runs the host-held prepared action once. |
+| `superbot.approval.bubbleLead` | 请确认下面的操作： | Please confirm the action below: |
 | `superbot.actionFailed` | 操作失败：{message} | Action failed: {message} |
 | `superbot.dismiss` | 关闭 | Dismiss |
 | `superbot.error.dismiss` | 关闭错误提示 | Dismiss error |
+| `superbot.side.panelLabel` | 快捷面板 | Quick panel |
+| `superbot.side.tabsLabel` | 快捷面板标签 | Quick panel tabs |
+| `superbot.side.tab.schedules` | 预定任务 | Schedules |
+| `superbot.side.tab.approvals` | 批准记录 | Approvals |
+| `superbot.side.tab.persona` | 人设 | Persona |
+| `superbot.side.tab.memory` | 记忆 | Memory |
+| `superbot.side.collapse` | 隐藏侧栏 | Hide sidebar |
+| `superbot.side.expand` | 显示侧栏 | Show sidebar |
+| `superbot.side.close` | 收起侧栏 | Collapse sidebar |
+| `superbot.side.schedules.loading` | 正在读取预定任务… | Reading scheduled tasks… |
+| `superbot.side.schedules.error` | 读取预定任务失败：{message} | Could not read scheduled tasks: {message} |
+| `superbot.side.schedules.count` | 已启用 {count} 项 | {count} enabled |
+| `superbot.side.schedules.empty` | 还没有启用的预定任务。 | No scheduled tasks are enabled yet. |
+| `superbot.side.schedules.next` | 下次 {time} | Next {time} |
+| `superbot.side.schedules.more` | 还有 {count} 项，前往定时任务查看全部。 | {count} more — open Schedules to see all. |
+| `superbot.side.schedules.viewAll` | 查看所有预定任务 | View all scheduled tasks |
+| `superbot.side.approvals.empty` | 还没有批准或拒绝记录。 | No approval decisions yet. |
+| `superbot.side.approvals.more` | 还有 {count} 条更早记录。 | {count} older entries. |
+| `superbot.side.approvals.decision.approved` | 已批准 | Approved |
+| `superbot.side.approvals.decision.rejected` | 已拒绝 | Rejected |
+| `superbot.side.approvals.decision.expired` | 已过期 | Expired |
+| `superbot.side.persona.identityNote` | 本机常驻协调者，拥有独立时间线；每次操作都由宿主校验，写入需经本机确认。 | Local persistent coordinator with its own timeline; every action is host-validated and writes need local confirmation. |
+| `superbot.side.persona.status` | 运行状态 | Status |
+| `superbot.side.persona.proactive` | 主动跟进 | Proactive follow-ups |
+| `superbot.side.persona.on` | 开 | On |
+| `superbot.side.persona.off` | 关 | Off |
+| `superbot.side.persona.idle` | 空闲阈值 | Idle threshold |
+| `superbot.side.persona.minutes` | {count} 分钟 | {count} min |
+| `superbot.side.persona.connection` | 宿主连接 | Host connection |
+| `superbot.side.persona.connected` | 桌面宿主已连接 | Desktop host connected |
+| `superbot.side.persona.runtimeMode` | 浏览器面板模式 | Browser pane mode |
+| `superbot.side.persona.mode.native` | 本机桌面（native） | Desktop native |
+| `superbot.side.persona.mode.iframe` | 内嵌框架（iframe） | Embedded frame (iframe) |
+| `superbot.side.persona.runtime` | Pi 运行时 | Pi runtime |
+| `superbot.side.persona.piLoading` | 正在读取 Pi 运行时… | Reading Pi runtime… |
+| `superbot.side.persona.piUnavailable` | 内置 Pi 不可用 | Bundled Pi unavailable |
+| `superbot.side.persona.piDamaged` | 内置 Pi 不可用：{error} | Bundled Pi unavailable: {error} |
+| `superbot.side.persona.piBundled` | 内置 Pi {version} | Bundled Pi {version} |
+| `superbot.side.persona.piVersion` | 内置 Pi（版本未知） | Bundled Pi (version unknown) |
+| `superbot.side.persona.defaultModel` | 默认模型 | Default model |
+| `superbot.side.persona.modelLoading` | 正在读取模型目录… | Reading model catalog… |
+| `superbot.side.persona.modelError` | 读取模型目录失败 | Could not read model catalog |
+| `superbot.side.persona.modelNone` | 未配置默认模型 | No default model configured |
+| `superbot.side.persona.capabilities` | 能力清单 | Capabilities |
+| `superbot.side.persona.capabilitiesValue` | {actions} 个动作 · {domains} 个能力域 | {actions} actions · {domains} capability areas |
+| `superbot.side.persona.settingsModels` | 模型设置 | Model settings |
+| `superbot.side.persona.settingsRuntime` | 运行时设置 | Runtime settings |
+| `superbot.side.persona.settingsNote` | 人设、模型与运行时来自真实宿主配置，这里只读展示；修改请前往设置。 | Persona, models and runtime come from real host configuration and are read-only here; change them in settings. |
+| `superbot.side.memory.loading` | 正在读取记忆… | Reading memory… |
+| `superbot.side.memory.error` | 读取记忆失败：{message} | Could not read memory: {message} |
+| `superbot.side.memory.inject` | 注入记忆 | Inject memory |
+| `superbot.side.memory.record` | 记录会话 | Record sessions |
+| `superbot.side.memory.on` | 开 | On |
+| `superbot.side.memory.off` | 关 | Off |
+| `superbot.side.memory.counts` | 长期 {user} · 会话 {session} · 启用 {enabled} | Long-term {user} · session {session} · enabled {enabled} |
+| `superbot.side.memory.empty` | 还没有记忆条目。 | No memory entries yet. |
+| `superbot.side.memory.more` | 还有 {count} 条，前往记忆管理查看全部。 | {count} more — open memory settings to see all. |
+| `superbot.side.memory.manage` | 管理记忆 | Manage memory |
+| `superbot.side.memory.scopeUser` | 长期 | Long-term |
+| `superbot.side.memory.scopeSession` | 会话 | Session |

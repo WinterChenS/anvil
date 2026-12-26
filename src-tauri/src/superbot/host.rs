@@ -6,6 +6,7 @@
 //! bundled-Pi print-mode turn. The Tauri commands below are the only new IPC
 //! entry points; the event is only an invalidation signal.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -265,6 +266,46 @@ pub async fn superbot_command(app: AppHandle, request: Value) -> Result<Value, S
         .ok_or_else(|| "superbot: coordinator is not available".to_string())?;
     let superbot = state.coordinator();
     superbot.command(request, anvil_session::clock::unix_millis())
+}
+
+/// Encrypt one credential payload with the catalog's existing secret store
+/// (`secrets::protect` + `Store::store_credential`). Errors only carry the
+/// catalog error code: the plaintext and ciphertext never reach a message.
+pub(super) fn store_credential_payload(
+    catalog_database: &Path,
+    name: &str,
+    payload: &str,
+    at: &str,
+) -> Result<(), String> {
+    let mut store = anvil_catalog::Store::open(catalog_database)
+        .map_err(|error| format!("superbot: 打开凭证存储失败（{}）", error.code()))?;
+    let dir = store.dir().to_path_buf();
+    let ciphertext = anvil_catalog::secrets::protect(&dir, payload)
+        .map_err(|error| format!("superbot: 加密凭证失败（{}）", error.code()))?;
+    store
+        .store_credential(name, &ciphertext, at)
+        .map_err(|error| format!("superbot: 写入凭证失败（{}）", error.code()))?;
+    Ok(())
+}
+
+/// Submit one login credential request from the trusted local UI. Values only
+/// travel from the modal to this command and into encrypted host storage;
+/// nothing is returned or logged in plaintext.
+#[tauri::command]
+pub async fn superbot_submit_credential(app: AppHandle, request: Value) -> Result<Value, String> {
+    let state = app
+        .try_state::<SuperbotState>()
+        .ok_or_else(|| "superbot: coordinator is not available".to_string())?;
+    let session = app
+        .try_state::<SessionState>()
+        .ok_or_else(|| "superbot: session service is not ready".to_string())?;
+    let catalog_database = session.catalog_database().to_path_buf();
+    let superbot = state.coordinator();
+    let now = anvil_session::clock::unix_millis();
+    let at = anvil_catalog::clock::rfc3339(now / 1000);
+    superbot.submit_credential(&request, now, |name, payload| {
+        store_credential_payload(&catalog_database, name, payload, &at)
+    })
 }
 
 #[cfg(test)]

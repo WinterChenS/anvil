@@ -1,5 +1,13 @@
 # SUPERBOT-UI evidence (2026-12-26)
 
+> Follow-up: the chat-first Muse-style redesign is recorded in
+> [chat-first-redesign.md](chat-first-redesign.md) with desktop screenshots/AX under
+> [`chat-redesign/`](chat-redesign/). The functional right sidebar tabs, host-persisted approval
+> history/selected state and thinking emoji placeholder are recorded in
+> [sidebar-functional.md](sidebar-functional.md) with screenshots/AX under
+> [`sidebar-functional/`](sidebar-functional/). The original timeline-page evidence below remains
+> the baseline for routing, IPC client, states and wiring.
+
 Worktree: `/Volumes/work/anvil-wt/superbot-isolated`, branch `feature/superbot-isolated`,
 base `22a1ae7` (`[SUPERBOT-WEB-GUARD] Pin dedicated browser target/generation and guard refs/actions`).
 

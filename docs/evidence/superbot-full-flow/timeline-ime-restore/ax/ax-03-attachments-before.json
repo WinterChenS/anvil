@@ -1,0 +1,260 @@
+{
+  "evidence": "Synthetic-window task attachment cards render from host state: schedule card with 查看预定任务, HTML card 打开 HTML 页面, image thumbnail 查看图片, PDF file card 打开/在文件夹中显示, and a saved credential request card showing 已保存.",
+  "windowBounds": null,
+  "source": "ignored worktree capture (discarded after sanitizing)",
+  "roleCounts": {
+    "article": 8,
+    "button": 15,
+    "combobox": 2,
+    "complementary": 2,
+    "group": 8,
+    "link": 4,
+    "main": 1,
+    "menu": 1,
+    "radiobutton": 4,
+    "scrollarea": 1,
+    "switch": 1,
+    "tablist": 1,
+    "tabpanel": 1,
+    "textfield": 2,
+    "webarea": 1,
+    "window": 1
+  },
+  "controls": [
+    {
+      "role": "window",
+      "name": "Anvil",
+      "states": [
+        "focused"
+      ]
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "scrollarea"
+    },
+    {
+      "role": "webarea",
+      "name": "超级 Bot · Anvil"
+    },
+    {
+      "role": "complementary",
+      "domId": "sidebar"
+    },
+    {
+      "role": "button",
+      "name": "搜索",
+      "domId": "sidebar-search"
+    },
+    {
+      "role": "link",
+      "name": "工作台",
+      "domId": "nav-workbench"
+    },
+    {
+      "role": "link",
+      "name": "对话",
+      "domId": "nav-chat"
+    },
+    {
+      "role": "link",
+      "name": "会议",
+      "domId": "nav-meetings"
+    },
+    {
+      "role": "link",
+      "name": "超级 Bot",
+      "domId": "nav-superbot"
+    },
+    {
+      "role": "combobox",
+      "name": "工具与自动化",
+      "domId": "nav-tools-trigger",
+      "states": [
+        "readonly"
+      ]
+    },
+    {
+      "role": "menu",
+      "name": "工具与自动化",
+      "domId": "tools-menu"
+    },
+    {
+      "role": "group",
+      "name": "历史会话"
+    },
+    {
+      "role": "button",
+      "name": "新会话"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "textfield",
+      "name": "搜索会话或项目…",
+      "domId": "chat-history-search"
+    },
+    {
+      "role": "switch",
+      "name": "显示已归档"
+    },
+    {
+      "role": "main",
+      "name": "主内容"
+    },
+    {
+      "role": "combobox",
+      "name": "设置",
+      "states": [
+        "readonly"
+      ]
+    },
+    {
+      "role": "button",
+      "name": "隐藏侧栏",
+      "states": [
+        "expanded"
+      ]
+    },
+    {
+      "role": "button",
+      "name": "停用超级 Bot"
+    },
+    {
+      "role": "group",
+      "name": "时间线"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group",
+      "name": "任务"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "button",
+      "name": "查看预定任务"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "button",
+      "name": "打开 HTML 页面"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "button",
+      "name": "查看图片"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "button",
+      "name": "打开"
+    },
+    {
+      "role": "button",
+      "name": "在文件夹中显示"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "button",
+      "name": "已保存",
+      "states": [
+        "disabled"
+      ]
+    },
+    {
+      "role": "textfield",
+      "name": "给超级 Bot 的消息",
+      "domId": "sb-composer"
+    },
+    {
+      "role": "button",
+      "name": "发送",
+      "states": [
+        "disabled"
+      ]
+    },
+    {
+      "role": "complementary",
+      "name": "快捷面板",
+      "domId": "sb-sidebar"
+    },
+    {
+      "role": "tablist",
+      "name": "快捷面板标签"
+    },
+    {
+      "role": "radiobutton",
+      "name": "预定任务",
+      "domId": "sb-side-tab-schedules",
+      "states": [
+        "checked",
+        "selected"
+      ]
+    },
+    {
+      "role": "radiobutton",
+      "name": "批准记录",
+      "domId": "sb-side-tab-approvals"
+    },
+    {
+      "role": "radiobutton",
+      "name": "人设",
+      "domId": "sb-side-tab-persona"
+    },
+    {
+      "role": "radiobutton",
+      "name": "记忆",
+      "domId": "sb-side-tab-memory"
+    },
+    {
+      "role": "tabpanel",
+      "name": "预定任务",
+      "domId": "sb-side-panel-schedules"
+    },
+    {
+      "role": "button",
+      "name": "查看所有预定任务"
+    },
+    {
+      "role": "button",
+      "name": "Close"
+    },
+    {
+      "role": "button",
+      "name": "Full Screen"
+    },
+    {
+      "role": "button",
+      "name": "Minimize"
+    }
+  ]
+}

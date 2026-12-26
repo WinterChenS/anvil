@@ -12,6 +12,9 @@
 mod host;
 mod pending;
 mod schema;
+pub(crate) use schema::redact_text;
+#[cfg(test)]
+mod attachments_tests;
 #[cfg(test)]
 mod dispatch_real_tests;
 #[cfg(test)]

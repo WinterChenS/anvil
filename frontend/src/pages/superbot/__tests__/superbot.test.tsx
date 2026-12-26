@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
@@ -20,6 +22,9 @@ function disabledSnapshot(overrides: Partial<SuperbotSnapshot> = {}): SuperbotSn
     messages: [],
     tasks: [],
     approvals: [],
+    approvalHistory: [],
+    pending: [],
+    pendingHistory: [],
     capabilities: { version: 1, actions: [], capabilities: [] },
     ...overrides,
   }
@@ -100,6 +105,7 @@ function applyHostCommand(state: SuperbotSnapshot, request: SuperbotCommand): Su
         }),
       }
     }
+    case 'choose_pending':
     case 'steer':
     case 'activity':
     case 'visible':
@@ -228,22 +234,36 @@ afterEach(() => {
 })
 
 describe('super bot disabled and error states', () => {
-  it('shows a disabled state by default without polling or writing', async () => {
+  it('shows a disabled welcome state by default without polling or writing', async () => {
     const host = installHost()
+    const user = userEvent.setup()
     renderAt()
 
     const page = await screen.findByTestId('superbot-page')
-    await screen.findByTestId('superbot-disabled')
+    const disabled = await screen.findByTestId('superbot-disabled')
     expect(page).toHaveAttribute('data-enabled', 'false')
+    expect(page).toHaveAttribute('data-state', 'disabled')
     expect(screen.getByTestId('page-marker')).toHaveTextContent('SUPERBOT timeline · /superbot')
     expect(screen.getByRole('heading', { level: 1, name: '超级 Bot' })).toBeInTheDocument()
-    expect(screen.getByTestId('superbot-disabled')).toHaveTextContent('超级 Bot 未启用')
+    expect(disabled).toHaveTextContent('超级 Bot 未启用')
+    expect(disabled).toHaveTextContent('默认不运行')
+    expect(screen.getByTestId('superbot-welcome')).toHaveAttribute('data-mode', 'disabled')
     expect(screen.getByRole('button', { name: '启用超级 Bot' })).toBeInTheDocument()
-    expect(screen.getByRole('switch', { name: '主动跟进' })).toBeDisabled()
-    expect(screen.getByTestId('superbot-idle-input')).toBeDisabled()
+    expect(screen.getByTestId('superbot-enable-cta')).toBeInTheDocument()
+    expect(screen.getByRole('region', { name: '时间线' })).toBeInTheDocument()
+    expect(screen.queryByTestId('superbot-timeline-empty')).toBeNull()
+
+    // Settings live in a popover, absent until opened, and disabled while off.
+    expect(screen.queryByTestId('superbot-settings-popover')).toBeNull()
+    await user.click(screen.getByTestId('superbot-settings-toggle'))
+    const settings = await screen.findByTestId('superbot-settings-popover')
+    expect(within(settings).getByRole('switch', { name: '主动跟进' })).toBeDisabled()
+    expect(within(settings).getByTestId('superbot-idle-input')).toBeDisabled()
+    await user.click(screen.getByTestId('superbot-settings-close'))
+    expect(screen.queryByTestId('superbot-settings-popover')).toBeNull()
+
     expect(screen.getByTestId('superbot-send')).toBeDisabled()
-    expect(screen.getByTestId('superbot-timeline-empty')).toBeInTheDocument()
-    expect(screen.getByTestId('superbot-tasks-empty')).toBeInTheDocument()
+    expect(screen.getByTestId('superbot-send-hint')).toHaveTextContent('启用后才能发送')
     expect(host.snapshotCalls()).toBe(1)
     expect(host.commandCalls()).toEqual([])
     expect(host.listenerCount()).toBe(1)
@@ -321,10 +341,14 @@ describe('enable and configuration', () => {
     await user.click(screen.getByRole('button', { name: '启用超级 Bot' }))
     await waitFor(() => expect(screen.getByRole('button', { name: '停用超级 Bot' })).toBeInTheDocument())
     expect(host.commandCalls()[0]).toEqual({ type: 'configure', enabled: true })
-    expect(screen.getByRole('switch', { name: '主动跟进' })).toBeEnabled()
-    expect(screen.getByTestId('superbot-idle-input')).toBeEnabled()
     expect(screen.getByTestId('superbot-message-m1')).toHaveTextContent('旧的记录')
     expect(screen.getByTestId('superbot-task-task-old')).toHaveTextContent('完成')
+
+    await user.click(screen.getByTestId('superbot-settings-toggle'))
+    const settings = await screen.findByTestId('superbot-settings-popover')
+    expect(within(settings).getByRole('switch', { name: '主动跟进' })).toBeEnabled()
+    expect(within(settings).getByTestId('superbot-idle-input')).toBeEnabled()
+    await user.click(screen.getByTestId('superbot-settings-close'))
 
     await user.click(screen.getByRole('button', { name: '停用超级 Bot' }))
     await waitFor(() => expect(screen.getByTestId('superbot-disabled')).toBeInTheDocument())
@@ -337,25 +361,26 @@ describe('enable and configuration', () => {
     const host = installHost({ snapshot: disabledSnapshot({ enabled: true, busy: true }) })
     const user = userEvent.setup()
     renderAt()
-    await screen.findByTestId('superbot-page')
-    expect(screen.getByTestId('superbot-busy')).toHaveTextContent('超级 Bot 正在工作')
+    expect(await screen.findByTestId('superbot-busy')).toHaveTextContent('超级 Bot 正在工作')
 
-    const proactive = screen.getByRole('switch', { name: '主动跟进' })
+    await user.click(screen.getByTestId('superbot-settings-toggle'))
+    const settings = await screen.findByTestId('superbot-settings-popover')
+    const proactive = within(settings).getByRole('switch', { name: '主动跟进' })
     expect(proactive).toHaveAttribute('aria-checked', 'false')
     await user.click(proactive)
     await waitFor(() => expect(proactive).toHaveAttribute('aria-checked', 'true'))
     expect(host.commandCalls()).toContainEqual({ type: 'configure', proactive: true })
 
-    const idle = screen.getByTestId('superbot-idle-input')
+    const idle = within(settings).getByTestId('superbot-idle-input')
     await user.clear(idle)
     await user.type(idle, '0')
-    await user.click(screen.getByRole('button', { name: '保存' }))
-    expect(screen.getByTestId('superbot-idle-error')).toHaveTextContent('1 到 1440')
+    await user.click(within(settings).getByRole('button', { name: '保存' }))
+    expect(within(settings).getByTestId('superbot-idle-error')).toHaveTextContent('1 到 1440')
     expect(host.commandCalls().some((call) => call.type === 'configure' && 'idleMinutes' in call)).toBe(false)
 
     await user.clear(idle)
     await user.type(idle, '45')
-    await user.click(screen.getByRole('button', { name: '保存' }))
+    await user.click(within(settings).getByRole('button', { name: '保存' }))
     await waitFor(() =>
       expect(host.commandCalls()).toContainEqual({ type: 'configure', idleMinutes: 45 }),
     )
@@ -623,15 +648,36 @@ describe('approvals', () => {
     await waitFor(() =>
       expect(host.commandCalls()).toContainEqual({ type: 'decide', id: 'ap-1', approve: true }),
     )
-    await waitFor(() => expect(screen.queryByTestId('superbot-approval-ap-1')).toBeNull())
-
-    host.setSnapshot(disabledSnapshot({ enabled: true, approvals: [clone(approval)] }))
-    await act(async () => host.triggerChanged())
-    await screen.findByTestId('superbot-approval-ap-1')
-    await user.click(screen.getByTestId('superbot-reject-ap-1'))
+    // The chosen card stays visible, marks approve selected/dimmed reject and
+    // echoes the chosen label as a local user bubble.
     await waitFor(() =>
-      expect(host.commandCalls()).toContainEqual({ type: 'decide', id: 'ap-1', approve: false }),
+      expect(screen.getByTestId('superbot-approval-ap-1')).toHaveAttribute(
+        'data-selected',
+        'approve',
+      ),
     )
+    expect(screen.getByTestId('superbot-approve-ap-1')).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByTestId('superbot-approve-ap-1')).toBeDisabled()
+    expect(screen.getByTestId('superbot-reject-ap-1')).toHaveClass('is-dimmed')
+    expect(screen.getByTestId('superbot-reject-ap-1')).toBeDisabled()
+    expect(screen.getByTestId('superbot-choice-echo-ap-1')).toHaveTextContent('批准执行')
+
+    const second = { ...approval, id: 'ap-2' }
+    host.setSnapshot(disabledSnapshot({ enabled: true, approvals: [clone(second)] }))
+    await act(async () => host.triggerChanged())
+    await screen.findByTestId('superbot-approval-ap-2')
+    expect(screen.getByTestId('superbot-approval-ap-1')).toHaveAttribute('data-selected', 'approve')
+    await user.click(screen.getByTestId('superbot-reject-ap-2'))
+    await waitFor(() =>
+      expect(host.commandCalls()).toContainEqual({ type: 'decide', id: 'ap-2', approve: false }),
+    )
+    await waitFor(() =>
+      expect(screen.getByTestId('superbot-approval-ap-2')).toHaveAttribute(
+        'data-selected',
+        'reject',
+      ),
+    )
+    expect(screen.getByTestId('superbot-choice-echo-ap-2')).toHaveTextContent('拒绝')
   })
 
   it('ticks the countdown and disables expired approvals without calling decide', async () => {
@@ -679,6 +725,9 @@ describe('approvals', () => {
     expect(alert).toHaveTextContent('审批已过期')
     expect(host.commandCalls().filter((call) => call.type === 'decide')).toHaveLength(1)
     expect(screen.getByTestId('superbot-approval-ap-1')).toBeInTheDocument()
+    expect(screen.getByTestId('superbot-approval-ap-1')).toHaveAttribute('data-selected', 'none')
+    expect(screen.getByTestId('superbot-approve-ap-1')).toBeEnabled()
+    expect(screen.queryByTestId('superbot-choice-echo-ap-1')).toBeNull()
     expect(screen.queryByRole('textbox', { name: /审批|批准令牌|token/i })).toBeNull()
   })
 })
@@ -819,19 +868,422 @@ describe('localization', () => {
         ],
       }),
     })
+    const user = userEvent.setup()
     renderAt()
     const page = await screen.findByTestId('superbot-page')
     await waitFor(() => expect(document.documentElement.lang).toBe('en-US'))
     expect(screen.getByRole('heading', { level: 1, name: 'Super Bot' })).toBeInTheDocument()
-    expect(screen.getByText('Proactive follow-ups')).toBeInTheDocument()
-    expect(screen.getByText('Timeline')).toBeInTheDocument()
+    expect(screen.getByRole('region', { name: 'Timeline' })).toBeInTheDocument()
     expect(screen.getByText('Tasks')).toBeInTheDocument()
-    expect(screen.getByTestId('superbot-send')).toHaveTextContent('Send')
+    await user.click(screen.getByTestId('superbot-settings-toggle'))
+    const settings = await screen.findByRole('dialog', { name: 'Run settings' })
+    expect(within(settings).getByText('Proactive follow-ups')).toBeInTheDocument()
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('dialog', { name: 'Run settings' })).toBeNull()
+    expect(screen.getByTestId('superbot-send')).toHaveAccessibleName('Send')
     expect(screen.getByTestId('superbot-task-t1')).toHaveTextContent('Step 1 / 1')
     expect(screen.getByTestId('superbot-task-t1')).toHaveTextContent('Browser')
     expect(screen.getByTestId('superbot-approve-ap-1')).toHaveTextContent('Approve')
     expect(screen.getByTestId('superbot-message-m3')).toHaveTextContent('Proactive follow-up')
     expect(page.textContent ?? '').not.toMatch(/[\u4e00-\u9fff]/)
+  })
+})
+
+describe('chat-first redesign', () => {
+  it('renders a compact topbar, scrollable stream, anchored composer and inline work cards', async () => {
+    installHost({
+      snapshot: disabledSnapshot({
+        enabled: true,
+        messages: [
+          { id: 'm1', role: 'user', text: '查价', at: 1000 },
+          { id: 'm2', role: 'assistant', text: '已开始', at: 2000 },
+          { id: 'm3', role: 'followup', text: '待决策：是否含税', at: 3000 },
+          { id: 'm4', role: 'system', text: 'superbot: 模型推理失败', at: 4000 },
+        ],
+        tasks: [liveTask({ id: 't1', plan: ['打开站点 A'], step: 1, tabId: 'tab-1' })],
+        approvals: [
+          { id: 'ap-1', title: '确认动作', preview: '执行一次', expiresAt: Date.now() + 60_000 },
+        ],
+      }),
+    })
+    const { container } = renderAt()
+    await screen.findByTestId('superbot-task-t1')
+
+    const topbar = screen.getByTestId('superbot-topbar')
+    expect(within(topbar).getByRole('heading', { level: 1, name: '超级 Bot' })).toBeInTheDocument()
+    expect(within(topbar).getByTestId('superbot-settings-toggle')).toBeInTheDocument()
+    expect(within(topbar).getByTestId('superbot-enable-toggle')).toBeInTheDocument()
+    expect(within(topbar).getByTestId('superbot-presence')).toBeInTheDocument()
+    // No top settings mega-panel, no separate tasks panel.
+    expect(screen.queryByTestId('superbot-settings-popover')).toBeNull()
+    expect(container.querySelector('.sb-settings')).toBeNull()
+    expect(container.querySelector('.sb-side')).toBeNull()
+    expect(screen.queryByTestId('superbot-tasks')).toBeNull()
+
+    const timeline = screen.getByTestId('superbot-timeline')
+    expect(timeline).toHaveAttribute('role', 'region')
+    expect(timeline).toHaveAccessibleName('时间线')
+    const composer = screen.getByTestId('superbot-composer-form')
+    expect(timeline.contains(composer)).toBe(false)
+    expect(composer.closest('.sb-composer-wrap')).not.toBeNull()
+
+    const inlineTasks = within(timeline).getByTestId('superbot-inline-tasks')
+    expect(inlineTasks).toBeInTheDocument()
+    expect(within(inlineTasks).getByText('任务')).toHaveClass('sb-sr-only')
+    expect(inlineTasks.querySelector('.sb-inline-heading')).toBeNull()
+    expect(within(inlineTasks).getByTestId('superbot-task-t1')).toBeInTheDocument()
+    expect(screen.queryByTestId('superbot-inline-approvals')).toBeNull()
+
+    const userRow = screen.getByTestId('superbot-message-m1')
+    expect(userRow).toHaveClass('sb-message-user')
+    expect(userRow.querySelector('.sb-bubble-user')).not.toBeNull()
+    expect(userRow.querySelector('.sb-avatar')).toBeNull()
+    expect(userRow.querySelector('.sb-message-meta')).toBeNull()
+    expect(userRow.querySelector('.sb-role')).toHaveClass('sb-sr-only')
+    expect(userRow.querySelector('time')).toHaveClass('sb-sr-only')
+    const assistantRow = screen.getByTestId('superbot-message-m2')
+    expect(assistantRow).toHaveClass('sb-message-assistant')
+    expect(assistantRow.querySelector('.sb-avatar')).toBeNull()
+    expect(assistantRow.querySelector('.sb-message-meta')).toBeNull()
+    expect(assistantRow.querySelector('.sb-role')).toHaveClass('sb-sr-only')
+    expect(assistantRow.querySelector('time')).toHaveClass('sb-sr-only')
+    const assistantBubble = assistantRow.querySelector('.sb-bubble-assistant')
+    expect(assistantBubble).not.toBeNull()
+    expect(within(assistantBubble as HTMLElement).getByTestId('superbot-bubble-attachments')).toBeInTheDocument()
+    expect(within(assistantBubble as HTMLElement).getByTestId('superbot-approval-ap-1')).toBeInTheDocument()
+    const followupRow = screen.getByTestId('superbot-message-m3')
+    expect(followupRow).toHaveClass('sb-message-followup')
+    const followupBubble = followupRow.querySelector('.sb-bubble-followup')
+    expect(followupBubble).not.toBeNull()
+    expect(within(followupBubble as HTMLElement).getByText('主动跟进')).toBeInTheDocument()
+    const systemRow = screen.getByTestId('superbot-message-m4')
+    expect(systemRow).toHaveClass('sb-message-system')
+    expect(systemRow.querySelector('.sb-system-chip')).not.toBeNull()
+  })
+
+  it('shows a friendly enabled empty welcome whose starters only fill the composer', async () => {
+    const host = installHost({ snapshot: disabledSnapshot({ enabled: true }) })
+    const user = userEvent.setup()
+    renderAt()
+
+    const welcome = await screen.findByTestId('superbot-welcome')
+    expect(welcome).toHaveAttribute('data-mode', 'empty')
+    expect(screen.getByTestId('superbot-timeline-empty')).toBeInTheDocument()
+    expect(screen.queryByTestId('superbot-disabled')).toBeNull()
+    await user.click(screen.getByRole('button', { name: '列出可用的模型' }))
+    expect(screen.getByTestId('superbot-composer')).toHaveValue('列出可用的模型')
+    expect(host.commandCalls().filter((call) => call.type === 'send')).toEqual([])
+  })
+
+  it('enables from the disabled welcome CTA', async () => {
+    const host = installHost()
+    const user = userEvent.setup()
+    renderAt()
+    await screen.findByTestId('superbot-disabled')
+    await user.click(screen.getByTestId('superbot-enable-cta'))
+    await waitFor(() =>
+      expect(host.commandCalls()).toContainEqual({ type: 'configure', enabled: true }),
+    )
+    expect(await screen.findByTestId('superbot-welcome')).toHaveAttribute('data-mode', 'empty')
+  })
+
+  it('opens settings without writes or polling, closes via Escape, outside click and button, and keeps the draft', async () => {
+    const host = installHost({ snapshot: disabledSnapshot({ enabled: true }) })
+    const user = userEvent.setup()
+    renderAt()
+    const composer = await screen.findByRole('textbox', { name: '给超级 Bot 的消息' })
+    await user.type(composer, '保持草稿')
+    const snapshotCalls = host.snapshotCalls()
+    const commandTypes = host.commandCalls().map((call) => call.type)
+
+    const toggle = screen.getByTestId('superbot-settings-toggle')
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    await user.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    const popover = await screen.findByRole('dialog', { name: '运行设置' })
+    expect(within(popover).getByRole('switch', { name: '主动跟进' })).toBeInTheDocument()
+    expect(composer).toHaveValue('保持草稿')
+    expect(host.snapshotCalls()).toBe(snapshotCalls)
+    expect(host.commandCalls().map((call) => call.type)).toEqual(commandTypes)
+
+    // Escape returns focus to the trigger when focus was inside settings.
+    within(popover).getByTestId('superbot-idle-input').focus()
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('dialog', { name: '运行设置' })).toBeNull()
+    expect(toggle).toHaveFocus()
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(composer).toHaveValue('保持草稿')
+
+    await user.click(toggle)
+    await screen.findByRole('dialog', { name: '运行设置' })
+    fireEvent.pointerDown(document.body)
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '运行设置' })).toBeNull())
+    expect(composer).toHaveValue('保持草稿')
+
+    await user.click(toggle)
+    await screen.findByRole('dialog', { name: '运行设置' })
+    await user.click(screen.getByTestId('superbot-settings-close'))
+    expect(screen.queryByRole('dialog', { name: '运行设置' })).toBeNull()
+    expect(toggle).toHaveFocus()
+    expect(composer).toHaveValue('保持草稿')
+    expect(host.snapshotCalls()).toBe(snapshotCalls)
+    expect(host.commandCalls().map((call) => call.type)).toEqual(commandTypes)
+  })
+
+  it('renders approval decision cards inside the assistant bubble, including a synthetic bubble without messages', async () => {
+    const approval = {
+      id: 'ap-bubble',
+      title: '确认动作：create_bot',
+      preview: '创建只读 Bot',
+      expiresAt: Date.now() + 120_000,
+    }
+    const host = installHost({
+      snapshot: disabledSnapshot({
+        enabled: true,
+        messages: [
+          { id: 'm1', role: 'user', text: '创建 Bot', at: 1000 },
+          { id: 'm2', role: 'assistant', text: '请确认创建。', at: 2000 },
+          { id: 'm3', role: 'followup', text: '后续跟进', at: 3000 },
+        ],
+        approvals: [approval],
+      }),
+    })
+    const user = userEvent.setup()
+    renderAt()
+    const assistantRow = await screen.findByTestId('superbot-message-m2')
+    const bubble = assistantRow.querySelector('.sb-bubble-assistant') as HTMLElement
+    expect(bubble).not.toBeNull()
+    const card = within(bubble).getByTestId('superbot-approval-ap-bubble')
+    expect(card).toHaveTextContent('确认动作：create_bot')
+    expect(card.querySelector('pre')).toBeNull()
+    const choices = within(card).getAllByRole('button')
+    expect(choices).toHaveLength(2)
+    expect(choices[0]).toHaveClass('sb-approval-choice', 'is-primary')
+    expect(choices[1]).toHaveClass('sb-approval-choice')
+    expect(within(card).getByTestId('superbot-approve-ap-bubble')).toBeInTheDocument()
+    expect(within(card).getByTestId('superbot-reject-ap-bubble')).toBeInTheDocument()
+    expect(within(bubble).getByText('确认只来自本机界面', { exact: false })).toBeInTheDocument()
+    expect(bubble.closest('.sb-message')).toBe(assistantRow)
+    expect(screen.queryByTestId('superbot-inline-approvals')).toBeNull()
+    expect(assistantRow.querySelector('.sb-avatar')).toBeNull()
+    expect(screen.getByTestId('superbot-message-m3').querySelector('.sb-bubble-followup')).not.toBeNull()
+    await user.click(within(card).getByTestId('superbot-approve-ap-bubble'))
+    await waitFor(() =>
+      expect(host.commandCalls()).toContainEqual({ type: 'decide', id: 'ap-bubble', approve: true }),
+    )
+    await waitFor(() =>
+      expect(screen.getByTestId('superbot-approval-ap-bubble')).toHaveAttribute(
+        'data-selected',
+        'approve',
+      ),
+    )
+    expect(screen.getByTestId('superbot-choice-echo-ap-bubble')).toHaveTextContent('批准执行')
+    expect(bubble.contains(screen.getByTestId('superbot-approval-ap-bubble'))).toBe(true)
+    cleanup()
+    delete (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__
+
+    installHost({
+      snapshot: disabledSnapshot({ enabled: true, approvals: [approval] }),
+    })
+    renderAt()
+    const syntheticCard = await screen.findByTestId('superbot-approval-ap-bubble')
+    const syntheticRow = screen.getByTestId('superbot-approval-message')
+    const syntheticBubble = syntheticCard.closest('.sb-bubble-assistant') as HTMLElement
+    expect(syntheticRow).toHaveClass('sb-message-assistant')
+    expect(syntheticBubble).not.toBeNull()
+    expect(syntheticBubble.closest('.sb-message')).toBe(syntheticRow)
+    expect(within(syntheticBubble).getByText('请确认下面的操作：')).toBeInTheDocument()
+    expect(syntheticRow.querySelector('.sb-avatar')).toBeNull()
+    expect(screen.queryByTestId('superbot-inline-approvals')).toBeNull()
+  })
+
+  it('shows an awaiting-approval action once inside the assistant bubble and keeps other tasks inline', async () => {
+    const approval = {
+      id: 'ap-dup',
+      title: '确认动作：create_bot',
+      preview: '创建只读 Bot',
+      expiresAt: Date.now() + 120_000,
+    }
+    const host = installHost({
+      snapshot: disabledSnapshot({
+        enabled: true,
+        messages: [
+          { id: 'm1', role: 'user', text: '创建 Bot', at: 1000 },
+          { id: 'm2', role: 'assistant', text: '请确认创建。', at: 2000 },
+        ],
+        tasks: [
+          {
+            id: 'a1',
+            kind: 'action',
+            title: '动作 create_bot',
+            status: 'awaiting_approval',
+            detail: '等待用户确认',
+          },
+          liveTask({ id: 'b1', title: '查价', status: 'running', detail: '读取页面' }),
+        ],
+        approvals: [approval],
+      }),
+    })
+    const user = userEvent.setup()
+    renderAt()
+    const assistantRow = await screen.findByTestId('superbot-message-m2')
+    const bubble = assistantRow.querySelector('.sb-bubble-assistant') as HTMLElement
+    expect(within(bubble).getByTestId('superbot-approval-ap-dup')).toBeInTheDocument()
+    expect(screen.queryByTestId('superbot-task-a1')).toBeNull()
+    expect(within(screen.getByTestId('superbot-inline-tasks')).queryByText('动作 create_bot')).toBeNull()
+    expect(screen.getByTestId('superbot-task-b1')).toBeInTheDocument()
+
+    await user.click(within(bubble).getByTestId('superbot-approve-ap-dup'))
+    await waitFor(() =>
+      expect(host.commandCalls()).toContainEqual({ type: 'decide', id: 'ap-dup', approve: true }),
+    )
+    await waitFor(() =>
+      expect(screen.getByTestId('superbot-approval-ap-dup')).toHaveAttribute(
+        'data-selected',
+        'approve',
+      ),
+    )
+    // The chosen card remains in the assistant bubble and is not duplicated;
+    // the resolved task appears once inline and the choice echoes as a user bubble.
+    expect(within(bubble).getByTestId('superbot-approval-ap-dup')).toBeInTheDocument()
+    expect(screen.getAllByTestId('superbot-approval-ap-dup')).toHaveLength(1)
+    expect(await screen.findByTestId('superbot-task-a1')).toHaveTextContent('已完成')
+    expect(screen.getAllByTestId('superbot-task-a1')).toHaveLength(1)
+    const echo = screen.getByTestId('superbot-choice-echo-ap-dup')
+    expect(echo).toHaveAttribute('data-role', 'user')
+    expect(echo).toHaveTextContent('批准执行')
+    expect(echo.querySelector('.sb-bubble-user')).not.toBeNull()
+    expect(echo.querySelector('.sb-avatar')).toBeNull()
+    const rows = within(screen.getByTestId('superbot-messages')).getAllByRole('listitem')
+    expect(rows.at(-1)).toBe(echo)
+    const reject = screen.getByTestId('superbot-reject-ap-dup')
+    expect(reject).toBeDisabled()
+    expect(reject).toHaveClass('is-dimmed')
+    fireEvent.click(reject)
+    expect(host.commandCalls().filter((call) => call.type === 'decide')).toHaveLength(1)
+  })
+
+  it('keeps the chosen option selected with a checkmark, dims the other, and is session-only', async () => {
+    const approval = {
+      id: 'ap-local',
+      title: '确认动作：send_channel',
+      preview: '向 值班群 发送「今晚发布」',
+      expiresAt: Date.now() + 120_000,
+    }
+    const host = installHost({
+      snapshot: disabledSnapshot({
+        enabled: true,
+        messages: [
+          { id: 'm1', role: 'user', text: '今晚发布吗？', at: 1000 },
+          { id: 'm2', role: 'assistant', text: '请确认是否发送。', at: 2000 },
+        ],
+        approvals: [approval],
+      }),
+    })
+    const user = userEvent.setup()
+    const view = renderAt()
+    await screen.findByTestId('superbot-message-m2')
+    await user.click(screen.getByTestId('superbot-reject-ap-local'))
+    await waitFor(() =>
+      expect(screen.getByTestId('superbot-approval-ap-local')).toHaveAttribute(
+        'data-selected',
+        'reject',
+      ),
+    )
+    const card = screen.getByTestId('superbot-approval-ap-local')
+    const selected = screen.getByTestId('superbot-reject-ap-local')
+    const other = screen.getByTestId('superbot-approve-ap-local')
+    expect(card.closest('.sb-message')).toBe(screen.getByTestId('superbot-message-m2'))
+    expect(card).toHaveAttribute('data-resolved', 'true')
+    expect(selected).toHaveClass('is-selected')
+    expect(selected).toBeDisabled()
+    expect(selected).toHaveAttribute('aria-pressed', 'true')
+    expect(selected.querySelector('.sb-approval-check')).not.toBeNull()
+    expect(other).toHaveClass('is-dimmed')
+    expect(other).toBeDisabled()
+    expect(other).toHaveAttribute('aria-pressed', 'false')
+    const echo = screen.getByTestId('superbot-choice-echo-ap-local')
+    expect(echo).toHaveAttribute('data-role', 'user')
+    expect(echo).toHaveTextContent('拒绝')
+    expect(echo.querySelector('.sb-bubble-user')).not.toBeNull()
+    fireEvent.click(selected)
+    fireEvent.click(other)
+    expect(host.commandCalls().filter((call) => call.type === 'decide')).toHaveLength(1)
+
+    // Local optimistic state only: remounting reads the host snapshot (no fake persistence).
+    view.unmount()
+    renderAt()
+    await screen.findByTestId('superbot-page')
+    await waitFor(() => expect(screen.queryByTestId('superbot-approval-ap-local')).toBeNull())
+    expect(screen.queryByTestId('superbot-choice-echo-ap-local')).toBeNull()
+  })
+
+  it('shows a real jump-to-latest chip only when scrolled up and returns to the newest message', async () => {
+    installHost({
+      snapshot: disabledSnapshot({
+        enabled: true,
+        messages: [{ id: 'm1', role: 'assistant', text: '很早的消息', at: 1000 }],
+      }),
+    })
+    renderAt()
+    await screen.findByTestId('superbot-message-m1')
+    const timeline = screen.getByTestId('superbot-timeline')
+    Object.defineProperty(timeline, 'scrollHeight', { configurable: true, value: 1200 })
+    Object.defineProperty(timeline, 'clientHeight', { configurable: true, value: 400 })
+    timeline.scrollTop = 100
+    fireEvent.scroll(timeline)
+    const jump = await screen.findByTestId('superbot-jump-latest')
+    expect(jump).toHaveTextContent('回到最新')
+    const user = userEvent.setup()
+    await user.click(jump)
+    expect(timeline.scrollTop).toBe(1200)
+    expect(screen.queryByTestId('superbot-jump-latest')).toBeNull()
+  })
+
+  it('declares a full-height chat layout, distinct bubbles and narrow breakpoints without raw colours', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/pages/superbot/superbot.css'), 'utf8')
+    expect(css).toMatch(/\.sb-page\s*\{[^}]*display:\s*flex/s)
+    expect(css).toMatch(/\.sb-page\s*\{[^}]*height:\s*100%/s)
+    expect(css).toMatch(/\.sb-stream\s*\{[^}]*overflow-y:\s*auto/s)
+    expect(css).toMatch(/\.sb-composer-wrap\s*\{[^}]*flex:\s*none/s)
+    expect(css).toContain('@media (max-width: 900px)')
+    expect(css).toContain('@media (max-width: 620px)')
+    expect(css).toMatch(/\.sb-settings-pop\s*\{[^}]*position:\s*absolute/s)
+    for (const selector of [
+      '.sb-bubble-user',
+      '.sb-bubble-assistant',
+      '.sb-bubble-followup',
+      '.sb-bubble-attachments',
+      '.sb-system-chip',
+      '.sb-inline-group',
+      '.sb-approval',
+      '.sb-jump-latest',
+      '.sb-layout.has-side',
+    ]) {
+      expect(css, selector).toContain(selector)
+    }
+    expect(css).not.toContain('.sb-avatar')
+    expect(css).not.toContain('.sb-message-meta')
+    expect(css).not.toContain('.sb-inline-heading')
+    expect(css).toContain('.sb-approval-choice')
+    expect(css).toContain('.sb-approval-choice.is-selected')
+    expect(css).toContain('.sb-approval-choice.is-dimmed')
+    expect(css).toContain('.sb-approval-check')
+    expect(css).toContain('.sb-approval-meta')
+    const approvalBlock = css.slice(
+      css.indexOf('.sb-approval {'),
+      css.indexOf('}', css.indexOf('.sb-approval {')),
+    )
+    expect(approvalBlock).toMatch(/border:\s*0/)
+    expect(approvalBlock).not.toContain('--warn-soft')
+    const taskBlock = css.slice(css.indexOf('.sb-task {'), css.indexOf('}', css.indexOf('.sb-task {')))
+    expect(taskBlock).toMatch(/border:\s*0/)
+    for (const selector of ['.sb-bubble-user', '.sb-bubble-assistant', '.sb-bubble-followup']) {
+      const index = css.indexOf(`${selector} {`)
+      expect(index, selector).toBeGreaterThanOrEqual(0)
+      expect(css.slice(index, css.indexOf('}', index))).toMatch(/border-radius/)
+    }
+    expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b|\b(?:rgb|rgba|hsl|hsla|oklch|oklab|lab|lch)\(/)
   })
 })
 
@@ -931,6 +1383,7 @@ describe('right-side browser pane wiring', () => {
     expect(screen.queryByTestId('superbot-browser-close')).toBeNull()
 
     const user = userEvent.setup()
+    await waitFor(() => expect(host.listenerCount('anvil://browser-show')).toBe(1))
     await act(async () => {
       host.triggerEvent('anvil://browser-show', {
         url: 'https://example.test/handoff',

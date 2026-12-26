@@ -1,0 +1,345 @@
+{
+  "evidence": "After a real superbot_submit_credential submission the modal closed and the accounts.google.com card shows 已保存 with a check icon and disabled re-add button; the second request remains 添加.",
+  "windowBounds": {
+    "width": 1180,
+    "height": 820
+  },
+  "source": ".tmp/superbot-credential/ax/raw-20-clean-saved.json (ignored worktree capture)",
+  "roleCounts": {
+    "article": 4,
+    "button": 11,
+    "combobox": 2,
+    "complementary": 2,
+    "group": 33,
+    "heading": 6,
+    "link": 4,
+    "main": 1,
+    "menu": 1,
+    "radiobutton": 4,
+    "scrollarea": 1,
+    "statictext": 45,
+    "switch": 1,
+    "tablist": 1,
+    "tabpanel": 1,
+    "textfield": 2,
+    "webarea": 1,
+    "window": 1
+  },
+  "controls": [
+    {
+      "role": "window",
+      "name": "Anvil",
+      "states": [
+        "focused"
+      ]
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "scrollarea"
+    },
+    {
+      "role": "webarea",
+      "name": "超级 Bot · Anvil"
+    },
+    {
+      "role": "complementary",
+      "domId": "sidebar"
+    },
+    {
+      "role": "button",
+      "name": "搜索",
+      "domId": "sidebar-search"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "link",
+      "name": "工作台",
+      "domId": "nav-workbench"
+    },
+    {
+      "role": "link",
+      "name": "对话",
+      "domId": "nav-chat"
+    },
+    {
+      "role": "link",
+      "name": "会议",
+      "domId": "nav-meetings"
+    },
+    {
+      "role": "link",
+      "name": "超级 Bot",
+      "domId": "nav-superbot"
+    },
+    {
+      "role": "combobox",
+      "name": "工具与自动化",
+      "domId": "nav-tools-trigger",
+      "states": [
+        "readonly"
+      ]
+    },
+    {
+      "role": "menu",
+      "name": "工具与自动化",
+      "domId": "tools-menu"
+    },
+    {
+      "role": "group",
+      "name": "历史会话"
+    },
+    {
+      "role": "button",
+      "name": "新会话"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "textfield",
+      "name": "搜索会话或项目…",
+      "domId": "chat-history-search"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "switch",
+      "name": "显示已归档",
+      "value": "0"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group",
+      "states": [
+        "offscreen"
+      ]
+    },
+    {
+      "role": "group",
+      "name": "本地运行时"
+    },
+    {
+      "role": "group",
+      "name": "本地工作区"
+    },
+    {
+      "role": "main",
+      "name": "主内容"
+    },
+    {
+      "role": "heading",
+      "name": "超级 Bot"
+    },
+    {
+      "role": "combobox",
+      "name": "设置",
+      "states": [
+        "readonly"
+      ]
+    },
+    {
+      "role": "button",
+      "name": "隐藏侧栏",
+      "states": [
+        "expanded"
+      ]
+    },
+    {
+      "role": "button",
+      "name": "停用超级 Bot"
+    },
+    {
+      "role": "group",
+      "name": "时间线"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group",
+      "name": "任务"
+    },
+    {
+      "role": "heading",
+      "name": "任务"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "heading",
+      "name": "登录 accounts.google.com"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "heading",
+      "name": "登录 accounts.google.com"
+    },
+    {
+      "role": "button",
+      "name": "已保存",
+      "states": [
+        "disabled"
+      ]
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "heading",
+      "name": "登录 login.example.test"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "heading",
+      "name": "登录 login.example.test"
+    },
+    {
+      "role": "button",
+      "name": "添加"
+    },
+    {
+      "role": "textfield",
+      "name": "给超级 Bot 的消息",
+      "domId": "sb-composer"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "button",
+      "name": "发送",
+      "states": [
+        "disabled"
+      ]
+    },
+    {
+      "role": "complementary",
+      "name": "快捷面板",
+      "domId": "sb-sidebar"
+    },
+    {
+      "role": "tablist",
+      "name": "快捷面板标签"
+    },
+    {
+      "role": "radiobutton",
+      "name": "预定任务",
+      "domId": "sb-side-tab-schedules",
+      "states": [
+        "checked",
+        "selected"
+      ]
+    },
+    {
+      "role": "radiobutton",
+      "name": "批准记录",
+      "domId": "sb-side-tab-approvals"
+    },
+    {
+      "role": "radiobutton",
+      "name": "人设",
+      "domId": "sb-side-tab-persona"
+    },
+    {
+      "role": "radiobutton",
+      "name": "记忆",
+      "domId": "sb-side-tab-memory"
+    },
+    {
+      "role": "tabpanel",
+      "name": "预定任务",
+      "domId": "sb-side-panel-schedules"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "button",
+      "name": "查看所有预定任务"
+    },
+    {
+      "role": "button",
+      "name": "Close"
+    },
+    {
+      "role": "button",
+      "name": "Full Screen"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "button",
+      "name": "Minimize"
+    }
+  ]
+}

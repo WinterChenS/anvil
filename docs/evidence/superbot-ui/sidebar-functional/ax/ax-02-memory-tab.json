@@ -1,0 +1,165 @@
+{
+  "evidence": "Sanitized interactive-only AX snapshot from the isolated AnvilDeskSuperbotSidebar window. Static text is omitted by -i; text-field values are reduced to lengths; no prompt, completion, thinking, credential or memory content is included; only UI labels, roles, DOM ids and state remain.",
+  "windowId": "w-49864",
+  "windowBounds": {
+    "width": 1180,
+    "height": 820
+  },
+  "source": ".tmp/superbot-sidebar/ax/raw-03-memory-tab.json (ignored worktree log)",
+  "roleCounts": {
+    "window": 1,
+    "group": 5,
+    "scrollarea": 1,
+    "webarea": 1,
+    "complementary": 2,
+    "button": 10,
+    "link": 4,
+    "combobox": 2,
+    "menu": 1,
+    "textfield": 2,
+    "switch": 1,
+    "main": 1,
+    "status": 1,
+    "tablist": 1,
+    "radiobutton": 4,
+    "tabpanel": 1
+  },
+  "controls": [
+    {
+      "role": "webarea",
+      "name": "超级 Bot · Anvil"
+    },
+    {
+      "role": "button",
+      "name": "搜索",
+      "domId": "sidebar-search"
+    },
+    {
+      "role": "link",
+      "name": "工作台",
+      "domId": "nav-workbench"
+    },
+    {
+      "role": "link",
+      "name": "对话",
+      "domId": "nav-chat"
+    },
+    {
+      "role": "link",
+      "name": "会议",
+      "domId": "nav-meetings"
+    },
+    {
+      "role": "link",
+      "name": "超级 Bot",
+      "domId": "nav-superbot"
+    },
+    {
+      "role": "combobox",
+      "name": "工具与自动化"
+    },
+    {
+      "role": "menu",
+      "name": "工具与自动化"
+    },
+    {
+      "role": "group",
+      "name": "历史会话"
+    },
+    {
+      "role": "button",
+      "name": "新会话"
+    },
+    {
+      "role": "textfield",
+      "name": "搜索会话或项目…",
+      "domId": "chat-history-search"
+    },
+    {
+      "role": "switch",
+      "name": "显示已归档"
+    },
+    {
+      "role": "main",
+      "name": "主内容"
+    },
+    {
+      "role": "combobox",
+      "name": "设置"
+    },
+    {
+      "role": "button",
+      "name": "隐藏侧栏"
+    },
+    {
+      "role": "button",
+      "name": "启用超级 Bot"
+    },
+    {
+      "role": "group",
+      "name": "时间线"
+    },
+    {
+      "role": "button",
+      "name": "启用并开始对话"
+    },
+    {
+      "role": "textfield",
+      "name": "给超级 Bot 的消息",
+      "domId": "sb-composer"
+    },
+    {
+      "role": "button",
+      "name": "发送"
+    },
+    {
+      "role": "complementary",
+      "name": "快捷面板"
+    },
+    {
+      "role": "tablist",
+      "name": "快捷面板标签"
+    },
+    {
+      "role": "radiobutton",
+      "name": "预定任务",
+      "domId": "sb-side-tab-schedules"
+    },
+    {
+      "role": "radiobutton",
+      "name": "批准记录",
+      "domId": "sb-side-tab-approvals"
+    },
+    {
+      "role": "radiobutton",
+      "name": "人设",
+      "domId": "sb-side-tab-persona"
+    },
+    {
+      "role": "radiobutton",
+      "name": "记忆",
+      "domId": "sb-side-tab-memory"
+    },
+    {
+      "role": "tabpanel",
+      "name": "记忆",
+      "domId": "sb-side-panel-memory"
+    },
+    {
+      "role": "button",
+      "name": "管理记忆"
+    },
+    {
+      "role": "button",
+      "name": "Close"
+    },
+    {
+      "role": "button",
+      "name": "Full Screen"
+    },
+    {
+      "role": "button",
+      "name": "Minimize"
+    }
+  ]
+}

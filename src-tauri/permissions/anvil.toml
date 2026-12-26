@@ -986,3 +986,11 @@ commands.allow = ["superbot_snapshot"]
 identifier = "allow-superbot-command"
 description = "Allows sending one validated super Bot command from the trusted main window (configure/send/steer/stop/handoff/decide/activity/visible)."
 commands.allow = ["superbot_command"]
+
+# SUPERBOT credential handoff: only the trusted main window may submit one
+# login credential request to the host's encrypted credential store. The
+# browser pane and any other webview get no such permission and no HTTP path.
+[[permission]]
+identifier = "allow-superbot-submit-credential"
+description = "Allows submitting one bounded login credential request from the trusted main window to the host's encrypted credential store; values are never returned or logged."
+commands.allow = ["superbot_submit_credential"]

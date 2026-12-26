@@ -1,0 +1,460 @@
+{
+  "evidence": "Sanitized interactive-only AX snapshot immediately after choosing an option: selected option checked/disabled, other option present, real user echo appended, no completion or thinking text.",
+  "windowBounds": {
+    "width": 1180,
+    "height": 820
+  },
+  "source": ".tmp/superbot-rich-cards/ax/raw-10-after-choose.json (ignored worktree log)",
+  "roleCounts": {
+    "window": 1,
+    "group": 47,
+    "scrollarea": 2,
+    "webarea": 2,
+    "complementary": 2,
+    "button": 18,
+    "statictext": 69,
+    "link": 4,
+    "combobox": 2,
+    "menu": 1,
+    "textfield": 2,
+    "switch": 3,
+    "main": 2,
+    "heading": 11,
+    "status": 2,
+    "article": 8,
+    "tablist": 1,
+    "radiobutton": 4,
+    "tabpanel": 1,
+    "banner": 1,
+    "scrollbar": 2
+  },
+  "controls": [
+    {
+      "role": "window",
+      "name": "Anvil"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "scrollarea"
+    },
+    {
+      "role": "webarea",
+      "name": "超级 Bot · Anvil",
+      "states": [
+        "focused"
+      ]
+    },
+    {
+      "role": "complementary",
+      "domId": "sidebar"
+    },
+    {
+      "role": "button",
+      "name": "搜索",
+      "domId": "sidebar-search"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "link",
+      "name": "工作台",
+      "domId": "nav-workbench"
+    },
+    {
+      "role": "link",
+      "name": "对话",
+      "domId": "nav-chat"
+    },
+    {
+      "role": "link",
+      "name": "会议",
+      "domId": "nav-meetings"
+    },
+    {
+      "role": "link",
+      "name": "超级 Bot",
+      "domId": "nav-superbot"
+    },
+    {
+      "role": "combobox",
+      "name": "工具与自动化",
+      "domId": "nav-tools-trigger"
+    },
+    {
+      "role": "menu",
+      "name": "工具与自动化",
+      "domId": "tools-menu"
+    },
+    {
+      "role": "group",
+      "name": "历史会话"
+    },
+    {
+      "role": "button",
+      "name": "新会话"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "textfield",
+      "name": "搜索会话或项目…",
+      "domId": "chat-history-search"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "switch",
+      "name": "显示已归档"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group",
+      "name": "本地运行时"
+    },
+    {
+      "role": "group",
+      "name": "本地工作区"
+    },
+    {
+      "role": "main",
+      "name": "主内容"
+    },
+    {
+      "role": "heading",
+      "name": "超级 Bot"
+    },
+    {
+      "role": "combobox",
+      "name": "设置"
+    },
+    {
+      "role": "button",
+      "name": "隐藏侧栏",
+      "states": [
+        "expanded"
+      ]
+    },
+    {
+      "role": "button",
+      "name": "停用超级 Bot"
+    },
+    {
+      "role": "group",
+      "name": "时间线"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "heading",
+      "name": "是否继续跟进发布检查"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group",
+      "name": "是否继续跟进发布检查"
+    },
+    {
+      "role": "switch",
+      "name": "继续跟进发布检查",
+      "states": [
+        "disabled",
+        "checked"
+      ]
+    },
+    {
+      "role": "switch",
+      "name": "先停在当前结果",
+      "states": [
+        "disabled"
+      ]
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group",
+      "name": "任务"
+    },
+    {
+      "role": "heading",
+      "name": "任务"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "heading",
+      "name": "动作 create_schedule"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "heading",
+      "name": "每日站会提醒"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "button",
+      "name": "查看预定任务"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "heading",
+      "name": "动作 read_session"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "button",
+      "name": "打开 HTML 页面"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "button",
+      "name": "查看图片"
+    },
+    {
+      "role": "button",
+      "name": "查看图片"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "heading",
+      "name": "bundle.zip"
+    },
+    {
+      "role": "button",
+      "name": "打开"
+    },
+    {
+      "role": "button",
+      "name": "在文件夹中显示"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "heading",
+      "name": "summary.pdf"
+    },
+    {
+      "role": "button",
+      "name": "打开"
+    },
+    {
+      "role": "button",
+      "name": "在文件夹中显示"
+    },
+    {
+      "role": "button",
+      "name": "回到最新"
+    },
+    {
+      "role": "textfield",
+      "name": "给超级 Bot 的消息",
+      "domId": "sb-composer"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "button",
+      "name": "发送",
+      "states": [
+        "disabled"
+      ]
+    },
+    {
+      "role": "complementary",
+      "name": "快捷面板",
+      "domId": "sb-sidebar"
+    },
+    {
+      "role": "tablist",
+      "name": "快捷面板标签"
+    },
+    {
+      "role": "radiobutton",
+      "name": "预定任务",
+      "domId": "sb-side-tab-schedules",
+      "states": [
+        "checked",
+        "selected"
+      ]
+    },
+    {
+      "role": "radiobutton",
+      "name": "批准记录",
+      "domId": "sb-side-tab-approvals"
+    },
+    {
+      "role": "radiobutton",
+      "name": "人设",
+      "domId": "sb-side-tab-persona"
+    },
+    {
+      "role": "radiobutton",
+      "name": "记忆",
+      "domId": "sb-side-tab-memory"
+    },
+    {
+      "role": "tabpanel",
+      "name": "预定任务",
+      "domId": "sb-side-panel-schedules"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "button",
+      "name": "查看所有预定任务"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "scrollarea"
+    },
+    {
+      "role": "webarea",
+      "name": "Anvil 项目材料预览"
+    },
+    {
+      "role": "heading",
+      "name": "Anvil 项目材料预览"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "main"
+    },
+    {
+      "role": "heading",
+      "name": "本周进展"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "heading",
+      "name": "下一步"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "button",
+      "name": "Close"
+    },
+    {
+      "role": "button",
+      "name": "Full Screen"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "button",
+      "name": "Minimize"
+    }
+  ]
+}

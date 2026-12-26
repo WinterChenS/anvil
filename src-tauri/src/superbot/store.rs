@@ -8,12 +8,16 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub(crate) const MAX_MESSAGES: usize = 200;
 pub(crate) const MAX_TASKS: usize = 100;
 pub(crate) const MAX_PENDING: usize = 50;
 pub(crate) const MAX_FOLLOWED: usize = 200;
 pub(crate) const MAX_RESOLVED_APPROVALS: usize = 200;
+pub(crate) const MAX_APPROVAL_HISTORY: usize = 100;
+pub(crate) const MAX_PENDING_HISTORY: usize = 100;
+pub(crate) const MAX_TASK_ATTACHMENTS: usize = 8;
 pub(crate) const MAX_TEXT_CHARS: usize = 16_000;
 
 /// Persisted switches. Defaults: enabled off, proactive off, idle 60 minutes.
@@ -47,7 +51,7 @@ pub(crate) struct Message {
 }
 
 /// One browser/action task as shown in the timeline.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Task {
     pub id: String,
@@ -65,7 +69,17 @@ pub(crate) struct Task {
     /// Host-owned native run id for a generic subagent task, when started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
-}
+    /// Host-derived rich attachment cards from this task's real action result.
+    /// Empty for browser tasks, failed actions and older saved tasks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Value>,
+    /// Assistant message the task was requested from; absent on older saved
+    /// tasks and when the turn produced no assistant reply.
+    #[serde(default)]
+    pub anchor_message_id: Option<String>,
+    /// Host time the task was created (Unix ms); 0 on older saved tasks.
+    #[serde(default)]
+    pub created_at: i64,}
 
 /// A pending decision recorded by the main bot for proactive follow-up.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +93,10 @@ pub(crate) struct Pending {
     pub options: Vec<String>,
     pub next: String,
     pub at: i64,
+    /// Assistant message the pending card was attached to when recorded;
+    /// absent on older entries and when no assistant reply exists yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_message_id: Option<String>,
 }
 
 /// De-duplication record: one pending item was already followed up at `at`.
@@ -87,6 +105,50 @@ pub(crate) struct Pending {
 pub(crate) struct Followed {
     pub key: String,
     pub at: i64,
+}
+
+/// One chosen pending decision kept for the trusted UI history.
+///
+/// Only display-safe fields: the pending card is restored from these bounded,
+/// host-redacted fields and the user's echo is the real appended user message.
+/// `id` is the pending id and de-duplication key; one pending chooses once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingChoice {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub background: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub next: String,
+    pub selected_index: u32,
+    pub selected_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_message_id: Option<String>,
+    pub at: i64,
+}
+
+/// One resolved approval decision kept for the trusted UI history.
+///
+/// Only display-safe fields: no prepared payload, token, preconditions or
+/// secrets. `preview` is host-redacted before storage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ApprovalHistory {
+    /// The host approval id. Reused as the de-duplication key.
+    pub id: String,
+    pub task_id: String,
+    /// Assistant message the approval card was attached to; absent on older
+    /// entries and in snapshots built without an assistant message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_message_id: Option<String>,
+    pub title: String,
+    pub preview: String,
+    /// `approved` | `rejected` | `expired`.
+    pub decision: String,
+    pub decided_at: i64,
 }
 
 /// Everything that survives a restart. Pending approvals are deliberately not
@@ -108,6 +170,10 @@ pub(crate) struct Persisted {
     pub last_followup_day: Option<String>,
     #[serde(default)]
     pub resolved_approvals: Vec<String>,
+    #[serde(default)]
+    pub approval_history: Vec<ApprovalHistory>,
+    #[serde(default)]
+    pub pending_history: Vec<PendingChoice>,
     #[serde(default)]
     pub seq: u64,
 }
@@ -136,8 +202,33 @@ impl Persisted {
             let drain = self.resolved_approvals.len() - MAX_RESOLVED_APPROVALS;
             self.resolved_approvals.drain(0..drain);
         }
+        if self.approval_history.len() > MAX_APPROVAL_HISTORY {
+            let drain = self.approval_history.len() - MAX_APPROVAL_HISTORY;
+            self.approval_history.drain(0..drain);
+        }
+        if self.pending_history.len() > MAX_PENDING_HISTORY {
+            let drain = self.pending_history.len() - MAX_PENDING_HISTORY;
+            self.pending_history.drain(0..drain);
+        }
         for message in &mut self.messages {
             message.text = truncate_chars(&message.text, MAX_TEXT_CHARS);
+        }
+        for task in &mut self.tasks {
+            let task_id = task.id.clone();
+            task.attachments = task
+                .attachments
+                .drain(..)
+                .filter_map(|attachment| {
+                    if attachment.get("kind").and_then(serde_json::Value::as_str)
+                        == Some("credential_request")
+                    {
+                        super::credential::sanitize_persisted_attachment(&attachment, &task_id)
+                    } else {
+                        Some(attachment)
+                    }
+                })
+                .collect();
+            task.attachments.truncate(MAX_TASK_ATTACHMENTS);
         }
     }
 }

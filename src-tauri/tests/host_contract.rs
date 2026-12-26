@@ -1090,7 +1090,8 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-meeting-export-audio",
             "allow-meeting-install-skill",
             "allow-superbot-snapshot",
-            "allow-superbot-command"
+            "allow-superbot-command",
+            "allow-superbot-submit-credential"
         ]
     );
     // The window chrome is granted one verb at a time: the page draws its own

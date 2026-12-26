@@ -1,0 +1,695 @@
+{
+  "evidence": "Sanitized interactive-only AX snapshot after clicking 查看预定任务: the real /schedules page lists the seeded schedules and selects 每日站会提醒 from the ?schedule= query.",
+  "windowBounds": {
+    "width": 1180,
+    "height": 820
+  },
+  "source": ".tmp/superbot-rich-cards/ax/raw-08-schedules-selected.json (ignored worktree log)",
+  "roleCounts": {
+    "window": 1,
+    "group": 48,
+    "scrollarea": 2,
+    "webarea": 2,
+    "complementary": 1,
+    "button": 13,
+    "statictext": 133,
+    "link": 4,
+    "combobox": 3,
+    "menu": 1,
+    "textfield": 2,
+    "switch": 38,
+    "main": 2,
+    "heading": 10,
+    "table": 1,
+    "row": 4,
+    "cell": 45,
+    "column": 5,
+    "list": 1,
+    "term": 4,
+    "banner": 1,
+    "scrollbar": 2
+  },
+  "controls": [
+    {
+      "role": "window",
+      "name": "Anvil"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "scrollarea"
+    },
+    {
+      "role": "webarea",
+      "name": "定时任务 · Anvil",
+      "states": [
+        "focused"
+      ]
+    },
+    {
+      "role": "complementary",
+      "domId": "sidebar"
+    },
+    {
+      "role": "button",
+      "name": "搜索",
+      "domId": "sidebar-search"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "link",
+      "name": "工作台",
+      "domId": "nav-workbench"
+    },
+    {
+      "role": "link",
+      "name": "对话",
+      "domId": "nav-chat"
+    },
+    {
+      "role": "link",
+      "name": "会议",
+      "domId": "nav-meetings"
+    },
+    {
+      "role": "link",
+      "name": "超级 Bot",
+      "domId": "nav-superbot"
+    },
+    {
+      "role": "combobox",
+      "name": "工具与自动化",
+      "domId": "nav-tools-trigger"
+    },
+    {
+      "role": "menu",
+      "name": "工具与自动化",
+      "domId": "tools-menu"
+    },
+    {
+      "role": "group",
+      "name": "历史会话"
+    },
+    {
+      "role": "button",
+      "name": "新会话"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "textfield",
+      "name": "搜索会话或项目…",
+      "domId": "chat-history-search"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "switch",
+      "name": "显示已归档"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group",
+      "name": "本地运行时"
+    },
+    {
+      "role": "group",
+      "name": "本地工作区"
+    },
+    {
+      "role": "main",
+      "name": "主内容"
+    },
+    {
+      "role": "heading",
+      "name": "定时任务"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "button",
+      "name": "全部暂停"
+    },
+    {
+      "role": "button",
+      "name": "新建任务"
+    },
+    {
+      "role": "group",
+      "name": "定时任务"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "textfield",
+      "name": "按任务名或 Bot 搜索"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "combobox",
+      "name": "执行 Bot"
+    },
+    {
+      "role": "combobox",
+      "name": "状态"
+    },
+    {
+      "role": "heading",
+      "name": "任务列表"
+    },
+    {
+      "role": "row",
+      "name": "任务 计划 执行 Bot 上次运行 启用"
+    },
+    {
+      "role": "cell",
+      "name": "任务"
+    },
+    {
+      "role": "cell",
+      "name": "计划"
+    },
+    {
+      "role": "cell",
+      "name": "执行 Bot"
+    },
+    {
+      "role": "cell",
+      "name": "上次运行"
+    },
+    {
+      "role": "cell",
+      "name": "启用"
+    },
+    {
+      "role": "row",
+      "name": "每日站会提醒 下次 12/28 09:00 Anvil auto/deepseek-v4.1-flash 未运行 —"
+    },
+    {
+      "role": "cell",
+      "name": "每日站会提醒 汇总今日进度"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "cell",
+      "name": "0 9 * * 1-5 下次 12/28 09:00"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "cell",
+      "name": "Anvil auto/deepseek-v4.1-flash"
+    },
+    {
+      "role": "cell",
+      "name": "未运行 —"
+    },
+    {
+      "role": "switch",
+      "name": "启用 每日站会提醒",
+      "states": [
+        "checked"
+      ]
+    },
+    {
+      "role": "row",
+      "name": "周报汇总 下次 12/28 18:00 Anvil auto/deepseek-v4.1-flash 未运行 —"
+    },
+    {
+      "role": "cell",
+      "name": "周报汇总 整理本周周报"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "cell",
+      "name": "0 18 * * 5 下次 12/28 18:00"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "cell",
+      "name": "Anvil auto/deepseek-v4.1-flash"
+    },
+    {
+      "role": "cell",
+      "name": "未运行 —"
+    },
+    {
+      "role": "switch",
+      "name": "启用 周报汇总",
+      "states": [
+        "checked"
+      ]
+    },
+    {
+      "role": "row",
+      "name": "已停用的归档任务 已暂停 Anvil auto/deepseek-v4.1-flash 未运行 —"
+    },
+    {
+      "role": "cell",
+      "name": "已停用的归档任务 归档日志"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "cell",
+      "name": "30 7 * * * 已暂停"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "cell",
+      "name": "Anvil auto/deepseek-v4.1-flash"
+    },
+    {
+      "role": "cell",
+      "name": "未运行 —"
+    },
+    {
+      "role": "switch",
+      "name": "启用 已停用的归档任务"
+    },
+    {
+      "role": "cell",
+      "name": "任务"
+    },
+    {
+      "role": "cell",
+      "name": "每日站会提醒 汇总今日进度"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "cell",
+      "name": "周报汇总 整理本周周报"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "cell",
+      "name": "已停用的归档任务 归档日志"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "cell",
+      "name": "计划"
+    },
+    {
+      "role": "cell",
+      "name": "0 9 * * 1-5 下次 12/28 09:00"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "cell",
+      "name": "0 18 * * 5 下次 12/28 18:00"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "cell",
+      "name": "30 7 * * * 已暂停"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "cell",
+      "name": "执行 Bot"
+    },
+    {
+      "role": "cell",
+      "name": "Anvil auto/deepseek-v4.1-flash"
+    },
+    {
+      "role": "cell",
+      "name": "Anvil auto/deepseek-v4.1-flash"
+    },
+    {
+      "role": "cell",
+      "name": "Anvil auto/deepseek-v4.1-flash"
+    },
+    {
+      "role": "cell",
+      "name": "上次运行"
+    },
+    {
+      "role": "cell",
+      "name": "未运行 —"
+    },
+    {
+      "role": "cell",
+      "name": "未运行 —"
+    },
+    {
+      "role": "cell",
+      "name": "未运行 —"
+    },
+    {
+      "role": "cell",
+      "name": "启用"
+    },
+    {
+      "role": "switch",
+      "name": "启用 每日站会提醒",
+      "states": [
+        "checked"
+      ]
+    },
+    {
+      "role": "switch",
+      "name": "启用 周报汇总",
+      "states": [
+        "checked"
+      ]
+    },
+    {
+      "role": "switch",
+      "name": "启用 已停用的归档任务"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "cell",
+      "name": "任务"
+    },
+    {
+      "role": "cell",
+      "name": "计划"
+    },
+    {
+      "role": "cell",
+      "name": "执行 Bot"
+    },
+    {
+      "role": "cell",
+      "name": "上次运行"
+    },
+    {
+      "role": "cell",
+      "name": "启用"
+    },
+    {
+      "role": "heading",
+      "name": "每日站会提醒"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "button",
+      "name": "立即运行"
+    },
+    {
+      "role": "button",
+      "name": "编辑配置"
+    },
+    {
+      "role": "button",
+      "name": "cron"
+    },
+    {
+      "role": "heading",
+      "name": "近 7 日运行"
+    },
+    {
+      "role": "heading",
+      "name": "运行日历"
+    },
+    {
+      "role": "button",
+      "name": "上个月"
+    },
+    {
+      "role": "heading",
+      "name": "2026年12月"
+    },
+    {
+      "role": "button",
+      "name": "下个月"
+    },
+    {
+      "role": "button",
+      "name": "今天"
+    },
+    {
+      "role": "group",
+      "name": "2026年12月"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月1日 星期二：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月2日 星期三：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月3日 星期四：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月4日 星期五：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月5日 星期六：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月6日 星期日：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月7日 星期一：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月8日 星期二：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月9日 星期三：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月10日 星期四：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月11日 星期五：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月12日 星期六：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月13日 星期日：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月14日 星期一：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月15日 星期二：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月16日 星期三：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月17日 星期四：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月18日 星期五：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月19日 星期六：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月20日 星期日：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月21日 星期一：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月22日 星期二：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月23日 星期三：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月24日 星期四：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月25日 星期五：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月26日 星期六（今天）：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次",
+      "states": [
+        "checked"
+      ]
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月27日 星期日：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月28日 星期一：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月29日 星期二：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月30日 星期三：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "switch",
+      "name": "2026年12月31日 星期四：共 0 次运行，成功 0 次，失败 0 次，跳过 0 次，运行中 0 次"
+    },
+    {
+      "role": "group",
+      "name": "运行时间轴"
+    },
+    {
+      "role": "heading",
+      "name": "2026年12月26日 星期六"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "scrollarea"
+    },
+    {
+      "role": "webarea",
+      "name": "Anvil 项目材料预览"
+    },
+    {
+      "role": "heading",
+      "name": "Anvil 项目材料预览"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "main"
+    },
+    {
+      "role": "heading",
+      "name": "本周进展"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "heading",
+      "name": "下一步"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "button",
+      "name": "Close"
+    },
+    {
+      "role": "button",
+      "name": "Full Screen"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "button",
+      "name": "Minimize"
+    }
+  ]
+}

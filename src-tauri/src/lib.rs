@@ -269,4 +269,7 @@ pub const APP_COMMANDS: &[&str] = &[
     // SUPERBOT-CORE host IPC: snapshot read and one validated command entry.
     "superbot_snapshot",
     "superbot_command",
+    // SUPERBOT credential storage: the trusted main window submits one login
+    // credential request; the host encrypts and stores it, never returning values.
+    "superbot_submit_credential",
 ];

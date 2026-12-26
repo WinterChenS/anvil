@@ -20,6 +20,68 @@ export interface SuperbotMessage {
   at: number
 }
 
+export interface SuperbotScheduleAttachment {
+  kind: 'schedule'
+  scheduleId: string
+  name: string
+  cron?: string
+  nextRunAt?: string
+  detail?: string
+  recurrence?: string
+}
+
+export interface SuperbotFileAttachment {
+  kind: 'html' | 'image' | 'file'
+  name: string
+  path: string
+  relative?: string
+  ext?: string
+  typeLabel: string
+  bytes?: number
+}
+
+export type SuperbotCredentialFieldType =
+  | 'password'
+  | 'account'
+  | 'email'
+  | 'username'
+  | 'tel'
+  | 'otp'
+  | 'code'
+  | 'text'
+
+export interface SuperbotCredentialField {
+  key: string
+  type: SuperbotCredentialFieldType
+  label: string
+  placeholder?: string
+  required: boolean
+  secret: boolean
+}
+
+/** Host-derived login credential request attachment; never carries values. */
+export interface SuperbotCredentialAttachment {
+  kind: 'credential_request'
+  requestId: string
+  /** Canonical http/https origin the request was captured for. */
+  site: string
+  displaySite?: string
+  title?: string
+  actionLabel?: string
+  fields: SuperbotCredentialField[]
+  /** Unix milliseconds. */
+  createdAt: number
+  /** Unix milliseconds, or null while the request is still pending. */
+  resolvedAt: number | null
+  savedAt?: number
+  savedFields?: string[]
+}
+
+export type SuperbotAttachment =
+  | SuperbotScheduleAttachment
+  | SuperbotFileAttachment
+  | SuperbotCredentialAttachment
+
 export interface SuperbotTask {
   id: string
   kind: SuperbotTaskKind
@@ -29,7 +91,17 @@ export interface SuperbotTask {
   plan?: string[]
   step?: number
   tabId?: string
+  /** Native subagent run id bound by the host after dispatch starts. */
   runId?: string
+  /** Host-derived attachment cards; unknown future kinds are ignored here. */
+  attachments?: SuperbotAttachment[]
+  /**
+   * Assistant reply the task was requested from; `null` when the turn had no
+   * reply. Absent on older hosts (the UI then falls back deterministically).
+   */
+  anchorMessageId?: string | null
+  /** Host creation time in Unix ms; 0 on older saved tasks. */
+  createdAt?: number
 }
 
 export interface SuperbotApproval {
@@ -38,6 +110,57 @@ export interface SuperbotApproval {
   preview: string
   /** Unix milliseconds; the UI shows the host value and never assumes a TTL. */
   expiresAt: number
+  /**
+   * Assistant reply the approval card belongs to; `null` means a synthetic
+   * card without a reply. Absent on older hosts (the UI then attaches it to
+   * the latest assistant reply like the legacy layout).
+   */
+  anchorMessageId?: string | null
+  /** Host creation time in Unix ms; absent on older hosts. */
+  createdAt?: number
+}
+
+export type SuperbotApprovalDecision = 'approved' | 'rejected' | 'expired'
+
+export interface SuperbotApprovalHistoryEntry {
+  /** Approval id; the host de-duplication key. */
+  id: string
+  taskId: string
+  /** Assistant reply the decision card was attached to, when known. */
+  anchorMessageId: string | null
+  title: string
+  /** Host-redacted preview; never contains prepared payloads or tokens. */
+  preview: string
+  decision: SuperbotApprovalDecision
+  /** Unix milliseconds. */
+  decidedAt: number
+}
+
+export interface SuperbotPending {
+  /** Host pending id; the `choose_pending` key and de-duplication key. */
+  id: string
+  title: string
+  background: string
+  options: string[]
+  next: string
+  /** Unix milliseconds. */
+  at: number
+  /** Assistant reply the choice card attaches to; null means a synthetic bubble. */
+  anchorMessageId: string | null
+}
+
+export interface SuperbotPendingHistoryEntry {
+  /** Pending id; the host de-duplication key. */
+  id: string
+  title: string
+  background: string
+  options: string[]
+  next: string
+  selectedIndex: number
+  selectedText: string
+  anchorMessageId: string | null
+  /** Unix milliseconds. */
+  at: number
 }
 
 export interface SuperbotSnapshot {
@@ -48,6 +171,9 @@ export interface SuperbotSnapshot {
   messages: SuperbotMessage[]
   tasks: SuperbotTask[]
   approvals: SuperbotApproval[]
+  approvalHistory: SuperbotApprovalHistoryEntry[]
+  pending: SuperbotPending[]
+  pendingHistory: SuperbotPendingHistoryEntry[]
   capabilities: unknown
 }
 
@@ -58,8 +184,26 @@ export type SuperbotCommand =
   | { type: 'stop'; taskId?: string }
   | { type: 'handoff'; taskId: string }
   | { type: 'decide'; id: string; approve: boolean }
+  | { type: 'choose_pending'; id: string; optionIndex: number }
   | { type: 'activity' }
   | { type: 'visible'; visible: boolean }
+
+/** Trusted-UI login credential submission; values go only to the host command. */
+export interface SuperbotCredentialSubmission {
+  requestId: string
+  site: string
+  values: Record<string, string>
+  save: boolean
+}
+
+/** Sanitized host response: saved field keys only, never field values. */
+export interface SuperbotCredentialResult {
+  ok: true
+  requestId: string
+  site: string
+  savedFields: string[]
+  savedAt: number
+}
 
 function invalid(detail: string): Error {
   return new Error(`superbot snapshot: ${detail}`)
@@ -140,16 +284,232 @@ function readTask(value: unknown, index: number): SuperbotTask {
     if (typeof raw.runId !== 'string') throw invalid(`tasks[${index}].runId must be a string`)
     task.runId = raw.runId
   }
+  if (raw.attachments !== undefined) {
+    if (!Array.isArray(raw.attachments)) {
+      throw invalid(`tasks[${index}].attachments must be an array`)
+    }
+    const attachments: SuperbotAttachment[] = []
+    raw.attachments.forEach((entry, at) => {
+      const parsed = readAttachment(entry, `tasks[${index}].attachments[${at}]`)
+      if (parsed) attachments.push(parsed)
+    })
+    task.attachments = attachments
+  }
+  if (raw.anchorMessageId !== undefined) {
+    task.anchorMessageId = anchorField(raw, `tasks[${index}]`)
+  }
+  if (raw.createdAt !== undefined) {
+    const createdAt = numberField(raw, 'createdAt')
+    if (!Number.isInteger(createdAt) || createdAt < 0) {
+      throw invalid(`tasks[${index}].createdAt must be a non-negative integer`)
+    }
+    task.createdAt = createdAt
+  }
   return task
+}
+
+function readAttachment(value: unknown, label: string): SuperbotAttachment | null {
+  const raw = record(value, label)
+  const kind = stringField(raw, 'kind')
+  if (kind === 'schedule') {
+    const attachment: SuperbotScheduleAttachment = {
+      kind: 'schedule',
+      scheduleId: stringField(raw, 'scheduleId'),
+      name: stringField(raw, 'name'),
+    }
+    for (const key of ['cron', 'nextRunAt', 'detail', 'recurrence'] as const) {
+      if (raw[key] !== undefined) attachment[key] = stringField(raw, key)
+    }
+    return attachment
+  }
+  if (kind === 'html' || kind === 'image' || kind === 'file') {
+    const attachment: SuperbotFileAttachment = {
+      kind,
+      name: stringField(raw, 'name'),
+      path: stringField(raw, 'path'),
+      typeLabel: stringField(raw, 'typeLabel'),
+    }
+    if (raw.relative !== undefined) attachment.relative = stringField(raw, 'relative')
+    if (raw.ext !== undefined) attachment.ext = stringField(raw, 'ext')
+    if (raw.bytes !== undefined) {
+      const bytes = numberField(raw, 'bytes')
+      if (bytes < 0 || !Number.isInteger(bytes)) {
+        throw invalid(`${label}.bytes must be a non-negative integer`)
+      }
+      attachment.bytes = bytes
+    }
+    return attachment
+  }
+  if (kind === 'credential_request') {
+    const requestId = stringField(raw, 'requestId').trim()
+    const site = stringField(raw, 'site').trim()
+    if (!requestId) throw invalid(`${label}.requestId must not be empty`)
+    if (!site) throw invalid(`${label}.site must not be empty`)
+    if (!Array.isArray(raw.fields)) throw invalid(`${label}.fields must be an array`)
+    if (raw.fields.length === 0 || raw.fields.length > 6) {
+      throw invalid(`${label}.fields must contain 1 to 6 fields`)
+    }
+    const fields = raw.fields.map((entry, index) =>
+      readCredentialField(entry, `${label}.fields[${index}]`),
+    )
+    const seenKeys = new Set<string>()
+    for (const field of fields) {
+      if (seenKeys.has(field.key)) throw invalid(`${label}.fields has duplicate key ${field.key}`)
+      seenKeys.add(field.key)
+    }
+    const createdAt = numberField(raw, 'createdAt')
+    let resolvedAt: number | null = null
+    if (raw.resolvedAt !== undefined && raw.resolvedAt !== null) {
+      resolvedAt = numberField(raw, 'resolvedAt')
+    }
+    const attachment: SuperbotCredentialAttachment = {
+      kind: 'credential_request',
+      requestId,
+      site,
+      fields,
+      createdAt,
+      resolvedAt,
+    }
+    for (const key of ['displaySite', 'title', 'actionLabel'] as const) {
+      if (raw[key] !== undefined) attachment[key] = stringField(raw, key)
+    }
+    if (raw.savedAt !== undefined) attachment.savedAt = numberField(raw, 'savedAt')
+    if (raw.savedFields !== undefined) {
+      if (!Array.isArray(raw.savedFields) || raw.savedFields.some((key) => typeof key !== 'string')) {
+        throw invalid(`${label}.savedFields must be an array of strings`)
+      }
+      attachment.savedFields = [...(raw.savedFields as string[])]
+    }
+    return attachment
+  }
+  // Forward-compatible: a future host kind is not a broken snapshot; this UI
+  // simply does not render it yet.
+  return null
+}
+
+const CREDENTIAL_FIELD_TYPES: SuperbotCredentialFieldType[] = [
+  'password',
+  'account',
+  'email',
+  'username',
+  'tel',
+  'otp',
+  'code',
+  'text',
+]
+
+function readCredentialField(value: unknown, label: string): SuperbotCredentialField {
+  const raw = record(value, label)
+  const key = stringField(raw, 'key').trim()
+  if (!key) throw invalid(`${label}.key must not be empty`)
+  const type = stringField(raw, 'type') as SuperbotCredentialFieldType
+  if (!CREDENTIAL_FIELD_TYPES.includes(type)) throw invalid(`${label}.type is not valid`)
+  const text = stringField(raw, 'label').trim()
+  if (!text) throw invalid(`${label}.label must not be empty`)
+  const required = booleanField(raw, 'required')
+  const secret = booleanField(raw, 'secret')
+  if (type === 'password' && !secret) throw invalid(`${label}.password must be secret`)
+  const field: SuperbotCredentialField = { key, type, label: text, required, secret }
+  if (raw.placeholder !== undefined) field.placeholder = stringField(raw, 'placeholder')
+  return field
 }
 
 function readApproval(value: unknown, index: number): SuperbotApproval {
   const raw = record(value, `approvals[${index}]`)
-  return {
+  const approval: SuperbotApproval = {
     id: stringField(raw, 'id'),
     title: stringField(raw, 'title'),
     preview: stringField(raw, 'preview'),
     expiresAt: numberField(raw, 'expiresAt'),
+  }
+  if (raw.anchorMessageId !== undefined) {
+    approval.anchorMessageId = anchorField(raw, `approvals[${index}]`)
+  }
+  if (raw.createdAt !== undefined) {
+    const createdAt = numberField(raw, 'createdAt')
+    if (!Number.isInteger(createdAt) || createdAt < 0) {
+      throw invalid(`approvals[${index}].createdAt must be a non-negative integer`)
+    }
+    approval.createdAt = createdAt
+  }
+  return approval
+}
+
+function readApprovalHistory(value: unknown, index: number): SuperbotApprovalHistoryEntry {
+  const raw = record(value, `approvalHistory[${index}]`)
+  const decision = stringField(raw, 'decision')
+  if (decision !== 'approved' && decision !== 'rejected' && decision !== 'expired') {
+    throw invalid(`approvalHistory[${index}].decision is not valid`)
+  }
+  const anchor = raw.anchorMessageId
+  if (anchor !== undefined && anchor !== null && typeof anchor !== 'string') {
+    throw invalid(`approvalHistory[${index}].anchorMessageId must be a string or null`)
+  }
+  return {
+    id: stringField(raw, 'id'),
+    taskId: stringField(raw, 'taskId'),
+    anchorMessageId: typeof anchor === 'string' ? anchor : null,
+    title: stringField(raw, 'title'),
+    preview: stringField(raw, 'preview'),
+    decision,
+    decidedAt: numberField(raw, 'decidedAt'),
+  }
+}
+
+function stringArrayField(raw: Record<string, unknown>, key: string): string[] {
+  const value = raw[key]
+  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
+    throw invalid(`${key} must be an array of strings`)
+  }
+  return [...(value as string[])]
+}
+
+/**
+ * Options are optional shortcuts in the generic card schema: a missing or
+ * null list is tolerated as an empty list while a present list stays strict.
+ */
+function optionalStringArrayField(raw: Record<string, unknown>, key: string): string[] {
+  if (raw[key] === undefined || raw[key] === null) return []
+  return stringArrayField(raw, key)
+}
+
+function anchorField(raw: Record<string, unknown>, label: string): string | null {
+  const anchor = raw.anchorMessageId
+  if (anchor !== undefined && anchor !== null && typeof anchor !== 'string') {
+    throw invalid(`${label}.anchorMessageId must be a string or null`)
+  }
+  return typeof anchor === 'string' ? anchor : null
+}
+
+function readPending(value: unknown, index: number): SuperbotPending {
+  const raw = record(value, `pending[${index}]`)
+  return {
+    id: stringField(raw, 'id'),
+    title: stringField(raw, 'title'),
+    background: stringField(raw, 'background'),
+    options: optionalStringArrayField(raw, 'options'),
+    next: stringField(raw, 'next'),
+    at: numberField(raw, 'at'),
+    anchorMessageId: anchorField(raw, `pending[${index}]`),
+  }
+}
+
+function readPendingHistory(value: unknown, index: number): SuperbotPendingHistoryEntry {
+  const raw = record(value, `pendingHistory[${index}]`)
+  const selectedIndex = numberField(raw, 'selectedIndex')
+  if (!Number.isInteger(selectedIndex) || selectedIndex < 0) {
+    throw invalid(`pendingHistory[${index}].selectedIndex must be a non-negative integer`)
+  }
+  return {
+    id: stringField(raw, 'id'),
+    title: stringField(raw, 'title'),
+    background: stringField(raw, 'background'),
+    options: optionalStringArrayField(raw, 'options'),
+    next: stringField(raw, 'next'),
+    selectedIndex,
+    selectedText: stringField(raw, 'selectedText'),
+    anchorMessageId: anchorField(raw, `pendingHistory[${index}]`),
+    at: numberField(raw, 'at'),
   }
 }
 
@@ -163,6 +523,21 @@ export function parseSuperbotSnapshot(value: unknown): SuperbotSnapshot {
   if (!Array.isArray(raw.messages)) throw invalid('messages must be an array')
   if (!Array.isArray(raw.tasks)) throw invalid('tasks must be an array')
   if (!Array.isArray(raw.approvals)) throw invalid('approvals must be an array')
+  // Snapshots from hosts before approval history are tolerated as an empty
+  // history; a present field must be a valid array.
+  const rawHistory = raw.approvalHistory
+  if (rawHistory !== undefined && !Array.isArray(rawHistory)) {
+    throw invalid('approvalHistory must be an array')
+  }
+  // Older hosts predate pending choices; a present field must be valid.
+  const rawPending = raw.pending
+  if (rawPending !== undefined && !Array.isArray(rawPending)) {
+    throw invalid('pending must be an array')
+  }
+  const rawPendingHistory = raw.pendingHistory
+  if (rawPendingHistory !== undefined && !Array.isArray(rawPendingHistory)) {
+    throw invalid('pendingHistory must be an array')
+  }
   if (raw.capabilities === undefined) throw invalid('capabilities is missing')
   return {
     enabled: booleanField(raw, 'enabled'),
@@ -172,6 +547,13 @@ export function parseSuperbotSnapshot(value: unknown): SuperbotSnapshot {
     messages: raw.messages.map(readMessage),
     tasks: raw.tasks.map(readTask),
     approvals: raw.approvals.map(readApproval),
+    approvalHistory: Array.isArray(rawHistory)
+      ? rawHistory.map(readApprovalHistory)
+      : [],
+    pending: Array.isArray(rawPending) ? rawPending.map(readPending) : [],
+    pendingHistory: Array.isArray(rawPendingHistory)
+      ? rawPendingHistory.map(readPendingHistory)
+      : [],
     capabilities: raw.capabilities,
   }
 }
@@ -188,6 +570,30 @@ export async function loadSuperbotSnapshot(): Promise<SuperbotSnapshot> {
 export async function sendSuperbotCommand(command: SuperbotCommand): Promise<SuperbotSnapshot> {
   const raw = await invokeHost<unknown>('superbot_command', { request: command })
   return parseSuperbotSnapshot(raw)
+}
+
+function parseCredentialResult(value: unknown): SuperbotCredentialResult {
+  const raw = record(value, 'credential result')
+  if (!booleanField(raw, 'ok')) throw invalid('credential result did not succeed')
+  const savedFields = stringArrayField(raw, 'savedFields')
+  return {
+    ok: true,
+    requestId: stringField(raw, 'requestId'),
+    site: stringField(raw, 'site'),
+    savedFields,
+    savedAt: numberField(raw, 'savedAt'),
+  }
+}
+
+/**
+ * Submit one login credential request through the trusted host command. The
+ * host returns only saved field keys/timestamps; values are never echoed.
+ */
+export async function submitSuperbotCredential(
+  submission: SuperbotCredentialSubmission,
+): Promise<SuperbotCredentialResult> {
+  const raw = await invokeHost<unknown>('superbot_submit_credential', { request: submission })
+  return parseCredentialResult(raw)
 }
 
 export function subscribeSuperbotChanged(onChange: () => void): Promise<() => void> {

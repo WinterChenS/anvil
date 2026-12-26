@@ -17,6 +17,9 @@ const disabledSnapshot: SuperbotSnapshot = {
   messages: [],
   tasks: [],
   approvals: [],
+  approvalHistory: [],
+  pending: [],
+  pendingHistory: [],
   capabilities: { version: 1, actions: [], capabilities: [] },
 }
 

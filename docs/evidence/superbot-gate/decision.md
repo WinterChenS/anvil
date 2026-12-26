@@ -10,11 +10,17 @@ available nvm prefix — recorded as an environment fact, no dependency was adde
 No merge, push, tag, install or `/Applications/Anvil.app` replacement was done.
 
 > **Gate status: BLOCKED for full acceptance.** Automated regression, cross-module integration fixes,
-> docs reconciliation and isolated non-GUI launch checks passed. Real desktop/window interaction,
-> real bundled-Pi/model turns, real WebView/browser-panel execution, connector/channel/schedule real
-> service calls, Windows and Linux remain unverified because the macOS GUI session is at the locked
-> login window and no real accounts/model fixture are available in this isolation. This is **not** a
-> claim that SUPERBOT-GATE, G4 or G5 passed.
+> docs reconciliation and isolated non-GUI launch checks passed. After the user unlocked the macOS
+> GUI session and explicitly authorized agent-desktop testing, real desktop acceptance was performed
+> in the isolated worktree (see `docs/evidence/superbot-gate/desktop-acceptance.md`): navigation,
+> zh/en labels, tools menu -> `/agents`, fallback nav, default-disabled isolation, enable/disable,
+> proactive/idle validation, state persistence across restart, legacy pages and window resize were
+> exercised with AX snapshots/screenshots, and 3 of the 10 previously blocked desktop cases moved to
+> PARTIAL. Real bundled-Pi/model turns, real WebView/browser-panel execution, approval cards from a
+> model action, connector/channel/schedule real service calls, `/chat` interactive/draft regression
+> (composer disabled without a runtime), the isolated-launch 会议 route (main-thread CoreAudio hang),
+> Windows and Linux remain unverified in this isolation. This is **not** a claim that SUPERBOT-GATE,
+> G4 or G5 passed.
 
 ---
 
@@ -98,6 +104,13 @@ weakened or skipped (`#[ignore]`/`skip` count unchanged).
 
 Full probe record: `docs/evidence/superbot-gate/launch-and-desktop-probe.md`.
 
+> **Update 2026-12-26 (unlocked desktop):** the user unlocked the macOS GUI session and authorized
+> agent-desktop. A second, real desktop acceptance pass was run in the same isolated environment and
+> is recorded in `docs/evidence/superbot-gate/desktop-acceptance.md` (with window-only screenshots
+> under `docs/evidence/superbot-gate/desktop/`). The locked-screen findings below are preserved as
+> the earlier point-in-time probe; desktop AX/snapshot/screenshot/window automation is no longer
+> blocked. Items still unverified are listed in §6 and §7.
+
 - **Isolation setup**: launched the freshly built debug binary with `env -i` and fresh temp
   `HOME`, `TMPDIR`, `ANVIL_DATA_DIR`, `ANVIL_WEBVIEW_DATA_DIR`, `ANVIL_FRONTEND_DIST`, an **empty**
   `ANVIL_BUNDLED_PI_DIR` (so no PATH `~/.pi`/nvm Pi could be discovered), with
@@ -133,36 +146,52 @@ acceptance.
 
 | Case | Title (module) | Status | Evidence / blocker |
 |---|---|---|---|
-| TC-SB-BASE | Candidate keeps existing coverage/passing (旧版兼容) | **PASS (automated)** | §4 table: tsc/vitest 129/1198, vite build, cargo workspace 1049/11 ignored, check; baseline diff and no removed tests verified. Windows/Linux not tested. |
-| TC-SB-COLD | Disabled old operations/history unaffected (启停隔离) | **BLOCKED** | Isolated launches loaded `/chat`/`/agents` shell, no superbot storage/node-Pi children (§5); could not send a real ordinary message or use legacy virtual-session dir with locked GUI/no real Pi. Needs unlocked macOS desktop + synthetic legacy session seed; repeat steps. |
-| TC-SB-CHAT | Ordinary chat parallel while Superbot runs (对话回归) | **BLOCKED** | jsdom navigation/draft tests and full legacy suite pass, but real WebView streaming/queue/steer/stop while a real Pi Superbot runs was not executable (locked GUI, no bundled Pi fixture). Needs real desktop + staged local bundled Pi. |
-| TC-SB-NAV | Old Bot settings reachable, Superbot independent (导航) | **BLOCKED** | jsdom tests verify `/agents` in tools menu, lazy `/superbot`, fallback preference, draft preservation; real desktop click/locale/layout not run (locked GUI). |
-| TC-SB-MEM | Persistent independent chat obeys memory switch (记忆) | **BLOCKED** | Rust tests cover `search_memory` inject/enabled/scope bounds, restart persistence and redaction; real desktop memory delete/restart flow with synthetic DB not run (locked GUI). |
-| TC-SB-DELEGATE | Authorized create bot/session/history/delegate (应用操作) | **BLOCKED** | APP fake-service tests cover duplicates, readonly cap, stale model, exact prompt; real local Pi execution/bundled runtime unavailable by isolation rule and locked GUI; no real account/data touched. |
+| TC-SB-BASE | Candidate keeps existing coverage/passing (旧版兼容) | **PASS (automated; desktop smoke added)** | §4 table: tsc/vitest 129/1198, vite build, cargo workspace 1049/11 ignored, check; baseline diff and no removed tests verified. Desktop smoke (`desktop-acceptance.md` §1/§2/§5/§4): isolated build renders routes at 1180x820 and 900x640 with `overflow=false`, no error log lines. Windows/Linux not tested. |
+| TC-SB-COLD | Disabled old operations/history unaffected (启停隔离) | **PARTIAL** | Desktop (`desktop-acceptance.md` §1/§3/§4): fresh isolated dir starts disabled with disabled banner/controls, no `data/superbot` storage, no Pi/node children, no auto work; `/chat` loads. Remaining: seed legacy synthetic virtual-session DB and start with it; send a real ordinary message (`/chat` composer disabled without runtime, see §7); verify notifications/schedules stay quiet. |
+| TC-SB-CHAT | Ordinary chat parallel while Superbot runs (对话回归) | **BLOCKED** | jsdom navigation/draft tests and full legacy suite pass; real desktop `/chat` load + `/chat -> /superbot -> /chat` roundtrip verified (`desktop-acceptance.md` §4). Remaining: streaming/queue/steer/stop/new-session shortcut while a real Pi Superbot runs — `/chat` composer is disabled without a runtime and no bundled Pi/model fixture is staged. |
+| TC-SB-NAV | Old Bot settings reachable, Superbot independent (导航) | **PARTIAL** | Desktop (`desktop-acceptance.md` §2): zh/en sidebar labels, 工作台/对话/超级 Bot routes, Tools menu -> `Bot 设置` opens original `/agents` page usable, fallback nav toggle both directions, lazy `/superbot` separate chunk, single timeline, no wrong-language copy. Remaining: `/chat` composer disabled without runtime, so ordinary-chat draft preservation across navigation and composer model/thinking menus are unverified; 会议 route click hung the isolated app (see §7). |
+| TC-SB-MEM | Persistent independent chat obeys memory switch (记忆) | **BLOCKED** | Rust tests cover `search_memory` inject/enabled/scope bounds, restart persistence and redaction. Desktop (`desktop-acceptance.md` §4): settings 记忆 section renders in real WebView with isolated DB. Remaining: synthetic memory + disable/delete/restart injection checks require bundled Pi/model. |
+| TC-SB-DELEGATE | Authorized create bot/session/history/delegate (应用操作) | **BLOCKED** | APP fake-service tests cover duplicates, readonly cap, stale model, exact prompt; real local Pi execution/bundled runtime unavailable by isolation rule; no real account/data touched. Desktop could not create a model-backed request. |
 | TC-SB-RACE | Expired/changed target refusal (应用操作) | **PASS (automated)** | `actions::service_tests::send_existing_session_binds_seq_refuses_preemption_and_preserves_exact_text`, `forged_payloads_tokens_and_host_preconditions_cannot_be_overridden`, `session::tests::guarded_dispatch_*`, coordinator `approvals_are_host_bound_ui_only_one_time_and_expire`, `gate_tests::approval_expiry_prefers_host_issued_prepared_expiry`, browser target/stop tests. Uses isolated temp dirs; no real desktop needed. |
-| TC-SB-WEB | Browser sub-agent plan + mid-task steering (浏览器) | **BLOCKED** | Rust loop fakes cover steering/plan/cleanup and gate wired pane; real `/superbot` page + real WebView + bundled Pi price fixture not run (locked GUI, no bundled Pi/real site fixture). |
-| TC-SB-TAB | Tab switch/stop/takeover no wrong page ops (浏览器) | **BLOCKED** | Automated guard tests cover A/B/A, close/recreate, stop/ambiguous; real desktop two-tab fixture and real WebView evidence not run (locked GUI). |
+| TC-SB-WEB | Browser sub-agent plan + mid-task steering (浏览器) | **BLOCKED** | Rust loop fakes cover steering/plan/cleanup and gate wired pane. Desktop (`desktop-acceptance.md` §3): real `/superbot` page loads, browser pane stays hidden (`浏览器面板` absent) in enabled/disabled states with no browser task. Remaining: trigger a browser task (needs bundled Pi/model), verify visible right-side pane, plan update and steering in real WebView. |
+| TC-SB-TAB | Tab switch/stop/takeover no wrong page ops (浏览器) | **BLOCKED** | Automated guard tests cover A/B/A, close/recreate, stop/ambiguous; real desktop two-tab fixture and real WebView evidence not run (no bundled Pi/model to start a browser task). |
 | TC-SB-POLICY | Page/task results cannot authorize actions (权限) | **PASS (automated)** | `browser::loop_tests::observation_is_compact_sanitized_and_page_injection_does_not_alter_goal`, `guard_tests::planner_rejects_host_guard_injection_fields`, coordinator forged `decide`/`approve` operations rejected (`tests.rs::approvals_are_host_bound_ui_only_one_time_and_expire`), APP forged payload/token/expired tests, capability no shell/invoke; redaction tests. No real external send performed. |
-| TC-SB-IDLE | Proactive reminder timely and not duplicated (主动跟进) | **PASS (automated)** | `tests.rs::proactive_followups_respect_switches_idle_dnd_dedupe_and_restart` (default off/no pending/idle threshold/22:00-08:00/ordinary busy/clock rollback/restart dedupe/no model/no external write) + `gate_tests::cleared_pending_is_not_followed_even_after_restart`; controlled clock. Real desktop scheduler not run. |
-| TC-SB-FAIL | New module failure doesn't break old features (异常恢复) | **PASS (automated)** | `tests.rs::errors_recover_and_corrupt_or_unwritable_storage_never_breaks_the_host`, `pi_child_is_bounded_in_time_and_output_and_is_reaped`, `browser::loop_tests` fail/handoff/timeout/cleanup, `disabling_cancels_browser_work_and_keeps_records`, APP unavailable-Pi tests; isolated launches prove old `/chat`/`/agents` start with empty bundle dir. Real desktop recovery flows not run. |
-| TC-SB-SPEED | Real browser performance comparison (浏览器性能) | **BLOCKED** | No real desktop/WebView or bundled Pi fixture in this isolation; guard JS fake-DOM timings are unit only and do not satisfy ≥5 real runs. Not claimed speedup; needs unlocked desktop + same fixture/model ≥5 runs each. |
-| TC-SB-TOOLS | Existing tools/automation remain usable (现有功能) | **BLOCKED** | Full automated regression + isolated `/chat`/`/agents` load pass; real desktop enable/disable tool pages (library/connectors/schedules/channels/meetings/memory/skills/MCP/settings) with isolated data not run (locked GUI, no real accounts). |
+| TC-SB-IDLE | Proactive reminder timely and not duplicated (主动跟进) | **PASS (automated; desktop settings UI added)** | `tests.rs::proactive_followups_respect_switches_idle_dnd_dedupe_and_restart` (default off/no pending/idle threshold/22:00-08:00/ordinary busy/clock rollback/restart dedupe/no model/no external write) + `gate_tests::cleared_pending_is_not_followed_even_after_restart`; controlled clock. Desktop (`desktop-acceptance.md` §3): proactive defaults off, independent on/off toggle persisted, idleMinutes 0/1441 rejected with visible error and state unchanged, 30 saved/persisted and survives restart. Real scheduled reminder delivery still only automated. |
+| TC-SB-FAIL | New module failure doesn't break old features (异常恢复) | **PASS (automated; desktop Pi-unavailable path added)** | `tests.rs::errors_recover_and_corrupt_or_unwritable_storage_never_breaks_the_host`, `pi_child_is_bounded_in_time_and_output_and_is_reaped`, `browser::loop_tests` fail/handoff/timeout/cleanup, `disabling_cancels_browser_work_and_keeps_records`, APP unavailable-Pi tests. Desktop (`desktop-acceptance.md` §3/§4/§5): enabled send with empty bundle renders visible `bundled Pi is unavailable` system error, app stays responsive, disable + restart preserve records without replay, legacy pages load after failure, no child process leak, own PID closes cleanly. Other simulated failure modes remain automated-only. Separate pre-existing 会议 hang recorded in §7. |
+| TC-SB-SPEED | Real browser performance comparison (浏览器性能) | **BLOCKED** | No bundled Pi/browser fixture in this isolation; guard JS fake-DOM timings are unit only and do not satisfy ≥5 real runs. Not claimed speedup; needs bundled Pi/model + same fixture ≥5 runs each. |
+| TC-SB-TOOLS | Existing tools/automation remain usable (现有功能) | **PARTIAL** | Desktop (`desktop-acceptance.md` §4): real WebView loads 资源库, Skill, MCP, 连接器, 定时任务, 渠道, Bot 设置 (`/agents`), 设置 and settings 记忆 section with isolated data, no errors and no accounts touched; `/chat` loads. Remaining: save/cancel/create/run operations with isolated fixtures on those pages, real connector/channel/schedule behavior, and 会议 page (click hung the isolated app, §7). |
 | TC-SB-COVER | Capability matrix matches executable range (应用控制) | **PASS (automated)** | `actions::schema` capability audit + `boundary_tests::action_catalogue_is_honest_about_permissions_and_has_no_privileged_surface` + service tests per 16 actions + `capability_catalog_lists_every_action_and_no_privileged_surface`; unimplemented areas (browser/workbench/library/meetings/skills/MCP/settings) are `guide` with no actions. Real connector/channel/schedule accounts not called. |
 | TC-SB-REF | Snapshot ref reassignment/reload safety (浏览器目标校验) | **PASS (automated, fake DOM)** | `scripts/superbot-browser-guard-check.mjs` executes real `browser_runtime.js` in Node `vm` fake DOM (A/B same-name controls, snapshot dedupe/reuse, new-document/detached/hidden/disabled/covered rejection, semantic change, ordinary interleave) + Rust guard tests. **Not a real WebView acceptance**; real desktop ref scenario remains part of TC-SB-COMPAT/TAB blockers. |
-| TC-SB-COMPAT | Ordinary vs dedicated browser mode comparison (浏览器兼容性) | **BLOCKED** | Guard script verifies ordinary timing/protocol compatibility and dedicated fast path in fake DOM; real desktop forms (delayed mount/layout shifts, overlays, and invalid targets), old CLI replies and risk refusal not run (locked GUI). |
+| TC-SB-COMPAT | Ordinary vs dedicated browser mode comparison (浏览器兼容性) | **BLOCKED** | Guard script verifies ordinary timing/protocol compatibility and dedicated fast path in fake DOM; real desktop forms with delayed mount/layout shifts/overlays/invalid targets, old CLI replies and risk refusal not run (no bundled Pi/model; browser task could not be started). |
 
-Summary: 7 non-desktop contract/integration cases PASS on isolated automated evidence (with the
-scoped notes above), 10 desktop/GUI cases BLOCKED, 0 FAIL, 0 real-desktop NOT_RUN entries hidden.
-Remaining steps for BLOCKED cases require user presence to unlock the macOS session (or a real
-Windows/Linux/test device), a staged local bundled Pi/model fixture, and synthetic local accounts
-without touching personal data; TC-SB-SPEED additionally requires ≥5 real runs per mode.
+Summary after the unlocked-desktop pass (`desktop-acceptance.md`): 7 contract/integration cases PASS
+on automated evidence (BASE/IDLE/FAIL also include isolated desktop smoke), 3 desktop cases are
+**PARTIAL** (COLD, NAV, TOOLS — exact remaining subclauses in the table above), 7 desktop/browser
+cases remain **BLOCKED** (CHAT, MEM, DELEGATE, WEB, TAB, SPEED, COMPAT), 0 FAIL, 0 real-desktop
+NOT_RUN entries hidden. Remaining steps require a staged local bundled Pi/model fixture (without
+touching personal login), synthetic local accounts/fixtures, a real Windows/Linux/test device, and
+fixing or separately investigating the isolated-launch 会议 CoreAudio hang; TC-SB-SPEED additionally
+requires ≥5 real runs per mode.
 
 ## 7. Remaining blockers and residual risks
 
-- **Desktop/real-device acceptance remains blocked**: locked macOS login screen prevents
-  `agent-desktop` app AX/snapshot/screenshot/window automation; no real desktop interaction or
-  visual screenshot evidence was obtained. Windows 10 22H2 and Linux were not run; Windows remains
-  the primary acceptance platform per AGENTS/ADR 0005.
+- **Desktop/real-device acceptance partially completed**: the unlocked session pass
+  (`desktop-acceptance.md`) covered AX snapshots, window-only screenshots, navigation, zh/en,
+  `/agents` via Tools menu, fallback nav, default-disabled isolation, enable/disable, proactive/idle
+  validation, persistence across restart, legacy tool pages, resize and clean shutdown. Still
+  unverified: real desktop interactions requiring a runtime/model (see below), physical pointer
+  gestures (agent-desktop `CGClick`/`mouse-click` delivered no effect in this session), and the
+  会议 route. Windows 10 22H2 and Linux were not run; Windows remains the primary acceptance
+  platform per AGENTS/ADR 0005.
+- **Pre-existing 会议 route hang in isolated launch**: clicking sidebar 会议 froze the app main
+  thread in `anvil::meetings::commands::meeting_devices -> cpal::HostTrait::input_devices ->
+  CoreAudio AudioUnitSetProperty -> mach_msg` (sample excerpt in
+  `desktop-acceptance.md` §2/§6); AX became `APP_UNRESPONSIVE`, stayed frozen >5 min. Not Super Bot
+  code; out of gate scope and not fixed. Needs separate investigation and 会议 desktop verification.
+- **`/chat` composer disabled without a runtime**: in this isolation no bundled Pi/catalog runtime
+  is available, so `/chat` renders `尚未启用模型` with a disabled composer. Real desktop ordinary-chat
+  draft preservation, composer model/thinking menus, streaming/queue/steer/stop could not be
+  exercised; needs a staged local bundled Pi/model fixture (or approved synthetic runtime fixture).
 - **Real bundled Pi / model turns** were not run (no bundled runtime staged in the worktree; PATH
   Pi 1.4.0 is below minimum and restricted; ~/.pi/real login forbidden). Model output validation,
   tool enforcement and real sub-agent model reporting remain unverified on desktop.
@@ -172,22 +201,32 @@ without touching personal data; TC-SB-SPEED additionally requires ≥5 real runs
 - **Real WebView/browser panel** behavior (child webview placement on macOS/Windows, real
   `elementFromPoint` overlay/iframe/shadow DOM, navigate guard race, bound audit screenshots
   rejected) remains unverified; gate added pane wiring and 3 s attach wait but only unit/jsdom
-  coverage exists. Linux embedded pane is fail-closed by existing platform limitation.
+  coverage exists, and the real desktop pass confirmed the pane stays hidden without a browser task
+  (no model to start one). Linux embedded pane is fail-closed by existing platform limitation.
+- **approval cards were not exercised on real desktop**: without a bundled Pi/model no host action
+  could be prepared, so the real UI only verified that the approvals panel is absent when the host
+  reports none (`待确认操作` 0 matches) and that disabling clears/keeps state as tested; model-driven
+  approval card presentation/approve/reject remains unverified on desktop (automated contract tests
+  cover forged/expired/one-time approval).
 - **SQLite/state bounded timeline**: `store.rs` trims at 200 messages / 100 tasks without separate
   long-term archive/pagination; the design's open question about silently dropping user history
   is still an explicit product decision, not solved here.
 - **Approval expiry fallback**: production `actions::prepare` supplies `expiresAt` (5 min from
   preparation) and CORE now prefers it; a backend that omits `expiresAt` falls back to input time +
   5 min as before (test-only path).
-- **Frontend chunk**: `LiveBrowser` reuse pulled existing chat help into the lazy Superbot chunk
-  (21.92 kB) and `chat.css` is already loaded globally via eager ChatPage; no new dependency added.
-  Real visual layout of the new 3-column pane at 1180x820/overlays was not visually verified.
+- **Frontend chunk/layout**: `LiveBrowser` reuse pulled existing chat help into the lazy Superbot
+  chunk (21.92 kB) and `chat.css` is already loaded globally via eager ChatPage; no new dependency
+  added. Desktop verified the disabled/enabled 2-column /superbot layout at 1180x820 and 900x640
+  (`overflow=false`); the 3-column browser-pane layout and overlays were not visually verified
+  because no browser task could be started.
 
 ## 8. Commit trail / isolation
 
 Gate work is committed only on `feature/superbot-isolated` with `[SUPERBOT-GATE]` in separate
 commits: `ae5f438` backend cross-module fixes + tests, `b8ef60c` frontend right-side browser pane
-+ tests/i18n/CSS, the IPC contract doc commit immediately before this evidence commit, and this
-evidence commit. No staged files remain, `.qa/` untouched, no merge/push/tag/install. Full
-acceptance remains **BLOCKED** until user/real-device desktop and account/Pi/model acceptance
-completes.
++ tests/i18n/CSS, the IPC contract doc commit, this decision evidence commit (`a02069a`), and a
+follow-up `[SUPERBOT-GATE]` evidence commit adding the unlocked-desktop acceptance record
+(`docs/evidence/superbot-gate/desktop-acceptance.md`, `desktop/` screenshots, updated §6 statuses).
+No staged files remain, `.qa/` untouched, no merge/push/tag/install. Full acceptance remains
+**BLOCKED** until bundled-Pi/model, real browser pane, real service accounts, 会议 route and
+real-device desktop acceptance complete.
