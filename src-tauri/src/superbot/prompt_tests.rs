@@ -195,6 +195,9 @@ fn system_prompt_requires_structured_actions_and_scoped_pending() {
         "交还结果供审阅",
         "用户插话和当前输入优先",
         "暂停或停止",
+        "自然语言",
+        "可选的快捷入口",
+        "不必与选项文字相同",
     ] {
         assert!(prompt.contains(expected), "missing prompt phrase: {expected}");
     }
@@ -220,6 +223,8 @@ fn prompt_includes_bounded_active_tasks_approvals_and_pending_options() {
                 step: None,
                 tab_id: None,
                 attachments: Vec::new(),
+                anchor_message_id: None,
+                created_at: 0,
             });
         }
         inner.tasks.push(Task {
@@ -235,6 +240,8 @@ fn prompt_includes_bounded_active_tasks_approvals_and_pending_options() {
             step: Some(2),
             tab_id: Some("tab-9".to_string()),
             attachments: Vec::new(),
+            anchor_message_id: None,
+            created_at: 0,
         });
         inner.tasks.push(Task {
             id: "task-await".to_string(),
@@ -246,11 +253,14 @@ fn prompt_includes_bounded_active_tasks_approvals_and_pending_options() {
             step: None,
             tab_id: None,
             attachments: Vec::new(),
+            anchor_message_id: None,
+            created_at: 0,
         });
         inner.approvals.push(ApprovalRecord {
             id: "ap-live".to_string(),
             task_id: "task-await".to_string(),
             anchor_message_id: None,
+            created_at: now,
             title: "确认动作：write".to_string(),
             preview: format!("写入内容：Authorization: Bearer {approval_value}"),
             expires_at: now + 300_000,
@@ -260,6 +270,7 @@ fn prompt_includes_bounded_active_tasks_approvals_and_pending_options() {
             id: "ap-stale".to_string(),
             task_id: "task-old-0".to_string(),
             anchor_message_id: None,
+            created_at: now,
             title: "过期审批".to_string(),
             preview: "不应出现".to_string(),
             expires_at: now - 1,

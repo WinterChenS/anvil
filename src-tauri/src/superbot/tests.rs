@@ -1679,3 +1679,256 @@ fn pi_child_is_bounded_in_time_and_output_and_is_reaped() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// Timeline anchors, timestamps and generic free-text pending resolution
+// ---------------------------------------------------------------------------
+
+#[test]
+fn approvals_tasks_and_pending_capture_turn_anchor_and_timestamps() {
+    let dir = test_dir("timeline-anchors");
+    let (backend, _inspect) = FakeBackend::new();
+    let (reasoner, requests) = FakeReasoner::new();
+    let now = utc_ms(2026, 1, 5, 2, 0);
+    let sb = make_superbot(&dir, backend, reasoner.clone(), now);
+    configure(&sb, now, json!({ "enabled": true }));
+
+    reasoner.push_value(json!({
+        "reply": "需要你确认并选择供应商",
+        "operations": [
+            { "op": "action", "name": "write", "args": { "to": "someone@example.test" } },
+            { "op": "action", "name": "read", "args": { "key": "settings" } },
+            {
+                "op": "pending",
+                "title": "选择供应商",
+                "background": "两家报价差异 12%",
+                "options": ["选 A", "选 B"],
+                "next": "按所选继续"
+            }
+        ]
+    }));
+    sb.command(json!({ "type": "send", "text": "帮我定供应商并发通知" }), now)
+        .expect("send");
+    wait_idle(&sb, now);
+
+    let snap = snapshot(&sb, now);
+    let messages = snap["messages"].as_array().unwrap();
+    let user_id = messages[0]["id"].as_str().unwrap().to_string();
+    let assistant_id = messages[1]["id"].as_str().unwrap().to_string();
+    assert_eq!(messages[0]["role"], json!("user"), "{snap}");
+    assert_eq!(messages[1]["role"], json!("assistant"), "{snap}");
+    assert_eq!(messages[0]["at"], json!(now), "{snap}");
+    assert_eq!(messages[1]["at"], json!(now), "{snap}");
+
+    let approvals = snap["approvals"].as_array().unwrap();
+    assert_eq!(approvals.len(), 1, "{snap}");
+    assert_eq!(approvals[0]["anchorMessageId"], json!(assistant_id), "{snap}");
+    assert_eq!(approvals[0]["createdAt"], json!(now), "{snap}");
+
+    let tasks = snap["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2, "{snap}");
+    for task in tasks {
+        assert_eq!(task["anchorMessageId"], json!(assistant_id), "{task}");
+        assert_eq!(task["createdAt"], json!(now), "{task}");
+    }
+    let pending = snap["pending"].as_array().unwrap();
+    assert_eq!(pending.len(), 1, "{snap}");
+    assert_eq!(pending[0]["anchorMessageId"], json!(assistant_id), "{snap}");
+    assert_eq!(pending[0]["at"], json!(now), "{snap}");
+
+    // A later user reply and assistant reply must not move the unresolved
+    // approval card, the pending card or the tasks to the newer reply.
+    let later = now + 1_000;
+    reasoner.push_value(json!({ "reply": "收到，等你的决定。", "operations": [] }));
+    sb.command(json!({ "type": "send", "text": "我再想想，先不动" }), later)
+        .expect("later send");
+    wait_idle(&sb, later);
+    let after = snapshot(&sb, later);
+    let later_assistant_id = after["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|message| message["role"] == json!("assistant"))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(later_assistant_id, assistant_id);
+    assert_eq!(after["approvals"][0]["anchorMessageId"], json!(assistant_id), "{after}");
+    assert_eq!(after["approvals"][0]["createdAt"], json!(now), "{after}");
+    assert_eq!(after["pending"][0]["anchorMessageId"], json!(assistant_id), "{after}");
+    for task in after["tasks"].as_array().unwrap() {
+        assert_eq!(task["anchorMessageId"], json!(assistant_id), "{task}");
+        assert_eq!(task["createdAt"], json!(now), "{task}");
+    }
+    // The later user reply is a real host message appended after the original
+    // turn, preserving user/assistant order for strict chronology.
+    let ids: Vec<&str> = after["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids[0], user_id, "{after}");
+    assert_eq!(ids[1], assistant_id, "{after}");
+    assert_eq!(ids[3], later_assistant_id, "{after}");
+
+    // Tasks keep their anchor/timestamp across a restart; memory approvals do not.
+    sb.shutdown();
+    let (backend2, _inspect2) = FakeBackend::new();
+    let (reasoner2, _requests2) = FakeReasoner::new();
+    let restarted = make_superbot(&dir, backend2, reasoner2, later + 500);
+    let restored = snapshot(&restarted, later + 500);
+    assert!(restored["approvals"].as_array().unwrap().is_empty(), "{restored}");
+    for task in restored["tasks"].as_array().unwrap() {
+        assert_eq!(task["anchorMessageId"], json!(assistant_id), "{task}");
+        assert_eq!(task["createdAt"], json!(now), "{task}");
+    }
+    assert_eq!(restored["pending"][0]["anchorMessageId"], json!(assistant_id), "{restored}");
+    assert!(!requests.lock().unwrap().is_empty());
+    restarted.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_state_without_timeline_fields_loads_with_empty_anchors_and_zero_time() {
+    let dir = test_dir("timeline-legacy");
+    let now = utc_ms(2026, 1, 5, 2, 0);
+    let state_dir = dir.join("data").join("superbot");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    // Pre-timeline state.json shape: no anchorMessageId/createdAt on tasks or
+    // approvalHistory entries.
+    let legacy = json!({
+        "config": { "enabled": true, "proactive": false, "idleMinutes": 60 },
+        "messages": [{ "id": "msg-1", "role": "user", "text": "旧消息", "at": now - 1000 }],
+        "tasks": [{
+            "id": "task-1",
+            "kind": "browser",
+            "title": "旧任务",
+            "status": "completed",
+            "detail": "旧结果"
+        }],
+        "pending": [{
+            "id": "pending-1",
+            "key": "旧待决策|旧背景",
+            "title": "旧待决策",
+            "background": "旧背景",
+            "options": ["A"],
+            "next": "N",
+            "at": now - 500
+        }],
+        "approvalHistory": [{
+            "id": "ap-old",
+            "taskId": "task-1",
+            "title": "旧审批",
+            "preview": "旧预览",
+            "decision": "approved",
+            "decidedAt": now - 250
+        }],
+        "seq": 5
+    });
+    std::fs::write(
+        state_dir.join("state.json"),
+        serde_json::to_string_pretty(&legacy).unwrap(),
+    )
+    .unwrap();
+    let (backend, _inspect) = FakeBackend::new();
+    let (reasoner, _requests) = FakeReasoner::new();
+    let sb = make_superbot(&dir, backend, reasoner, now);
+    let snap = snapshot(&sb, now);
+    let task = &snap["tasks"][0];
+    assert!(task.get("anchorMessageId").is_some(), "{task}");
+    assert_eq!(task["anchorMessageId"], Value::Null, "{task}");
+    assert_eq!(task["createdAt"], json!(0), "{task}");
+    assert_eq!(snap["pending"][0]["anchorMessageId"], Value::Null, "{snap}");
+    assert_eq!(snap["approvalHistory"][0]["anchorMessageId"], Value::Null, "{snap}");
+    assert_eq!(snap["approvalHistory"][0]["decidedAt"], json!(now - 250), "{snap}");
+    sb.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn free_text_user_reply_clears_pending_only_via_generic_clear_pending_operation() {
+    let dir = test_dir("timeline-freetext-pending");
+    let (backend, _inspect) = FakeBackend::new();
+    let (reasoner, requests) = FakeReasoner::new();
+    let now = utc_ms(2026, 1, 5, 2, 0);
+    let sb = make_superbot(&dir, backend, reasoner.clone(), now);
+    configure(&sb, now, json!({ "enabled": true }));
+
+    reasoner.push_value(json!({
+        "reply": "请选择供应商。",
+        "operations": [{
+            "op": "pending",
+            "title": "选择供应商",
+            "background": "两家报价差异 12%",
+            "options": ["选 A", "选 B"],
+            "next": "按所选继续"
+        }]
+    }));
+    sb.command(json!({ "type": "send", "text": "帮我定一个" }), now)
+        .expect("record pending");
+    wait_idle(&sb, now);
+    let pending_id = snapshot(&sb, now)["pending"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // The free-text reply is queued as a real user message; the host must not
+    // guess a resolution by matching the text to option strings, so while the
+    // model is still reasoning the pending item stays in place.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    reasoner.push_blocked(
+        entered_tx,
+        release_rx,
+        Ok(json!({
+            "reply": "已按你的文字决定清除待决策。",
+            "operations": [{ "op": "clear_pending", "id": pending_id }]
+        })
+        .to_string()),
+    );
+    let free_text = "我更倾向第二家，总价控制在五万以内";
+    let reply_at = now + 1_000;
+    sb.command(json!({ "type": "send", "text": free_text }), reply_at)
+        .expect("free-text send");
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("reasoner entered");
+    let mid = snapshot(&sb, reply_at);
+    assert_eq!(mid["pending"].as_array().unwrap().len(), 1, "{mid}");
+    assert!(
+        mid["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == json!("user") && message["text"] == json!(free_text)),
+        "real user message must stay in the timeline: {mid}"
+    );
+    let logged = requests.lock().unwrap().clone();
+    let second = logged.last().expect("second reason request");
+    assert!(
+        second.prompt.contains("【未决事项】") && second.prompt.contains(&pending_id),
+        "{}",
+        second.prompt
+    );
+    assert!(second.system.contains("自然语言"), "{}", second.system);
+    assert!(second.system.contains("选项") && second.system.contains("快捷入口"), "{}", second.system);
+    release_tx.send(()).expect("release reasoner");
+    wait_idle(&sb, reply_at);
+
+    let done = snapshot(&sb, reply_at);
+    assert!(done["pending"].as_array().unwrap().is_empty(), "{done}");
+    assert!(
+        done["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == json!("user") && message["text"] == json!(free_text)),
+        "{done}"
+    );
+    assert!(role_texts(&done, "assistant").contains(&"已按你的文字决定清除待决策。".to_string()));
+    sb.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

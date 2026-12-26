@@ -370,6 +370,7 @@ fn history_is_deduplicated_by_id_and_bounded_to_100_oldest_trimmed() {
         id: id.to_string(),
         task_id: format!("task-{id}"),
         anchor_message_id: Some("msg-1".to_string()),
+        created_at: 0,
         title: "确认动作：write".to_string(),
         preview: "写入预览".to_string(),
         expires_at: 100,

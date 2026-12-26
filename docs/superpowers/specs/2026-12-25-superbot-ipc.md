@@ -30,6 +30,8 @@ interface SuperbotSnapshot {
     plan?: string[];
     step?: number;
     tabId?: string;
+    anchorMessageId: string | null; // 创建该任务的当前回合 assistant 回复 id；该回合无回复或旧数据为 null
+    createdAt: number;       // 创建时刻 Unix ms；旧数据为 0
     attachments?: (            // 仅由宿主真实动作结果/浏览器登录交接派生；上限 8，旧任务可无
       | { kind: 'schedule'; scheduleId: string; name: string; cron?: string; nextRunAt?: string; detail?: string; recurrence?: string }
       | { kind: 'html' | 'image' | 'file'; name: string; path: string; relative?: string; ext?: string; typeLabel: string; bytes?: number }
@@ -55,7 +57,14 @@ interface SuperbotSnapshot {
         }
     )[];
   }[];
-  approvals: { id: string; title: string; preview: string; expiresAt: number }[]; // expiresAt=Unix ms，5 分钟
+  approvals: {
+    id: string;
+    title: string;
+    preview: string;
+    expiresAt: number;       // Unix ms，5 分钟
+    anchorMessageId: string | null; // 当前回合 assistant 回复 id；无回复为 null（旧宿主快照缺字段时前端按旧布局回退到最后一条 assistant）
+    createdAt: number;       // 创建时刻 Unix ms
+  }[];
   approvalHistory: {        // 已决策/过期审批历史，最新在前；持久化于 state.json，上限 100
     id: string;             // 审批 id（去重键；同一 id 只记一条）
     taskId: string;
@@ -65,14 +74,14 @@ interface SuperbotSnapshot {
     decision: 'approved' | 'rejected' | 'expired';
     decidedAt: number;      // Unix ms
   }[];
-  pending: {                // 未决事项（结构化、可点击选择）；持久化、有界（上限 50）
-    id: string;             // 待决策 id（pending-…），choose_pending 的键
+  pending: {                // 未决事项（结构化；选项可选，只是快捷入口）；持久化、有界（上限 50）
+    id: string;             // 待决策 id（pending-…），choose_pending/clear_pending 的键
     title: string;
     background: string;     // 快照输出前已脱敏并截断
-    options: string[];      // 最多 6 项；选项序号即 choose_pending.optionIndex
+    options: string[];      // 最多 6 项；选项序号即 choose_pending.optionIndex；前端把缺失/空列表当作 []（未来卡片可无选项）
     next: string;
     at: number;             // Unix ms，最近一次记录时刻
-    anchorMessageId: string | null; // 记录时的 assistant 消息 id；无回复时为 null
+    anchorMessageId: string | null; // 记录时的 assistant 消息 id；无回复时为 null（前端在锚点无回复时渲染无锚点合成气泡）
   }[];
   pendingHistory: {         // 已选择的待决策历史，最新在前；持久化，上限 100
     id: string;             // 待决策 id（去重键；同一 id 只记一条）
@@ -107,7 +116,8 @@ interface SuperbotSnapshot {
 }
 ```
 
-`messages`、`tasks` 有界（上限 200 / 100，保存与加载时裁剪最旧条目）；`tasks[].attachments` 只来自宿主真实动作结果或浏览器登录交接（每个任务最多 8 条，空数组不序列化），协调器在动作完成后写回并持久化：`create_schedule` 从真实返回的 `schedule` 对象生成 `kind:'schedule'` 卡（`scheduleId/name/cron/nextRunAt/detail(=timeZone)/recurrence` 仅在可用时给出）；`read_session` 在结果中返回由会话账本 `anvil_session::rail::artifact_files` 计算、再次 canonicalize 校验且限定在会话项目目录内、仍存在且非 scratch 的最近最多 8 个产物，映射为 `html`（`.html/.htm`）、`image`（png/jpg/jpeg/gif/webp/bmp/avif/svg）或 `file`，并带 `name/relative/ext/typeLabel/bytes`。协调器只接受已知 `kind`、绝对且不含 `..` 的真实路径；未知 kind、相对路径和失败动作都不会产生附件，也绝不接受模型文本里的路径。- **登录凭证交接卡**：浏览器专用子代理的观察在出现密码输入框且当前 URL 是可解析的 http/https 来源（拒绝 file/javascript/相对地址/userinfo/空主机）时，确定性地由观察到的输入框元数据构造 `credentialRequest`：password → `password`（secret），email/邮箱 → `email`，account/账号 → `account`，username/用户名 → `username`，手机/电话/tel → `phone`（type `tel`），验证码/otp/verification/2fa → `otp`，code/pin → `code`，其余有标签的普通文本框 → `text`；键去重、字段最多 6 个、标签/占位符净化截断，绝不读取或携带输入值；无可用标签时回退 `account + password`。runner 仅在登录接管的返回值中附带该 `credentialRequest`（其余接管原因不带）。协调器 `finish_browser_task` 重新校验并把 `requestId` 固定为 `cred-<taskId>`、`createdAt` 记为宿主观察时刻、`resolvedAt` 强制为 `null`，只保留已知字段的 `key/type/label/placeholder/required/secret`，丢弃额外键与任何传入值；未知 kind、非法站点/字段/类型、重复键、超 6 字段、空字段都 fail closed（不产生附件）。加载 `state.json` 时再次按所属任务重校验 `requestId` 并丢弃值字段，因此失败/损坏/伪造的附件不会被展示或持久化。
+`tasks[].anchorMessageId`/`createdAt` 在浏览器或动作任务创建时由宿主捕获并持久化（旧任务为 null/0）；`approvals[].anchorMessageId`/`createdAt` 为宿主内存审批的锚点与创建时刻，`approvalHistory` 沿用既有 `anchorMessageId`/`decidedAt`。`messages`、`tasks` 有界（上限 200 / 100，保存与加载时裁剪最旧条目）；`tasks[].attachments` 只来自宿主真实动作结果或浏览器登录交接（每个任务最多 8 条，空数组不序列化），协调器在动作完成后写回并持久化：`create_schedule` 从真实返回的 `schedule` 对象生成 `kind:'schedule'` 卡（`scheduleId/name/cron/nextRunAt/detail(=timeZone)/recurrence` 仅在可用时给出）；`read_session` 在结果中返回由会话账本 `anvil_session::rail::artifact_files` 计算、再次 canonicalize 校验且限定在会话项目目录内、仍存在且非 scratch 的最近最多 8 个产物，映射为 `html`（`.html/.htm`）、`image`（png/jpg/jpeg/gif/webp/bmp/avif/svg）或 `file`，并带 `name/relative/ext/typeLabel/bytes`。协调器只接受已知 `kind`、绝对且不含 `..` 的真实路径；未知 kind、相对路径和失败动作都不会产生附件，也绝不接受模型文本里的路径。- **登录凭证交接卡**：浏览器专用子代理的观察在出现密码输入框且当前 URL 是可解析的 http/https 来源（拒绝 file/javascript/相对地址/userinfo/空主机）时，确定性地由观察到的输入框元数据构造 `credentialRequest`：password → `password`（secret），email/邮箱 → `email`，account/账号 → `account`，username/用户名 → `username`，手机/电话/tel → `phone`（type `tel`），验证码/otp/verification/2fa → `otp`，code/pin → `code`，其余有标签的普通文本框 → `text`；键去重、字段最多 6 个、标签/占位符净化截断，绝不读取或携带输入值；无可用标签时回退 `account + password`。runner 仅在登录接管的返回值中附带该 `credentialRequest`（其余接管原因不带）。协调器 `finish_browser_task` 重新校验并把 `requestId` 固定为 `cred-<taskId>`、`createdAt` 记为宿主观察时刻、`resolvedAt` 强制为 `null`，只保留已知字段的 `key/type/label/placeholder/required/secret`，丢弃额外键与任何传入值；未知 kind、非法站点/字段/类型、重复键、超 6 字段、空字段都 fail closed（不产生附件）。加载 `state.json` 时再次按所属任务重校验 `requestId` 并丢弃值字段，因此失败/损坏/伪造的附件不会被展示或持久化。
+- **严格时间线锚点与时间戳**：主 Bot 每回合的 `anchorMessageId` 只取该回合刚追加的 assistant 回复（回复为空时为 null），绝不沿用更早回合的 assistant 消息；任务、待审批和待决策卡在创建/记录时保存该锚点与宿主时刻。前端只按宿主消息顺序、`at`/`createdAt`/`decidedAt` 与锚点构建一条统一时间线：新用户回复出现在已有卡片/任务之后，未决审批/待决策卡留在原 assistant 气泡，即使之后到达新的用户消息与 assistant 回复也不会移动；已决策卡留在原锚点，用户回显出现在真实决定/消息时刻；无锚点卡片按自身时刻插入合成气泡。旧快照缺字段时用确定性的时间/末尾回退，不崩溃也不依赖临时 React 状态。**待决策/确认卡永不阻塞输入框**：用户可忽略、自由文字回复或稍后点选；选项只是可选快捷入口，不要求匹配选项文字。主 Bot 提示词要求：当用户文字已在语义上回答/决定/取代某条未决事项时，用 `clear_pending` 引用【未决事项】里的真实 id 清除。前端不做关键词或选项文本匹配自动关闭卡片；`pending` 只由宿主通用操作（`choose_pending`/`clear_pending`/状态更新）改变，审批授权仍只来自受信 UI 的 `decide`，输入文字不能批准。
 `approvals` 只在内存中，重启不重放，快照/决定时过期即移除。`approvalHistory` 有界（上限 100，裁剪最旧条目），由 `decide`（批准/拒绝/到期）和快照/定时过期清理写入并在该次变化时落盘；`decide` 重放或已被过期清理的审批不会产生重复历史。重启后待审批清空且不可重放，历史保留用于界面重建已选决策卡和批准记录标签页。`pending` 与 `pendingHistory` 都持久化并有界（上限 50 / 100，裁剪最旧条目）；`pending` 的内部内容去重键不进入快照，快照与历史中的文本在输出/保存前脱敏并截断。`pendingHistory` 由 `choose_pending` 写入，`id` 为待决策 id（同一 id 只记一条）；重启后待选与被选状态都可恢复，已选卡片按 history 重建、用户回显是宿主真实追加的 `user` 消息，不在前端伪造第二条。`capabilities` 来自 `actions::catalog()`，是只读能力清单，不含凭据；动作名不得包含通用 `shell`/`invoke`/脚本入口。`approvals[].expiresAt` 与 `messages[].at` 都是 Unix 毫秒，不可误用秒。动作 `prepare` 返回的 `token` 只保存在宿主内存和内部 prepared payload 中，模型输出和 UI 均不能自行构造批准标记。
 
 ## command 请求

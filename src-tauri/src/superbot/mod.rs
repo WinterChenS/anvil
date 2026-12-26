@@ -117,6 +117,9 @@ struct ApprovalRecord {
     id: String,
     task_id: String,
     anchor_message_id: Option<String>,
+    /// Host time the approval card was created (Unix ms); exposed in the
+    /// snapshot so the UI keeps the card at its chronological position.
+    created_at: i64,
     title: String,
     preview: String,
     expires_at: i64,
@@ -388,6 +391,8 @@ impl Superbot {
                         "title": approval.title,
                         "preview": approval.preview,
                         "expiresAt": approval.expires_at,
+                        "anchorMessageId": approval.anchor_message_id,
+                        "createdAt": approval.created_at,
                     })
                 })
                 .collect();
@@ -1213,17 +1218,13 @@ impl Superbot {
                 return;
             }
         };
-        if !reply.is_empty() {
-            self.append_message("assistant", reply, at);
-        }
-        let anchor = {
-            let inner = self.lock();
-            inner
-                .messages
-                .iter()
-                .rev()
-                .find(|message| message.role == "assistant")
-                .map(|message| message.id.clone())
+        // Only the reply produced by this turn can anchor its cards; an empty
+        // reply never re-anchors new approvals/tasks onto an older assistant
+        // bubble from a previous turn.
+        let anchor = if reply.is_empty() {
+            None
+        } else {
+            Some(self.append_message("assistant", reply, at))
         };
         let mut operations: Vec<Operation> = Vec::new();
         let mut errors: Vec<String> = Vec::new();
@@ -1252,7 +1253,7 @@ impl Superbot {
                     self.apply_action(&name, &args, at, anchor.clone())
                 }
                 Operation::Browser { title, goal } => {
-                    let launch = self.create_browser_task(&title, &goal);
+                    let launch = self.create_browser_task(&title, &goal, at, anchor.clone());
                     launches.push(launch);
                 }
                 Operation::Steer { task_id, text } => {
@@ -1332,12 +1333,15 @@ impl Superbot {
                     step: None,
                     tab_id: None,
                     attachments: Vec::new(),
+                    anchor_message_id: anchor.clone(),
+                    created_at: at,
                 });
                 let approval_id = inner.next_id("ap");
                 inner.approvals.push(ApprovalRecord {
                     id: approval_id.clone(),
                     task_id: task_id.clone(),
                     anchor_message_id: anchor.clone(),
+                    created_at: at,
                     title: format!("确认动作：{name}"),
                     preview,
                     expires_at: Self::approval_expiry(&prepared, at),
@@ -1363,6 +1367,8 @@ impl Superbot {
                     step: None,
                     tab_id: None,
                     attachments: Vec::new(),
+                    anchor_message_id: anchor.clone(),
+                    created_at: at,
                 });
                 inner.bound();
                 self.persist(&inner);
@@ -1469,7 +1475,13 @@ impl Superbot {
     // Task control
     // -----------------------------------------------------------------------
 
-    fn create_browser_task(&self, title: &str, goal: &str) -> PendingLaunch {
+    fn create_browser_task(
+        &self,
+        title: &str,
+        goal: &str,
+        at: i64,
+        anchor: Option<String>,
+    ) -> PendingLaunch {
         let (sender, receiver) = mpsc::channel::<Value>();
         let task_id = {
             let mut inner = self.lock();
@@ -1484,6 +1496,8 @@ impl Superbot {
                 step: None,
                 tab_id: None,
                 attachments: Vec::new(),
+                anchor_message_id: anchor,
+                created_at: at,
             });
             inner.browser_controls.insert(task_id.clone(), sender);
             inner.bound();
@@ -2405,7 +2419,7 @@ fn followup_text(item: &Pending) -> String {
         lines.push(format!("下一步：{}", item.next));
     }
     lines.push(
-        "这是尚未解决的待决策事项，需要你选择后我再继续；未决定前不会自动执行。".to_string(),
+        "这是尚未解决的待决策事项：可以直接在输入框自由回复你的决定，也可以点选上面的选项；未决定前不会自动执行。".to_string(),
     );
     lines.join("\n")
 }

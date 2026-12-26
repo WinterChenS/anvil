@@ -70,6 +70,13 @@ pub(crate) struct Task {
     /// Empty for browser tasks, failed actions and older saved tasks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Value>,
+    /// Assistant message the task was requested from; absent on older saved
+    /// tasks and when the turn produced no assistant reply.
+    #[serde(default)]
+    pub anchor_message_id: Option<String>,
+    /// Host time the task was created (Unix ms); 0 on older saved tasks.
+    #[serde(default)]
+    pub created_at: i64,
 }
 
 /// A pending decision recorded by the main bot for proactive follow-up.
