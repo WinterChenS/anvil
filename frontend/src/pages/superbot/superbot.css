@@ -2032,3 +2032,434 @@ html[data-window-chrome="linux"] .sb-topbar {
 .sb-pending.is-expired .sb-pending-icon {
   color: var(--muted);
 }
+
+/* ---------- rich attachment cards inside task bubbles ---------- */
+
+.sb-attachments {
+  display: grid;
+  gap: var(--space-3);
+  margin-top: var(--space-4);
+}
+
+.sb-attach {
+  border: 1px solid color-mix(in oklab, var(--fg) 8%, transparent);
+  border-radius: 14px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.sb-attach-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 var(--space-2);
+  border-radius: var(--r-full);
+  background: color-mix(in oklab, var(--fg) 7%, transparent);
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+}
+
+/* Scheduled task card */
+.sb-attach-schedule {
+  padding: var(--space-4);
+  background: linear-gradient(
+    135deg,
+    color-mix(in oklab, var(--accent) 12%, var(--surface-2)),
+    var(--surface-2) 70%
+  );
+}
+
+.sb-attach-schedule-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.sb-attach-schedule-icon {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  flex: none;
+  border-radius: 12px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.sb-attach-schedule-badge {
+  position: absolute;
+  right: -4px;
+  bottom: -4px;
+  display: grid;
+  place-items: center;
+  width: 17px;
+  height: 17px;
+  border: 1px solid color-mix(in oklab, var(--fg) 10%, transparent);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--accent);
+}
+
+.sb-attach-schedule-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.sb-attach-schedule-label {
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.sb-attach-schedule-copy h4 {
+  margin: 0;
+  color: var(--fg);
+  font-size: var(--text-base);
+  font-weight: 600;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.sb-attach-schedule-desc {
+  margin: var(--space-3) 0 0;
+  color: var(--fg-2);
+  font-size: var(--text-xs-plus);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.sb-attach-schedule-view {
+  width: 100%;
+  margin-top: var(--space-4);
+  justify-content: center;
+  border-radius: var(--r-full);
+}
+
+/* HTML artifact card */
+.sb-attach-html-open {
+  display: flex;
+  width: 100%;
+  align-items: stretch;
+  gap: var(--space-4);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-family: var(--font-body);
+  text-align: left;
+  cursor: pointer;
+}
+
+.sb-attach-html-open:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.sb-attach-cover {
+  position: relative;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  width: 96px;
+  min-height: 98px;
+  background: linear-gradient(
+    135deg,
+    var(--accent-soft),
+    color-mix(in oklab, var(--accent) 26%, var(--surface-2))
+  );
+  color: var(--accent);
+}
+
+.sb-attach-cover-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 var(--space-2);
+  border-radius: var(--r-full);
+  background: color-mix(in oklab, var(--surface) 88%, transparent);
+  color: var(--accent);
+  font-size: var(--text-2xs);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.sb-attach-cover-doc {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 48px;
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--accent);
+  box-shadow: var(--shadow-sm);
+}
+
+.sb-attach-html-body {
+  display: grid;
+  align-content: center;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-4) var(--space-4) var(--space-4) 0;
+}
+
+.sb-attach-html-title {
+  color: var(--fg);
+  font-size: var(--text-base);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.sb-attach-html-sub {
+  color: var(--fg-2);
+  font-size: var(--text-xs-plus);
+  overflow-wrap: anywhere;
+}
+
+.sb-attach-html-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+/* Image gallery */
+.sb-attach-gallery {
+  padding: var(--space-3);
+}
+
+.sb-attach-gallery-row {
+  display: flex;
+  gap: var(--space-3);
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.sb-attach-thumb {
+  display: grid;
+  flex: none;
+  grid-template-rows: 76px auto;
+  width: 112px;
+  padding: 0;
+  border: 1px solid color-mix(in oklab, var(--fg) 8%, transparent);
+  border-radius: 12px;
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+  color: var(--fg);
+  font-family: var(--font-body);
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.sb-attach-thumb:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.sb-attach-thumb img {
+  display: block;
+  width: 100%;
+  height: 76px;
+  object-fit: cover;
+}
+
+.sb-attach-thumb-fallback {
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 2px;
+  height: 76px;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+.sb-attach-thumb.is-missing .sb-attach-thumb-fallback {
+  color: var(--danger);
+}
+
+.sb-attach-thumb-name {
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-2xs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sb-attach-gallery-hint {
+  margin: var(--space-2) 0 0;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+/* File card */
+.sb-attach-file {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+}
+
+.sb-attach-file-icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  flex: none;
+  border-radius: 10px;
+  background: color-mix(in oklab, var(--fg) 6%, transparent);
+  color: var(--fg-2);
+}
+
+.sb-attach-file-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.sb-attach-file-copy h4 {
+  margin: 0;
+  color: var(--fg);
+  font-size: var(--text-base);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.sb-attach-file-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+.sb-attach-file-missing {
+  margin: 0;
+  color: var(--danger);
+  font-size: var(--text-2xs);
+}
+
+.sb-attach-file-actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.sb-attach-file-actions .sb-btn {
+  border-radius: var(--r-full);
+}
+
+/* Image preview modal */
+.sb-attach-modal-backdrop {
+  position: fixed;
+  z-index: 80;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: var(--space-8);
+  background: var(--scrim);
+}
+
+.sb-attach-modal {
+  display: grid;
+  gap: var(--space-4);
+  width: min(720px, 100%);
+  max-height: 88vh;
+  padding: var(--space-5);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  overflow: auto;
+}
+
+.sb-attach-modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+
+.sb-attach-modal-head h3 {
+  margin: 0 0 var(--space-2);
+  color: var(--fg);
+  font-size: var(--text-base);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.sb-attach-modal-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+.sb-attach-modal-body {
+  display: grid;
+  place-items: center;
+  min-height: 160px;
+}
+
+.sb-attach-modal-body img {
+  display: block;
+  max-width: 100%;
+  max-height: 68vh;
+  border-radius: 10px;
+  object-fit: contain;
+}
+
+.sb-attach-modal-loading,
+.sb-attach-modal-error {
+  margin: 0;
+  font-size: var(--text-base);
+}
+
+.sb-attach-modal-loading {
+  color: var(--muted);
+}
+
+.sb-attach-modal-error {
+  color: var(--danger);
+}
+
+@media (max-width: 620px) {
+  .sb-attach-file {
+    flex-wrap: wrap;
+  }
+
+  .sb-attach-file-actions {
+    width: 100%;
+  }
+
+  .sb-attach-html-open {
+    flex-direction: column;
+  }
+
+  .sb-attach-cover {
+    width: 100%;
+    min-height: 72px;
+  }
+
+  .sb-attach-html-body {
+    padding: var(--space-4);
+  }
+}

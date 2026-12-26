@@ -18,12 +18,14 @@ import {
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { useI18n } from '../../i18n/LanguageProvider'
 import type { Language, MessageKey } from '../../i18n/catalogue'
 import Icon from '../../shell/Icon'
 import {
   BROWSER_SHOW_EVENT,
   BROWSER_TABS_EVENT,
+  invokeHost,
   isTauriHost,
   listenHost,
   type BrowserShowPayload,
@@ -33,6 +35,7 @@ import {
   browserBounds,
   browserClose,
   browserOpen,
+  browserOpenFile,
   browserScroll,
   browserTabClose,
   browserTabNew,
@@ -52,9 +55,12 @@ import {
   sendSuperbotCommand,
   subscribeSuperbotChanged,
   type SuperbotCommand,
+  type SuperbotFileAttachment,
+  type SuperbotScheduleAttachment,
   type SuperbotSnapshot,
   type SuperbotTask,
 } from './client'
+import { readImagePreview } from '../../workspace/client'
 import SuperbotSidebar, { type SidebarTab } from './SuperbotSidebar'
 import './superbot.css'
 
@@ -161,16 +167,347 @@ interface PendingBubbleEntry {
 
 const SYNTHETIC_APPROVAL_ATTACH = 'superbot:approval-synthetic'
 
+function formatAttachmentBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${Math.round(bytes)} B`
+  const units = ['KB', 'MB', 'GB', 'TB']
+  let value = bytes / 1024
+  let index = 0
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024
+    index += 1
+  }
+  return `${value >= 10 ? Math.round(value) : value.toFixed(1)} ${units[index]}`
+}
+
+function formatAttachmentRunAt(stamp: string | undefined, language: Language): string {
+  if (!stamp) return ''
+  const time = Date.parse(stamp)
+  if (!Number.isFinite(time)) return stamp
+  return new Intl.DateTimeFormat(language, {
+    month: 'numeric',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(new Date(time))
+}
+
+type AttachmentSegment =
+  | { key: string; type: 'schedule'; index: number; attachment: SuperbotScheduleAttachment }
+  | { key: string; type: 'html'; index: number; attachment: SuperbotFileAttachment }
+  | { key: string; type: 'images'; index: number; attachments: SuperbotFileAttachment[] }
+  | { key: string; type: 'file'; index: number; attachment: SuperbotFileAttachment }
+
+function groupTaskAttachments(attachments: SuperbotSnapshot['tasks'][number]['attachments']): AttachmentSegment[] {
+  const list = attachments ?? []
+  const images = list.filter(
+    (entry): entry is SuperbotFileAttachment => entry.kind === 'image',
+  )
+  const segments: AttachmentSegment[] = []
+  let galleryAdded = false
+  list.forEach((entry, index) => {
+    if (entry.kind === 'image') {
+      if (galleryAdded) return
+      galleryAdded = true
+      segments.push({ key: `images-${index}`, type: 'images', index, attachments: images })
+      return
+    }
+    if (entry.kind === 'schedule') {
+      segments.push({ key: `schedule-${index}`, type: 'schedule', index, attachment: entry })
+      return
+    }
+    if (entry.kind === 'html') {
+      segments.push({ key: `html-${index}`, type: 'html', index, attachment: entry })
+      return
+    }
+    segments.push({ key: `file-${index}`, type: 'file', index, attachment: entry })
+  })
+  return segments
+}
+
+function AttachmentImageThumb({
+  taskId,
+  attachment,
+  index,
+  loadImage,
+  onOpenImage,
+  t,
+}: {
+  taskId: string
+  attachment: SuperbotFileAttachment
+  index: number
+  loadImage: (path: string) => Promise<string>
+  onOpenImage: (attachment: SuperbotFileAttachment) => void
+  t: Translate
+}) {
+  const [src, setSrc] = useState<string | null>(null)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    let active = true
+    setSrc(null)
+    setFailed(false)
+    void loadImage(attachment.path)
+      .then((value) => {
+        if (!active) return
+        setSrc(value)
+      })
+      .catch(() => {
+        if (active) setFailed(true)
+      })
+    return () => {
+      active = false
+    }
+  }, [attachment.path, loadImage])
+  return (
+    <button
+      type="button"
+      className={`sb-attach-thumb${failed ? ' is-missing' : ''}`}
+      data-testid={`superbot-attachment-thumb-${taskId}-${index}`}
+      data-loaded={src ? 'true' : 'false'}
+      aria-label={t('superbot.attachment.image.open', { name: attachment.name })}
+      title={attachment.relative ?? attachment.name}
+      onClick={() => onOpenImage(attachment)}
+    >
+      {src ? (
+        <img src={src} alt={attachment.name} />
+      ) : (
+        <span className="sb-attach-thumb-fallback" aria-hidden="true">
+          <Icon name="file" size={18} />
+          <span>{failed ? t('superbot.attachment.image.error') : attachment.typeLabel}</span>
+        </span>
+      )}
+      <span className="sb-attach-thumb-name">{attachment.name}</span>
+    </button>
+  )
+}
+
+function TaskAttachments({
+  taskId,
+  attachments,
+  language,
+  loadImage,
+  onOpenHtml,
+  onOpenImage,
+  onOpenFile,
+  onRevealFile,
+  navigateSchedule,
+  t,
+}: {
+  taskId: string
+  attachments: SuperbotSnapshot['tasks'][number]['attachments']
+  language: Language
+  loadImage: (path: string) => Promise<string>
+  onOpenHtml: (attachment: SuperbotFileAttachment) => void
+  onOpenImage: (attachment: SuperbotFileAttachment) => void
+  onOpenFile: (attachment: SuperbotFileAttachment) => void
+  onRevealFile: (attachment: SuperbotFileAttachment) => void
+  navigateSchedule: (scheduleId: string) => void
+  t: Translate
+}) {
+  const segments = groupTaskAttachments(attachments)
+  if (segments.length === 0) return null
+  return (
+    <div className="sb-attachments" data-testid={`superbot-task-attachments-${taskId}`}>
+      {segments.map((segment) => {
+        if (segment.type === 'schedule') {
+          const attachment = segment.attachment
+          const details: string[] = []
+          if (attachment.cron) {
+            details.push(t('superbot.attachment.schedule.cron', { cron: attachment.cron }))
+          }
+          if (attachment.nextRunAt) {
+            const when = formatAttachmentRunAt(attachment.nextRunAt, language)
+            if (when) details.push(t('superbot.attachment.schedule.next', { time: when }))
+          }
+          if (attachment.detail) details.push(attachment.detail)
+          return (
+            <article
+              key={segment.key}
+              className="sb-attach sb-attach-schedule"
+              data-kind="schedule"
+              data-testid={`superbot-attachment-schedule-${attachment.scheduleId}`}
+            >
+              <header className="sb-attach-schedule-head">
+                <span className="sb-attach-schedule-icon" aria-hidden="true">
+                  <Icon name="calendar" size={20} />
+                  <span className="sb-attach-schedule-badge">
+                    <Icon name="clock" size={9} />
+                  </span>
+                </span>
+                <div className="sb-attach-schedule-copy">
+                  <span className="sb-attach-schedule-label">
+                    {t('superbot.attachment.schedule.label')}
+                  </span>
+                  <h4 title={attachment.name}>{attachment.name}</h4>
+                </div>
+              </header>
+              {details.length > 0 ? (
+                <p className="sb-attach-schedule-desc">{details.join(' · ')}</p>
+              ) : null}
+              <button
+                type="button"
+                className="sb-btn sb-btn-primary sb-attach-schedule-view"
+                data-testid={`superbot-attachment-schedule-view-${attachment.scheduleId}`}
+                onClick={() =>
+                  navigateSchedule(attachment.scheduleId)
+                }
+              >
+                {t('superbot.attachment.schedule.view')}
+              </button>
+            </article>
+          )
+        }
+        if (segment.type === 'html') {
+          const attachment = segment.attachment
+          return (
+            <article
+              key={segment.key}
+              className="sb-attach sb-attach-html"
+              data-kind="html"
+              data-testid={`superbot-attachment-html-${taskId}-${segment.index}`}
+            >
+              <button
+                type="button"
+                className="sb-attach-html-open"
+                data-testid={`superbot-attachment-html-open-${taskId}-${segment.index}`}
+                aria-label={t('superbot.attachment.html.open', { name: attachment.name })}
+                onClick={() => onOpenHtml(attachment)}
+              >
+                <span className="sb-attach-cover" aria-hidden="true">
+                  <span className="sb-attach-cover-badge">HTML</span>
+                  <span className="sb-attach-cover-doc">
+                    <Icon name="file" size={24} />
+                  </span>
+                </span>
+                <span className="sb-attach-html-body">
+                  <span className="sb-attach-html-title" title={attachment.relative ?? attachment.path}>
+                    {attachment.name}
+                  </span>
+                  <span className="sb-attach-html-sub">
+                    {attachment.relative ?? t('superbot.attachment.html.hint')}
+                  </span>
+                  <span className="sb-attach-html-meta">
+                    <span className="sb-attach-tag">{attachment.typeLabel}</span>
+                    <span>{t('superbot.attachment.html.hint')}</span>
+                    {attachment.bytes !== undefined ? (
+                      <span>{formatAttachmentBytes(attachment.bytes)}</span>
+                    ) : null}
+                  </span>
+                </span>
+              </button>
+            </article>
+          )
+        }
+        if (segment.type === 'images') {
+          return (
+            <article
+              key={segment.key}
+              className="sb-attach sb-attach-gallery"
+              data-kind="images"
+              data-testid={`superbot-attachment-images-${taskId}-${segment.index}`}
+            >
+              <div className="sb-attach-gallery-row">
+                {segment.attachments.map((attachment, offset) => {
+                  const originalIndex = segment.index + offset
+                  return (
+                    <AttachmentImageThumb
+                      key={`${attachment.path}-${originalIndex}`}
+                      taskId={taskId}
+                      attachment={attachment}
+                      index={originalIndex}
+                      loadImage={loadImage}
+                      onOpenImage={onOpenImage}
+                      t={t}
+                    />
+                  )
+                })}
+              </div>
+              <p className="sb-attach-gallery-hint">
+                {t('superbot.attachment.image.hint', { count: segment.attachments.length })}
+              </p>
+            </article>
+          )
+        }
+        const attachment = segment.attachment
+        const missing = !attachment.path.trim()
+        return (
+          <article
+            key={segment.key}
+            className={`sb-attach sb-attach-file${missing ? ' is-missing' : ''}`}
+            data-kind="file"
+            data-testid={`superbot-attachment-file-${taskId}-${segment.index}`}
+          >
+            <span className="sb-attach-file-icon" aria-hidden="true">
+              <Icon name="file" size={18} />
+            </span>
+            <div className="sb-attach-file-copy">
+              <h4 title={attachment.relative ?? attachment.path}>{attachment.name}</h4>
+              <p className="sb-attach-file-meta">
+                <span className="sb-attach-tag">{attachment.typeLabel}</span>
+                {attachment.bytes !== undefined ? (
+                  <span data-testid={`superbot-attachment-size-${taskId}-${segment.index}`}>
+                    {formatAttachmentBytes(attachment.bytes)}
+                  </span>
+                ) : null}
+                {attachment.relative ? <span>{attachment.relative}</span> : null}
+              </p>
+              {missing ? (
+                <p className="sb-attach-file-missing" role="status">
+                  {t('superbot.attachment.file.missing')}
+                </p>
+              ) : null}
+            </div>
+            <div className="sb-attach-file-actions">
+              <button
+                type="button"
+                className="sb-btn sb-btn-sm"
+                data-testid={`superbot-attachment-file-open-${taskId}-${segment.index}`}
+                disabled={missing}
+                onClick={() => onOpenFile(attachment)}
+              >
+                {t('superbot.attachment.file.open')}
+              </button>
+              <button
+                type="button"
+                className="sb-btn sb-btn-sm sb-btn-ghost"
+                data-testid={`superbot-attachment-file-reveal-${taskId}-${segment.index}`}
+                disabled={missing}
+                onClick={() => onRevealFile(attachment)}
+              >
+                {t('superbot.attachment.file.reveal')}
+              </button>
+            </div>
+          </article>
+        )
+      })}
+    </div>
+  )
+}
+
 function TaskCard({
   task,
   pending,
   onCommand,
   t,
+  language,
+  loadImage,
+  onOpenHtml,
+  onOpenImage,
+  onOpenFile,
+  onRevealFile,
+  navigateSchedule,
 }: {
   task: SuperbotTask
   pending: Record<string, boolean>
   onCommand: RunCommand
   t: (key: MessageKey, params?: Record<string, string | number>) => string
+  language: Language
+  loadImage: (path: string) => Promise<string>
+  onOpenHtml: (attachment: SuperbotFileAttachment) => void
+  onOpenImage: (attachment: SuperbotFileAttachment) => void
+  onOpenFile: (attachment: SuperbotFileAttachment) => void
+  onRevealFile: (attachment: SuperbotFileAttachment) => void
+  navigateSchedule: (scheduleId: string) => void
 }) {
   const [planOpen, setPlanOpen] = useState(false)
   const [steerText, setSteerText] = useState('')
@@ -208,6 +545,18 @@ function TaskCard({
         </span>
       </header>
       {task.detail ? <p className="sb-task-detail selectable">{task.detail}</p> : null}
+      <TaskAttachments
+        taskId={task.id}
+        attachments={task.attachments}
+        language={language}
+        loadImage={loadImage}
+        onOpenHtml={onOpenHtml}
+        onOpenImage={onOpenImage}
+        onOpenFile={onOpenFile}
+        onRevealFile={onRevealFile}
+        navigateSchedule={navigateSchedule}
+        t={t}
+      />
       {interrupted ? (
         <p className="sb-task-interrupted" data-testid={`superbot-task-interrupted-${task.id}`}>
           {t('superbot.task.interrupted')}
@@ -546,6 +895,7 @@ function BubbleAttachments({
 
 export default function SuperbotPage() {
   const { t, language } = useI18n()
+  const navigate = useNavigate()
   const [sendShortcut] = useSendShortcut()
   const [snapshot, setSnapshot] = useState<SuperbotSnapshot | null>(null)
   const [loading, setLoading] = useState(true)
@@ -564,6 +914,10 @@ export default function SuperbotPage() {
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const [sidebarRevision, setSidebarRevision] = useState(0)
   const [browserPaneOpen, setBrowserPaneOpen] = useState(false)
+  const [imagePreview, setImagePreview] = useState<SuperbotFileAttachment | null>(null)
+  const [imagePreviewSrc, setImagePreviewSrc] = useState<string | null>(null)
+  const [imagePreviewError, setImagePreviewError] = useState<string | null>(null)
+  const imageCacheRef = useRef(new Map<string, Promise<string>>())
   const [browserTabs, setBrowserTabs] = useState<BrowserTabInfo[]>([])
   const [browserActiveId, setBrowserActiveId] = useState<string | null>(null)
   const [browserUrl, setBrowserUrl] = useState('')
@@ -851,6 +1205,97 @@ export default function SuperbotPage() {
     },
     [commitBrowserTabs],
   )
+
+  const loadAttachmentImage = useCallback((path: string): Promise<string> => {
+    if (!path.trim()) return Promise.reject(new Error('missing attachment path'))
+    const cached = imageCacheRef.current.get(path)
+    if (cached) return cached
+    const request = readImagePreview(path)
+    imageCacheRef.current.set(path, request)
+    request.catch(() => {
+      imageCacheRef.current.delete(path)
+    })
+    return request
+  }, [])
+
+  const navigateSchedule = useCallback(
+    (scheduleId: string) => {
+      navigate(`/schedules?schedule=${encodeURIComponent(scheduleId)}`)
+    },
+    [navigate],
+  )
+
+  const openAttachmentHtml = useCallback(
+    async (attachment: SuperbotFileAttachment) => {
+      if (!attachment.path.trim()) {
+        setActionFailure(t('superbot.attachment.file.missing'))
+        return
+      }
+      try {
+        const url = await browserOpenFile(attachment.path)
+        setBrowserPaneOpen(true)
+        const next = typeof url === 'string' ? url : ''
+        if (next) openLocalBrowserUrl(next)
+        if (browserPaneMode() === 'native') {
+          void fetchBrowserTabs()
+            .then((state) => {
+              applyBrowserTabs(state)
+            })
+            .catch(() => undefined)
+        }
+      } catch (cause) {
+        setActionFailure(describeSuperbotError(cause))
+      }
+    },
+    [applyBrowserTabs, openLocalBrowserUrl, t],
+  )
+
+  const runAttachmentPathCommand = useCallback(
+    async (command: 'path_open' | 'path_reveal', attachment: SuperbotFileAttachment) => {
+      if (!attachment.path.trim()) {
+        setActionFailure(t('superbot.attachment.file.missing'))
+        return
+      }
+      try {
+        await invokeHost<void>(command, { path: attachment.path })
+      } catch (cause) {
+        setActionFailure(describeSuperbotError(cause))
+      }
+    },
+    [t],
+  )
+
+  useEffect(() => {
+    if (!imagePreview) {
+      setImagePreviewSrc(null)
+      setImagePreviewError(null)
+      return
+    }
+    let active = true
+    setImagePreviewSrc(null)
+    setImagePreviewError(null)
+    void loadAttachmentImage(imagePreview.path)
+      .then((src) => {
+        if (active) setImagePreviewSrc(src)
+      })
+      .catch((cause: unknown) => {
+        if (active) setImagePreviewError(describeSuperbotError(cause))
+      })
+    return () => {
+      active = false
+    }
+  }, [imagePreview, loadAttachmentImage])
+
+  useEffect(() => {
+    if (!imagePreview) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      setImagePreview(null)
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [imagePreview])
 
   const removeLocalBrowserTab = useCallback(
     (id: string) => {
@@ -1990,7 +2435,24 @@ export default function SuperbotPage() {
                     <h2 className="sb-sr-only">{t('superbot.tasks.title')}</h2>
                     <div className="sb-task-list">
                       {inlineTasks.map((task) => (
-                        <TaskCard key={task.id} task={task} pending={pending} onCommand={sendCommand} t={t} />
+                        <TaskCard
+                          key={task.id}
+                          task={task}
+                          pending={pending}
+                          onCommand={sendCommand}
+                          t={t}
+                          language={language}
+                          loadImage={loadAttachmentImage}
+                          onOpenHtml={(attachment) => void openAttachmentHtml(attachment)}
+                          onOpenImage={(attachment) => setImagePreview(attachment)}
+                          onOpenFile={(attachment) =>
+                            void runAttachmentPathCommand('path_open', attachment)
+                          }
+                          onRevealFile={(attachment) =>
+                            void runAttachmentPathCommand('path_reveal', attachment)
+                          }
+                          navigateSchedule={navigateSchedule}
+                        />
                       ))}
                     </div>
                   </section>
@@ -2116,6 +2578,57 @@ export default function SuperbotPage() {
           ) : null}
         </div>
       )}
+      {imagePreview ? (
+        <div
+          className="sb-attach-modal-backdrop"
+          role="presentation"
+          onClick={() => setImagePreview(null)}
+        >
+          <div
+            className="sb-attach-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={imagePreview.name}
+            data-testid="superbot-image-preview"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <header className="sb-attach-modal-head">
+              <div>
+                <h3>{imagePreview.name}</h3>
+                <p className="sb-attach-modal-meta">
+                  <span className="sb-attach-tag">{imagePreview.typeLabel}</span>
+                  {imagePreview.bytes !== undefined ? (
+                    <span>{formatAttachmentBytes(imagePreview.bytes)}</span>
+                  ) : null}
+                  {imagePreview.relative ? <span>{imagePreview.relative}</span> : null}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="sb-iconbtn"
+                data-testid="superbot-image-preview-close"
+                aria-label={t('superbot.attachment.image.close')}
+                onClick={() => setImagePreview(null)}
+              >
+                <Icon name="x" size={14} />
+              </button>
+            </header>
+            <div className="sb-attach-modal-body">
+              {imagePreviewSrc ? (
+                <img src={imagePreviewSrc} alt={imagePreview.name} />
+              ) : imagePreviewError ? (
+                <p className="sb-attach-modal-error" role="alert">
+                  {t('superbot.attachment.image.error')}
+                </p>
+              ) : (
+                <p className="sb-attach-modal-loading" role="status">
+                  {t('superbot.attachment.image.loading')}
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
     </section>
   )
 }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useLocation } from 'react-router-dom'
 import { useChatHistory } from '../../chat/ChatHistoryProvider'
 import { useI18n } from '../../i18n/LanguageProvider'
 import type { MessageKey } from '../../i18n/catalogue'
@@ -126,6 +127,8 @@ function labelOf(state: string): RunLabel {
 
 export default function SchedulesPage() {
   const { t, language } = useI18n()
+  const location = useLocation()
+  const appliedScheduleQuery = useRef('')
   // A manual run opens a conversation of its own. The sidebar owns that list,
   // so it has to be told: otherwise the run is invisible there until the next
   // route change, which reads as "nothing happened".
@@ -361,6 +364,23 @@ export default function SchedulesPage() {
       }
     })
   }, [language, sample, t, view])
+
+  // A deterministic deep link (`/schedules?schedule=<id>`) selects the real
+  // schedule once the live list has loaded; later manual row clicks are not
+  // overridden by the same query.
+  useEffect(() => {
+    const id = new URLSearchParams(location.search).get('schedule')
+    if (!id) {
+      appliedScheduleQuery.current = ''
+      return
+    }
+    const marker = `${location.search}:${id}`
+    if (appliedScheduleQuery.current === marker) return
+    if (tasks.some((task) => task.id === id)) {
+      setSelected(id)
+      appliedScheduleQuery.current = marker
+    }
+  }, [location.search, tasks])
 
   const stats: StatView[] = useMemo(() => {
     if (sample) {

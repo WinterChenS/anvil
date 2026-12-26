@@ -20,6 +20,28 @@ export interface SuperbotMessage {
   at: number
 }
 
+export interface SuperbotScheduleAttachment {
+  kind: 'schedule'
+  scheduleId: string
+  name: string
+  cron?: string
+  nextRunAt?: string
+  detail?: string
+  recurrence?: string
+}
+
+export interface SuperbotFileAttachment {
+  kind: 'html' | 'image' | 'file'
+  name: string
+  path: string
+  relative?: string
+  ext?: string
+  typeLabel: string
+  bytes?: number
+}
+
+export type SuperbotAttachment = SuperbotScheduleAttachment | SuperbotFileAttachment
+
 export interface SuperbotTask {
   id: string
   kind: SuperbotTaskKind
@@ -29,6 +51,8 @@ export interface SuperbotTask {
   plan?: string[]
   step?: number
   tabId?: string
+  /** Host-derived attachment cards; unknown future kinds are ignored here. */
+  attachments?: SuperbotAttachment[]
 }
 
 export interface SuperbotApproval {
@@ -182,7 +206,55 @@ function readTask(value: unknown, index: number): SuperbotTask {
     if (typeof raw.tabId !== 'string') throw invalid(`tasks[${index}].tabId must be a string`)
     task.tabId = raw.tabId
   }
+  if (raw.attachments !== undefined) {
+    if (!Array.isArray(raw.attachments)) {
+      throw invalid(`tasks[${index}].attachments must be an array`)
+    }
+    const attachments: SuperbotAttachment[] = []
+    raw.attachments.forEach((entry, at) => {
+      const parsed = readAttachment(entry, `tasks[${index}].attachments[${at}]`)
+      if (parsed) attachments.push(parsed)
+    })
+    task.attachments = attachments
+  }
   return task
+}
+
+function readAttachment(value: unknown, label: string): SuperbotAttachment | null {
+  const raw = record(value, label)
+  const kind = stringField(raw, 'kind')
+  if (kind === 'schedule') {
+    const attachment: SuperbotScheduleAttachment = {
+      kind: 'schedule',
+      scheduleId: stringField(raw, 'scheduleId'),
+      name: stringField(raw, 'name'),
+    }
+    for (const key of ['cron', 'nextRunAt', 'detail', 'recurrence'] as const) {
+      if (raw[key] !== undefined) attachment[key] = stringField(raw, key)
+    }
+    return attachment
+  }
+  if (kind === 'html' || kind === 'image' || kind === 'file') {
+    const attachment: SuperbotFileAttachment = {
+      kind,
+      name: stringField(raw, 'name'),
+      path: stringField(raw, 'path'),
+      typeLabel: stringField(raw, 'typeLabel'),
+    }
+    if (raw.relative !== undefined) attachment.relative = stringField(raw, 'relative')
+    if (raw.ext !== undefined) attachment.ext = stringField(raw, 'ext')
+    if (raw.bytes !== undefined) {
+      const bytes = numberField(raw, 'bytes')
+      if (bytes < 0 || !Number.isInteger(bytes)) {
+        throw invalid(`${label}.bytes must be a non-negative integer`)
+      }
+      attachment.bytes = bytes
+    }
+    return attachment
+  }
+  // Forward-compatible: a future host kind (e.g. credential) is not a broken
+  // snapshot; this UI simply does not render it yet.
+  return null
 }
 
 function readApproval(value: unknown, index: number): SuperbotApproval {
