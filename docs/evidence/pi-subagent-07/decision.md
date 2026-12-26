@@ -4,6 +4,8 @@
 
 > **2026-12-26 更新（macOS GUI 解锁后）：** PI-SUBAGENT-07 高级能力的**真实隔离桌面控制验收已在 macOS arm64 完成**（临时 gate-open 构建 + fixture provider；未提交）：默认 off 时 steer 禁用/诚实、续跑为 `planned`（不启动新 child），目标停止为身份校验基线；显式写入临时 `capabilities.json` 后验证 steer 确认/回执（`已排队` + not-compliance，子模型后续请求含 steer 标记）、终态 steer 诚实拒绝、targetedStop 走上游 stop inbox（`cancelled`）、interrupt 走上游 interrupt inbox（`interrupted`/paused）、explicitResume 经宿主控制 Pi 创建新 child（新 binding `resumedFrom`，旧 run 保留 `interrupted`）；中英文标签、草稿/缩放与旧面板隔离同时验证。详见 `docs/evidence/pi-subagent-desktop/acceptance.md` 与 `docs/evidence/pi-subagent-09/desktop/`。**仍未验证：**真实模型/凭据、Windows/Linux/macOS x64、真实桌面旧功能全回归；**缺陷状态：**global async rail 重复行/`seal_open_subagents` 误封口（06 §5）已在代码/测试修复（`docs/evidence/pi-subagent-desktop/async-rail-fix.md`；真实桌面复验 NOT_RUN）；**门禁仍 false、默认仍 legacy、未合并/推送/tag。**
 
+> **2026-12-26 更新（真实模型单 child 桌面验收）：** 使用临时 gate-open TEST build（`81fa202`，未提交）在 macOS arm64 隔离桌面 + 真实本地 magpie 端点 `deepseek-v4.1-flash` 完成 sync/async 单 child 桌面验证（模型/thinking 证据、宿主绑定、异步严格 1 行 rail/唯一 `host_wake` ledger；`81fa202` rail 修复与 `前景回执` 标签真桌面复验；详见 `docs/evidence/pi-subagent-desktop/real-model-acceptance.md`）。高级能力（steer/targetedStop/explicitResume/streaming/fanout）本次保持默认全关，未在真实模型下触发；其桌面控制证据仍为 fixture（`acceptance.md`）。门禁/默认未改。
+
 ## 0 · 结论摘要
 
 - **PI-SUBAGENT-07 范围内实现与自动化验证 PASS（受下列限制）：**

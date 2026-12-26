@@ -1,0 +1,500 @@
+{
+  "schema": "anvil-pi-subagent-desktop-real-model-lifecycle/1",
+  "note": "Metadata only; event payload fields are allow-listed to drop prompt/task/output/thinking text.",
+  "bindings": [
+    {
+      "runId": "307309a4-1c97-4318-b37f-767ab3a4fa65",
+      "ownerSession": "pi-1798249928755-0",
+      "mode": "sync",
+      "operation": "single",
+      "agents": [
+        "scout"
+      ],
+      "label": "desktop-real-sync",
+      "state": "completed",
+      "stateReason": "foreground receipt: isError=Some(false), timedOut=false, cancelled=false, exitCodes=[0]",
+      "requiresUserAction": false,
+      "deliveryChannel": null,
+      "deliveredAtMs": null,
+      "nativeNotifyObservedAtMs": null,
+      "createdAtMs": 1798249935657,
+      "updatedAtMs": 1798249945567,
+      "requested": {
+        "model": "magpie/auto/deepseek-v4.1-flash",
+        "thinking": "low",
+        "timeoutMs": 120000
+      },
+      "parent": {
+        "pid": 24934,
+        "parentPid": null,
+        "startTime": "Sat Dec 26 09:52:08 2026",
+        "commandToken": "pi"
+      },
+      "runner": null
+    },
+    {
+      "runId": "3d4cd52f-2055-47e8-9ebc-a41d644b295b",
+      "ownerSession": "pi-1798250142162-1",
+      "mode": "async",
+      "operation": "single",
+      "agents": [
+        "scout"
+      ],
+      "label": "desktop-real-async",
+      "state": "completed",
+      "stateReason": "observed terminal state from status-snapshot",
+      "requiresUserAction": false,
+      "deliveryChannel": "host_wake",
+      "deliveredAtMs": 1798250155363,
+      "nativeNotifyObservedAtMs": 1798250159407,
+      "createdAtMs": 1798250148320,
+      "updatedAtMs": 1798250159407,
+      "requested": {
+        "model": "magpie/auto/deepseek-v4.1-flash",
+        "thinking": "low",
+        "timeoutMs": 120000
+      },
+      "parent": {
+        "pid": 25461,
+        "parentPid": null,
+        "startTime": "Sat Dec 26 09:55:42 2026",
+        "commandToken": "pi"
+      },
+      "runner": {
+        "pid": 25514,
+        "parentPid": null,
+        "startTime": "Sat Dec 26 09:55:48 2026",
+        "commandToken": "async-cfg-3d4cd52f-2055-47e8-9ebc-a41d644b295b.json"
+      }
+    }
+  ],
+  "evidence": [
+    {
+      "schema": 1,
+      "runId": "307309a4-1c97-4318-b37f-767ab3a4fa65",
+      "ownerSession": "pi-1798249928755-0",
+      "mode": "sync",
+      "operation": "single",
+      "identity": {
+        "runId": "307309a4-1c97-4318-b37f-767ab3a4fa65",
+        "toolCallId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0",
+        "identityKind": "foreground_receipt",
+        "workflowReceiptRunIdEqualsToolCallId": false
+      },
+      "requestedModel": {
+        "value": "magpie/auto/deepseek-v4.1-flash",
+        "source": "explicit_tool_arg",
+        "raw": "magpie/auto/deepseek-v4.1-flash:low"
+      },
+      "requestedThinking": {
+        "value": "low",
+        "source": "explicit_model_suffix",
+        "raw": ":low"
+      },
+      "status": "reported",
+      "children": [
+        {
+          "index": 0,
+          "agent": "scout",
+          "requestedModel": {
+            "value": "magpie/auto/deepseek-v4.1-flash",
+            "source": "explicit_tool_arg",
+            "raw": "magpie/auto/deepseek-v4.1-flash:low"
+          },
+          "requestedThinking": {
+            "value": "low",
+            "source": "explicit_model_suffix",
+            "raw": ":low"
+          },
+          "effectiveModel": {
+            "provider": "magpie",
+            "model": "auto/deepseek-v4.1-flash",
+            "source": "upstream_result",
+            "observedAtMs": 1798249935717
+          },
+          "effectiveThinking": {
+            "value": "low",
+            "source": "upstream_result",
+            "raw": "low"
+          },
+          "launchModel": null,
+          "resolvedModel": null,
+          "observedAssistant": [
+            {
+              "provider": "magpie",
+              "model": "auto/deepseek-v4.1-flash",
+              "thinking": "low",
+              "assistantTurn": 1,
+              "source": "child_session_assistant",
+              "observedAtMs": 1798249941075,
+              "firstObserved": true
+            }
+          ],
+          "requestedVsReported": "match",
+          "thinkingVsRequested": "match",
+          "status": "reported",
+          "late": false
+        }
+      ]
+    },
+    {
+      "schema": 1,
+      "runId": "3d4cd52f-2055-47e8-9ebc-a41d644b295b",
+      "ownerSession": "pi-1798250142162-1",
+      "mode": "async",
+      "operation": "single",
+      "identity": {
+        "runId": "3d4cd52f-2055-47e8-9ebc-a41d644b295b",
+        "toolCallId": "call_req_azp101_01MAR0ZA2C5BXTNZJGD9THG284_0",
+        "asyncId": "3d4cd52f-2055-47e8-9ebc-a41d644b295b",
+        "identityKind": "async_receipt",
+        "workflowReceiptRunIdEqualsToolCallId": false
+      },
+      "requestedModel": {
+        "value": "magpie/auto/deepseek-v4.1-flash",
+        "source": "explicit_tool_arg",
+        "raw": "magpie/auto/deepseek-v4.1-flash:low"
+      },
+      "requestedThinking": {
+        "value": "low",
+        "source": "explicit_model_suffix",
+        "raw": ":low"
+      },
+      "status": "reported",
+      "children": [
+        {
+          "index": 0,
+          "agent": "scout",
+          "requestedModel": {
+            "value": "magpie/auto/deepseek-v4.1-flash",
+            "source": "explicit_tool_arg",
+            "raw": "magpie/auto/deepseek-v4.1-flash:low"
+          },
+          "requestedThinking": {
+            "value": "low",
+            "source": "explicit_model_suffix",
+            "raw": ":low"
+          },
+          "effectiveModel": {
+            "provider": "magpie",
+            "model": "auto/deepseek-v4.1-flash",
+            "source": "upstream_status",
+            "observedAtMs": 1798250148349
+          },
+          "effectiveThinking": {
+            "value": "low",
+            "source": "upstream_status",
+            "raw": "low"
+          },
+          "launchModel": "magpie/auto/deepseek-v4.1-flash:low",
+          "resolvedModel": {
+            "provider": "magpie",
+            "model": "auto/deepseek-v4.1-flash",
+            "source": "upstream_resolved_model",
+            "observedAtMs": 1798250155363
+          },
+          "observedAssistant": [
+            {
+              "provider": "magpie",
+              "model": "auto/deepseek-v4.1-flash",
+              "thinking": "low",
+              "assistantTurn": 1,
+              "source": "child_assistant_message",
+              "observedAtMs": 1798250155363,
+              "firstObserved": true
+            }
+          ],
+          "requestedVsReported": "match",
+          "thinkingVsRequested": "match",
+          "status": "reported",
+          "late": false
+        }
+      ]
+    }
+  ],
+  "deliveries": [
+    {
+      "schema": 1,
+      "runId": "3d4cd52f-2055-47e8-9ebc-a41d644b295b",
+      "ownerSession": "pi-1798250142162-1",
+      "mode": "async",
+      "channel": "host_wake",
+      "state": "completed",
+      "claimedAtMs": 1798250155363
+    }
+  ],
+  "runs": [
+    {
+      "id": "pi-1798249928755-0:r1798249928759-0",
+      "session_id": "pi-1798249928755-0",
+      "status": "completed",
+      "prompt_len": 253
+    },
+    {
+      "id": "pi-1798250142162-1:r1798250142166-1",
+      "session_id": "pi-1798250142162-1",
+      "status": "completed",
+      "prompt_len": 252
+    },
+    {
+      "id": "pi-1798250142162-1:r1798250155421-2",
+      "session_id": "pi-1798250142162-1",
+      "status": "completed",
+      "prompt_len": 436
+    }
+  ],
+  "event_counts": {
+    "extension_ui": 15,
+    "message_completed": 5,
+    "session_started": 2,
+    "sub_agent": 15,
+    "text_delta": 21,
+    "thinking": 67,
+    "turn_completed": 3,
+    "turn_started": 3,
+    "unknown": 86,
+    "usage": 5
+  },
+  "sub_agent_observations": [
+    {
+      "seq": 71,
+      "run_id": "pi-1798250142162-1:r1798250142166-1",
+      "agentId": "call_req_azp101_01MAR0ZA2C5BXTNZJGD9THG284_0#0",
+      "name": "scout",
+      "operation": "single",
+      "status": "running",
+      "phase": "started",
+      "mode": "async",
+      "modeSource": null,
+      "asyncReceipt": null,
+      "notification": null,
+      "runId": null,
+      "toolCallId": "call_req_azp101_01MAR0ZA2C5BXTNZJGD9THG284_0",
+      "error": null
+    },
+    {
+      "seq": 75,
+      "run_id": "pi-1798249928755-0:r1798249928759-0",
+      "agentId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0#0",
+      "name": "scout",
+      "operation": "single",
+      "status": "running",
+      "phase": "started",
+      "mode": "sync",
+      "modeSource": null,
+      "asyncReceipt": null,
+      "notification": null,
+      "runId": null,
+      "toolCallId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0",
+      "error": null
+    },
+    {
+      "seq": 75,
+      "run_id": "pi-1798250142162-1:r1798250142166-1",
+      "agentId": "3d4cd52f-2055-47e8-9ebc-a41d644b295b",
+      "name": null,
+      "operation": "single",
+      "status": "running",
+      "phase": "status",
+      "mode": "async",
+      "modeSource": "tool_receipt_async_dir",
+      "asyncReceipt": true,
+      "notification": null,
+      "runId": "3d4cd52f-2055-47e8-9ebc-a41d644b295b",
+      "toolCallId": "call_req_azp101_01MAR0ZA2C5BXTNZJGD9THG284_0",
+      "error": null
+    },
+    {
+      "seq": 76,
+      "run_id": "pi-1798249928755-0:r1798249928759-0",
+      "agentId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0#0",
+      "name": "scout",
+      "operation": "single",
+      "status": "running",
+      "phase": "status",
+      "mode": "unspecified",
+      "modeSource": null,
+      "asyncReceipt": null,
+      "notification": null,
+      "runId": "307309a4-1c97-4318-b37f-767ab3a4fa65",
+      "toolCallId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0",
+      "error": null
+    },
+    {
+      "seq": 77,
+      "run_id": "pi-1798249928755-0:r1798249928759-0",
+      "agentId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0#0",
+      "name": "scout",
+      "operation": "single",
+      "status": "running",
+      "phase": "status",
+      "mode": "unspecified",
+      "modeSource": null,
+      "asyncReceipt": null,
+      "notification": null,
+      "runId": "307309a4-1c97-4318-b37f-767ab3a4fa65",
+      "toolCallId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0",
+      "error": null
+    },
+    {
+      "seq": 78,
+      "run_id": "pi-1798249928755-0:r1798249928759-0",
+      "agentId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0#0",
+      "name": "scout",
+      "operation": "single",
+      "status": "running",
+      "phase": "status",
+      "mode": "unspecified",
+      "modeSource": null,
+      "asyncReceipt": null,
+      "notification": null,
+      "runId": "307309a4-1c97-4318-b37f-767ab3a4fa65",
+      "toolCallId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0",
+      "error": null
+    },
+    {
+      "seq": 79,
+      "run_id": "pi-1798249928755-0:r1798249928759-0",
+      "agentId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0#0",
+      "name": "scout",
+      "operation": "single",
+      "status": "running",
+      "phase": "status",
+      "mode": "unspecified",
+      "modeSource": null,
+      "asyncReceipt": null,
+      "notification": null,
+      "runId": "307309a4-1c97-4318-b37f-767ab3a4fa65",
+      "toolCallId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0",
+      "error": null
+    },
+    {
+      "seq": 80,
+      "run_id": "pi-1798249928755-0:r1798249928759-0",
+      "agentId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0#0",
+      "name": "scout",
+      "operation": "single",
+      "status": "running",
+      "phase": "status",
+      "mode": "unspecified",
+      "modeSource": null,
+      "asyncReceipt": null,
+      "notification": null,
+      "runId": "307309a4-1c97-4318-b37f-767ab3a4fa65",
+      "toolCallId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0",
+      "error": null
+    },
+    {
+      "seq": 81,
+      "run_id": "pi-1798249928755-0:r1798249928759-0",
+      "agentId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0#0",
+      "name": "scout",
+      "operation": "single",
+      "status": "running",
+      "phase": "status",
+      "mode": "unspecified",
+      "modeSource": null,
+      "asyncReceipt": null,
+      "notification": null,
+      "runId": "307309a4-1c97-4318-b37f-767ab3a4fa65",
+      "toolCallId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0",
+      "error": null
+    },
+    {
+      "seq": 82,
+      "run_id": "pi-1798249928755-0:r1798249928759-0",
+      "agentId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0#0",
+      "name": "scout",
+      "operation": "single",
+      "status": "running",
+      "phase": "status",
+      "mode": "unspecified",
+      "modeSource": null,
+      "asyncReceipt": null,
+      "notification": null,
+      "runId": "307309a4-1c97-4318-b37f-767ab3a4fa65",
+      "toolCallId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0",
+      "error": null
+    },
+    {
+      "seq": 83,
+      "run_id": "pi-1798249928755-0:r1798249928759-0",
+      "agentId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0#0",
+      "name": "scout",
+      "operation": "single",
+      "status": "running",
+      "phase": "status",
+      "mode": "unspecified",
+      "modeSource": null,
+      "asyncReceipt": null,
+      "notification": null,
+      "runId": "307309a4-1c97-4318-b37f-767ab3a4fa65",
+      "toolCallId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0",
+      "error": null
+    },
+    {
+      "seq": 84,
+      "run_id": "pi-1798249928755-0:r1798249928759-0",
+      "agentId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0#0",
+      "name": "scout",
+      "operation": "single",
+      "status": "running",
+      "phase": "snapshot",
+      "mode": "unspecified",
+      "modeSource": null,
+      "asyncReceipt": null,
+      "notification": null,
+      "runId": "307309a4-1c97-4318-b37f-767ab3a4fa65",
+      "toolCallId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0",
+      "error": null
+    },
+    {
+      "seq": 85,
+      "run_id": "pi-1798249928755-0:r1798249928759-0",
+      "agentId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0#0",
+      "name": "scout",
+      "operation": "single",
+      "status": "running",
+      "phase": "snapshot",
+      "mode": "unspecified",
+      "modeSource": null,
+      "asyncReceipt": null,
+      "notification": null,
+      "runId": "307309a4-1c97-4318-b37f-767ab3a4fa65",
+      "toolCallId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0",
+      "error": null
+    },
+    {
+      "seq": 88,
+      "run_id": "pi-1798249928755-0:r1798249928759-0",
+      "agentId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0#0",
+      "name": "scout",
+      "operation": "single",
+      "status": "completed",
+      "phase": "completed",
+      "mode": "sync",
+      "modeSource": "foreground_receipt",
+      "asyncReceipt": null,
+      "notification": null,
+      "runId": "307309a4-1c97-4318-b37f-767ab3a4fa65",
+      "toolCallId": "call_req_azp100_01MAR0RT3BYD180DAW3YQYHJK6_0",
+      "error": null
+    },
+    {
+      "seq": 124,
+      "run_id": "pi-1798250142162-1:r1798250155421-2",
+      "agentId": "3d4cd52f-2055-47e8-9ebc-a41d644b295b",
+      "name": "scout",
+      "operation": null,
+      "status": "completed",
+      "phase": "completed",
+      "mode": "async",
+      "modeSource": "subagent_notify",
+      "asyncReceipt": null,
+      "notification": true,
+      "runId": "3d4cd52f-2055-47e8-9ebc-a41d644b295b",
+      "toolCallId": null,
+      "error": null
+    }
+  ]
+}

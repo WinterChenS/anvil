@@ -1,0 +1,48 @@
+2026/12/26 01:49:52 theme-options: mode=system resolved=light
+2026/12/26 01:49:52 i18n-options: language=zh-CN
+2026/12/26 01:49:52 starting: dist=<worktree>/frontend/dist data=<tmp>/pi-desktop-real-model/run1/data webview=<tmp>/pi-desktop-real-model/run1/webview
+2026/12/26 01:49:52 window-options: requested=1180x820 min=360x560
+2026/12/26 01:49:52 window-options: initialURL=/chat
+2026/12/26 01:49:52 catalog: database <tmp>/pi-desktop-real-model/run1/data/catalog.sqlite
+2026/12/26 01:49:52 session: ledger <tmp>/pi-desktop-real-model/run1/data/sessions.sqlite
+2026/12/26 01:49:53 starting: anvil 0.1.0 on macos aarch64
+2026/12/26 01:49:53 error: meetings: no voice-activity runtime (libonnxruntime.dylib) in <tmp>/pi-desktop-real-model/AnvilDeskAccept.app/Contents/Resources or <tmp>/pi-desktop-real-model/AnvilDeskAccept.app/Contents/MacOS; the live transcript will report itself unavailable
+2026/12/26 01:49:53 meetings: no bundled model found (checked <tmp>/pi-desktop-real-model/AnvilDeskAccept.app/Contents/Resources/models/ggml-large-v3-turbo-q5_0.bin and <tmp>/pi-desktop-real-model/AnvilDeskAccept.app/Contents/MacOS/models/ggml-large-v3-turbo-q5_0.bin)
+2026/12/26 01:49:53 window created; running
+2026/12/26 01:49:53 pi: bundled 1.11.0 (node 24.16.0) at <shared-staged-bundle>
+2026/12/26 01:49:53 pi: agent_dir=<tmp>/pi-desktop-real-model/run1/data skill_root=<tmp>/pi-desktop-real-model/run1/data/skill
+2026/12/26 01:49:53 pi: registered skill root <tmp>/pi-desktop-real-model/run1/data/skill
+2026/12/26 01:49:53 pi-subagents: startup assertions passed: native pi-subagents policy 2026-12-26.6 prepared and hardened (pi 1.11.0, pi-subagents 0.91.0, executionEnabled=true, agents=["reviewer", "scout", "worker"], tools=["bash", "edit", "find", "grep", "ls", "read", "write"], policy extension sha256 14dd252e38b2ff900d00c9d4ad8559fcb0e038e6a463b23c05be3f47e371adbd, 13 arg(s))
+2026/12/26 01:49:53 shell: installed the runtime shell extension (2 file(s) in <tmp>/pi-desktop-real-model/run1/data/extensions/anvil-shell)
+2026/12/26 01:49:53 pi-subagents: runtime mode=native (execution stays fail-closed: native Pi subagents chat execution remains disabled: PI-SUBAGENT-05 adapter/model normalization, PI-SUBAGENT-06 UI/controls/wiring, PI-SUBAGENT-07 advanced orchestration capabilities (explicit opt-in switches default off; host-trusted steer/targeted stop/explicit resume behind switches; workflow scripts still refused) and PI-SUBAGENT-09 macOS-arm64 automated regression are implemented, but real isolated desktop acceptance is blocked by the unavailable macOS GUI session, PI-SUBAGENT-08 superbot integration is pending a user decision, and Windows/Linux cross-platform acceptance remains unverified; keep the runtime switch at legacy and native execution disabled; legacy extension install skipped)
+2026/12/26 01:49:53 browser bridge listening on 127.0.0.1:54004
+2026/12/26 01:49:53 layout-probe: viewport=1180x820 scrollWidth=1180 clientWidth=1180 overflow=false
+2026/12/26 01:49:53 i18n-title: title=对话 · Anvil
+2026/12/26 01:49:53 theme-options: mode=system systemDark=false resolved=light
+2026/12/26 01:49:53 i18n: language=zh-CN htmlLang=zh-CN
+2026/12/26 01:49:53 theme: mode=system resolved=light bg=oklch(99% .002 240)
+2026/12/26 01:49:54 browser: page (no webview)
+2026/12/26 01:51:00 theme-options: mode=system resolved=light
+2026/12/26 01:51:00 i18n-options: language=zh-CN
+2026/12/26 01:51:00 starting: dist=<worktree>/frontend/dist data=<tmp>/pi-desktop-real-model/run1/data webview=<tmp>/pi-desktop-real-model/run1/webview
+2026/12/26 01:51:00 window-options: requested=1180x820 min=360x560
+2026/12/26 01:51:00 window-options: initialURL=/chat
+2026/12/26 01:51:00 catalog: database <tmp>/pi-desktop-real-model/run1/data/catalog.sqlite
+2026/12/26 01:51:00 session: ledger <tmp>/pi-desktop-real-model/run1/data/sessions.sqlite
+2026/12/26 01:51:00 starting: anvil 0.1.0 on macos aarch64
+2026/12/26 01:51:00 error: meetings: no voice-activity runtime (libonnxruntime.dylib) in <tmp>/pi-desktop-real-model/AnvilDeskAccept.app/Contents/Resources or <tmp>/pi-desktop-real-model/AnvilDeskAccept.app/Contents/MacOS; the live transcript will report itself unavailable
+2026/12/26 01:51:00 meetings: no bundled model found (checked <tmp>/pi-desktop-real-model/AnvilDeskAccept.app/Contents/Resources/models/ggml-large-v3-turbo-q5_0.bin and <tmp>/pi-desktop-real-model/AnvilDeskAccept.app/Contents/MacOS/models/ggml-large-v3-turbo-q5_0.bin)
+2026/12/26 01:51:00 window created; running
+2026/12/26 01:51:00 pi: bundled 1.11.0 (node 24.16.0) at <shared-staged-bundle>
+2026/12/26 01:51:00 pi: agent_dir=<tmp>/pi-desktop-real-model/run1/data skill_root=<tmp>/pi-desktop-real-model/run1/data/skill
+2026/12/26 01:51:00 pi-subagents: startup assertions passed: native pi-subagents policy 2026-12-26.6 prepared and hardened (pi 1.11.0, pi-subagents 0.91.0, executionEnabled=true, agents=["reviewer", "scout", "worker"], tools=["bash", "edit", "find", "grep", "ls", "read", "write"], policy extension sha256 14dd252e38b2ff900d00c9d4ad8559fcb0e038e6a463b23c05be3f47e371adbd, 13 arg(s))
+2026/12/26 01:51:00 pi-subagents: runtime mode=native (execution stays fail-closed: native Pi subagents chat execution remains disabled: PI-SUBAGENT-05 adapter/model normalization, PI-SUBAGENT-06 UI/controls/wiring, PI-SUBAGENT-07 advanced orchestration capabilities (explicit opt-in switches default off; host-trusted steer/targeted stop/explicit resume behind switches; workflow scripts still refused) and PI-SUBAGENT-09 macOS-arm64 automated regression are implemented, but real isolated desktop acceptance is blocked by the unavailable macOS GUI session, PI-SUBAGENT-08 superbot integration is pending a user decision, and Windows/Linux cross-platform acceptance remains unverified; keep the runtime switch at legacy and native execution disabled; legacy extension install skipped)
+2026/12/26 01:51:00 browser bridge listening on 127.0.0.1:54083
+2026/12/26 01:51:00 layout-probe: viewport=1180x820 scrollWidth=1180 clientWidth=1180 overflow=false
+2026/12/26 01:51:00 i18n-title: title=对话 · Anvil
+2026/12/26 01:51:00 theme-options: mode=system systemDark=false resolved=light
+2026/12/26 01:51:00 i18n: language=zh-CN htmlLang=zh-CN
+2026/12/26 01:51:00 theme: mode=system resolved=light bg=oklch(99% .002 240)
+2026/12/26 01:51:01 browser: page (no webview)
+2026/12/26 01:52:25 session: pi-1798249928755-0 turn completed in 17052 ms (94 events)
+2026/12/26 01:55:54 session: pi-1798250142162-1 turn completed in 12621 ms (97 events)

@@ -1,0 +1,1996 @@
+{
+  "command": "snapshot",
+  "data": {
+    "app": "Anvil",
+    "complete": true,
+    "ref_count": 55,
+    "snapshot_id": "s1xcgt29jki2jz",
+    "tree": {
+      "children": [
+        {
+          "available_actions": [
+            "SetFocus"
+          ],
+          "children": [
+            {
+              "children": [
+                {
+                  "available_actions": [
+                    "RightClick",
+                    "ScrollTo",
+                    "SetFocus"
+                  ],
+                  "children": [
+                    {
+                      "available_actions": [
+                        "RightClick",
+                        "ScrollTo",
+                        "SetFocus"
+                      ],
+                      "children": [
+                        {
+                          "available_actions": [
+                            "RightClick",
+                            "ScrollTo"
+                          ],
+                          "children": [
+                            {
+                              "available_actions": [
+                                "Click",
+                                "RightClick",
+                                "ScrollTo",
+                                "SetFocus"
+                              ],
+                              "description": "搜索",
+                              "name": "搜索",
+                              "native_id": {
+                                "kind": "ax_dom_identifier",
+                                "value": "sidebar-search"
+                              },
+                              "ref_id": "@s1xcgt29jki2jz:e1",
+                              "role": "button"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "children": [
+                                {
+                                  "available_actions": [
+                                    "RightClick",
+                                    "ScrollTo"
+                                  ],
+                                  "name": "开始",
+                                  "role": "statictext",
+                                  "value": "开始"
+                                }
+                              ],
+                              "role": "group"
+                            },
+                            {
+                              "available_actions": [
+                                "Click",
+                                "RightClick",
+                                "ScrollTo",
+                                "SetFocus"
+                              ],
+                              "children": [
+                                {
+                                  "available_actions": [
+                                    "RightClick",
+                                    "ScrollTo"
+                                  ],
+                                  "name": "工作台",
+                                  "role": "statictext",
+                                  "value": "工作台"
+                                }
+                              ],
+                              "description": "工作台",
+                              "name": "工作台",
+                              "native_id": {
+                                "kind": "ax_dom_identifier",
+                                "value": "nav-workbench"
+                              },
+                              "ref_id": "@s1xcgt29jki2jz:e2",
+                              "role": "link"
+                            },
+                            {
+                              "available_actions": [
+                                "Click",
+                                "RightClick",
+                                "ScrollTo",
+                                "SetFocus"
+                              ],
+                              "children": [
+                                {
+                                  "available_actions": [
+                                    "RightClick",
+                                    "ScrollTo"
+                                  ],
+                                  "name": "对话",
+                                  "role": "statictext",
+                                  "value": "对话"
+                                }
+                              ],
+                              "description": "对话",
+                              "name": "对话",
+                              "native_id": {
+                                "kind": "ax_dom_identifier",
+                                "value": "nav-chat"
+                              },
+                              "ref_id": "@s1xcgt29jki2jz:e3",
+                              "role": "link"
+                            },
+                            {
+                              "available_actions": [
+                                "Click",
+                                "RightClick",
+                                "ScrollTo",
+                                "SetFocus"
+                              ],
+                              "children": [
+                                {
+                                  "available_actions": [
+                                    "RightClick",
+                                    "ScrollTo"
+                                  ],
+                                  "name": "会议",
+                                  "role": "statictext",
+                                  "value": "会议"
+                                }
+                              ],
+                              "description": "会议",
+                              "name": "会议",
+                              "native_id": {
+                                "kind": "ax_dom_identifier",
+                                "value": "nav-meetings"
+                              },
+                              "ref_id": "@s1xcgt29jki2jz:e4",
+                              "role": "link"
+                            },
+                            {
+                              "available_actions": [
+                                "Click",
+                                "RightClick",
+                                "ScrollTo",
+                                "SetFocus"
+                              ],
+                              "children": [
+                                {
+                                  "available_actions": [
+                                    "RightClick",
+                                    "ScrollTo"
+                                  ],
+                                  "name": "Bot",
+                                  "role": "statictext",
+                                  "value": "Bot"
+                                }
+                              ],
+                              "description": "Bot",
+                              "name": "Bot",
+                              "native_id": {
+                                "kind": "ax_dom_identifier",
+                                "value": "nav-agents"
+                              },
+                              "ref_id": "@s1xcgt29jki2jz:e5",
+                              "role": "link"
+                            },
+                            {
+                              "available_actions": [
+                                "Click",
+                                "ScrollTo",
+                                "SetFocus",
+                                "Expand",
+                                "Collapse"
+                              ],
+                              "description": "工具与自动化",
+                              "name": "工具与自动化",
+                              "native_id": {
+                                "kind": "ax_dom_identifier",
+                                "value": "nav-tools-trigger"
+                              },
+                              "ref_id": "@s1xcgt29jki2jz:e6",
+                              "role": "combobox",
+                              "states": [
+                                "readonly"
+                              ]
+                            },
+                            {
+                              "available_actions": [
+                                "Click",
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "description": "工具与自动化",
+                              "name": "工具与自动化",
+                              "native_id": {
+                                "kind": "ax_dom_identifier",
+                                "value": "tools-menu"
+                              },
+                              "ref_id": "@s1xcgt29jki2jz:e7",
+                              "role": "menu"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "children": [
+                                {
+                                  "available_actions": [
+                                    "RightClick",
+                                    "ScrollTo"
+                                  ],
+                                  "name": "历史会话",
+                                  "role": "statictext",
+                                  "value": "历史会话"
+                                },
+                                {
+                                  "available_actions": [
+                                    "Click",
+                                    "RightClick",
+                                    "ScrollTo",
+                                    "SetFocus"
+                                  ],
+                                  "description": "新会话",
+                                  "name": "新会话",
+                                  "ref_id": "@s1xcgt29jki2jz:e8",
+                                  "role": "button"
+                                },
+                                {
+                                  "available_actions": [
+                                    "RightClick",
+                                    "ScrollTo"
+                                  ],
+                                  "children": [
+                                    {
+                                      "available_actions": [
+                                        "Click",
+                                        "RightClick",
+                                        "ScrollTo",
+                                        "SetValue",
+                                        "SetFocus",
+                                        "TypeText"
+                                      ],
+                                      "children": [
+                                        {
+                                          "available_actions": [
+                                            "RightClick",
+                                            "ScrollTo"
+                                          ],
+                                          "children": [
+                                            {
+                                              "available_actions": [
+                                                "RightClick",
+                                                "ScrollTo"
+                                              ],
+                                              "name": "搜索会话或项目…",
+                                              "role": "statictext",
+                                              "value": "搜索会话或项目…"
+                                            }
+                                          ],
+                                          "role": "group"
+                                        },
+                                        {
+                                          "available_actions": [
+                                            "RightClick",
+                                            "ScrollTo"
+                                          ],
+                                          "role": "group",
+                                          "states": [
+                                            "offscreen"
+                                          ]
+                                        }
+                                      ],
+                                      "description": "搜索会话或项目…",
+                                      "name": "搜索会话或项目…",
+                                      "native_id": {
+                                        "kind": "ax_dom_identifier",
+                                        "value": "chat-history-search"
+                                      },
+                                      "ref_id": "@s1xcgt29jki2jz:e9",
+                                      "role": "textfield"
+                                    }
+                                  ],
+                                  "role": "group"
+                                },
+                                {
+                                  "available_actions": [
+                                    "Click",
+                                    "Toggle",
+                                    "RightClick",
+                                    "ScrollTo",
+                                    "SetFocus"
+                                  ],
+                                  "name": "显示已归档",
+                                  "ref_id": "@s1xcgt29jki2jz:e10",
+                                  "role": "switch",
+                                  "value": "0"
+                                },
+                                {
+                                  "available_actions": [
+                                    "Click",
+                                    "RightClick",
+                                    "ScrollTo",
+                                    "SetFocus"
+                                  ],
+                                  "name": "默认工作区",
+                                  "ref_id": "@s1xcgt29jki2jz:e11",
+                                  "role": "button",
+                                  "states": [
+                                    "expanded"
+                                  ]
+                                },
+                                {
+                                  "available_actions": [
+                                    "Click",
+                                    "RightClick",
+                                    "ScrollTo",
+                                    "SetFocus"
+                                  ],
+                                  "description": "在 默认工作区 中新建会话",
+                                  "name": "在 默认工作区 中新建会话",
+                                  "ref_id": "@s1xcgt29jki2jz:e12",
+                                  "role": "button"
+                                },
+                                {
+                                  "available_actions": [
+                                    "Click",
+                                    "RightClick",
+                                    "ScrollTo",
+                                    "SetFocus"
+                                  ],
+                                  "name": "<prompt title redacted len=41> 4 条消息",
+                                  "ref_id": "@s1xcgt29jki2jz:e13",
+                                  "role": "button"
+                                },
+                                {
+                                  "available_actions": [
+                                    "Click",
+                                    "RightClick",
+                                    "ScrollTo",
+                                    "SetFocus"
+                                  ],
+                                  "description": "会话操作",
+                                  "name": "会话操作",
+                                  "ref_id": "@s1xcgt29jki2jz:e14",
+                                  "role": "button"
+                                },
+                                {
+                                  "available_actions": [
+                                    "Click",
+                                    "RightClick",
+                                    "ScrollTo",
+                                    "SetFocus"
+                                  ],
+                                  "name": "<prompt title redacted len=41> 2 条消息",
+                                  "ref_id": "@s1xcgt29jki2jz:e15",
+                                  "role": "button"
+                                },
+                                {
+                                  "available_actions": [
+                                    "Click",
+                                    "RightClick",
+                                    "ScrollTo",
+                                    "SetFocus"
+                                  ],
+                                  "description": "会话操作",
+                                  "name": "会话操作",
+                                  "ref_id": "@s1xcgt29jki2jz:e16",
+                                  "role": "button"
+                                }
+                              ],
+                              "description": "历史会话",
+                              "name": "历史会话",
+                              "role": "group"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "children": [
+                                {
+                                  "available_actions": [
+                                    "RightClick",
+                                    "ScrollTo"
+                                  ],
+                                  "children": [
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "name": "本地运行时",
+                                      "role": "statictext",
+                                      "value": "本地运行时"
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "name": "未检测",
+                                      "role": "statictext",
+                                      "value": "未检测"
+                                    }
+                                  ],
+                                  "description": "本地运行时",
+                                  "name": "本地运行时",
+                                  "role": "group"
+                                },
+                                {
+                                  "available_actions": [
+                                    "RightClick",
+                                    "ScrollTo"
+                                  ],
+                                  "children": [
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "name": "本地工作区",
+                                      "role": "statictext",
+                                      "value": "本地工作区"
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "name": "未连接账号",
+                                      "role": "statictext",
+                                      "value": "未连接账号"
+                                    }
+                                  ],
+                                  "description": "本地工作区",
+                                  "name": "本地工作区",
+                                  "role": "group"
+                                }
+                              ],
+                              "role": "group",
+                              "states": [
+                                "offscreen"
+                              ]
+                            }
+                          ],
+                          "native_id": {
+                            "kind": "ax_dom_identifier",
+                            "value": "sidebar"
+                          },
+                          "role": "complementary"
+                        },
+                        {
+                          "available_actions": [
+                            "RightClick",
+                            "ScrollTo"
+                          ],
+                          "children": [
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "R0-05 chat · /chat",
+                              "role": "statictext",
+                              "value": "R0-05 chat · /chat"
+                            },
+                            {
+                              "available_actions": [
+                                "Click",
+                                "RightClick",
+                                "ScrollTo",
+                                "SetFocus"
+                              ],
+                              "description": "返回工作台",
+                              "name": "返回工作台",
+                              "ref_id": "@s1xcgt29jki2jz:e17",
+                              "role": "link"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "children": [
+                                {
+                                  "available_actions": [
+                                    "RightClick",
+                                    "ScrollTo"
+                                  ],
+                                  "name": "<content redacted len=41>",
+                                  "role": "statictext",
+                                  "value": "<content redacted len=41>"
+                                }
+                              ],
+                              "name": "<content redacted len=41>",
+                              "role": "heading",
+                              "value": "1"
+                            },
+                            {
+                              "available_actions": [
+                                "Click",
+                                "RightClick",
+                                "ScrollTo",
+                                "SetFocus"
+                              ],
+                              "description": "导出",
+                              "name": "导出",
+                              "ref_id": "@s1xcgt29jki2jz:e18",
+                              "role": "button"
+                            },
+                            {
+                              "available_actions": [
+                                "Click",
+                                "RightClick",
+                                "ScrollTo",
+                                "SetFocus"
+                              ],
+                              "description": "右侧面板",
+                              "name": "右侧面板",
+                              "ref_id": "@s1xcgt29jki2jz:e19",
+                              "role": "button"
+                            },
+                            {
+                              "available_actions": [
+                                "Click",
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "description": "更多操作",
+                              "name": "更多操作",
+                              "ref_id": "@s1xcgt29jki2jz:e20",
+                              "role": "button",
+                              "states": [
+                                "disabled"
+                              ]
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "children": [
+                                {
+                                  "available_actions": [
+                                    "RightClick",
+                                    "ScrollTo"
+                                  ],
+                                  "children": [
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "children": [
+                                        {
+                                          "available_actions": [
+                                            "RightClick",
+                                            "ScrollTo"
+                                          ],
+                                          "name": "<content redacted len=252>",
+                                          "role": "statictext",
+                                          "value": "<content redacted len=252>"
+                                        }
+                                      ],
+                                      "role": "group"
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "Click",
+                                        "RightClick",
+                                        "ScrollTo",
+                                        "SetFocus"
+                                      ],
+                                      "description": "复制",
+                                      "name": "复制",
+                                      "ref_id": "@s1xcgt29jki2jz:e21",
+                                      "role": "button"
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "children": [
+                                        {
+                                          "available_actions": [
+                                            "RightClick",
+                                            "ScrollTo"
+                                          ],
+                                          "name": "09:55",
+                                          "role": "statictext",
+                                          "value": "09:55"
+                                        }
+                                      ],
+                                      "name": "2026年12月26日 09:55",
+                                      "role": "group"
+                                    }
+                                  ],
+                                  "role": "article"
+                                },
+                                {
+                                  "available_actions": [
+                                    "RightClick",
+                                    "ScrollTo"
+                                  ],
+                                  "children": [
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "name": "Anvil",
+                                      "role": "statictext",
+                                      "value": "Anvil"
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "children": [
+                                        {
+                                          "available_actions": [
+                                            "RightClick",
+                                            "ScrollTo"
+                                          ],
+                                          "name": "09:55",
+                                          "role": "statictext",
+                                          "value": "09:55"
+                                        }
+                                      ],
+                                      "name": "2026年12月26日 09:55",
+                                      "role": "group"
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "Click",
+                                        "RightClick",
+                                        "ScrollTo",
+                                        "SetFocus"
+                                      ],
+                                      "name": "思考过程 · 389 字",
+                                      "ref_id": "@s1xcgt29jki2jz:e22",
+                                      "role": "button"
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "Click",
+                                        "RightClick",
+                                        "ScrollTo",
+                                        "SetFocus"
+                                      ],
+                                      "name": "思考过程 · 40 字",
+                                      "ref_id": "@s1xcgt29jki2jz:e23",
+                                      "role": "button"
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "children": [
+                                        {
+                                          "available_actions": [
+                                            "RightClick",
+                                            "ScrollTo"
+                                          ],
+                                          "name": "<content redacted len=55>",
+                                          "role": "statictext",
+                                          "value": "<content redacted len=55>"
+                                        },
+                                        {
+                                          "available_actions": [
+                                            "RightClick",
+                                            "ScrollTo"
+                                          ],
+                                          "children": [
+                                            {
+                                              "available_actions": [
+                                                "RightClick",
+                                                "ScrollTo"
+                                              ],
+                                              "name": "<content redacted len=18>",
+                                              "role": "statictext",
+                                              "value": "<content redacted len=18>"
+                                            }
+                                          ],
+                                          "role": "group"
+                                        },
+                                        {
+                                          "available_actions": [
+                                            "RightClick",
+                                            "ScrollTo"
+                                          ],
+                                          "name": "<content redacted len=7>",
+                                          "role": "statictext",
+                                          "value": "<content redacted len=7>"
+                                        }
+                                      ],
+                                      "role": "group"
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "children": [
+                                        {
+                                          "available_actions": [
+                                            "RightClick",
+                                            "ScrollTo"
+                                          ],
+                                          "name": "<content redacted len=71>",
+                                          "role": "statictext",
+                                          "value": "<content redacted len=71>"
+                                        }
+                                      ],
+                                      "role": "group"
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "Click",
+                                        "RightClick",
+                                        "ScrollTo",
+                                        "SetFocus"
+                                      ],
+                                      "description": "复制",
+                                      "name": "复制",
+                                      "ref_id": "@s1xcgt29jki2jz:e24",
+                                      "role": "button"
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "name": "用量：输入 9.6k（缓存 4.9k）· 输出 303 tokens",
+                                      "role": "statictext",
+                                      "value": "用量：输入 9.6k（缓存 4.9k）· 输出 303 tokens"
+                                    }
+                                  ],
+                                  "role": "article"
+                                },
+                                {
+                                  "available_actions": [
+                                    "RightClick",
+                                    "ScrollTo"
+                                  ],
+                                  "children": [
+                                    {
+                                      "available_actions": [
+                                        "Click",
+                                        "RightClick",
+                                        "ScrollTo",
+                                        "SetFocus"
+                                      ],
+                                      "description": "展开或收起报告",
+                                      "name": "展开或收起报告",
+                                      "ref_id": "@s1xcgt29jki2jz:e25",
+                                      "role": "button"
+                                    }
+                                  ],
+                                  "role": "article"
+                                },
+                                {
+                                  "available_actions": [
+                                    "RightClick",
+                                    "ScrollTo"
+                                  ],
+                                  "children": [
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "name": "Anvil",
+                                      "role": "statictext",
+                                      "value": "Anvil"
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "children": [
+                                        {
+                                          "available_actions": [
+                                            "RightClick",
+                                            "ScrollTo"
+                                          ],
+                                          "name": "09:55",
+                                          "role": "statictext",
+                                          "value": "09:55"
+                                        }
+                                      ],
+                                      "name": "2026年12月26日 09:55",
+                                      "role": "group"
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "Click",
+                                        "RightClick",
+                                        "ScrollTo",
+                                        "SetFocus"
+                                      ],
+                                      "name": "思考过程 · 129 字",
+                                      "ref_id": "@s1xcgt29jki2jz:e26",
+                                      "role": "button"
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "children": [
+                                        {
+                                          "available_actions": [
+                                            "RightClick",
+                                            "ScrollTo"
+                                          ],
+                                          "name": "<content redacted len=24>",
+                                          "role": "statictext",
+                                          "value": "<content redacted len=24>"
+                                        },
+                                        {
+                                          "available_actions": [
+                                            "RightClick",
+                                            "ScrollTo"
+                                          ],
+                                          "children": [
+                                            {
+                                              "available_actions": [
+                                                "RightClick",
+                                                "ScrollTo"
+                                              ],
+                                              "name": "scout",
+                                              "role": "statictext",
+                                              "value": "scout"
+                                            }
+                                          ],
+                                          "role": "group"
+                                        },
+                                        {
+                                          "available_actions": [
+                                            "RightClick",
+                                            "ScrollTo"
+                                          ],
+                                          "name": "<content redacted len=61>",
+                                          "role": "statictext",
+                                          "value": "<content redacted len=61>"
+                                        },
+                                        {
+                                          "available_actions": [
+                                            "RightClick",
+                                            "ScrollTo"
+                                          ],
+                                          "children": [
+                                            {
+                                              "available_actions": [
+                                                "RightClick",
+                                                "ScrollTo"
+                                              ],
+                                              "name": "<result redacted len=2>",
+                                              "role": "statictext",
+                                              "value": "<result redacted len=2>"
+                                            }
+                                          ],
+                                          "role": "group"
+                                        },
+                                        {
+                                          "available_actions": [
+                                            "RightClick",
+                                            "ScrollTo"
+                                          ],
+                                          "name": ".",
+                                          "role": "statictext",
+                                          "value": "."
+                                        }
+                                      ],
+                                      "role": "group"
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "Click",
+                                        "RightClick",
+                                        "ScrollTo",
+                                        "SetFocus"
+                                      ],
+                                      "description": "复制",
+                                      "name": "复制",
+                                      "ref_id": "@s1xcgt29jki2jz:e27",
+                                      "role": "button"
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "name": "用量：输入 5.2k（缓存 4.9k）· 输出 54 tokens",
+                                      "role": "statictext",
+                                      "value": "用量：输入 5.2k（缓存 4.9k）· 输出 54 tokens"
+                                    }
+                                  ],
+                                  "role": "article"
+                                }
+                              ],
+                              "description": "<content redacted len=41>",
+                              "name": "<content redacted len=41>",
+                              "role": "group"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "children": [
+                                {
+                                  "available_actions": [
+                                    "Click",
+                                    "RightClick",
+                                    "ScrollTo",
+                                    "SetFocus"
+                                  ],
+                                  "description": "跳到第 1 轮：<prompt title redacted len=81>",
+                                  "name": "跳到第 1 轮：<prompt title redacted len=81>",
+                                  "ref_id": "@s1xcgt29jki2jz:e28",
+                                  "role": "button"
+                                },
+                                {
+                                  "available_actions": [
+                                    "Click",
+                                    "RightClick",
+                                    "ScrollTo",
+                                    "SetFocus"
+                                  ],
+                                  "description": "跳到第 2 轮：↩ scout",
+                                  "name": "跳到第 2 轮：↩ scout",
+                                  "ref_id": "@s1xcgt29jki2jz:e29",
+                                  "role": "button"
+                                }
+                              ],
+                              "description": "对话导航",
+                              "name": "对话导航",
+                              "role": "navigation"
+                            },
+                            {
+                              "available_actions": [
+                                "Click",
+                                "ScrollTo",
+                                "SetFocus",
+                                "Expand",
+                                "Collapse"
+                              ],
+                              "description": "子 Bot / 后台任务",
+                              "name": "子 Bot / 后台任务",
+                              "ref_id": "@s1xcgt29jki2jz:e30",
+                              "role": "combobox",
+                              "states": [
+                                "readonly"
+                              ]
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "children": [
+                                {
+                                  "available_actions": [
+                                    "Click",
+                                    "RightClick",
+                                    "ScrollTo",
+                                    "SetValue",
+                                    "SetFocus",
+                                    "TypeText"
+                                  ],
+                                  "children": [
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "children": [
+                                        {
+                                          "available_actions": [
+                                            "RightClick",
+                                            "ScrollTo"
+                                          ],
+                                          "name": "继续追问，或 @ 引用文件、/ 选择 Skill…",
+                                          "role": "statictext",
+                                          "value": "继续追问，或 @ 引用文件、/ 选择 Skill…"
+                                        }
+                                      ],
+                                      "role": "group"
+                                    }
+                                  ],
+                                  "description": "继续追问，或 @ 引用文件、/ 选择 Skill…",
+                                  "name": "继续追问，或 @ 引用文件、/ 选择 Skill…",
+                                  "ref_id": "@s1xcgt29jki2jz:e31",
+                                  "role": "textfield",
+                                  "states": [
+                                    "focused"
+                                  ]
+                                },
+                                {
+                                  "available_actions": [
+                                    "Click",
+                                    "RightClick",
+                                    "ScrollTo",
+                                    "SetFocus"
+                                  ],
+                                  "description": "添加文件、目录或 Skill",
+                                  "name": "添加文件、目录或 Skill",
+                                  "ref_id": "@s1xcgt29jki2jz:e32",
+                                  "role": "button"
+                                },
+                                {
+                                  "available_actions": [
+                                    "Click",
+                                    "ScrollTo",
+                                    "SetFocus",
+                                    "Expand",
+                                    "Collapse"
+                                  ],
+                                  "description": "模型",
+                                  "name": "模型",
+                                  "ref_id": "@s1xcgt29jki2jz:e33",
+                                  "role": "combobox",
+                                  "states": [
+                                    "readonly"
+                                  ]
+                                },
+                                {
+                                  "available_actions": [
+                                    "Click",
+                                    "ScrollTo",
+                                    "SetFocus",
+                                    "Expand",
+                                    "Collapse"
+                                  ],
+                                  "description": "Thinking effort",
+                                  "name": "Thinking effort",
+                                  "ref_id": "@s1xcgt29jki2jz:e34",
+                                  "role": "combobox",
+                                  "states": [
+                                    "readonly"
+                                  ]
+                                },
+                                {
+                                  "available_actions": [
+                                    "Click",
+                                    "ScrollTo",
+                                    "SetFocus",
+                                    "Expand",
+                                    "Collapse"
+                                  ],
+                                  "description": "权限模式",
+                                  "name": "权限模式",
+                                  "ref_id": "@s1xcgt29jki2jz:e35",
+                                  "role": "combobox",
+                                  "states": [
+                                    "readonly"
+                                  ]
+                                },
+                                {
+                                  "available_actions": [
+                                    "RightClick",
+                                    "ScrollTo"
+                                  ],
+                                  "description": "上下文 1.048576M · 1% · 已用 5,374 / 1.048576M tokens",
+                                  "name": "上下文 1.048576M · 1% · 已用 5,374 / 1.048576M tokens",
+                                  "role": "image"
+                                },
+                                {
+                                  "available_actions": [
+                                    "Click",
+                                    "RightClick",
+                                    "ScrollTo"
+                                  ],
+                                  "description": "发送",
+                                  "name": "发送",
+                                  "ref_id": "@s1xcgt29jki2jz:e36",
+                                  "role": "button",
+                                  "states": [
+                                    "disabled"
+                                  ]
+                                }
+                              ],
+                              "description": "继续追问，或 @ 引用文件、/ 选择 Skill…",
+                              "name": "继续追问，或 @ 引用文件、/ 选择 Skill…",
+                              "role": "group"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "zh-CN",
+                              "role": "statictext",
+                              "value": "zh-CN"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "children": [
+                                {
+                                  "available_actions": [
+                                    "RightClick",
+                                    "ScrollTo"
+                                  ],
+                                  "description": "拖动调整右侧栏宽度",
+                                  "name": "拖动调整右侧栏宽度",
+                                  "role": "splitter",
+                                  "states": [
+                                    "offscreen"
+                                  ],
+                                  "value": "400"
+                                },
+                                {
+                                  "available_actions": [
+                                    "RightClick",
+                                    "ScrollTo"
+                                  ],
+                                  "children": [
+                                    {
+                                      "available_actions": [
+                                        "Click",
+                                        "Toggle",
+                                        "RightClick",
+                                        "ScrollTo",
+                                        "SetFocus"
+                                      ],
+                                      "name": "浏览器",
+                                      "native_id": {
+                                        "kind": "ax_dom_identifier",
+                                        "value": "chat-rail-tab-browser"
+                                      },
+                                      "ref_id": "@s1xcgt29jki2jz:e37",
+                                      "role": "radiobutton",
+                                      "states": [
+                                        "checked",
+                                        "selected",
+                                        "offscreen"
+                                      ],
+                                      "value": "true"
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "Click",
+                                        "Toggle",
+                                        "RightClick",
+                                        "ScrollTo",
+                                        "SetFocus"
+                                      ],
+                                      "name": "输出物 0",
+                                      "native_id": {
+                                        "kind": "ax_dom_identifier",
+                                        "value": "chat-rail-tab-artifacts"
+                                      },
+                                      "ref_id": "@s1xcgt29jki2jz:e38",
+                                      "role": "radiobutton",
+                                      "states": [
+                                        "offscreen"
+                                      ],
+                                      "value": "false"
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "Click",
+                                        "Toggle",
+                                        "RightClick",
+                                        "ScrollTo",
+                                        "SetFocus"
+                                      ],
+                                      "name": "引用 0",
+                                      "native_id": {
+                                        "kind": "ax_dom_identifier",
+                                        "value": "chat-rail-tab-sources"
+                                      },
+                                      "ref_id": "@s1xcgt29jki2jz:e39",
+                                      "role": "radiobutton",
+                                      "states": [
+                                        "offscreen"
+                                      ],
+                                      "value": "false"
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "Click",
+                                        "Toggle",
+                                        "RightClick",
+                                        "ScrollTo",
+                                        "SetFocus"
+                                      ],
+                                      "name": "执行",
+                                      "native_id": {
+                                        "kind": "ax_dom_identifier",
+                                        "value": "chat-rail-tab-exec"
+                                      },
+                                      "ref_id": "@s1xcgt29jki2jz:e40",
+                                      "role": "radiobutton",
+                                      "states": [
+                                        "offscreen"
+                                      ],
+                                      "value": "false"
+                                    }
+                                  ],
+                                  "description": "会话详情面板",
+                                  "name": "会话详情面板",
+                                  "role": "tablist"
+                                },
+                                {
+                                  "available_actions": [
+                                    "Click",
+                                    "RightClick",
+                                    "ScrollTo",
+                                    "SetFocus"
+                                  ],
+                                  "description": "关闭面板",
+                                  "name": "关闭面板",
+                                  "ref_id": "@s1xcgt29jki2jz:e41",
+                                  "role": "button",
+                                  "states": [
+                                    "offscreen"
+                                  ]
+                                },
+                                {
+                                  "available_actions": [
+                                    "RightClick",
+                                    "ScrollTo"
+                                  ],
+                                  "children": [
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "children": [
+                                        {
+                                          "available_actions": [
+                                            "Click",
+                                            "RightClick",
+                                            "ScrollTo",
+                                            "SetFocus"
+                                          ],
+                                          "description": "新建标签页",
+                                          "name": "新建标签页",
+                                          "ref_id": "@s1xcgt29jki2jz:e42",
+                                          "role": "button",
+                                          "states": [
+                                            "offscreen"
+                                          ]
+                                        }
+                                      ],
+                                      "role": "tablist",
+                                      "states": [
+                                        "offscreen"
+                                      ]
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "Click",
+                                        "RightClick",
+                                        "ScrollTo",
+                                        "SetFocus"
+                                      ],
+                                      "description": "后退",
+                                      "name": "后退",
+                                      "ref_id": "@s1xcgt29jki2jz:e43",
+                                      "role": "button",
+                                      "states": [
+                                        "offscreen"
+                                      ]
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "Click",
+                                        "RightClick",
+                                        "ScrollTo",
+                                        "SetFocus"
+                                      ],
+                                      "description": "前进",
+                                      "name": "前进",
+                                      "ref_id": "@s1xcgt29jki2jz:e44",
+                                      "role": "button",
+                                      "states": [
+                                        "offscreen"
+                                      ]
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "Click",
+                                        "RightClick",
+                                        "ScrollTo",
+                                        "SetFocus"
+                                      ],
+                                      "description": "重新加载",
+                                      "name": "重新加载",
+                                      "ref_id": "@s1xcgt29jki2jz:e45",
+                                      "role": "button",
+                                      "states": [
+                                        "offscreen"
+                                      ]
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "Click",
+                                        "RightClick",
+                                        "ScrollTo",
+                                        "SetValue",
+                                        "SetFocus",
+                                        "TypeText"
+                                      ],
+                                      "children": [
+                                        {
+                                          "available_actions": [
+                                            "RightClick",
+                                            "ScrollTo"
+                                          ],
+                                          "role": "group",
+                                          "states": [
+                                            "offscreen"
+                                          ]
+                                        }
+                                      ],
+                                      "description": "输入网址，回车打开",
+                                      "name": "输入网址，回车打开",
+                                      "ref_id": "@s1xcgt29jki2jz:e46",
+                                      "role": "textfield",
+                                      "states": [
+                                        "offscreen"
+                                      ]
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "children": [
+                                        {
+                                          "available_actions": [
+                                            "RightClick",
+                                            "ScrollTo"
+                                          ],
+                                          "name": "没有可在本机预览的页面",
+                                          "role": "statictext",
+                                          "states": [
+                                            "offscreen"
+                                          ],
+                                          "value": "没有可在本机预览的页面"
+                                        }
+                                      ],
+                                      "role": "group",
+                                      "states": [
+                                        "offscreen"
+                                      ]
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "name": "no local page in this session",
+                                      "role": "statictext",
+                                      "states": [
+                                        "offscreen"
+                                      ],
+                                      "value": "no local page in this session"
+                                    }
+                                  ],
+                                  "description": "浏览器",
+                                  "name": "浏览器",
+                                  "native_id": {
+                                    "kind": "ax_dom_identifier",
+                                    "value": "chat-rail-pane-browser"
+                                  },
+                                  "role": "tabpanel",
+                                  "states": [
+                                    "offscreen"
+                                  ]
+                                }
+                              ],
+                              "description": "会话详情面板",
+                              "name": "会话详情面板",
+                              "native_id": {
+                                "kind": "ax_dom_identifier",
+                                "value": "chat-rail"
+                              },
+                              "role": "complementary",
+                              "states": [
+                                "offscreen"
+                              ]
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "scout",
+                              "role": "statictext",
+                              "value": "scout"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "异步",
+                              "role": "statictext",
+                              "value": "异步"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "已完成",
+                              "role": "statictext",
+                              "value": "已完成"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": " · 第 1 轮",
+                              "role": "statictext",
+                              "value": " · 第 1 轮"
+                            },
+                            {
+                              "available_actions": [
+                                "Click",
+                                "RightClick",
+                                "ScrollTo",
+                                "SetFocus"
+                              ],
+                              "description": "归档",
+                              "name": "归档",
+                              "ref_id": "@s1xcgt29jki2jz:e47",
+                              "role": "button"
+                            },
+                            {
+                              "available_actions": [
+                                "Click",
+                                "RightClick",
+                                "ScrollTo",
+                                "SetFocus"
+                              ],
+                              "description": "关闭子 Bot 面板",
+                              "name": "关闭子 Bot 面板",
+                              "ref_id": "@s1xcgt29jki2jz:e48",
+                              "role": "button"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "pi 的官方 subagent 扩展只接收启动时交代的任务，没有运行中回话通道；它结束后主会话自动继续。",
+                              "role": "statictext",
+                              "value": "pi 的官方 subagent 扩展只接收启动时交代的任务，没有运行中回话通道；它结束后主会话自动继续。"
+                            },
+                            {
+                              "available_actions": [
+                                "Click",
+                                "RightClick",
+                                "ScrollTo",
+                                "SetFocus"
+                              ],
+                              "name": "回到主会话",
+                              "ref_id": "@s1xcgt29jki2jz:e49",
+                              "role": "button"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "模式",
+                              "role": "statictext",
+                              "value": "模式"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "异步",
+                              "role": "statictext",
+                              "value": "异步"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "子代理通知",
+                              "role": "statictext",
+                              "value": "子代理通知"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "角色",
+                              "role": "statictext",
+                              "value": "角色"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "scout",
+                              "role": "statictext",
+                              "value": "scout"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "状态来源",
+                              "role": "statictext",
+                              "value": "状态来源"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "宿主绑定",
+                              "role": "statictext",
+                              "value": "宿主绑定"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "请求模型",
+                              "role": "statictext",
+                              "value": "请求模型"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "magpie/auto/deepseek-v4.1-flash",
+                              "role": "statictext",
+                              "value": "magpie/auto/deepseek-v4.1-flash"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "工具参数显式指定",
+                              "role": "statictext",
+                              "value": "工具参数显式指定"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "实际模型（上游回报）",
+                              "role": "statictext",
+                              "value": "实际模型（上游回报）"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "magpie/auto/deepseek-v4.1-flash",
+                              "role": "statictext",
+                              "value": "magpie/auto/deepseek-v4.1-flash"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "上游状态",
+                              "role": "statictext",
+                              "value": "上游状态"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "上游解析模型",
+                              "role": "statictext",
+                              "value": "上游解析模型"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "magpie/auto/deepseek-v4.1-flash",
+                              "role": "statictext",
+                              "value": "magpie/auto/deepseek-v4.1-flash"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "上游解析模型",
+                              "role": "statictext",
+                              "value": "上游解析模型"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "子进程助手元数据",
+                              "role": "statictext",
+                              "value": "子进程助手元数据"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "children": [
+                                {
+                                  "available_actions": [
+                                    "RightClick",
+                                    "ScrollTo"
+                                  ],
+                                  "children": [
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "name": "magpie/auto/deepseek-v4.1-flash · 第 1 轮 · 子进程助手消息",
+                                      "role": "statictext",
+                                      "value": "magpie/auto/deepseek-v4.1-flash · 第 1 轮 · 子进程助手消息"
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "name": " · low",
+                                      "role": "statictext",
+                                      "value": " · low"
+                                    }
+                                  ],
+                                  "role": "group",
+                                  "value": "magpie/auto/deepseek-v4.1-flash · 第 1 轮 · 子进程助手消息 · low"
+                                }
+                              ],
+                              "role": "group"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "请求思考级别",
+                              "role": "statictext",
+                              "value": "请求思考级别"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "low",
+                              "role": "statictext",
+                              "value": "low"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "模型后缀",
+                              "role": "statictext",
+                              "value": "模型后缀"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "有效思考级别",
+                              "role": "statictext",
+                              "value": "有效思考级别"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "low",
+                              "role": "statictext",
+                              "value": "low"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "上游状态",
+                              "role": "statictext",
+                              "value": "上游状态"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "请求与实测",
+                              "role": "statictext",
+                              "value": "请求与实测"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "模型核对",
+                              "role": "statictext",
+                              "value": "模型核对"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": ":",
+                              "role": "statictext",
+                              "value": ":"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "一致",
+                              "role": "statictext",
+                              "value": "一致"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": " ·",
+                              "role": "statictext",
+                              "value": " ·"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "思考核对",
+                              "role": "statictext",
+                              "value": "思考核对"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": ":",
+                              "role": "statictext",
+                              "value": ":"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "一致",
+                              "role": "statictext",
+                              "value": "一致"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": " · ",
+                              "role": "statictext",
+                              "value": " · "
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "证据状态",
+                              "role": "statictext",
+                              "value": "证据状态"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": ":",
+                              "role": "statictext",
+                              "value": ":"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "已回报",
+                              "role": "statictext",
+                              "value": "已回报"
+                            },
+                            {
+                              "available_actions": [
+                                "Click",
+                                "RightClick",
+                                "ScrollTo",
+                                "SetFocus"
+                              ],
+                              "name": "重新连接状态",
+                              "ref_id": "@s1xcgt29jki2jz:e50",
+                              "role": "button"
+                            },
+                            {
+                              "available_actions": [
+                                "Click",
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "description": "运行中插话: 当前宿主未启用原生运行中插话（需显式开启开关）",
+                              "name": "运行中插话: 当前宿主未启用原生运行中插话（需显式开启开关）",
+                              "ref_id": "@s1xcgt29jki2jz:e51",
+                              "role": "button",
+                              "states": [
+                                "disabled"
+                              ]
+                            },
+                            {
+                              "available_actions": [
+                                "Click",
+                                "RightClick",
+                                "ScrollTo",
+                                "Expand",
+                                "Collapse"
+                              ],
+                              "children": [
+                                {
+                                  "available_actions": [
+                                    "RightClick",
+                                    "ScrollTo"
+                                  ],
+                                  "children": [
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "name": "任务",
+                                      "role": "statictext",
+                                      "value": "任务"
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "name": " · ",
+                                      "role": "statictext",
+                                      "value": " · "
+                                    },
+                                    {
+                                      "available_actions": [
+                                        "RightClick",
+                                        "ScrollTo"
+                                      ],
+                                      "name": "内容已折叠",
+                                      "role": "statictext",
+                                      "value": "内容已折叠"
+                                    }
+                                  ],
+                                  "name": "任务 · 内容已折叠",
+                                  "role": "disclosure",
+                                  "value": "false"
+                                }
+                              ],
+                              "ref_id": "@s1xcgt29jki2jz:e52",
+                              "role": "group"
+                            },
+                            {
+                              "available_actions": [
+                                "RightClick",
+                                "ScrollTo"
+                              ],
+                              "name": "这次委派没有留下内容。",
+                              "role": "statictext",
+                              "value": "这次委派没有留下内容。"
+                            }
+                          ],
+                          "description": "主内容",
+                          "name": "主内容",
+                          "role": "main"
+                        }
+                      ],
+                      "name": "对话 · Anvil",
+                      "role": "webarea",
+                      "states": [
+                        "focused"
+                      ]
+                    }
+                  ],
+                  "role": "scrollarea",
+                  "states": [
+                    "focused"
+                  ]
+                }
+              ],
+              "role": "group"
+            }
+          ],
+          "role": "group"
+        },
+        {
+          "available_actions": [
+            "Click"
+          ],
+          "name": "Close",
+          "ref_id": "@s1xcgt29jki2jz:e53",
+          "role": "button"
+        },
+        {
+          "available_actions": [
+            "Click",
+            "RightClick"
+          ],
+          "children": [
+            {
+              "children": [
+                {
+                  "role": "group"
+                }
+              ],
+              "role": "group"
+            }
+          ],
+          "name": "Full Screen",
+          "ref_id": "@s1xcgt29jki2jz:e54",
+          "role": "button"
+        },
+        {
+          "available_actions": [
+            "Click"
+          ],
+          "name": "Minimize",
+          "ref_id": "@s1xcgt29jki2jz:e55",
+          "role": "button"
+        }
+      ],
+      "name": "Anvil",
+      "role": "window"
+    },
+    "window": {
+      "id": "w-49600",
+      "title": "Anvil"
+    }
+  },
+  "ok": true,
+  "version": "2.5"
+}
