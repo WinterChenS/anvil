@@ -1,0 +1,197 @@
+{
+  "date": "2026-12-26",
+  "platform": "macOS arm64 (isolated temp app; production source gate unchanged)",
+  "branch": "integration/pi-superbot-candidate",
+  "base_head": "b732816fae8a67c2ade68fded2ac13e2800b02fb",
+  "temp_gate_patch": "temp-build.diff (2 lines: native_execution_enabled false->true and preflight executionEnabled matches constant; NOT committed)",
+  "build": {
+    "binary_sha256": "8ae39453881407c037b06e6f82a91b78b806f6f59ea20eb3f26036d10b9d8c57",
+    "frontend_index_sha256": "7caa3f6182baa035e5f500c12c7b97fba235d3fe9a3bd0ec46818a6f444b48b4",
+    "pi_version": "1.11.0",
+    "pi_subagents_version": "0.91.0",
+    "node_version": "24.16.0",
+    "build_exit": 0
+  },
+  "config": {
+    "provider": "magpie",
+    "model": "auto/deepseek-v4.1-flash",
+    "thinking": "medium",
+    "runtime_mode": "native (temp gate-open)",
+    "initial_url": "/superbot",
+    "isolated_data_dir": "temp ignored dir",
+    "fixture_origin": "http://127.0.0.1:18475",
+    "fixture_pages": [
+      "/start",
+      "/done",
+      "/login",
+      "/slow?n=0..10 (10 steps, result code FINAL-E2E-SLOW-DONE-5521)"
+    ],
+    "catalog_seed": "provider-qualified isolated custom row magpie/auto/deepseek-v4.1-flash (C2 pattern); product catalog logic unchanged",
+    "default_notify_on_completion": true
+  },
+  "scenario_a": {
+    "status": "PASS",
+    "name": "U1 busy emoji + dot cycle",
+    "observed": {
+      "real_model": "magpie/auto/deepseek-v4.1-flash:medium (captured through real deepseek endpoint)",
+      "live_operation": "browser task task-3 running (kind browser, status running at capture; final status completed, step 34, tabId t1)",
+      "user_prompt_kind": "synthetic non-blocking status question sent while browser task live",
+      "placeholder_testid": "superbot-thinking-placeholder (CSS/test covered; screenshot window-only)",
+      "emoji_observed": "🌐 (globe / browser operation emoji)",
+      "dot_frames": [
+        {
+          "screenshot": "screenshots/01-busy-browser-dot.png",
+          "crop": "screenshots/01-busy-crop-dot.png",
+          "epoch": 1798296180.397,
+          "dots": ".",
+          "count": 1
+        },
+        {
+          "screenshot": "screenshots/02-busy-browser-dotdot.png",
+          "crop": "screenshots/02-busy-crop-dotdot.png",
+          "epoch": 1798296180.935,
+          "dots": "..",
+          "count": 2
+        }
+      ],
+      "frame_interval_ms": 538,
+      "visible_text": "emoji + dots only; no tool/action/thinking process words in screenshots (sr-only label covered by frontend tests)",
+      "hidden_after_reply": {
+        "screenshot": "screenshots/03-busy-hidden-reply.png",
+        "epoch": 1798296186.077,
+        "reason": "assistant reply msg-5 arrived at 22:43:05 local; screenshot at 22:43:06 shows reply and no placeholder while browser task still running"
+      },
+      "static_inline_no_bounce": "source CSS/test assertion docs/evidence/superbot-ui/busy-emoji.md (no animation/transform on .sb-thinking-emoji/.sb-thinking-dots); screenshot shows static inline emoji"
+    }
+  },
+  "scenario_b": {
+    "status": "PASS",
+    "name": "U2 persistent pointer + browser tabs intact/cleanup",
+    "observed": {
+      "arrow_overlay": "injected synthetic action arrow (#__anvil_arrow) on white fixture page",
+      "pointer_persistence": {
+        "last_navigation_utc": "14:42:57 (anvil.log page /slow?n=10)",
+        "screenshots_arrow_visible": [
+          {
+            "screenshot": "screenshots/01-busy-browser-dot.png",
+            "epoch": 1798296180.397,
+            "seconds_after_last_nav": 3.4
+          },
+          {
+            "screenshot": "screenshots/03-busy-hidden-reply.png",
+            "epoch": 1798296186.077,
+            "seconds_after_last_nav": 9.1
+          },
+          {
+            "screenshot": "screenshots/04-pointer-persistent-11s.png",
+            "epoch": 1798296188.093,
+            "seconds_after_last_nav": 11.1
+          }
+        ],
+        "default_auto_hide_ms": 3200,
+        "task_state_at_capture": "browser task task-3 running until 22:43:10 local (settled no webview)",
+        "pointer_events": "none (runtime overlay pointer-events:none; page clicks kept advancing n=0..10 while arrow shown)"
+      },
+      "tabs_intact": {
+        "observed_elements": [
+          "chat-browser-tabs role=tablist",
+          "tab 'Anvil Final E2E Slow 10' with close button",
+          "new tab '+' button",
+          "url field http://127.0.0.1:18475/slow?n=10"
+        ],
+        "screenshot": "screenshots/03-busy-hidden-reply.png"
+      },
+      "completion_cleanup": {
+        "task_3": {
+          "kind": "browser",
+          "status": "completed",
+          "step": 34,
+          "tabId": "t1",
+          "attachments": 0
+        },
+        "binding": {
+          "runId_prefix": "c96c0070",
+          "ownerSession": "superbot:browser",
+          "mode": "async",
+          "state": "completed",
+          "deliveryChannel": "host_wake",
+          "label": "browser:task"
+        },
+        "result": {
+          "state": "complete",
+          "success": true,
+          "agent": "browser-operator",
+          "outcome": "done"
+        },
+        "delivery_ledger": {
+          "channel": "host_wake",
+          "state": "completed",
+          "count": 1
+        },
+        "after_completion": "owned tab closed; browser pane showed empty '没有可在本机预览的页面'; no arrow/page left; screenshots right-pane frames 22:43:12 local"
+      },
+      "ui_handoff": {
+        "task_13": {
+          "kind": "browser",
+          "status": "handoff",
+          "step": 5,
+          "tabId": "t3",
+          "attachments": 0
+        },
+        "binding": {
+          "runId_prefix": "9986f7be",
+          "ownerSession": "superbot:browser",
+          "mode": "async",
+          "state": "cancelled",
+          "label": "browser:task"
+        },
+        "result": {
+          "state": "stopped",
+          "success": false,
+          "agent": "browser-operator"
+        },
+        "before_handoff_screenshot": "screenshots/05-handoff-running-arrow.png (task running, arrow visible, tab strip intact)",
+        "after_handoff_screenshot": "screenshots/06-after-handoff-tab-normal.png (status 等待接管, kept-open tab, page normal, no arrow)",
+        "handoff_task_click_utc": "14:49:19",
+        "cleanup": "kept-open tab closed via tab close button; pane collapsed ('收起面板'); sidebar tabs returned; screenshot 07-after-close-clean.png"
+      },
+      "generated_browser_files_absent": true,
+      "generated_paths_checked": [
+        "pi-subagents/agent/agents (empty)",
+        "pi-subagents/agent/extensions (only pre-existing subagent)",
+        "no browser-operator.md"
+      ],
+      "child_runner_processes_after_handoff": 0
+    }
+  },
+  "second_slow_task": {
+    "id": "task-9",
+    "kind": "browser",
+    "status": "completed",
+    "step": 6,
+    "tabId": "t2",
+    "binding": {
+      "runId_prefix": "ddc435ca",
+      "state": "completed",
+      "deliveryChannel": "host_wake"
+    },
+    "result": {
+      "state": "complete",
+      "success": true,
+      "outcome": "done"
+    },
+    "note": "fresh /slow?n=8 task completed (3 steps) before the handoff task; used to verify repeated pointer lifecycle"
+  },
+  "screenshots_sha256": {
+    "01-busy-browser-dot.png": "77cf9cdec5826bc6b40360ac777681798c655a69f908e369169ef2346f6a91d6",
+    "01-busy-crop-dot.png": "f7334a78b6824646c64b94381be91809b8e3c6b05adda8f74b7e28cb8fe2e7c9",
+    "02-busy-browser-dotdot.png": "302f20d51b971355b10972ede0251d5df48c825b0f0cf62a7c00adad7c6f4d75",
+    "02-busy-crop-dotdot.png": "b90b990478745340344df9d9fd881e90834e988dbfd663bc8881552e2995942c",
+    "03-busy-hidden-reply.png": "9a1d5b4ffd34f3700e2088c48695f39b35043f4790c07e8bec5ee50ed5b161ba",
+    "04-pointer-persistent-11s.png": "05c5db7758cc714cfba96f69abbdb4c5dfbbd84683fc4c1bc38f5f610f42f492",
+    "05-handoff-running-arrow.png": "17c4da1b024cbcf9b6ccab86c219e6d5b12be935eea0092de90d955638625f2f",
+    "06-after-handoff-tab-normal.png": "4daee51d9169c7b1d6d0e0c818958b23b6d9a8b44336ca862f5f89e71ce67a72",
+    "07-after-close-clean.png": "4b5687fc32571856264e7f9ed8929bafd3e95e7d9a88dfd29037b3622da738ce"
+  },
+  "privacy": "Window-only screenshots of the isolated synthetic fixture and local Super Bot UI; synthetic prompts/model replies only (no real user data, no credentials, no API keys, no raw AX/meta, no prompt/completion logs committed)."
+}
