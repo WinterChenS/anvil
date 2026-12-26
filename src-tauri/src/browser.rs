@@ -7823,6 +7823,73 @@ mod placement_tests {
     }
 
     #[test]
+    fn browser_runtime_pointer_mode_keeps_arrow_and_restores_default_hide() {
+        let script = page_runtime("t1", "secret-token", 57121);
+        assert!(script.contains("var persistentPointer = false, lastPointer = null;"));
+        assert!(script.contains("function applyPointerMode(enabled)"));
+        assert!(script.contains("if (method === 'pointerMode') {"));
+        assert!(script.contains("return applyPointerMode(params.enabled === true);"));
+        // Enabling shows the arrow at the previous action point or viewport center.
+        assert!(script.contains(
+            "var point = lastPointer || { x: window.innerWidth / 2, y: window.innerHeight / 2 };"
+        ));
+        // Missing/invalid `enabled` degrades to disabled instead of throwing.
+        assert!(script.contains("return { enabled: false, persistent: false, visible: false };"));
+        // The overlay stays non-interactive so it never blocks clicks or typing.
+        assert!(script.contains(
+            "z-index:2147483647;pointer-events:none;opacity:0;transition:opacity .12s ease"
+        ));
+
+        // Persistent actions: the hold timer expires only the label bubble; the
+        // default auto-hide of the whole overlay stays for ordinary actions.
+        let show_start = script
+            .find("function showAction(x, y, label, opts)")
+            .expect("showAction missing");
+        let show_end = script[show_start..]
+            .find("// Human hand-off banner")
+            .expect("showAction end missing")
+            + show_start;
+        let show_body = &script[show_start..show_end];
+        let persistent = show_body
+            .find("if (persistentPointer) {")
+            .expect("persistent branch missing");
+        let bubble_hide = show_body
+            .find("if (actionBubble) actionBubble.style.opacity = '0';")
+            .expect("persistent bubble hide missing");
+        let default_hide = show_body
+            .find("if (actionRoot) actionRoot.style.opacity = '0';")
+            .expect("default hide timer missing");
+        assert!(
+            persistent < bubble_hide && bubble_hide < default_hide,
+            "persistent branch must hide only the bubble; default hide stays for ordinary actions"
+        );
+        assert!(show_body.contains("lastPointer = { x: x, y: y };"));
+        assert!(show_body.contains("actionBubble.style.opacity = '1';"));
+
+        // Disabling hides the whole overlay, clears the label and resets state
+        // so later ordinary actions auto-hide exactly as before.
+        let apply_start = script
+            .find("function applyPointerMode(enabled)")
+            .expect("applyPointerMode missing");
+        let apply_end = script
+            .find("function showAction(x, y, label, opts)")
+            .expect("showAction missing");
+        let apply_body = &script[apply_start..apply_end];
+        assert!(apply_body.contains("persistentPointer = false;"));
+        assert!(apply_body.contains("actionRoot.style.opacity = '0';"));
+        assert!(apply_body.contains("actionBubble.style.opacity = '';"));
+        assert!(apply_body.contains("actionBubble.textContent = '';"));
+        assert!(apply_body.contains("lastPointer = null;"));
+
+        // The persistent overlay stays internal (excluded from text/snapshot).
+        assert!(script.contains(
+            "id === '__anvil_action' || id === '__anvil_arrow' || id === '__anvil_ripple'"
+        ));
+        // scripts/browser-runtime-check.mjs executes the persistent/default
+        // pointer timers in a fake DOM and asserts arrow/bubble visibility.
+    }
+
+    #[test]
     fn switch_tab_alias_resolves_id_title_url_and_index() {
         let browser = Browser::new();
         let make_tab = |id: &str, url: &str, title: &str| Tab {

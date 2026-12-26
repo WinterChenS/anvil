@@ -1167,6 +1167,49 @@
     }
     return Promise.resolve();
   }
+  // Super Bot persistent pointer: `pointerMode {enabled}` keeps the arrow
+  // visible across actions (and page reloads, via host re-enable) until the
+  // host disables it. Default mode keeps the original auto-hide timer.
+  function applyPointerMode(enabled) {
+    if (enabled !== true) {
+      persistentPointer = false;
+      if (actionTimer) { clearTimeout(actionTimer); actionTimer = null; }
+      if (actionRoot) actionRoot.style.opacity = '0';
+      if (actionBubble) { actionBubble.style.opacity = ''; actionBubble.textContent = ''; }
+      lastPointer = null;
+      return { enabled: false, persistent: false, visible: false };
+    }
+    var wasPersistent = persistentPointer;
+    persistentPointer = true;
+    if (!wasPersistent && actionTimer) { clearTimeout(actionTimer); actionTimer = null; }
+    ensureActionUi();
+    var point = lastPointer || { x: window.innerWidth / 2, y: window.innerHeight / 2 };
+    if (!actionPlaced) actionArrow.style.transition = 'none';
+    if (actionPath) {
+      var dark = underIsDark(point.x, point.y);
+      actionPath.setAttribute('fill', dark ? '#ffffff' : '#141416');
+      actionPath.setAttribute('stroke', dark ? '#141416' : '#ffffff');
+    }
+    actionRoot.style.opacity = '1';
+    actionArrow.style.transform = 'translate(' + Math.round(point.x) + 'px,' + Math.round(point.y) + 'px)';
+    if (!lastPointer) {
+      actionBubble.style.opacity = '0';
+      actionBubble.textContent = '';
+    }
+    if (!actionPlaced) {
+      actionPlaced = true;
+      window.requestAnimationFrame(function () {
+        if (actionArrow) actionArrow.style.transition = 'transform .34s cubic-bezier(.22,.7,.2,1)';
+      });
+    }
+    return {
+      enabled: true,
+      persistent: true,
+      visible: true,
+      x: Math.round(point.x),
+      y: Math.round(point.y)
+    };
+  }
   function showAction(x, y, label, opts) {
     ensureActionUi();
     opts = opts || {};
@@ -1192,6 +1235,14 @@
     }
     if (opts.ripple) rippleAt(x, y);
     if (actionTimer) clearTimeout(actionTimer);
+    if (persistentPointer) {
+      lastPointer = { x: x, y: y };
+      actionBubble.style.opacity = '1';
+      actionTimer = setTimeout(function () {
+        if (actionBubble) actionBubble.style.opacity = '0';
+      }, Number(opts.hold || 3200));
+      return;
+    }
     actionTimer = setTimeout(function () {
       if (actionRoot) actionRoot.style.opacity = '0';
     }, Number(opts.hold || 3200));
@@ -1244,6 +1295,7 @@
 
   var actionRoot = null, actionArrow = null, actionPath = null, actionBubble = null, actionTimer = null;
   var actionRipple = null, actionPlaced = false;
+  var persistentPointer = false, lastPointer = null;
   function ensureActionUi() {
     if (actionRoot && document.documentElement.contains(actionRoot)) return;
     actionRoot = document.createElement('div');
@@ -2260,6 +2312,9 @@
 
   function handle(method, params) {
     params = params || {};
+    if (method === 'pointerMode') {
+      return applyPointerMode(params.enabled === true);
+    }
     if (method === 'handOff') {
       if (params.resume === true || String(params.resume || '').toLowerCase() === 'true') {
         var previousReason = clearHandoff();
