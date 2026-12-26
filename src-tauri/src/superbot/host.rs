@@ -52,6 +52,21 @@ impl Backend for HostBackend {
         actions::execute_task(&self.app, Some(task_id), prepared, approved)
     }
 
+    fn notify_assistant(&self, message_id: &str, text: &str) {
+        let Some(host) = self.app.try_state::<HostState>() else {
+            return;
+        };
+        let preferences = host.config.preferences.snapshot();
+        crate::notifications::notify_assistant_message(
+            &self.app,
+            message_id,
+            text,
+            &preferences.language,
+            preferences.notify_on_completion,
+            &host.config.log,
+        );
+    }
+
     fn tick_subagent(&self, _task_id: &str, run_id: &str) -> Result<SubagentTick, String> {
         let Some(state) = self.app.try_state::<SessionState>() else {
             return Err("superbot: session service is not ready".to_string());

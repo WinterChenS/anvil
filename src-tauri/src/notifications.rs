@@ -12,6 +12,12 @@
 //! routing differs too much between macOS, Windows and Linux, so this module
 //! only pops the notification.
 //!
+//! Automatic notifications (turn completion and Super Bot assistant replies)
+//! are suppressed while the user is looking at the main window: visible,
+//! not minimized and focused. Every other state, including a missing window or
+//! an unreadable window property, fails open so a notification is not missed.
+//! The manual test notification bypasses both the preference and this gate.
+//!
 //! Platform implementations:
 //! * macOS: `NSUserNotification` / `NSUserNotificationCenter`, delivered on the
 //!   main thread (through `AppHandle::run_on_main_thread`).
@@ -25,7 +31,7 @@ use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
 use anvil_session::RunStatus;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 use crate::log::HostLog;
 use crate::prefs::LANGUAGE_EN_US;
@@ -160,6 +166,55 @@ pub fn run_notification(
     })
 }
 
+/// Builds the notification for one Super Bot assistant reply. An empty or
+/// control-only reply stays silent, matching the "no reply, no notification"
+/// rule for turns.
+pub fn assistant_notification(text: &str, language: &str) -> Option<Notification> {
+    if sanitize_text(text).is_empty() {
+        return None;
+    }
+    Some(Notification {
+        title: format_title("Super Bot", RunStatus::Completed, language),
+        body: format_body(RunStatus::Completed, None, text, language),
+    })
+}
+
+/// Whether a completion notification should be delivered for this window
+/// state. Only a visible, non-minimized, focused main window suppresses it;
+/// hidden, minimized, unfocused or unreadable states all notify (fail-open).
+pub fn should_notify_for_window(
+    visible: Result<bool, String>,
+    minimized: Result<bool, String>,
+    focused: Result<bool, String>,
+) -> bool {
+    !matches!((visible, minimized, focused), (Ok(true), Ok(false), Ok(true)))
+}
+
+/// A missing main window has no state to suppress with, so it notifies.
+fn should_notify_for_optional_window(
+    state: Option<(Result<bool, String>, Result<bool, String>, Result<bool, String>)>,
+) -> bool {
+    match state {
+        None => true,
+        Some((visible, minimized, focused)) => {
+            should_notify_for_window(visible, minimized, focused)
+        }
+    }
+}
+
+/// Reads the live main-window state through Tauri. Missing window, read errors
+/// and non-main-thread availability all fail open.
+pub(crate) fn main_window_allows_notification(app: &AppHandle) -> bool {
+    let state = app.get_window("main").map(|window| {
+        (
+            window.is_visible().map_err(|error| format!("{error}")),
+            window.is_minimized().map_err(|error| format!("{error}")),
+            window.is_focused().map_err(|error| format!("{error}")),
+        )
+    });
+    should_notify_for_optional_window(state)
+}
+
 /// Copy for the settings page's test button.
 pub fn test_notification(language: &str) -> Notification {
     if is_english(language) {
@@ -242,6 +297,77 @@ pub(crate) fn deliver_run_notification<F: FnOnce(&Notification)>(
     true
 }
 
+/// Bounded host-log line for a suppressed automatic notification. Never
+/// includes conversation text, replies or prompts.
+const SUPPRESSED_LOG: &str = "notifications: suppressed while the main window is focused and visible";
+
+/// Shared automatic-notification delivery path: preference off is silent, a
+/// foreground window suppresses without claiming the dedupe id (so no later
+/// replay is needed), and only an allowed notification claims and delivers.
+pub(crate) fn deliver_automatic_notification<F: FnOnce(&Notification)>(
+    notification: Option<Notification>,
+    dedupe_id: &str,
+    notify_on_completion: bool,
+    window_allows: bool,
+    log: &HostLog,
+    deliver: F,
+) -> bool {
+    if notification.is_none() || !notify_on_completion {
+        return false;
+    }
+    if !window_allows {
+        log.info(SUPPRESSED_LOG);
+        return false;
+    }
+    deliver_run_notification(notification, dedupe_id, deliver)
+}
+
+/// Delivery path for session turn completion with injectable decisions.
+pub(crate) fn deliver_run_completion_notification<F: FnOnce(&Notification)>(
+    session_title: &str,
+    status: RunStatus,
+    error: Option<&str>,
+    final_text: &str,
+    language: &str,
+    run_id: &str,
+    notify_on_completion: bool,
+    window_allows: bool,
+    log: &HostLog,
+    deliver: F,
+) -> bool {
+    deliver_automatic_notification(
+        run_notification(session_title, status, error, final_text, language),
+        run_id,
+        notify_on_completion,
+        window_allows,
+        log,
+        deliver,
+    )
+}
+
+/// Delivery path for a Super Bot assistant reply with injectable decisions.
+/// The stable per-message id keeps the same message from notifying twice on a
+/// snapshot refresh, remount or replay.
+pub(crate) fn deliver_assistant_notification<F: FnOnce(&Notification)>(
+    message_id: &str,
+    text: &str,
+    language: &str,
+    notify_on_completion: bool,
+    window_allows: bool,
+    log: &HostLog,
+    deliver: F,
+) -> bool {
+    let dedupe_id = format!("superbot:{message_id}");
+    deliver_automatic_notification(
+        assistant_notification(text, language),
+        &dedupe_id,
+        notify_on_completion,
+        window_allows,
+        log,
+        deliver,
+    )
+}
+
 /// Entry point for the session terminal hook. Non-blocking: platform delivery
 /// is scheduled on the thread it needs, and failures go only to the host log.
 pub fn notify_run_finished(
@@ -252,17 +378,58 @@ pub fn notify_run_finished(
     error: Option<&str>,
     final_text: &str,
     language: &str,
+    notify_on_completion: bool,
     log: &HostLog,
 ) {
-    let content = run_notification(session_title, status, error, final_text, language);
-    deliver_run_notification(content, run_id, |notification| {
-        deliver_async(
-            app,
-            notification.title.clone(),
-            notification.body.clone(),
-            log.clone(),
-        );
-    });
+    let window_allows = main_window_allows_notification(app);
+    deliver_run_completion_notification(
+        session_title,
+        status,
+        error,
+        final_text,
+        language,
+        run_id,
+        notify_on_completion,
+        window_allows,
+        log,
+        |notification| {
+            deliver_async(
+                app,
+                notification.title.clone(),
+                notification.body.clone(),
+                log.clone(),
+            );
+        },
+    );
+}
+
+/// Entry point for Super Bot assistant replies. Shares the turn-completion
+/// preference, foreground gate, localization and host logging.
+pub fn notify_assistant_message(
+    app: &AppHandle,
+    message_id: &str,
+    text: &str,
+    language: &str,
+    notify_on_completion: bool,
+    log: &HostLog,
+) {
+    let window_allows = main_window_allows_notification(app);
+    deliver_assistant_notification(
+        message_id,
+        text,
+        language,
+        notify_on_completion,
+        window_allows,
+        log,
+        |notification| {
+            deliver_async(
+                app,
+                notification.title.clone(),
+                notification.body.clone(),
+                log.clone(),
+            );
+        },
+    );
 }
 
 /// Entry point for the settings page's test button. Waits for the platform call
@@ -667,6 +834,332 @@ mod tests {
             |_| aborted_calls += 1
         ));
         assert_eq!(aborted_calls, 0);
+    }
+
+    #[test]
+    fn window_gate_suppresses_only_focused_visible_non_minimized() {
+        // Focused, visible and not minimized: the user is looking at the app.
+        assert!(!should_notify_for_window(Ok(true), Ok(false), Ok(true)));
+        // Unfocused: another app has focus.
+        assert!(should_notify_for_window(Ok(true), Ok(false), Ok(false)));
+        // Hidden or closed to the background.
+        assert!(should_notify_for_window(Ok(false), Ok(false), Ok(true)));
+        assert!(should_notify_for_window(Ok(false), Ok(false), Ok(false)));
+        // Minimized, focused or not.
+        assert!(should_notify_for_window(Ok(true), Ok(true), Ok(true)));
+        assert!(should_notify_for_window(Ok(true), Ok(true), Ok(false)));
+        assert!(should_notify_for_window(Ok(false), Ok(true), Ok(true)));
+        assert!(should_notify_for_window(Ok(false), Ok(true), Ok(false)));
+        // Any unreadable property fails open so a notification is not lost.
+        assert!(should_notify_for_window(
+            Err(String::from("visible unavailable")),
+            Ok(false),
+            Ok(true)
+        ));
+        assert!(should_notify_for_window(
+            Ok(true),
+            Err(String::from("minimized unavailable")),
+            Ok(true)
+        ));
+        assert!(should_notify_for_window(
+            Ok(true),
+            Ok(false),
+            Err(String::from("focused unavailable"))
+        ));
+        assert!(should_notify_for_window(
+            Err(String::from("visible unavailable")),
+            Err(String::from("minimized unavailable")),
+            Err(String::from("focused unavailable"))
+        ));
+        // A missing main window has no state to suppress with.
+        assert!(should_notify_for_optional_window(None));
+        assert!(!should_notify_for_optional_window(Some((
+            Ok(true),
+            Ok(false),
+            Ok(true)
+        ))));
+        assert!(should_notify_for_optional_window(Some((
+            Ok(true),
+            Ok(false),
+            Ok(false)
+        ))));
+    }
+
+    fn test_log(label: &str) -> (HostLog, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-notifications-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = HostLog::open(&dir).expect("open test host log");
+        (log, dir)
+    }
+
+    #[test]
+    fn suppressed_or_pref_off_delivery_does_not_claim_and_unfocused_delivers_once() {
+        let (log, dir) = test_log("run-gate");
+        let mut delivered = Vec::new();
+
+        // Preference off: no delivery and no dedupe claim, so enabling later can
+        // still deliver the same run id once.
+        let pref_id = format!("test-pref-off-{}", std::process::id());
+        assert!(!deliver_run_completion_notification(
+            "Chat",
+            RunStatus::Completed,
+            None,
+            "pref off reply",
+            "en-US",
+            &pref_id,
+            false,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert!(delivered.is_empty());
+        assert!(deliver_run_completion_notification(
+            "Chat",
+            RunStatus::Completed,
+            None,
+            "pref off reply",
+            "en-US",
+            &pref_id,
+            true,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert!(!deliver_run_completion_notification(
+            "Chat",
+            RunStatus::Completed,
+            None,
+            "pref off reply",
+            "en-US",
+            &pref_id,
+            true,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert_eq!(delivered.len(), 1);
+
+        // Focused main window: suppressed without claiming the dedupe id and
+        // without writing conversation text to the host log.
+        delivered.clear();
+        let focused_id = format!("test-focused-{}", std::process::id());
+        let secret_body = "SECRET_SYNTHETIC_BODY_7f3a";
+        assert!(!deliver_run_completion_notification(
+            "Chat",
+            RunStatus::Completed,
+            None,
+            secret_body,
+            "en-US",
+            &focused_id,
+            true,
+            false,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert!(delivered.is_empty());
+        let logged = std::fs::read_to_string(log.path()).expect("read host log");
+        assert!(logged.contains(SUPPRESSED_LOG));
+        assert!(!logged.contains(secret_body));
+
+        // Unfocused: delivers once; a duplicate terminal event is suppressed.
+        assert!(deliver_run_completion_notification(
+            "Chat",
+            RunStatus::Completed,
+            None,
+            secret_body,
+            "en-US",
+            &focused_id,
+            true,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert!(!deliver_run_completion_notification(
+            "Chat",
+            RunStatus::Completed,
+            None,
+            secret_body,
+            "en-US",
+            &focused_id,
+            true,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].title, "Chat · Done");
+        assert_eq!(delivered[0].body, secret_body);
+
+        // A stopped run never builds a notification and never claims its id.
+        delivered.clear();
+        let aborted_id = format!("test-aborted-{}", std::process::id());
+        assert!(!deliver_run_completion_notification(
+            "Chat",
+            RunStatus::Aborted,
+            None,
+            "partial",
+            "zh-CN",
+            &aborted_id,
+            true,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert!(deliver_run_completion_notification(
+            "Chat",
+            RunStatus::Completed,
+            None,
+            "done",
+            "zh-CN",
+            &aborted_id,
+            true,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].title, "Chat · 已完成");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn assistant_notification_uses_super_bot_title_and_localized_copy() {
+        assert_eq!(
+            assistant_notification("  Hello\u{0007} world\n", "zh-CN"),
+            Some(Notification {
+                title: String::from("Super Bot · 已完成"),
+                body: String::from("Hello world"),
+            })
+        );
+        assert_eq!(
+            assistant_notification("Reply", "en-US"),
+            Some(Notification {
+                title: String::from("Super Bot · Done"),
+                body: String::from("Reply"),
+            })
+        );
+        assert_eq!(assistant_notification(" \n\t\u{0007} ", "en-US"), None);
+        let long = "汉".repeat(200);
+        let body = assistant_notification(&long, "zh-CN").expect("long reply notifies");
+        assert_eq!(body.body.chars().count(), BODY_MAX_CHARS);
+        assert!(body.body.ends_with('…'));
+    }
+
+    #[test]
+    fn assistant_delivery_respects_preference_focus_dedupe_and_language() {
+        let (log, dir) = test_log("assistant-gate");
+        let mut delivered = Vec::new();
+        let message_id = format!("msg-test-{}", std::process::id());
+
+        // Preference off: no delivery even when unfocused.
+        assert!(!deliver_assistant_notification(
+            &message_id,
+            "合成回复",
+            "zh-CN",
+            false,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert!(delivered.is_empty());
+
+        // Focused window: no delivery, no log of reply text.
+        assert!(!deliver_assistant_notification(
+            &message_id,
+            "合成回复",
+            "zh-CN",
+            true,
+            false,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert!(delivered.is_empty());
+        let logged = std::fs::read_to_string(log.path()).expect("read host log");
+        assert!(logged.contains(SUPPRESSED_LOG));
+        assert!(!logged.contains("合成回复"));
+
+        // Unfocused window: delivers exactly once for this message id.
+        assert!(deliver_assistant_notification(
+            &message_id,
+            "合成回复",
+            "zh-CN",
+            true,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert!(!deliver_assistant_notification(
+            &message_id,
+            "合成回复",
+            "zh-CN",
+            true,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].title, "Super Bot · 已完成");
+        assert_eq!(delivered[0].body, "合成回复");
+
+        // A different message id delivers in English copy.
+        let second_id = format!("msg-test-en-{}", std::process::id());
+        assert!(deliver_assistant_notification(
+            &second_id,
+            "Done in English",
+            "en-US",
+            true,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert_eq!(delivered.len(), 2);
+        assert_eq!(delivered[1].title, "Super Bot · Done");
+        assert_eq!(delivered[1].body, "Done in English");
+
+        // Empty replies never notify and do not consume their dedupe id.
+        let empty_id = format!("msg-test-empty-{}", std::process::id());
+        assert!(!deliver_assistant_notification(
+            &empty_id,
+            " \n\t",
+            "en-US",
+            true,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert!(deliver_assistant_notification(
+            &empty_id,
+            "Now with text",
+            "en-US",
+            true,
+            true,
+            &log,
+            |item| delivered.push(item.clone()),
+        ));
+        assert_eq!(delivered.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_test_notification_bypasses_automatic_gates() {
+        let (log, dir) = test_log("manual-test");
+        let notification = test_notification("en-US");
+        // The exact state that suppresses automatic notifications and the
+        // preference-off case still deliver a manual test notification.
+        assert!(!should_notify_for_window(Ok(true), Ok(false), Ok(true)));
+        let mut calls = 0;
+        let result = deliver_test(&notification, &log, |title, body| {
+            calls += 1;
+            assert_eq!(title, "Anvil · Test notification");
+            assert_eq!(body, "System notifications are working.");
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
