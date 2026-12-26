@@ -1,0 +1,25 @@
+2026/12/26 01:21:21 theme-options: mode=system resolved=light
+2026/12/26 01:21:21 i18n-options: language=zh-CN
+2026/12/26 01:21:21 starting: dist=<worktree>/frontend/dist data=<worktree>/.tmp/real-model-desktop/chat/data webview=<worktree>/.tmp/real-model-desktop/chat/webview
+2026/12/26 01:21:21 window-options: requested=1180x820 min=360x560
+2026/12/26 01:21:21 window-options: initialURL=/chat
+2026/12/26 01:21:21 catalog: database <worktree>/.tmp/real-model-desktop/chat/data/catalog.sqlite
+2026/12/26 01:21:21 session: ledger <worktree>/.tmp/real-model-desktop/chat/data/sessions.sqlite
+2026/12/26 01:21:21 starting: anvil 0.1.0 on macos aarch64
+2026/12/26 01:21:21 error: meetings: no voice-activity runtime (libonnxruntime.dylib) in <worktree>/.tmp/real-model-desktop/AnvilDeskAccept.app/Contents/Resources or <worktree>/.tmp/real-model-desktop/AnvilDeskAccept.app/Contents/MacOS; the live transcript will report itself unavailable
+2026/12/26 01:21:21 meetings: no bundled model found (checked <worktree>/.tmp/real-model-desktop/AnvilDeskAccept.app/Contents/Resources/models/ggml-large-v3-turbo-q5_0.bin and <worktree>/.tmp/real-model-desktop/AnvilDeskAccept.app/Contents/MacOS/models/ggml-large-v3-turbo-q5_0.bin)
+2026/12/26 01:21:21 window created; running
+2026/12/26 01:21:21 pi: bundled 1.11.0 (node 24.16.0) at <staged-bundle>
+2026/12/26 01:21:21 pi: agent_dir=<worktree>/.tmp/real-model-desktop/chat/data skill_root=<worktree>/.tmp/real-model-desktop/chat/data/skill
+2026/12/26 01:21:21 pi: registered skill root <worktree>/.tmp/real-model-desktop/chat/data/skill
+2026/12/26 01:21:21 shell: installed the runtime shell extension (2 file(s) in <worktree>/.tmp/real-model-desktop/chat/data/extensions/anvil-shell)
+2026/12/26 01:21:21 pi: installed the bundled subagent extension (4 agent(s), 3 prompt(s))
+2026/12/26 01:21:21 pi: installed the background worker extension at <worktree>/.tmp/real-model-desktop/chat/data/extensions/anvil-background
+2026/12/26 01:21:21 browser bridge listening on 127.0.0.1:52041
+2026/12/26 01:21:21 layout-probe: viewport=1180x820 scrollWidth=1180 clientWidth=1180 overflow=false
+2026/12/26 01:21:21 i18n-title: title=对话 · Anvil
+2026/12/26 01:21:21 theme-options: mode=system systemDark=false resolved=light
+2026/12/26 01:21:21 i18n: language=zh-CN htmlLang=zh-CN
+2026/12/26 01:21:21 theme: mode=system resolved=light bg=oklch(99% .002 240)
+2026/12/26 01:21:23 browser: page (no webview)
+2026/12/26 01:22:22 session: pi-1798248138128-0 turn completed in 4539 ms (3 events)

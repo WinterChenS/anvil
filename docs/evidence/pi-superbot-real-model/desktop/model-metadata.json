@@ -1,0 +1,266 @@
+{
+ "endpoint": {
+  "url": "http://127.0.0.1:3425/v1",
+  "models_http_status": 200,
+  "advertised_model_id": "auto/deepseek-v4.1-flash",
+  "reasoning": true,
+  "tool_call": true
+ },
+ "isolated_config": {
+  "models_json": "providers.magpie = {baseUrl http://127.0.0.1:3425/v1, api openai-completions, apiKey literal local dummy key (not recorded)}; models[0].id=auto/deepseek-v4.1-flash; reasoning=true; contextWindow=1048576; maxTokens=384000",
+  "settings_json": "defaultProvider=magpie, defaultModel=auto/deepseek-v4.1-flash, defaultThinkingLevel=medium",
+  "runtime_mode_json": "absent (legacy default)",
+  "fixture_or_mock_provider_configured": false
+ },
+ "app_startup_log": {
+  "bundled_pi": "1.11.0",
+  "node": "24.16.0",
+  "bundled_runtime_unavailable_lines": 0
+ },
+ "superbot_desktop": {
+  "app_pid": 11241,
+  "window_id": "w-49571",
+  "window_bounds": "1180x820",
+  "turns": [
+   {
+    "turn": 1,
+    "child_metadata": [
+     {
+      "pid": 12859,
+      "first_seen_ms": 51528,
+      "last_seen_ms": 55839,
+      "samples": 14,
+      "duration_ms": 4311,
+      "bundle_cli": true,
+      "mode_json": true,
+      "print_flag": true,
+      "isolation_flags": {
+       "-na": true,
+       "-nc": true,
+       "-ne": true,
+       "-ns": true,
+       "-np": true,
+       "--no-themes": true,
+       "--no-mcp": true,
+       "--no-session": true,
+       "--no-tools": true
+      },
+      "has_system_prompt_flag": true,
+      "token_count": 105,
+      "cwd": "<staged-bundle>",
+      "magpie_socket_samples_127_0_0_1_3425": 13,
+      "config_files_seen": null
+     }
+    ],
+    "state_messages_roles_lengths": [
+     {
+      "role": "user",
+      "chars": 125
+     },
+     {
+      "role": "assistant",
+      "chars": 22
+     }
+    ],
+    "state_tasks": [
+     {
+      "kind": "action",
+      "title": "动作 search_sessions",
+      "status": "completed"
+     }
+    ]
+   },
+   {
+    "turn": 2,
+    "child_metadata": [
+     {
+      "pid": 13365,
+      "first_seen_ms": 10921,
+      "last_seen_ms": 15163,
+      "samples": 14,
+      "duration_ms": 4242,
+      "bundle_cli": false,
+      "mode_json": false,
+      "print_flag": false,
+      "isolation_flags": {
+       "-na": false,
+       "-nc": false,
+       "-ne": false,
+       "-ns": false,
+       "-np": false,
+       "--no-themes": false,
+       "--no-mcp": false,
+       "--no-session": false,
+       "--no-tools": false
+      },
+      "has_system_prompt_flag": false,
+      "token_count": 1,
+      "cwd": "<staged-bundle>",
+      "magpie_socket_samples_127_0_0_1_3425": 13,
+      "config_files_seen": null
+     }
+    ],
+    "state_messages_roles_lengths": [
+     {
+      "role": "user",
+      "chars": 125
+     },
+     {
+      "role": "assistant",
+      "chars": 22
+     },
+     {
+      "role": "user",
+      "chars": 67
+     },
+     {
+      "role": "assistant",
+      "chars": 10
+     }
+    ],
+    "state_tasks": [
+     {
+      "kind": "action",
+      "title": "动作 search_sessions",
+      "status": "completed"
+     }
+    ]
+   }
+  ],
+  "disabled_before_enable": {
+   "pi_children": 0,
+   "superbot_state_file_exists": false
+  },
+  "enabled_after_click": {
+   "pi_children_until_send": 0,
+   "state_file_created": true
+  }
+ },
+ "chat_desktop": {
+  "app_pid": 13712,
+  "window_id": "w-49584",
+  "window_bounds": "1180x820",
+  "catalog_model_row": {
+   "runtime_id": "pi",
+   "model_id": "auto/deepseek-v4.1-flash",
+   "display_name": "DeepSeek V4.1 Flash",
+   "origin": "discovered",
+   "endpoint": "http://127.0.0.1:3425/v1",
+   "enabled": 1,
+   "is_default": 1,
+   "thinking_levels": [
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high"
+   ],
+   "context_window": 1048576,
+   "max_tokens": 384000
+  },
+  "ui_model_picker": "pi · auto/deepseek-v4... , thinking Medium",
+  "observed_children": [
+   {
+    "pid": 13990,
+    "first_seen_ms": 11795,
+    "last_seen_ms": 16072,
+    "samples": 14,
+    "duration_ms": 4277,
+    "bundle_cli": true,
+    "mode_json": false,
+    "print_flag": false,
+    "isolation_flags": {
+     "-na": false,
+     "-nc": false,
+     "-ne": false,
+     "-ns": false,
+     "-np": false,
+     "--no-themes": false,
+     "--no-mcp": false,
+     "--no-session": false,
+     "--no-tools": false
+    },
+    "has_system_prompt_flag": false,
+    "token_count": 294,
+    "cwd": "<worktree>/.tmp/real-model-desktop/chat/home/.anvil/workspace",
+    "magpie_socket_samples_127_0_0_1_3425": 13,
+    "config_files_seen": null
+   },
+   {
+    "pid": 14045,
+    "first_seen_ms": 16381,
+    "last_seen_ms": 16381,
+    "samples": 1,
+    "duration_ms": 0,
+    "bundle_cli": false,
+    "mode_json": false,
+    "print_flag": false,
+    "isolation_flags": {
+     "-na": false,
+     "-nc": false,
+     "-ne": false,
+     "-ns": false,
+     "-np": false,
+     "--no-themes": false,
+     "--no-mcp": false,
+     "--no-session": false,
+     "--no-tools": false
+    },
+    "has_system_prompt_flag": false,
+    "token_count": 1,
+    "cwd": null,
+    "magpie_socket_samples_127_0_0_1_3425": null,
+    "config_files_seen": [
+     "models.json"
+    ]
+   }
+  ],
+  "session_metadata": [
+   {
+    "id": "pi-1798248138128-0",
+    "status": "idle",
+    "runtime_id": "pi",
+    "model": "auto/deepseek-v4.1-flash",
+    "thinking": ""
+   }
+  ],
+  "message_metadata": [
+   {
+    "role": "assistant",
+    "count": 1,
+    "min_chars": 2,
+    "max_chars": 2
+   },
+   {
+    "role": "user",
+    "count": 1,
+    "min_chars": 19,
+    "max_chars": 19
+   }
+  ],
+  "pi_session_jsonl_metadata": {
+   "model_change": {
+    "provider": "magpie",
+    "model": "auto/deepseek-v4.1-flash"
+   },
+   "thinking_level_change": {
+    "thinkingLevel": "medium"
+   },
+   "assistant_messages": [
+    {
+     "provider": "magpie",
+     "model": "auto/deepseek-v4.1-flash",
+     "thinkingLevel": "medium",
+     "parts": [
+      {
+       "type": "text",
+       "chars": 2
+      }
+     ]
+    }
+   ]
+  },
+  "app_log_turn": "session: pi-... turn completed in 4539 ms (3 events)",
+  "observed_workspace_note": "child cwd was isolated temp HOME .anvil/workspace (default_workspace() uses default data dir); no real user HOME touched"
+ }
+}

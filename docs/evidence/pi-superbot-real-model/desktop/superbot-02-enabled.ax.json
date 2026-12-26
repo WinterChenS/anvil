@@ -1,0 +1,457 @@
+{
+ "command": "snapshot",
+ "data": {
+  "app": "Anvil",
+  "complete": true,
+  "ref_count": 21,
+  "snapshot_id": "s2u7och4v1ogu8",
+  "tree": {
+   "children": [
+    {
+     "available_actions": [
+      "SetFocus"
+     ],
+     "children": [
+      {
+       "children": [
+        {
+         "available_actions": [
+          "RightClick",
+          "ScrollTo",
+          "SetFocus"
+         ],
+         "children": [
+          {
+           "available_actions": [
+            "RightClick",
+            "ScrollTo",
+            "SetFocus"
+           ],
+           "children": [
+            {
+             "available_actions": [
+              "RightClick",
+              "ScrollTo"
+             ],
+             "children": [
+              {
+               "available_actions": [
+                "Click",
+                "RightClick",
+                "ScrollTo",
+                "SetFocus"
+               ],
+               "description": "搜索",
+               "name": "搜索",
+               "native_id": {
+                "kind": "ax_dom_identifier",
+                "value": "sidebar-search"
+               },
+               "ref_id": "@s2u7och4v1ogu8:e1",
+               "role": "button"
+              },
+              {
+               "available_actions": [
+                "Click",
+                "RightClick",
+                "ScrollTo",
+                "SetFocus"
+               ],
+               "description": "工作台",
+               "name": "工作台",
+               "native_id": {
+                "kind": "ax_dom_identifier",
+                "value": "nav-workbench"
+               },
+               "ref_id": "@s2u7och4v1ogu8:e2",
+               "role": "link"
+              },
+              {
+               "available_actions": [
+                "Click",
+                "RightClick",
+                "ScrollTo",
+                "SetFocus"
+               ],
+               "description": "对话",
+               "name": "对话",
+               "native_id": {
+                "kind": "ax_dom_identifier",
+                "value": "nav-chat"
+               },
+               "ref_id": "@s2u7och4v1ogu8:e3",
+               "role": "link"
+              },
+              {
+               "available_actions": [
+                "Click",
+                "RightClick",
+                "ScrollTo",
+                "SetFocus"
+               ],
+               "description": "会议",
+               "name": "会议",
+               "native_id": {
+                "kind": "ax_dom_identifier",
+                "value": "nav-meetings"
+               },
+               "ref_id": "@s2u7och4v1ogu8:e4",
+               "role": "link"
+              },
+              {
+               "available_actions": [
+                "Click",
+                "RightClick",
+                "ScrollTo",
+                "SetFocus"
+               ],
+               "description": "超级 Bot",
+               "name": "超级 Bot",
+               "native_id": {
+                "kind": "ax_dom_identifier",
+                "value": "nav-superbot"
+               },
+               "ref_id": "@s2u7och4v1ogu8:e5",
+               "role": "link"
+              },
+              {
+               "available_actions": [
+                "Click",
+                "ScrollTo",
+                "SetFocus",
+                "Expand",
+                "Collapse"
+               ],
+               "description": "工具与自动化",
+               "name": "工具与自动化",
+               "native_id": {
+                "kind": "ax_dom_identifier",
+                "value": "nav-tools-trigger"
+               },
+               "ref_id": "@s2u7och4v1ogu8:e6",
+               "role": "combobox",
+               "states": [
+                "readonly"
+               ]
+              },
+              {
+               "available_actions": [
+                "Click",
+                "RightClick",
+                "ScrollTo"
+               ],
+               "description": "工具与自动化",
+               "name": "工具与自动化",
+               "native_id": {
+                "kind": "ax_dom_identifier",
+                "value": "tools-menu"
+               },
+               "ref_id": "@s2u7och4v1ogu8:e7",
+               "role": "menu"
+              },
+              {
+               "available_actions": [
+                "RightClick",
+                "ScrollTo"
+               ],
+               "children": [
+                {
+                 "available_actions": [
+                  "Click",
+                  "RightClick",
+                  "ScrollTo",
+                  "SetFocus"
+                 ],
+                 "description": "新会话",
+                 "name": "新会话",
+                 "ref_id": "@s2u7och4v1ogu8:e8",
+                 "role": "button"
+                },
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "children": [
+                  {
+                   "available_actions": [
+                    "Click",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetValue",
+                    "SetFocus",
+                    "TypeText"
+                   ],
+                   "description": "搜索会话或项目…",
+                   "name": "搜索会话或项目…",
+                   "native_id": {
+                    "kind": "ax_dom_identifier",
+                    "value": "chat-history-search"
+                   },
+                   "ref_id": "@s2u7och4v1ogu8:e9",
+                   "role": "textfield"
+                  }
+                 ],
+                 "role": "group"
+                },
+                {
+                 "available_actions": [
+                  "Click",
+                  "Toggle",
+                  "RightClick",
+                  "ScrollTo",
+                  "SetFocus"
+                 ],
+                 "name": "显示已归档",
+                 "ref_id": "@s2u7och4v1ogu8:e10",
+                 "role": "switch",
+                 "value": "0"
+                }
+               ],
+               "description": "历史会话",
+               "name": "历史会话",
+               "role": "group"
+              }
+             ],
+             "native_id": {
+              "kind": "ax_dom_identifier",
+              "value": "sidebar"
+             },
+             "role": "complementary"
+            },
+            {
+             "available_actions": [
+              "RightClick",
+              "ScrollTo"
+             ],
+             "children": [
+              {
+               "available_actions": [
+                "Click",
+                "RightClick",
+                "ScrollTo",
+                "SetFocus"
+               ],
+               "name": "停用超级 Bot",
+               "ref_id": "@s2u7och4v1ogu8:e11",
+               "role": "button"
+              },
+              {
+               "available_actions": [
+                "RightClick",
+                "ScrollTo"
+               ],
+               "children": [
+                {
+                 "available_actions": [
+                  "Click",
+                  "Toggle",
+                  "RightClick",
+                  "ScrollTo",
+                  "SetValue",
+                  "SetFocus"
+                 ],
+                 "description": "主动跟进",
+                 "name": "主动跟进",
+                 "native_id": {
+                  "kind": "ax_dom_identifier",
+                  "value": "sb-proactive-switch"
+                 },
+                 "ref_id": "@s2u7och4v1ogu8:e12",
+                 "role": "switch",
+                 "value": "0"
+                },
+                {
+                 "available_actions": [
+                  "Click",
+                  "RightClick",
+                  "ScrollTo",
+                  "SetValue",
+                  "SetFocus",
+                  "TypeText"
+                 ],
+                 "children": [
+                  {
+                   "available_actions": [
+                    "Click",
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "Click",
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "role": "unknown"
+                    },
+                    {
+                     "available_actions": [
+                      "Click",
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "role": "unknown"
+                    }
+                   ],
+                   "ref_id": "@s2u7och4v1ogu8:e14",
+                   "role": "incrementor",
+                   "states": [
+                    "readonly"
+                   ],
+                   "value": "0"
+                  }
+                 ],
+                 "name": "空闲分钟数（1–1440）",
+                 "native_id": {
+                  "kind": "ax_dom_identifier",
+                  "value": "sb-idle-input"
+                 },
+                 "ref_id": "@s2u7och4v1ogu8:e13",
+                 "role": "textfield",
+                 "value": "<redacted input>"
+                },
+                {
+                 "available_actions": [
+                  "Click",
+                  "RightClick",
+                  "ScrollTo",
+                  "SetFocus"
+                 ],
+                 "name": "保存",
+                 "ref_id": "@s2u7och4v1ogu8:e15",
+                 "role": "button"
+                }
+               ],
+               "description": "运行设置",
+               "name": "运行设置",
+               "role": "group"
+              },
+              {
+               "available_actions": [
+                "RightClick",
+                "ScrollTo"
+               ],
+               "children": [
+                {
+                 "available_actions": [
+                  "Click",
+                  "RightClick",
+                  "ScrollTo",
+                  "SetValue",
+                  "SetFocus",
+                  "TypeText"
+                 ],
+                 "name": "给超级 Bot 的消息",
+                 "native_id": {
+                  "kind": "ax_dom_identifier",
+                  "value": "sb-composer"
+                 },
+                 "ref_id": "@s2u7och4v1ogu8:e16",
+                 "role": "textfield"
+                },
+                {
+                 "available_actions": [
+                  "Click",
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "name": "发送",
+                 "ref_id": "@s2u7och4v1ogu8:e17",
+                 "role": "button",
+                 "states": [
+                  "disabled"
+                 ]
+                }
+               ],
+               "description": "时间线",
+               "name": "时间线",
+               "role": "group"
+              },
+              {
+               "available_actions": [
+                "RightClick",
+                "ScrollTo"
+               ],
+               "children": [
+                {
+                 "available_actions": [
+                  "Click",
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "name": "停止全部任务",
+                 "ref_id": "@s2u7och4v1ogu8:e18",
+                 "role": "button",
+                 "states": [
+                  "disabled"
+                 ]
+                }
+               ],
+               "description": "任务",
+               "name": "任务",
+               "role": "group"
+              }
+             ],
+             "description": "主内容",
+             "name": "主内容",
+             "role": "main"
+            }
+           ],
+           "name": "超级 Bot · Anvil",
+           "role": "webarea",
+           "states": [
+            "focused"
+           ]
+          }
+         ],
+         "role": "scrollarea"
+        }
+       ],
+       "role": "group"
+      }
+     ],
+     "role": "group"
+    },
+    {
+     "available_actions": [
+      "Click"
+     ],
+     "name": "Close",
+     "ref_id": "@s2u7och4v1ogu8:e19",
+     "role": "button"
+    },
+    {
+     "available_actions": [
+      "Click",
+      "RightClick"
+     ],
+     "name": "Full Screen",
+     "ref_id": "@s2u7och4v1ogu8:e20",
+     "role": "button"
+    },
+    {
+     "available_actions": [
+      "Click"
+     ],
+     "name": "Minimize",
+     "ref_id": "@s2u7och4v1ogu8:e21",
+     "role": "button"
+    }
+   ],
+   "name": "Anvil",
+   "role": "window"
+  },
+  "window": {
+   "id": "w-49571",
+   "title": "Anvil"
+  }
+ },
+ "ok": true,
+ "version": "2.5",
+ "sanitization": {
+  "note": "prompt/completion/input content replaced with length placeholders; synthetic UI screenshots kept separately",
+  "redacted_nodes": 1
+ }
+}
