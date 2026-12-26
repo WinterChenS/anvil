@@ -1252,6 +1252,12 @@ impl Store {
     /// append-only, so the fix is one more observation per agent: the card then
     /// replays as interrupted instead of showing work nobody is doing.
     ///
+    /// Async runs are left open on purpose: `pi-subagents` runs the child in a
+    /// detached process that outlives the parent turn and the parent process,
+    /// and its terminal state arrives as a `subagent-notify` observation or the
+    /// host binding. Sealing those rows here painted a live async run as
+    /// interrupted with a reason the runtime never said.
+    ///
     /// `run` limits the sweep to one run (a turn that just ended); `None` sweeps
     /// every session (after a process died mid-run).
     pub fn seal_open_subagents(&mut self, run: Option<&str>, reason: &str) -> Result<usize> {
@@ -1274,6 +1280,13 @@ impl Store {
         // The last word per agent wins; earlier observations are its history.
         let mut last: std::collections::BTreeMap<(String, String, String), String> =
             std::collections::BTreeMap::new();
+        // Async runs and every identity linked to one by its tool call or native
+        // run ids. The launch event may predate the `async` receipt and omit
+        // `async`, so sharing those ids is what ties the two rows together.
+        let mut async_owned: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
+        let mut links: std::collections::BTreeMap<(String, String), Vec<(String, String)>> =
+            std::collections::BTreeMap::new();
         for (session, run_id, payload) in rows {
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload) else {
                 continue;
@@ -1290,12 +1303,54 @@ impl Store {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let identity = (session.clone(), agent.to_string());
+            let is_async = value
+                .get("mode")
+                .and_then(serde_json::Value::as_str)
+                == Some("async")
+                || value.get("asyncReceipt").and_then(serde_json::Value::as_bool) == Some(true)
+                || value.get("notification").and_then(serde_json::Value::as_bool) == Some(true);
+            if is_async {
+                async_owned.insert(identity.clone());
+            }
+            for field in ["toolCallId", "runId", "asyncId", "asyncDir"] {
+                if let Some(link) = value
+                    .get(field)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|link| !link.is_empty())
+                {
+                    links
+                        .entry((session.clone(), format!("{run_id}:{field}:{link}")))
+                        .or_default()
+                        .push(identity.clone());
+                }
+            }
             last.insert((session, run_id, agent.to_string()), status);
+        }
+        // One async observation makes every identity sharing its ids async too.
+        loop {
+            let mut changed = false;
+            for identities in links.values() {
+                if !identities.iter().any(|identity| async_owned.contains(identity)) {
+                    continue;
+                }
+                for identity in identities {
+                    if async_owned.insert(identity.clone()) {
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
         }
 
         let mut sealed = 0;
         for ((session, run_id, agent), status) in last {
             if matches!(status.as_str(), "completed" | "failed" | "interrupted") {
+                continue;
+            }
+            if async_owned.contains(&(session.clone(), agent.clone())) {
                 continue;
             }
             let payload = serde_json::json!({
@@ -2112,5 +2167,193 @@ mod event_cursor_tests {
             .collect();
         assert_eq!(run, vec![3, 4]);
         assert_eq!(store.events_after("s1", 4, None).expect("empty").len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod subagent_seal_tests {
+    use super::*;
+
+    const ASYNC_RUN: &str = "7552f957-0d68-4283-b77b-b4d6d1e395e2";
+
+    fn seed(store: &mut Store) {
+        store
+            .create_session(&NewSession {
+                id: "s1",
+                runtime_id: "pi",
+                title: "async seal",
+                model: "auto/fast",
+                project_path: "D:/work/api",
+                parent_id: "",
+                branch_at: 0,
+                allow_tools: true,
+                tools: &[],
+                agent_id: "",
+                thinking: "",
+                system_prompt: "",
+                append_prompt: "",
+                skills: &[],
+                at: "2026-12-26T00:00:00Z",
+            })
+            .expect("session");
+        for id in ["r1", "r2"] {
+            store
+                .start_run(&Run {
+                    id: id.into(),
+                    session_id: "s1".into(),
+                    status: RunStatus::Running,
+                    started_at: "2026-12-26T00:00:00Z".into(),
+                    ended_at: None,
+                    error: None,
+                    prompt: "go".into(),
+                })
+                .expect("run");
+        }
+    }
+
+    fn observe(
+        store: &mut Store,
+        run_id: &str,
+        payload: serde_json::Value,
+    ) {
+        store
+            .append_event("s1", run_id, EventKind::SubAgent, &payload)
+            .expect("observation");
+    }
+
+    fn interrupted_agents(store: &Store) -> Vec<String> {
+        store
+            .events("s1")
+            .expect("events")
+            .into_iter()
+            .filter(|event| {
+                event.kind == EventKind::SubAgent
+                    && event.payload.get("status").and_then(serde_json::Value::as_str)
+                        == Some("interrupted")
+            })
+            .filter_map(|event| {
+                event
+                    .payload
+                    .get("agentId")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect()
+    }
+
+    /// PI-SUBAGENT-06 desktop defect: an async native child outlives its
+    /// parent turn. Sealing the observations at turn end painted a live run as
+    /// interrupted with "the run ended before the agent reported back", even
+    /// though the host binding and the later notification own its state.
+    #[test]
+    fn async_children_are_not_sealed_at_turn_end_while_legacy_children_still_are() {
+        let mut store = Store::open_in_memory().expect("store");
+        seed(&mut store);
+        observe(
+            &mut store,
+            "r1",
+            serde_json::json!({
+                "agentId": "call_1#0", "name": "scout", "status": "running", "phase": "started",
+                "mode": "async", "operation": "single", "toolCallId": "call_1"
+            }),
+        );
+        observe(
+            &mut store,
+            "r1",
+            serde_json::json!({
+                "agentId": ASYNC_RUN, "status": "running", "phase": "status",
+                "mode": "async", "modeSource": "tool_receipt_async_dir", "operation": "single",
+                "runId": ASYNC_RUN, "toolCallId": "call_1", "asyncReceipt": true
+            }),
+        );
+        // A request that omitted `async` is still the same run through its
+        // tool call: the receipt arrived asynchronously.
+        observe(
+            &mut store,
+            "r1",
+            serde_json::json!({
+                "agentId": "call_2#0", "name": "implicit", "status": "running", "phase": "started",
+                "mode": "unspecified", "toolCallId": "call_2"
+            }),
+        );
+        observe(
+            &mut store,
+            "r1",
+            serde_json::json!({
+                "agentId": "66666666-6666-4666-8666-666666666666", "status": "running",
+                "phase": "status", "mode": "async", "runId": "66666666-6666-4666-8666-666666666666",
+                "toolCallId": "call_2", "asyncReceipt": true
+            }),
+        );
+        // A foreground child that never reported back is the honest case the
+        // seal exists for.
+        observe(
+            &mut store,
+            "r1",
+            serde_json::json!({
+                "agentId": "call_legacy#0", "name": "worker", "status": "running", "phase": "started"
+            }),
+        );
+
+        let sealed = store
+            .seal_open_subagents(Some("r1"), "the run ended before the agent reported back")
+            .expect("seal");
+        assert_eq!(sealed, 1, "only the legacy foreground child is sealed");
+        assert_eq!(interrupted_agents(&store), vec!["call_legacy#0"]);
+        let error = store
+            .events("s1")
+            .expect("events")
+            .into_iter()
+            .find(|event| {
+                event.payload.get("agentId").and_then(serde_json::Value::as_str)
+                    == Some("call_legacy#0")
+                    && event.payload.get("status").and_then(serde_json::Value::as_str)
+                        == Some("interrupted")
+            })
+            .and_then(|event| {
+                event
+                    .payload
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+            .expect("seal reason");
+        assert_eq!(error, "the run ended before the agent reported back");
+
+        // A restart sweep is the same mistake for an async child unless the
+        // notification or host binding reported a terminal state; neither is
+        // fabricated here.
+        let sweep = store
+            .seal_open_subagents(None, "process exited during the run")
+            .expect("sweep");
+        assert_eq!(sweep, 0, "no async row is invented as interrupted");
+        assert_eq!(interrupted_agents(&store), vec!["call_legacy#0"]);
+    }
+
+    #[test]
+    fn a_completed_or_failed_observation_is_left_alone() {
+        let mut store = Store::open_in_memory().expect("store");
+        seed(&mut store);
+        observe(
+            &mut store,
+            "r1",
+            serde_json::json!({
+                "agentId": "call_1#0", "status": "completed", "phase": "completed"
+            }),
+        );
+        observe(
+            &mut store,
+            "r1",
+            serde_json::json!({
+                "agentId": "call_1#1", "status": "failed", "phase": "failed"
+            }),
+        );
+        assert_eq!(
+            store
+                .seal_open_subagents(Some("r1"), "the run ended before the agent reported back")
+                .expect("seal"),
+            0
+        );
+        assert!(interrupted_agents(&store).is_empty());
     }
 }

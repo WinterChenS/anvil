@@ -13,6 +13,7 @@ import {
   AgentActivityButton,
   SubAgentDrawer,
   SubAgentList,
+  mergeSubAgents,
   subAgentFromLive,
 } from '../SubAgents'
 
@@ -229,6 +230,100 @@ describe('native sub-agent evidence display', () => {
     expect(within(drawer).getByTestId('chat-subagent-evidence')).toHaveAttribute('data-late', 'true')
     expect(within(drawer).getByTestId('chat-subagent-status-source')).toHaveTextContent('子代理通知')
     expect(within(drawer).getByTestId('chat-subagent-error-source')).toHaveTextContent('子代理通知')
+  })
+
+  it('labels the real foreground receipt mode source in both languages', () => {
+    const agent = subAgentFromLive(
+      live({
+        mode: 'sync',
+        modeSource: 'foreground_receipt',
+        nativeRunId: 'run-1',
+        status: 'completed',
+      }),
+    )
+    render(wrap(<SubAgentDrawer agent={agent} onClose={() => undefined} onArchive={() => undefined} />))
+    const zhEvidence = screen.getByTestId('chat-subagent-evidence')
+    expect(zhEvidence).toHaveTextContent('前景回执')
+    expect(zhEvidence).not.toHaveTextContent('未知来源 (foreground_receipt)')
+    expect(zhEvidence).not.toHaveTextContent('foreground_receipt')
+    cleanup()
+
+    render(
+      wrap(
+        <SubAgentDrawer agent={agent} onClose={() => undefined} onArchive={() => undefined} />,
+        'en-US',
+      ),
+    )
+    const enEvidence = screen.getByTestId('chat-subagent-evidence')
+    expect(enEvidence).toHaveTextContent('Foreground receipt')
+    expect(enEvidence).not.toHaveTextContent('Unknown source (foreground_receipt)')
+    expect(enEvidence).not.toHaveTextContent('foreground_receipt')
+  })
+
+  it('keeps the unknown source fallback honest for a source the UI does not know', () => {
+    const agent = subAgentFromLive(
+      live({
+        mode: 'sync',
+        modeSource: 'future_mode_source',
+        nativeRunId: 'run-1',
+        status: 'completed',
+      }),
+    )
+    render(wrap(<SubAgentDrawer agent={agent} onClose={() => undefined} onArchive={() => undefined} />))
+    expect(screen.getByTestId('chat-subagent-evidence')).toHaveTextContent(
+      '未知来源 (future_mode_source)',
+    )
+    cleanup()
+
+    render(
+      wrap(
+        <SubAgentDrawer agent={agent} onClose={() => undefined} onArchive={() => undefined} />,
+        'en-US',
+      ),
+    )
+    expect(screen.getByTestId('chat-subagent-evidence')).toHaveTextContent(
+      'Unknown source (future_mode_source)',
+    )
+  })
+
+  it('folds a late async notify into the launched row instead of adding an anonymous one', () => {
+    const stored: RailSubAgent = {
+      id: 'call_1#0',
+      name: 'scout',
+      task: 'fixture task',
+      model: '',
+      status: 'running',
+      turn: 1,
+      runId: 'r1',
+      steps: [],
+      result: '',
+      error: '',
+      mode: 'async',
+      modeSource: 'tool_receipt_async_dir',
+      operation: 'single',
+      nativeRunId: 'run-1',
+      toolCallId: 'call_1',
+      asyncReceipt: true,
+    }
+    const notify = live({
+      id: 'run-1',
+      name: 'scout',
+      task: '',
+      status: 'completed',
+      mode: 'async',
+      modeSource: 'subagent_notify',
+      source: 'subagent_notify',
+      nativeRunId: 'run-1',
+    })
+    const merged = mergeSubAgents([stored], [notify, notify])
+    expect(merged).toHaveLength(1)
+    expect(merged[0].id).toBe('call_1#0')
+    expect(merged[0].name).toBe('scout')
+    expect(merged[0].task).toBe('fixture task')
+    expect(merged[0].status).toBe('completed')
+    expect(merged[0].turn).toBe(1)
+    expect(merged[0].nativeRunId).toBe('run-1')
+    expect(merged[0].modeSource).toBe('subagent_notify')
   })
 
   it('keeps legacy records unmarked and renders native host runs in a separate section', () => {

@@ -2,7 +2,7 @@
 
 2026-12-26（UTC+8）· 分支 `feature/pi-subagents`（基线 `a7dfd3f`；代码修复提交 `5e2cbae`；此前 01–07：`b7e63d1`、`4f46156`、`647a7a4`、`d8c8439`、`8234db3`、`ba85592`、`a7dfd3f`）· **仅 macOS arm64 自动化验证；真实隔离桌面验收、真实模型/凭据、Windows 10 22H2/19045 与 Linux 真机均未通过（BLOCKED/NOT_RUN）；未合并/推送/tag；未改默认 legacy，未开启 native 执行门禁，未新增依赖/前端技术栈。**
 
-> **2026-12-26 更新（macOS GUI 解锁后）：** 真实隔离桌面验收的 macOS GUI 阻塞已解除；PI-SUBAGENT-06/07/09 的**macOS arm64 隔离桌面验收已完成**（提交构建门禁关闭 fail-closed 检查 + 临时 gate-open 构建的 sync/async UI、模型证据分层、默认/显式能力控制、中英文、草稿/缩放、旧面板隔离；fixture provider）。详见 `docs/evidence/pi-subagent-desktop/acceptance.md` 与 `docs/evidence/pi-subagent-09/desktop/`。发现并修复 `3431bf0`（过滤 pi-subagents async TUI snapshot widget JSON，真桌面复验）；发现**未修复** native async rail 重复行/`seal_open_subagents` 误封口缺陷（建议翻门前修复）。**仍未验证：**真实模型/凭据、Windows 10 22H2/19045、Linux/macOS x64、真实桌面旧功能全回归；PI-SUBAGENT-08 仍待用户决定；`native_execution_enabled()==false`、默认 `legacy`、未合并/推送/tag 均不变。
+> **2026-12-26 更新（macOS GUI 解锁后）：** 真实隔离桌面验收的 macOS GUI 阻塞已解除；PI-SUBAGENT-06/07/09 的**macOS arm64 隔离桌面验收已完成**（提交构建门禁关闭 fail-closed 检查 + 临时 gate-open 构建的 sync/async UI、模型证据分层、默认/显式能力控制、中英文、草稿/缩放、旧面板隔离；fixture provider）。详见 `docs/evidence/pi-subagent-desktop/acceptance.md` 与 `docs/evidence/pi-subagent-09/desktop/`。发现并修复 `3431bf0`（过滤 pi-subagents async TUI snapshot widget JSON，真桌面复验）；发现 native async rail 重复行/`seal_open_subagents` 误封口缺陷（随后在代码/测试修复：`docs/evidence/pi-subagent-desktop/async-rail-fix.md`；真实桌面复验 NOT_RUN）。**仍未验证：**真实模型/凭据、Windows 10 22H2/19045、Linux/macOS x64、真实桌面旧功能全回归；PI-SUBAGENT-08 仍待用户决定；`native_execution_enabled()==false`、默认 `legacy`、未合并/推送/tag 均不变。
 
 ## 0 · 结论摘要
 
@@ -137,7 +137,7 @@ Windows 10 22H2（build 19045）与 Linux 真机在本机无法执行；**native
 >
 > **当前仍 BLOCKED/NOT_RUN：** (1) 真实用户模型/凭据与真实服务商模型/thinking 证据；(2) 真实桌面旧功能全回归（旧聊天队列/流式/停止/通知、真实 `background_worker` 活动行、连接器/渠道/会议/定时/浏览器、迁移/回滚）；(3) Windows 10 22H2/19045、Linux、macOS x64 真机；(4) PI-SUBAGENT-08 待用户决定。
 >
-> **已知未修复产品缺陷（新）：** native async 运行在父 turn 结束时被 `seal_open_subagents` 封成 `interrupted`/`the run ended before the agent reported back`，面板出现重复 2 行（匿名 `子 Bot`）且与宿主绑定状态并存；涉及 store/rail/adapter/生命周期，非最小修复，建议在用户决定翻执行门禁之前修复并补测试。另有轻微 `modeSource=foreground_receipt` UI 未映射、explicit resume 新 binding 无独立 evidence 文件观察。
+> **产品缺陷（随后已在代码/测试修复）：** native async 运行在父 turn 结束时被 `seal_open_subagents` 封成 `interrupted`/`the run ended before the agent reported back`，面板出现重复 2 行（匿名 `子 Bot`）且与宿主绑定状态并存；已在独立提交 `[PI-SUBAGENT-06] Fix async native rail sealing/duplication` 修复（`docs/evidence/pi-subagent-desktop/async-rail-fix.md`；后端 `anvil-session --lib` 345 passed、前端 130 files/1197 passed、tsc/vite build 通过；真实桌面复验 NOT_RUN）。`modeSource=foreground_receipt` UI 映射同提交补齐；explicit resume 新 binding 无独立 evidence 文件观察仍为未修复残余项。
 >
 > **门禁/默认未改：** `native_execution_enabled()==false`、`policy.json executionEnabled:false`、默认运行时开关 `legacy`；本 Task 未合并/推送/tag/发布。
 

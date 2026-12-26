@@ -59,7 +59,7 @@
 - 绑定/证据：`runId=7552f957-0d68-4283-b77b-b4d6d1e395e2`, `mode=async`, `operation=single`, `state=completed`, `deliveryChannel=host_wake`, `deliveredAtMs=1798246046575`, `requiresUserAction=false`, `upstreamSessionId` 隔离会话文件；evidence `effectiveModel=upstream_status/upstream_result`（历史保留）、`effectiveThinking=low`、`launchModel=fixture/family/model-a:low`、`resolvedModel=fixture/family/model-a`（`upstream_resolved_model`）、`observedAssistant` 来自隔离会话/事件，`requested` 来源显式参数/模型后缀。
 - 一次性唤醒：`deliveries/7552f957-...json` 唯一一条 `{channel: host_wake, state: completed, claimedAtMs: 1798246046575}`；`sessions.sqlite` 仅 1 条 wake run（`r1798246046658-4`，prompt `后台 worker「scout」已完成任务... native subagent run 7552f957...`）并完成 `FIXTURE_WAKE_ACK`；无重复 claim/重放。`autoResume:false`，无自动续跑。
 - UI（`08-open-async-panel-zh.png/json`，修复前；`30-fixed-async-no-widget-json.png/json` 修复后）：面板显示 `异步`、`scout`、请求/实际模型、`已完成 · 宿主绑定`；异步行与旧 legacy 分区不混行。
-- **发现两个真实原生异步 UI 缺陷（见 §5）：** 修复前每次 async 都在 transcript 出现两条 `扩展面板: PI_SUBAGENT_ASYNC_JSON:{...}` 原始快照噪音（已在 `3431bf0` 修复并真桌面复验 0 次）；以及父 turn 结束时 `seal_open_subagents` 把同步/异步 rail 行封成 `the run ended before the agent reported back`/`interrupted`，导致异步出现 2 行（一行匿名 `子 Bot`/`Sub-bot`）且错误文本与宿主绑定状态同时显示（未修复，需后续设计）。
+- **发现两个真实原生异步 UI 缺陷（见 §5）：** 修复前每次 async 都在 transcript 出现两条 `扩展面板: PI_SUBAGENT_ASYNC_JSON:{...}` 原始快照噪音（已在 `3431bf0` 修复并真桌面复验 0 次）；以及父 turn 结束时 `seal_open_subagents` 把同步/异步 rail 行封成 `the run ended before the agent reported back`/`interrupted`，导致异步出现 2 行（一行匿名 `子 Bot`/`Sub-bot`）且错误文本与宿主绑定状态同时显示（**随后已在代码/测试中修复，见 §5.2 与 `async-rail-fix.md`；真实桌面复验 NOT_RUN**）。
 
 ### 4.3 默认 capabilities 全部关闭时的控制矩阵
 
@@ -85,12 +85,12 @@
 ## 5 · 发现、缺陷与修复
 
 1. **已修复（提交 `3431bf0`，`[PI-SUBAGENT-06] Filter pi-subagents async snapshot widget notices`）：异步运行把 pi-subagents 0.91 的 TUI 内部 `setWidget` 快照行（`PI_SUBAGENT_ASYNC_JSON:{...}`）以 `扩展面板:` 原始 JSON 形式显示在聊天 transcript（`08-open-async-panel-zh.png` 可见两条）。** 修复：`crates/anvil-session/src/adapters/pi.rs::ui_request` 过滤以 `PI_SUBAGENT_ASYNC_JSON:` 开头的 widget 行（全部过滤后与“清除面板”一致，前端不渲染 notice），保留人工 widget 行；新增单测 `adapters::pi::tests::pi_subagents_async_status_snapshot_widget_is_dropped_without_hiding_human_lines`；`cargo test ... adapters::pi` **48 passed**；真桌面复验 `30-fixed-async-no-widget-json` 通过。未改门禁/默认开关。
-2. **未修复（真实原生异步 UI 缺陷，需后续设计）：** 父 turn 结束时 `crates/anvil-session/src/service.rs` 的 `seal_open_subagents` 会把仍未终态的 `sub_agent` rail 行一律封为 `interrupted` + `the run ended before the agent reported back`；对 native async run（异步收据 agentId=`runId` 与 started agentId=`toolCallId#0` 两行）导致：
+2. **已修复（代码/测试，独立后续提交 `[PI-SUBAGENT-06] Fix async native rail sealing/duplication`；真实桌面复验 NOT_RUN，见 `async-rail-fix.md`）：** 父 turn 结束时 `crates/anvil-session/src/service.rs` 的 `seal_open_subagents` 会把仍未终态的 `sub_agent` rail 行一律封为 `interrupted` + `the run ended before the agent reported back`；对 native async run（异步收据 agentId=`runId` 与 started agentId=`toolCallId#0` 两行）导致：
    - 面板出现重复 2 行（其中一行匿名 `子 Bot`/`Sub-bot`），计数 `子 Bot 共 2`；
    - 即使宿主 binding 显示 `已完成/运行中 · 宿主绑定`，行内仍保留 `the run ended before the agent reported back` 错误文本（`08/09/24` 截图与 AX 可见）；
    - 旧 `background_worker` 面板无此问题；native async 的 rail 终态应由宿主绑定/通知事件驱动，不能按父 turn 结束封口。
-   影响：native async UI 显示错误/重复卡片；未修改（涉及 store/rail/adapter/生命周期语义，超出本次最小修复），**建议在用户决定翻执行门禁前修复并补测试**。
-3. **轻微映射缺口（未改）：** 同步运行 `modeSource=foreground_receipt` 在抽屉显示 `未知来源 (foreground_receipt)`（`07-open-sync-drawer-zh`）；属诚实回退，补映射即可。
+   修复：`Store::seal_open_subagents` 跳过异步拥有的行（`mode=async`/`asyncReceipt`/`notification` 及通过 `toolCallId`/原生 `runId`/`asyncId`/`asyncDir` 链接的同一次调用），legacy/sync 未报告 child 仍封 `interrupted` 并带原因；`rail::collect_subagents` 与前端 `buildTurnParts`/`mergeSubAgents` 将异步收据与迟到/重复 `subagent-notify` 归并到启动行 `call_id#0`（1 行、无匿名重复、无伪造错误），parallel/chain 多 child 不猜测归属；后端 `anvil-session --lib` **345 passed**（含 `store`/`rail`/`service` 新测试）、前端 vitest **130 files / 1197 passed**、tsc/vite build/`cargo check --workspace` 通过；未改门禁/默认开关。真实桌面复验因本次红线（不启动 `agent-desktop`）**NOT_RUN**，建议由后续验收补跑。
+3. **已修复（代码/测试，真实桌面复验 NOT_RUN）：** 同步运行 `modeSource=foreground_receipt` 在抽屉显示 `未知来源 (foreground_receipt)`（`07-open-sync-drawer-zh`）；已在 `SubAgents.tsx::KNOWN_SOURCES` 与 zh/en catalogue 增加 `前景回执`/`Foreground receipt`，未知来源仍诚实回退 `未知来源 (raw)`/`Unknown source (raw)`，新增双语测试（见 `async-rail-fix.md` §3/§4）。
 4. **观察（非阻塞）：** 显式续跑创建的新 binding 缺少 `evidence/<runId>.json`（13 bindings/12 evidence），模型证据层未自动生成；`1 subagent run was interrupted in another session...` 为 pi-subagents 扩展自身可读提示（`24-open-panel-en`），内含 native session id；未视为本 Task 缺陷。
 5. **工具/环境：** 直接运行 debug 二进制 `resource_dir()` 失败（§1）；临时 `.app` 包装解决，未修改系统安装。`agent-desktop select` 对已存在隐藏 `#tools-menu` 菜单仍报 `ACTION_FAILED`，本次语言切换用点击 combobox 弹出原生菜单（`list-surfaces` 两项）后点击 `English` 完成，不依赖物理坐标。
 
@@ -124,6 +124,6 @@
   - 真实桌面中的 gate 关闭提交构建的 native 执行路径仍按设计 fail-closed；未翻转 `native_execution_enabled()`、未改默认 `legacy`、未合并/推送/tag。
   - Windows 10 22H2/19045、Linux、macOS x64 真机（NOT_RUN；native 保持禁用）。
   - PI-SUBAGENT-08 超级 Bot/浏览器边界（待用户决定）。
-  - 已知未修复缺陷：native async rail 重复行/父 turn 封口 `the run ended before the agent reported back`（§5.2）；建议修复后再由用户审阅是否翻门。
-- **证据路径：** 截图/AX/JSON/日志 `docs/evidence/pi-subagent-09/desktop/`；临时构建 diff `docs/evidence/pi-subagent-desktop/temp-build.diff`；生命周期元数据 `docs/evidence/pi-subagent-09/desktop/lifecycle-summary.json`（13 bindings / 12 evidence / 7 deliveries）；建议与限制同时更新于 `docs/evidence/pi-subagent-06|07|09/decision.md`。
+  - 代码/单测/前端测试已修复的缺陷：native async rail 重复行/父 turn 误封 `the run ended before the agent reported back`（§5.2，见 `async-rail-fix.md`；真实桌面复验仍 NOT_RUN）；`modeSource=foreground_receipt` 标签（§5.3）。建议桌面复验后再由用户审阅是否翻门。
+- **证据路径：** 截图/AX/JSON/日志 `docs/evidence/pi-subagent-09/desktop/`；临时构建 diff `docs/evidence/pi-subagent-desktop/temp-build.diff`；生命周期元数据 `docs/evidence/pi-subagent-09/desktop/lifecycle-summary.json`（13 bindings / 12 evidence / 7 deliveries）；异步 rail 修复证据 `docs/evidence/pi-subagent-desktop/async-rail-fix.md`；建议与限制同时更新于 `docs/evidence/pi-subagent-06|07|09/decision.md`。
 - **清理确认：** 自启动 App PID 81301、87558、88197、8212 已 `kill -TERM` 并确认退出（`ps -p`/`list-windows` 无窗口）；临时 provider PID 88130/88858/等最终实例已终止；`ps` 过滤本 Task 临时路径/bundle 为 0（其他 worktree 既有用户进程未触碰）；临时 `.app`、`closed/open/legacy/provider` 数据、临时 worktree `/Volumes/work/anvil-wt/pi-desktop-acceptance`、专用 target `/Volumes/work/anvil-target-pi-desktop` 与 `.tmp/pi-subagent-desktop` 已移除；未触碰 `/Applications/Anvil.app`、真实 `~/.anvil`/`~/.pi`、真实凭据/服务；未合并/推送/tag。

@@ -339,6 +339,52 @@ pub fn build(
     }
 }
 
+/// The row an async receipt or notification continues, when it already has
+/// one. Only async observations use this: a launched child's own events keep
+/// their own identities (parallel/chain children share a tool call and must
+/// stay separate).
+fn async_alias_position(payload: &serde_json::Value, out: &[RailSubAgent]) -> Option<usize> {
+    let is_async_observation =
+        payload.get("asyncReceipt").and_then(serde_json::Value::as_bool) == Some(true)
+            || payload.get("notification").and_then(serde_json::Value::as_bool) == Some(true);
+    if !is_async_observation {
+        return None;
+    }
+    let native_run = payload
+        .get("runId")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty());
+    if let Some(native_run) = native_run {
+        let matches: Vec<usize> = out
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                row.native_run_id.as_deref() == Some(native_run) || row.id == native_run
+            })
+            .map(|(position, _)| position)
+            .collect();
+        if matches.len() == 1 {
+            return Some(matches[0]);
+        }
+    }
+    let tool_call = payload
+        .get("toolCallId")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty());
+    if let Some(tool_call) = tool_call {
+        let matches: Vec<usize> = out
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.tool_call_id.as_deref() == Some(tool_call))
+            .map(|(position, _)| position)
+            .collect();
+        if matches.len() == 1 {
+            return Some(matches[0]);
+        }
+    }
+    None
+}
+
 /// Fold every `sub_agent` row into one entry per agent.
 ///
 /// The rows arrive as observations, not as state: a status change, a text
@@ -346,6 +392,13 @@ pub fn build(
 /// `agentId`. The pane wants the agent, so this replays the same merge the live
 /// card does — text appends within a channel, a snapshot replaces, a tool result
 /// closes the most recent call that has none.
+///
+/// An async `pi-subagents` run also reports under its native `runId` (the tool
+/// receipt and the later `subagent-notify`) while its launched child lives
+/// under `call_id#0`. Those are one run: an async observation folds into the
+/// launched row by its native run id, or by its tool call when that call only
+/// announced one child. Parallel/chain children in a single call keep their
+/// own rows.
 fn collect_subagents(events: &[RunEvent], turn_for: &dyn Fn(&str) -> i64) -> Vec<RailSubAgent> {
     let mut out: Vec<RailSubAgent> = Vec::new();
     let mut index: BTreeMap<String, usize> = BTreeMap::new();
@@ -366,14 +419,23 @@ fn collect_subagents(events: &[RunEvent], turn_for: &dyn Fn(&str) -> i64) -> Vec
         let position = match index.get(&key) {
             Some(position) => *position,
             None => {
-                out.push(RailSubAgent {
-                    id: agent_id.to_string(),
-                    turn: turn_for(&event.run_id),
-                    run_id: event.run_id.clone(),
-                    ..RailSubAgent::default()
-                });
-                index.insert(key, out.len() - 1);
-                out.len() - 1
+                let aliased = async_alias_position(payload, &out);
+                match aliased {
+                    Some(position) => {
+                        index.insert(key, position);
+                        position
+                    }
+                    None => {
+                        out.push(RailSubAgent {
+                            id: agent_id.to_string(),
+                            turn: turn_for(&event.run_id),
+                            run_id: event.run_id.clone(),
+                            ..RailSubAgent::default()
+                        });
+                        index.insert(key, out.len() - 1);
+                        out.len() - 1
+                    }
+                }
             }
         };
         let agent = &mut out[position];
@@ -1590,6 +1652,156 @@ mod tests {
         let legacy = serde_json::to_value(&view.subagents[1]).expect("serialize legacy");
         assert!(legacy.get("mode").is_none(), "legacy row carries no inferred mode: {legacy}");
         assert!(legacy.get("modelEvidence").is_none(), "legacy row carries no fabricated evidence");
+    }
+
+    /// PI-SUBAGENT-06 desktop defect: one async native child is one row. The
+    /// launch event (`call_1#0`), its async receipt (`runId`) and the late
+    /// `subagent-notify` all describe the same run, so they fold into the
+    /// launched row instead of leaving an anonymous `runId` duplicate behind.
+    #[test]
+    fn async_receipt_and_late_notify_fold_into_the_launched_child_row() {
+        const RUN: &str = "7552f957-0d68-4283-b77b-b4d6d1e395e2";
+        let root = project("subagents-async-fold");
+        let runs = vec![
+            run("s:r1", RunStatus::Completed),
+            run("s:r2", RunStatus::Completed),
+            run("s:r3", RunStatus::Completed),
+        ];
+        let receipt = serde_json::json!({
+            "agentId": RUN, "status": "running", "phase": "status",
+            "mode": "async", "modeSource": "tool_receipt_async_dir", "operation": "single",
+            "runId": RUN, "toolCallId": "call_1", "asyncId": RUN, "asyncReceipt": true,
+            "asyncDir": "/tmp/isolated/async-subagent-runs/7552f957-0d68-4283-b77b-b4d6d1e395e2",
+            "deadlineAt": 1790000090000u64, "timeoutMs": 90000
+        });
+        let notify = serde_json::json!({
+            "agentId": RUN, "name": "scout", "status": "completed", "phase": "status",
+            "notification": true, "source": "subagent_notify", "runId": RUN,
+            "mode": "async", "modeSource": "subagent_notify",
+            "asyncDir": "/tmp/isolated/async-subagent-runs/7552f957-0d68-4283-b77b-b4d6d1e395e2",
+            "durationMs": 3106
+        });
+        let events = vec![
+            event(
+                "s:r1",
+                1,
+                EventKind::SubAgent,
+                serde_json::json!({
+                    "agentId": "call_1#0", "name": "scout", "task": "fixture task",
+                    "model": "fixture/family/model-a", "status": "running", "phase": "started",
+                    "mode": "async", "operation": "single", "toolCallId": "call_1"
+                }),
+            ),
+            event("s:r1", 2, EventKind::SubAgent, receipt.clone()),
+            event("s:r2", 3, EventKind::SubAgent, notify.clone()),
+            // Duplicate notification (a concurrent message_start/end or replay)
+            // must be idempotent, not a third row.
+            event("s:r3", 4, EventKind::SubAgent, notify),
+        ];
+        let view = build(&root.to_string_lossy(), &[], &runs, &events);
+        assert_eq!(view.subagents.len(), 1, "{:?}", view.subagents);
+        let child = &view.subagents[0];
+        assert_eq!(child.id, "call_1#0", "the launched identity stays canonical");
+        assert_eq!(child.name, "scout");
+        assert_eq!(child.task, "fixture task");
+        assert_eq!(child.status, "completed", "notify is the last observation");
+        assert!(child.error.is_empty(), "no seal reason is invented: {}", child.error);
+        assert_eq!(child.native_run_id.as_deref(), Some(RUN));
+        assert_eq!(child.tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(child.mode.as_deref(), Some("async"));
+        assert_eq!(child.mode_source.as_deref(), Some("subagent_notify"));
+        assert_eq!(child.async_receipt, Some(true));
+        assert_eq!(child.notification, Some(true));
+        assert_eq!(child.turn, 1, "the row goes back to the turn that launched it");
+        assert_eq!(child.run_id, "s:r1");
+    }
+
+    /// Parallel/chain children in one tool call stay separate rows even when
+    /// the call produced an async receipt; the receipt identity must not fold
+    /// two named children together.
+    #[test]
+    fn parallel_children_keep_their_own_rows_under_async_receipts() {
+        const RUN: &str = "dd545f17-7528-4e79-94e6-f398d9e434aa";
+        let root = project("subagents-async-parallel");
+        let runs = vec![run("s:r1", RunStatus::Completed)];
+        let events = vec![
+            event(
+                "s:r1",
+                1,
+                EventKind::SubAgent,
+                serde_json::json!({
+                    "agentId": "call_2#0", "name": "scout", "task": "count files",
+                    "status": "running", "phase": "started", "mode": "async",
+                    "operation": "parallel", "toolCallId": "call_2"
+                }),
+            ),
+            event(
+                "s:r1",
+                2,
+                EventKind::SubAgent,
+                serde_json::json!({
+                    "agentId": "call_2#1", "name": "reviewer", "task": "read the diff",
+                    "status": "running", "phase": "started", "mode": "async",
+                    "operation": "parallel", "toolCallId": "call_2"
+                }),
+            ),
+            event(
+                "s:r1",
+                3,
+                EventKind::SubAgent,
+                serde_json::json!({
+                    "agentId": RUN, "status": "running", "phase": "status",
+                    "mode": "async", "modeSource": "tool_receipt_async_dir", "operation": "parallel",
+                    "runId": RUN, "toolCallId": "call_2", "asyncReceipt": true
+                }),
+            ),
+        ];
+        let view = build(&root.to_string_lossy(), &[], &runs, &events);
+        let named: Vec<(&str, &str)> = view
+            .subagents
+            .iter()
+            .filter(|agent| agent.id.starts_with("call_2#"))
+            .map(|agent| (agent.id.as_str(), agent.name.as_str()))
+            .collect();
+        assert_eq!(named, vec![("call_2#0", "scout"), ("call_2#1", "reviewer")]);
+        assert!(
+            view.subagents.iter().all(|agent| agent.mode.as_deref() == Some("async")),
+            "{:?}",
+            view.subagents
+        );
+    }
+
+    /// A foreground child that an interrupted turn sealed keeps its honest
+    /// interrupted observation and reason.
+    #[test]
+    fn a_sealed_foreground_child_keeps_its_interrupted_reason() {
+        let root = project("subagents-sealed");
+        let runs = vec![run("s:r1", RunStatus::Aborted)];
+        let events = vec![
+            event(
+                "s:r1",
+                1,
+                EventKind::SubAgent,
+                serde_json::json!({
+                    "agentId": "call_legacy#0", "name": "worker", "status": "running",
+                    "phase": "started"
+                }),
+            ),
+            event(
+                "s:r1",
+                2,
+                EventKind::SubAgent,
+                serde_json::json!({
+                    "agentId": "call_legacy#0", "status": "interrupted",
+                    "phase": "interrupted", "error": "stopped before the agent reported back"
+                }),
+            ),
+        ];
+        let view = build(&root.to_string_lossy(), &[], &runs, &events);
+        assert_eq!(view.subagents.len(), 1);
+        assert_eq!(view.subagents[0].status, "interrupted");
+        assert_eq!(view.subagents[0].error, "stopped before the agent reported back");
+        assert!(view.subagents[0].mode.is_none(), "legacy rows carry no inferred mode");
     }
 
     #[test]

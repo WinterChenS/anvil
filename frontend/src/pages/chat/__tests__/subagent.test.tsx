@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LanguageProvider } from '../../../i18n/LanguageProvider'
 import type { LanguageEnvironment } from '../../../i18n/language'
 import type { RailSubAgent, SessionEvent } from '../../../chat/client'
-import { buildTurnParts, type LiveSubAgent } from '../../../chat/useChatSession'
+import { buildTurnParts, type LiveSubAgent, type TurnPart } from '../../../chat/useChatSession'
 import {
   AgentActivityButton,
   SubAgentButton,
@@ -74,6 +74,101 @@ describe('sub-agent parts', () => {
     expect(agent.steps).toHaveLength(1)
     expect(agent.steps[0]).toMatchObject({ kind: 'text', text: 'counting' })
     expect(agent.result).toBe('42 files')
+  })
+
+  /// PI-SUBAGENT-06 desktop defect: the async tool receipt and the launch
+  /// event are one child. Folding the receipt into the started card removes
+  /// the anonymous `runId` duplicate from the live panel.
+  it('folds an async receipt into the launched child card instead of an anonymous row', () => {
+    const receipt = (seqOffset = 0) =>
+      event('sub_agent', {
+        agentId: 'run-1',
+        status: 'running',
+        phase: 'status',
+        mode: 'async',
+        modeSource: 'tool_receipt_async_dir',
+        operation: 'single',
+        runId: 'run-1',
+        toolCallId: 'call_1',
+        asyncReceipt: true,
+        ...(seqOffset > 0 ? { durationMs: seqOffset } : {}),
+      })
+    const parts = buildTurnParts(
+      [
+        event('sub_agent', {
+          agentId: 'call_1#0',
+          name: 'scout',
+          task: 'fixture task',
+          status: 'running',
+          phase: 'started',
+          mode: 'async',
+          operation: 'single',
+          toolCallId: 'call_1',
+        }),
+        receipt(),
+        receipt(1),
+      ],
+      'run-a',
+    )
+    const agents = parts.filter((part) => part.kind === 'agent')
+    expect(agents).toHaveLength(1)
+    const agent = agents[0].kind === 'agent' ? agents[0].agent : null
+    expect(agent?.id).toBe('call_1#0')
+    expect(agent?.name).toBe('scout')
+    expect(agent?.task).toBe('fixture task')
+    expect(agent?.nativeRunId).toBe('run-1')
+    expect(agent?.toolCallId).toBe('call_1')
+    expect(agent?.asyncReceipt).toBe(true)
+    expect(agent?.modeSource).toBe('tool_receipt_async_dir')
+  })
+
+  /// Parallel children stay separate: an ambiguous receipt sharing their tool
+  /// call must not fold two named children together.
+  it('keeps parallel children apart when an async receipt shares their tool call', () => {
+    const parts = buildTurnParts(
+      [
+        event('sub_agent', {
+          agentId: 'call_2#0',
+          name: 'scout',
+          task: 'count files',
+          status: 'running',
+          phase: 'started',
+          mode: 'async',
+          operation: 'parallel',
+          toolCallId: 'call_2',
+        }),
+        event('sub_agent', {
+          agentId: 'call_2#1',
+          name: 'reviewer',
+          task: 'read the diff',
+          status: 'running',
+          phase: 'started',
+          mode: 'async',
+          operation: 'parallel',
+          toolCallId: 'call_2',
+        }),
+        event('sub_agent', {
+          agentId: 'run-2',
+          status: 'running',
+          phase: 'status',
+          mode: 'async',
+          modeSource: 'tool_receipt_async_dir',
+          operation: 'parallel',
+          runId: 'run-2',
+          toolCallId: 'call_2',
+          asyncReceipt: true,
+        }),
+      ],
+      'run-a',
+    )
+    const named = parts
+      .filter((part): part is Extract<TurnPart, { kind: 'agent' }> => part.kind === 'agent')
+      .filter((part) => part.agent.id.startsWith('call_2#'))
+      .map((part) => [part.agent.id, part.agent.name])
+    expect(named).toEqual([
+      ['call_2#0', 'scout'],
+      ['call_2#1', 'reviewer'],
+    ])
   })
 
   it('keeps two children apart and in the order they were announced', () => {
