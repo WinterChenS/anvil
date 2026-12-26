@@ -1,0 +1,425 @@
+{
+  "evidence": "Sanitized interactive-only AX snapshot after clicking the HTML card: the right browser pane carries the real local HTML file (webarea heading Anvil 项目材料预览) and the sidebar is hidden.",
+  "windowBounds": {
+    "width": 1180,
+    "height": 820
+  },
+  "source": ".tmp/superbot-rich-cards/ax/raw-04-html-open.json (ignored worktree log)",
+  "roleCounts": {
+    "window": 1,
+    "group": 37,
+    "scrollarea": 2,
+    "webarea": 2,
+    "complementary": 2,
+    "button": 23,
+    "statictext": 57,
+    "link": 4,
+    "combobox": 2,
+    "menu": 1,
+    "textfield": 3,
+    "switch": 3,
+    "main": 2,
+    "heading": 12,
+    "article": 8,
+    "tablist": 1,
+    "radiobutton": 1,
+    "banner": 1
+  },
+  "controls": [
+    {
+      "role": "window",
+      "name": "Anvil",
+      "states": [
+        "focused"
+      ]
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "scrollarea"
+    },
+    {
+      "role": "webarea",
+      "name": "超级 Bot · Anvil"
+    },
+    {
+      "role": "complementary",
+      "domId": "sidebar"
+    },
+    {
+      "role": "button",
+      "name": "搜索",
+      "domId": "sidebar-search"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "link",
+      "name": "工作台",
+      "domId": "nav-workbench"
+    },
+    {
+      "role": "link",
+      "name": "对话",
+      "domId": "nav-chat"
+    },
+    {
+      "role": "link",
+      "name": "会议",
+      "domId": "nav-meetings"
+    },
+    {
+      "role": "link",
+      "name": "超级 Bot",
+      "domId": "nav-superbot"
+    },
+    {
+      "role": "combobox",
+      "name": "工具与自动化",
+      "domId": "nav-tools-trigger"
+    },
+    {
+      "role": "menu",
+      "name": "工具与自动化",
+      "domId": "tools-menu"
+    },
+    {
+      "role": "group",
+      "name": "历史会话"
+    },
+    {
+      "role": "button",
+      "name": "新会话"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "textfield",
+      "name": "搜索会话或项目…",
+      "domId": "chat-history-search"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "switch",
+      "name": "显示已归档"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group",
+      "name": "本地运行时"
+    },
+    {
+      "role": "group",
+      "name": "本地工作区"
+    },
+    {
+      "role": "main",
+      "name": "主内容"
+    },
+    {
+      "role": "heading",
+      "name": "超级 Bot"
+    },
+    {
+      "role": "combobox",
+      "name": "设置"
+    },
+    {
+      "role": "button",
+      "name": "隐藏侧栏",
+      "states": [
+        "disabled"
+      ]
+    },
+    {
+      "role": "button",
+      "name": "停用超级 Bot"
+    },
+    {
+      "role": "group",
+      "name": "时间线"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "heading",
+      "name": "是否继续跟进发布检查"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group",
+      "name": "是否继续跟进发布检查"
+    },
+    {
+      "role": "switch",
+      "name": "继续跟进发布检查"
+    },
+    {
+      "role": "switch",
+      "name": "先停在当前结果"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group",
+      "name": "任务"
+    },
+    {
+      "role": "heading",
+      "name": "任务"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "heading",
+      "name": "动作 create_schedule"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "heading",
+      "name": "每日站会提醒"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "button",
+      "name": "查看预定任务"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "heading",
+      "name": "动作 read_session"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "button",
+      "name": "打开 HTML 页面"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "button",
+      "name": "查看图片"
+    },
+    {
+      "role": "button",
+      "name": "查看图片"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "heading",
+      "name": "bundle.zip"
+    },
+    {
+      "role": "button",
+      "name": "打开"
+    },
+    {
+      "role": "button",
+      "name": "在文件夹中显示"
+    },
+    {
+      "role": "article"
+    },
+    {
+      "role": "heading",
+      "name": "summary.pdf"
+    },
+    {
+      "role": "button",
+      "name": "打开"
+    },
+    {
+      "role": "button",
+      "name": "在文件夹中显示"
+    },
+    {
+      "role": "button",
+      "name": "回到最新"
+    },
+    {
+      "role": "textfield",
+      "name": "给超级 Bot 的消息",
+      "domId": "sb-composer"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "button",
+      "name": "发送",
+      "states": [
+        "disabled"
+      ]
+    },
+    {
+      "role": "complementary",
+      "name": "浏览器面板"
+    },
+    {
+      "role": "heading",
+      "name": "浏览器面板"
+    },
+    {
+      "role": "button",
+      "name": "收起面板"
+    },
+    {
+      "role": "tablist"
+    },
+    {
+      "role": "radiobutton",
+      "name": "Anvil 项目材料预览",
+      "states": [
+        "checked",
+        "selected"
+      ]
+    },
+    {
+      "role": "button",
+      "name": "关闭标签页 Anvil 项目材料预览"
+    },
+    {
+      "role": "button",
+      "name": "新建标签页"
+    },
+    {
+      "role": "button",
+      "name": "后退"
+    },
+    {
+      "role": "button",
+      "name": "前进"
+    },
+    {
+      "role": "button",
+      "name": "重新加载"
+    },
+    {
+      "role": "textfield",
+      "name": "输入网址，回车打开"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "scrollarea"
+    },
+    {
+      "role": "webarea",
+      "name": "Anvil 项目材料预览"
+    },
+    {
+      "role": "heading",
+      "name": "Anvil 项目材料预览"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "main"
+    },
+    {
+      "role": "heading",
+      "name": "本周进展"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "heading",
+      "name": "下一步"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "button",
+      "name": "Close"
+    },
+    {
+      "role": "button",
+      "name": "Full Screen"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "button",
+      "name": "Minimize"
+    }
+  ]
+}
