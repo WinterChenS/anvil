@@ -55,6 +55,7 @@ import {
   type SuperbotSnapshot,
   type SuperbotTask,
 } from './client'
+import SuperbotSidebar, { type SidebarTab } from './SuperbotSidebar'
 import './superbot.css'
 
 /** Minimum interval between `{type:'activity'}` timestamps while proactive is on. */
@@ -120,11 +121,10 @@ function formatRemaining(remainingMs: number): string {
 type RunCommand = (key: string | null, command: SuperbotCommand) => Promise<boolean>
 type ApprovalDecision = 'approve' | 'reject'
 
-// Optimistic, session-only state for a selected approval choice. The host
-// resolves approvals through `decide`; until a host-persisted resolved-choice
-// history exists, this keeps the original choice visible in its selected
-// state and echoes the selected label as a user bubble for this page session
-// only (never written to host state, cleared on unmount/reload).
+// Optimistic state for a selected approval choice. The host resolves
+// approvals through `decide` and persists the decision in `approvalHistory`;
+// this keeps the choice immediately visible while the command is in flight and
+// as a fallback for hosts whose snapshot has no history, cleared on unmount.
 interface LocalChoice {
   approval: SuperbotSnapshot['approvals'][number]
   decision: ApprovalDecision
@@ -136,6 +136,8 @@ interface BubbleChoiceEntry {
   approval: SuperbotSnapshot['approvals'][number]
   selected: ApprovalDecision | null
   resolved: boolean
+  expired?: boolean
+  source: 'local' | 'host'
 }
 
 const SYNTHETIC_APPROVAL_ATTACH = 'superbot:approval-synthetic'
@@ -295,6 +297,7 @@ function ApprovalDecisionCard({
   pending,
   selected,
   resolved,
+  expired: forcedExpired = false,
   onDecide,
   t,
   language,
@@ -304,11 +307,12 @@ function ApprovalDecisionCard({
   pending: Record<string, boolean>
   selected: ApprovalDecision | null
   resolved: boolean
+  expired?: boolean
   onDecide: (approval: SuperbotSnapshot['approvals'][number], decision: ApprovalDecision) => void
   t: Translate
   language: Language
 }) {
-  const expired = selected === null && now >= approval.expiresAt
+  const expired = selected === null && (forcedExpired || now >= approval.expiresAt)
   const decideKey = `decide:${approval.id}`
   const locked = selected !== null || Boolean(pending[decideKey])
   const approveSelected = selected === 'approve'
@@ -417,6 +421,7 @@ function BubbleAttachments({
           pending={pending}
           selected={entry.selected}
           resolved={entry.resolved}
+          expired={entry.expired}
           onDecide={onDecide}
           t={t}
           language={language}
@@ -442,6 +447,9 @@ export default function SuperbotPage() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [showJump, setShowJump] = useState(false)
   const [localChoices, setLocalChoices] = useState<Record<string, LocalChoice>>({})
+  const [sidebarTab, setSidebarTab] = useState<SidebarTab>('schedules')
+  const [sidebarOpen, setSidebarOpen] = useState(true)
+  const [sidebarRevision, setSidebarRevision] = useState(0)
   const [browserPaneOpen, setBrowserPaneOpen] = useState(false)
   const [browserTabs, setBrowserTabs] = useState<BrowserTabInfo[]>([])
   const [browserActiveId, setBrowserActiveId] = useState<string | null>(null)
@@ -458,6 +466,7 @@ export default function SuperbotPage() {
   const stickToBottomRef = useRef(true)
   const settingsAnchorRef = useRef<HTMLDivElement>(null)
   const settingsButtonRef = useRef<HTMLButtonElement>(null)
+  const sidebarToggleRef = useRef<HTMLButtonElement>(null)
 
   useAutoGrow(textareaRef, sizerRef, composer)
 
@@ -486,12 +495,14 @@ export default function SuperbotPage() {
       return
     }
     const token = ++seqRef.current
-    if (!hasSnapshotRef.current) setLoading(true)
+    const hadSnapshot = hasSnapshotRef.current
+    if (!hadSnapshot) setLoading(true)
     try {
       const next = await loadSuperbotSnapshot()
       if (!mountedRef.current) return
       commitSnapshot(token, next)
       setLoading(false)
+      if (hadSnapshot) setSidebarRevision((value) => value + 1)
     } catch (error) {
       if (!mountedRef.current || token < appliedSeqRef.current) return
       appliedSeqRef.current = token
@@ -1027,6 +1038,15 @@ export default function SuperbotPage() {
         task.kind === 'browser' && (task.status === 'queued' || task.status === 'running'),
     ) ?? false
   const showBrowserPane = enabled && (browserTaskRunning || browserPaneOpen)
+  // The utility sidebar shares the right column with the host-owned browser
+  // pane: a live/opened browser replaces it and closing the pane brings it back.
+  const showSidebar = !showBrowserPane && sidebarOpen
+  const layoutClass = `sb-layout${showBrowserPane ? ' has-browser' : showSidebar ? ' has-side' : ''}`
+
+  const collapseSidebar = () => {
+    setSidebarOpen(false)
+    sidebarToggleRef.current?.focus()
+  }
 
   const liveTasks = snapshot ? snapshot.tasks.filter(isLiveTask) : []
   const hasLiveTasks = liveTasks.length > 0
@@ -1077,6 +1097,7 @@ export default function SuperbotPage() {
   const entriesForTarget = (targetId: string): BubbleChoiceEntry[] => {
     if (!snapshot) return []
     const entries: BubbleChoiceEntry[] = []
+    const seen = new Set<string>()
     const currentTarget = lastAssistantId ?? SYNTHETIC_APPROVAL_ATTACH
     if (targetId === currentTarget) {
       for (const approval of snapshot.approvals) {
@@ -1085,13 +1106,43 @@ export default function SuperbotPage() {
           approval,
           selected: local?.phase === 'pending' ? local.decision : null,
           resolved: false,
+          source: 'local',
         })
+        seen.add(approval.id)
       }
     }
     for (const choice of Object.values(localChoices)) {
-      if (choice.attachTo !== targetId) continue
+      if (choice.attachTo !== targetId || seen.has(choice.approval.id)) continue
       if (snapshot.approvals.some((approval) => approval.id === choice.approval.id)) continue
-      entries.push({ approval: choice.approval, selected: choice.decision, resolved: true })
+      entries.push({
+        approval: choice.approval,
+        selected: choice.decision,
+        resolved: true,
+        source: 'local',
+      })
+      seen.add(choice.approval.id)
+    }
+    // Host-persisted history restores the resolved card (selected option with
+    // checkmark, other disabled) and its user echo after remount/refresh/restart.
+    for (const entry of snapshot.approvalHistory) {
+      if (entry.anchorMessageId !== targetId || seen.has(entry.id)) continue
+      if (snapshot.approvals.some((approval) => approval.id === entry.id)) continue
+      if (localChoices[entry.id]) continue
+      const selected: ApprovalDecision | null =
+        entry.decision === 'approved' ? 'approve' : entry.decision === 'rejected' ? 'reject' : null
+      entries.push({
+        approval: {
+          id: entry.id,
+          title: entry.title,
+          preview: entry.preview,
+          expiresAt: entry.decidedAt,
+        },
+        selected,
+        resolved: true,
+        expired: entry.decision === 'expired',
+        source: 'host',
+      })
+      seen.add(entry.id)
     }
     return entries
   }
@@ -1303,6 +1354,23 @@ export default function SuperbotPage() {
               ) : null}
             </div>
             <button
+              ref={sidebarToggleRef}
+              type="button"
+              className="sb-btn sb-btn-sm sb-btn-ghost"
+              data-testid="superbot-sidebar-toggle"
+              aria-controls="sb-sidebar"
+              aria-expanded={showSidebar}
+              aria-label={t(sidebarOpen ? 'superbot.side.collapse' : 'superbot.side.expand')}
+              title={t(sidebarOpen ? 'superbot.side.collapse' : 'superbot.side.expand')}
+              disabled={showBrowserPane}
+              onClick={() => setSidebarOpen((open) => !open)}
+            >
+              <Icon name="panel" size={13} />
+              <span className="sb-sidebar-toggle-label">
+                {t(sidebarOpen ? 'superbot.side.collapse' : 'superbot.side.expand')}
+              </span>
+            </button>
+            <button
               type="button"
               className={`sb-btn sb-btn-sm${snapshot.enabled ? '' : ' sb-btn-primary'}`}
               data-testid="superbot-enable-toggle"
@@ -1341,7 +1409,11 @@ export default function SuperbotPage() {
           ) : null}
         </div>
       ) : (
-        <div className={`sb-layout${showBrowserPane ? ' has-browser' : ''}`} data-testid="superbot-layout">
+        <div
+          className={layoutClass}
+          data-testid="superbot-layout"
+          data-sidebar={showSidebar ? 'open' : 'collapsed'}
+        >
           <div className="sb-chat-col">
             {staleAlert || actionAlert ? (
               <div className="sb-notices">
@@ -1471,7 +1543,8 @@ export default function SuperbotPage() {
                                 key={`choice-echo-${echo.approval.id}`}
                                 className="sb-message sb-message-user"
                                 data-role="user"
-                                data-local="true"
+                                data-source={echo.source}
+                                data-local={echo.source === 'local' ? 'true' : undefined}
                                 data-testid={`superbot-choice-echo-${echo.approval.id}`}
                               >
                                 <div className="sb-bubble-wrap">
@@ -1563,7 +1636,8 @@ export default function SuperbotPage() {
                           key={`choice-echo-${echo.approval.id}`}
                           className="sb-message sb-message-user"
                           data-role="user"
-                          data-local="true"
+                          data-source={echo.source}
+                          data-local={echo.source === 'local' ? 'true' : undefined}
                           data-testid={`superbot-choice-echo-${echo.approval.id}`}
                         >
                           <div className="sb-bubble-wrap">
@@ -1667,6 +1741,16 @@ export default function SuperbotPage() {
               </form>
             </div>
           </div>
+
+          {showBrowserPane ? null : showSidebar ? (
+            <SuperbotSidebar
+              snapshot={snapshot}
+              tab={sidebarTab}
+              revision={sidebarRevision}
+              onTabChange={setSidebarTab}
+              onCollapse={collapseSidebar}
+            />
+          ) : null}
 
           {showBrowserPane ? (
             <aside

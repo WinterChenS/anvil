@@ -1270,3 +1270,63 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.actionFailed` | 操作失败：{message} | Action failed: {message} |
 | `superbot.dismiss` | 关闭 | Dismiss |
 | `superbot.error.dismiss` | 关闭错误提示 | Dismiss error |
+| `superbot.side.panelLabel` | 快捷面板 | Quick panel |
+| `superbot.side.tabsLabel` | 快捷面板标签 | Quick panel tabs |
+| `superbot.side.tab.schedules` | 预定任务 | Schedules |
+| `superbot.side.tab.approvals` | 批准记录 | Approvals |
+| `superbot.side.tab.persona` | 人设 | Persona |
+| `superbot.side.tab.memory` | 记忆 | Memory |
+| `superbot.side.collapse` | 隐藏侧栏 | Hide sidebar |
+| `superbot.side.expand` | 显示侧栏 | Show sidebar |
+| `superbot.side.close` | 收起侧栏 | Collapse sidebar |
+| `superbot.side.schedules.loading` | 正在读取预定任务… | Reading scheduled tasks… |
+| `superbot.side.schedules.error` | 读取预定任务失败：{message} | Could not read scheduled tasks: {message} |
+| `superbot.side.schedules.count` | 已启用 {count} 项 | {count} enabled |
+| `superbot.side.schedules.empty` | 还没有启用的预定任务。 | No scheduled tasks are enabled yet. |
+| `superbot.side.schedules.next` | 下次 {time} | Next {time} |
+| `superbot.side.schedules.more` | 还有 {count} 项，前往定时任务查看全部。 | {count} more — open Schedules to see all. |
+| `superbot.side.schedules.viewAll` | 查看所有预定任务 | View all scheduled tasks |
+| `superbot.side.approvals.empty` | 还没有批准或拒绝记录。 | No approval decisions yet. |
+| `superbot.side.approvals.more` | 还有 {count} 条更早记录。 | {count} older entries. |
+| `superbot.side.approvals.decision.approved` | 已批准 | Approved |
+| `superbot.side.approvals.decision.rejected` | 已拒绝 | Rejected |
+| `superbot.side.approvals.decision.expired` | 已过期 | Expired |
+| `superbot.side.persona.identityNote` | 本机常驻协调者，拥有独立时间线；每次操作都由宿主校验，写入需经本机确认。 | Local persistent coordinator with its own timeline; every action is host-validated and writes need local confirmation. |
+| `superbot.side.persona.status` | 运行状态 | Status |
+| `superbot.side.persona.proactive` | 主动跟进 | Proactive follow-ups |
+| `superbot.side.persona.on` | 开 | On |
+| `superbot.side.persona.off` | 关 | Off |
+| `superbot.side.persona.idle` | 空闲阈值 | Idle threshold |
+| `superbot.side.persona.minutes` | {count} 分钟 | {count} min |
+| `superbot.side.persona.connection` | 宿主连接 | Host connection |
+| `superbot.side.persona.connected` | 桌面宿主已连接 | Desktop host connected |
+| `superbot.side.persona.runtimeMode` | 浏览器面板模式 | Browser pane mode |
+| `superbot.side.persona.mode.native` | 本机桌面（native） | Desktop native |
+| `superbot.side.persona.mode.iframe` | 内嵌框架（iframe） | Embedded frame (iframe) |
+| `superbot.side.persona.runtime` | Pi 运行时 | Pi runtime |
+| `superbot.side.persona.piLoading` | 正在读取 Pi 运行时… | Reading Pi runtime… |
+| `superbot.side.persona.piUnavailable` | 内置 Pi 不可用 | Bundled Pi unavailable |
+| `superbot.side.persona.piDamaged` | 内置 Pi 不可用：{error} | Bundled Pi unavailable: {error} |
+| `superbot.side.persona.piBundled` | 内置 Pi {version} | Bundled Pi {version} |
+| `superbot.side.persona.piVersion` | 内置 Pi（版本未知） | Bundled Pi (version unknown) |
+| `superbot.side.persona.defaultModel` | 默认模型 | Default model |
+| `superbot.side.persona.modelLoading` | 正在读取模型目录… | Reading model catalog… |
+| `superbot.side.persona.modelError` | 读取模型目录失败 | Could not read model catalog |
+| `superbot.side.persona.modelNone` | 未配置默认模型 | No default model configured |
+| `superbot.side.persona.capabilities` | 能力清单 | Capabilities |
+| `superbot.side.persona.capabilitiesValue` | {actions} 个动作 · {domains} 个能力域 | {actions} actions · {domains} capability areas |
+| `superbot.side.persona.settingsModels` | 模型设置 | Model settings |
+| `superbot.side.persona.settingsRuntime` | 运行时设置 | Runtime settings |
+| `superbot.side.persona.settingsNote` | 人设、模型与运行时来自真实宿主配置，这里只读展示；修改请前往设置。 | Persona, models and runtime come from real host configuration and are read-only here; change them in settings. |
+| `superbot.side.memory.loading` | 正在读取记忆… | Reading memory… |
+| `superbot.side.memory.error` | 读取记忆失败：{message} | Could not read memory: {message} |
+| `superbot.side.memory.inject` | 注入记忆 | Inject memory |
+| `superbot.side.memory.record` | 记录会话 | Record sessions |
+| `superbot.side.memory.on` | 开 | On |
+| `superbot.side.memory.off` | 关 | Off |
+| `superbot.side.memory.counts` | 长期 {user} · 会话 {session} · 启用 {enabled} | Long-term {user} · session {session} · enabled {enabled} |
+| `superbot.side.memory.empty` | 还没有记忆条目。 | No memory entries yet. |
+| `superbot.side.memory.more` | 还有 {count} 条，前往记忆管理查看全部。 | {count} more — open memory settings to see all. |
+| `superbot.side.memory.manage` | 管理记忆 | Manage memory |
+| `superbot.side.memory.scopeUser` | 长期 | Long-term |
+| `superbot.side.memory.scopeSession` | 会话 | Session |

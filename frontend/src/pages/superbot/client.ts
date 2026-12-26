@@ -39,6 +39,22 @@ export interface SuperbotApproval {
   expiresAt: number
 }
 
+export type SuperbotApprovalDecision = 'approved' | 'rejected' | 'expired'
+
+export interface SuperbotApprovalHistoryEntry {
+  /** Approval id; the host de-duplication key. */
+  id: string
+  taskId: string
+  /** Assistant reply the decision card was attached to, when known. */
+  anchorMessageId: string | null
+  title: string
+  /** Host-redacted preview; never contains prepared payloads or tokens. */
+  preview: string
+  decision: SuperbotApprovalDecision
+  /** Unix milliseconds. */
+  decidedAt: number
+}
+
 export interface SuperbotSnapshot {
   enabled: boolean
   proactive: boolean
@@ -47,6 +63,7 @@ export interface SuperbotSnapshot {
   messages: SuperbotMessage[]
   tasks: SuperbotTask[]
   approvals: SuperbotApproval[]
+  approvalHistory: SuperbotApprovalHistoryEntry[]
   capabilities: unknown
 }
 
@@ -148,6 +165,27 @@ function readApproval(value: unknown, index: number): SuperbotApproval {
   }
 }
 
+function readApprovalHistory(value: unknown, index: number): SuperbotApprovalHistoryEntry {
+  const raw = record(value, `approvalHistory[${index}]`)
+  const decision = stringField(raw, 'decision')
+  if (decision !== 'approved' && decision !== 'rejected' && decision !== 'expired') {
+    throw invalid(`approvalHistory[${index}].decision is not valid`)
+  }
+  const anchor = raw.anchorMessageId
+  if (anchor !== undefined && anchor !== null && typeof anchor !== 'string') {
+    throw invalid(`approvalHistory[${index}].anchorMessageId must be a string or null`)
+  }
+  return {
+    id: stringField(raw, 'id'),
+    taskId: stringField(raw, 'taskId'),
+    anchorMessageId: typeof anchor === 'string' ? anchor : null,
+    title: stringField(raw, 'title'),
+    preview: stringField(raw, 'preview'),
+    decision,
+    decidedAt: numberField(raw, 'decidedAt'),
+  }
+}
+
 /** Validate a host snapshot instead of trusting an unchecked object. */
 export function parseSuperbotSnapshot(value: unknown): SuperbotSnapshot {
   const raw = record(value, 'snapshot')
@@ -158,6 +196,12 @@ export function parseSuperbotSnapshot(value: unknown): SuperbotSnapshot {
   if (!Array.isArray(raw.messages)) throw invalid('messages must be an array')
   if (!Array.isArray(raw.tasks)) throw invalid('tasks must be an array')
   if (!Array.isArray(raw.approvals)) throw invalid('approvals must be an array')
+  // Snapshots from hosts before approval history are tolerated as an empty
+  // history; a present field must be a valid array.
+  const rawHistory = raw.approvalHistory
+  if (rawHistory !== undefined && !Array.isArray(rawHistory)) {
+    throw invalid('approvalHistory must be an array')
+  }
   if (raw.capabilities === undefined) throw invalid('capabilities is missing')
   return {
     enabled: booleanField(raw, 'enabled'),
@@ -167,6 +211,9 @@ export function parseSuperbotSnapshot(value: unknown): SuperbotSnapshot {
     messages: raw.messages.map(readMessage),
     tasks: raw.tasks.map(readTask),
     approvals: raw.approvals.map(readApproval),
+    approvalHistory: Array.isArray(rawHistory)
+      ? rawHistory.map(readApprovalHistory)
+      : [],
     capabilities: raw.capabilities,
   }
 }

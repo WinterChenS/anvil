@@ -22,6 +22,7 @@ function disabledSnapshot(overrides: Partial<SuperbotSnapshot> = {}): SuperbotSn
     messages: [],
     tasks: [],
     approvals: [],
+    approvalHistory: [],
     capabilities: { version: 1, actions: [], capabilities: [] },
     ...overrides,
   }
