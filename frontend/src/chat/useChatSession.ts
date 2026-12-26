@@ -1448,6 +1448,26 @@ export function useChatSession({
    */
   const openSessionId = current?.session.id ?? null
   const openSessionModel = current?.session.model ?? ''
+  // An existing conversation runs the model it is bound to, not whatever the
+  // picker happened to hold from the blank page or another conversation. The
+  // catalog can arrive after the conversation's detail, so follow both: the
+  // open session's binding wins as soon as its model choice exists.
+  const openRuntimeId = current?.session.runtimeId ?? ''
+  useEffect(() => {
+    if (!openSessionModel) return
+    const bound = models.find(
+      (choice) =>
+        choice.runtimeId === openRuntimeId && choice.modelId === openSessionModel,
+    )
+    if (!bound) return
+    setModel((existing) =>
+      existing &&
+      existing.runtimeId === bound.runtimeId &&
+      existing.modelId === bound.modelId
+        ? existing
+        : bound,
+    )
+  }, [openSessionId, openSessionModel, openRuntimeId, models])
   /** A turn is running *here*, not merely somewhere in this page. */
   const running = runningSession !== null && runningSession === openSessionId
   /**

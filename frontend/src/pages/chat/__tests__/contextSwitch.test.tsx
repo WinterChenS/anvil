@@ -431,6 +431,40 @@ describe('the context gauge follows a model switch', () => {
     expect(screen.getByTestId('chat-model-select')).toHaveAttribute('data-value', 'pi::auto/b')
   })
 
+  it('shows the conversation bound model when an existing conversation is opened', async () => {
+    const host = installHost({
+      models: [
+        { id: 'auto/a', window: 200_000, isDefault: true },
+        { id: 'auto/b', window: 1_000_000 },
+      ],
+      agents: defaultAgents(),
+      sessions: [
+        {
+          id: SESSION_A,
+          title: 'Bound chat',
+          model: 'auto/b',
+          question: 'bound question',
+          answer: 'bound answer',
+        },
+      ],
+      contextByModel: {
+        'auto/b': { tokens: 12_345, contextWindow: 1_000_000, percent: 1.23 },
+      },
+    })
+    renderChat(SESSION_A)
+    await waitFor(() => expect(screen.getByTestId('chat-thread')).toHaveTextContent('bound answer'))
+    // Opening the conversation adopts its stored binding instead of leaving the
+    // picker on the catalog default from the blank page.
+    await waitFor(() =>
+      expect(screen.getByTestId('chat-model-select')).toHaveAttribute('data-value', 'pi::auto/b'),
+    )
+    await waitFor(() => expect(ring().title).toContain('1M'))
+    await waitFor(() => expect(ring().title).toContain('12,345'))
+    expect(host.contextCalls).toEqual([{ sessionId: SESSION_A, modelId: 'auto/b' }])
+    expect(host.setModelCalls).toEqual([])
+    expect(host.openCalls).toBe(0)
+  })
+
   it('uses the catalog window on a blank conversation and for a named Bot', async () => {
     const host = installHost({
       models: [
