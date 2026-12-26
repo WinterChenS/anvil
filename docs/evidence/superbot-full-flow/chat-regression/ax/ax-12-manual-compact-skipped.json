@@ -1,0 +1,2388 @@
+{
+ "command": "snapshot",
+ "data": {
+  "app": "AnvilChatReg",
+  "complete": true,
+  "ref_count": 58,
+  "snapshot_id": "s39sbcriofrxd",
+  "tree": {
+   "children": [
+    {
+     "available_actions": [
+      "SetFocus"
+     ],
+     "children": [
+      {
+       "children": [
+        {
+         "available_actions": [
+          "RightClick",
+          "ScrollTo",
+          "SetFocus"
+         ],
+         "children": [
+          {
+           "available_actions": [
+            "RightClick",
+            "ScrollTo",
+            "SetFocus"
+           ],
+           "children": [
+            {
+             "available_actions": [
+              "RightClick",
+              "ScrollTo"
+             ],
+             "children": [
+              {
+               "available_actions": [
+                "Click",
+                "RightClick",
+                "ScrollTo",
+                "SetFocus"
+               ],
+               "description": "搜索",
+               "name": "搜索",
+               "native_id": {
+                "kind": "ax_dom_identifier",
+                "value": "sidebar-search"
+               },
+               "ref_id": "@s39sbcriofrxd:e1",
+               "role": "button"
+              },
+              {
+               "available_actions": [
+                "RightClick",
+                "ScrollTo"
+               ],
+               "children": [
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "name": "开始",
+                 "role": "statictext",
+                 "value": "开始"
+                }
+               ],
+               "role": "group"
+              },
+              {
+               "available_actions": [
+                "Click",
+                "RightClick",
+                "ScrollTo",
+                "SetFocus"
+               ],
+               "children": [
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "name": "工作台",
+                 "role": "statictext",
+                 "value": "工作台"
+                }
+               ],
+               "description": "工作台",
+               "name": "工作台",
+               "native_id": {
+                "kind": "ax_dom_identifier",
+                "value": "nav-workbench"
+               },
+               "ref_id": "@s39sbcriofrxd:e2",
+               "role": "link"
+              },
+              {
+               "available_actions": [
+                "Click",
+                "RightClick",
+                "ScrollTo",
+                "SetFocus"
+               ],
+               "children": [
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "name": "对话",
+                 "role": "statictext",
+                 "value": "对话"
+                }
+               ],
+               "description": "对话",
+               "name": "对话",
+               "native_id": {
+                "kind": "ax_dom_identifier",
+                "value": "nav-chat"
+               },
+               "ref_id": "@s39sbcriofrxd:e3",
+               "role": "link"
+              },
+              {
+               "available_actions": [
+                "Click",
+                "RightClick",
+                "ScrollTo",
+                "SetFocus"
+               ],
+               "children": [
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "name": "会议",
+                 "role": "statictext",
+                 "value": "会议"
+                }
+               ],
+               "description": "会议",
+               "name": "会议",
+               "native_id": {
+                "kind": "ax_dom_identifier",
+                "value": "nav-meetings"
+               },
+               "ref_id": "@s39sbcriofrxd:e4",
+               "role": "link"
+              },
+              {
+               "available_actions": [
+                "Click",
+                "RightClick",
+                "ScrollTo",
+                "SetFocus"
+               ],
+               "children": [
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "name": "超级 Bot",
+                 "role": "statictext",
+                 "value": "超级 Bot"
+                }
+               ],
+               "description": "超级 Bot",
+               "name": "超级 Bot",
+               "native_id": {
+                "kind": "ax_dom_identifier",
+                "value": "nav-superbot"
+               },
+               "ref_id": "@s39sbcriofrxd:e5",
+               "role": "link"
+              },
+              {
+               "available_actions": [
+                "Click",
+                "ScrollTo",
+                "SetFocus",
+                "Expand",
+                "Collapse"
+               ],
+               "description": "工具与自动化",
+               "name": "工具与自动化",
+               "native_id": {
+                "kind": "ax_dom_identifier",
+                "value": "nav-tools-trigger"
+               },
+               "ref_id": "@s39sbcriofrxd:e6",
+               "role": "combobox",
+               "states": [
+                "readonly"
+               ]
+              },
+              {
+               "available_actions": [
+                "Click",
+                "RightClick",
+                "ScrollTo"
+               ],
+               "description": "工具与自动化",
+               "name": "工具与自动化",
+               "native_id": {
+                "kind": "ax_dom_identifier",
+                "value": "tools-menu"
+               },
+               "ref_id": "@s39sbcriofrxd:e7",
+               "role": "menu"
+              },
+              {
+               "available_actions": [
+                "RightClick",
+                "ScrollTo"
+               ],
+               "children": [
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "name": "历史会话",
+                 "role": "statictext",
+                 "value": "历史会话"
+                },
+                {
+                 "available_actions": [
+                  "Click",
+                  "RightClick",
+                  "ScrollTo",
+                  "SetFocus"
+                 ],
+                 "description": "新会话",
+                 "name": "新会话",
+                 "ref_id": "@s39sbcriofrxd:e8",
+                 "role": "button"
+                },
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "children": [
+                  {
+                   "available_actions": [
+                    "Click",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetValue",
+                    "SetFocus",
+                    "TypeText"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "children": [
+                      {
+                       "available_actions": [
+                        "RightClick",
+                        "ScrollTo"
+                       ],
+                       "name": "搜索会话或项目…",
+                       "role": "statictext",
+                       "value": "搜索会话或项目…"
+                      }
+                     ],
+                     "role": "group"
+                    },
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "role": "group",
+                     "states": [
+                      "offscreen"
+                     ]
+                    }
+                   ],
+                   "description": "搜索会话或项目…",
+                   "name": "搜索会话或项目…",
+                   "native_id": {
+                    "kind": "ax_dom_identifier",
+                    "value": "chat-history-search"
+                   },
+                   "ref_id": "@s39sbcriofrxd:e9",
+                   "role": "textfield"
+                  }
+                 ],
+                 "role": "group"
+                },
+                {
+                 "available_actions": [
+                  "Click",
+                  "Toggle",
+                  "RightClick",
+                  "ScrollTo",
+                  "SetFocus"
+                 ],
+                 "name": "显示已归档",
+                 "ref_id": "@s39sbcriofrxd:e10",
+                 "role": "switch",
+                 "value": "0"
+                },
+                {
+                 "available_actions": [
+                  "Click",
+                  "RightClick",
+                  "ScrollTo",
+                  "SetFocus"
+                 ],
+                 "name": "默认工作区",
+                 "ref_id": "@s39sbcriofrxd:e11",
+                 "role": "button",
+                 "states": [
+                  "expanded"
+                 ]
+                },
+                {
+                 "available_actions": [
+                  "Click",
+                  "RightClick",
+                  "ScrollTo",
+                  "SetFocus"
+                 ],
+                 "description": "在 默认工作区 中新建会话",
+                 "name": "在 默认工作区 中新建会话",
+                 "ref_id": "@s39sbcriofrxd:e12",
+                 "role": "button"
+                },
+                {
+                 "available_actions": [
+                  "Click",
+                  "RightClick",
+                  "ScrollTo",
+                  "SetFocus"
+                 ],
+                 "name": "<redacted 10 chars> 15 条消息",
+                 "ref_id": "@s39sbcriofrxd:e13",
+                 "role": "button"
+                },
+                {
+                 "available_actions": [
+                  "Click",
+                  "RightClick",
+                  "ScrollTo",
+                  "SetFocus"
+                 ],
+                 "description": "会话操作",
+                 "name": "会话操作",
+                 "ref_id": "@s39sbcriofrxd:e14",
+                 "role": "button"
+                }
+               ],
+               "description": "历史会话",
+               "name": "历史会话",
+               "role": "group"
+              },
+              {
+               "available_actions": [
+                "RightClick",
+                "ScrollTo"
+               ],
+               "children": [
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "children": [
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "name": "本地运行时",
+                   "role": "statictext",
+                   "value": "本地运行时"
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "name": "未检测",
+                   "role": "statictext",
+                   "value": "未检测"
+                  }
+                 ],
+                 "description": "本地运行时",
+                 "name": "本地运行时",
+                 "role": "group"
+                },
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "children": [
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "name": "本地工作区",
+                   "role": "statictext",
+                   "value": "本地工作区"
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "name": "未连接账号",
+                   "role": "statictext",
+                   "value": "未连接账号"
+                  }
+                 ],
+                 "description": "本地工作区",
+                 "name": "本地工作区",
+                 "role": "group"
+                }
+               ],
+               "role": "group",
+               "states": [
+                "offscreen"
+               ]
+              }
+             ],
+             "native_id": {
+              "kind": "ax_dom_identifier",
+              "value": "sidebar"
+             },
+             "role": "complementary"
+            },
+            {
+             "available_actions": [
+              "RightClick",
+              "ScrollTo"
+             ],
+             "children": [
+              {
+               "available_actions": [
+                "RightClick",
+                "ScrollTo"
+               ],
+               "name": "R0-05 chat · /chat",
+               "role": "statictext",
+               "value": "R0-05 chat · /chat"
+              },
+              {
+               "available_actions": [
+                "Click",
+                "RightClick",
+                "ScrollTo",
+                "SetFocus"
+               ],
+               "description": "返回工作台",
+               "name": "返回工作台",
+               "ref_id": "@s39sbcriofrxd:e15",
+               "role": "link"
+              },
+              {
+               "available_actions": [
+                "RightClick",
+                "ScrollTo"
+               ],
+               "children": [
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "name": "<redacted 10 chars>",
+                 "role": "statictext",
+                 "value": "<redacted 10 chars>"
+                }
+               ],
+               "name": "<redacted 10 chars>",
+               "role": "heading",
+               "value": "1"
+              },
+              {
+               "available_actions": [
+                "Click",
+                "RightClick",
+                "ScrollTo",
+                "SetFocus"
+               ],
+               "description": "导出",
+               "name": "导出",
+               "ref_id": "@s39sbcriofrxd:e16",
+               "role": "button"
+              },
+              {
+               "available_actions": [
+                "Click",
+                "RightClick",
+                "ScrollTo",
+                "SetFocus"
+               ],
+               "description": "右侧面板",
+               "name": "右侧面板",
+               "ref_id": "@s39sbcriofrxd:e17",
+               "role": "button"
+              },
+              {
+               "available_actions": [
+                "Click",
+                "RightClick",
+                "ScrollTo"
+               ],
+               "description": "更多操作",
+               "name": "更多操作",
+               "ref_id": "@s39sbcriofrxd:e18",
+               "role": "button",
+               "states": [
+                "disabled"
+               ]
+              },
+              {
+               "available_actions": [
+                "RightClick",
+                "ScrollTo"
+               ],
+               "children": [
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "name": "无需压缩",
+                 "role": "statictext",
+                 "value": "无需压缩"
+                }
+               ],
+               "role": "status"
+              },
+              {
+               "available_actions": [
+                "RightClick",
+                "ScrollTo"
+               ],
+               "children": [
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "children": [
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "<redacted 10 chars>",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "<redacted 10 chars>"
+                    }
+                   ],
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "Click",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetFocus"
+                   ],
+                   "description": "复制",
+                   "name": "复制",
+                   "ref_id": "@s39sbcriofrxd:e19",
+                   "role": "button",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "23:51",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "23:51"
+                    }
+                   ],
+                   "name": "2026年12月26日 23:51",
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  }
+                 ],
+                 "role": "article",
+                 "states": [
+                  "offscreen"
+                 ]
+                },
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "children": [
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "name": "Anvil",
+                   "role": "statictext",
+                   "states": [
+                    "offscreen"
+                   ],
+                   "value": "Anvil"
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "23:51",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "23:51"
+                    }
+                   ],
+                   "name": "2026年12月26日 23:51",
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "<redacted 2 chars>",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "<redacted 2 chars>"
+                    }
+                   ],
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "Click",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetFocus"
+                   ],
+                   "description": "复制",
+                   "name": "复制",
+                   "ref_id": "@s39sbcriofrxd:e20",
+                   "role": "button",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "name": "用量：输入 7.1k · 输出 3 tokens",
+                   "role": "statictext",
+                   "states": [
+                    "offscreen"
+                   ],
+                   "value": "用量：输入 7.1k · 输出 3 tokens"
+                  }
+                 ],
+                 "role": "article",
+                 "states": [
+                  "offscreen"
+                 ]
+                },
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "children": [
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "<redacted 10 chars>",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "<redacted 10 chars>"
+                    }
+                   ],
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "Click",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetFocus"
+                   ],
+                   "description": "复制",
+                   "name": "复制",
+                   "ref_id": "@s39sbcriofrxd:e21",
+                   "role": "button",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "23:54",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "23:54"
+                    }
+                   ],
+                   "name": "2026年12月26日 23:54",
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  }
+                 ],
+                 "role": "article",
+                 "states": [
+                  "offscreen"
+                 ]
+                },
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "children": [
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "name": "Anvil",
+                   "role": "statictext",
+                   "states": [
+                    "offscreen"
+                   ],
+                   "value": "Anvil"
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "23:54",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "23:54"
+                    }
+                   ],
+                   "name": "2026年12月26日 23:54",
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "<redacted 11 chars>",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "<redacted 11 chars>"
+                    }
+                   ],
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "Click",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetFocus"
+                   ],
+                   "description": "复制",
+                   "name": "复制",
+                   "ref_id": "@s39sbcriofrxd:e22",
+                   "role": "button",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "name": "用量：输入 10.8k · 输出 13 tokens",
+                   "role": "statictext",
+                   "states": [
+                    "offscreen"
+                   ],
+                   "value": "用量：输入 10.8k · 输出 13 tokens"
+                  }
+                 ],
+                 "role": "article",
+                 "states": [
+                  "offscreen"
+                 ]
+                },
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "children": [
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "<redacted 25222 chars>",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "<redacted 25222 chars>"
+                    }
+                   ],
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "Click",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetFocus"
+                   ],
+                   "description": "复制",
+                   "name": "复制",
+                   "ref_id": "@s39sbcriofrxd:e23",
+                   "role": "button",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "23:55",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "23:55"
+                    }
+                   ],
+                   "name": "2026年12月26日 23:55",
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  }
+                 ],
+                 "role": "article",
+                 "states": [
+                  "offscreen"
+                 ]
+                },
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "children": [
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "name": "Anvil",
+                   "role": "statictext",
+                   "states": [
+                    "offscreen"
+                   ],
+                   "value": "Anvil"
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "23:55",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "23:55"
+                    }
+                   ],
+                   "name": "2026年12月26日 23:55",
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "<redacted 2 chars>",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "<redacted 2 chars>"
+                    }
+                   ],
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "Click",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetFocus"
+                   ],
+                   "description": "复制",
+                   "name": "复制",
+                   "ref_id": "@s39sbcriofrxd:e24",
+                   "role": "button",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "name": "用量：输入 11k（缓存 6.9k）· 输出 3 tokens",
+                   "role": "statictext",
+                   "states": [
+                    "offscreen"
+                   ],
+                   "value": "用量：输入 11k（缓存 6.9k）· 输出 3 tokens"
+                  }
+                 ],
+                 "role": "article",
+                 "states": [
+                  "offscreen"
+                 ]
+                },
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "children": [
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "<redacted 25222 chars>",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "<redacted 25222 chars>"
+                    }
+                   ],
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "Click",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetFocus"
+                   ],
+                   "description": "复制",
+                   "name": "复制",
+                   "ref_id": "@s39sbcriofrxd:e25",
+                   "role": "button",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "23:56",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "23:56"
+                    }
+                   ],
+                   "name": "2026年12月26日 23:56",
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  }
+                 ],
+                 "role": "article",
+                 "states": [
+                  "offscreen"
+                 ]
+                },
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "children": [
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "name": "Anvil",
+                   "role": "statictext",
+                   "states": [
+                    "offscreen"
+                   ],
+                   "value": "Anvil"
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "23:56",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "23:56"
+                    }
+                   ],
+                   "name": "2026年12月26日 23:56",
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "<redacted 2 chars>",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "<redacted 2 chars>"
+                    }
+                   ],
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "Click",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetFocus"
+                   ],
+                   "description": "复制",
+                   "name": "复制",
+                   "ref_id": "@s39sbcriofrxd:e26",
+                   "role": "button",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "name": "用量：输入 14.9k（缓存 10.8k）· 输出 3 tokens",
+                   "role": "statictext",
+                   "states": [
+                    "offscreen"
+                   ],
+                   "value": "用量：输入 14.9k（缓存 10.8k）· 输出 3 tokens"
+                  }
+                 ],
+                 "role": "article",
+                 "states": [
+                  "offscreen"
+                 ]
+                },
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "children": [
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "<redacted 25222 chars>",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "<redacted 25222 chars>"
+                    }
+                   ],
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "Click",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetFocus"
+                   ],
+                   "description": "复制",
+                   "name": "复制",
+                   "ref_id": "@s39sbcriofrxd:e27",
+                   "role": "button",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "23:56",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "23:56"
+                    }
+                   ],
+                   "name": "2026年12月26日 23:56",
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  }
+                 ],
+                 "role": "article",
+                 "states": [
+                  "offscreen"
+                 ]
+                },
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "children": [
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "name": "Anvil",
+                   "role": "statictext",
+                   "states": [
+                    "offscreen"
+                   ],
+                   "value": "Anvil"
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "23:56",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "23:56"
+                    }
+                   ],
+                   "name": "2026年12月26日 23:56",
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "<redacted 2 chars>",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "<redacted 2 chars>"
+                    }
+                   ],
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "Click",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetFocus"
+                   ],
+                   "description": "复制",
+                   "name": "复制",
+                   "ref_id": "@s39sbcriofrxd:e28",
+                   "role": "button",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "name": "用量：输入 18.8k（缓存 14.8k）· 输出 3 tokens",
+                   "role": "statictext",
+                   "states": [
+                    "offscreen"
+                   ],
+                   "value": "用量：输入 18.8k（缓存 14.8k）· 输出 3 tokens"
+                  }
+                 ],
+                 "role": "article",
+                 "states": [
+                  "offscreen"
+                 ]
+                },
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "children": [
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "<redacted 25222 chars>",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "<redacted 25222 chars>"
+                    }
+                   ],
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "Click",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetFocus"
+                   ],
+                   "description": "复制",
+                   "name": "复制",
+                   "ref_id": "@s39sbcriofrxd:e29",
+                   "role": "button",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "23:56",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "23:56"
+                    }
+                   ],
+                   "name": "2026年12月26日 23:56",
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  }
+                 ],
+                 "role": "article",
+                 "states": [
+                  "offscreen"
+                 ]
+                },
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "children": [
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "name": "Anvil",
+                   "role": "statictext",
+                   "states": [
+                    "offscreen"
+                   ],
+                   "value": "Anvil"
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "23:57",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "23:57"
+                    }
+                   ],
+                   "name": "2026年12月26日 23:57",
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "<redacted 2 chars>",
+                     "role": "statictext",
+                     "value": "<redacted 2 chars>"
+                    }
+                   ],
+                   "role": "group"
+                  },
+                  {
+                   "available_actions": [
+                    "Click",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetFocus"
+                   ],
+                   "description": "复制",
+                   "name": "复制",
+                   "ref_id": "@s39sbcriofrxd:e30",
+                   "role": "button"
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "name": "用量：输入 22.7k（缓存 18.7k）· 输出 3 tokens",
+                   "role": "statictext",
+                   "value": "用量：输入 22.7k（缓存 18.7k）· 输出 3 tokens"
+                  }
+                 ],
+                 "role": "article"
+                },
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "children": [
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "<redacted 10 chars>",
+                     "role": "statictext",
+                     "value": "<redacted 10 chars>"
+                    }
+                   ],
+                   "role": "group"
+                  },
+                  {
+                   "available_actions": [
+                    "Click",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetFocus"
+                   ],
+                   "description": "复制",
+                   "name": "复制",
+                   "ref_id": "@s39sbcriofrxd:e31",
+                   "role": "button"
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "23:58",
+                     "role": "statictext",
+                     "value": "23:58"
+                    }
+                   ],
+                   "name": "2026年12月26日 23:58",
+                   "role": "group"
+                  }
+                 ],
+                 "role": "article"
+                },
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "children": [
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "name": "Anvil",
+                   "role": "statictext",
+                   "value": "Anvil"
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "23:59",
+                     "role": "statictext",
+                     "value": "23:59"
+                    }
+                   ],
+                   "name": "2026年12月26日 23:59",
+                   "role": "group"
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "上下文已自动压缩",
+                     "role": "statictext",
+                     "value": "上下文已自动压缩"
+                    },
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "约 22.7k → 11.2k tokens，这一轮接着继续",
+                     "role": "statictext",
+                     "value": "约 22.7k → 11.2k tokens，这一轮接着继续"
+                    }
+                   ],
+                   "description": "上下文已自动压缩",
+                   "name": "上下文已自动压缩",
+                   "role": "status"
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "<redacted 2 chars>",
+                     "role": "statictext",
+                     "value": "<redacted 2 chars>"
+                    }
+                   ],
+                   "role": "group"
+                  },
+                  {
+                   "available_actions": [
+                    "Click",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetFocus"
+                   ],
+                   "description": "复制",
+                   "name": "复制",
+                   "ref_id": "@s39sbcriofrxd:e32",
+                   "role": "button"
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "name": "用量：输入 14.9k · 输出 5 tokens",
+                   "role": "statictext",
+                   "value": "用量：输入 14.9k · 输出 5 tokens"
+                  }
+                 ],
+                 "role": "article"
+                },
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "children": [
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "name": "无需压缩",
+                   "role": "statictext",
+                   "value": "无需压缩"
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "name": "当前上下文还不到需要压缩的体量，pi 没有改动任何内容。",
+                   "role": "statictext",
+                   "value": "当前上下文还不到需要压缩的体量，pi 没有改动任何内容。"
+                  }
+                 ],
+                 "description": "无需压缩",
+                 "name": "无需压缩",
+                 "role": "status"
+                }
+               ],
+               "description": "<redacted 10 chars>",
+               "name": "<redacted 10 chars>",
+               "role": "group"
+              },
+              {
+               "available_actions": [
+                "RightClick",
+                "ScrollTo"
+               ],
+               "children": [
+                {
+                 "available_actions": [
+                  "Click",
+                  "RightClick",
+                  "ScrollTo",
+                  "SetFocus"
+                 ],
+                 "description": "跳到第 1 轮：<redacted 10 chars>",
+                 "name": "跳到第 1 轮：<redacted 10 chars>",
+                 "ref_id": "@s39sbcriofrxd:e33",
+                 "role": "button"
+                },
+                {
+                 "available_actions": [
+                  "Click",
+                  "RightClick",
+                  "ScrollTo",
+                  "SetFocus"
+                 ],
+                 "description": "跳到第 2 轮：<redacted 10 chars>",
+                 "name": "跳到第 2 轮：<redacted 10 chars>",
+                 "ref_id": "@s39sbcriofrxd:e34",
+                 "role": "button"
+                },
+                {
+                 "available_actions": [
+                  "Click",
+                  "RightClick",
+                  "ScrollTo",
+                  "SetFocus"
+                 ],
+                 "description": "<redacted 89 chars>",
+                 "name": "<redacted 89 chars>",
+                 "ref_id": "@s39sbcriofrxd:e35",
+                 "role": "button"
+                },
+                {
+                 "available_actions": [
+                  "Click",
+                  "RightClick",
+                  "ScrollTo",
+                  "SetFocus"
+                 ],
+                 "description": "<redacted 89 chars>",
+                 "name": "<redacted 89 chars>",
+                 "ref_id": "@s39sbcriofrxd:e36",
+                 "role": "button"
+                },
+                {
+                 "available_actions": [
+                  "Click",
+                  "RightClick",
+                  "ScrollTo",
+                  "SetFocus"
+                 ],
+                 "description": "<redacted 89 chars>",
+                 "name": "<redacted 89 chars>",
+                 "ref_id": "@s39sbcriofrxd:e37",
+                 "role": "button"
+                },
+                {
+                 "available_actions": [
+                  "Click",
+                  "RightClick",
+                  "ScrollTo",
+                  "SetFocus"
+                 ],
+                 "description": "<redacted 89 chars>",
+                 "name": "<redacted 89 chars>",
+                 "ref_id": "@s39sbcriofrxd:e38",
+                 "role": "button"
+                },
+                {
+                 "available_actions": [
+                  "Click",
+                  "RightClick",
+                  "ScrollTo",
+                  "SetFocus"
+                 ],
+                 "description": "跳到第 7 轮：<redacted 10 chars>",
+                 "name": "跳到第 7 轮：<redacted 10 chars>",
+                 "ref_id": "@s39sbcriofrxd:e39",
+                 "role": "button"
+                }
+               ],
+               "description": "对话导航",
+               "name": "对话导航",
+               "role": "navigation"
+              },
+              {
+               "available_actions": [
+                "RightClick",
+                "ScrollTo"
+               ],
+               "children": [
+                {
+                 "available_actions": [
+                  "Click",
+                  "RightClick",
+                  "ScrollTo",
+                  "SetValue",
+                  "SetFocus",
+                  "TypeText"
+                 ],
+                 "children": [
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "继续追问，或 @ 引用文件、/ 选择 Skill…",
+                     "role": "statictext",
+                     "value": "继续追问，或 @ 引用文件、/ 选择 Skill…"
+                    }
+                   ],
+                   "role": "group"
+                  }
+                 ],
+                 "description": "继续追问，或 @ 引用文件、/ 选择 Skill…",
+                 "name": "继续追问，或 @ 引用文件、/ 选择 Skill…",
+                 "ref_id": "@s39sbcriofrxd:e40",
+                 "role": "textfield",
+                 "states": [
+                  "focused"
+                 ]
+                },
+                {
+                 "available_actions": [
+                  "Click",
+                  "RightClick",
+                  "ScrollTo",
+                  "SetFocus"
+                 ],
+                 "description": "添加文件、目录或 Skill",
+                 "name": "添加文件、目录或 Skill",
+                 "ref_id": "@s39sbcriofrxd:e41",
+                 "role": "button"
+                },
+                {
+                 "available_actions": [
+                  "Click",
+                  "ScrollTo",
+                  "SetFocus",
+                  "Expand",
+                  "Collapse"
+                 ],
+                 "description": "模型",
+                 "name": "模型",
+                 "ref_id": "@s39sbcriofrxd:e42",
+                 "role": "combobox",
+                 "states": [
+                  "readonly"
+                 ]
+                },
+                {
+                 "available_actions": [
+                  "Click",
+                  "ScrollTo",
+                  "SetFocus",
+                  "Expand",
+                  "Collapse"
+                 ],
+                 "description": "Thinking effort",
+                 "name": "Thinking effort",
+                 "ref_id": "@s39sbcriofrxd:e43",
+                 "role": "combobox",
+                 "states": [
+                  "readonly"
+                 ]
+                },
+                {
+                 "available_actions": [
+                  "Click",
+                  "ScrollTo",
+                  "SetFocus",
+                  "Expand",
+                  "Collapse"
+                 ],
+                 "description": "权限模式",
+                 "name": "权限模式",
+                 "ref_id": "@s39sbcriofrxd:e44",
+                 "role": "combobox",
+                 "states": [
+                  "readonly"
+                 ]
+                },
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "description": "上下文 5K · 100% · 已用 14,899 / 5K tokens",
+                 "name": "上下文 5K · 100% · 已用 14,899 / 5K tokens",
+                 "role": "image"
+                },
+                {
+                 "available_actions": [
+                  "Click",
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "description": "发送",
+                 "name": "发送",
+                 "ref_id": "@s39sbcriofrxd:e45",
+                 "role": "button",
+                 "states": [
+                  "disabled"
+                 ]
+                }
+               ],
+               "description": "继续追问，或 @ 引用文件、/ 选择 Skill…",
+               "name": "继续追问，或 @ 引用文件、/ 选择 Skill…",
+               "role": "group"
+              },
+              {
+               "available_actions": [
+                "RightClick",
+                "ScrollTo"
+               ],
+               "name": "zh-CN",
+               "role": "statictext",
+               "value": "zh-CN"
+              },
+              {
+               "available_actions": [
+                "RightClick",
+                "ScrollTo"
+               ],
+               "children": [
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "description": "拖动调整右侧栏宽度",
+                 "name": "拖动调整右侧栏宽度",
+                 "role": "splitter",
+                 "states": [
+                  "offscreen"
+                 ],
+                 "value": "400"
+                },
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "children": [
+                  {
+                   "available_actions": [
+                    "Click",
+                    "Toggle",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetFocus"
+                   ],
+                   "name": "浏览器",
+                   "native_id": {
+                    "kind": "ax_dom_identifier",
+                    "value": "chat-rail-tab-browser"
+                   },
+                   "ref_id": "@s39sbcriofrxd:e46",
+                   "role": "radiobutton",
+                   "states": [
+                    "checked",
+                    "selected",
+                    "offscreen"
+                   ],
+                   "value": "true"
+                  },
+                  {
+                   "available_actions": [
+                    "Click",
+                    "Toggle",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetFocus"
+                   ],
+                   "name": "输出物 0",
+                   "native_id": {
+                    "kind": "ax_dom_identifier",
+                    "value": "chat-rail-tab-artifacts"
+                   },
+                   "ref_id": "@s39sbcriofrxd:e47",
+                   "role": "radiobutton",
+                   "states": [
+                    "offscreen"
+                   ],
+                   "value": "false"
+                  },
+                  {
+                   "available_actions": [
+                    "Click",
+                    "Toggle",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetFocus"
+                   ],
+                   "name": "引用 0",
+                   "native_id": {
+                    "kind": "ax_dom_identifier",
+                    "value": "chat-rail-tab-sources"
+                   },
+                   "ref_id": "@s39sbcriofrxd:e48",
+                   "role": "radiobutton",
+                   "states": [
+                    "offscreen"
+                   ],
+                   "value": "false"
+                  },
+                  {
+                   "available_actions": [
+                    "Click",
+                    "Toggle",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetFocus"
+                   ],
+                   "name": "执行",
+                   "native_id": {
+                    "kind": "ax_dom_identifier",
+                    "value": "chat-rail-tab-exec"
+                   },
+                   "ref_id": "@s39sbcriofrxd:e49",
+                   "role": "radiobutton",
+                   "states": [
+                    "offscreen"
+                   ],
+                   "value": "false"
+                  }
+                 ],
+                 "description": "会话详情面板",
+                 "name": "会话详情面板",
+                 "role": "tablist"
+                },
+                {
+                 "available_actions": [
+                  "Click",
+                  "RightClick",
+                  "ScrollTo",
+                  "SetFocus"
+                 ],
+                 "description": "关闭面板",
+                 "name": "关闭面板",
+                 "ref_id": "@s39sbcriofrxd:e50",
+                 "role": "button",
+                 "states": [
+                  "offscreen"
+                 ]
+                },
+                {
+                 "available_actions": [
+                  "RightClick",
+                  "ScrollTo"
+                 ],
+                 "children": [
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "Click",
+                      "RightClick",
+                      "ScrollTo",
+                      "SetFocus"
+                     ],
+                     "description": "新建标签页",
+                     "name": "新建标签页",
+                     "ref_id": "@s39sbcriofrxd:e51",
+                     "role": "button",
+                     "states": [
+                      "offscreen"
+                     ]
+                    }
+                   ],
+                   "role": "tablist",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "Click",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetFocus"
+                   ],
+                   "description": "后退",
+                   "name": "后退",
+                   "ref_id": "@s39sbcriofrxd:e52",
+                   "role": "button",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "Click",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetFocus"
+                   ],
+                   "description": "前进",
+                   "name": "前进",
+                   "ref_id": "@s39sbcriofrxd:e53",
+                   "role": "button",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "Click",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetFocus"
+                   ],
+                   "description": "重新加载",
+                   "name": "重新加载",
+                   "ref_id": "@s39sbcriofrxd:e54",
+                   "role": "button",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "Click",
+                    "RightClick",
+                    "ScrollTo",
+                    "SetValue",
+                    "SetFocus",
+                    "TypeText"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "role": "group",
+                     "states": [
+                      "offscreen"
+                     ]
+                    }
+                   ],
+                   "description": "输入网址，回车打开",
+                   "name": "输入网址，回车打开",
+                   "ref_id": "@s39sbcriofrxd:e55",
+                   "role": "textfield",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "children": [
+                    {
+                     "available_actions": [
+                      "RightClick",
+                      "ScrollTo"
+                     ],
+                     "name": "没有可在本机预览的页面",
+                     "role": "statictext",
+                     "states": [
+                      "offscreen"
+                     ],
+                     "value": "没有可在本机预览的页面"
+                    }
+                   ],
+                   "role": "group",
+                   "states": [
+                    "offscreen"
+                   ]
+                  },
+                  {
+                   "available_actions": [
+                    "RightClick",
+                    "ScrollTo"
+                   ],
+                   "name": "no local page in this session",
+                   "role": "statictext",
+                   "states": [
+                    "offscreen"
+                   ],
+                   "value": "no local page in this session"
+                  }
+                 ],
+                 "description": "浏览器",
+                 "name": "浏览器",
+                 "native_id": {
+                  "kind": "ax_dom_identifier",
+                  "value": "chat-rail-pane-browser"
+                 },
+                 "role": "tabpanel",
+                 "states": [
+                  "offscreen"
+                 ]
+                }
+               ],
+               "description": "会话详情面板",
+               "name": "会话详情面板",
+               "native_id": {
+                "kind": "ax_dom_identifier",
+                "value": "chat-rail"
+               },
+               "role": "complementary",
+               "states": [
+                "offscreen"
+               ]
+              }
+             ],
+             "description": "主内容",
+             "name": "主内容",
+             "role": "main"
+            }
+           ],
+           "name": "对话 · Anvil",
+           "role": "webarea",
+           "states": [
+            "focused"
+           ]
+          }
+         ],
+         "role": "scrollarea",
+         "states": [
+          "focused"
+         ]
+        }
+       ],
+       "role": "group"
+      }
+     ],
+     "role": "group"
+    },
+    {
+     "available_actions": [
+      "Click"
+     ],
+     "name": "Close",
+     "ref_id": "@s39sbcriofrxd:e56",
+     "role": "button"
+    },
+    {
+     "available_actions": [
+      "Click",
+      "RightClick"
+     ],
+     "children": [
+      {
+       "children": [
+        {
+         "role": "group"
+        }
+       ],
+       "role": "group"
+      }
+     ],
+     "name": "Full Screen",
+     "ref_id": "@s39sbcriofrxd:e57",
+     "role": "button"
+    },
+    {
+     "available_actions": [
+      "Click"
+     ],
+     "name": "Minimize",
+     "ref_id": "@s39sbcriofrxd:e58",
+     "role": "button"
+    }
+   ],
+   "name": "Anvil",
+   "role": "window"
+  },
+  "window": {
+   "id": "w-50706",
+   "title": "Anvil"
+  }
+ },
+ "ok": true,
+ "version": "2.5"
+}
