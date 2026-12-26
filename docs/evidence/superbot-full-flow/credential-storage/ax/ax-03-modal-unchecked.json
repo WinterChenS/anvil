@@ -1,0 +1,128 @@
+{
+  "evidence": "After unchecking 保存到安全凭证存储 the checkbox value is 0, the honest unchecked hint appears and the 输入 submit button is disabled; nothing is submitted or stored.",
+  "windowBounds": {
+    "width": 1180,
+    "height": 820
+  },
+  "source": ".tmp/superbot-credential/ax/raw-03-unchecked.json (ignored worktree capture)",
+  "roleCounts": {
+    "button": 6,
+    "checkbox": 1,
+    "dialog": 1,
+    "group": 8,
+    "heading": 1,
+    "scrollarea": 1,
+    "statictext": 10,
+    "status": 1,
+    "switch": 1,
+    "textfield": 2,
+    "webarea": 1,
+    "window": 1
+  },
+  "controls": [
+    {
+      "role": "window",
+      "name": "Anvil"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "scrollarea"
+    },
+    {
+      "role": "webarea",
+      "name": "超级 Bot · Anvil"
+    },
+    {
+      "role": "dialog",
+      "name": "安全凭证存储"
+    },
+    {
+      "role": "heading",
+      "name": "安全凭证存储",
+      "domId": "sb-credential-title"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "button",
+      "name": "关闭凭证窗口"
+    },
+    {
+      "role": "textfield",
+      "name": "邮箱或账号",
+      "domId": "sb-credential-field-email",
+      "states": [
+        "required"
+      ]
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "textfield",
+      "name": "密码",
+      "domId": "sb-credential-field-password",
+      "states": [
+        "secure",
+        "required"
+      ]
+    },
+    {
+      "role": "switch",
+      "name": "显示密码",
+      "value": "0"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "checkbox",
+      "name": "保存到安全凭证存储",
+      "value": "0",
+      "states": [
+        "focused"
+      ]
+    },
+    {
+      "role": "status"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "button",
+      "name": "取消"
+    },
+    {
+      "role": "button",
+      "name": "输入",
+      "states": [
+        "disabled"
+      ]
+    },
+    {
+      "role": "button",
+      "name": "Close"
+    },
+    {
+      "role": "button",
+      "name": "Full Screen"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "group"
+    },
+    {
+      "role": "button",
+      "name": "Minimize"
+    }
+  ]
+}
