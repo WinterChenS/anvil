@@ -33,7 +33,31 @@ const AGENT_REL: &str = "agents/browser-operator.md";
 const BINDING_REL: &str = "extensions/superbot-browser/binding.json";
 const LOCKED_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-fn scratch_dir(name: &str) -> PathBuf {
+/// Per-test temp dir that removes itself on drop, so repeated runs leave no
+/// generated browser-operator files behind.
+struct ScratchDir(PathBuf);
+
+impl std::ops::Deref for ScratchDir {
+    type Target = PathBuf;
+
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for ScratchDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch_dir(name: &str) -> ScratchDir {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let base = std::env::temp_dir().join(format!(
@@ -42,7 +66,7 @@ fn scratch_dir(name: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).expect("scratch dir");
-    base
+    ScratchDir(base)
 }
 
 fn ref_entry(id: &str, name: &str, text: &str, kind: &str) -> RefEntry {
@@ -1337,7 +1361,7 @@ fn tool_server_rejects_missing_tokens_and_short_tokens() {
 
 // ------------------------------------------------------ session end to end
 
-fn session_fixture(name: &str) -> (PathBuf, FakeHost, OperatorSession<FakeHost>) {
+fn session_fixture(name: &str) -> (ScratchDir, FakeHost, OperatorSession<FakeHost>) {
     let data_dir = scratch_dir(name);
     let fake = FakeHost::new();
     let session = OperatorSession::prepare_with(fake.clone(), &data_dir).expect("prepare session");
