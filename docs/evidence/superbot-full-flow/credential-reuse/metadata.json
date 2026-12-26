@@ -1,0 +1,545 @@
+{
+ "schema": 1,
+ "date": "2026-12-26",
+ "scope": "Saved credential reuse C2: real isolated desktop + real magpie deepseek-v4.1-flash + local synthetic login fixture (temp gate-open build)",
+ "production_source_unchanged": true,
+ "temp_build": {
+  "worktree": "/Volumes/work/anvil-wt/anvil-credential-c2",
+  "base_head": "20e2ad3",
+  "patch": "temp-build.diff (2-line native gate open only; not committed to integration)",
+  "command": "CARGO_TARGET_DIR=/Volumes/work/anvil-target-credential-c2 RUSTUP_AUTO_INSTALL=0 cargo build --locked --offline -p anvil",
+  "exitCode": 0,
+  "buildLogTail": "Finished dev profile [unoptimized + debuginfo] target(s) in 25.73s",
+  "binarySha256": "d94fa04328e494fb958d60a72beceea2f9125207ba973af75070e7ec30e2f5ea",
+  "frontendIndexSha256": "4d15cc9b729b3f59940e8c509785149199ab79d15e2c6480097f3b4cdfaff9ca"
+ },
+ "environment": {
+  "app": "isolated temp .app wrapper under ignored .tmp (not /Applications/Anvil.app)",
+  "isolation": "env -i with isolated HOME/TMPDIR/ANVIL_DATA_DIR/ANVIL_WEBVIEW_DATA_DIR/workspace",
+  "bundledPi": "pi 1.11.0, node 24.16.0, pi-subagents 0.91.0 (staged bundle-final)",
+  "nativePolicyExecutionEnabled": true,
+  "runtimeMode": "native (isolated runtime-mode.json)",
+  "provider": "magpie",
+  "model": "auto/deepseek-v4.1-flash",
+  "thinkingLevel": "medium",
+  "localEndpoint": "http://127.0.0.1:3425/v1 (GET /v1/models HTTP 200 before run)",
+  "fixtureOrigins": [
+   "http://127.0.0.1:18472",
+   "http://127.0.0.1:18473"
+  ],
+  "fixtureServer": "local Python stdlib loopback only; logs method/path/mode/outcome counters only; never request bodies/values/headers",
+  "dummyKeyCommitted": false
+ },
+ "scenarios": {
+  "save_via_real_modal": {
+   "result": "PASS",
+   "taskId": "task-3",
+   "taskStatus": "handoff",
+   "taskStep": 2,
+   "tabId": "t1",
+   "bindingState": "cancelled",
+   "bindingRequiresUserAction": true,
+   "attachment": {
+    "kind": "credential_request",
+    "requestId": "cred-task-3",
+    "site": "http://127.0.0.1:18472",
+    "fields": [
+     "email",
+     "password"
+    ],
+    "resolvedAt": 1798291786098,
+    "savedFields": [
+     "email",
+     "password"
+    ]
+   },
+   "modalOpenedEmpty": true,
+   "modalClosedAfterSubmit": true,
+   "cardShowsSaved": true,
+   "mainBotFakeCompletion": false,
+   "catalogCredentialRows": [
+    {
+     "name": "superbot-login:http://127.0.0.1:18472",
+     "ciphertextLength": 210,
+     "prefixHex": "7485D051A3730DBA"
+    }
+   ],
+   "catalogPlaintextMarkerHits": 0
+  },
+  "reuse_success": {
+   "result": "PASS",
+   "runs": [
+    {
+     "taskId": "task-6",
+     "bindingState": "completed",
+     "requiresUserAction": false,
+     "deliveryChannel": "host_wake",
+     "stateReason": "observed terminal state from status-snapshot",
+     "result": {
+      "state": "complete",
+      "success": true,
+      "structuredOutputOutcome": "done",
+      "markerHits": 0
+     },
+     "eventsCount": 65,
+     "browserToolMethods": [
+      "navigate",
+      "url",
+      "title",
+      "snapshot",
+      "text",
+      "url",
+      "metrics"
+     ],
+     "structuredOutputCalls": 1,
+     "hostNoticeObserved": true,
+     "sessionMarkerHits": 0,
+     "delivery": "completed"
+    },
+    {
+     "taskId": "task-19",
+     "bindingState": "completed",
+     "requiresUserAction": false,
+     "deliveryChannel": "host_wake",
+     "stateReason": "observed terminal state from status-snapshot",
+     "result": {
+      "state": "complete",
+      "success": true,
+      "structuredOutputOutcome": "done",
+      "markerHits": 0
+     },
+     "eventsCount": 49,
+     "browserToolMethods": [
+      "navigate",
+      "snapshot",
+      "text",
+      "metrics"
+     ],
+     "structuredOutputCalls": 1,
+     "hostNoticeObserved": true,
+     "sessionMarkerHits": 0,
+     "delivery": "completed"
+    }
+   ],
+   "task6": {
+    "status": "completed",
+    "step": 7,
+    "attachments": 0
+   },
+   "task19": {
+    "status": "completed",
+    "step": 4,
+    "attachments": 0
+   },
+   "fixturePageSequence": [
+    "file://.../superbot/browser/dedicated-blank.html",
+    "http://127.0.0.1:18472/login",
+    "http://127.0.0.1:18472/logged-in"
+   ],
+   "hostFillAndControlledSubmitObserved": true,
+   "childToolCallsContainFillOrClick": false,
+   "hostNoticeObserved": true,
+   "modelSawCredentialValues": false
+  },
+  "wrong_password_fallback": {
+   "result": "PASS",
+   "taskId": "task-10",
+   "taskStatus": "handoff",
+   "taskStep": 3,
+   "tabId": "t3",
+   "bindingState": "cancelled",
+   "bindingRequiresUserAction": true,
+   "attachment": {
+    "kind": "credential_request",
+    "requestId": "cred-task-10",
+    "site": "http://127.0.0.1:18472",
+    "fields": [
+     "email",
+     "password"
+    ],
+    "resolvedAt": null
+   },
+   "freshModalEmpty": true,
+   "fixtureFailOutcomeCount": 1,
+   "retryObserved": false,
+   "mainBotCompletionObserved": false
+  },
+  "otp_fallback": {
+   "result": "PASS",
+   "taskId": "task-13",
+   "taskStatus": "handoff",
+   "taskStep": 3,
+   "tabId": "t4",
+   "bindingState": "cancelled",
+   "bindingRequiresUserAction": true,
+   "attachment": {
+    "kind": "credential_request",
+    "requestId": "cred-task-13",
+    "site": "http://127.0.0.1:18472",
+    "fields": [
+     "password",
+     "otp"
+    ],
+    "resolvedAt": null
+   },
+   "freshModalFields": [
+    "password",
+    "otp"
+   ],
+   "fixtureOtpOutcomeCount": 1,
+   "retryObserved": false,
+   "mainBotCompletionObserved": false
+  },
+  "no_saved_credential_other_origin": {
+   "result": "PASS",
+   "taskId": "task-16",
+   "taskStatus": "handoff",
+   "taskStep": 1,
+   "tabId": "t5",
+   "bindingState": "cancelled",
+   "bindingRequiresUserAction": true,
+   "attachment": {
+    "kind": "credential_request",
+    "requestId": "cred-task-16",
+    "site": "http://127.0.0.1:18473",
+    "fields": [
+     "email",
+     "password"
+    ],
+    "resolvedAt": null
+   },
+   "fixtureOtherOriginRequests": {
+    "/stats": 3,
+    "/login-other": 1
+   },
+   "fixtureOtherOriginOutcomes": {
+    "ok": 0,
+    "fail": 0,
+    "otp": 0,
+    "invalid": 0
+   },
+   "hostAutofillAttempted": false
+  }
+ },
+ "tasks": [
+  {
+   "id": "task-3",
+   "kind": "browser",
+   "status": "handoff",
+   "step": 2,
+   "tabId": "t1",
+   "attachments": [
+    {
+     "kind": "credential_request",
+     "requestId": "cred-task-3",
+     "site": "http://127.0.0.1:18472",
+     "displaySite": "127.0.0.1:18472",
+     "fields": [
+      "email",
+      "password"
+     ],
+     "resolvedAt": 1798291786098,
+     "savedFields": [
+      "email",
+      "password"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "task-6",
+   "kind": "browser",
+   "status": "completed",
+   "step": 7,
+   "tabId": "t2",
+   "attachments": []
+  },
+  {
+   "id": "task-10",
+   "kind": "browser",
+   "status": "handoff",
+   "step": 3,
+   "tabId": "t3",
+   "attachments": [
+    {
+     "kind": "credential_request",
+     "requestId": "cred-task-10",
+     "site": "http://127.0.0.1:18472",
+     "displaySite": "127.0.0.1:18472",
+     "fields": [
+      "email",
+      "password"
+     ],
+     "resolvedAt": null,
+     "savedFields": null
+    }
+   ]
+  },
+  {
+   "id": "task-13",
+   "kind": "browser",
+   "status": "handoff",
+   "step": 3,
+   "tabId": "t4",
+   "attachments": [
+    {
+     "kind": "credential_request",
+     "requestId": "cred-task-13",
+     "site": "http://127.0.0.1:18472",
+     "displaySite": "127.0.0.1:18472",
+     "fields": [
+      "password",
+      "otp"
+     ],
+     "resolvedAt": null,
+     "savedFields": null
+    }
+   ]
+  },
+  {
+   "id": "task-16",
+   "kind": "browser",
+   "status": "handoff",
+   "step": 1,
+   "tabId": "t5",
+   "attachments": [
+    {
+     "kind": "credential_request",
+     "requestId": "cred-task-16",
+     "site": "http://127.0.0.1:18473",
+     "displaySite": "127.0.0.1:18473",
+     "fields": [
+      "email",
+      "password"
+     ],
+     "resolvedAt": null,
+     "savedFields": null
+    }
+   ]
+  },
+  {
+   "id": "task-19",
+   "kind": "browser",
+   "status": "completed",
+   "step": 4,
+   "tabId": "t6",
+   "attachments": []
+  }
+ ],
+ "runs": {
+  "efb256bb-c1cc-45c9-b2e9-0b7cd8ba9557": {
+   "taskId": "task-3",
+   "bindingState": "cancelled",
+   "requiresUserAction": true,
+   "deliveryChannel": null,
+   "stateReason": "stopped by trusted UI user action; no retry",
+   "result": null,
+   "eventsCount": 37,
+   "browserToolMethods": [
+    "navigate",
+    "url",
+    "snapshot",
+    "text"
+   ],
+   "structuredOutputCalls": 0,
+   "hostNoticeObserved": false,
+   "sessionMarkerHits": 0,
+   "delivery": null
+  },
+  "64e1a327-9cb7-4880-aed6-c5594921a32e": {
+   "taskId": "task-6",
+   "bindingState": "completed",
+   "requiresUserAction": false,
+   "deliveryChannel": "host_wake",
+   "stateReason": "observed terminal state from status-snapshot",
+   "result": {
+    "state": "complete",
+    "success": true,
+    "structuredOutputOutcome": "done",
+    "markerHits": 0
+   },
+   "eventsCount": 65,
+   "browserToolMethods": [
+    "navigate",
+    "url",
+    "title",
+    "snapshot",
+    "text",
+    "url",
+    "metrics"
+   ],
+   "structuredOutputCalls": 1,
+   "hostNoticeObserved": true,
+   "sessionMarkerHits": 0,
+   "delivery": "completed"
+  },
+  "5809a63e-4ddc-4a40-84c6-cc9177068877": {
+   "taskId": "task-10",
+   "bindingState": "cancelled",
+   "requiresUserAction": true,
+   "deliveryChannel": null,
+   "stateReason": "stopped by trusted UI user action; no retry",
+   "result": null,
+   "eventsCount": 37,
+   "browserToolMethods": [
+    "navigate",
+    "url",
+    "title",
+    "snapshot"
+   ],
+   "structuredOutputCalls": 0,
+   "hostNoticeObserved": false,
+   "sessionMarkerHits": 0,
+   "delivery": null
+  },
+  "f1b982ef-cdd2-41d1-8db8-d616dc765008": {
+   "taskId": "task-13",
+   "bindingState": "cancelled",
+   "requiresUserAction": true,
+   "deliveryChannel": null,
+   "stateReason": "stopped by trusted UI user action; no retry",
+   "result": null,
+   "eventsCount": 45,
+   "browserToolMethods": [
+    "navigate",
+    "snapshot",
+    "url",
+    "waitFor",
+    "snapshot",
+    "text"
+   ],
+   "structuredOutputCalls": 0,
+   "hostNoticeObserved": false,
+   "sessionMarkerHits": 0,
+   "delivery": null
+  },
+  "22e2cb5c-2c9e-4d77-8bc2-6c5810237dfb": {
+   "taskId": "task-16",
+   "bindingState": "cancelled",
+   "requiresUserAction": true,
+   "deliveryChannel": null,
+   "stateReason": "stopped by trusted UI user action; no retry",
+   "result": null,
+   "eventsCount": 29,
+   "browserToolMethods": [
+    "navigate",
+    "url",
+    "snapshot"
+   ],
+   "structuredOutputCalls": 0,
+   "hostNoticeObserved": false,
+   "sessionMarkerHits": 0,
+   "delivery": null
+  },
+  "6261e7a6-368e-42af-9673-01971b48f274": {
+   "taskId": "task-19",
+   "bindingState": "completed",
+   "requiresUserAction": false,
+   "deliveryChannel": "host_wake",
+   "stateReason": "observed terminal state from status-snapshot",
+   "result": {
+    "state": "complete",
+    "success": true,
+    "structuredOutputOutcome": "done",
+    "markerHits": 0
+   },
+   "eventsCount": 49,
+   "browserToolMethods": [
+    "navigate",
+    "snapshot",
+    "text",
+    "metrics"
+   ],
+   "structuredOutputCalls": 1,
+   "hostNoticeObserved": true,
+   "sessionMarkerHits": 0,
+   "delivery": "completed"
+  }
+ },
+ "fixtureCounters": {
+  "18472": {
+   "listening_port": 18472,
+   "mode": "ok",
+   "outcomes": {
+    "ok": 2,
+    "fail": 1,
+    "otp": 1,
+    "invalid": 0
+   },
+   "requests": {
+    "/stats": 4,
+    "/login": 5,
+    "POST /outcome": 4,
+    "/mode": 3
+   }
+  },
+  "18473": {
+   "listening_port": 18473,
+   "mode": "ok",
+   "outcomes": {
+    "ok": 0,
+    "fail": 0,
+    "otp": 0,
+    "invalid": 0
+   },
+   "requests": {
+    "/stats": 3,
+    "/login-other": 1
+   }
+  }
+ },
+ "leakChecks": {
+  "appDataFilesScanned": 186,
+  "syntheticCredentialMarkerHitsInAppData": 0,
+  "syntheticCredentialMarkerHitsInStateJson": 0,
+  "syntheticCredentialMarkerHitsInAnvilLog": 0,
+  "fixtureServerLogMarkerHits": 0,
+  "committedEvidenceMarkerHits": 0,
+  "rawIgnoredUiSnapshotsWithTypedEmailMarker": [
+   "logs/snap-typed.json",
+   "logs/snap-after-submit.json"
+  ],
+  "rawIgnoredUiSnapshotsCommitted": false,
+  "encryptedCredentialStore": {
+   "rows": [
+    {
+     "name": "superbot-login:http://127.0.0.1:18472",
+     "ciphertextLength": 210,
+     "prefixHex": "7485D051A3730DBA"
+    }
+   ],
+   "plaintextMarkerHits": 0
+  },
+  "generatedPerTaskBrowserOperatorFilesPresent": false,
+  "childRunnerProcessesRemainingAfterTasks": 0,
+  "loopbackBrowserToolServersRemainingAfterTasks": 0
+ },
+ "axSummaryFile": "ax-summary.json",
+ "screenshots": [
+  "screenshots/01-login-handoff.png",
+  "screenshots/02-credential-modal-empty.png",
+  "screenshots/03-saved-card.png",
+  "screenshots/04-reuse-logged-in.png",
+  "screenshots/05-reuse-completed.png",
+  "screenshots/06-reuse-repeat-completed.png",
+  "screenshots/07-wrong-fallback-handoff.png",
+  "screenshots/08-wrong-fallback-empty-modal.png",
+  "screenshots/09-otp-fallback-handoff.png",
+  "screenshots/10-otp-empty-modal.png",
+  "screenshots/11-no-saved-fallback.png"
+ ],
+ "validation": {
+  "fullRustWorkspace": {
+   "command": "CARGO_TARGET_DIR=/Volumes/work/anvil-target-integration RUSTUP_AUTO_INSTALL=0 cargo test --locked --offline --workspace",
+   "exitCode": 0,
+   "suites": 28,
+   "passed": 1277,
+   "failed": 0,
+   "ignored": 47,
+   "anvilLib": "623 passed; 0 failed; 19 ignored"
+  },
+  "frontendTouched": false,
+  "frontendBaseline": "140 files / 1297 tests passed (C1/B4 baseline; no frontend files changed in C2)",
+  "realModelTests": "B4 baseline (superbot 4/4, native dispatch 8/8, lifecycle 3/3); not rerun in C2 because no product source changed"
+ }
+}
