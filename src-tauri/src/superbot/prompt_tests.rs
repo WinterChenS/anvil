@@ -247,6 +247,7 @@ fn prompt_includes_bounded_active_tasks_approvals_and_pending_options() {
         inner.approvals.push(ApprovalRecord {
             id: "ap-live".to_string(),
             task_id: "task-await".to_string(),
+            anchor_message_id: None,
             title: "确认动作：write".to_string(),
             preview: format!("写入内容：Authorization: Bearer {approval_value}"),
             expires_at: now + 300_000,
@@ -255,6 +256,7 @@ fn prompt_includes_bounded_active_tasks_approvals_and_pending_options() {
         inner.approvals.push(ApprovalRecord {
             id: "ap-stale".to_string(),
             task_id: "task-old-0".to_string(),
+            anchor_message_id: None,
             title: "过期审批".to_string(),
             preview: "不应出现".to_string(),
             expires_at: now - 1,

@@ -15,6 +15,8 @@ mod pi;
 mod store;
 
 #[cfg(test)]
+mod approval_history_tests;
+#[cfg(test)]
 mod boundary_tests;
 #[cfg(test)]
 mod gate_tests;
@@ -36,7 +38,7 @@ use anvil_catalog::runtime::bundled::BundledPi;
 use serde_json::{Map, Value, json};
 
 use pi::Operation;
-use store::{Config, Followed, Message, Pending, Persisted, Task};
+use store::{ApprovalHistory, Config, Followed, Message, Pending, Persisted, Task};
 
 /// Single approval lifetime, kept equal to the action layer's host TTL
 /// (`actions/pending.rs::ACTION_TTL_MS`): five minutes. The IPC contract was
@@ -107,6 +109,7 @@ struct QueuedInput {
 struct ApprovalRecord {
     id: String,
     task_id: String,
+    anchor_message_id: Option<String>,
     title: String,
     preview: String,
     expires_at: i64,
@@ -121,6 +124,7 @@ struct Inner {
     followed: Vec<Followed>,
     last_followup_day: Option<String>,
     resolved_approvals: Vec<String>,
+    approval_history: Vec<ApprovalHistory>,
     seq: u64,
     // Runtime-only state; never persisted.
     approvals: Vec<ApprovalRecord>,
@@ -143,6 +147,7 @@ impl Inner {
             followed: persisted.followed,
             last_followup_day: persisted.last_followup_day,
             resolved_approvals: persisted.resolved_approvals,
+            approval_history: persisted.approval_history,
             seq: persisted.seq,
             approvals: Vec::new(),
             browser_controls: HashMap::new(),
@@ -164,6 +169,7 @@ impl Inner {
             followed: self.followed.clone(),
             last_followup_day: self.last_followup_day.clone(),
             resolved_approvals: self.resolved_approvals.clone(),
+            approval_history: self.approval_history.clone(),
             seq: self.seq,
         }
     }
@@ -189,6 +195,10 @@ impl Inner {
         if self.resolved_approvals.len() > store::MAX_RESOLVED_APPROVALS {
             let drain = self.resolved_approvals.len() - store::MAX_RESOLVED_APPROVALS;
             self.resolved_approvals.drain(0..drain);
+        }
+        if self.approval_history.len() > store::MAX_APPROVAL_HISTORY {
+            let drain = self.approval_history.len() - store::MAX_APPROVAL_HISTORY;
+            self.approval_history.drain(0..drain);
         }
         for message in &mut self.messages {
             message.text = store::truncate_chars(&message.text, store::MAX_TEXT_CHARS);
@@ -335,9 +345,12 @@ impl Superbot {
 
     /// Current snapshot for the trusted UI. Never starts work or writes state.
     pub(crate) fn snapshot(&self, now: i64) -> Result<Value, String> {
-        let (enabled, proactive, idle_minutes, busy, messages, tasks, approvals) = {
+        let (enabled, proactive, idle_minutes, busy, messages, tasks, approvals, approval_history) = {
             let mut inner = self.lock();
-            inner.approvals.retain(|approval| approval.expires_at > now);
+            if expire_approvals(&mut inner, now) {
+                inner.bound();
+                self.persist(&inner);
+            }
             let approvals: Vec<Value> = inner
                 .approvals
                 .iter()
@@ -350,6 +363,7 @@ impl Superbot {
                     })
                 })
                 .collect();
+            let approval_history: Vec<Value> = approval_history_values(&inner);
             (
                 inner.config.enabled,
                 inner.config.proactive,
@@ -358,6 +372,7 @@ impl Superbot {
                 inner.messages.clone(),
                 inner.tasks.clone(),
                 approvals,
+                approval_history,
             )
         };
         Ok(json!({
@@ -368,6 +383,7 @@ impl Superbot {
             "messages": messages,
             "tasks": tasks,
             "approvals": approvals,
+            "approvalHistory": approval_history,
             "capabilities": self.backend.catalog(),
         }))
     }
@@ -706,6 +722,7 @@ impl Superbot {
                 .iter()
                 .find(|task| task.id == record.task_id)
                 .map(|task| task.status.clone());
+            let history_decision;
             if now >= record.expires_at {
                 if let Some(status) = task_status.as_deref()
                     && status == "awaiting_approval"
@@ -715,8 +732,10 @@ impl Superbot {
                     task.status = "stopped".to_string();
                     task.detail = "审批已过期".to_string();
                 }
+                history_decision = "expired";
                 outcome = Err("superbot: 审批已过期".to_string());
             } else if task_status.as_deref() == Some("stopped") {
+                history_decision = "expired";
                 outcome = Err("superbot: 任务已停止，审批失效".to_string());
             } else if !approve {
                 if let Some(task) = inner.tasks.iter_mut().find(|task| task.id == record.task_id) {
@@ -725,18 +744,21 @@ impl Superbot {
                         task.detail = "用户拒绝".to_string();
                     }
                 }
+                history_decision = "rejected";
             } else {
                 if let Some(task) = inner.tasks.iter_mut().find(|task| task.id == record.task_id) {
                     task.status = "running".to_string();
                     task.detail = "执行中".to_string();
                 }
                 inner.executions_in_flight = inner.executions_in_flight.saturating_add(1);
+                history_decision = "approved";
                 job = Some(ExecuteJob {
-                    task_id: record.task_id,
-                    prepared: record.prepared,
+                    task_id: record.task_id.clone(),
+                    prepared: record.prepared.clone(),
                     at: now,
                 });
             }
+            record_approval_history(&mut inner, &record, history_decision, now);
             inner.bound();
             self.persist(&inner);
         }
@@ -885,11 +907,13 @@ impl Superbot {
         };
         match self.reasoner.reason(&request) {
             Ok(text) => self.apply_plan_text(&text, input.at),
-            Err(error) => self.append_message(
-                "system",
-                format!("superbot: 模型推理失败：{error}"),
-                input.at,
-            ),
+            Err(error) => {
+                self.append_message(
+                    "system",
+                    format!("superbot: 模型推理失败：{error}"),
+                    input.at,
+                );
+            }
         }
     }
 
@@ -1040,6 +1064,15 @@ impl Superbot {
         if !reply.is_empty() {
             self.append_message("assistant", reply, at);
         }
+        let anchor = {
+            let inner = self.lock();
+            inner
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == "assistant")
+                .map(|message| message.id.clone())
+        };
         let mut operations: Vec<Operation> = Vec::new();
         let mut errors: Vec<String> = Vec::new();
         for item in &operation_items {
@@ -1051,14 +1084,21 @@ impl Superbot {
         for error in errors {
             self.append_message("system", format!("superbot: 已忽略无效操作：{error}"), at);
         }
-        self.apply_operations(operations, at);
+        self.apply_operations(operations, at, anchor);
     }
 
-    fn apply_operations(self: &Arc<Self>, operations: Vec<Operation>, at: i64) {
+    fn apply_operations(
+        self: &Arc<Self>,
+        operations: Vec<Operation>,
+        at: i64,
+        anchor: Option<String>,
+    ) {
         let mut launches: Vec<PendingLaunch> = Vec::new();
         for operation in operations {
             match operation {
-                Operation::Action { name, args } => self.apply_action(&name, &args, at),
+                Operation::Action { name, args } => {
+                    self.apply_action(&name, &args, at, anchor.clone())
+                }
                 Operation::Browser { title, goal } => {
                     let launch = self.create_browser_task(&title, &goal);
                     launches.push(launch);
@@ -1105,7 +1145,7 @@ impl Superbot {
             .unwrap_or_else(|| at.saturating_add(APPROVAL_TTL_MS))
     }
 
-    fn apply_action(&self, name: &str, args: &Value, at: i64) {
+    fn apply_action(&self, name: &str, args: &Value, at: i64, anchor: Option<String>) {
         let prepared = match self.backend.prepare(name, args) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -1144,6 +1184,7 @@ impl Superbot {
                 inner.approvals.push(ApprovalRecord {
                     id: approval_id.clone(),
                     task_id: task_id.clone(),
+                    anchor_message_id: anchor.clone(),
                     title: format!("确认动作：{name}"),
                     preview,
                     expires_at: Self::approval_expiry(&prepared, at),
@@ -1572,20 +1613,22 @@ impl Superbot {
     // Helpers
     // -----------------------------------------------------------------------
 
-    fn append_message(&self, role: &str, text: String, at: i64) {
-        {
+    fn append_message(&self, role: &str, text: String, at: i64) -> String {
+        let id = {
             let mut inner = self.lock();
             let id = inner.next_id("msg");
             inner.messages.push(Message {
-                id,
+                id: id.clone(),
                 role: role.to_string(),
                 text: store::truncate_chars(&text, store::MAX_TEXT_CHARS),
                 at,
             });
             inner.bound();
             self.persist(&inner);
-        }
+            id
+        };
         self.emit();
+        id
     }
 }
 
@@ -1667,6 +1710,79 @@ fn cancel_all_work(inner: &mut Inner) -> bool {
     }
     let _ = stopped_ids;
     changed
+}
+
+/// Record one resolved approval exactly once, newest last and bounded.
+/// Only the host-redacted preview is kept; no prepared payload or token.
+fn record_approval_history(inner: &mut Inner, record: &ApprovalRecord, decision: &str, at: i64) {
+    if inner
+        .approval_history
+        .iter()
+        .any(|entry| entry.id == record.id)
+    {
+        return;
+    }
+    inner.approval_history.push(ApprovalHistory {
+        id: record.id.clone(),
+        task_id: record.task_id.clone(),
+        anchor_message_id: record.anchor_message_id.clone(),
+        title: store::truncate_chars(&record.title, 200),
+        preview: actions::redact_text(&record.preview, 400),
+        decision: decision.to_string(),
+        decided_at: at,
+    });
+    if inner.approval_history.len() > store::MAX_APPROVAL_HISTORY {
+        let drain = inner.approval_history.len() - store::MAX_APPROVAL_HISTORY;
+        inner.approval_history.drain(0..drain);
+    }
+}
+
+/// Drop approvals whose host-issued deadline has passed, stop their waiting
+/// tasks and record one `expired` history entry each. Returns whether anything
+/// changed so callers can persist once.
+fn expire_approvals(inner: &mut Inner, now: i64) -> bool {
+    let mut expired: Vec<ApprovalRecord> = Vec::new();
+    let mut index = 0;
+    while index < inner.approvals.len() {
+        if inner.approvals[index].expires_at <= now {
+            expired.push(inner.approvals.remove(index));
+        } else {
+            index += 1;
+        }
+    }
+    if expired.is_empty() {
+        return false;
+    }
+    for record in &expired {
+        if let Some(task) = inner.tasks.iter_mut().find(|task| task.id == record.task_id) {
+            if task.status == "awaiting_approval" {
+                task.status = "stopped".to_string();
+                task.detail = "审批已过期".to_string();
+            }
+        }
+        record_approval_history(inner, record, "expired", now);
+    }
+    true
+}
+
+/// Snapshot view of the persisted approval history, newest first.
+fn approval_history_values(inner: &Inner) -> Vec<Value> {
+    inner
+        .approval_history
+        .iter()
+        .rev()
+        .map(|entry| {
+            json!({
+                "id": entry.id,
+                "taskId": entry.task_id,
+                "anchorMessageId": entry.anchor_message_id,
+                "title": entry.title,
+                "preview": entry.preview,
+                "decision": entry.decision,
+                "decidedAt": entry.decided_at,
+            })
+        })
+        .collect()
 }
 
 fn is_concrete_pending(item: &Pending) -> bool {

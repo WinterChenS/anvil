@@ -32,6 +32,15 @@ interface SuperbotSnapshot {
     tabId?: string;
   }[];
   approvals: { id: string; title: string; preview: string; expiresAt: number }[]; // expiresAt=Unix ms，5 分钟
+  approvalHistory: {        // 已决策/过期审批历史，最新在前；持久化于 state.json，上限 100
+    id: string;             // 审批 id（去重键；同一 id 只记一条）
+    taskId: string;
+    anchorMessageId: string | null; // 决策卡挂载的 assistant 消息 id；旧记录可无
+    title: string;
+    preview: string;        // 宿主持久化前已脱敏并截断；绝不含 prepared/token/前置条件
+    decision: 'approved' | 'rejected' | 'expired';
+    decidedAt: number;      // Unix ms
+  }[];
   capabilities: {
     version: 1;
     scope: 'superbot_main_actions';
@@ -54,7 +63,7 @@ interface SuperbotSnapshot {
 }
 ```
 
-`messages`、`tasks` 有界（上限 200 / 100，保存与加载时裁剪最旧条目）；`approvals` 只在内存中，重启不重放，快照/决定时过期即移除。`capabilities` 来自 `actions::catalog()`，是只读能力清单，不含凭据；动作名不得包含通用 `shell`/`invoke`/脚本入口。`approvals[].expiresAt` 与 `messages[].at` 都是 Unix 毫秒，不可误用秒。动作 `prepare` 返回的 `token` 只保存在宿主内存和内部 prepared payload 中，模型输出和 UI 均不能自行构造批准标记。
+`messages`、`tasks` 有界（上限 200 / 100，保存与加载时裁剪最旧条目）；`approvals` 只在内存中，重启不重放，快照/决定时过期即移除。`approvalHistory` 有界（上限 100，裁剪最旧条目），由 `decide`（批准/拒绝/到期）和快照/定时过期清理写入并在该次变化时落盘；`decide` 重放或已被过期清理的审批不会产生重复历史。重启后待审批清空且不可重放，历史保留用于界面重建已选决策卡和批准记录标签页。`capabilities` 来自 `actions::catalog()`，是只读能力清单，不含凭据；动作名不得包含通用 `shell`/`invoke`/脚本入口。`approvals[].expiresAt` 与 `messages[].at` 都是 Unix 毫秒，不可误用秒。动作 `prepare` 返回的 `token` 只保存在宿主内存和内部 prepared payload 中，模型输出和 UI 均不能自行构造批准标记。
 
 ## command 请求
 

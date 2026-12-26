@@ -14,6 +14,7 @@ pub(crate) const MAX_TASKS: usize = 100;
 pub(crate) const MAX_PENDING: usize = 50;
 pub(crate) const MAX_FOLLOWED: usize = 200;
 pub(crate) const MAX_RESOLVED_APPROVALS: usize = 200;
+pub(crate) const MAX_APPROVAL_HISTORY: usize = 100;
 pub(crate) const MAX_TEXT_CHARS: usize = 16_000;
 
 /// Persisted switches. Defaults: enabled off, proactive off, idle 60 minutes.
@@ -86,6 +87,27 @@ pub(crate) struct Followed {
     pub at: i64,
 }
 
+/// One resolved approval decision kept for the trusted UI history.
+///
+/// Only display-safe fields: no prepared payload, token, preconditions or
+/// secrets. `preview` is host-redacted before storage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ApprovalHistory {
+    /// The host approval id. Reused as the de-duplication key.
+    pub id: String,
+    pub task_id: String,
+    /// Assistant message the approval card was attached to; absent on older
+    /// entries and in snapshots built without an assistant message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_message_id: Option<String>,
+    pub title: String,
+    pub preview: String,
+    /// `approved` | `rejected` | `expired`.
+    pub decision: String,
+    pub decided_at: i64,
+}
+
 /// Everything that survives a restart. Pending approvals are deliberately not
 /// here: an operation must never become executable again after restart.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -105,6 +127,8 @@ pub(crate) struct Persisted {
     pub last_followup_day: Option<String>,
     #[serde(default)]
     pub resolved_approvals: Vec<String>,
+    #[serde(default)]
+    pub approval_history: Vec<ApprovalHistory>,
     #[serde(default)]
     pub seq: u64,
 }
@@ -132,6 +156,10 @@ impl Persisted {
         if self.resolved_approvals.len() > MAX_RESOLVED_APPROVALS {
             let drain = self.resolved_approvals.len() - MAX_RESOLVED_APPROVALS;
             self.resolved_approvals.drain(0..drain);
+        }
+        if self.approval_history.len() > MAX_APPROVAL_HISTORY {
+            let drain = self.approval_history.len() - MAX_APPROVAL_HISTORY;
+            self.approval_history.drain(0..drain);
         }
         for message in &mut self.messages {
             message.text = truncate_chars(&message.text, MAX_TEXT_CHARS);
