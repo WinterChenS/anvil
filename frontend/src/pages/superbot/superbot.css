@@ -1359,6 +1359,7 @@ html[data-window-chrome="linux"] .sb-topbar {
   border-radius: 16px;
   background: var(--surface);
   box-shadow: var(--shadow-xs);
+  container-type: inline-size;
 }
 
 .sb-side-head {
@@ -1369,7 +1370,7 @@ html[data-window-chrome="linux"] .sb-topbar {
 .sb-side-tabs {
   display: flex;
   align-items: center;
-  gap: var(--space-1);
+  gap: 2px;
   min-width: 0;
   padding: var(--space-1);
   border: 1px solid var(--border);
@@ -1383,8 +1384,8 @@ html[data-window-chrome="linux"] .sb-topbar {
   flex: 1 1 0;
   align-items: center;
   justify-content: center;
-  gap: 3px;
-  padding: var(--space-3) var(--space-2);
+  gap: 2px;
+  padding: var(--space-3) var(--space-1);
   border: 0;
   border-radius: var(--r-full);
   background: transparent;
@@ -1417,6 +1418,19 @@ html[data-window-chrome="linux"] .sb-topbar {
 .sb-side-tab:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+}
+
+/* Five equal pills share a narrow sidebar; the icons step aside there so the
+   labels stay readable. */
+@container (max-width: 360px) {
+  .sb-side-tab {
+    padding-right: 2px;
+    padding-left: 2px;
+  }
+
+  .sb-side-tab > svg {
+    display: none;
+  }
 }
 
 .sb-side-body {
@@ -1847,6 +1861,204 @@ html[data-window-chrome="linux"] .sb-topbar {
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: var(--space-2);
+}
+
+/* ---------- goals panel ---------- */
+
+.sb-goal .sb-side-item-copy {
+  gap: var(--space-2);
+}
+
+.sb-goal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.sb-goal-head .sb-side-item-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.sb-goal-badge {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-full);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.sb-goal-badge.is-active {
+  border-color: color-mix(in oklab, var(--accent) 35%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.sb-goal-badge.is-paused {
+  border-color: color-mix(in oklab, var(--warn) 35%, var(--border));
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.sb-goal-badge.is-completed {
+  border-color: color-mix(in oklab, var(--success) 35%, var(--border));
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.sb-goal-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sb-goal-progress-track {
+  height: 5px;
+  overflow: hidden;
+  border-radius: var(--r-full);
+  background: color-mix(in oklab, var(--fg) 8%, transparent);
+}
+
+.sb-goal-progress-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width var(--motion-fast) var(--ease-standard);
+}
+
+.sb-goal-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sb-goal-step-row {
+  min-width: 0;
+}
+
+.sb-goal-step {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 3px var(--space-2);
+  border: 1px solid transparent;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--fg-2);
+  font-family: inherit;
+  font-size: var(--text-2xs);
+  line-height: 1.45;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--motion-fast) var(--ease-standard),
+    background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+}
+
+.sb-goal-step:hover:not(:disabled) {
+  border-color: var(--border);
+  background: var(--surface);
+  color: var(--fg);
+}
+
+.sb-goal-step:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.sb-goal-step:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.sb-goal-step.is-completed > svg {
+  color: var(--success);
+}
+
+.sb-goal-step.is-completed .sb-goal-step-text {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.sb-goal-step-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.sb-goal-step-status {
+  flex: none;
+  color: var(--muted);
+}
+
+.sb-goal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  margin-top: var(--space-1);
+}
+
+.sb-goal-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px var(--space-2);
+  border: 1px solid transparent;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+  cursor: pointer;
+  transition:
+    border-color var(--motion-fast) var(--ease-standard),
+    background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+}
+
+.sb-goal-action:hover:not(:disabled) {
+  border-color: var(--border);
+  background: var(--surface);
+  color: var(--fg-2);
+}
+
+.sb-goal-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.sb-goal-action.is-complete {
+  color: var(--success);
+}
+
+.sb-goal-action.is-complete:hover:not(:disabled) {
+  border-color: color-mix(in oklab, var(--success) 35%, var(--border));
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.sb-goal-action.is-danger:hover:not(:disabled) {
+  border-color: color-mix(in oklab, var(--danger) 35%, var(--border));
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.sb-goal-action:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 /* ---------- browser pane ---------- */

@@ -78,7 +78,7 @@ import {
   useScheduleInlineController,
   type ScheduleInlineController,
 } from './scheduleInline'
-import SuperbotSidebar, { type SidebarTab } from './SuperbotSidebar'
+import SuperbotSidebar, { type SidebarCommand, type SidebarTab } from './SuperbotSidebar'
 import {
   buildSuperbotTimeline,
   SYNTHETIC_APPROVAL_ATTACH,
@@ -1014,6 +1014,18 @@ export default function SuperbotPage() {
       }
     },
     [commitSnapshot],
+  )
+
+  // Sidebar commands share the page command path (snapshot commit, pending and
+  // error tracking) but report the host error back to the sidebar panel so it
+  // can surface it locally without leaking command payloads.
+  const runSidebarCommand = useCallback<SidebarCommand>(
+    async (key, command) => {
+      const ok = await sendCommand(key, command)
+      if (ok) return { ok: true }
+      return { ok: false, message: lastCommandErrorRef.current ?? '' }
+    },
+    [sendCommand],
   )
 
   const decideApproval = useCallback(
@@ -2531,6 +2543,7 @@ export default function SuperbotPage() {
               snapshot={snapshot}
               tab={sidebarTab}
               revision={sidebarRevision}
+              onCommand={runSidebarCommand}
               onTabChange={setSidebarTab}
               onCollapse={collapseSidebar}
             />

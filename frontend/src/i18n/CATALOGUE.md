@@ -1294,6 +1294,7 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.error.dismiss` | 关闭错误提示 | Dismiss error |
 | `superbot.side.panelLabel` | 快捷面板 | Quick panel |
 | `superbot.side.tabsLabel` | 快捷面板标签 | Quick panel tabs |
+| `superbot.side.tab.goals` | 目标 | Goals |
 | `superbot.side.tab.schedules` | 预定任务 | Schedules |
 | `superbot.side.tab.approvals` | 批准记录 | Approvals |
 | `superbot.side.tab.persona` | 人设 | Persona |
@@ -1361,3 +1362,20 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.side.memory.kindLabel` | 类型 | Kind |
 | `superbot.side.memory.charCount` | {count}/{max} 字 | {count}/{max} chars |
 | `superbot.side.memory.actionError` | 操作失败：{message} | Action failed: {message} |
+| `superbot.side.goals.empty` | 还没有长期目标。 | No long-term goals yet. |
+| `superbot.side.goals.status.active` | 进行中 | Active |
+| `superbot.side.goals.status.paused` | 已暂停 | Paused |
+| `superbot.side.goals.status.completed` | 已完成 | Completed |
+| `superbot.side.goals.status.cancelled` | 已取消 | Cancelled |
+| `superbot.side.goals.step.pending` | 待办 | Pending |
+| `superbot.side.goals.step.active` | 进行中 | Active |
+| `superbot.side.goals.step.completed` | 已完成 | Completed |
+| `superbot.side.goals.step.skipped` | 已跳过 | Skipped |
+| `superbot.side.goals.progress` | {completed}/{total} 步 · {percent}% | {completed}/{total} steps · {percent}% |
+| `superbot.side.goals.progressLabel` | 目标进度 | Goal progress |
+| `superbot.side.goals.pause` | 暂停 | Pause |
+| `superbot.side.goals.resume` | 继续 | Resume |
+| `superbot.side.goals.complete` | 完成 | Complete |
+| `superbot.side.goals.delete` | 删除 | Delete |
+| `superbot.side.goals.actionError` | 操作失败：{message} | Action failed: {message} |
+| `superbot.side.goals.unknownError` | 宿主未返回错误信息 | the host returned no error detail |

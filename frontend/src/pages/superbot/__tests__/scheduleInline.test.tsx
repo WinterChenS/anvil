@@ -93,6 +93,7 @@ function snapshotWith(tasks: SuperbotSnapshot['tasks']): SuperbotSnapshot {
     approvalHistory: [],
     pending: [],
     pendingHistory: [],
+    goals: [],
     context: emptySuperbotContext(),
     capabilities: { version: 1, actions: [], capabilities: [] },
   }

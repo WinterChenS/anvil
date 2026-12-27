@@ -9,6 +9,8 @@ import {
   parseSuperbotSnapshot,
   type SuperbotApprovalHistoryEntry,
   type SuperbotCommand,
+  type SuperbotGoal,
+  type SuperbotGoalStep,
   type SuperbotSnapshot,
 } from '../client'
 import type { ScheduleRecord, ScheduleView } from '../../schedules/client'
@@ -111,6 +113,31 @@ function memoryOverview(overrides: Partial<MemoryOverview> = {}): MemoryOverview
   }
 }
 
+function goal(overrides: Partial<SuperbotGoal> = {}): SuperbotGoal {
+  const steps: SuperbotGoalStep[] = overrides.steps ?? [
+    { text: '梳理需求', status: 'completed' },
+    { text: '实现界面', status: 'pending' },
+  ]
+  const completed = steps.filter((step) => step.status === 'completed').length
+  const total = steps.length
+  return {
+    id: 'goal-1',
+    title: '上线 Superbot 目标面板',
+    description: '在侧栏展示长期目标与进度。',
+    status: 'active',
+    steps,
+    createdAt: NOW - 60_000,
+    updatedAt: NOW - 30_000,
+    anchorMessageId: 'msg-2',
+    progress: {
+      completed,
+      total,
+      percent: total === 0 ? 0 : Math.floor((completed * 100) / total),
+    },
+    ...overrides,
+  }
+}
+
 const PI_STATUS = {
   state: 'bundled',
   version: '1.8.0',
@@ -164,6 +191,7 @@ function baseSnapshot(overrides: Partial<SuperbotSnapshot> = {}): SuperbotSnapsh
     approvalHistory: [],
     pending: [],
     pendingHistory: [],
+    goals: [],
     context: emptySuperbotContext(),
     capabilities: {
       version: 1,
@@ -188,6 +216,8 @@ interface HostOptions {
   memoryUpdateFail?: () => string | null
   memoryDeletePending?: boolean
   memoryDeleteFail?: () => string | null
+  goalPending?: boolean
+  goalFail?: (request: SuperbotCommand) => string | null
   pi?: unknown
   piFail?: () => string | null
   catalog?: unknown
@@ -235,6 +265,46 @@ function installHost(options: HostOptions = {}) {
           proactive: request.proactive ?? current.proactive,
           proactiveAutoReply: request.proactiveAutoReply ?? current.proactiveAutoReply,
           idleMinutes: request.idleMinutes ?? current.idleMinutes,
+        }
+      }
+      if (request.type === 'goal_update') {
+        if (options.goalPending) return new Promise<never>(() => undefined)
+        const failure = options.goalFail?.(request)
+        if (failure) throw new Error(failure)
+        const existing = current.goals.find((entry) => entry.id === request.id)
+        if (!existing) throw new Error(`superbot: 目标 ${request.id} 不存在`)
+        const steps = request.steps ?? existing.steps
+        const status = request.status ?? existing.status
+        const completed = steps.filter((step) => step.status === 'completed').length
+        const total = steps.length
+        const next: SuperbotGoal = {
+          ...existing,
+          title: request.title ?? existing.title,
+          description: request.description ?? existing.description,
+          status,
+          steps,
+          updatedAt: NOW + 1000,
+          progress: {
+            completed,
+            total,
+            percent: total === 0 ? 0 : Math.floor((completed * 100) / total),
+          },
+        }
+        current = {
+          ...current,
+          goals: current.goals.map((entry) => (entry.id === request.id ? next : entry)),
+        }
+      }
+      if (request.type === 'goal_delete') {
+        if (options.goalPending) return new Promise<never>(() => undefined)
+        const failure = options.goalFail?.(request)
+        if (failure) throw new Error(failure)
+        if (!current.goals.some((entry) => entry.id === request.id)) {
+          throw new Error(`superbot: 目标 ${request.id} 不存在`)
+        }
+        current = {
+          ...current,
+          goals: current.goals.filter((entry) => entry.id !== request.id),
         }
       }
       if (request.type === 'decide') {
@@ -464,8 +534,48 @@ describe('snapshot approvalHistory parsing', () => {
   })
 })
 
+describe('snapshot goals parsing', () => {
+  it('tolerates older snapshots without goals and validates present goals strictly', () => {
+    const legacy = JSON.parse(JSON.stringify(baseSnapshot())) as Record<string, unknown>
+    delete legacy.goals
+    expect(parseSuperbotSnapshot(legacy).goals).toEqual([])
+
+    const parsed = parseSuperbotSnapshot({ ...legacy, goals: [goal()] })
+    expect(parsed.goals).toHaveLength(1)
+    expect(parsed.goals[0]).toMatchObject({
+      id: 'goal-1',
+      title: '上线 Superbot 目标面板',
+      status: 'active',
+      steps: [
+        { text: '梳理需求', status: 'completed' },
+        { text: '实现界面', status: 'pending' },
+      ],
+      anchorMessageId: 'msg-2',
+      progress: { completed: 1, total: 2, percent: 50 },
+    })
+    expect(parseSuperbotSnapshot({ ...legacy, goals: [goal({ anchorMessageId: null })] }).goals[0].anchorMessageId).toBeNull()
+
+    expect(() => parseSuperbotSnapshot({ ...legacy, goals: 'x' })).toThrow(/goals/)
+    expect(() => parseSuperbotSnapshot({ ...legacy, goals: [{ ...goal(), status: 'blocked' }] })).toThrow(
+      /goals\[0\]\.status/,
+    )
+    expect(() =>
+      parseSuperbotSnapshot({
+        ...legacy,
+        goals: [goal({ steps: [{ text: '坏步骤', status: 'blocked' as never }] })],
+      }),
+    ).toThrow(/goals\[0\]\.steps\[0\]\.status/)
+    expect(() =>
+      parseSuperbotSnapshot({ ...legacy, goals: [{ ...goal(), progress: { completed: 1, total: 2 } }] }),
+    ).toThrow(/goals\[0\]\.progress\.percent/)
+    expect(() =>
+      parseSuperbotSnapshot({ ...legacy, goals: [{ ...goal(), id: '  ' }] }),
+    ).toThrow(/goals\[0\]\.id/)
+  })
+})
+
 describe('functional right sidebar', () => {
-  it('renders four pill tabs, loads real schedules with viewer offset and navigates to /schedules', async () => {
+  it('renders five pill tabs, loads real schedules with viewer offset and navigates to /schedules', async () => {
     const host = installHost({
       snapshot: baseSnapshot(),
       schedules: scheduleView([
@@ -479,6 +589,16 @@ describe('functional right sidebar', () => {
 
     const sidebar = await screen.findByTestId('superbot-sidebar')
     expect(sidebar).toHaveTextContent('预定任务')
+    const tabs = screen.getAllByRole('tab')
+    expect(tabs.map((tab) => tab.getAttribute('data-sidebar-tab'))).toEqual([
+      'goals',
+      'schedules',
+      'approvals',
+      'persona',
+      'memory',
+    ])
+    expect(screen.getByTestId('superbot-side-tab-goals')).toHaveTextContent('目标')
+    expect(screen.getByTestId('superbot-side-tab-goals')).toHaveAttribute('aria-selected', 'false')
     expect(screen.getByTestId('superbot-side-tab-schedules')).toHaveAttribute('aria-selected', 'true')
     expect(screen.getByTestId('superbot-side-tab-approvals')).toHaveTextContent('批准记录')
     expect(screen.getByTestId('superbot-side-tab-persona')).toHaveTextContent('人设')
@@ -874,15 +994,24 @@ describe('persisted approval selection and browser replacement', () => {
     expect(await screen.findByTestId('superbot-sidebar')).toBeInTheDocument()
     expect(toggle).toHaveAttribute('aria-expanded', 'true')
 
+    const goalsTab = screen.getByTestId('superbot-side-tab-goals')
     const schedulesTab = screen.getByTestId('superbot-side-tab-schedules')
+    const memoryTab = screen.getByTestId('superbot-side-tab-memory')
     schedulesTab.focus()
     await user.keyboard('{ArrowRight}')
     expect(screen.getByTestId('superbot-side-tab-approvals')).toHaveAttribute('aria-selected', 'true')
     expect(screen.getByTestId('superbot-side-tab-approvals')).toHaveFocus()
     await user.keyboard('{End}')
-    expect(screen.getByTestId('superbot-side-tab-memory')).toHaveAttribute('aria-selected', 'true')
+    expect(memoryTab).toHaveAttribute('aria-selected', 'true')
+    expect(memoryTab).toHaveFocus()
     await user.keyboard('{Home}')
-    expect(schedulesTab).toHaveAttribute('aria-selected', 'true')
+    expect(goalsTab).toHaveAttribute('aria-selected', 'true')
+    expect(goalsTab).toHaveFocus()
+    expect(await screen.findByTestId('superbot-side-goals-empty')).toBeInTheDocument()
+    await user.keyboard('{ArrowLeft}')
+    expect(memoryTab).toHaveAttribute('aria-selected', 'true')
+    await user.keyboard('{ArrowRight}')
+    expect(goalsTab).toHaveAttribute('aria-selected', 'true')
 
     // Escape inside the sidebar collapses it and returns focus to the toggle.
     await user.keyboard('{ArrowRight}')
@@ -929,12 +1058,19 @@ describe('persisted approval selection and browser replacement', () => {
     const user = userEvent.setup()
     renderAt()
     const sidebar = await screen.findByTestId('superbot-sidebar')
+    expect(sidebar).toHaveTextContent('Goals')
     expect(sidebar).toHaveTextContent('Schedules')
     expect(sidebar).toHaveTextContent('Approvals')
     expect(sidebar).toHaveTextContent('Persona')
     expect(sidebar).toHaveTextContent('Memory')
     expect(sidebar.textContent ?? '').not.toMatch(/[\u4e00-\u9fff]/)
     expect(await screen.findByTestId('superbot-schedule-sc-en')).toHaveTextContent('Standup reminder')
+    await user.click(screen.getByTestId('superbot-side-tab-goals'))
+    const goalsPanel = await screen.findByTestId('superbot-side-goals')
+    expect(within(goalsPanel).getByTestId('superbot-side-goals-empty')).toHaveTextContent(
+      'No long-term goals yet.',
+    )
+    expect(goalsPanel.textContent ?? '').not.toMatch(/[\u4e00-\u9fff]/)
     host.setSnapshot(baseSnapshot({ proactive: true, approvalHistory: [] }))
     await user.click(screen.getByTestId('superbot-side-tab-approvals'))
     expect(await screen.findByTestId('superbot-side-approvals-empty')).toHaveTextContent(
@@ -1276,5 +1412,250 @@ describe('sidebar memory edit, delete and promote', () => {
       '长期 4 · 会话 3 · 启用 7',
     )
     expect(within(panel).getByTestId('superbot-side-memory-more')).toHaveTextContent('还有 1 条')
+  })
+})
+
+async function openGoalsTab(goals: SuperbotGoal[], options: Partial<HostOptions> = {}) {
+  const host = installHost({
+    snapshot: baseSnapshot({ goals }),
+    schedules: scheduleView([]),
+    ...options,
+  })
+  const user = userEvent.setup()
+  renderAt()
+  await screen.findByTestId('superbot-sidebar')
+  await user.click(screen.getByTestId('superbot-side-tab-goals'))
+  const panel = await screen.findByTestId('superbot-side-goals')
+  return { host, user, panel }
+}
+
+describe('sidebar goals panel', () => {
+  it('renders goal status, progress, description and steps from the snapshot', async () => {
+    const { panel } = await openGoalsTab([
+      goal({
+        id: 'goal-1',
+        title: '上线目标面板',
+        description: '展示目标与步骤。',
+        status: 'active',
+        steps: [
+          { text: '梳理需求', status: 'completed' },
+          { text: '实现界面', status: 'active' },
+          { text: '跳过旧方案', status: 'skipped' },
+          { text: '补充测试', status: 'pending' },
+        ],
+      }),
+      goal({
+        id: 'goal-2',
+        title: '已结束目标',
+        description: '',
+        status: 'completed',
+        steps: [{ text: '全部完成', status: 'completed' }],
+        progress: { completed: 1, total: 1, percent: 100 },
+      }),
+    ])
+
+    expect(within(panel).queryByTestId('superbot-side-goals-empty')).toBeNull()
+    const first = within(panel).getByTestId('superbot-goal-goal-1')
+    expect(first).toHaveAttribute('data-status', 'active')
+    expect(within(first).getByTestId('superbot-goal-status-goal-1')).toHaveTextContent('进行中')
+    expect(first).toHaveTextContent('上线目标面板')
+    expect(first).toHaveTextContent('展示目标与步骤。')
+    expect(within(first).getByTestId('superbot-goal-progress-goal-1')).toHaveTextContent(
+      '1/4 步 · 25%',
+    )
+    const bar = within(first).getByTestId('superbot-goal-progress-bar-goal-1')
+    expect(bar).toHaveAttribute('role', 'progressbar')
+    expect(bar).toHaveAttribute('aria-valuenow', '25')
+    expect(bar).toHaveAttribute('aria-valuemax', '100')
+
+    const steps = within(first).getByTestId('superbot-goal-steps-goal-1')
+    const step0 = within(steps).getByTestId('superbot-goal-step-goal-1-0')
+    expect(step0).toHaveAttribute('data-status', 'completed')
+    expect(step0).toHaveAttribute('aria-pressed', 'true')
+    expect(step0).toHaveTextContent('梳理需求')
+    expect(step0).toHaveTextContent('已完成')
+    const step1 = within(steps).getByTestId('superbot-goal-step-goal-1-1')
+    expect(step1).toHaveAttribute('data-status', 'active')
+    expect(step1).toHaveAttribute('aria-pressed', 'false')
+    expect(step1).toHaveTextContent('实现界面')
+    expect(step1).toHaveTextContent('进行中')
+    const step2 = within(steps).getByTestId('superbot-goal-step-goal-1-2')
+    expect(step2).toHaveAttribute('data-status', 'skipped')
+    expect(step2).toHaveTextContent('已跳过')
+    const step3 = within(steps).getByTestId('superbot-goal-step-goal-1-3')
+    expect(step3).toHaveAttribute('data-status', 'pending')
+    expect(step3).toHaveTextContent('待办')
+
+    const second = within(panel).getByTestId('superbot-goal-goal-2')
+    expect(second).toHaveAttribute('data-status', 'completed')
+    expect(within(second).getByTestId('superbot-goal-status-goal-2')).toHaveTextContent('已完成')
+    expect(within(second).getByTestId('superbot-goal-progress-goal-2')).toHaveTextContent(
+      '1/1 步 · 100%',
+    )
+    expect(within(second).queryByTestId('superbot-goal-toggle-goal-2')).toBeNull()
+    expect(within(second).queryByTestId('superbot-goal-complete-goal-2')).toBeNull()
+    expect(within(second).getByTestId('superbot-goal-delete-goal-2')).toBeInTheDocument()
+    expect(within(second).getByTestId('superbot-goal-step-goal-2-0')).toBeDisabled()
+  })
+
+  it('shows an empty state when the snapshot has no goals', async () => {
+    const { panel } = await openGoalsTab([])
+    expect(within(panel).getByTestId('superbot-side-goals-empty')).toHaveTextContent(
+      '还没有长期目标。',
+    )
+    expect(within(panel).queryByRole('listitem')).toBeNull()
+  })
+
+  it('sends exact pause, resume, complete and delete commands and applies host snapshots', async () => {
+    const { host, user, panel } = await openGoalsTab([goal({ id: 'goal-1', status: 'active' })])
+    const updates = () => host.commandCalls().filter((call) => call.type === 'goal_update')
+    const deletes = () => host.commandCalls().filter((call) => call.type === 'goal_delete')
+
+    await user.click(within(panel).getByTestId('superbot-goal-toggle-goal-1'))
+    await waitFor(() => expect(updates()).toHaveLength(1))
+    expect(updates()[0]).toEqual({ type: 'goal_update', id: 'goal-1', status: 'paused' })
+    await waitFor(() =>
+      expect(within(panel).getByTestId('superbot-goal-status-goal-1')).toHaveTextContent('已暂停'),
+    )
+    expect(within(panel).getByTestId('superbot-goal-toggle-goal-1')).toHaveTextContent('继续')
+
+    await user.click(within(panel).getByTestId('superbot-goal-toggle-goal-1'))
+    await waitFor(() => expect(updates()).toHaveLength(2))
+    expect(updates()[1]).toEqual({ type: 'goal_update', id: 'goal-1', status: 'active' })
+    await waitFor(() =>
+      expect(within(panel).getByTestId('superbot-goal-status-goal-1')).toHaveTextContent('进行中'),
+    )
+    expect(within(panel).getByTestId('superbot-goal-toggle-goal-1')).toHaveTextContent('暂停')
+
+    await user.click(within(panel).getByTestId('superbot-goal-complete-goal-1'))
+    await waitFor(() => expect(updates()).toHaveLength(3))
+    expect(updates()[2]).toEqual({ type: 'goal_update', id: 'goal-1', status: 'completed' })
+    await waitFor(() =>
+      expect(within(panel).getByTestId('superbot-goal-status-goal-1')).toHaveTextContent('已完成'),
+    )
+    expect(within(panel).queryByTestId('superbot-goal-toggle-goal-1')).toBeNull()
+    expect(within(panel).queryByTestId('superbot-goal-complete-goal-1')).toBeNull()
+
+    await user.click(within(panel).getByTestId('superbot-goal-delete-goal-1'))
+    await waitFor(() => expect(deletes()).toHaveLength(1))
+    expect(deletes()[0]).toEqual({ type: 'goal_delete', id: 'goal-1' })
+    await waitFor(() => expect(within(panel).queryByTestId('superbot-goal-goal-1')).toBeNull())
+    expect(within(panel).getByTestId('superbot-side-goals-empty')).toBeInTheDocument()
+  })
+
+  it('toggles one step and sends the complete steps array preserving other statuses', async () => {
+    const { host, user, panel } = await openGoalsTab([
+      goal({
+        id: 'goal-1',
+        steps: [
+          { text: '步骤 A', status: 'completed' },
+          { text: '步骤 B', status: 'active' },
+          { text: '步骤 C', status: 'skipped' },
+          { text: '步骤 D', status: 'pending' },
+        ],
+      }),
+    ])
+    const updates = () => host.commandCalls().filter((call) => call.type === 'goal_update')
+
+    await user.click(within(panel).getByTestId('superbot-goal-step-goal-1-0'))
+    await waitFor(() => expect(updates()).toHaveLength(1))
+    expect(updates()[0]).toEqual({
+      type: 'goal_update',
+      id: 'goal-1',
+      steps: [
+        { text: '步骤 A', status: 'pending' },
+        { text: '步骤 B', status: 'active' },
+        { text: '步骤 C', status: 'skipped' },
+        { text: '步骤 D', status: 'pending' },
+      ],
+    })
+    await waitFor(() =>
+      expect(within(panel).getByTestId('superbot-goal-step-goal-1-0')).toHaveAttribute(
+        'data-status',
+        'pending',
+      ),
+    )
+    expect(within(panel).getByTestId('superbot-goal-progress-goal-1')).toHaveTextContent(
+      '0/4 步 · 0%',
+    )
+    expect(within(panel).getByTestId('superbot-goal-progress-bar-goal-1')).toHaveAttribute(
+      'aria-valuenow',
+      '0',
+    )
+
+    await user.click(within(panel).getByTestId('superbot-goal-step-goal-1-1'))
+    await waitFor(() => expect(updates()).toHaveLength(2))
+    expect(updates()[1]).toEqual({
+      type: 'goal_update',
+      id: 'goal-1',
+      steps: [
+        { text: '步骤 A', status: 'pending' },
+        { text: '步骤 B', status: 'completed' },
+        { text: '步骤 C', status: 'skipped' },
+        { text: '步骤 D', status: 'pending' },
+      ],
+    })
+    await waitFor(() =>
+      expect(within(panel).getByTestId('superbot-goal-step-goal-1-1')).toHaveAttribute(
+        'data-status',
+        'completed',
+      ),
+    )
+    expect(within(panel).getByTestId('superbot-goal-progress-goal-1')).toHaveTextContent(
+      '1/4 步 · 25%',
+    )
+  })
+
+  it('shows a safe error inside the goals panel and keeps the host snapshot when an action fails', async () => {
+    const { host, user, panel } = await openGoalsTab(
+      [
+        goal({
+          id: 'goal-1',
+          title: '保密标题',
+          description: '内部说明不应出现在错误里',
+        }),
+      ],
+      { goalFail: () => 'superbot: 目标不存在' },
+    )
+
+    await user.click(within(panel).getByTestId('superbot-goal-complete-goal-1'))
+    const error = await within(panel).findByTestId('superbot-side-goals-error')
+    expect(error).toHaveTextContent('操作失败：superbot: 目标不存在')
+    expect(error.textContent ?? '').not.toContain('内部说明')
+    expect(error.textContent ?? '').not.toContain('保密标题')
+    expect(within(panel).getByTestId('superbot-goal-status-goal-1')).toHaveTextContent('进行中')
+    expect(within(panel).getByTestId('superbot-goal-complete-goal-1')).not.toBeDisabled()
+    expect(host.commandCalls().filter((call) => call.type === 'goal_update')).toHaveLength(1)
+  })
+
+  it('disables the goal controls while its request is pending without optimistic status', async () => {
+    const host = installHost({
+      snapshot: baseSnapshot({
+        goals: [goal({ id: 'goal-1' }), goal({ id: 'goal-2', title: '另一个目标' })],
+      }),
+      schedules: scheduleView([]),
+      goalPending: true,
+    })
+    renderAt()
+    const user = userEvent.setup()
+    await screen.findByTestId('superbot-sidebar')
+    await user.click(screen.getByTestId('superbot-side-tab-goals'))
+    const panel = await screen.findByTestId('superbot-side-goals')
+
+    const toggle = within(panel).getByTestId('superbot-goal-toggle-goal-1')
+    fireEvent.click(toggle)
+    fireEvent.click(toggle)
+    await waitFor(() =>
+      expect(within(panel).getByTestId('superbot-goal-toggle-goal-1')).toBeDisabled(),
+    )
+    expect(within(panel).getByTestId('superbot-goal-complete-goal-1')).toBeDisabled()
+    expect(within(panel).getByTestId('superbot-goal-delete-goal-1')).toBeDisabled()
+    expect(within(panel).getByTestId('superbot-goal-step-goal-1-0')).toBeDisabled()
+    expect(within(panel).getByTestId('superbot-goal-step-goal-1-1')).toBeDisabled()
+    expect(within(panel).getByTestId('superbot-goal-delete-goal-2')).not.toBeDisabled()
+    expect(panel).toHaveAttribute('aria-busy', 'true')
+    // No optimistic status flip: the host snapshot is still active.
+    expect(within(panel).getByTestId('superbot-goal-status-goal-1')).toHaveTextContent('进行中')
+    expect(host.commandCalls().filter((call) => call.type === 'goal_update')).toHaveLength(1)
   })
 })

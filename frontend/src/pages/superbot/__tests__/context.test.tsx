@@ -48,6 +48,7 @@ function snapshot(overrides: Partial<SuperbotSnapshot> = {}): SuperbotSnapshot {
     approvalHistory: [],
     pending: [],
     pendingHistory: [],
+    goals: [],
     context: contextState(),
     capabilities: { version: 1, actions: [], capabilities: [] },
     ...overrides,
@@ -67,6 +68,7 @@ function rawSnapshot(): Record<string, unknown> {
     approvalHistory: [],
     pending: [],
     pendingHistory: [],
+    goals: [],
     capabilities: { version: 1, actions: [], capabilities: [] },
   }
 }

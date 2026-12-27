@@ -26,6 +26,7 @@ function disabledSnapshot(overrides: Partial<SuperbotSnapshot> = {}): SuperbotSn
     approvalHistory: [],
     pending: [],
     pendingHistory: [],
+    goals: [],
     context: emptySuperbotContext(),
     capabilities: { version: 1, actions: [], capabilities: [] },
     ...overrides,
@@ -113,6 +114,8 @@ function applyHostCommand(state: SuperbotSnapshot, request: SuperbotCommand): Su
     case 'steer':
     case 'compact':
     case 'activity':
+    case 'goal_update':
+    case 'goal_delete':
     case 'visible':
       return state
   }

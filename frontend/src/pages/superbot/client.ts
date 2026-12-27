@@ -223,6 +223,36 @@ export function emptySuperbotContext(): SuperbotContextState {
   }
 }
 
+export type SuperbotGoalStatus = 'active' | 'paused' | 'completed' | 'cancelled'
+export type SuperbotGoalStepStatus = 'pending' | 'active' | 'completed' | 'skipped'
+
+export interface SuperbotGoalStep {
+  text: string
+  status: SuperbotGoalStepStatus
+}
+
+/** Host-computed progress for one goal; derived, never persisted by the host. */
+export interface SuperbotGoalProgress {
+  completed: number
+  total: number
+  /** Integer percentage (0-100) computed by the host. */
+  percent: number
+}
+
+export interface SuperbotGoal {
+  id: string
+  title: string
+  description: string
+  status: SuperbotGoalStatus
+  steps: SuperbotGoalStep[]
+  /** Unix milliseconds. */
+  createdAt: number
+  /** Unix milliseconds. */
+  updatedAt: number
+  anchorMessageId: string | null
+  progress: SuperbotGoalProgress
+}
+
 export interface SuperbotSnapshot {
   enabled: boolean
   proactive: boolean
@@ -235,6 +265,7 @@ export interface SuperbotSnapshot {
   approvalHistory: SuperbotApprovalHistoryEntry[]
   pending: SuperbotPending[]
   pendingHistory: SuperbotPendingHistoryEntry[]
+  goals: SuperbotGoal[]
   context: SuperbotContextState
   capabilities: unknown
 }
@@ -249,6 +280,8 @@ export type SuperbotCommand =
   | { type: 'choose_pending'; id: string; optionIndex: number }
   | { type: 'compact' }
   | { type: 'activity' }
+  | { type: 'goal_update'; id: string; title?: string; description?: string; status?: SuperbotGoalStatus; steps?: SuperbotGoalStep[] }
+  | { type: 'goal_delete'; id: string }
   | { type: 'visible'; visible: boolean }
 
 /** Trusted-UI login credential submission; values go only to the host command. */
@@ -649,6 +682,51 @@ function readContextState(value: unknown): SuperbotContextState {
   }
 }
 
+const GOAL_STATUSES: SuperbotGoalStatus[] = ['active', 'paused', 'completed', 'cancelled']
+const GOAL_STEP_STATUSES: SuperbotGoalStepStatus[] = ['pending', 'active', 'completed', 'skipped']
+
+function readGoalStep(value: unknown, label: string): SuperbotGoalStep {
+  const raw = record(value, label)
+  const status = stringField(raw, 'status')
+  if (!GOAL_STEP_STATUSES.includes(status as SuperbotGoalStepStatus)) {
+    throw invalid(`${label}.status is not valid`)
+  }
+  return {
+    text: stringField(raw, 'text'),
+    status: status as SuperbotGoalStepStatus,
+  }
+}
+
+function readGoal(value: unknown, index: number): SuperbotGoal {
+  const label = `goals[${index}]`
+  const raw = record(value, label)
+  const id = stringField(raw, 'id')
+  if (!id.trim()) throw invalid(`${label}.id must not be empty`)
+  const status = stringField(raw, 'status')
+  if (!GOAL_STATUSES.includes(status as SuperbotGoalStatus)) {
+    throw invalid(`${label}.status is not valid`)
+  }
+  if (!Array.isArray(raw.steps)) throw invalid(`${label}.steps must be an array`)
+  const steps = raw.steps.map((entry, at) => readGoalStep(entry, `${label}.steps[${at}]`))
+  const progressLabel = `${label}.progress`
+  const progressRaw = record(raw.progress, progressLabel)
+  const completed = nonNegativeIntegerField(progressRaw, 'completed', progressLabel)
+  const total = nonNegativeIntegerField(progressRaw, 'total', progressLabel)
+  const percent = nonNegativeIntegerField(progressRaw, 'percent', progressLabel)
+  if (percent > 100) throw invalid(`${progressLabel}.percent must be 0 to 100`)
+  return {
+    id,
+    title: stringField(raw, 'title'),
+    description: stringField(raw, 'description'),
+    status: status as SuperbotGoalStatus,
+    steps,
+    createdAt: nonNegativeIntegerField(raw, 'createdAt', label),
+    updatedAt: nonNegativeIntegerField(raw, 'updatedAt', label),
+    anchorMessageId: anchorField(raw, label),
+    progress: { completed, total, percent },
+  }
+}
+
 function readPendingHistory(value: unknown, index: number): SuperbotPendingHistoryEntry {
   const raw = record(value, `pendingHistory[${index}]`)
   const selectedIndex = numberField(raw, 'selectedIndex')
@@ -697,6 +775,11 @@ export function parseSuperbotSnapshot(value: unknown): SuperbotSnapshot {
   if (rawPendingHistory !== undefined && !Array.isArray(rawPendingHistory)) {
     throw invalid('pendingHistory must be an array')
   }
+  // Hosts before goals existed omit the field; a present list stays strict.
+  const rawGoals = raw.goals
+  if (rawGoals !== undefined && !Array.isArray(rawGoals)) {
+    throw invalid('goals must be an array')
+  }
   // Hosts before context reporting are tolerated with safe empty defaults; a
   // present context object is validated strictly field by field.
   const context = raw.context === undefined ? emptySuperbotContext() : readContextState(raw.context)
@@ -717,6 +800,7 @@ export function parseSuperbotSnapshot(value: unknown): SuperbotSnapshot {
     pendingHistory: Array.isArray(rawPendingHistory)
       ? rawPendingHistory.map(readPendingHistory)
       : [],
+    goals: Array.isArray(rawGoals) ? rawGoals.map((entry, index) => readGoal(entry, index)) : [],
     context,
     capabilities: raw.capabilities,
   }

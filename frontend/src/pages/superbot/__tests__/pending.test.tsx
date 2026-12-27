@@ -30,6 +30,7 @@ function snapshot(overrides: Partial<SuperbotSnapshot> = {}): SuperbotSnapshot {
     approvalHistory: [],
     pending: [],
     pendingHistory: [],
+    goals: [],
     context: emptySuperbotContext(),
     capabilities: { version: 1, actions: [], capabilities: [] },
     ...overrides,
@@ -105,6 +106,8 @@ function applyHostCommand(state: SuperbotSnapshot, request: SuperbotCommand): Su
     case 'decide':
     case 'activity':
     case 'compact':
+    case 'goal_update':
+    case 'goal_delete':
     case 'visible':
       return state
   }

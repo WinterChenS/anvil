@@ -1,11 +1,13 @@
 // The right-side utility sidebar for /superbot.
 //
-// Four pill tabs over real host data: scheduled tasks (`schedule_overview`),
-// persisted approval decision history (snapshot `approvalHistory`), read-only
-// persona/runtime facts (snapshot + bundled Pi status + model catalog) and
-// memory (`memory_overview`). Schedules and persona only read; memory rows can
-// be edited, deleted or promoted through the host memory commands the settings
-// page already uses, and every state update comes from the returned overview.
+// Five pill tabs over real host data: long-term goals (snapshot `goals`),
+// scheduled tasks (`schedule_overview`), persisted approval decision history
+// (snapshot `approvalHistory`), read-only persona/runtime facts (snapshot +
+// bundled Pi status + model catalog) and memory (`memory_overview`). Schedules
+// and persona only read; memory rows can be edited, deleted or promoted through
+// the host memory commands the settings page already uses, and goals pause,
+// resume, complete, delete or toggle steps through the host `superbot_command`
+// path. Every state update comes from the returned host snapshot/overview.
 
 import {
   useCallback,
@@ -33,21 +35,57 @@ import {
 } from '../settings/memoryClient'
 import { loadCatalog, piRuntimeStatus, type CatalogSnapshot } from '../../catalog/client'
 import { browserPaneMode } from '../chat/browserPane'
-import type {
-  SuperbotApprovalHistoryEntry,
-  SuperbotSnapshot,
+import {
+  describeSuperbotError,
+  type SuperbotApprovalHistoryEntry,
+  type SuperbotCommand,
+  type SuperbotGoal,
+  type SuperbotGoalStatus,
+  type SuperbotGoalStep,
+  type SuperbotGoalStepStatus,
+  type SuperbotSnapshot,
 } from './client'
 
-export type SidebarTab = 'schedules' | 'approvals' | 'persona' | 'memory'
+export type SidebarTab = 'goals' | 'schedules' | 'approvals' | 'persona' | 'memory'
 
-const TAB_ORDER: SidebarTab[] = ['schedules', 'approvals', 'persona', 'memory']
+/** Result of one sidebar-initiated host command; failures stay local to the panel. */
+export type SidebarCommandResult = { ok: true } | { ok: false; message: string }
+
+export type SidebarCommand = (
+  key: string,
+  command: SuperbotCommand,
+) => Promise<SidebarCommandResult>
+
+const TAB_ORDER: SidebarTab[] = ['goals', 'schedules', 'approvals', 'persona', 'memory']
 
 const TAB_META: Array<{ id: SidebarTab; icon: string; labelKey: MessageKey }> = [
+  { id: 'goals', icon: 'sparkle', labelKey: 'superbot.side.tab.goals' },
   { id: 'schedules', icon: 'clock', labelKey: 'superbot.side.tab.schedules' },
   { id: 'approvals', icon: 'shield', labelKey: 'superbot.side.tab.approvals' },
   { id: 'persona', icon: 'bot', labelKey: 'superbot.side.tab.persona' },
   { id: 'memory', icon: 'database', labelKey: 'superbot.side.tab.memory' },
 ]
+
+const GOAL_STATUS_KEYS: Record<SuperbotGoalStatus, MessageKey> = {
+  active: 'superbot.side.goals.status.active',
+  paused: 'superbot.side.goals.status.paused',
+  completed: 'superbot.side.goals.status.completed',
+  cancelled: 'superbot.side.goals.status.cancelled',
+}
+
+const GOAL_STEP_STATUS_KEYS: Record<SuperbotGoalStepStatus, MessageKey> = {
+  pending: 'superbot.side.goals.step.pending',
+  active: 'superbot.side.goals.step.active',
+  completed: 'superbot.side.goals.step.completed',
+  skipped: 'superbot.side.goals.step.skipped',
+}
+
+const GOAL_STEP_ICONS: Record<SuperbotGoalStepStatus, string> = {
+  pending: 'clock',
+  active: 'play',
+  completed: 'check',
+  skipped: 'x',
+}
 
 const DECISION_KEYS: Record<SuperbotApprovalHistoryEntry['decision'], MessageKey> = {
   approved: 'superbot.side.approvals.decision.approved',
@@ -81,6 +119,7 @@ const MAX_HISTORY_ROWS = 8
 const MAX_MEMORY_ROWS = 6
 const MAX_MEMORY_TEXT_CHARS = 160
 const MAX_MEMORY_EDIT_CHARS = 500
+const MAX_GOAL_ERROR_CHARS = 200
 
 type Translate = (key: MessageKey, params?: Record<string, string | number>) => string
 
@@ -197,6 +236,218 @@ function DataError({ message, onRetry, t }: { message: string; onRetry: () => vo
       <button type="button" className="sb-btn sb-btn-sm" onClick={onRetry}>
         {t('superbot.retry')}
       </button>
+    </div>
+  )
+}
+
+function GoalsPanel({
+  goals,
+  onCommand,
+  t,
+}: {
+  goals: SuperbotGoal[]
+  onCommand: SidebarCommand
+  t: Translate
+}) {
+  const [pending, setPending] = useState<Record<string, boolean>>({})
+  const [actionError, setActionError] = useState<string | null>(null)
+  const pendingRef = useRef<Set<string>>(new Set())
+
+  const run = async (key: string, command: SuperbotCommand) => {
+    if (pendingRef.current.has(key)) return
+    pendingRef.current.add(key)
+    setPending((current) => ({ ...current, [key]: true }))
+    setActionError(null)
+    try {
+      const result = await onCommand(key, command)
+      if (!result.ok) setActionError(clip(result.message, MAX_GOAL_ERROR_CHARS))
+    } catch (cause) {
+      setActionError(clip(describeSuperbotError(cause), MAX_GOAL_ERROR_CHARS))
+    } finally {
+      pendingRef.current.delete(key)
+      setPending((current) => {
+        const next = { ...current }
+        delete next[key]
+        return next
+      })
+    }
+  }
+
+  const pendingForGoal = (id: string) =>
+    Object.keys(pending).some((key) => key.startsWith(`goal:${id}:`))
+
+  const toggleStatus = (goal: SuperbotGoal) =>
+    run(`goal:${goal.id}:status`, {
+      type: 'goal_update',
+      id: goal.id,
+      status: goal.status === 'paused' ? 'active' : 'paused',
+    })
+
+  const complete = (goal: SuperbotGoal) =>
+    run(`goal:${goal.id}:status`, {
+      type: 'goal_update',
+      id: goal.id,
+      status: 'completed',
+    })
+
+  const remove = (goal: SuperbotGoal) =>
+    run(`goal:${goal.id}:delete`, { type: 'goal_delete', id: goal.id })
+
+  const toggleStep = (goal: SuperbotGoal, index: number) => {
+    const steps: SuperbotGoalStep[] = goal.steps.map((step, at) => ({
+      text: step.text,
+      status: at === index ? (step.status === 'completed' ? 'pending' : 'completed') : step.status,
+    }))
+    return run(`goal:${goal.id}:steps`, { type: 'goal_update', id: goal.id, steps })
+  }
+
+  const busyAny = Object.keys(pending).length > 0
+  return (
+    <div
+      className="sb-side-panel"
+      data-testid="superbot-side-goals"
+      aria-busy={busyAny ? 'true' : 'false'}
+    >
+      {actionError !== null ? (
+        <div
+          className="sb-side-state sb-side-error"
+          role="alert"
+          data-testid="superbot-side-goals-error"
+        >
+          <span>
+            {t('superbot.side.goals.actionError', {
+              message: actionError || t('superbot.side.goals.unknownError'),
+            })}
+          </span>
+        </div>
+      ) : null}
+      {goals.length === 0 ? (
+        <p className="sb-side-empty" data-testid="superbot-side-goals-empty">
+          {t('superbot.side.goals.empty')}
+        </p>
+      ) : (
+        <ul className="sb-side-list">
+          {goals.map((goal) => {
+            const terminal = goal.status === 'completed' || goal.status === 'cancelled'
+            const busy = pendingForGoal(goal.id)
+            return (
+              <li
+                key={goal.id}
+                className="sb-side-item sb-goal"
+                data-testid={`superbot-goal-${goal.id}`}
+                data-status={goal.status}
+              >
+                <div className="sb-side-item-copy">
+                  <div className="sb-goal-head">
+                    <p className="sb-side-item-title">{goal.title}</p>
+                    <span
+                      className={`sb-goal-badge is-${goal.status}`}
+                      data-testid={`superbot-goal-status-${goal.id}`}
+                    >
+                      {t(GOAL_STATUS_KEYS[goal.status])}
+                    </span>
+                  </div>
+                  {goal.description ? (
+                    <p className="sb-side-item-text sb-goal-description">{goal.description}</p>
+                  ) : null}
+                  <div className="sb-goal-progress">
+                    <p
+                      className="sb-side-item-meta"
+                      data-testid={`superbot-goal-progress-${goal.id}`}
+                    >
+                      {t('superbot.side.goals.progress', {
+                        completed: goal.progress.completed,
+                        total: goal.progress.total,
+                        percent: goal.progress.percent,
+                      })}
+                    </p>
+                    <div
+                      className="sb-goal-progress-track"
+                      role="progressbar"
+                      aria-label={t('superbot.side.goals.progressLabel')}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={goal.progress.percent}
+                      data-testid={`superbot-goal-progress-bar-${goal.id}`}
+                    >
+                      <span
+                        className="sb-goal-progress-fill"
+                        style={{ width: `${goal.progress.percent}%` }}
+                      />
+                    </div>
+                  </div>
+                  {goal.steps.length > 0 ? (
+                    <ul className="sb-goal-steps" data-testid={`superbot-goal-steps-${goal.id}`}>
+                      {goal.steps.map((step, index) => (
+                        <li key={`${goal.id}-step-${index}`} className="sb-goal-step-row">
+                          <button
+                            type="button"
+                            className={`sb-goal-step is-${step.status}`}
+                            data-testid={`superbot-goal-step-${goal.id}-${index}`}
+                            data-status={step.status}
+                            aria-pressed={step.status === 'completed'}
+                            disabled={busy || terminal}
+                            onClick={() => void toggleStep(goal, index)}
+                          >
+                            <Icon name={GOAL_STEP_ICONS[step.status]} size={11} />
+                            <span className="sb-goal-step-text">{step.text}</span>
+                            <span className="sb-goal-step-status">
+                              {t(GOAL_STEP_STATUS_KEYS[step.status])}
+                            </span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                  <div className="sb-goal-actions">
+                    {terminal ? null : (
+                      <>
+                        <button
+                          type="button"
+                          className="sb-goal-action"
+                          disabled={busy}
+                          data-testid={`superbot-goal-toggle-${goal.id}`}
+                          data-action={goal.status === 'paused' ? 'resume' : 'pause'}
+                          onClick={() => void toggleStatus(goal)}
+                        >
+                          <Icon name={goal.status === 'paused' ? 'play' : 'pause'} size={11} />
+                          <span>
+                            {t(
+                              goal.status === 'paused'
+                                ? 'superbot.side.goals.resume'
+                                : 'superbot.side.goals.pause',
+                            )}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="sb-goal-action is-complete"
+                          disabled={busy}
+                          data-testid={`superbot-goal-complete-${goal.id}`}
+                          onClick={() => void complete(goal)}
+                        >
+                          <Icon name="check" size={11} />
+                          <span>{t('superbot.side.goals.complete')}</span>
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      className="sb-goal-action is-danger"
+                      disabled={busy}
+                      data-testid={`superbot-goal-delete-${goal.id}`}
+                      onClick={() => void remove(goal)}
+                    >
+                      <Icon name="trash" size={11} />
+                      <span>{t('superbot.side.goals.delete')}</span>
+                    </button>
+                  </div>
+                </div>
+              </li>
+            )
+          })}
+        </ul>
+      )}
     </div>
   )
 }
@@ -839,12 +1090,14 @@ export default function SuperbotSidebar({
   snapshot,
   tab,
   revision,
+  onCommand,
   onTabChange,
   onCollapse,
 }: {
   snapshot: SuperbotSnapshot
   tab: SidebarTab
   revision: number
+  onCommand: SidebarCommand
   onTabChange: (tab: SidebarTab) => void
   onCollapse: () => void
 }) {
@@ -1029,6 +1282,9 @@ export default function SuperbotSidebar({
         aria-labelledby={`sb-side-tab-${active.id}`}
         tabIndex={-1}
       >
+        {tab === 'goals' ? (
+          <GoalsPanel goals={snapshot.goals} onCommand={onCommand} t={t} />
+        ) : null}
         {tab === 'schedules' ? (
           <SchedulesPanel
             view={schedules}
