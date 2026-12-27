@@ -463,11 +463,10 @@ impl SessionState {
                 eprintln!("anvil: session: native lifecycle restart reconciliation failed closed: {error}");
             }
             // PI-SUBAGENT-06 wires the isolated native adapter and automatic
-            // host projection behind the explicit native switch, but the
-            // execution gate stays fail-closed until the real isolated desktop
-            // acceptance and PI-SUBAGENT-09 regression are recorded. While the
-            // gate is closed the session registry is an `unavailable` adapter
-            // with the documented reason, exactly like PI-SUBAGENT-02..05.
+            // host projection behind the native switch (default native on the
+            // verified platform). Platform, switch, policy and lifecycle gate
+            // failures keep the session registry an `unavailable` adapter with
+            // the documented fail-closed reason and no silent legacy fallback.
             let reason = anvil_session::native_subagents::execution_block_reason(&data_dir);
             if anvil_session::native_subagents::native_execution_enabled()
                 && anvil_session::native_subagents::native_platform_supported()
@@ -2164,12 +2163,11 @@ pub struct AuditExportReport {
 // directory: `Service::open` gives it `<state_dir>/<session-id>` (an isolated
 // per-conversation folder under `~/.anvil/workspace`).
 
-/// Start the automatic native sub-agent observer (only when the explicit
-/// native switch is on and the native execution gate is open). It ticks once a
-/// second: bounded authoritative observation for live async runs, host
-/// deadlines, and at-most-one host wake per terminal run through the delivery
-/// ledger. Native execution stays fail-closed while the gate is off, so the
-/// loop is never started in the default legacy or blocked native state.
+/// Start the automatic native sub-agent observer (only when the native switch
+/// is on and the native execution gate is open on the verified platform). It
+/// ticks once a second: bounded authoritative observation for live async runs,
+/// host deadlines, and at-most-one host wake per terminal run through the
+/// delivery ledger. Legacy or unsupported-platform hosts never start it.
 pub(crate) fn spawn_native_observer(handle: AppHandle) {
     let _ = std::thread::Builder::new()
         .name("anvil-native-observer".into())
@@ -2585,7 +2583,7 @@ mod tests {
     }
 
     #[test]
-    fn the_native_switch_fails_closed_while_legacy_remains_the_default() {
+    fn the_native_switch_defaults_by_platform_fails_closed_and_rolls_back_to_legacy() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join(".tmp")
@@ -2594,28 +2592,33 @@ mod tests {
             .join("native-switch");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch dir");
+        // Absent switch follows the platform default: native on verified macOS
+        // arm64, legacy on every unsupported platform.
+        let default_mode = anvil_session::native_subagents::default_runtime_mode();
+        assert_eq!(anvil_session::native_subagents::read_mode(&dir), default_mode);
+        assert_eq!(
+            default_mode,
+            if anvil_session::native_subagents::native_platform_supported() {
+                anvil_session::native_subagents::SubagentRuntimeMode::Native
+            } else {
+                anvil_session::native_subagents::SubagentRuntimeMode::Legacy
+            }
+        );
         let state = SessionState::new(
             dir.join("sessions.sqlite"),
             dir.join("state"),
             dir.join("catalog.sqlite"),
         );
-        // Default (absent switch) is legacy: initialization succeeds exactly as
-        // before, with no native policy generated.
-        state.ensure().expect("legacy init");
+        state.ensure().expect("default init");
         assert!(!dir.join("pi-subagents").exists());
 
-        // Selecting native persists the switch, and real session opening now
-        // fails closed with the PI-SUBAGENT-05/06 gate reason (05 normalization
-        // recorded, native execution blocked until PI-SUBAGENT-06 UI).
+        // Explicit native switch without a usable bundled runtime fails closed
+        // with the honest platform/bundle reason on every supported host.
         anvil_session::native_subagents::write_mode(
             &dir,
             anvil_session::native_subagents::SubagentRuntimeMode::Native,
         )
         .expect("write switch");
-        assert_eq!(
-            anvil_session::native_subagents::read_mode(&dir),
-            anvil_session::native_subagents::SubagentRuntimeMode::Native
-        );
         let native = SessionState::new(
             dir.join("sessions.sqlite"),
             dir.join("state"),
@@ -2639,9 +2642,12 @@ mod tests {
                     .map_err(|error| error.to_wire().to_string())
             })
             .expect_err("native mode must fail closed");
-        assert!(error.contains("PI-SUBAGENT-05"), "{error}");
-        assert!(error.contains("PI-SUBAGENT-06"), "{error}");
-        assert!(error.contains("legacy"), "{error}");
+        assert!(error.contains("native Pi subagents"), "{error}");
+        if anvil_session::native_subagents::native_platform_supported() {
+            assert!(error.contains("bundled Pi runtime is unavailable"), "{error}");
+        } else {
+            assert!(error.contains("disabled on this platform"), "{error}");
+        }
         // Reads stay available.
         native
             .with_reader(|store| {
@@ -2651,9 +2657,7 @@ mod tests {
             })
             .expect("history remains readable");
 
-        // Rolling back to legacy restores the normal (non-blocked) path: the
-        // blocked reason disappears because the adapter is the regular bundled
-        // one or, in a test host without bundle resources, PATH discovery.
+        // An explicit persisted legacy switch is respected for rollback.
         anvil_session::native_subagents::write_mode(
             &dir,
             anvil_session::native_subagents::SubagentRuntimeMode::Legacy,
@@ -2817,6 +2821,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create scratch dir");
         let database = dir.join("sessions.sqlite");
+        // Keep this test focused on legacy-mode control refusals; absent
+        // switches default by platform and are covered above.
+        anvil_session::native_subagents::write_mode(
+            &dir,
+            anvil_session::native_subagents::SubagentRuntimeMode::Legacy,
+        )
+        .expect("legacy switch");
         let state = SessionState::new(
             database.clone(),
             dir.join("state"),
@@ -2954,6 +2965,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create scratch dir");
         let database = dir.join("sessions.sqlite");
+        // Keep this helper on the explicit legacy switch so guarded-dispatch
+        // tests exercise the legacy adapter refusal path; default native mode
+        // is covered separately.
+        anvil_session::native_subagents::write_mode(
+            &dir,
+            anvil_session::native_subagents::SubagentRuntimeMode::Legacy,
+        )
+        .expect("legacy switch");
         let state = SessionState::new(
             database.clone(),
             dir.join("state"),

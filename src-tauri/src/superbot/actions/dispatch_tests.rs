@@ -396,36 +396,89 @@ fn dispatch_prepare_rejects_invalid_or_unverifiable_requests_before_spawn() {
 }
 
 #[test]
-fn dispatch_prepare_fails_closed_while_the_native_execution_gate_is_closed() {
+fn dispatch_prepare_fails_closed_when_switch_policy_or_bundle_is_unavailable() {
     let dir = scratch("gate-closed");
     let (state, data) = gate_open_state(&dir);
     let now = pending::now_ms();
+
+    // An explicit persisted legacy switch is respected and refuses the native
+    // generic dispatcher before a token, approval card or process exists.
+    write_mode(&data, SubagentRuntimeMode::Legacy).expect("legacy switch");
     let error = host::prepare_with(&state, "dispatch_subagent", &valid_args(), now, ACTION_TTL_MS)
-        .expect_err("production gate is closed");
+        .expect_err("legacy switch must fail closed");
     assert!(
-        error.contains("native Pi subagents") && error.contains("disabled"),
-        "gate-closed refusal must carry the honest host reason: {error}"
+        error.contains("native") && error.contains("legacy"),
+        "legacy refusal must carry the honest host reason: {error}"
     );
     assert!(!error.contains("sbp-"), "no host token may be minted: {error}");
     assert_binding_dir_absent(&data);
 
-    // Without the explicit native switch (the default legacy mode) the same
-    // production path fails closed with the same honest gate reason.
-    write_mode(&data, SubagentRuntimeMode::Legacy).expect("legacy switch");
+    // A corrupt switch fails closed to legacy (never enables native).
+    std::fs::write(
+        anvil_session::native_subagents::switch_path(&data),
+        "{not json",
+    )
+    .expect("corrupt switch");
     let error = host::prepare_with(&state, "dispatch_subagent", &valid_args(), now, ACTION_TTL_MS)
-        .expect_err("legacy default also fails closed");
-    assert!(error.contains("disabled"), "legacy refusal: {error}");
+        .expect_err("corrupt switch must fail closed");
+    assert!(error.contains("legacy"), "corrupt switch refusal: {error}");
     assert_binding_dir_absent(&data);
 
-    // The test seam itself still validates platform, switch and policy; it only
-    // stands in for the closed execution constant when a temp policy is open.
+    // A tampered native policy fails closed instead of being overwritten.
     write_mode(&data, SubagentRuntimeMode::Native).expect("native switch");
-    let gate = subagent::ensure_gate(&state, false).expect_err("closed seam");
-    assert!(gate.contains("disabled"), "{gate}");
-    let open = subagent::ensure_gate(&state, true).expect("open temp policy");
+    anvil_session::native_subagents::prepare_native_state(&data).expect("native state");
+    std::fs::write(
+        data.join("pi-subagents/config.json"),
+        b"{\"autoResume\":true}\n",
+    )
+    .expect("tamper config");
+    let error = host::prepare_with(&state, "dispatch_subagent", &valid_args(), now, ACTION_TTL_MS)
+        .expect_err("tampered policy must fail closed");
+    assert!(
+        error.contains("refusing to overwrite") || error.contains("autoResume"),
+        "tampered policy refusal: {error}"
+    );
+    assert!(!error.contains("sbp-"), "no host token may be minted: {error}");
+    assert_binding_dir_absent(&data);
+
+    // Missing bundled runtime fails closed on the supported platform.
+    let dir2 = scratch("gate-no-bundle");
+    let data2 = dir2.join("data");
+    std::fs::create_dir_all(&data2).expect("data dir");
+    let catalog2 = dir2.join("catalog.sqlite");
+    seed_catalog(&catalog2, DEFAULT_MODELS);
+    let state2 = SessionState::new(
+        data2.join("sessions.sqlite"),
+        data2.join("state"),
+        catalog2,
+    );
+    write_mode(&data2, SubagentRuntimeMode::Native).expect("native switch");
+    let error = host::prepare_with(&state2, "dispatch_subagent", &valid_args(), now, ACTION_TTL_MS)
+        .expect_err("missing bundle must fail closed");
+    assert!(
+        error.contains("bundled Pi") || error.contains("native Pi subagents"),
+        "missing bundle refusal: {error}"
+    );
+    assert_binding_dir_absent(&data2);
+    state2.shutdown();
+
+    // The gate seam validates platform, switch and policy; production is now
+    // enabled, so the seam no longer flips a closed constant.
+    let dir3 = scratch("gate-seam");
+    let (state3, data3) = gate_open_state(&dir3);
+    let open = subagent::ensure_gate(&state3, true).expect("open temp policy");
     assert_eq!(open.pi_version, "1.11.0");
+    let open_production = subagent::ensure_gate(&state3, false).expect("production enabled");
+    assert_eq!(open_production.pi_version, "1.11.0");
+    write_mode(&data3, SubagentRuntimeMode::Legacy).expect("legacy switch");
+    let legacy = subagent::ensure_gate(&state3, false).expect_err("legacy seam fails closed");
+    assert!(legacy.contains("legacy"), "{legacy}");
+    state3.shutdown();
+
     state.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+    let _ = std::fs::remove_dir_all(&dir3);
 }
 
 #[test]
@@ -564,7 +617,8 @@ fn dispatch_policy_source_stays_narrow_and_native_state_keeps_extension_controls
     let policy_text = std::fs::read_to_string(PathBuf::from(&roots.native_root).join("policy.json"))
         .expect("policy.json");
     let policy: Value = serde_json::from_str(&policy_text).expect("policy json");
-    assert_eq!(policy["executionEnabled"], json!(false));
+    assert_eq!(policy["executionEnabled"], json!(true));
+    assert_eq!(policy["blockedBy"], json!([]));
     assert_eq!(policy["defaultSubagentContext"], json!("fresh"));
     assert_eq!(policy["ambientExtensions"], json!("deny"));
     assert_eq!(policy["capabilityCeiling"]["denyExtensions"], json!(false));

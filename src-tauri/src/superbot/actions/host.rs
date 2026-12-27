@@ -280,8 +280,8 @@ fn draft(
     }
 }
 
-/// Prepare one action against the given session state and clock. Production
-/// always calls this with the native execution gate closed.
+/// Prepare one action against the given session state and clock. Platform,
+/// native switch, policy and lifecycle gates are enforced in `ensure_gate`.
 pub(super) fn prepare_with(
     session: &SessionState,
     name: &str,
@@ -292,9 +292,9 @@ pub(super) fn prepare_with(
     prepare_with_gate(session, name, args, now_ms, ttl_ms, false)
 }
 
-/// Same as [`prepare_with`], with an explicit gate-open seam used only by the
-/// isolated real-process tests. Platform, switch, policy and model validation
-/// are still enforced inside `ensure_gate`/`validate_model_thinking`.
+/// Same as [`prepare_with`], with an explicit gate-open seam for isolated
+/// real-process tests. Platform, switch, policy and model validation are still
+/// enforced inside `ensure_gate`/`validate_model_thinking`.
 pub(super) fn prepare_with_gate(
     session: &SessionState,
     name: &str,
@@ -473,8 +473,8 @@ fn prepare_dispatch_subagent(
         subagent::MAX_TIMEOUT_MS as i64,
     )? as u64;
     let validated = subagent::validate_model_thinking(session, &model, &thinking)?;
-    // Production fails closed while the host native execution gate is closed;
-    // the test seam still validates platform, native switch, policy lifecycle.
+    // Production and the test seam both validate platform, native switch,
+    // policy and lifecycle; failures fail closed before any token/process.
     subagent::ensure_gate(session, gate_open)?;
 
     let args = json!({
@@ -511,7 +511,7 @@ fn prepare_dispatch_subagent(
         .map(|value| format!("，标签“{}”", redact_text(value, 80)))
         .unwrap_or_default();
     let preview = format!(
-        "分派{verb}子代理（模式 {}，只读角色 {agent}，fresh 上下文）：模型 {}，思考 {}，超时 {timeout_ms}ms{label_note}；任务简报：{}。仅使用 Anvil 内置 Pi 与硬化的原生策略，不继承主 Bot 工具/浏览器/连接器/凭据；需本机 UI 一次性确认，原生执行门禁关闭时明确失败。",
+        "分派{verb}子代理（模式 {}，只读角色 {agent}，fresh 上下文）：模型 {}，思考 {}，超时 {timeout_ms}ms{label_note}；任务简报：{}。仅使用 Anvil 内置 Pi 与硬化的原生策略，不继承主 Bot 工具/浏览器/连接器/凭据；需本机 UI 一次性确认；平台未验证、显式 legacy 或原生策略/生命周期校验失败时明确失败关闭。",
         mode.as_str(),
         validated.full_id,
         validated.thinking,

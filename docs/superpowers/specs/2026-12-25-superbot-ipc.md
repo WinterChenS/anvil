@@ -1,6 +1,6 @@
 # 超级 Bot 宿主 IPC 与动作契约
 
-2026-12-25 立项；2026-12-26 SUPERBOT-GATE 按已落地实现核对更新。本文是宿主、前端与合约测试共同的契约说明，不再使用“草案默认 10 分钟”“命令未注册”“前端未写”等停工现场的过期描述。实现核对范围：`src-tauri/src/superbot/`、`src-tauri/src/lib.rs`、`src-tauri/src/desktop.rs`、`src-tauri/permissions/anvil.toml`、`src-tauri/capabilities/main.json`、`src-tauri/tests/host_contract.rs`、`frontend/src/pages/superbot/`。
+2026-12-25 立项；2026-12-26 SUPERBOT-GATE 按已落地实现核对更新；2026-12-27 SUPERBOT-BROWSER-FIX 更新原生默认引擎、终态反馈与观察重试。本文是宿主、前端与合约测试共同的契约说明，不再使用“草案默认 10 分钟”“命令未注册”“前端未写”等停工现场的过期描述。实现核对范围：`src-tauri/src/superbot/`、`src-tauri/src/lib.rs`、`src-tauri/src/desktop.rs`、`src-tauri/permissions/anvil.toml`、`src-tauri/capabilities/main.json`、`src-tauri/tests/host_contract.rs`、`frontend/src/pages/superbot/`。
 
 - **命令已注册且只授信主窗口**：`superbot_snapshot`、`superbot_command`、`superbot_submit_credential` 在 `desktop.rs` 的 invoke handler 与 `lib.rs::APP_COMMANDS` 中登记；`permissions/anvil.toml` 只新增最小权限 `allow-superbot-snapshot`、`allow-superbot-command`、`allow-superbot-submit-credential`，`capabilities/main.json` 只把它们授给 `main` webview（浏览器子 webview 没有权限），`tests/host_contract.rs` 断言三处清单一致。
 - **`anvil://superbot-changed` 只是失效信号**：宿主在配置、消息、任务、审批变化或工作取消后发出；UI 收到后重新调用 `superbot_snapshot()`，不从事件负载读取业务结果。读取失败必须可见，不把未知展示成空/0，也不静默重试写操作。
@@ -8,6 +8,8 @@
 - **默认启用但空闲无副作用**：新安装 `enabled=true`，但发送消息前不启动 Pi、不跑调度 tick（`proactive` 默认关闭）、不读会话账本、不创建 `<dataDir>/superbot/state.json`；显式停用后同样不启动任何工作；退出时只有真正取消/改变了任务才写存储。
 - **前端已实现**：`/superbot` 是独立懒加载路由（`frontend/src/pages/superbot/`），只通过上述两条命令和失效事件工作；不硬编码 TTL，只用宿主 `expiresAt`。宿主发出 `anvil://browser-show` 时，页面在右侧打开宿主拥有的浏览器面板并上报 `browser_bounds`，专用隔离标签因此在同一右侧面板可见；排队/运行中的浏览器任务会锁定面板保持可见，等待接管的任务保持打开但用户可收起；离开页面、失焦、隐藏或卸载时发送 `visible:false` 归还控制并把面板矩形归零。
 - **浏览器控制消息**：CORE 通过任务内 `mpsc::Receiver<Value>` 发送 `{type:'steer',text}`、`{type:'stop'}`、`{type:'handoff',reason?}`；接收端断开也按停止处理（并兼容 `{type:'visible',visible:false}` / `hidden` 等显式停止形状）。`stop` 或页面隐藏/离开会取消规划子进程并不再执行剩余计划；`host.check` 与 bridge 绑定校验失败时安全暂停/接管，不重放结果不确定的写入。
+- **浏览器终态反馈主 Bot**：`finish_browser_task` 在 `completed`/`handoff`/`failed` 时把有界、脱敏的结构化终态结果写入 `queue_result` 并唤醒 worker（header/详情沿用同类子任务结果语义），用户主动 `stopped` 与已停止任务的迟到结果永不交付/不重复。handoff 保留净化后的 `credentialRequest` 附件，文本说明需要用户接管页面或填写凭证卡（不含凭证值/页面正文/secret）；failed 明确写浏览器任务失败与有界脱敏原因。主 Bot 系统提示与任务上下文说明显著标注：只有 `queued/running` 实时浏览器任务可 steer/stop，`handoff/completed/failed/stopped` 为终态，不得 steer/stop 或声称仍在运行；收到终态结果需向用户简述实际结果与下一步（handoff 说明接管/凭证卡，failed 说明原因与建议），除非用户明确要求或方案有实质变化不要重复派发同一任务。对终态任务的 steer/stop 返回清晰安全错误（单 `superbot:` 前缀，无重复前缀、无副作用）。
+- **瞬态观察重试**：`browser/operator.rs` 的纯分类器只把页面未加载完成、snapshot 超时、页面到宿主通道沉默、导航中归为瞬态；`observe_with_pointer` 最多额外重试 2 次（间隔 600 ms，有界总等待），每次重试前重查 host-block；安全/丢失/隐藏/tab-gate/策略/凭证/过期引用错误立即 fail-closed handoff，不重试；失败后沿用既有 forced handoff 与主 Bot 终态反馈。Page guard/stale-ref/sensitive-action/清理语义不变。
 - 从普通输入实测会话时间只保留粗粒度时间戳，不保存键盘字符；UI 只在 `enabled && proactive` 时发送 `{type:'activity'}`，且不含按键/文本内容。
 
 ---
@@ -140,7 +142,7 @@ type SuperbotCommand =
 - 未知 `type`、缺少/类型非法的已知字段返回 `Err(String)`；未知的额外字段按实现被忽略。
 - `configure` 字段缺省保持原值；`idleMinutes` 必须是 1..=1440 的整数；任意 `configure` 会重置空闲计时。`enabled=false` 立即取消浏览器/动作任务、清空内存审批与排队输入，但保留消息、任务与未决事项记录。
 - `send` 在 `enabled=false` 或队列已满（上限 32）时返回错误且不启动 Pi/不写状态；空文本（裁剪空白后）返回错误。
-- `steer`/`handoff` 只接受运行中或排队的浏览器任务；对不存在、非浏览器或已结束任务返回 `Err`。`stop` 对任意活动任务生效（browser 活动态为 queued/running；action 与 subagent 另含 awaiting_approval），不存在的任务或已结束任务返回 `Err`；省略 `taskId` 停止全部活动任务。停止 `subagent` 会通过宿主取消路径终止已校验归属的 dispatcher/runner 并标记 binding cancelled（不交付迟到结果）；停用或应用退出同样取消活动子代理。
+- `steer`/`handoff` 只接受运行中或排队的浏览器任务；对不存在、非浏览器或已结束任务返回 `Err`（终态任务错误明确写出 `已结束（handoff|completed|failed|stopped）` 与不能补充要求/接管/停止，提示向用户说明当前结果，且不产生副作用）。`stop` 对任意活动任务生效（browser 活动态为 queued/running；action 与 subagent 另含 awaiting_approval），不存在的任务或已结束任务返回 `Err`；省略 `taskId` 停止全部活动任务。停止 `subagent` 会通过宿主取消路径终止已校验归属的 dispatcher/runner 并标记 binding cancelled（不交付迟到结果）；停用或应用退出同样取消活动子代理。
 - `decide` 一次性：审批在 `now >= expiresAt` 时返回过期错误、移除该审批并把等待确认的 action 任务标为 stopped，不执行任何副作用；拒绝同样停止任务且无副作用；批准后 action 任务变为 running 并只执行宿主保存的 prepared，`execute` 再次校验 token、动作名、公开参数、前置条件和 `approved=true`，拒绝或冲突都会消耗 token 并需要重新准备。
 - `choose_pending` 只来自本机受信主窗口（没有模型路径）。`optionIndex` 必须是 0 基 JSON 整数且在 `pending[id].options` 范围内；未启用、队列已满、id 不存在/已被选择、序号非法或重放都返回 `Err` 且无任何副作用（不删事项、不写历史、不追加消息、不入队、不落盘、不发事件）。成功时原子地：移除该 pending → 追加一条有界 `pendingHistory`（脱敏）→ 追加真实 `role:'user'` 消息（所选选项文本）→ 经与 `send` 相同的 `queue_user` 路径入队一次真实用户回合 → 落盘并返回最新快照。已选事项不再参与主动跟进（从 `pending` 移除，并把其脱敏内容键记入 `followed` 去重）。
 - `activity` 只在 `enabled && proactive` 时更新活动时间戳；不保存任何内容。
@@ -189,7 +191,7 @@ interface SuperbotCredentialResult { // 成功返回值只有这些，不含任�
 }
 ```
 
-最多 8 个 operation；`action` 的 `name` 必须在能力清单内、`args` 必须是对象且由 `actions::prepare` 严格校验（拒绝未知键如 `approved`/权限覆盖）；`requiresApproval` 由 `actions::prepare` 决定，缺省按 true 处理。模型不能提交 `approved`/`decide`/token/任意 execute；网页步骤只能通过 `browser` 操作派给专用子代理。子任务结果经有界队列（上限 32）回到同一主 Bot，用户消息优先于子任务结果。
+最多 8 个 operation；`action` 的 `name` 必须在能力清单内、`args` 必须是对象且由 `actions::prepare` 严格校验（拒绝未知键如 `approved`/权限覆盖）；`requiresApproval` 由 `actions::prepare` 决定，缺省按 true 处理。模型不能提交 `approved`/`decide`/token/任意 execute；网页步骤只能通过 `browser` 操作派给专用子代理；浏览器终态 `completed`/`handoff`/`failed` 结果也经同一有界队列（上限 32）回到主 Bot 并唤醒自动回复，用户消息优先。
 
 ## 主动跟进
 
@@ -205,11 +207,11 @@ interface SuperbotCredentialResult { // 成功返回值只有这些，不含任�
 - `dispatch_subagent` 动作（`permission: approval`，需本机 UI 一次性确认，TTL 仍为 5 分钟）只分派只读通用子代理：`mode` 必须显式 `sync|async`（无默认），`agent` 为 `scout`（默认）或 `reviewer`（`worker`/写权限/fork/worktree/外部 CLI 不开放），`model` 必须是宿主目录中精确 `provider/id`（拒绝 `inherit`、裸 id、歧义/不可用模型和带 thinking 后缀），`thinking` 必须显式且受模型支持，`brief` 为唯一传入的 fresh 简报（≤4000 字符，绑定 SHA-256 摘要），`label`（≤80）与 `timeoutMs`（1000–1800000，缺省 600000）可选。
 - 主 Bot 的 Pi 进程保持无工具隔离（`--no-tools -ne --no-mcp --no-session` 等）；宿主为一次分派启动独立的 Anvil 内置 Pi 1.11.0 + pi-subagents 0.91.0 dispatcher，使用硬化 native policy、每次分派生成的精确请求策略扩展、`--tools subagent` 与隔离 HOME/agent/temp/workspace；不暴露 Anvil 浏览器/shell/连接器/bridge/worker 工具或凭据，`extensionBindings` 在 schema、策略扩展和 native disabledFeatures 中均被拒绝/禁用。分派策略在子进程启动前强制精确角色/模式/模型/思考/label/timeout 与简报摘要；模型偏离调用被拒绝且不产生子进程。
 - 同一 Super Bot 时间线只允许一个活动（queued/running/awaiting_approval）子代理任务。同步结果经有界结果队列回到主 Bot（用户输入始终优先）；异步启动后由宿主 observer 以既有一次性 delivery ledger 只认领一次 `host_wake`，结果同样进入同一队列，不自动重试/重放、不调用 Pi `resume`；重启未完成任务标记 `interrupted by restart` 不重跑。结果文本/证据不含简报正文、子任务输出或思考文本（测试断言）。
-- **原生执行门禁当前关闭**（`native_execution_enabled()==false`，默认运行时开关 `legacy`）：生产 `dispatch_subagent` 在 `prepare` 阶段即失败关闭并返回诚实原因，不会生成审批卡或启动进程；`actions::catalog()` 仍如实列出动作并在说明/能力行标注门禁关闭时失败。测试通过隔离的 gate-open seam（临时 native 策略 + staged bundled Pi）验证真实同步/异步分派；门禁与默认开关未被本任务翻转。
+- **原生执行默认启用（2026-12-27 SUPERBOT-BROWSER-FIX 更新）**：`native_execution_enabled()==true`；`runtime-mode.json` 缺失时默认运行时在 `native_platform_supported()`（macOS arm64）为 `native`，其他平台为 `legacy`；显式 persisted `legacy` 与损坏/未知/错误 schema 开关 fail-closed 到 `legacy`。生产 `dispatch_subagent`/`browser-operator` 仍逐次校验平台、switch、policy 预检、lifecycle gate 与 `autoResume:false`；不支持平台或显式 legacy 在 `prepare` 阶段失败关闭并返回诚实原因，不生成审批卡或启动进程；已验证平台默认 `native` 且 policy/lifecycle 通过时正常进入批准/执行路径。测试通过隔离的 gate-open seam（临时 native 策略 + staged bundled Pi）验证真实同步/异步分派；平台/策略/开关失败路径仍 fail-closed。
 
 ## 已知实现限制（不声称完成）
 
 - `superbot/state.json` 的 200 条消息上限会裁剪最旧条目，尚无独立长期归档/分页；若要长期保留策略需单独设计。
 - 浏览器专用子代理依赖主窗口内 `/superbot` 页面在收到 `anvil://browser-show` 后打开右侧面板并上报矩形；`AppHost::prepare` 等待面板挂载有 3 秒上限，超时则取消任务并向 UI 显示失败。真实桌面/WebView2、真实 Pi 模型与真实连接器/渠道账号仍需真机验收（见 `docs/evidence/superbot-gate/decision.md`）。
 - Linux 的嵌入式原生浏览器面板本来就不可用（既有平台限制），专用浏览器子代理会 fail-closed。
-- PI-SUBAGENT-08 通用子代理生产路径仍受原生执行门禁阻塞（macOS 真实桌面验收、Windows/Linux 真机与用户翻转决定未完成）；`dispatch_subagent` 仅支持只读角色，`worker`、fork、worktree、外部 CLI、workflow 脚本和 `extensionBindings` 保持禁用。真实隔离桌面与真实模型/凭据验收仍 BLOCKED（见 `docs/evidence/pi-subagent-08/decision.md`）。
+- 原生执行默认仅在已验证平台（macOS arm64）启用；Windows/Linux/macOS x64 仍由平台门禁 fail-closed 并保持 legacy fallback。真实桌面与真实模型复验（含浏览器修复后 handoff/failed 反馈与瞬态重试）留待后续任务（见 `docs/evidence/superbot-full-flow/browser-fix.md`）；`dispatch_subagent` 仅支持只读角色，`worker`、fork、worktree、外部 CLI、workflow 脚本和 `extensionBindings` 保持禁用。

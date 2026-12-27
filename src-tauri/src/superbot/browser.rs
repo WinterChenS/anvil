@@ -162,21 +162,29 @@ fn bundled_pi(app: &AppHandle) -> Result<Arc<BundledPi>, String> {
     Err("superbot browser: 本机 bundled Pi 尚未就绪".to_string())
 }
 
-/// Browser task execution backend. Production keeps `native_execution_enabled()`
-/// false, so the legacy planner is the default; the native `browser-operator`
-/// path only opens when that explicit host constant is true (or through the
-/// internal/test `gate_open` seam passed to the native inner function).
+/// Browser task execution backend. Production selects the native
+/// `browser-operator` path when native execution is enabled on the verified
+/// platform and the runtime switch is native (the default there). Unsupported
+/// platforms and an explicit persisted legacy switch keep the legacy planner;
+/// native failures fail closed with no silent legacy fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BrowserBackend {
     Legacy,
     Native,
 }
 
-/// Pure native-vs-legacy decision helper so the default legacy fallback is
-/// testable without a Tauri app or process.
+/// Pure native-vs-legacy decision helper so backend selection is testable
+/// without a Tauri app or process.
 #[must_use]
-pub(super) fn browser_backend(native_enabled: bool) -> BrowserBackend {
-    if native_enabled {
+pub(super) fn browser_backend(
+    native_enabled: bool,
+    platform_supported: bool,
+    mode: anvil_session::native_subagents::SubagentRuntimeMode,
+) -> BrowserBackend {
+    if native_enabled
+        && platform_supported
+        && mode == anvil_session::native_subagents::SubagentRuntimeMode::Native
+    {
         BrowserBackend::Native
     } else {
         BrowserBackend::Legacy
@@ -200,11 +208,12 @@ fn task_dir(app: &AppHandle) -> PathBuf {
 
 /// Browser sub-agent entry promised by the module interface.
 ///
-/// Production defaults to the legacy planner path while
-/// `native_execution_enabled()==false`. When the gate is open, the task runs
-/// through the host-controlled native `browser-operator` lifecycle instead;
-/// any gate/policy/platform/bundle failure there fails closed rather than
-/// silently falling back to the legacy planner.
+/// On the verified platform with the default (or explicit) native runtime
+/// switch, the task runs through the host-controlled native `browser-operator`
+/// lifecycle; unsupported platforms and an explicit persisted `legacy` switch
+/// keep the legacy planner fallback. Any gate/policy/platform/bundle failure
+/// on the native path fails closed rather than silently falling back to the
+/// legacy planner.
 ///
 /// Both paths hold one `BrowserTaskGuard`; the native path owns its dedicated
 /// tab/tool server/generated files/runner cleanup, while the legacy path keeps
@@ -218,7 +227,9 @@ pub(super) fn run(
     let goal = validate_goal(goal)?;
     let _guard = BrowserTaskGuard::acquire()?;
     let native_enabled = anvil_session::native_subagents::native_execution_enabled();
-    match browser_backend(native_enabled) {
+    let platform_supported = anvil_session::native_subagents::native_platform_supported();
+    let mode = anvil_session::native_subagents::read_mode(&app_data_dir(app));
+    match browser_backend(native_enabled, platform_supported, mode) {
         BrowserBackend::Legacy => run_legacy(app, &goal, control, progress),
         BrowserBackend::Native => {
             native::run_native(app, &goal, control, progress, native_enabled)
@@ -226,7 +237,16 @@ pub(super) fn run(
     }
 }
 
-/// Legacy planner path (default while the native execution gate is closed).
+/// Data directory used to resolve the persisted runtime-mode switch; matches
+/// the native/superbot paths with a temp fallback so selection stays testable.
+fn app_data_dir(app: &AppHandle) -> PathBuf {
+    app.try_state::<HostState>()
+        .map(|state| state.config.data_dir.clone())
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| std::env::temp_dir().join("anvil-superbot"))
+}
+
+/// Legacy planner path (unsupported platforms or explicit persisted legacy).
 fn run_legacy(
     app: &AppHandle,
     goal: &str,

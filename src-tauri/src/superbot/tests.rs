@@ -974,6 +974,12 @@ fn browser_tasks_are_owned_steerable_stoppable_and_hand_off_safely() {
         !user_and_results.iter().any(|prompt| prompt.contains("late result")),
         "stopped task result must not reach main bot"
     );
+    assert!(
+        !user_and_results
+            .iter()
+            .any(|prompt| prompt.contains("子任务结果（查报价）")),
+        "user-stopped browser task must not queue a terminal result"
+    );
 
     // Handoff returns {handoff:true} and marks the task handoff.
     backend.push_browser_immediate(json!({
@@ -1086,7 +1092,7 @@ fn browser_tasks_are_owned_steerable_stoppable_and_hand_off_safely() {
 }
 
 #[test]
-fn native_browser_outcomes_map_to_completed_handoff_and_failed_without_queue() {
+fn browser_terminal_outcomes_queue_safe_results_and_wake_main_bot() {
     let dir = test_dir("native-outcomes");
     let (backend, _inspect) = FakeBackend::new();
     let (reasoner, requests) = FakeReasoner::new();
@@ -1094,7 +1100,7 @@ fn native_browser_outcomes_map_to_completed_handoff_and_failed_without_queue() {
     let sb = make_superbot(&dir, backend.clone(), reasoner.clone(), now);
     configure(&sb, now, json!({ "enabled": true }));
 
-    // Outcome done => completed task and queued result to the main Bot.
+    // Outcome done => completed task, queued result and main-Bot follow-up reply.
     backend.push_browser_immediate(json!({
         "summary": "已完成报价",
         "tabId": "tab-owned-done",
@@ -1103,6 +1109,7 @@ fn native_browser_outcomes_map_to_completed_handoff_and_failed_without_queue() {
         "reply": "开始查价",
         "operations": [{ "op": "browser", "title": "完成测试", "goal": "查报价" }]
     }));
+    reasoner.push_value(json!({ "reply": "报价已完成，向用户汇报", "operations": [] }));
     sb.command(json!({ "type": "send", "text": "完成场景" }), now)
         .expect("send done");
     wait_idle(&sb, now + 100);
@@ -1116,11 +1123,23 @@ fn native_browser_outcomes_map_to_completed_handoff_and_failed_without_queue() {
         .clone();
     assert_eq!(done["status"], json!("completed"), "{done}");
     assert_eq!(done["detail"], json!("已完成报价"));
+    let done_id = done["id"].as_str().expect("done task id");
     assert!(requests.lock().unwrap().iter().any(|request| request
         .prompt
-        .contains("子任务结果（完成测试）：已完成报价")));
+        .contains(&format!("子任务结果（完成测试）：已完成报价"))));
+    assert!(requests.lock().unwrap().iter().any(|request| request
+        .prompt
+        .contains(&format!("{done_id}"))
+        && request.prompt.contains("status=completed")));
+    assert!(
+        role_texts(&snap, "assistant")
+            .iter()
+            .any(|text| text == "报价已完成，向用户汇报"),
+        "{snap}"
+    );
 
-    // Outcome handoff => handoff task, tab kept open, credential sanitized, no queue.
+    // Outcome handoff => handoff task, sanitized credential attachment, and a
+    // queued result that tells the main Bot the user must take over/fill the card.
     backend.push_browser_immediate(json!({
         "handoff": true,
         "summary": "登录需要用户接管",
@@ -1145,6 +1164,10 @@ fn native_browser_outcomes_map_to_completed_handoff_and_failed_without_queue() {
     reasoner.push_value(json!({
         "reply": "打开登录页",
         "operations": [{ "op": "browser", "title": "接管测试", "goal": "打开登录页" }]
+    }));
+    reasoner.push_value(json!({
+        "reply": "需要您接管登录页并填写凭证卡",
+        "operations": []
     }));
     sb.command(json!({ "type": "send", "text": "接管场景" }), now + 200)
         .expect("send handoff");
@@ -1171,20 +1194,42 @@ fn native_browser_outcomes_map_to_completed_handoff_and_failed_without_queue() {
         !handoff_serialized.contains("SYNTHETIC-CREDENTIAL-HANDOFF-SENTINEL"),
         "{handoff_serialized}"
     );
+    let handoff_requests: Vec<String> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request.prompt.clone())
+        .collect();
+    let handoff_prompt = handoff_requests
+        .iter()
+        .find(|prompt| prompt.contains("子任务结果（接管测试）"))
+        .expect("handoff result must be queued to the main Bot");
+    assert!(handoff_prompt.contains("交由用户接管"), "{handoff_prompt}");
+    assert!(handoff_prompt.contains("登录需要用户接管"), "{handoff_prompt}");
+    assert!(handoff_prompt.contains("填写凭证卡"), "{handoff_prompt}");
+    assert!(handoff_prompt.contains("status=handoff"), "{handoff_prompt}");
+    assert!(!handoff_prompt.contains("SYNTHETIC-CREDENTIAL-HANDOFF-SENTINEL"));
+    let snapshot_text = serde_json::to_string(&snap).unwrap();
+    assert!(!snapshot_text.contains("SYNTHETIC-CREDENTIAL-HANDOFF-SENTINEL"));
     assert!(
-        !requests
-            .lock()
-            .unwrap()
+        role_texts(&snap, "assistant")
             .iter()
-            .any(|request| request.prompt.contains("子任务结果（接管测试）")),
-        "handoff must not queue a result to the main Bot"
+            .any(|text| text == "需要您接管登录页并填写凭证卡"),
+        "{snap}"
     );
 
-    // Outcome blocked/failed Err => failed task, tab closed, no queue.
-    backend.push_browser_failure("browser-operator blocked: policy refuses this action");
+    // Outcome blocked/failed => failed task and a bounded/redacted failure
+    // result queued to the main Bot for explanation and next step.
+    backend.push_browser_failure(
+        "browser-operator blocked: policy refuses this action; Authorization: Bearer SYNTHETIC-FAIL-SECRET",
+    );
     reasoner.push_value(json!({
         "reply": "尝试受阻任务",
         "operations": [{ "op": "browser", "title": "失败测试", "goal": "受阻目标" }]
+    }));
+    reasoner.push_value(json!({
+        "reply": "浏览器任务失败，建议改用其他方式",
+        "operations": []
     }));
     sb.command(json!({ "type": "send", "text": "失败场景" }), now + 400)
         .expect("send failed");
@@ -1198,21 +1243,147 @@ fn native_browser_outcomes_map_to_completed_handoff_and_failed_without_queue() {
         .expect("failed task")
         .clone();
     assert_eq!(failed["status"], json!("failed"), "{failed}");
+    let failed_id = failed["id"].as_str().expect("failed task id");
+    let failed_detail = failed["detail"].as_str().unwrap_or_default();
+    assert!(failed_detail.contains("policy refuses this action"), "{failed}");
+    assert!(failed_detail.contains("***"), "{failed}");
+    assert!(!failed_detail.contains("SYNTHETIC-FAIL-SECRET"), "{failed}");
+    let failed_prompt = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request.prompt.clone())
+        .find(|prompt| prompt.contains("子任务结果（失败测试）"))
+        .expect("failed result must be queued to the main Bot");
+    assert!(failed_prompt.contains("浏览器任务失败"), "{failed_prompt}");
+    assert!(failed_prompt.contains("policy refuses this action"), "{failed_prompt}");
+    assert!(failed_prompt.contains("***"), "{failed_prompt}");
+    assert!(!failed_prompt.contains("SYNTHETIC-FAIL-SECRET"), "{failed_prompt}");
+    assert!(failed_prompt.contains(&format!("{failed_id}")), "{failed_prompt}");
+    assert!(failed_prompt.contains("status=failed"), "{failed_prompt}");
+    let snapshot_text = serde_json::to_string(&snap).unwrap();
+    assert!(!snapshot_text.contains("SYNTHETIC-FAIL-SECRET"));
     assert!(
-        failed["detail"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("policy refuses this action"),
-        "{failed}"
-    );
-    assert!(
-        !requests
-            .lock()
-            .unwrap()
+        role_texts(&snap, "assistant")
             .iter()
-            .any(|request| request.prompt.contains("子任务结果（失败测试）")),
-        "blocked/failed task must not queue a result"
+            .any(|text| text == "浏览器任务失败，建议改用其他方式"),
+        "{snap}"
     );
+
+    sb.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn terminal_browser_task_steer_and_stop_are_rejected_with_clear_single_prefix_errors() {
+    let dir = test_dir("terminal-errors");
+    let (backend, _inspect) = FakeBackend::new();
+    let (reasoner, requests) = FakeReasoner::new();
+    let now = utc_ms(2026, 1, 5, 3, 30);
+    let sb = make_superbot(&dir, backend.clone(), reasoner.clone(), now);
+    configure(&sb, now, json!({ "enabled": true }));
+
+    backend.push_browser_immediate(json!({
+        "handoff": true,
+        "summary": "登录需要用户接管",
+        "metrics": {}
+    }));
+    reasoner.push_value(json!({
+        "reply": "打开登录页",
+        "operations": [{ "op": "browser", "title": "接管错误测试", "goal": "打开登录页" }]
+    }));
+    sb.command(json!({ "type": "send", "text": "开始" }), now)
+        .expect("send handoff");
+    wait_idle(&sb, now + 100);
+    let snap = snapshot(&sb, now + 100);
+    let task = snap["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["title"] == json!("接管错误测试"))
+        .expect("handoff task")
+        .clone();
+    let task_id = task["id"].as_str().expect("task id").to_string();
+    assert_eq!(task["status"], json!("handoff"));
+
+    let steer_error = sb
+        .command(
+            json!({ "type": "steer", "taskId": task_id, "text": "继续" }),
+            now + 200,
+        )
+        .expect_err("steer terminal task must fail");
+    assert!(
+        steer_error.contains(&format!("任务 {task_id} 已结束（handoff）"))
+            && steer_error.contains("不能补充要求")
+            && steer_error.contains("请向用户说明当前结果"),
+        "{steer_error}"
+    );
+    assert!(!steer_error.contains("superbot: superbot:"), "{steer_error}");
+    let stop_error = sb
+        .command(json!({ "type": "stop", "taskId": task_id }), now + 200)
+        .expect_err("stop terminal task must fail");
+    assert!(
+        stop_error.contains(&format!("任务 {task_id} 已结束（handoff）"))
+            && stop_error.contains("不能停止")
+            && stop_error.contains("请向用户说明当前结果"),
+        "{stop_error}"
+    );
+
+    // Model-issued terminal steer/stop become one clear system line each, with
+    // no duplicated `superbot:` prefix and no side effects on the task.
+    reasoner.push_value(json!({
+        "reply": "错误地继续操作终态任务",
+        "operations": [
+            { "op": "steer", "taskId": task_id, "text": "继续" },
+            { "op": "stop", "taskId": task_id }
+        ]
+    }));
+    sb.command(json!({ "type": "send", "text": "错误操作" }), now + 300)
+        .expect("send terminal control attempt");
+    wait_idle(&sb, now + 400);
+    let snap = snapshot(&sb, now + 400);
+    let system_lines = role_texts(&snap, "system");
+    let steer_line = system_lines
+        .iter()
+        .find(|line| line.contains("无法补充任务"))
+        .expect("terminal steer system error");
+    assert!(
+        steer_line.contains(&format!("任务 {task_id} 已结束（handoff）"))
+            && steer_line.contains("不能补充要求")
+            && steer_line.contains("请向用户说明当前结果"),
+        "{steer_line}"
+    );
+    assert!(!steer_line.contains("superbot: superbot:"), "{steer_line}");
+    let stop_line = system_lines
+        .iter()
+        .find(|line| line.contains("无法停止任务"))
+        .expect("terminal stop system error");
+    assert!(
+        stop_line.contains(&format!("任务 {task_id} 已结束（handoff）"))
+            && stop_line.contains("不能停止")
+            && stop_line.contains("请向用户说明当前结果"),
+        "{stop_line}"
+    );
+    assert!(!stop_line.contains("superbot: superbot:"), "{stop_line}");
+    let final_task = snap["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == json!(task_id))
+        .expect("task still present")
+        .clone();
+    assert_eq!(final_task["status"], json!("handoff"), "terminal state unchanged");
+    // The terminal task id/status stay visible in the main Bot prompt context.
+    let prompt = requests
+        .lock()
+        .unwrap()
+        .last()
+        .expect("last prompt")
+        .prompt
+        .clone();
+    assert!(prompt.contains(&task_id), "{prompt}");
+    assert!(prompt.contains("status=handoff"), "{prompt}");
+    assert!(prompt.contains("任务说明："), "{prompt}");
 
     sb.shutdown();
     let _ = std::fs::remove_dir_all(&dir);

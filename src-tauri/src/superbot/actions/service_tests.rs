@@ -143,6 +143,15 @@ fn fake_bundle(dir: &Path) -> Arc<BundledPi> {
 fn test_state(dir: &Path, allow_runtime_open: bool) -> (SessionState, PathBuf, PathBuf) {
     let database = dir.join("sessions.sqlite");
     let catalog = dir.join("catalog.sqlite");
+    // These service tests exercise legacy conversation actions with a dummy
+    // bundle; keep them on the explicit legacy switch so native platform/policy
+    // validation is not involved. Native browser/subagent paths are covered by
+    // their focused suites.
+    anvil_session::native_subagents::write_mode(
+        dir,
+        anvil_session::native_subagents::SubagentRuntimeMode::Legacy,
+    )
+    .expect("legacy switch");
     let state = SessionState::new(database.clone(), dir.join("state"), catalog.clone());
     if allow_runtime_open {
         state.set_pi(&Ok(fake_bundle(dir)));

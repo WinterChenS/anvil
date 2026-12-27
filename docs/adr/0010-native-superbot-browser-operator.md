@@ -1,7 +1,7 @@
 # ADR 0010：Super Bot 浏览器任务改用宿主管控的原生 `browser-operator` 子代理
 
 - 日期：2026-12-26
-- 状态：已采纳（B1 只落 ADR 与原生策略/角色允许；运行时接线在 B2/B3，生产原生门禁保持关闭）
+- 状态：已采纳（B1–B4 已接线；2026-12-27 `SUPERBOT-BROWSER-FIX` 在已验证平台默认启用原生浏览器 operator 并桥接终态 handoff/failed 反馈，真桌面复验留待后续任务）
 - 取代：无（替换 Super Bot 自研浏览器 planner/control 循环的后续方向；普通 Agent 浏览器路径不变）
 - 影响任务：SUPERBOT-BROWSER-01（本 ADR + 策略/角色/补偿控制 + 测试），后续 B2/B3 运行时接线与真桌面验收
 
@@ -42,8 +42,9 @@ Super Bot 现在的浏览器任务由宿主自研的 planner/control 循环驱�
 2. **工具与终态由宿主钉死。** `browser-operator` 角色只允许单个 `browser` 工具；浏览器工具
    扩展由宿主在隔离 native agent 目录按任务生成，并带 per-task token/绑定文件，只连到该任务
    专属隔离标签页/目标，不回退到 `active_tab`，也不加载到普通 Pi。子代理返回结构化
-   `outcome: done | handoff | blocked`：`done` → 完成；`handoff` → 保留标签页、不排主 Bot
-   结果；`blocked` → 失败；缺失/非法 structured output 一律失败，不假成功、不自动重试。
+   `outcome: done | handoff | blocked`：`done` → 完成；`handoff` → 保留标签页，并把有界脱敏终态结果
+   发回主 Bot；`blocked` → 失败并同样反馈主 Bot（用户主动 stop 不排结果）；缺失/非法 structured
+   output 一律失败，不假成功、不自动重试。
 3. **本 ADR 的策略/安全改动只限原生 `pi-subagents` 策略面（B1）。**
    - `NATIVE_ALLOWED_AGENTS` 新增 `browser-operator`；`NATIVE_ROLE_TOOLS` 仅给它
      `["browser"]`；`NATIVE_ALLOWED_TOOLS` 新增 `browser`。`reviewer`/`scout`/`worker`
@@ -62,17 +63,21 @@ Super Bot 现在的浏览器任务由宿主自研的 planner/control 循环驱�
      项目信任仍是 untrusted（`--no-approve`、`projectTrust:"untrusted"`）；策略扩展仍拒绝
      越权父工具/启动选项/模型发起的 resume/steer/stop；浏览器扩展只允许宿主生成在隔离 native
      目录并带 per-task 绑定；`NATIVE_ALLOWED_PARENT_TOOLS` 不新增 browser/steer/stop；
-     原生执行门禁 `native_execution_enabled()==false`、默认运行时 `legacy`、`autoResume:false`、
-     高级能力默认关闭、平台门禁仅 macOS arm64 均保持不变。
-   - `POLICY_VERSION` 升到 `2026-12-26.7`，标记这次策略修订；旧 `policy.json`/`settings.json`
-     仍按既有 fail-closed 规则拒绝静默覆盖，需要显式迁移。
+     `autoResume:false`、高级能力默认关闭、平台门禁仅 macOS arm64 均保持不变；
+     `native_execution_enabled()` 自 2026-12-27 `SUPERBOT-BROWSER-FIX` 起为 `true`，默认运行时在
+     `native_platform_supported()`（macOS arm64）为 `native`，其他平台为 `legacy`
+     （不支持平台与显式 persisted `legacy` 仍 fail-closed/保留 legacy fallback）。
+   - `POLICY_VERSION` 在 B1 升到 `2026-12-26.7`；2026-12-27 `SUPERBOT-BROWSER-FIX`
+     升至 `2026-12-27.8` 记录 `executionEnabled:true` 与 `blockedBy:[]`。旧
+     `policy.json`/`settings.json` 仍按既有 fail-closed 规则拒绝静默覆盖，需要显式迁移。
 4. **普通 Agent 浏览器路径 100% 不变。** `/rpc`、`active_tab`、`anvil-browser` CLI、风险/审计/
    配置、普通 Agent 的工具/扩展加载全部不改；`browser-operator` 只是原生 policy/ceiling 中
    的新角色，不进入 Super Bot 通用 `ALLOWED_DISPATCH_AGENTS`（仍为 `scout`/`reviewer`），
    也不影响普通浏览器逻辑。
-5. **旧自研 planner 在原生门禁关闭期间保留 fallback。** 在用户明确决定、B2/B3 运行时接线与
-   真桌面验收完成前，默认仍走 legacy 规划器；原生门禁不打开。之后按验收结果决定切换或移除
-   旧 planner/control 代码。
+5. **旧自研 planner 仅保留为未验证平台/显式 legacy 的 fallback。** 2026-12-27
+   `SUPERBOT-BROWSER-FIX` 起，已验证平台默认运行时为 `native`，浏览器任务默认走原生
+   `browser-operator`；不支持平台与显式 persisted `legacy` 继续使用 legacy planner，原生路径
+   自身失败 fail-closed（不静默回退）。真桌面复验完成后再决定是否移除旧 planner/control 代码。
 6. **B1 不做运行时接线。** 本任务只落 ADR、策略/角色/补偿控制与单元测试；per-task agent
    markdown、宿主浏览器工具扩展/loopback 绑定、native dispatch/终态映射、steer/stop 接线
    与真桌面/真实模型验收在 B2/B3 实现。
@@ -87,7 +92,7 @@ Super Bot 现在的浏览器任务由宿主自研的 planner/control 循环驱�
 | `subagents.defaultExtensions` / 角色 `extensions` | 保持 `[]` | `validate_settings_value` 精确角色集合/工具/`[]` 校验是承重测试；拒绝非空扩展、`subagentOnlyExtensions` 覆盖键、未知角色、扩大工具、nested/inherit 放松 |
 | `extension-bindings` / `extensionBindings` | 保持禁用/拒绝 | 每任务走 agent 文件 + `subagentOnlyExtensions` 路径，不需重新开启 extensionBindings |
 | 父工具与项目信任 | 不变 | 策略扩展仍白名单父工具、拒绝 forbidden launch options、`--no-approve`、`projectTrust:"untrusted"` |
-| 原生执行门禁/平台 | 不变 | `native_execution_enabled()==false`、默认 `legacy`、平台仅 macOS arm64、Windows/Linux deferred |
+| 原生执行门禁/平台 | 2026-12-27 起默认启用已验证平台 | `native_execution_enabled()==true`；默认运行时 `native` 仅 macOS arm64，其他平台 `legacy`；显式 `legacy` 保留；平台门禁仍 fail-closed |
 | 普通 Agent 浏览器 | 不变 | `/rpc`、active_tab、`anvil-browser` CLI、风险/审计/配置不动 |
 
 ## 后果与风险
@@ -111,12 +116,15 @@ Super Bot 现在的浏览器任务由宿主自研的 planner/control 循环驱�
 - **风险：凭证自动填充。** 已保存凭证的宿主自动填充/复用（后续 §3B）必须留在宿主侧按精确
   origin 解密并填入匹配字段，不暴露给模型/planner/观察/事件/快照/日志；缺字段/OTP/失败则
   handoff。
-- **风险：门禁与平台未决。** 生产 `native_execution_enabled()` 仍 `false`、平台仍仅
-  macOS arm64；开 gate 与 Windows 10 验收口径需用户明确决定。未来如需 Windows/Linux 原生
-  执行，必须先实现并验证对应平台监督/清理机制，不得静默放宽。
-- **回滚**：撤掉本 ADR 与策略改动（`browser-operator`/`browser` 允许、`denyExtensions:false`、
-  `POLICY_VERSION`）即可回到 PI-SUBAGENT-03 的 `denyExtensions:true` 规范 ceiling；原生门禁
-  本就关闭，回滚不影响 legacy 浏览器 planner 与普通 Agent 浏览器路径。
+- **风险/限制：平台与真桌面复验。** 2026-12-27 `SUPERBOT-BROWSER-FIX` 在已验证平台
+  （macOS arm64）默认启用 `native_execution_enabled()==true` 与 `native` 默认运行时；
+  Windows/Linux/macOS x64 仍由平台门禁 fail-closed 并保留 legacy fallback。真桌面/真实模型
+  复验留待后续任务（见 `docs/evidence/superbot-full-flow/browser-fix.md`）。未来如需
+  Windows/Linux 原生执行，必须先实现并验证对应平台监督/清理机制，不得静默放宽。
+- **回滚**：显式写入 `runtime-mode.json {"schema":1,"mode":"legacy"}` 即回到 legacy 运行时
+  （浏览器任务回退 legacy planner；generic native subagent 控制/lifecycle 拒绝）；撤掉本 ADR
+  与策略改动（`browser-operator`/`browser` 允许、`denyExtensions:false`、`POLICY_VERSION`）
+  可回到 PI-SUBAGENT-03 的 `denyExtensions:true` 规范 ceiling；普通 Agent 浏览器路径不受影响。
 
 ## B3a 实施记录（SUPERBOT-BROWSER-03）
 
@@ -133,8 +141,9 @@ Super Bot 现在的浏览器任务由宿主自研的 planner/control 循环驱�
   （宿主发起的可信停止，不改写终态 binding）；PI-07 受信任 UI 审批台账的 steer/stop/
   handoff 与实时 steer 文件收件箱留给 B3b；B3a 对 `steer` 控制消息明确在进度中显示
   “B3b 接入中”并保持任务继续，不静默丢弃。
-- 生产门禁与默认路径不变：`native_execution_enabled()==false`、默认 legacy planner；
-  gate 打开但平台/原生开关/策略/模型/宿主会话不可用时直接 fail-closed，不静默回退。
+- **历史记录（B3a 当时）：** `native_execution_enabled()==false`、默认 legacy planner；gate
+  打开但平台/原生开关/策略/模型/宿主会话不可用时直接 fail-closed，不静默回退。此状态已被
+  2026-12-27 `SUPERBOT-BROWSER-FIX` 取代（见上方决策/下方更新）。
 
 ## B3b 实施记录（SUPERBOT-BROWSER-03）
 
@@ -162,9 +171,10 @@ Super Bot 现在的浏览器任务由宿主自研的 planner/control 循环驱�
   每次轮询接收控制并驱动 `control_browser_session_run`：`steer` 成功/失败只产生有界安全
   progress（不回显 steer 文本/secret、不终止活跃任务）；`stop` 经 Stop helper/验证终止后
   关闭自有标签页并返回 stopped（不产生迟到结果/wake）；`handoff` 经 Stop helper/验证终止后
-  `keep_open=true` 保留标签页并返回 handoff（不排主 Bot 队列）；`hidden`/`lost` 强制 handoff
-  保留标签页；`command_visible(false)`/`cancel_browser_tasks` 仍发送 stop 并清理关闭；mpsc
-  断开走宿主验证终止并关闭。
+  `keep_open=true` 保留标签页并返回 handoff（2026-12-27 起 handoff/failed 终态结果进入有界
+  结果队列反馈主 Bot；用户 stopped 不排结果）；`hidden`/`lost` 强制 handoff 保留标签页；
+  `command_visible(false)`/`cancel_browser_tasks` 仍发送 stop 并清理关闭；mpsc 断开走宿主
+  验证终止并关闭。
 - **进度/UI 安全化**：native 进度继续通过既有 `progress` 回调/`apply_browser_progress`
   更新 task kind=`browser` 的 status/detail/step/tabId；detail 由 B2 的步骤/方法/成功标志 +
   经 B2 清理的页面 title + origin+path 组成，native 再次剥离 URL query/fragment 并经
@@ -189,12 +199,14 @@ Super Bot 现在的浏览器任务由宿主自研的 planner/control 循环驱�
 
 ## 旧 planner 回退/移除计划
 
-- **当前（B1）**：默认 `legacy`，旧 Super Bot 浏览器 planner/control 保持原状作为 fallback。
-- **B2/B3**：实现宿主浏览器工具桥、per-task agent/扩展/绑定、native async dispatch、
+- **历史（B1）**：默认 `legacy`，旧 Super Bot 浏览器 planner/control 保持原状作为 fallback。
+- **历史（B2/B3）**：实现宿主浏览器工具桥、per-task agent/扩展/绑定、native async dispatch、
   `structuredOutput.outcome` 终态映射、PI-04 生命周期/ledger/deadline/清理与 PI-07 steer/stop；
-  用 gate seam/临时验收构建验证，默认门禁仍关闭。
-- **后续**：用户明确决定并完成真桌面/真实模型验收后，再按任务决定切换默认路径及移除
-  `superbot/browser/pi.rs`、`browser/plan.rs` 与大部分 `runner.rs`/`control.rs`；在那之前不删。
+  用 gate seam/临时验收构建验证，当时默认门禁仍关闭。
+- **当前（2026-12-27 `SUPERBOT-BROWSER-FIX`）**：已验证平台默认运行时改为 `native`，浏览器
+  默认走原生 `browser-operator`；不支持平台与显式 persisted `legacy` 保留旧 planner fallback。
+  真桌面/真实模型复验完成后，再按任务决定是否移除 `superbot/browser/pi.rs`、
+  `browser/plan.rs` 与大部分 `runner.rs`/`control.rs`；在那之前不删。
 
 ## 为什么不选其它方案
 
@@ -240,3 +252,33 @@ Super Bot 现在的浏览器任务由宿主自研的 planner/control 循环驱�
 - `browser-operator` 生成提示增加一行简短用法提示（原生 select 用 `fill` 选项文本/value、
   checkbox/radio/switch 用 `click` 并以观察行 state 字段确认、contenteditable 用 `fill` +
   `press Enter`）。12 个允许方法、参数校验、敏感关键词/密码/验证码 handoff 与安全边界不变。
+
+
+## SUPERBOT-BROWSER-FIX 更新（2026-12-27）
+
+本更新关闭用户反馈的浏览器任务根因缺口（完整证据见
+`docs/evidence/superbot-full-flow/browser-fix.md`）：
+
+- **默认启用原生引擎**：`native_execution_enabled()` 返回 `true`；`runtime-mode.json` 缺失时
+  `read_mode` 在 `native_platform_supported()`（macOS arm64）返回 `native`，其他平台返回
+  `legacy`；损坏/未知/错误 schema 仍 fail-closed 到 `legacy`；显式 persisted `legacy` 继续
+  被尊重。浏览器 `run` 仅在 `native_execution_enabled() && native_platform_supported()` 且
+  模式为 `native` 时选 native，未验证平台与显式 `legacy` 保留 legacy planner；native 路径失败
+  仍 fail-closed，不静默回退。`POLICY_VERSION` 升到 `2026-12-27.8`，`policy.json`
+  `executionEnabled:true`、`blockedBy:[]`。`autoResume:false`、审批/TTL、隔离、单飞、
+  `browser-operator` 仅 `browser` 工具、平台 fail-closed 均未放宽。
+- **终态结果反馈主 Bot**：`finish_browser_task` 对 `completed`/`handoff`/`failed` 写入有界结果
+  队列并唤醒 worker（用户主动 `stopped` 与迟到结果仍不交付）；文本/详情经脱敏与长度上限，
+  handoff 保留净化后的凭证附件并提示用户接管/填写凭证卡（不含值/页面正文/secret），failed
+  明确说明浏览器任务失败原因。主 Bot 系统提示与 `build_prompt` 任务说明明确仅
+  `queued/running` 任务可 steer/stop，终态任务不得 steer/stop 或声称仍在运行，收到终态结果
+  必须向用户说明实际结果与下一步（handoff 说明接管/凭证卡，failed 说明原因与建议），无新理由
+  不要重复派发同一任务；终态错误信息单前缀、清晰安全。
+- **瞬态观察重试**：`browser/operator.rs` 新增纯分类器
+  `classify_observation_failure`（页面未加载完成 / snapshot 超时 / 页面到宿主通道沉默 /
+  导航中为瞬态）与 `ObservationCore::observe_with_pointer` 有界重试（最多 2 次额外尝试，间隔
+  600 ms）；安全/丢失/隐藏/tab-gate/策略/页面凭证、host-block 错误立即永久 handoff，不重试；
+  失败后沿用既有 forced handoff 与主 Bot 反馈。page-guard/stale-ref/sensitive-action 检查、
+  清理语义与 10 分钟总上限不变。
+- **限制**：本任务未做真实桌面/真实模型验收（后续任务）；真实 Windows/Linux/macOS x64 原生
+  执行仍未验证并保持 fail-closed。

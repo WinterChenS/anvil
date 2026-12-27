@@ -175,7 +175,7 @@ pub(super) const ACTIONS: &[ActionDef] = &[
     },
     ActionDef {
         name: "dispatch_subagent",
-        description: "通过宿主受限服务分派一个通用只读子代理：显式 sync/async、显式模型/思考、fresh 简报、父会话隔离；需本机 UI 一次性确认，不暴露浏览器/连接器/宿主 shell，原生执行门禁关闭时明确失败。",
+        description: "通过宿主受限服务分派一个通用只读子代理：显式 sync/async、显式模型/思考、fresh 简报、父会话隔离；需本机 UI 一次性确认，不暴露浏览器/连接器/宿主 shell；平台未验证、显式 legacy 或原生策略/生命周期校验失败时明确失败关闭。",
         category: "subagents",
         permission: "approval",
         requires_approval: true,
@@ -435,7 +435,7 @@ pub(super) fn capabilities_value() -> Value {
         {
             "id": "subagents", "title": "子代理", "access": "confirm",
             "actions": ["dispatch_subagent"],
-            "note": "通过宿主受限服务分派只读通用子代理（scout/reviewer、fresh 简报、显式 sync/async、显式模型/思考）；需一次性确认；原生执行门禁关闭或平台未验证时明确失败关闭，不提供浏览器/连接器/shell/脚本入口。"
+            "note": "通过宿主受限服务分派只读通用子代理（scout/reviewer、fresh 简报、显式 sync/async、显式模型/思考）；需一次性确认；平台未验证、显式 legacy 或原生策略/生命周期校验失败时明确失败关闭，不提供浏览器/连接器/shell/脚本入口。"
         },
         {
             "id": "settings", "title": "设置", "access": "guide",

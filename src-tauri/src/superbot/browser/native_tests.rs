@@ -607,17 +607,29 @@ fn run(
 // ---------------------------------------------------------------------------
 
 #[test]
-fn legacy_is_the_default_and_native_only_opens_when_the_gate_is_true() {
+fn native_backend_selection_requires_enabled_platform_and_native_mode() {
+    use anvil_session::native_subagents::{
+        default_runtime_mode, native_execution_enabled, native_platform_supported,
+    };
     assert!(
-        !anvil_session::native_subagents::native_execution_enabled(),
-        "production native execution gate must stay closed"
+        native_execution_enabled(),
+        "production native execution gate must be enabled"
     );
-    assert_eq!(browser_backend(false), BrowserBackend::Legacy);
-    assert_eq!(browser_backend(true), BrowserBackend::Native);
+    assert_eq!(browser_backend(false, true, SubagentRuntimeMode::Native), BrowserBackend::Legacy);
+    assert_eq!(browser_backend(true, false, SubagentRuntimeMode::Native), BrowserBackend::Legacy);
+    assert_eq!(browser_backend(false, false, SubagentRuntimeMode::Legacy), BrowserBackend::Legacy);
+    assert_eq!(browser_backend(true, true, SubagentRuntimeMode::Legacy), BrowserBackend::Legacy);
+    assert_eq!(browser_backend(true, true, SubagentRuntimeMode::Native), BrowserBackend::Native);
+    // Fresh hosts follow the platform default; unsupported platforms and an
+    // explicit persisted legacy switch stay on the legacy planner fallback.
+    let fresh = browser_backend(native_execution_enabled(), native_platform_supported(), default_runtime_mode());
     assert_eq!(
-        browser_backend(anvil_session::native_subagents::native_execution_enabled()),
-        BrowserBackend::Legacy,
-        "production default must be legacy"
+        fresh,
+        if native_platform_supported() {
+            BrowserBackend::Native
+        } else {
+            BrowserBackend::Legacy
+        }
     );
 
     // Explicit native browser timeout: 10 min, below the PI-04 30-min cap and
@@ -1622,7 +1634,7 @@ fn dispatch_scope_keeps_browser_operator_out_of_generic_and_separates_owner_sess
 #[test]
 fn browser_dispatch_rejections_fail_before_any_process_or_gate_bypass() {
     let dir = scratch("dispatch-rejections");
-    let state = model_state(&dir);
+    let (state, data) = native_gate_state(&dir);
 
     // Browser scope rejects every agent except browser-operator, sync mode and
     // missing labels before touching the gate/process.
@@ -1675,14 +1687,15 @@ fn browser_dispatch_rejections_fail_before_any_process_or_gate_bypass() {
     let error = subagent::dispatch_browser(&state, &request, None).expect_err("small timeout");
     assert!(error.contains("timeoutMs"), "{error}");
 
-    // A valid browser request still fails closed at the closed native gate:
-    // never falls back to the legacy planner or spawns a process.
+    // A valid browser request still fails closed on an explicit persisted
+    // legacy switch: never falls back to the legacy planner or spawns a process.
+    write_mode(&data, SubagentRuntimeMode::Legacy).expect("legacy switch");
     let mut request = browser_request("goal");
     request.gate_open = false;
-    let error = subagent::dispatch_browser(&state, &request, None).expect_err("gate closed");
+    let error = subagent::dispatch_browser(&state, &request, None).expect_err("legacy switch");
     assert!(
-        error.contains("disabled") || error.contains("blocked"),
-        "gate-closed refusal must be explicit: {error}"
+        error.contains("native") && error.contains("legacy"),
+        "legacy-switch refusal must be explicit: {error}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1811,10 +1824,13 @@ fn preflight_native_browser_requires_gate_policy_bundle_and_settings() {
     let (state, data) = native_gate_state(&dir);
     let goal = "查报价";
 
-    // Closed seam fails closed (never legacy fallback).
+    // The gate-open seam never bypasses platform/switch/policy validation:
+    // an explicit legacy switch still fails closed.
+    write_mode(&data, SubagentRuntimeMode::Legacy).expect("legacy");
     let error = super::native::preflight_native_browser(&state, false, goal)
-        .expect_err("closed gate");
-    assert!(error.contains("disabled"), "{error}");
+        .expect_err("legacy switch must fail closed even through seam");
+    assert!(error.contains("legacy"), "{error}");
+    write_mode(&data, SubagentRuntimeMode::Native).expect("native");
 
     // Missing settings with multiple catalog models fails closed (ambiguous).
     let error = super::native::preflight_native_browser(&state, true, goal)

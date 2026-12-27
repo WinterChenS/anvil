@@ -1,18 +1,21 @@
-//! Versioned native `pi-subagents` policy and the default-off mode switch.
+//! Versioned native `pi-subagents` policy and the platform-default mode switch.
 //!
 //! PI-SUBAGENT-02 pins the bundled `pi-subagents 0.91.0` package and generates
-//! the host-owned configuration it will use when native mode is eventually
-//! approved. The switch is persistent and defaults to [`SubagentRuntimeMode::Legacy`];
-//! native execution stays blocked until PI-SUBAGENT-03 (permission hardening)
-//! and PI-SUBAGENT-04 (host-owned lifecycle) pass their gates.
+//! the host-owned configuration it uses in native mode. The persistent switch
+//! defaults to [`SubagentRuntimeMode::Native`] on the verified native platform
+//! (`native_platform_supported()`, macOS arm64) and to
+//! [`SubagentRuntimeMode::Legacy`] on every unsupported platform; an explicit
+//! persisted `legacy` switch rolls back. Corrupt/unreadable switches fail
+//! closed to `legacy`.
 //!
 //! ADR 0010 adds the `browser-operator` native role and its single host-pinned
 //! `browser` tool allowance. The capability ceiling keeps `denyExtensions:false`
 //! so the host-generated per-task `subagentOnlyExtensions` browser provider can
 //! load; ambient extensions remain denied by `defaultExtensions: []`, every
 //! role's `extensions: []` override, the disabled `extension-bindings` feature,
-//! the untrusted project scope and the policy extension. The native execution
-//! gate stays closed and the default runtime stays `legacy`.
+//! the untrusted project scope and the policy extension. Native execution is
+//! enabled by default on verified platforms; unsupported platforms keep the
+//! fail-closed platform policy and the legacy runtime.
 //!
 //! Everything this module writes lives under `<data_dir>/pi-subagents/`. It
 //! never edits the legacy `extensions/subagent` source, user agents/prompts,
@@ -45,7 +48,7 @@ pub const POLICY_EXTENSION_FILE: &str = "anvil-native-policy.mjs";
 pub const HOME_DIR: &str = "home";
 /// Policy revision; bumping it requires an explicit migration, never a silent
 /// overwrite of an existing config.
-pub const POLICY_VERSION: &str = "2026-12-26.7";
+pub const POLICY_VERSION: &str = "2026-12-27.8";
 pub const EXPECTED_PI_VERSION: &str = "1.11.0";
 pub const EXPECTED_PI_SUBAGENTS_VERSION: &str = "0.91.0";
 
@@ -112,19 +115,16 @@ pub const FORBIDDEN_APPROVAL_ACTIONS: [&str; 8] = [
 /// Maximum lifetime of a one-shot approval request (staleness bound).
 pub const APPROVAL_MAX_TTL_MS: u64 = 10 * 60 * 1000;
 
-/// Reason real conversations fail closed when the native switch is selected.
+/// Reason native conversations fail closed when the platform, switch, policy or
+/// lifecycle gate is unavailable.
 ///
-/// PI-SUBAGENT-03 (permission hardening), PI-SUBAGENT-04 (host-owned lifecycle
-/// and supervisor), PI-SUBAGENT-05 (adapter event/model normalization and
-/// layered evidence), PI-SUBAGENT-06 (UI, trusted controls and automatic
-/// wiring), PI-SUBAGENT-07 (explicit opt-in advanced orchestration; workflow
-/// scripts still refused) and PI-SUBAGENT-09 (macOS arm64 automated full
-/// regression) are implemented and covered by tests, but the explicit native
-/// execution gate stays closed: the macOS GUI session is not safely launchable
-/// for real isolated desktop acceptance, PI-SUBAGENT-08 superbot integration
-/// is pending a user decision, and Windows/Linux cross-platform acceptance is
-/// unverified. The default runtime switch stays `legacy`.
-pub const EXECUTION_BLOCKED_REASON: &str = "native Pi subagents chat execution remains disabled: PI-SUBAGENT-05 adapter/model normalization, PI-SUBAGENT-06 UI/controls/wiring, PI-SUBAGENT-07 advanced orchestration capabilities (explicit opt-in switches default off; host-trusted steer/targeted stop/explicit resume behind switches; workflow scripts still refused) and PI-SUBAGENT-09 macOS-arm64 automated regression are implemented, but real isolated desktop acceptance is blocked by the unavailable macOS GUI session, PI-SUBAGENT-08 superbot integration and the ADR 0010 native browser-operator runtime wiring/acceptance are pending a user decision, and Windows/Linux cross-platform acceptance remains unverified; keep the runtime switch at legacy and native execution disabled";
+/// Native execution is enabled by default on the verified macOS arm64 platform
+/// and fails closed elsewhere instead of silently falling back to the legacy
+/// runtime. Hardened isolation, `autoResume:false`, default-off advanced
+/// capabilities, the host-owned lifecycle gate and the single-flight browser
+/// guard remain mandatory; there is no silent legacy fallback on a supported
+/// platform when the native policy, bundle or lifecycle gate fails.
+pub const EXECUTION_BLOCKED_REASON: &str = "native Pi subagents execution requires the verified platform, a valid host-owned native policy and the host lifecycle gate; an explicit legacy runtime switch is respected, unsupported platforms fail closed to legacy, and native failures in native mode fail closed without silent legacy fallback; autoResume:false and default-off advanced capabilities remain mandatory";
 
 /// Reason native execution fails closed on platforms where host-supervised
 /// runner ownership and cleanup are not implemented and verified.
@@ -327,12 +327,25 @@ pub fn switch_path(data_dir: &Path) -> PathBuf {
     data_dir.join(NATIVE_ROOT).join(SWITCH_FILE)
 }
 
-/// Persistent mode switch. Absent, unreadable or unknown content reads as
-/// legacy: the default is off and corruption can never enable native mode.
+/// Default runtime mode when `runtime-mode.json` is absent: native on the
+/// verified platform, legacy everywhere else. An explicit persisted `legacy`
+/// switch stays respected.
+#[must_use]
+pub const fn default_runtime_mode() -> SubagentRuntimeMode {
+    if native_platform_supported() {
+        SubagentRuntimeMode::Native
+    } else {
+        SubagentRuntimeMode::Legacy
+    }
+}
+
+/// Persistent mode switch. Absent content reads as [`default_runtime_mode`];
+/// unreadable, corrupt, wrong-schema or unknown content fails closed to
+/// legacy so corruption can never enable native mode.
 #[must_use]
 pub fn read_mode(data_dir: &Path) -> SubagentRuntimeMode {
     let Ok(text) = std::fs::read_to_string(switch_path(data_dir)) else {
-        return SubagentRuntimeMode::Legacy;
+        return default_runtime_mode();
     };
     let Ok(file) = serde_json::from_str::<SwitchFile>(&text) else {
         return SubagentRuntimeMode::Legacy;
@@ -363,15 +376,15 @@ pub fn write_mode(data_dir: &Path, mode: SubagentRuntimeMode) -> Result<(), Stri
     Ok(())
 }
 
-/// Whether native execution is permitted. Always false in PI-SUBAGENT-02:
-/// PI-SUBAGENT-03/04 gates have not passed, so even a valid native switch
-/// must fail closed in real conversations.
+/// Whether native execution is permitted. Enabled by default on the verified
+/// platform; `native_platform_supported()`, the runtime switch, policy
+/// preflight and the host lifecycle gate still fail closed per call.
 #[must_use]
 pub const fn native_execution_enabled() -> bool {
-    false
+    true
 }
 
-/// Reason real conversations fail closed when native mode is selected.
+/// Reason real conversations fail closed when native mode cannot execute.
 #[must_use]
 pub fn execution_block_reason(data_dir: &Path) -> String {
     let platform_note = match ensure_native_platform_supported() {
@@ -2201,12 +2214,9 @@ pub fn prepare_native_state(data_dir: &Path) -> Result<NativePolicyState, String
         "hostControlCommands": ["native_subagents_status", "native_subagents_control"],
         "automaticWiringEnabled": true,
         "automaticWiringVersion": 1,
-        "blockedBy": [
-            "PI-SUBAGENT-06-desktop-acceptance",
-            "PI-SUBAGENT-07-desktop-acceptance",
-            "PI-SUBAGENT-08",
-            "PI-SUBAGENT-09",
-        ],
+        // Native execution is enabled by default on the verified platform;
+        // no blocker remains recorded in the generated policy metadata.
+        "blockedBy": [],
         "piVersion": EXPECTED_PI_VERSION,
         "piSubagentsVersion": EXPECTED_PI_SUBAGENTS_VERSION,
         "autoResume": false,
@@ -2397,8 +2407,8 @@ pub fn mount_native_provider_state(data_dir: &Path) -> Result<Vec<String>, Strin
 }
 
 /// Environment additions for an isolated native Pi spawn. Provider state
-/// mounting into the isolated agent dir is deferred to PI-SUBAGENT-03/04; real
-/// native execution stays blocked until then.
+/// mounting into the isolated agent dir is explicit (`mount_native_provider_state`);
+/// callers still revalidate platform, switch, policy and lifecycle gates.
 pub fn native_environment(
     bundle: &BundledPi,
     data_dir: &Path,
@@ -2443,13 +2453,10 @@ pub fn native_environment(
     ])
 }
 
-/// Startup/load assertions for native mode (diagnostic only: real execution
-/// stays blocked by [`EXECUTION_BLOCKED_REASON`]). Validates the bundled
-/// versions/entry, generates the isolated policy state and checks the expected
-/// tool/command surface constants.
 /// Host-side preflight assertions for the hardened native policy. Validates
 /// bundle resources, generated config/settings/policy extension, launch flags
-/// and the fail-closed execution gate.
+/// and the enabled execution state (platform/switch/lifecycle still fail
+/// closed per call with [`EXECUTION_BLOCKED_REASON`] and the platform policy).
 pub fn preflight_native_policy(
     bundle: &BundledPi,
     data_dir: &Path,
@@ -2513,8 +2520,11 @@ pub fn preflight_native_policy(
     {
         return Err("native launch args do not load the host policy extension".to_string());
     }
-    if state.policy.get("executionEnabled") != Some(&Value::Bool(false)) {
-        return Err("native policy must keep executionEnabled=false until real isolated desktop acceptance and PI-SUBAGENT-09 pass (PI-SUBAGENT-06 UI/controls/wiring are recorded)".to_string());
+    if state.policy.get("executionEnabled") != Some(&Value::Bool(native_execution_enabled())) {
+        return Err(format!(
+            "native policy executionEnabled must match native_execution_enabled()={} (native execution enabled on the verified platform with fail-closed platform/lifecycle gates)",
+            native_execution_enabled()
+        ));
     }
     if state.policy.get("lifecycleEnabled") != Some(&Value::Bool(true))
         || state.policy.get("lifecycleVersion") != Some(&Value::from(1))
@@ -2569,8 +2579,8 @@ pub fn preflight_native_policy(
     })
 }
 
-/// Startup/load assertions for native mode (diagnostic only: real execution
-/// stays blocked by [`EXECUTION_BLOCKED_REASON`]).
+/// Startup/load assertions for native mode (diagnostic; execution still
+/// revalidates the platform, switch and lifecycle gate on every call).
 pub fn startup_check(bundle: &BundledPi, data_dir: &Path) -> Result<String, String> {
     let preflight = preflight_native_policy(bundle, data_dir)?;
     let _env = native_environment(bundle, data_dir)?;
@@ -2709,9 +2719,20 @@ mod tests {
     }
 
     #[test]
-    fn the_mode_switch_defaults_off_and_round_trips_with_rollback() {
+    fn the_mode_switch_defaults_by_platform_and_round_trips_with_rollback() {
         let root = scratch("switch");
-        assert_eq!(read_mode(&root), SubagentRuntimeMode::Legacy);
+        // Absent switch uses the platform default: native on the verified
+        // platform, legacy everywhere else. Explicit persisted legacy stays
+        // respected and wrong-schema/corrupt files fail closed to legacy.
+        assert_eq!(read_mode(&root), default_runtime_mode());
+        assert_eq!(
+            default_runtime_mode(),
+            if native_platform_supported() {
+                SubagentRuntimeMode::Native
+            } else {
+                SubagentRuntimeMode::Legacy
+            }
+        );
         write_mode(&root, SubagentRuntimeMode::Native).expect("write native");
         assert_eq!(read_mode(&root), SubagentRuntimeMode::Native);
         write_mode(&root, SubagentRuntimeMode::Legacy).expect("rollback");
@@ -2756,7 +2777,8 @@ mod tests {
         assert_eq!(state.config["worktree"], Value::Bool(false));
         assert_eq!(state.config["missions"]["enabled"], Value::Bool(false));
         assert_eq!(state.config["scheduledRuns"]["enabled"], Value::Bool(false));
-        assert_eq!(state.policy["executionEnabled"], Value::Bool(false));
+        assert_eq!(state.policy["executionEnabled"], Value::Bool(true));
+        assert_eq!(state.policy["blockedBy"], json!([]));
         assert_eq!(state.policy["configSha256"], state.config_sha256.as_str());
         let config_path = data.join("pi-subagents/config.json");
         assert!(config_path.is_file());
@@ -3117,15 +3139,12 @@ mod tests {
     }
 
     #[test]
-    fn native_execution_stays_blocked_even_with_a_valid_policy() {
-        let root = scratch("blocked");
+    fn native_execution_is_enabled_with_a_valid_policy_and_fails_closed_on_tamper() {
+        let root = scratch("enabled");
         let data = root.join("data");
         let state = prepare_native_state(&data).expect("state");
-        assert!(!native_execution_enabled());
-        assert_eq!(
-            state.policy["blockedBy"],
-            json!(["PI-SUBAGENT-06-desktop-acceptance", "PI-SUBAGENT-07-desktop-acceptance", "PI-SUBAGENT-08", "PI-SUBAGENT-09"])
-        );
+        assert!(native_execution_enabled());
+        assert_eq!(state.policy["blockedBy"], json!([]));
         assert_eq!(state.policy["adapterNormalizationEnabled"], Value::Bool(true));
         assert_eq!(state.policy["adapterNormalizationVersion"], Value::from(1));
         assert_eq!(
@@ -3140,7 +3159,7 @@ mod tests {
             state.policy["hostControlCommands"],
             json!(["native_subagents_status", "native_subagents_control"])
         );
-        assert_eq!(state.policy["executionEnabled"], Value::Bool(false));
+        assert_eq!(state.policy["executionEnabled"], Value::Bool(true));
         assert_eq!(state.policy["advancedCapabilities"]["defaultsDisabled"], Value::Bool(true));
         assert_eq!(state.policy["advancedCapabilities"]["workflowScriptsSupported"], Value::Bool(false));
         assert!(state.policy["advancedCapabilities"]["banned"]
@@ -3149,13 +3168,10 @@ mod tests {
             .iter()
             .any(|value| value.as_str() == Some("worktreeCreateCleanup")));
         let reason = execution_block_reason(&data);
-        assert!(reason.contains("PI-SUBAGENT-07"), "{reason}");
-        assert!(reason.contains("PI-SUBAGENT-08"), "{reason}");
-        assert!(reason.contains("PI-SUBAGENT-05"), "{reason}");
-        assert!(reason.contains("PI-SUBAGENT-06"), "{reason}");
-        assert!(reason.contains("PI-SUBAGENT-07"), "{reason}");
-        assert!(reason.contains("PI-SUBAGENT-09"), "{reason}");
-        assert!(reason.contains("legacy"), "{reason}");
+        assert!(reason.contains("verified platform"), "{reason}");
+        assert!(reason.contains("host lifecycle gate"), "{reason}");
+        assert!(reason.contains("explicit legacy runtime switch"), "{reason}");
+        assert!(reason.contains("without silent legacy fallback"), "{reason}");
 
         std::fs::write(data.join("pi-subagents/config.json"), b"{\"autoResume\":true}\n")
             .expect("tamper");
@@ -3199,7 +3215,7 @@ mod tests {
             data.join("pi-subagents/policy/anvil-native-policy.mjs").is_file(),
             "native state must generate a host policy extension"
         );
-        assert!(!native_execution_enabled());
+        assert!(native_execution_enabled());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4005,8 +4021,8 @@ mod tests {
             );
         }
         let preflight = preflight_native_policy(&bundle, &data).expect("preflight");
-        assert!(!preflight.execution_enabled);
-        assert!(!native_execution_enabled());
+        assert!(preflight.execution_enabled);
+        assert!(native_execution_enabled());
         assert!(!preflight.deny_extensions);
         assert_eq!(preflight.allowed_agents, ceiling.allowed_agents);
         assert_eq!(preflight.allowed_tools, ceiling.allowed_tools);
@@ -4015,10 +4031,10 @@ mod tests {
         assert!(!preflight.policy_extension_sha256.is_empty());
         assert!(preflight.args.iter().any(|arg| arg == "--no-approve"));
         let state = prepare_native_state(&data).expect("state");
-        assert_eq!(state.policy["executionEnabled"], Value::Bool(false));
+        assert_eq!(state.policy["executionEnabled"], Value::Bool(true));
         assert_eq!(state.policy["uiEnabled"], Value::Bool(true));
         assert_eq!(state.policy["automaticWiringEnabled"], Value::Bool(true));
-        assert_eq!(state.policy["blockedBy"], json!(["PI-SUBAGENT-06-desktop-acceptance", "PI-SUBAGENT-07-desktop-acceptance", "PI-SUBAGENT-08", "PI-SUBAGENT-09"]));
+        assert_eq!(state.policy["blockedBy"], json!([]));
         assert_eq!(state.policy["intercomBridge"], "off");
         assert_eq!(state.policy["projectTrust"], "untrusted");
         assert_eq!(state.policy["ambientExtensions"], "deny");
@@ -4038,7 +4054,7 @@ mod tests {
             json!(["bash", "browser", "edit", "find", "grep", "ls", "read", "write"])
         );
         let reason = execution_block_reason(&data);
-        assert!(reason.contains("PI-SUBAGENT-05") && reason.contains("PI-SUBAGENT-06"), "{reason}");
+        assert!(reason.contains("verified platform") && reason.contains("host lifecycle gate"), "{reason}");
         // PI-SUBAGENT-07: an unsupported workflow capability switch and an
         // unknown/invalid capability file fail closed at preflight.
         let capabilities_path = crate::native_capabilities::capabilities_path(&data);

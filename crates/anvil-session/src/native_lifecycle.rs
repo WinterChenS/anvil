@@ -498,12 +498,13 @@ fn validate_binding(binding: &NativeRunBinding) -> Result<(), String> {
 }
 
 /// Create and persist the durable binding for one native run. Requires the
-/// explicit native runtime switch and a valid native policy; refuses to
-/// overwrite an existing binding for the same run id with different content.
+/// native runtime switch (default on the verified platform; explicit legacy is
+/// refused) and a valid native policy; refuses to overwrite an existing
+/// binding for the same run id with different content.
 pub fn create_binding(data_dir: &Path, draft: &NativeRunDraft) -> Result<NativeRunBinding, String> {
     if read_mode(data_dir) != SubagentRuntimeMode::Native {
         return Err(
-            "native lifecycle bindings require the explicit native runtime switch; the default switch is legacy"
+            "native lifecycle bindings require the native runtime switch; the current runtime switch is legacy"
                 .to_string(),
         );
     }
@@ -4658,15 +4659,15 @@ pub struct LifecycleGate {
     pub args: Vec<String>,
 }
 
-/// The guarded native lifecycle gate: native mode switch must be explicit,
-/// the bundled policy (PI-SUBAGENT-02/03) must validate, and the generated
-/// state must record the PI-SUBAGENT-04 host lifecycle gate. This is the only
-/// admission path for host-supervised native sync/async runs; the real chat
-/// path stays fail-closed until PI-SUBAGENT-05/06 wire adapter and UI.
+/// The guarded native lifecycle gate: the native runtime switch must be active
+/// (default on the verified platform; explicit legacy is refused), the bundled
+/// policy (PI-SUBAGENT-02/03) must validate, and the generated state must
+/// record the PI-SUBAGENT-04 host lifecycle gate. This is the only admission
+/// path for host-supervised native sync/async runs and the browser-operator.
 pub fn lifecycle_gate(bundle: &BundledPi, data_dir: &Path) -> Result<LifecycleGate, String> {
     if read_mode(data_dir) != SubagentRuntimeMode::Native {
         return Err(
-            "native lifecycle requires the explicit native runtime switch; the default switch is legacy"
+            "native lifecycle requires the native runtime switch; the current runtime switch is legacy"
                 .to_string(),
         );
     }
@@ -6977,10 +6978,12 @@ mod tests {
 
     #[test]
     fn binding_requires_the_native_switch_valid_roles_and_a_bounded_deadline() {
-        // Default (legacy) switch refuses any binding.
+        // Explicit legacy switch refuses any binding (fresh supported hosts
+        // default to native via `read_mode`).
         let root = scratch("binding-legacy");
         let legacy = root.join("data");
         std::fs::create_dir_all(&legacy).expect("data");
+        write_mode(&legacy, SubagentRuntimeMode::Legacy).expect("legacy switch");
         let error = create_binding(&legacy, &draft(&legacy, &test_run_id(1), NativeRunMode::Sync))
             .expect_err("legacy mode must refuse");
         assert!(error.contains("legacy"), "{error}");
@@ -7949,8 +7952,16 @@ mod tests {
             node_version: "24.16.0".to_string(),
             target: "mac-arm64".to_string(),
         };
-        // Legacy (default) gate refuses before doing anything.
-        let error = lifecycle_gate(&bundle, &data).expect_err("legacy refused");
+        // Absent switch follows the platform default: native on the verified
+        // platform, legacy elsewhere. Explicit persisted legacy is refused
+        // before doing anything.
+        assert_eq!(read_mode(&data), native_subagents::default_runtime_mode());
+        if native_subagents::native_platform_supported() {
+            let fresh = lifecycle_gate(&bundle, &data).expect("fresh default native gate");
+            assert_eq!(fresh.policy_version, native_subagents::POLICY_VERSION);
+        }
+        write_mode(&data, SubagentRuntimeMode::Legacy).expect("legacy switch");
+        let error = lifecycle_gate(&bundle, &data).expect_err("explicit legacy refused");
         assert!(error.contains("legacy"), "{error}");
         write_mode(&data, SubagentRuntimeMode::Native).expect("switch");
         if !native_subagents::native_platform_supported() {
@@ -8878,6 +8889,7 @@ mod tests {
         let legacy_root = scratch("status-legacy");
         let legacy = legacy_root.join("data");
         std::fs::create_dir_all(&legacy).expect("legacy data");
+        write_mode(&legacy, SubagentRuntimeMode::Legacy).expect("legacy switch");
         assert!(session_run_statuses(&legacy, "session-owner-1").expect("legacy list").is_empty());
         let error = session_run_status(&legacy, "session-owner-1", &run_id).expect_err("legacy status");
         assert!(error.contains("legacy"), "{error}");

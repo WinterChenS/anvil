@@ -625,9 +625,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             // before any turn can run, so no wake-up is lost to a race.
             app.state::<SessionState>().set_host(app.handle().clone());
             // PI-SUBAGENT-06: automatic native observer/wake loop, only when the
-            // explicit native switch is on and the native execution gate is
-            // open. The default legacy mode and the fail-closed gate never start
-            // it.
+            // native switch is active (default on the verified platform; legacy
+            // elsewhere) and the native execution gate/platform checks pass.
             let native_data_dir = app.state::<HostState>().config.data_dir.clone();
             if anvil_session::native_subagents::read_mode(&native_data_dir)
                 == anvil_session::native_subagents::SubagentRuntimeMode::Native
@@ -901,12 +900,11 @@ fn start_bundled_runtime(app: &tauri::App) {
     }
 
     if subagent_mode == anvil_session::native_subagents::SubagentRuntimeMode::Native {
-        // Native mode is selected: keep legacy extension files/agents
-        // untouched and do not install legacy subagent/background extensions.
-        // PI-SUBAGENT-03/04/05/06 are implemented, but the execution gate
-        // stays fail-closed until real isolated desktop acceptance and
-        // PI-SUBAGENT-09 pass; real conversations fail closed in `session.rs`,
-        // and rollback is writing `legacy` to the switch.
+        // Native mode is selected (default on verified macOS arm64): keep
+        // legacy extension files/agents untouched and do not install legacy
+        // subagent/background extensions. Platform/policy/lifecycle failures
+        // still fail closed in `session.rs`; rollback is writing `legacy` to
+        // the switch.
         let reason = anvil_session::native_subagents::execution_block_reason(
             &app.state::<HostState>().config.data_dir,
         );

@@ -14,7 +14,7 @@
 ### 明确不做
 
 - 不新增依赖、不改普通 `/chat` 和 catalog/session 数据库 schema。
-- 不修改浏览器单飞、native gate（`native_execution_enabled()` 仍为 false）、默认 runtime mode（仍 `legacy`）、默认模型或平台门禁。
+- 不修改浏览器单飞、native gate（该任务当时 `native_execution_enabled()` 为 false）、默认 runtime mode（当时仍 `legacy`）、默认模型或平台门禁。后续 `SUPERBOT-BROWSER-FIX` 已在已验证平台默认启用原生门禁与 `native` runtime mode、并桥接浏览器终态反馈，见 ADR 0010 更新。
 - 不实现真实连接器/OAuth/外部 MCP/渠道入站/云服务/多端/支付；不增加 Super Bot 任意工具、shell、脚本或 MCP 能力。
 - 不将主协调器改为持久 Pi session；继续保持 `--no-session --no-tools --no-mcp --no-extensions` 隔离，压缩在宿主侧完成。
 - 不把 Super Bot 变成自动执行外部写入的 Agent；主动回复、记忆写入、Goal 更新均受宿主校验与现有审批边界约束。

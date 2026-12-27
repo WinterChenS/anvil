@@ -101,6 +101,8 @@ const MAX_PROMPT_GOAL_TITLE_CHARS: usize = 120;
 const MAX_PROMPT_GOAL_DESCRIPTION_CHARS: usize = 300;
 const MAX_PROMPT_GOAL_STEP_CHARS: usize = 120;
 const MAX_PROMPT_GOAL_SECTION_CHARS: usize = 6_000;
+/// Short prompt guidance for terminal vs live task control and reporting.
+const TASK_PROMPT_GUIDANCE: &str = "任务说明：只有 queued/running 的实时任务可以 steer 或 stop；handoff/completed/failed/stopped 是终态，不能 steer/stop，也不得声称仍在运行。收到子任务结果时，向用户简述实际结果和下一步：handoff 说明用户需要接管页面或填写凭证卡（不含凭证值），failed 说明简短原因与可行下一步；除非用户明确要求或方案有实质变化，不要重复派发同一任务。\n";
 const MAX_COMPACTION_MESSAGE_CHARS: usize = 800;
 const MAX_COMPACTION_INPUT_CHARS: usize = 12_000;
 const MAX_PROACTIVE_PROMPT_CHARS: usize = 12_000;
@@ -1922,6 +1924,7 @@ impl Superbot {
                 prompt.push('\n');
             }
         }
+        prompt.push_str(TASK_PROMPT_GUIDANCE);
 
         prompt.push_str("\n【待审批】\n");
         let approval_lines: Vec<String> = approvals
@@ -2222,7 +2225,7 @@ impl Superbot {
                     if let Err(error) = self.steer_task(&task_id, &text) {
                         self.append_message(
                             "system",
-                            format!("superbot: 无法补充任务：{error}"),
+                            operation_system_error("无法补充任务", &error),
                             at,
                         );
                     }
@@ -2231,7 +2234,7 @@ impl Superbot {
                     if let Err(error) = self.stop_task(Some(&task_id)) {
                         self.append_message(
                             "system",
-                            format!("superbot: 无法停止任务：{error}"),
+                            operation_system_error("无法停止任务", &error),
                             at,
                         );
                     }
@@ -2732,6 +2735,7 @@ impl Superbot {
                 return;
             }
             let title = inner.tasks[index].title.clone();
+            let display_title = bounded_prompt_text(&title, MAX_PROMPT_TASK_TITLE_CHARS);
             let observed_at = inner.last_observed_ms;
             let credential_attachment = match &result {
                 Ok(value) => value
@@ -2741,50 +2745,82 @@ impl Superbot {
                     }),
                 Err(_) => None,
             };
-            let mut queued_text: Option<String> = None;
+            let has_credential_card = credential_attachment.is_some();
+            let queued_text: Option<String>;
             match result {
                 Ok(value) => {
                     let handoff = value.get("handoff").and_then(Value::as_bool) == Some(true);
-                    let summary = value
+                    let raw_summary = value
                         .get("summary")
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .unwrap_or_default();
+                    let summary = bounded_prompt_text(raw_summary, MAX_TASK_DETAIL_CHARS);
                     if handoff {
                         inner.tasks[index].status = "handoff".to_string();
                         inner.tasks[index].detail = if summary.is_empty() {
                             "已交由用户接管".to_string()
                         } else {
-                            store::truncate_chars(summary, MAX_TASK_DETAIL_CHARS)
+                            summary.clone()
                         };
+                        let mut text =
+                            format!("子任务结果（{display_title}）：浏览器任务已交由用户接管");
+                        if !summary.is_empty() {
+                            text.push('：');
+                            text.push_str(&summary);
+                        }
+                        if has_credential_card {
+                            text.push_str(
+                                "；页面需要登录凭证，请在界面填写凭证卡，或由用户接管页面继续操作",
+                            );
+                        } else {
+                            text.push_str("；请由用户在浏览器页面接管并继续操作");
+                        }
+                        queued_text = Some(text);
                     } else {
                         let summary_text = if summary.is_empty() {
                             "已完成".to_string()
                         } else {
-                            summary.to_string()
+                            summary.clone()
                         };
                         inner.tasks[index].status = "completed".to_string();
                         inner.tasks[index].detail =
                             store::truncate_chars(&summary_text, MAX_TASK_DETAIL_CHARS);
-                        queued_text = Some(format!("子任务结果（{title}）：{summary_text}"));
+                        queued_text =
+                            Some(format!("子任务结果（{display_title}）：{summary_text}"));
                     }
                     if let Some(attachment) = credential_attachment {
                         inner.tasks[index].attachments = vec![attachment];
                     }
                 }
                 Err(error) => {
+                    let detail = bounded_prompt_text(&error, MAX_TASK_DETAIL_CHARS);
                     inner.tasks[index].status = "failed".to_string();
-                    inner.tasks[index].detail =
-                        store::truncate_chars(&error, MAX_TASK_DETAIL_CHARS);
+                    inner.tasks[index].detail = if detail.is_empty() {
+                        "浏览器任务失败".to_string()
+                    } else {
+                        detail.clone()
+                    };
+                    let reason = if detail.is_empty() {
+                        "未知错误".to_string()
+                    } else {
+                        detail
+                    };
+                    queued_text =
+                        Some(format!("子任务结果（{display_title}）：浏览器任务失败：{reason}"));
                 }
             }
             if let Some(text) = queued_text {
+                let bounded = store::truncate_chars(
+                    &actions::redact_output(&text, MAX_TASK_DETAIL_CHARS),
+                    MAX_TASK_DETAIL_CHARS,
+                );
                 if inner.queue_result.len() >= MAX_QUEUED_RESULTS {
                     inner.queue_result.pop_front();
                 }
                 let at = inner.last_observed_ms;
                 inner.queue_result.push_back(QueuedInput {
-                    text,
+                    text: bounded,
                     at,
                     attachments: Vec::new(),
                 });
@@ -2802,7 +2838,7 @@ impl Superbot {
     fn steer_task(&self, task_id: &str, text: &str) -> Result<(), String> {
         let sender = {
             let inner = self.lock();
-            validate_live_browser(&inner, task_id)?;
+            validate_live_browser(&inner, task_id, "补充要求")?;
             inner
                 .browser_controls
                 .get(task_id)
@@ -2811,13 +2847,17 @@ impl Superbot {
         };
         sender
             .send(json!({ "type": "steer", "text": text }))
-            .map_err(|_| format!("superbot: 任务 {task_id} 已结束"))
+            .map_err(|_| {
+                format!(
+                    "superbot: 任务 {task_id} 已结束（控制通道已关闭），未送达补充要求；请向用户说明当前结果"
+                )
+            })
     }
 
     fn handoff_task(&self, task_id: &str) -> Result<(), String> {
         let sender = {
             let inner = self.lock();
-            validate_live_browser(&inner, task_id)?;
+            validate_live_browser(&inner, task_id, "接管")?;
             inner
                 .browser_controls
                 .get(task_id)
@@ -2826,7 +2866,11 @@ impl Superbot {
         };
         sender
             .send(json!({ "type": "handoff" }))
-            .map_err(|_| format!("superbot: 任务 {task_id} 已结束"))
+            .map_err(|_| {
+                format!(
+                    "superbot: 任务 {task_id} 已结束（控制通道已关闭），未能接管；请向用户说明当前结果"
+                )
+            })
     }
 
     fn stop_task(&self, task_id: Option<&str>) -> Result<(), String> {
@@ -2848,7 +2892,9 @@ impl Superbot {
                         matches!(status.as_str(), "queued" | "running" | "awaiting_approval")
                     };
                     if !live {
-                        return Err(format!("superbot: 任务 {id} 已结束（{status}）"));
+                        return Err(format!(
+                            "superbot: 任务 {id} 已结束（{status}），不能停止；请向用户说明当前结果"
+                        ));
                     }
                     let run_id = inner.tasks[position].run_id.clone();
                     inner.tasks[position].status = "stopped".to_string();
@@ -3031,6 +3077,14 @@ fn compaction_prompt(previous: Option<&ContextSummary>, candidates: &[Message]) 
     store::truncate_chars(&prompt, MAX_COMPACTION_INPUT_CHARS)
 }
 
+/// Format a system-line operation error with one `superbot:` prefix so a
+/// coordinator-level error is not duplicated as
+/// `superbot: 无法补充任务：superbot: ...`.
+fn operation_system_error(prefix: &str, error: &str) -> String {
+    let detail = error.strip_prefix("superbot: ").unwrap_or(error);
+    format!("superbot: {prefix}：{detail}")
+}
+
 fn required_string(object: &Map<String, Value>, key: &str) -> Result<String, String> {
     let value = object
         .get(key)
@@ -3043,7 +3097,7 @@ fn required_string(object: &Map<String, Value>, key: &str) -> Result<String, Str
     Ok(trimmed.to_string())
 }
 
-fn validate_live_browser(inner: &Inner, task_id: &str) -> Result<(), String> {
+fn validate_live_browser(inner: &Inner, task_id: &str, action: &str) -> Result<(), String> {
     let Some(task) = inner.tasks.iter().find(|task| task.id == task_id) else {
         return Err(format!("superbot: 任务 {task_id} 不存在"));
     };
@@ -3051,7 +3105,10 @@ fn validate_live_browser(inner: &Inner, task_id: &str) -> Result<(), String> {
         return Err(format!("superbot: 任务 {task_id} 不是浏览器任务"));
     }
     if !matches!(task.status.as_str(), "queued" | "running") {
-        return Err(format!("superbot: 任务 {task_id} 已结束（{}）", task.status));
+        return Err(format!(
+            "superbot: 任务 {task_id} 已结束（{}），不能{action}；请向用户说明当前结果",
+            task.status
+        ));
     }
     Ok(())
 }

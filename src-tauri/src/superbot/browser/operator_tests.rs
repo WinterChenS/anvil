@@ -17,7 +17,9 @@ use super::host::{Host, TabState, step_params_for_target};
 use super::observation::{Observation, PageGuard, RefEntry};
 use super::operator::{
     BROWSER_OPERATOR_AGENT, BROWSER_OPERATOR_TIMEOUT_MS, BrowserOperatorHost, FailureClass,
-    MAX_TOOL_TEXT_CHARS, OperatorCore, OperatorSession, classify_bridge_failure, parse_request,
+    MAX_OBSERVATION_RETRIES, MAX_TOOL_TEXT_CHARS, OBSERVATION_RETRY_DELAY_MS, ObservationFailureClass,
+    OperatorCore, OperatorSession, classify_bridge_failure, classify_observation_failure,
+    parse_request,
 };
 use super::operator_extension::{
     BROWSER_EXTENSION_TOOL, EXTENSION_FETCH_TIMEOUT_MS, GeneratedOperatorFiles,
@@ -1015,6 +1017,118 @@ fn observation_failures_and_tab_state_after_actions_fail_closed() {
     assert_eq!(is_handoff(&response), false);
     assert!(!response.1.to_string().contains("完成"));
     assert_eq!(core_err.last_progress().expect("progress").ok, false);
+}
+
+#[test]
+fn transient_observation_error_classifier_is_strict_and_never_retries_safety() {
+    assert_eq!(OBSERVATION_RETRY_DELAY_MS, 600);
+    assert!(MAX_OBSERVATION_RETRIES >= 1 && MAX_OBSERVATION_RETRIES <= 2);
+    let loading = "the page did not answer `snapshot` in time (page: https://example.test/): the page has not finished loading yet";
+    let loading_moved = "the page did not answer `snapshot` in time (page: https://example.test/new): the page has not finished loading (the last load that finished was https://example.test/old)";
+    let channel = "the page did not answer `snapshot` in time (page: https://example.test/): the page finished loading and ran its runtime, but the answer never reached the app; the page-to-host channel is broken";
+    let timeout = "the page did not answer `snapshot` in time (page: https://example.test/): snapshot timeout";
+    let navigating = "navigation in progress; retry snapshot";
+    for (error, expected) in [
+        (loading, ObservationFailureClass::PageNotLoaded),
+        (loading_moved, ObservationFailureClass::PageNotLoaded),
+        (channel, ObservationFailureClass::ChannelSilence),
+        (timeout, ObservationFailureClass::SnapshotTimeout),
+        (navigating, ObservationFailureClass::NavigationInProgress),
+    ] {
+        let class = classify_observation_failure(error);
+        assert_eq!(class, expected, "{error}");
+        assert!(class.is_transient(), "{error}");
+    }
+    for permanent in [
+        "the pane's view is no longer attached to the window, so nothing can answer; reopen the browser pane",
+        "专属标签 t-owned 已关闭",
+        "应用窗口已隐藏",
+        "target_lost: tab gate mismatch",
+        "policy refuses snapshot on this target",
+        "stale ref: take a new snapshot",
+        "page requires password or credential handoff",
+        "captcha detected; handoff required",
+        "snapshot failed",
+        "",
+    ] {
+        let class = classify_observation_failure(permanent);
+        assert_eq!(class, ObservationFailureClass::Permanent, "{permanent}");
+        assert!(!class.is_transient(), "{permanent}");
+    }
+}
+
+#[test]
+fn transient_observation_failures_retry_boundedly_then_succeed() {
+    let fake = FakeHost::new();
+    fake.push_observation(Err(
+        "the page did not answer `snapshot` in time (page: https://example.test/): the page has not finished loading yet"
+            .to_string(),
+    ));
+    fake.push_observation(Err(
+        "the page did not answer `snapshot` in time (page: https://example.test/): the page finished loading and ran its runtime, but the answer never reached the app; the page-to-host channel is broken"
+            .to_string(),
+    ));
+    fake.push_observation(Ok(normal_observation()));
+    let mut core = core_with(&fake);
+    let started = Instant::now();
+    let response = call(&mut core, "snapshot", json!({}));
+    assert_eq!(response.1["ok"], json!(true), "{response:?}");
+    assert!(!is_handoff(&response), "{response:?}");
+    assert!(response.1["text"].as_str().unwrap_or("").contains("snapshot"));
+    assert_eq!(
+        fake.observed_tabs().len(),
+        (1 + MAX_OBSERVATION_RETRIES) as usize,
+        "two transient failures plus one success"
+    );
+    assert!(core.forced_handoff().is_none());
+    assert!(
+        started.elapsed() >= Duration::from_millis(OBSERVATION_RETRY_DELAY_MS),
+        "retry delay must be real and bounded"
+    );
+    let events = fake.events();
+    assert_eq!(events.iter().filter(|event| *event == "observe").count(), 3);
+    assert!(events.iter().filter(|event| *event == "pointer:true").count() == 1);
+}
+
+#[test]
+fn transient_observation_retries_are_bounded_and_fall_back_to_handoff() {
+    let fake = FakeHost::new();
+    for _ in 0..=(MAX_OBSERVATION_RETRIES as usize) {
+        fake.push_observation(Err("snapshot timeout: the page has not finished loading yet".to_string()));
+    }
+    let mut core = core_with(&fake);
+    let response = call(&mut core, "snapshot", json!({}));
+    assert!(is_handoff(&response), "{response:?}");
+    assert!(reason_of(&response).contains("无法观察"), "{:?}", response.1);
+    assert_eq!(
+        fake.observed_tabs().len(),
+        (1 + MAX_OBSERVATION_RETRIES) as usize,
+        "retry attempts must stay bounded"
+    );
+    assert!(fake.executed().is_empty());
+    assert!(core.forced_handoff().is_some());
+    assert!(fake.pointer_modes().is_empty(), "failed observations never re-enable the pointer");
+}
+
+#[test]
+fn safety_host_block_is_never_retried_for_transient_observation_errors() {
+    let fake = FakeHost::new();
+    fake.push_checks(&[
+        TabState::Ready,
+        TabState::Hidden("应用窗口已隐藏".to_string()),
+        TabState::Hidden("应用窗口已隐藏".to_string()),
+    ]);
+    fake.push_observation(Err(
+        "the page did not answer `snapshot` in time (page: https://example.test/): the page has not finished loading yet"
+            .to_string(),
+    ));
+    let mut core = core_with(&fake);
+    let response = call(&mut core, "snapshot", json!({}));
+    assert!(is_handoff(&response), "{response:?}");
+    assert!(reason_of(&response).contains("已暂停网页动作"), "{:?}", response.1);
+    assert_eq!(fake.observed_tabs().len(), 1, "host block must abort before retrying");
+    assert!(fake.executed().is_empty());
+    assert!(core.forced_handoff().is_some());
 }
 
 // ------------------------------------------------- fenced/bounded responses

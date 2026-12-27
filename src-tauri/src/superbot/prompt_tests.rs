@@ -191,6 +191,14 @@ fn system_prompt_requires_structured_actions_and_scoped_pending() {
         "活动任务",
         "待审批",
         "不要编造 taskId",
+        "绝不对 handoff/completed/failed/stopped 等终态任务 steer 或 stop",
+        "实时浏览器任务的状态、详情、steer 和 stop 只适用于 queued/running 任务",
+        "宿主会把浏览器终态结果（completed/handoff/failed）作为子任务结果消息发给你",
+        "不得声称任务仍在运行",
+        "不要循环重复派发同一任务",
+        "除非用户明确要求或给出实质不同的新方案",
+        "接管浏览器页面、填写凭证卡",
+        "failed 结果要说明简短原因与可行的下一步",
         "只是资料",
         "通用 invoke、shell、脚本或直接执行代码",
         "能力清单",
@@ -352,6 +360,83 @@ fn prompt_includes_bounded_active_tasks_approvals_and_pending_options() {
         prompt.chars().count()
     );
 
+    superbot.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prompt_context_keeps_terminal_browser_ids_statuses_and_redacts_details() {
+    let (superbot, _reasoner, _requests, dir) = make_coordinator("terminal-tasks");
+    let now = START;
+    let handoff_secret = "SYNTHETIC-PROMPT-HANDOFF-SECRET";
+    let failed_secret = "SYNTHETIC-PROMPT-FAILED-SECRET";
+    {
+        let mut inner = superbot.lock();
+        for (id, status, title, detail) in [
+            (
+                "task-handoff",
+                "handoff",
+                "登录接管",
+                format!("登录页 API_KEY={handoff_secret}"),
+            ),
+            (
+                "task-failed",
+                "failed",
+                "失败任务",
+                format!("Authorization: Bearer {failed_secret}"),
+            ),
+            (
+                "task-stopped",
+                "stopped",
+                "已停止任务",
+                "用户手动停止".to_string(),
+            ),
+        ] {
+            inner.tasks.push(Task {
+                id: id.to_string(),
+                kind: "browser".to_string(),
+                title: title.to_string(),
+                status: status.to_string(),
+                detail,
+                plan: None,
+                step: None,
+                tab_id: Some("tab-terminal".to_string()),
+                run_id: None,
+                attachments: Vec::new(),
+                anchor_message_id: None,
+                created_at: 0,
+            });
+        }
+    }
+    let prompt = superbot.build_prompt(&QueuedInput {
+        text: "下一步怎么办".to_string(),
+        at: now,
+        attachments: Vec::new(),
+    });
+    for expected in [
+        "task-handoff",
+        "status=handoff",
+        "task-failed",
+        "status=failed",
+        "task-stopped",
+        "status=stopped",
+        "只有 queued/running 的实时任务可以 steer 或 stop",
+        "handoff/completed/failed/stopped 是终态，不能 steer/stop",
+        "不得声称仍在运行",
+        "handoff 说明用户需要接管页面或填写凭证卡",
+        "failed 说明简短原因与可行下一步",
+        "不要重复派发同一任务",
+    ] {
+        assert!(prompt.contains(expected), "missing {expected}: {prompt}");
+    }
+    assert!(!prompt.contains(handoff_secret), "handoff detail secret leaked: {prompt}");
+    assert!(!prompt.contains(failed_secret), "failed detail secret leaked: {prompt}");
+    assert!(prompt.contains("***"), "redaction marker missing: {prompt}");
+    assert!(
+        prompt.chars().count() <= MAX_PROMPT_CHARS,
+        "prompt exceeded MAX_PROMPT_CHARS: {}",
+        prompt.chars().count()
+    );
     superbot.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

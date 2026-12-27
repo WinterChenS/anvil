@@ -38,6 +38,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anvil_session::clock::unix_millis;
 use serde_json::{Value, json};
@@ -65,6 +66,10 @@ const MAX_PROGRESS_TITLE_CHARS: usize = 160;
 const MAX_PROGRESS_URL_CHARS: usize = 200;
 const MAX_METHOD_CHARS: usize = 40;
 const MAX_CODE_CHARS: usize = 40;
+/// Bounded extra attempts for a transient `snapshot` observation failure.
+pub(super) const MAX_OBSERVATION_RETRIES: u32 = 2;
+/// Short grace delay between transient observation retries (500-800 ms).
+pub(super) const OBSERVATION_RETRY_DELAY_MS: u64 = 600;
 
 const FENCE_OPEN: &str = "<untrusted_page_data>\n";
 const FENCE_CLOSE: &str = "\n</untrusted_page_data>";
@@ -339,6 +344,98 @@ pub(super) fn classify_bridge_failure(reply: &Value) -> FailureClass {
     }
 }
 
+/// Classification of a failed host `snapshot` observation. Only page/runtime
+/// transition states are retried; safety, lost/hidden/tab-gate, host-block and
+/// unknown failures stay permanent and fail closed immediately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ObservationFailureClass {
+    PageNotLoaded,
+    SnapshotTimeout,
+    ChannelSilence,
+    NavigationInProgress,
+    Permanent,
+}
+
+impl ObservationFailureClass {
+    #[must_use]
+    pub(super) fn is_transient(self) -> bool {
+        !matches!(self, Self::Permanent)
+    }
+}
+
+/// Pure classifier for an observation error string. The production
+/// `AppHost::observe` snapshot replies carry the browser silence reasons
+/// (`has not finished loading`, `page-to-host channel is broken`, snapshot
+/// timeout); host-block/lost/hidden/policy/guard/credential failures are
+/// always permanent.
+#[must_use]
+pub(super) fn classify_observation_failure(error: &str) -> ObservationFailureClass {
+    let lower = error.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return ObservationFailureClass::Permanent;
+    }
+    for permanent in [
+        "no longer attached",
+        "reopen the browser pane",
+        "target_lost",
+        "target lost",
+        "hidden",
+        "lost",
+        "tab gate",
+        "tab-gate",
+        "not allowed",
+        "does not belong",
+        "不属于",
+        "policy",
+        "permission",
+        "forbidden",
+        "unauthorized",
+        "refused",
+        "stale",
+        "guard",
+        "captcha",
+        "password",
+        "credential",
+        "sensitive",
+        "risk",
+        "closed",
+        "invalid",
+        "已关闭",
+        "已隐藏",
+        "不可用",
+    ] {
+        if lower.contains(permanent) {
+            return ObservationFailureClass::Permanent;
+        }
+    }
+    if lower.contains("has not finished loading")
+        || lower.contains("not finished loading yet")
+    {
+        return ObservationFailureClass::PageNotLoaded;
+    }
+    if lower.contains("page-to-host channel is broken")
+        || lower.contains("answer never reached the app")
+    {
+        return ObservationFailureClass::ChannelSilence;
+    }
+    if lower.contains("navigation in progress")
+        || lower.contains("navigation_in_progress")
+        || lower.contains("navigation interrupted")
+        || lower.contains("page is navigating")
+        || lower.contains("still navigating")
+    {
+        return ObservationFailureClass::NavigationInProgress;
+    }
+    if (lower.contains("did not answer `snapshot` in time")
+        || lower.contains("did not answer snapshot in time"))
+        || (lower.contains("snapshot")
+            && (lower.contains("timed out") || lower.contains("timeout")))
+    {
+        return ObservationFailureClass::SnapshotTimeout;
+    }
+    ObservationFailureClass::Permanent
+}
+
 /// `fill` guard on top of the legacy `step_handoff_reason`: a password-bearing
 /// observation always hands off, and a fill targeting a ref that is missing
 /// from the current observation or looks like a password/secret/OTP/credential
@@ -556,12 +653,35 @@ impl<H: Host> OperatorCore<H> {
     /// page runtime answered, so this shows the pointer on the first snapshot
     /// and re-enables it after every action, navigation or reload. A pointer
     /// failure is dropped and retried on the next observation.
+    ///
+    /// Transient page-load/snapshot-timeout/channel-silence/navigation errors
+    /// are retried at most [`MAX_OBSERVATION_RETRIES`] times with a short
+    /// bounded delay; safety/lost/hidden/tab-gate/host-block failures are never
+    /// retried (the host block is rechecked before every retry).
     fn observe_with_pointer(&mut self) -> Result<Observation, String> {
-        let outcome = self.host.observe(&self.tab_id, &self.limits);
-        if outcome.is_ok() {
-            self.host.set_persistent_pointer(true);
+        let mut retries = 0u32;
+        loop {
+            let outcome = self.host.observe(&self.tab_id, &self.limits);
+            match outcome {
+                Ok(observation) => {
+                    self.host.set_persistent_pointer(true);
+                    return Ok(observation);
+                }
+                Err(error) => {
+                    if !classify_observation_failure(&error).is_transient()
+                        || retries >= MAX_OBSERVATION_RETRIES
+                        || self.host_block_reason().is_some()
+                    {
+                        return Err(error);
+                    }
+                    retries = retries.saturating_add(1);
+                    std::thread::sleep(Duration::from_millis(OBSERVATION_RETRY_DELAY_MS));
+                    if self.host_block_reason().is_some() {
+                        return Err(error);
+                    }
+                }
+            }
         }
-        outcome
     }
 
     fn host_block_reason(&mut self) -> Option<String> {

@@ -12,10 +12,11 @@
 //! * async runs bind the verified detached runner and the host observer claims
 //!   exactly one delivery ledger entry before queueing the result.
 //!
-//! Production stays fail-closed: `native_execution_enabled()` is false and the
-//! runtime switch defaults to legacy. Tests use an explicit gate-open seam with
-//! a temporary native policy/bundle; platform, switch, policy and lifecycle
-//! gates are still validated.
+//! Native execution is enabled by default on the verified platform
+//! (`native_execution_enabled()`), while unsupported platforms and an explicit
+//! persisted legacy switch fail closed. Tests may use an explicit gate-open
+//! seam with a temporary native policy/bundle; platform, switch, policy and
+//! lifecycle gates are still validated.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -237,10 +238,10 @@ fn private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Production fails closed while the host execution gate is closed. The
-/// explicit `gate_open` seam only stands in for that constant; platform,
-/// explicit native switch, policy preflight and `autoResume:false` are always
-/// revalidated.
+/// Production fails closed when the host execution gate or platform policy is
+/// closed and whenever the runtime switch, policy preflight, lifecycle gate or
+/// `autoResume:false` validation fails. The explicit `gate_open` seam only
+/// stands in for the enabled constant; every other check is always revalidated.
 pub(super) fn ensure_gate(session: &SessionState, gate_open: bool) -> Result<BundledPi, String> {
     let data_dir = session.data_dir();
     if !gate_open && !native_execution_enabled() {
