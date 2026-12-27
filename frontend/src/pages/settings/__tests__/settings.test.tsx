@@ -34,6 +34,7 @@ describe('settings sections', () => {
       'models',
       'runtime',
       'meeting',
+      'superbot',
       'observability',
       'memory',
       'security',
@@ -71,6 +72,9 @@ describe('settings sections', () => {
     expect(screen.getByTestId('settings-nav-models')).toHaveAttribute('aria-current', 'true')
     await user.click(screen.getByTestId('settings-nav-runtime'))
     expect(screen.getByTestId('settings-runtime-empty')).toBeInTheDocument()
+    await user.click(screen.getByTestId('settings-nav-superbot'))
+    expect(screen.getByTestId('settings-superbot-panel')).toHaveAttribute('data-state', 'unavailable')
+    expect(screen.getByTestId('settings-nav-superbot')).toHaveAttribute('aria-current', 'true')
     await user.click(screen.getByTestId('settings-nav-observability'))
     expect(await screen.findByTestId('settings-usage-empty')).toBeInTheDocument()
     await user.click(screen.getByTestId('settings-nav-security'))
@@ -91,6 +95,10 @@ describe('settings sections', () => {
     expect(screen.queryByTestId('settings-nav-runtime')).toBeNull()
     await user.type(screen.getByTestId('settings-nav-search'), '不存在')
     expect(screen.getByTestId('settings-nav-empty')).toHaveTextContent('没有匹配的设置分区')
+    await user.clear(screen.getByTestId('settings-nav-search'))
+    await user.type(screen.getByTestId('settings-nav-search'), '主动跟进')
+    expect(screen.getByTestId('settings-nav-superbot')).toBeInTheDocument()
+    expect(screen.queryByTestId('settings-nav-models')).toBeNull()
   })
 
   it('switches the interface language from the general pane', async () => {

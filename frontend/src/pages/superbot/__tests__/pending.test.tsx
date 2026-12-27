@@ -105,7 +105,6 @@ function applyHostCommand(state: SuperbotSnapshot, request: SuperbotCommand): Su
     case 'handoff':
     case 'decide':
     case 'activity':
-    case 'compact':
     case 'goal_update':
     case 'goal_delete':
     case 'visible':

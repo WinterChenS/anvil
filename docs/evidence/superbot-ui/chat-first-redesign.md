@@ -1,5 +1,10 @@
 # Super Bot chat-first UI redesign evidence (2026-12-26)
 
+> Partially superseded by [chrome-cleanup.md](chrome-cleanup.md): the topbar
+> brand/title/presence block, settings popover, context status bar, composer hint/shortcut
+> lines and manual compact control described below were removed, and Super Bot settings moved
+> to 设置 → 超级 Bot.
+
 Worktree: `/Volumes/work/anvil-wt/superbot-isolated`, branch `feature/superbot-isolated`,
 base `86ebad1` (`[TEST-STABILITY] Wait for calendar loading before asserting empty timeline`).
 Commit subject: `[SUPERBOT-UI] Redesign Super Bot as chat-first Muse-style page`.

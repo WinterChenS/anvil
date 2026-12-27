@@ -112,7 +112,6 @@ function applyHostCommand(state: SuperbotSnapshot, request: SuperbotCommand): Su
     }
     case 'choose_pending':
     case 'steer':
-    case 'compact':
     case 'activity':
     case 'goal_update':
     case 'goal_delete':
@@ -244,7 +243,6 @@ afterEach(() => {
 describe('super bot disabled and error states', () => {
   it('shows a disabled welcome state by default without polling or writing', async () => {
     const host = installHost()
-    const user = userEvent.setup()
     renderAt()
 
     const page = await screen.findByTestId('superbot-page')
@@ -256,22 +254,23 @@ describe('super bot disabled and error states', () => {
     expect(disabled).toHaveTextContent('超级 Bot 未启用')
     expect(disabled).toHaveTextContent('默认不运行')
     expect(screen.getByTestId('superbot-welcome')).toHaveAttribute('data-mode', 'disabled')
-    expect(screen.getByRole('button', { name: '启用超级 Bot' })).toBeInTheDocument()
-    expect(screen.getByTestId('superbot-enable-cta')).toBeInTheDocument()
+    expect(screen.getByTestId('superbot-enable-cta')).toHaveTextContent('启用并开始对话')
     expect(screen.getByRole('region', { name: '时间线' })).toBeInTheDocument()
     expect(screen.queryByTestId('superbot-timeline-empty')).toBeNull()
 
-    // Settings live in a popover, absent until opened, and disabled while off.
+    // Run settings moved to 设置 → 超级 Bot; the page keeps only live controls.
+    const topbar = screen.getByTestId('superbot-topbar')
+    expect(within(topbar).getByTestId('superbot-sidebar-toggle')).toBeInTheDocument()
+    expect(within(topbar).queryByTestId('superbot-enable-toggle')).toBeNull()
+    expect(within(topbar).queryByTestId('superbot-settings-toggle')).toBeNull()
+    expect(within(topbar).queryByTestId('superbot-presence')).toBeNull()
     expect(screen.queryByTestId('superbot-settings-popover')).toBeNull()
-    await user.click(screen.getByTestId('superbot-settings-toggle'))
-    const settings = await screen.findByTestId('superbot-settings-popover')
-    expect(within(settings).getByRole('switch', { name: '主动跟进' })).toBeDisabled()
-    expect(within(settings).getByTestId('superbot-idle-input')).toBeDisabled()
-    await user.click(screen.getByTestId('superbot-settings-close'))
-    expect(screen.queryByTestId('superbot-settings-popover')).toBeNull()
+    expect(screen.queryByTestId('superbot-context-bar')).toBeNull()
+    expect(screen.queryByTestId('superbot-compact')).toBeNull()
 
     expect(screen.getByTestId('superbot-send')).toBeDisabled()
     expect(screen.getByTestId('superbot-send-hint')).toHaveTextContent('启用后才能发送')
+    expect(page.textContent ?? '').not.toMatch(/superbot\.[a-z]/)
     expect(host.snapshotCalls()).toBe(1)
     expect(host.commandCalls()).toEqual([])
     expect(host.listenerCount()).toBe(1)
@@ -335,7 +334,7 @@ describe('super bot disabled and error states', () => {
 })
 
 describe('enable and configuration', () => {
-  it('enables on an explicit click and disables while preserving records', async () => {
+  it('enables from the disabled welcome CTA and keeps existing records', async () => {
     const host = installHost({
       snapshot: disabledSnapshot({
         messages: [{ id: 'm1', role: 'assistant', text: '旧的记录', at: 1000 }],
@@ -346,92 +345,20 @@ describe('enable and configuration', () => {
     renderAt()
     await screen.findByTestId('superbot-disabled')
 
-    await user.click(screen.getByRole('button', { name: '启用超级 Bot' }))
-    await waitFor(() => expect(screen.getByRole('button', { name: '停用超级 Bot' })).toBeInTheDocument())
-    expect(host.commandCalls()[0]).toEqual({ type: 'configure', enabled: true })
+    expect(screen.queryByTestId('superbot-settings-toggle')).toBeNull()
+    expect(screen.queryByTestId('superbot-enable-toggle')).toBeNull()
+    expect(screen.queryByRole('button', { name: '停用超级 Bot' })).toBeNull()
+
+    await user.click(screen.getByTestId('superbot-enable-cta'))
+    await waitFor(() => expect(host.commandCalls()[0]).toEqual({ type: 'configure', enabled: true }))
+    await waitFor(() => expect(screen.queryByTestId('superbot-disabled')).toBeNull())
     expect(screen.getByTestId('superbot-message-m1')).toHaveTextContent('旧的记录')
     expect(screen.getByTestId('superbot-task-task-old')).toHaveTextContent('完成')
-
-    await user.click(screen.getByTestId('superbot-settings-toggle'))
-    const settings = await screen.findByTestId('superbot-settings-popover')
-    expect(within(settings).getByRole('switch', { name: '主动跟进' })).toBeEnabled()
-    expect(within(settings).getByTestId('superbot-idle-input')).toBeEnabled()
-    await user.click(screen.getByTestId('superbot-settings-close'))
-
-    await user.click(screen.getByRole('button', { name: '停用超级 Bot' }))
-    await waitFor(() => expect(screen.getByTestId('superbot-disabled')).toBeInTheDocument())
-    expect(host.commandCalls()).toContainEqual({ type: 'configure', enabled: false })
-    expect(screen.getByTestId('superbot-message-m1')).toHaveTextContent('旧的记录')
-    expect(screen.getByTestId('superbot-task-task-old')).toHaveTextContent('完成')
+    // Disabling runs from 设置 → 超级 Bot; no page-topbar toggle remains.
+    expect(screen.queryByRole('button', { name: '停用超级 Bot' })).toBeNull()
   })
 
-  it('toggles proactive follow-up and validates idle minutes (1..=1440)', async () => {
-    const host = installHost({ snapshot: disabledSnapshot({ enabled: true, busy: true }) })
-    const user = userEvent.setup()
-    renderAt()
-    expect(await screen.findByTestId('superbot-busy')).toHaveTextContent('超级 Bot 正在工作')
-
-    await user.click(screen.getByTestId('superbot-settings-toggle'))
-    const settings = await screen.findByTestId('superbot-settings-popover')
-    const proactive = within(settings).getByRole('switch', { name: '主动跟进' })
-    expect(proactive).toHaveAttribute('aria-checked', 'false')
-    await user.click(proactive)
-    await waitFor(() => expect(proactive).toHaveAttribute('aria-checked', 'true'))
-    expect(host.commandCalls()).toContainEqual({ type: 'configure', proactive: true })
-
-    const idle = within(settings).getByTestId('superbot-idle-input')
-    await user.clear(idle)
-    await user.type(idle, '0')
-    await user.click(within(settings).getByRole('button', { name: '保存' }))
-    expect(within(settings).getByTestId('superbot-idle-error')).toHaveTextContent('1 到 1440')
-    expect(host.commandCalls().some((call) => call.type === 'configure' && 'idleMinutes' in call)).toBe(false)
-
-    await user.clear(idle)
-    await user.type(idle, '45')
-    await user.click(within(settings).getByRole('button', { name: '保存' }))
-    await waitFor(() =>
-      expect(host.commandCalls()).toContainEqual({ type: 'configure', idleMinutes: 45 }),
-    )
-    expect(idle).toHaveValue(45)
-  })
-
-  it('toggles content-driven proactive reply only after proactive is enabled', async () => {
-    const host = installHost({ snapshot: disabledSnapshot({ enabled: true, proactive: false }) })
-    const user = userEvent.setup()
-    renderAt()
-    await screen.findByTestId('superbot-settings-toggle')
-
-    await user.click(screen.getByTestId('superbot-settings-toggle'))
-    const settings = await screen.findByTestId('superbot-settings-popover')
-    const proactive = within(settings).getByRole('switch', { name: '主动跟进' })
-    const reply = within(settings).getByRole('switch', { name: '内容主动回复' })
-    expect(reply).toHaveAttribute('aria-checked', 'false')
-    expect(reply).toBeDisabled()
-    expect(reply).toHaveAccessibleDescription(/默认关闭/)
-
-    await user.click(proactive)
-    await waitFor(() => expect(proactive).toHaveAttribute('aria-checked', 'true'))
-    const enabledReply = within(settings).getByRole('switch', { name: '内容主动回复' })
-    expect(enabledReply).toBeEnabled()
-
-    await user.click(enabledReply)
-    await waitFor(() => expect(enabledReply).toHaveAttribute('aria-checked', 'true'))
-    expect(host.commandCalls()).toContainEqual({ type: 'configure', proactiveAutoReply: true })
-
-    await user.click(enabledReply)
-    await waitFor(() => expect(enabledReply).toHaveAttribute('aria-checked', 'false'))
-    expect(host.commandCalls()).toContainEqual({ type: 'configure', proactiveAutoReply: false })
-  })
-
-  it('disables content-driven proactive reply while disabled and parses legacy snapshots', async () => {
-    installHost({ snapshot: disabledSnapshot({ enabled: false, proactive: true }) })
-    const user = userEvent.setup()
-    renderAt()
-    await screen.findByTestId('superbot-disabled')
-    await user.click(screen.getByTestId('superbot-settings-toggle'))
-    const settings = await screen.findByTestId('superbot-settings-popover')
-    expect(within(settings).getByTestId('superbot-proactive-reply-toggle')).toBeDisabled()
-
+  it('parses legacy snapshots without proactiveAutoReply as off', () => {
     const legacy = { ...disabledSnapshot() } as Record<string, unknown>
     delete legacy.proactiveAutoReply
     expect(parseSuperbotSnapshot(legacy).proactiveAutoReply).toBe(false)
@@ -922,24 +849,22 @@ describe('localization', () => {
         ],
       }),
     })
-    const user = userEvent.setup()
     renderAt()
     const page = await screen.findByTestId('superbot-page')
     await waitFor(() => expect(document.documentElement.lang).toBe('en-US'))
     expect(screen.getByRole('heading', { level: 1, name: 'Super Bot' })).toBeInTheDocument()
     expect(screen.getByRole('region', { name: 'Timeline' })).toBeInTheDocument()
     expect(screen.getByText('Tasks')).toBeInTheDocument()
-    await user.click(screen.getByTestId('superbot-settings-toggle'))
-    const settings = await screen.findByRole('dialog', { name: 'Run settings' })
-    expect(within(settings).getByText('Proactive follow-ups')).toBeInTheDocument()
-    await user.keyboard('{Escape}')
-    expect(screen.queryByRole('dialog', { name: 'Run settings' })).toBeNull()
+    expect(screen.getByTestId('superbot-sidebar-toggle')).toHaveAccessibleName('Hide sidebar')
+    expect(screen.queryByTestId('superbot-settings-toggle')).toBeNull()
+    expect(screen.queryByTestId('superbot-context-bar')).toBeNull()
     expect(screen.getByTestId('superbot-send')).toHaveAccessibleName('Send')
     expect(screen.getByTestId('superbot-task-t1')).toHaveTextContent('Step 1 / 1')
     expect(screen.getByTestId('superbot-task-t1')).toHaveTextContent('Browser')
     expect(screen.getByTestId('superbot-approve-ap-1')).toHaveTextContent('Approve')
     expect(screen.getByTestId('superbot-message-m3')).toHaveTextContent('Proactive follow-up')
     expect(page.textContent ?? '').not.toMatch(/[\u4e00-\u9fff]/)
+    expect(page.textContent ?? '').not.toMatch(/superbot\.[a-z]/)
   })
 })
 
@@ -964,11 +889,16 @@ describe('chat-first redesign', () => {
     await screen.findByTestId('superbot-task-t1')
 
     const topbar = screen.getByTestId('superbot-topbar')
-    expect(within(topbar).getByRole('heading', { level: 1, name: '超级 Bot' })).toBeInTheDocument()
-    expect(within(topbar).getByTestId('superbot-settings-toggle')).toBeInTheDocument()
-    expect(within(topbar).getByTestId('superbot-enable-toggle')).toBeInTheDocument()
-    expect(within(topbar).getByTestId('superbot-presence')).toBeInTheDocument()
-    // No top settings mega-panel, no separate tasks panel.
+    // The removed brand/title/presence block and settings controls stay gone;
+    // the topbar keeps only live work controls and the sidebar toggle.
+    expect(within(topbar).queryByRole('heading', { level: 1 })).toBeNull()
+    expect(within(topbar).queryByTestId('superbot-settings-toggle')).toBeNull()
+    expect(within(topbar).queryByTestId('superbot-enable-toggle')).toBeNull()
+    expect(within(topbar).queryByTestId('superbot-presence')).toBeNull()
+    expect(within(topbar).getByTestId('superbot-sidebar-toggle')).toBeInTheDocument()
+    expect(within(topbar).getByTestId('superbot-stop-all')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { level: 1, name: '超级 Bot' })).toHaveClass('sb-sr-only')
+    // No top settings mega-panel, popover or separate tasks panel.
     expect(screen.queryByTestId('superbot-settings-popover')).toBeNull()
     expect(container.querySelector('.sb-settings')).toBeNull()
     expect(container.querySelector('.sb-side')).toBeNull()
@@ -1041,7 +971,7 @@ describe('chat-first redesign', () => {
     expect(await screen.findByTestId('superbot-welcome')).toHaveAttribute('data-mode', 'empty')
   })
 
-  it('opens settings without writes or polling, closes via Escape, outside click and button, and keeps the draft', async () => {
+  it('renders no settings popover, context bar, composer hints or manual compact control', async () => {
     const host = installHost({ snapshot: disabledSnapshot({ enabled: true }) })
     const user = userEvent.setup()
     renderAt()
@@ -1050,35 +980,16 @@ describe('chat-first redesign', () => {
     const snapshotCalls = host.snapshotCalls()
     const commandTypes = host.commandCalls().map((call) => call.type)
 
-    const toggle = screen.getByTestId('superbot-settings-toggle')
-    expect(toggle).toHaveAttribute('aria-expanded', 'false')
-    await user.click(toggle)
-    expect(toggle).toHaveAttribute('aria-expanded', 'true')
-    const popover = await screen.findByRole('dialog', { name: '运行设置' })
-    expect(within(popover).getByRole('switch', { name: '主动跟进' })).toBeInTheDocument()
-    expect(composer).toHaveValue('保持草稿')
-    expect(host.snapshotCalls()).toBe(snapshotCalls)
-    expect(host.commandCalls().map((call) => call.type)).toEqual(commandTypes)
-
-    // Escape returns focus to the trigger when focus was inside settings.
-    within(popover).getByTestId('superbot-idle-input').focus()
-    await user.keyboard('{Escape}')
     expect(screen.queryByRole('dialog', { name: '运行设置' })).toBeNull()
-    expect(toggle).toHaveFocus()
-    expect(toggle).toHaveAttribute('aria-expanded', 'false')
-    expect(composer).toHaveValue('保持草稿')
-
-    await user.click(toggle)
-    await screen.findByRole('dialog', { name: '运行设置' })
-    fireEvent.pointerDown(document.body)
-    await waitFor(() => expect(screen.queryByRole('dialog', { name: '运行设置' })).toBeNull())
-    expect(composer).toHaveValue('保持草稿')
-
-    await user.click(toggle)
-    await screen.findByRole('dialog', { name: '运行设置' })
-    await user.click(screen.getByTestId('superbot-settings-close'))
-    expect(screen.queryByRole('dialog', { name: '运行设置' })).toBeNull()
-    expect(toggle).toHaveFocus()
+    expect(screen.queryByTestId('superbot-settings-toggle')).toBeNull()
+    expect(screen.queryByTestId('superbot-settings-popover')).toBeNull()
+    expect(screen.queryByTestId('superbot-enable-toggle')).toBeNull()
+    expect(screen.queryByTestId('superbot-presence')).toBeNull()
+    expect(screen.queryByTestId('superbot-context-bar')).toBeNull()
+    expect(screen.queryByTestId('superbot-compact')).toBeNull()
+    expect(screen.queryByText('补充要求或新目标；运行中也可以继续发送。')).toBeNull()
+    expect(screen.queryByText('Enter 发送 · Shift+Enter 换行')).toBeNull()
+    expect(composer).not.toHaveAttribute('placeholder')
     expect(composer).toHaveValue('保持草稿')
     expect(host.snapshotCalls()).toBe(snapshotCalls)
     expect(host.commandCalls().map((call) => call.type)).toEqual(commandTypes)
@@ -1302,7 +1213,19 @@ describe('chat-first redesign', () => {
     expect(css).toMatch(/\.sb-composer-wrap\s*\{[^}]*flex:\s*none/s)
     expect(css).toContain('@media (max-width: 900px)')
     expect(css).toContain('@media (max-width: 620px)')
-    expect(css).toMatch(/\.sb-settings-pop\s*\{[^}]*position:\s*absolute/s)
+    expect(css).toMatch(/\.sb-topbar\s*\{[^}]*justify-content:\s*flex-end/s)
+    for (const removed of [
+      '.sb-brand-mark',
+      '.sb-presence',
+      '.sb-settings-pop',
+      '.sb-context-bar',
+      '.sb-switch',
+      '.sb-kbd-hint',
+    ]) {
+      expect(css, removed).not.toContain(removed)
+    }
+    expect(css).toContain('.sb-status-pill')
+    expect(css).toContain('.sb-thinking-dot')
     for (const selector of [
       '.sb-bubble-user',
       '.sb-bubble-assistant',

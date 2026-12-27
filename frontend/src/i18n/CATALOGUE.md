@@ -1201,16 +1201,12 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.disabled.title` | 超级 Bot 未启用 | Super Bot is disabled |
 | `superbot.disabled.body` | 默认不运行。启用后才会启动本机 Pi、调度任务和写入记录；停用会立即停止自动工作并保留已有记录。 | Stopped by default. Enabling starts local Pi, schedules tasks and records activity; disabling stops automatic work immediately and keeps existing records. |
 | `superbot.enable` | 启用超级 Bot | Enable Super Bot |
-| `superbot.disable` | 停用超级 Bot | Disable Super Bot |
 | `superbot.busy` | 超级 Bot 正在工作 | Super Bot is working |
 | `superbot.thinking` | 正在处理… | Working… |
 | `superbot.status.disabled` | 未启用 | Off |
 | `superbot.status.ready` | 已启用 | Ready |
 | `superbot.status.busy` | 工作中 | Working |
 | `superbot.enableCta` | 启用并开始对话 | Enable and start chatting |
-| `superbot.settings.title` | 运行设置 | Run settings |
-| `superbot.settings.button` | 设置 | Settings |
-| `superbot.settings.close` | 关闭运行设置 | Close run settings |
 | `superbot.proactive.label` | 主动跟进 | Proactive follow-ups |
 | `superbot.proactive.hint` | 仅在启用后生效：空闲时针对未决事项提醒一次，夜间免打扰且每天最多一次。 | Only active after enabling: one reminder for unresolved items after idle time, quiet at night and at most once a day. |
 | `superbot.proactiveReply.label` | 内容主动回复 | Content-driven proactive reply |
@@ -1230,21 +1226,9 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.role.followup` | 主动跟进 | Proactive follow-up |
 | `superbot.role.system` | 系统 | System |
 | `superbot.composer.label` | 给超级 Bot 的消息 | Message to Super Bot |
-| `superbot.composer.placeholder` | 补充要求或新目标；运行中也可以继续发送。 | Add requirements or a new goal; you can keep sending while it works. |
-| `superbot.composer.hint` | 运行中也可以继续发送，输入框保持可用。 | You can keep sending while it works; the composer stays available. |
-| `superbot.composer.shortcutEnter` | Enter 发送 · Shift+Enter 换行 | Enter to send · Shift+Enter for a new line |
-| `superbot.composer.shortcutCtrl` | Ctrl/⌘+Enter 发送 | Ctrl/⌘+Enter to send |
 | `superbot.send` | 发送 | Send |
 | `superbot.jump.latest` | 回到最新 | Jump to latest |
 | `superbot.send.disabledHint` | 启用后才能发送。 | Enable Super Bot to send. |
-| `superbot.context.label` | 上下文状态 | Context status |
-| `superbot.context.tokens` | 约 {tokens} tokens | About {tokens} tokens |
-| `superbot.context.window` | 上下文窗口 {tokens} | Context window {tokens} |
-| `superbot.context.windowUnknown` | 上下文窗口未知 | Context window unknown |
-| `superbot.context.windowUnknownBudget` | 上下文窗口未知 · 约 {chars} 字符触发自动压缩 | Context window unknown · about {chars} chars trigger auto-compaction |
-| `superbot.context.compacted` | 已压缩 {messages} 条消息 · 共 {count} 次 | {messages} messages compacted · {count} runs |
-| `superbot.context.compact` | 压缩上下文 | Compact context |
-| `superbot.context.compacting` | 正在压缩… | Compacting… |
 | `superbot.compaction.auto` | 上下文已自动压缩 · 覆盖 {count} 条消息 | Context auto-compacted · {count} messages covered |
 | `superbot.compaction.manual` | 上下文已手动压缩 · 覆盖 {count} 条消息 | Context compacted manually · {count} messages covered |
 | `superbot.tasks.title` | 任务 | Tasks |
@@ -1379,3 +1363,7 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.side.goals.delete` | 删除 | Delete |
 | `superbot.side.goals.actionError` | 操作失败：{message} | Action failed: {message} |
 | `superbot.side.goals.unknownError` | 宿主未返回错误信息 | the host returned no error detail |
+| `settings.nav.superbot` | 超级 Bot | Super Bot |
+| `settings.superbot.title` | 超级 Bot | Super Bot |
+| `settings.superbot.sub` | 常驻协调的运行开关。默认关闭，修改通过本机宿主生效。 | Run switches for the persistent coordinator. Off by default; changes apply through the local host. |
+| `settings.superbot.unavailable` | 当前页面无法读取本机超级 Bot 状态（样例或浏览器模式）。请在桌面应用的本机设置中调整。 | This page cannot read local Super Bot state (sample or browser mode). Adjust it in the desktop app's local settings. |

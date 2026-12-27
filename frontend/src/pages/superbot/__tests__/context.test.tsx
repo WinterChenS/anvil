@@ -1,5 +1,4 @@
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
-import userEvent from '@testing-library/user-event'
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppRoutes } from '../../../App'
@@ -423,8 +422,8 @@ afterEach(() => {
   delete (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__
 })
 
-describe('Superbot context bar and compact control', () => {
-  it('shows approximate tokens, real or unknown window, compaction counts and an enabled button', async () => {
+describe('removed context bar and manual compaction chrome', () => {
+  it('keeps host context stats in the snapshot without rendering the removed bar or compact action', async () => {
     const SUMMARY_TEXT = '内部摘要正文不应直接展示'
     const host = installHost({
       snapshot: snapshot({
@@ -455,147 +454,45 @@ describe('Superbot context bar and compact control', () => {
       }),
     })
     renderAt()
-    const bar = await screen.findByTestId('superbot-context-bar')
-    expect(bar).toHaveAttribute('data-compacting', 'false')
-    expect(within(bar).getByTestId('superbot-context-tokens')).toHaveTextContent('约 2100 tokens')
-    expect(within(bar).getByTestId('superbot-context-window')).toHaveTextContent(
-      '上下文窗口 128000',
-    )
-    expect(within(bar).getByTestId('superbot-context-window')).toHaveAttribute(
-      'data-known',
-      'true',
-    )
-    expect(within(bar).getByTestId('superbot-context-compacted')).toHaveTextContent(
-      '已压缩 6 条消息 · 共 1 次',
-    )
-    expect(bar).not.toHaveTextContent(SUMMARY_TEXT)
-    const button = within(bar).getByTestId('superbot-compact')
-    expect(button).toBeEnabled()
-    expect(button).toHaveTextContent('压缩上下文')
-    // Reading the bar never sends a compact, send or approval command; only
-    // the existing page visibility signal may be emitted on mount.
+    await screen.findByTestId('superbot-page')
+    expect(screen.queryByTestId('superbot-context-bar')).toBeNull()
+    expect(screen.queryByTestId('superbot-context-tokens')).toBeNull()
+    expect(screen.queryByTestId('superbot-context-window')).toBeNull()
+    expect(screen.queryByTestId('superbot-context-compacted')).toBeNull()
+    expect(screen.queryByTestId('superbot-compact')).toBeNull()
+    expect(screen.queryByText(SUMMARY_TEXT)).toBeNull()
+    expect(screen.queryByText(/约 2100 tokens|上下文窗口|已压缩/)).toBeNull()
     expect(
       host
         .commandCalls()
         .filter((call) => call.type !== 'visible' && call.type !== 'activity'),
     ).toEqual([])
-
-    // Unknown window with a host trigger budget is labelled as unknown plus budget.
-    host.setSnapshot(
-      snapshot({
-        context: contextState({ windowTokens: null, triggerChars: 10_000, uncompactedMessages: 8 }),
-      }),
-    )
-    await act(async () => host.triggerChanged())
-    await waitFor(() =>
-      expect(screen.getByTestId('superbot-context-window')).toHaveTextContent(
-        '上下文窗口未知 · 约 10000 字符触发自动压缩',
-      ),
-    )
-    expect(screen.getByTestId('superbot-context-window')).toHaveAttribute('data-known', 'false')
-
-    // A legacy host context reports no real window and no budget; only unknown copy remains.
-    host.setSnapshot(snapshot({ context: emptySuperbotContext() }))
-    await act(async () => host.triggerChanged())
-    await waitFor(() =>
-      expect(screen.getByTestId('superbot-context-window')).toHaveTextContent('上下文窗口未知'),
-    )
-    expect(screen.getByTestId('superbot-context-tokens')).toHaveTextContent('约 0 tokens')
-    expect(screen.getByTestId('superbot-context-compacted')).toHaveTextContent(
-      '已压缩 0 条消息 · 共 0 次',
-    )
-    expect(screen.getByTestId('superbot-compact')).toBeDisabled()
+    expect(JSON.stringify(host.commandCalls())).not.toContain('compact')
   })
 
-  it('disables compact when disabled, busy, compacting or there are too few uncompressed messages', async () => {
-    const host = installHost({ snapshot: snapshot() })
+  it('keeps no manual compact control while compacting, busy, disabled or with few messages', async () => {
+    const host = installHost({
+      snapshot: snapshot({ context: contextState({ compacting: true, uncompactedMessages: 8 }) }),
+    })
     renderAt()
-    await waitFor(() => expect(screen.getByTestId('superbot-compact')).toBeEnabled())
+    await screen.findByTestId('superbot-page')
+    expect(screen.queryByTestId('superbot-compact')).toBeNull()
+
+    host.setSnapshot(snapshot({ busy: true }))
+    await act(async () => host.triggerChanged())
+    await waitFor(() => expect(screen.queryByTestId('superbot-compact')).toBeNull())
+
+    host.setSnapshot(snapshot({ enabled: false }))
+    await act(async () => host.triggerChanged())
+    await screen.findByTestId('superbot-disabled')
+    expect(screen.queryByTestId('superbot-compact')).toBeNull()
 
     host.setSnapshot(
       snapshot({ context: contextState({ uncompactedMessages: 4, keepRecentMessages: 4 }) }),
     )
     await act(async () => host.triggerChanged())
-    await waitFor(() => expect(screen.getByTestId('superbot-compact')).toBeDisabled())
-
-    host.setSnapshot(
-      snapshot({ context: contextState({ uncompactedMessages: 0, keepRecentMessages: 4 }) }),
-    )
-    await act(async () => host.triggerChanged())
-    await waitFor(() => expect(screen.getByTestId('superbot-compact')).toBeDisabled())
-
-    host.setSnapshot(snapshot({ context: contextState({ compacting: true }) }))
-    await act(async () => host.triggerChanged())
-    await waitFor(() =>
-      expect(screen.getByTestId('superbot-compact')).toHaveTextContent('正在压缩…'),
-    )
-    expect(screen.getByTestId('superbot-compact')).toBeDisabled()
-    expect(screen.getByTestId('superbot-context-bar')).toHaveAttribute('data-compacting', 'true')
-
-    host.setSnapshot(snapshot({ busy: true }))
-    await act(async () => host.triggerChanged())
-    await waitFor(() =>
-      expect(screen.getByTestId('superbot-compact')).toHaveTextContent('压缩上下文'),
-    )
-    expect(screen.getByTestId('superbot-compact')).toBeDisabled()
-    expect(screen.getByTestId('superbot-context-bar')).toHaveAttribute('data-compacting', 'false')
-
-    host.setSnapshot(snapshot({ enabled: false }))
-    await act(async () => host.triggerChanged())
-    await waitFor(() => expect(screen.getByTestId('superbot-disabled')).toBeInTheDocument())
-    expect(screen.getByTestId('superbot-compact')).toBeDisabled()
-
-    // Restoring an enabled, idle, non-compacting host with enough messages re-enables it.
-    host.setSnapshot(snapshot())
-    await act(async () => host.triggerChanged())
-    await waitFor(() => expect(screen.getByTestId('superbot-compact')).toBeEnabled())
-  })
-
-  it('sends the compact command and reflects the host compacting state', async () => {
-    const user = userEvent.setup()
-    const compacting = snapshot({ context: contextState({ compacting: true }) })
-    const host = installHost({
-      snapshot: snapshot(),
-      onCommand: (request, current) => (request.type === 'compact' ? compacting : current),
-    })
-    renderAt()
-    const button = await screen.findByTestId('superbot-compact')
-    expect(button).toBeEnabled()
-    await user.click(button)
-    await waitFor(() => expect(host.commandCalls()).toContainEqual({ type: 'compact' }))
-    await waitFor(() => expect(screen.getByTestId('superbot-compact')).toBeDisabled())
-    expect(screen.getByTestId('superbot-compact')).toHaveTextContent('正在压缩…')
-    expect(screen.getByTestId('superbot-context-bar')).toHaveAttribute('data-compacting', 'true')
-    expect(host.commandCalls().filter((call) => call.type === 'compact')).toHaveLength(1)
-    expect(host.commandCalls().some((call) => call.type === 'send')).toBe(false)
-  })
-
-  it('shows the safe host rejection without leaking summary text and keeps the button usable', async () => {
-    const user = userEvent.setup()
-    const SUMMARY_TEXT = '摘要正文不应出现在错误区'
-    const host = installHost({
-      snapshot: snapshot({
-        context: contextState({
-          summary: {
-            text: SUMMARY_TEXT,
-            throughMessageId: 'm-6',
-            coveredMessages: 6,
-            updatedAt: NOW - 2_000,
-            trigger: 'auto',
-          },
-        }),
-      }),
-      failCommand: (request) =>
-        request.type === 'compact' ? 'superbot: 当前正忙，无法压缩上下文' : null,
-    })
-    renderAt()
-    const button = await screen.findByTestId('superbot-compact')
-    await user.click(button)
-    const alert = await screen.findByTestId('superbot-action-error')
-    expect(alert).toHaveTextContent('操作失败：superbot: 当前正忙，无法压缩上下文')
-    expect(alert).not.toHaveTextContent(SUMMARY_TEXT)
-    expect(host.commandCalls()).toContainEqual({ type: 'compact' })
-    await waitFor(() => expect(screen.getByTestId('superbot-compact')).toBeEnabled())
+    await waitFor(() => expect(screen.queryByTestId('superbot-compact')).toBeNull())
+    expect(JSON.stringify(host.commandCalls())).not.toContain('compact')
   })
 })
 

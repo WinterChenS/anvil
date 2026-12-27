@@ -221,7 +221,6 @@ struct Inner {
     browser_controls: HashMap<String, Sender<Value>>,
     queue_user: VecDeque<QueuedInput>,
     queue_result: VecDeque<QueuedInput>,
-    queue_compact: VecDeque<i64>,
     in_reasoning: bool,
     compacting: bool,
     executions_in_flight: usize,
@@ -251,7 +250,6 @@ impl Inner {
             browser_controls: HashMap::new(),
             queue_user: VecDeque::new(),
             queue_result: VecDeque::new(),
-            queue_compact: VecDeque::new(),
             in_reasoning: false,
             compacting: false,
             executions_in_flight: 0,
@@ -333,7 +331,6 @@ impl Inner {
             || self.compacting
             || !self.queue_user.is_empty()
             || !self.queue_result.is_empty()
-            || !self.queue_compact.is_empty()
             || self.executions_in_flight > 0
             || self
                 .tasks
@@ -624,7 +621,6 @@ impl Superbot {
             "handoff" => self.command_handoff(object, now),
             "decide" => self.command_decide(object, now),
             "choose_pending" => self.command_choose_pending(object, now),
-            "compact" => self.command_compact(now),
             "activity" => self.command_activity(now),
             "goal_update" => self.command_goal_update(object, now),
             "goal_delete" => self.command_goal_delete(object, now),
@@ -1325,30 +1321,6 @@ impl Superbot {
         self.snapshot(now)
     }
 
-    /// Queue one manual context compaction. Only when enabled, idle and with
-    /// older messages beyond the recent keep window; the worker performs the
-    /// model summary and records the marker.
-    fn command_compact(&self, now: i64) -> Result<Value, String> {
-        {
-            let mut inner = self.lock();
-            if !inner.config.enabled {
-                return Err("superbot: 超级 Bot 未启用".to_string());
-            }
-            if inner.busy() {
-                return Err("superbot: 当前正忙，无法压缩上下文".to_string());
-            }
-            if compressible_messages(&inner).is_empty() {
-                return Err("superbot: 没有可压缩的上下文消息".to_string());
-            }
-            inner.queue_compact.push_back(now);
-            inner.last_activity_ms = now;
-            inner.last_observed_ms = now;
-        }
-        self.wake_worker.notify_all();
-        self.emit();
-        self.snapshot(now)
-    }
-
     fn command_activity(&self, now: i64) -> Result<Value, String> {
         {
             let mut inner = self.lock();
@@ -1451,12 +1423,8 @@ impl Superbot {
     // -----------------------------------------------------------------------
 
     fn worker_loop(self: Arc<Self>) {
-        enum Work {
-            Turn(QueuedInput),
-            Compact(i64),
-        }
         loop {
-            let work = {
+            let input = {
                 let mut inner = self.lock();
                 loop {
                     if self.shutdown.load(Ordering::SeqCst) {
@@ -1464,18 +1432,11 @@ impl Superbot {
                     }
                     if let Some(input) = inner.queue_user.pop_front() {
                         inner.in_reasoning = true;
-                        break Work::Turn(input);
+                        break input;
                     }
                     if let Some(input) = inner.queue_result.pop_front() {
                         inner.in_reasoning = true;
-                        break Work::Turn(input);
-                    }
-                    if let Some(at) = inner.queue_compact.pop_front() {
-                        if !inner.config.enabled {
-                            continue;
-                        }
-                        inner.compacting = true;
-                        break Work::Compact(at);
+                        break input;
                     }
                     inner = self
                         .wake_worker
@@ -1483,15 +1444,10 @@ impl Superbot {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                 }
             };
-            match work {
-                Work::Turn(input) => {
-                    self.run_turn(&input);
-                    let mut inner = self.lock();
-                    inner.in_reasoning = false;
-                }
-                Work::Compact(at) => {
-                    self.run_manual_compact(at);
-                }
+            self.run_turn(&input);
+            {
+                let mut inner = self.lock();
+                inner.in_reasoning = false;
             }
             self.wake_worker.notify_all();
             self.emit();
@@ -1786,7 +1742,7 @@ impl Superbot {
             }
             inner.compacting = true;
         }
-        let result = self.compact_context(now, "auto");
+        let result = self.compact_context(now);
         {
             let mut inner = self.lock();
             inner.compacting = false;
@@ -1798,26 +1754,10 @@ impl Superbot {
         }
     }
 
-    fn run_manual_compact(&self, now: i64) {
-        let result = self.compact_context(now, "manual");
-        {
-            let mut inner = self.lock();
-            inner.compacting = false;
-        }
-        if let Err(error) = result {
-            let limited = bounded_prompt_text(&error, 200);
-            self.append_message(
-                "system",
-                format!("superbot: 上下文压缩失败：{limited}"),
-                now,
-            );
-        }
-    }
-
-    /// Run one compaction model call and, only when it parses strictly, fold the
-    /// older uncompacted messages into the rolling summary and append a marker.
-    /// Messages are never removed or rewritten.
-    fn compact_context(&self, now: i64, trigger: &str) -> Result<Option<Compaction>, String> {
+    /// Run one automatic compaction model call and, only when it parses
+    /// strictly, fold the older uncompacted messages into the rolling summary
+    /// and append a marker. Messages are never removed or rewritten.
+    fn compact_context(&self, now: i64) -> Result<Option<Compaction>, String> {
         let (previous_summary, candidates) = {
             let inner = self.lock();
             if self.shutdown.load(Ordering::SeqCst) || !inner.config.enabled {
@@ -1858,7 +1798,7 @@ impl Superbot {
         let compaction = Compaction {
             id,
             at: now,
-            trigger: String::from(trigger),
+            trigger: String::from("auto"),
             through_message_id: through_message_id.clone(),
             covered_messages: covered_now,
             before_chars,
@@ -1869,7 +1809,7 @@ impl Superbot {
             through_message_id,
             covered_messages: covered_total,
             updated_at: now,
-            trigger: String::from(trigger),
+            trigger: String::from("auto"),
         });
         inner.compactions.push(compaction.clone());
         inner.bound();
@@ -3136,10 +3076,6 @@ fn cancel_all_work(inner: &mut Inner) -> bool {
     if !inner.queue_user.is_empty() || !inner.queue_result.is_empty() {
         inner.queue_user.clear();
         inner.queue_result.clear();
-        changed = true;
-    }
-    if !inner.queue_compact.is_empty() {
-        inner.queue_compact.clear();
         changed = true;
     }
     inner.reset_proactive_in_flight();

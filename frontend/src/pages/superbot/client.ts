@@ -278,7 +278,6 @@ export type SuperbotCommand =
   | { type: 'handoff'; taskId: string }
   | { type: 'decide'; id: string; approve: boolean }
   | { type: 'choose_pending'; id: string; optionIndex: number }
-  | { type: 'compact' }
   | { type: 'activity' }
   | { type: 'goal_update'; id: string; title?: string; description?: string; status?: SuperbotGoalStatus; steps?: SuperbotGoalStep[] }
   | { type: 'goal_delete'; id: string }

@@ -1,12 +1,11 @@
 // The independent Super Bot timeline, laid out as a chat-first page.
 //
-// One page, one persistent conversation: a compact identity bar, one centred
-// scrollable stream whose bubbles and inline work cards carry the whole story,
-// and a composer anchored to the bottom. The host owns state and
-// authorizations; this page only reads snapshots, sends explicit commands,
-// shows read/command failures and hands browser control back when the page is
-// hidden, blurred or unmounted. It never polls while disabled and never
-// collects keystroke contents.
+// One page, one persistent conversation: one centred scrollable stream whose
+// bubbles and inline work cards carry the whole story, and a composer anchored
+// to the bottom. Run settings live in the app Settings page; this page only
+// reads snapshots, sends explicit commands, shows read/command failures and
+// hands browser control back when the page is hidden, blurred or unmounted. It
+// never polls while disabled and never collects keystroke contents.
 
 import {
   useCallback,
@@ -859,10 +858,7 @@ export default function SuperbotPage() {
   const [actionFailure, setActionFailure] = useState<string | null>(null)
   const [pending, setPending] = useState<Record<string, boolean>>({})
   const [composer, setComposer] = useState('')
-  const [idleDraft, setIdleDraft] = useState('')
-  const [idleError, setIdleError] = useState(false)
   const [now, setNow] = useState(() => Date.now())
-  const [settingsOpen, setSettingsOpen] = useState(false)
   const [showJump, setShowJump] = useState(false)
   const [localChoices, setLocalChoices] = useState<Record<string, LocalChoice>>({})
   const [localPendingChoices, setLocalPendingChoices] = useState<Record<string, LocalPendingChoice>>({})
@@ -897,8 +893,6 @@ export default function SuperbotPage() {
   const sizerRef = useRef<HTMLDivElement>(null)
   const streamRef = useRef<HTMLDivElement>(null)
   const stickToBottomRef = useRef(true)
-  const settingsAnchorRef = useRef<HTMLDivElement>(null)
-  const settingsButtonRef = useRef<HTMLButtonElement>(null)
   const sidebarToggleRef = useRef<HTMLButtonElement>(null)
 
   useAutoGrow(textareaRef, sizerRef, composer)
@@ -1501,10 +1495,6 @@ export default function SuperbotPage() {
     }
   }, [enabled, sendCommand])
 
-  useEffect(() => {
-    if (snapshot) setIdleDraft(String(snapshot.idleMinutes))
-  }, [snapshot?.idleMinutes])
-
   const approvalCount = snapshot?.approvals.length ?? 0
   useEffect(() => {
     if (approvalCount === 0) return
@@ -1512,36 +1502,6 @@ export default function SuperbotPage() {
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
   }, [approvalCount])
-
-  // Settings are a local popover: opening or closing it never reads or writes
-  // host state. Outside clicks and Escape dismiss it, and Escape only returns
-  // focus to the trigger when focus was inside settings, so a draft in the
-  // composer keeps its focus otherwise.
-  useEffect(() => {
-    if (!settingsOpen) return
-    const onPointerDown = (event: Event) => {
-      const anchor = settingsAnchorRef.current
-      if (anchor && event.target instanceof Node && anchor.contains(event.target)) return
-      setSettingsOpen(false)
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      const anchor = settingsAnchorRef.current
-      const active = document.activeElement
-      if (anchor && active instanceof Node && anchor.contains(active)) {
-        event.preventDefault()
-        event.stopPropagation()
-        settingsButtonRef.current?.focus()
-      }
-      setSettingsOpen(false)
-    }
-    document.addEventListener('pointerdown', onPointerDown)
-    document.addEventListener('keydown', onKeyDown)
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown)
-      document.removeEventListener('keydown', onKeyDown)
-    }
-  }, [settingsOpen])
 
   // The conversation follows new work while the reader stays near the tail;
   // scrolling up into history leaves the position alone. A disabled page
@@ -1585,20 +1545,11 @@ export default function SuperbotPage() {
     setShowJump(false)
   }
 
+  // Only the disabled welcome CTA uses this page-level toggle; enabling and
+  // disabling once running live in 设置 → 超级 Bot.
   const toggleEnabled = () => {
     if (!snapshot || pendingRef.current.has('enable')) return
     void sendCommand('enable', { type: 'configure', enabled: !snapshot.enabled })
-  }
-
-  const submitIdle = () => {
-    if (!snapshot?.enabled) return
-    const value = Number(idleDraft)
-    if (!Number.isInteger(value) || value < 1 || value > 1440) {
-      setIdleError(true)
-      return
-    }
-    setIdleError(false)
-    void sendCommand('idle', { type: 'configure', idleMinutes: value })
   }
 
   const sendDraft = async () => {
@@ -1667,20 +1618,6 @@ export default function SuperbotPage() {
   const liveTasks = snapshot ? snapshot.tasks.filter(isLiveTask) : []
   const hasLiveTasks = liveTasks.length > 0
 
-  const presenceStatus = !snapshot
-    ? 'disabled'
-    : !snapshot.enabled
-      ? 'disabled'
-      : snapshot.busy
-        ? 'busy'
-        : 'ready'
-  const presenceKey: MessageKey =
-    presenceStatus === 'busy'
-      ? 'superbot.status.busy'
-      : presenceStatus === 'ready'
-        ? 'superbot.status.ready'
-        : 'superbot.status.disabled'
-
   const showEmptyWelcome =
     snapshot?.enabled === true &&
     snapshot.messages.length === 0 &&
@@ -1729,24 +1666,6 @@ export default function SuperbotPage() {
   const syntheticPendingCount = timeline.filter(
     (entry) => entry.kind === 'synthetic' && entry.approvals.length === 0,
   ).length
-
-  // Context status is host-reported only: tokens are an estimate and the
-  // window is shown only when the catalog model really provides one.
-  const contextState = snapshot?.context ?? null
-  const contextCompactedMessages = contextState?.summary?.coveredMessages ?? 0
-  const compactDisabled =
-    snapshot === null ||
-    contextState === null ||
-    !snapshot.enabled ||
-    snapshot.busy ||
-    contextState.compacting ||
-    contextState.uncompactedMessages <= 0 ||
-    contextState.uncompactedMessages <= contextState.keepRecentMessages
-
-  const compactContext = () => {
-    if (compactDisabled || pendingRef.current.has('compact')) return
-    void sendCommand('compact', { type: 'compact' })
-  }
 
   const pageState = snapshot
     ? readFailure
@@ -2078,24 +1997,8 @@ export default function SuperbotPage() {
       <span className="sb-sr-only" id="route-marker" data-testid="page-marker">
         {SUPERBOT_ROUTE.marker}
       </span>
+      <h1 className="sb-sr-only">{t('page.superbot.title')}</h1>
       <header className="sb-topbar" data-testid="superbot-topbar">
-        <div className="sb-topbar-id">
-          <span className="sb-brand-mark" aria-hidden="true">
-            <Icon name="sparkle" size={15} />
-          </span>
-          <div className="sb-topbar-title">
-            <h1>{t('page.superbot.title')}</h1>
-            {snapshot ? (
-              <span
-                className="sb-presence"
-                data-status={presenceStatus}
-                data-testid="superbot-presence"
-              >
-                {t(presenceKey)}
-              </span>
-            ) : null}
-          </div>
-        </div>
         {snapshot ? (
           <div className="sb-topbar-actions">
             {snapshot.busy ? (
@@ -2115,149 +2018,6 @@ export default function SuperbotPage() {
                 <span>{t('superbot.task.stopAll')}</span>
               </button>
             ) : null}
-            <div className="sb-settings-wrap" ref={settingsAnchorRef}>
-              <button
-                ref={settingsButtonRef}
-                type="button"
-                className="sb-btn sb-btn-sm sb-btn-ghost"
-                data-testid="superbot-settings-toggle"
-                aria-haspopup="dialog"
-                aria-expanded={settingsOpen}
-                aria-controls="sb-settings-panel"
-                onClick={() => setSettingsOpen((open) => !open)}
-              >
-                <Icon name="settings" size={13} />
-                <span className="sb-settings-label">{t('superbot.settings.button')}</span>
-              </button>
-              {settingsOpen ? (
-                <div
-                  className="sb-settings-pop"
-                  id="sb-settings-panel"
-                  role="dialog"
-                  aria-modal="false"
-                  aria-labelledby="sb-settings-title"
-                  data-testid="superbot-settings-popover"
-                >
-                  <header className="sb-settings-head">
-                    <h2 id="sb-settings-title">{t('superbot.settings.title')}</h2>
-                    <button
-                      type="button"
-                      className="sb-iconbtn"
-                      aria-label={t('superbot.settings.close')}
-                      data-testid="superbot-settings-close"
-                      onClick={() => {
-                        settingsButtonRef.current?.focus()
-                        setSettingsOpen(false)
-                      }}
-                    >
-                      <Icon name="x" size={14} />
-                    </button>
-                  </header>
-                  <div className="sb-setting-row">
-                    <div className="sb-setting-copy">
-                      <span id="sb-proactive-label" className="sb-setting-label">
-                        {t('superbot.proactive.label')}
-                      </span>
-                      <p id="sb-proactive-hint" className="sb-hint">
-                        {t('superbot.proactive.hint')}
-                      </p>
-                    </div>
-                    <button
-                      id="sb-proactive-switch"
-                      type="button"
-                      role="switch"
-                      className={`sb-switch${snapshot.proactive ? ' is-on' : ''}`}
-                      aria-checked={snapshot.proactive}
-                      aria-labelledby="sb-proactive-label"
-                      aria-describedby="sb-proactive-hint"
-                      data-testid="superbot-proactive-toggle"
-                      disabled={!snapshot.enabled || Boolean(pending['proactive'])}
-                      onClick={() => {
-                        if (pendingRef.current.has('proactive')) return
-                        void sendCommand('proactive', { type: 'configure', proactive: !snapshot.proactive })
-                      }}
-                    >
-                      <span aria-hidden="true" />
-                    </button>
-                  </div>
-                  <div className="sb-setting-row">
-                    <div className="sb-setting-copy">
-                      <span id="sb-proactive-reply-label" className="sb-setting-label">
-                        {t('superbot.proactiveReply.label')}
-                      </span>
-                      <p id="sb-proactive-reply-hint" className="sb-hint">
-                        {t('superbot.proactiveReply.hint')}
-                      </p>
-                    </div>
-                    <button
-                      id="sb-proactive-reply-switch"
-                      type="button"
-                      role="switch"
-                      className={`sb-switch${snapshot.proactiveAutoReply ? ' is-on' : ''}`}
-                      aria-checked={snapshot.proactiveAutoReply}
-                      aria-labelledby="sb-proactive-reply-label"
-                      aria-describedby="sb-proactive-reply-hint"
-                      data-testid="superbot-proactive-reply-toggle"
-                      disabled={!snapshot.enabled || !snapshot.proactive || Boolean(pending['proactiveAutoReply'])}
-                      onClick={() => {
-                        if (pendingRef.current.has('proactiveAutoReply')) return
-                        void sendCommand('proactiveAutoReply', {
-                          type: 'configure',
-                          proactiveAutoReply: !snapshot.proactiveAutoReply,
-                        })
-                      }}
-                    >
-                      <span aria-hidden="true" />
-                    </button>
-                  </div>
-                  <form
-                    className="sb-setting-row sb-idle-form"
-                    data-testid="superbot-idle-form"
-                    noValidate
-                    onSubmit={(event: FormEvent) => {
-                      event.preventDefault()
-                      submitIdle()
-                    }}
-                  >
-                    <div className="sb-setting-copy">
-                      <label htmlFor="sb-idle-input" className="sb-setting-label">
-                        {t('superbot.idle.label')}
-                      </label>
-                    </div>
-                    <div className="sb-idle-controls">
-                      <input
-                        id="sb-idle-input"
-                        className="sb-input sb-input-number"
-                        type="number"
-                        min={1}
-                        max={1440}
-                        step={1}
-                        data-testid="superbot-idle-input"
-                        value={idleDraft}
-                        disabled={!snapshot.enabled || Boolean(pending['idle'])}
-                        aria-invalid={idleError}
-                        onChange={(event) => {
-                          setIdleError(false)
-                          setIdleDraft(event.target.value)
-                        }}
-                      />
-                      <button
-                        type="submit"
-                        className="sb-btn sb-btn-sm"
-                        disabled={!snapshot.enabled || Boolean(pending['idle'])}
-                      >
-                        {t('superbot.idle.apply')}
-                      </button>
-                    </div>
-                    {idleError ? (
-                      <p className="sb-error-inline" role="alert" data-testid="superbot-idle-error">
-                        {t('superbot.idle.invalid')}
-                      </p>
-                    ) : null}
-                  </form>
-                </div>
-              ) : null}
-            </div>
             <button
               ref={sidebarToggleRef}
               type="button"
@@ -2274,15 +2034,6 @@ export default function SuperbotPage() {
               <span className="sb-sidebar-toggle-label">
                 {t(sidebarOpen ? 'superbot.side.collapse' : 'superbot.side.expand')}
               </span>
-            </button>
-            <button
-              type="button"
-              className={`sb-btn sb-btn-sm${snapshot.enabled ? '' : ' sb-btn-primary'}`}
-              data-testid="superbot-enable-toggle"
-              disabled={Boolean(pending['enable'])}
-              onClick={toggleEnabled}
-            >
-              {snapshot.enabled ? t('superbot.disable') : t('superbot.enable')}
             </button>
           </div>
         ) : null}
@@ -2415,47 +2166,6 @@ export default function SuperbotPage() {
             </div>
 
             <div className="sb-composer-wrap">
-              <div
-                className="sb-context-bar"
-                data-testid="superbot-context-bar"
-                role="group"
-                aria-label={t('superbot.context.label')}
-                data-compacting={snapshot.context.compacting ? 'true' : 'false'}
-              >
-                <span className="sb-context-metric" data-testid="superbot-context-tokens">
-                  {t('superbot.context.tokens', { tokens: snapshot.context.estimatedTokens })}
-                </span>
-                <span
-                  className="sb-context-metric"
-                  data-testid="superbot-context-window"
-                  data-known={snapshot.context.windowTokens === null ? 'false' : 'true'}
-                >
-                  {snapshot.context.windowTokens !== null
-                    ? t('superbot.context.window', { tokens: snapshot.context.windowTokens })
-                    : snapshot.context.triggerChars > 0
-                      ? t('superbot.context.windowUnknownBudget', {
-                          chars: snapshot.context.triggerChars,
-                        })
-                      : t('superbot.context.windowUnknown')}
-                </span>
-                <span className="sb-context-metric" data-testid="superbot-context-compacted">
-                  {t('superbot.context.compacted', {
-                    messages: contextCompactedMessages,
-                    count: snapshot.context.compactions.length,
-                  })}
-                </span>
-                <button
-                  type="button"
-                  className="sb-btn sb-btn-sm"
-                  data-testid="superbot-compact"
-                  disabled={compactDisabled || Boolean(pending['compact'])}
-                  onClick={compactContext}
-                >
-                  {snapshot.context.compacting
-                    ? t('superbot.context.compacting')
-                    : t('superbot.context.compact')}
-                </button>
-              </div>
               {showJump ? (
                 <button
                   type="button"
@@ -2486,7 +2196,6 @@ export default function SuperbotPage() {
                     data-testid="superbot-composer"
                     rows={2}
                     value={composer}
-                    placeholder={snapshot.enabled ? t('superbot.composer.placeholder') : t('superbot.composer.label')}
                     onChange={(event) => setComposer(event.target.value)}
                     onCompositionStart={onComposerCompositionStart}
                     onCompositionEnd={onComposerCompositionEnd}
@@ -2494,19 +2203,13 @@ export default function SuperbotPage() {
                   />
                 </div>
                 <div className="sb-composer-bar">
-                  <div className="sb-composer-hints">
-                    {!snapshot.enabled ? (
+                  {!snapshot.enabled ? (
+                    <div className="sb-composer-hints">
                       <span className="sb-hint" data-testid="superbot-send-hint">
                         {t('superbot.send.disabledHint')}
                       </span>
-                    ) : (
-                      <span className="sb-kbd-hint">
-                        {sendShortcut === 'enter'
-                          ? t('superbot.composer.shortcutEnter')
-                          : t('superbot.composer.shortcutCtrl')}
-                      </span>
-                    )}
-                  </div>
+                    </div>
+                  ) : null}
                   <button
                     type="submit"
                     className="sb-btn sb-btn-primary sb-send-btn"

@@ -441,6 +441,14 @@
   font-size: var(--text-xs-plus);
 }
 
+.settings-superbot-idle {
+  width: 96px;
+}
+
+.settings-superbot-idle-error {
+  color: var(--danger);
+}
+
 .st-switch {
   position: relative;
   width: 32px;

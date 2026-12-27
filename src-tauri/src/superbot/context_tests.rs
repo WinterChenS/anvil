@@ -1,5 +1,5 @@
 //! Focused tests for host-side Superbot context compaction: strict summary
-//! parsing, persistent legacy compatibility, automatic/manual compaction,
+//! parsing, persistent legacy compatibility, automatic-only compaction,
 //! failure isolation and prompt assembly. Every test uses an isolated temp
 //! directory, a scripted reasoner and a fake backend; no real Pi, catalog
 //! service, user data or external network is touched.
@@ -746,12 +746,12 @@ fn compaction_request_bounds_input_and_truncates_each_message() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Manual compaction: queue, busy, merge and errors
+// 5. Automatic compaction merging a previous summary (no manual command)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn manual_compact_enqueues_merges_previous_summary_and_emits_marker() {
-    let (sb, reasoner, requests, inspect, dir) = make("manual", None);
+fn auto_compaction_merges_previous_summary_and_emits_marker() {
+    let (sb, reasoner, requests, inspect, dir) = make("auto-merge", None);
     let now = START;
     enable(&sb, now);
     {
@@ -776,7 +776,8 @@ fn manual_compact_enqueues_merges_previous_summary_and_emits_marker() {
             trigger: "auto".into(),
         });
         for index in 0..8 {
-            let text = format!("NEW_{index} 新消息内容 {}", "文".repeat(40));
+            // Large enough to cross CONTEXT_TRIGGER_CHARS before the main turn.
+            let text = format!("NEW_{index} 新消息内容 {}", "文".repeat(1_300));
             push_message(
                 &mut inner,
                 if index % 2 == 0 { "user" } else { "assistant" },
@@ -787,7 +788,9 @@ fn manual_compact_enqueues_merges_previous_summary_and_emits_marker() {
     }
     let expected_new_chars: usize = {
         let inner = sb.lock();
-        inner.messages[2..6]
+        // Uncompacted messages are NEW_0..NEW_7; four recent messages stay, so
+        // NEW_0..NEW_4 are folded by this automatic compaction.
+        inner.messages[2..7]
             .iter()
             .map(|message| message.text.chars().count())
             .sum()
@@ -800,63 +803,61 @@ fn manual_compact_enqueues_merges_previous_summary_and_emits_marker() {
         release_rx,
         Ok(json!({ "summary": "合并后摘要 MERGED" }).to_string()),
     );
-    let queued = sb
-        .command(json!({ "type": "compact" }), now)
-        .expect("compact command");
-    assert_eq!(queued["busy"], json!(true), "queue must make busy true");
-    assert!(
-        sb.command(json!({ "type": "compact" }), now).is_err(),
-        "a duplicate click while pending/running must be rejected"
-    );
+    reasoner.push_value(json!({ "reply": "主轮完成", "operations": [] }));
+    sb.command(json!({ "type": "send", "text": "KEEP_CURRENT_USER" }), now + 100)
+        .expect("send");
     assert!(
         entered_rx.recv_timeout(Duration::from_secs(3)).is_ok(),
-        "compaction model call did not start"
+        "automatic compaction model call did not start"
     );
-    let running = snap(&sb, now);
+    let running = snap(&sb, now + 100);
     assert_eq!(running["busy"], json!(true));
     assert_eq!(running["context"]["compacting"], json!(true));
 
     let captured = requests.lock().unwrap().last().cloned().expect("request");
     assert_eq!(captured.system, pi::COMPACTION_SYSTEM_PROMPT);
+    assert!(captured.prompt.contains("【旧摘要】"));
     assert!(captured.prompt.contains("OLD_SUMMARY"));
     assert!(captured.prompt.contains("NEW_0"));
-    assert!(captured.prompt.contains("NEW_3"));
+    assert!(captured.prompt.contains("NEW_4"));
     assert!(!captured.prompt.contains("OLD_COVERED_0"));
-    assert!(!captured.prompt.contains("NEW_4"));
+    assert!(!captured.prompt.contains("NEW_5"));
+    assert!(!captured.prompt.contains("KEEP_CURRENT_USER"));
 
     release_tx.send(()).expect("release compaction");
-    wait_idle(&sb, now);
-    let finished = snap(&sb, now);
+    wait_idle(&sb, now + 100);
+    let finished = snap(&sb, now + 100);
     let ctx = &finished["context"];
     assert_eq!(ctx["summary"]["text"], json!("合并后摘要 MERGED"));
-    assert_eq!(ctx["summary"]["throughMessageId"], json!("msg-6"));
-    assert_eq!(ctx["summary"]["coveredMessages"], json!(6));
-    assert_eq!(ctx["summary"]["updatedAt"], json!(now));
-    assert_eq!(ctx["summary"]["trigger"], json!("manual"));
+    assert_eq!(ctx["summary"]["throughMessageId"], json!("msg-7"));
+    assert_eq!(ctx["summary"]["coveredMessages"], json!(7));
+    assert_eq!(ctx["summary"]["updatedAt"], json!(now + 100));
+    assert_eq!(ctx["summary"]["trigger"], json!("auto"));
     let markers = ctx["compactions"].as_array().unwrap();
     assert_eq!(markers.len(), 1);
-    assert_eq!(markers[0]["trigger"], json!("manual"));
-    assert_eq!(markers[0]["throughMessageId"], json!("msg-6"));
-    assert_eq!(markers[0]["coveredMessages"], json!(4));
+    assert_eq!(markers[0]["trigger"], json!("auto"));
+    assert_eq!(markers[0]["throughMessageId"], json!("msg-7"));
+    assert_eq!(markers[0]["coveredMessages"], json!(5));
     assert_eq!(markers[0]["beforeChars"], json!(expected_new_chars));
     assert_eq!(
         markers[0]["afterChars"],
         json!("合并后摘要 MERGED".chars().count())
     );
-    assert_eq!(ctx["totalMessages"], json!(10));
-    assert_eq!(ctx["uncompactedMessages"], json!(4));
+    assert_eq!(ctx["totalMessages"], json!(12));
+    assert_eq!(ctx["uncompactedMessages"], json!(5));
     assert_eq!(ctx["compacting"], json!(false));
-    assert_eq!(finished["messages"].as_array().unwrap().len(), 10);
+    assert_eq!(finished["messages"].as_array().unwrap().len(), 12);
 
     let prompt = sb.build_prompt(&QueuedInput {
         text: "下一轮".into(),
-        at: now + 100,
+        at: now + 200,
     });
     assert!(prompt.contains("【早期上下文摘要】"));
     assert!(prompt.contains("合并后摘要 MERGED"));
-    for kept in 4..8 {
+    for kept in 5..8 {
         assert!(prompt.contains(&format!("NEW_{kept}")));
     }
+    assert!(prompt.contains("KEEP_CURRENT_USER"));
     assert!(!prompt.contains("OLD_SUMMARY"));
     assert!(!prompt.contains("NEW_0"));
     assert!(!prompt.contains("OLD_COVERED_0"));
@@ -866,49 +867,34 @@ fn manual_compact_enqueues_merges_previous_summary_and_emits_marker() {
 }
 
 #[test]
-fn compact_command_rejects_disabled_busy_and_insufficient_context() {
-    let (sb, _reasoner, requests, inspect, dir) = make("errors", None);
+fn compact_command_is_no_longer_accepted() {
+    let (sb, _reasoner, requests, inspect, dir) = make("no-compact", None);
     let now = START;
     let disabled = sb.command(json!({ "type": "compact" }), now).unwrap_err();
-    assert!(disabled.contains("未启用"), "{disabled}");
+    assert!(disabled.contains("未知 command"), "{disabled}");
     assert!(
         !dir.join("data").join("superbot").join("state.json").exists(),
-        "rejected disabled command must not create storage"
+        "rejected command must not create storage"
     );
     assert_eq!(inspect.emits.load(Ordering::SeqCst), 0);
 
     enable(&sb, now);
     {
         let mut inner = sb.lock();
-        for index in 0..4 {
+        for index in 0..12 {
             push_message(&mut inner, "user", format!("短消息 {index}"), now + index as i64);
         }
     }
-    let insufficient = sb.command(json!({ "type": "compact" }), now).unwrap_err();
-    assert!(insufficient.contains("可压缩"), "{insufficient}");
-    assert_eq!(snap(&sb, now)["context"]["compactions"], json!([]));
-
-    {
-        let mut inner = sb.lock();
-        for index in 4..6 {
-            push_message(&mut inner, "user", format!("短消息 {index}"), now + index as i64);
-        }
-    }
-    sb.lock().in_reasoning = true;
-    let busy_turn = sb.command(json!({ "type": "compact" }), now).unwrap_err();
-    assert!(busy_turn.contains("正忙"), "{busy_turn}");
-    sb.lock().in_reasoning = false;
-
-    sb.lock().compacting = true;
-    let busy_compaction = sb.command(json!({ "type": "compact" }), now).unwrap_err();
-    assert!(busy_compaction.contains("正忙"), "{busy_compaction}");
-    sb.lock().compacting = false;
-
+    let rejected = sb.command(json!({ "type": "compact" }), now).unwrap_err();
+    assert!(rejected.contains("未知 command"), "{rejected}");
     let result = snap(&sb, now);
     assert_eq!(result["busy"], json!(false));
     assert_eq!(result["context"]["compacting"], json!(false));
     assert_eq!(result["context"]["compactions"], json!([]));
-    assert!(requests.lock().unwrap().is_empty(), "rejected commands must not call the model");
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "a removed manual command must never call the model"
+    );
     sb.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -981,86 +967,6 @@ fn auto_compaction_failures_are_logged_and_never_block_the_main_turn() {
         sb.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-#[test]
-fn manual_compaction_failure_keeps_summary_and_writes_safe_system_error() {
-    let (sb, reasoner, _requests, inspect, dir) = make("manual-fail", None);
-    let now = START;
-    enable(&sb, now);
-    {
-        let mut inner = sb.lock();
-        let mut through = None;
-        for index in 0..2 {
-            let id = push_message(
-                &mut inner,
-                "user",
-                format!("OLD_{index}"),
-                now + index as i64,
-            );
-            if index == 1 {
-                through = Some(id);
-            }
-        }
-        inner.context_summary = Some(ContextSummary {
-            text: "旧摘要保留".into(),
-            through_message_id: through,
-            covered_messages: 2,
-            updated_at: now - 10,
-            trigger: "auto".into(),
-        });
-        for index in 0..8 {
-            let text = if index == 0 {
-                format!("NEW_{index} Authorization: Bearer manual_secret_456")
-            } else {
-                format!("NEW_{index} 内容")
-            };
-            push_message(&mut inner, "user", text, now + 10 + index as i64);
-        }
-    }
-
-    // First failure: invalid JSON parse.
-    reasoner.push_text("not a summary");
-    sb.command(json!({ "type": "compact" }), now)
-        .expect("compact queued");
-    wait_idle(&sb, now);
-    let first = snap(&sb, now);
-    assert_eq!(first["context"]["summary"]["text"], json!("旧摘要保留"));
-    assert_eq!(first["context"]["summary"]["throughMessageId"], json!("msg-2"));
-    assert_eq!(first["context"]["summary"]["coveredMessages"], json!(2));
-    assert_eq!(first["context"]["summary"]["updatedAt"], json!(now - 10));
-    assert_eq!(first["context"]["compactions"], json!([]));
-    assert_eq!(first["context"]["compacting"], json!(false));
-    let messages = first["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 11, "only one bounded system error is added");
-    assert_eq!(messages[0]["id"], json!("msg-1"));
-    assert_eq!(messages[9]["id"], json!("msg-10"));
-    assert_eq!(messages[10]["role"], json!("system"));
-    let first_error = messages[10]["text"].as_str().unwrap();
-    assert!(first_error.contains("上下文压缩失败"), "{first_error}");
-    assert!(!first_error.contains("manual_secret_456"));
-    assert!(!first_error.contains("NEW_0"));
-
-    // Second failure: model error, still preserving the old summary/timeline.
-    reasoner.push_err("模型失败 Authorization: Bearer manual_secret_789");
-    sb.command(json!({ "type": "compact" }), now + 100)
-        .expect("compact queued again");
-    wait_idle(&sb, now + 100);
-    let second = snap(&sb, now + 100);
-    assert_eq!(second["context"]["summary"]["text"], json!("旧摘要保留"));
-    assert_eq!(second["context"]["summary"]["coveredMessages"], json!(2));
-    assert_eq!(second["context"]["compactions"], json!([]));
-    let messages = second["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 12, "all earlier messages and errors stay preserved");
-    assert_eq!(messages[0]["id"], json!("msg-1"));
-    assert_eq!(messages[9]["id"], json!("msg-10"));
-    assert_eq!(messages[11]["role"], json!("system"));
-    let second_error = messages[11]["text"].as_str().unwrap();
-    assert!(second_error.contains("上下文压缩失败"), "{second_error}");
-    assert!(!second_error.contains("manual_secret_789"));
-    assert!(inspect.logs.lock().unwrap().is_empty());
-    sb.shutdown();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------

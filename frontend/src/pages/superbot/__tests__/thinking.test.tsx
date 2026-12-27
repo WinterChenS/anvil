@@ -594,8 +594,6 @@ describe('thinking placeholder', () => {
     // translate/rotate/scale keyframe left for the thinking placeholder).
     for (const keyframe of [
       'sb-thinking-dot-pulse',
-      'sb-pulse',
-      'sb-pop-in',
       'sb-user-enter',
       'sb-assistant-enter',
       'sb-check-pop',
