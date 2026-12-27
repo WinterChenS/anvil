@@ -9,6 +9,7 @@ import {
   type SuperbotCommand,
   type SuperbotSnapshot,
 } from '../../superbot/client'
+import { PREF_SUPERBOT_TASK_DEBUG } from '../../../preferences/flags'
 
 function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T
@@ -364,6 +365,38 @@ describe('settings super bot controls', () => {
     expect(screen.getByTestId('settings-superbot-proactive')).toHaveAttribute('aria-checked', 'true')
     expect(screen.getByTestId('settings-superbot-proactive')).toBeEnabled()
     expect(screen.getByTestId('settings-superbot-idle-input')).toHaveValue(90)
+  })
+
+  it('toggles the local task debug preference off by default and persists it without a host command', async () => {
+    const host = installHost({ snapshot: baseSnapshot({ enabled: true }) })
+    const user = userEvent.setup()
+    const view = renderAt()
+    const panel = await screen.findByTestId('settings-superbot-panel')
+    await waitFor(() => expect(panel).toHaveAttribute('data-state', 'ready'))
+    const toggle = screen.getByTestId('settings-superbot-task-debug')
+    expect(toggle).toHaveAttribute('role', 'switch')
+    expect(toggle).toHaveAccessibleName('显示任务调试信息')
+    expect(toggle).toHaveAttribute('aria-checked', 'false')
+    expect(toggle).toHaveAccessibleDescription(/默认关闭/)
+    expect(window.localStorage.getItem(PREF_SUPERBOT_TASK_DEBUG)).toBeNull()
+    expect(host.commandCalls()).toEqual([])
+
+    await user.click(toggle)
+    expect(toggle).toHaveAttribute('aria-checked', 'true')
+    expect(window.localStorage.getItem(PREF_SUPERBOT_TASK_DEBUG)).toBe('1')
+    expect(host.commandCalls()).toEqual([])
+
+    await user.click(toggle)
+    expect(toggle).toHaveAttribute('aria-checked', 'false')
+    expect(window.localStorage.getItem(PREF_SUPERBOT_TASK_DEBUG)).toBe('0')
+
+    await user.click(toggle)
+    view.unmount()
+    renderAt()
+    const restoredPanel = await screen.findByTestId('settings-superbot-panel')
+    await waitFor(() => expect(restoredPanel).toHaveAttribute('data-state', 'ready'))
+    expect(screen.getByTestId('settings-superbot-task-debug')).toHaveAttribute('aria-checked', 'true')
+    expect(host.commandCalls()).toEqual([])
   })
 
   it('renders the section and controls in English without Chinese copy', async () => {

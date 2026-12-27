@@ -3,9 +3,10 @@
 //!
 //! The coordinator owns the state machine and persistence for the super Bot.
 //! Models only propose structured operations; the host validates them, binds
-//! prepared actions, and asks the trusted UI for approval. Everything is
-//! disabled by default: until the user enables it, no Pi process starts, no
-//! scheduler ticks run and no storage file is created.
+//! prepared actions, and asks the trusted UI for approval. Super Bot is enabled
+//! by default on a fresh install but stays idle: no Pi process starts until a
+//! send, the scheduler only ticks when `enabled && proactive` (proactive is off
+//! by default), and no storage file is created until the first mutation.
 
 pub mod host;
 

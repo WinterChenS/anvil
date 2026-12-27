@@ -434,11 +434,11 @@ fn make_superbot(
 }
 
 // ---------------------------------------------------------------------------
-// 1. Default disabled and no side effects
+// 1. Default enabled but idle, with no side effects until a mutation
 // ---------------------------------------------------------------------------
 
 #[test]
-fn default_is_disabled_and_has_no_side_effects() {
+fn default_is_enabled_but_idle_and_has_no_side_effects() {
     let dir = test_dir("default");
     let (backend, inspect) = FakeBackend::new();
     let (reasoner, requests) = FakeReasoner::new();
@@ -446,7 +446,7 @@ fn default_is_disabled_and_has_no_side_effects() {
     let sb = make_superbot(&dir, backend, reasoner, now);
 
     let snap = snapshot(&sb, now);
-    assert_eq!(snap["enabled"], json!(false));
+    assert_eq!(snap["enabled"], json!(true));
     assert_eq!(snap["proactive"], json!(false));
     assert_eq!(snap["proactiveAutoReply"], json!(false));
     assert_eq!(snap["idleMinutes"], json!(60));
@@ -456,8 +456,8 @@ fn default_is_disabled_and_has_no_side_effects() {
     assert_eq!(snap["approvals"], json!([]));
     assert_eq!(snap["capabilities"], inspect.catalog);
 
-    // Disabled: no send, no Pi reasoning, no storage write, no emit.
-    assert!(sb.command(json!({ "type": "send", "text": "你好" }), now).is_err());
+    // Enabled by default but idle: no Pi reasoning, scheduler tick, storage
+    // write or emit happens until the user sends or a mutation configures it.
     assert!(sb.command(json!({ "type": "activity" }), now).is_ok());
     assert!(sb.tick(now + 10 * 60_000, 480).unwrap().is_none());
     assert!(requests.lock().unwrap().is_empty());
@@ -466,7 +466,7 @@ fn default_is_disabled_and_has_no_side_effects() {
     assert_eq!(inspect.emits.load(Ordering::SeqCst), 0);
     assert!(
         !dir.join("data").join("superbot").join("state.json").exists(),
-        "disabled snapshot must not create storage"
+        "idle default snapshot must not create storage"
     );
     assert_eq!(snap["messages"], json!([]));
 
@@ -494,8 +494,27 @@ fn default_is_disabled_and_has_no_side_effects() {
         sb.command(json!({ "type": "unknown-command" }), now)
             .is_err()
     );
-    assert_eq!(snapshot(&sb, now)["enabled"], json!(false));
+    assert_eq!(snapshot(&sb, now)["enabled"], json!(true));
+    assert!(
+        !dir.join("data").join("superbot").join("state.json").exists(),
+        "rejected configure calls must not create storage"
+    );
+
+    // Explicit disable still blocks sends and persists across restart.
+    let disabled = configure(&sb, now, json!({ "enabled": false }));
+    assert_eq!(disabled["enabled"], json!(false));
+    assert!(sb.command(json!({ "type": "send", "text": "你好" }), now).is_err());
+    assert!(sb.tick(now + 10 * 60_000, 480).unwrap().is_none());
+    assert!(requests.lock().unwrap().is_empty());
     sb.shutdown();
+
+    let (backend2, _inspect2) = FakeBackend::new();
+    let (reasoner2, requests2) = FakeReasoner::new();
+    let sb2 = make_superbot(&dir, backend2, reasoner2, now + 1_000);
+    assert_eq!(snapshot(&sb2, now + 1_000)["enabled"], json!(false));
+    assert!(sb2.command(json!({ "type": "send", "text": "仍停用" }), now + 1_000).is_err());
+    assert!(requests2.lock().unwrap().is_empty());
+    sb2.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -522,7 +541,7 @@ fn one_timeline_is_persisted_isolated_and_bounded() {
     let (reasoner_b, requests_b) = FakeReasoner::new();
     let sb_b = make_superbot(&dir_b, backend_b, reasoner_b, now);
     let snap_b = snapshot(&sb_b, now);
-    assert_eq!(snap_b["enabled"], json!(false));
+    assert_eq!(snap_b["enabled"], json!(true));
     assert_eq!(snap_b["messages"], json!([]));
     assert!(
         !dir_b.join("data").join("superbot").join("state.json").exists(),
@@ -577,7 +596,7 @@ fn errors_recover_and_corrupt_or_unwritable_storage_never_breaks_the_host() {
     let now = utc_ms(2026, 1, 5, 2, 0);
     let sb = Superbot::new(data.clone(), backend, reasoner.clone(), now);
     let recovered = snapshot(&sb, now);
-    assert_eq!(recovered["enabled"], json!(false), "corrupt file reads as defaults");
+    assert_eq!(recovered["enabled"], json!(true), "corrupt file reads as defaults");
 
     configure(&sb, now, json!({ "enabled": true }));
     reasoner.push_err("pi crashed hard");
@@ -2284,7 +2303,8 @@ fn assistant_replies_notify_once_with_message_id_and_never_for_system_or_empty_t
     let now = utc_ms(2026, 1, 5, 2, 0);
     let sb = make_superbot(&dir, backend.clone(), reasoner.clone(), now);
 
-    // Disabled coordinator: the send is refused and no notification is emitted.
+    // Explicitly disabled coordinator: the send is refused and no notification is emitted.
+    configure(&sb, now, json!({ "enabled": false }));
     assert!(sb.command(json!({ "type": "send", "text": "未启用" }), now).is_err());
     assert!(inspect.assistant_notifications.lock().unwrap().is_empty());
 

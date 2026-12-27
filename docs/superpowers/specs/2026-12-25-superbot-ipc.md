@@ -5,7 +5,7 @@
 - **命令已注册且只授信主窗口**：`superbot_snapshot`、`superbot_command`、`superbot_submit_credential` 在 `desktop.rs` 的 invoke handler 与 `lib.rs::APP_COMMANDS` 中登记；`permissions/anvil.toml` 只新增最小权限 `allow-superbot-snapshot`、`allow-superbot-command`、`allow-superbot-submit-credential`，`capabilities/main.json` 只把它们授给 `main` webview（浏览器子 webview 没有权限），`tests/host_contract.rs` 断言三处清单一致。
 - **`anvil://superbot-changed` 只是失效信号**：宿主在配置、消息、任务、审批变化或工作取消后发出；UI 收到后重新调用 `superbot_snapshot()`，不从事件负载读取业务结果。读取失败必须可见，不把未知展示成空/0，也不静默重试写操作。
 - **审批时限统一为 5 分钟**：CORE 的 `APPROVAL_TTL_MS` 与动作层的 `ACTION_TTL_MS` 都等于 5 分钟（`300000 ms`）。`actions::prepare` 按实际准备时刻生成 `expiresAt`（Unix ms）并保存宿主持有的一次性 prepared token；协调器优先使用 `prepared.expiresAt`，缺失时才退回“输入时间 + TTL”（测试用可控时钟）。批准只来自本机 UI 的 `decide`，模型、网页和子任务结果都不能提供或伪造批准。审批只在内存中，重启清空不重放。
-- **默认关闭无副作用**：未启用时不启动 Pi、不跑调度 tick、不读会话账本、不创建 `<dataDir>/superbot/state.json`；退出时只有真正取消/改变了任务才写存储。
+- **默认启用但空闲无副作用**：新安装 `enabled=true`，但发送消息前不启动 Pi、不跑调度 tick（`proactive` 默认关闭）、不读会话账本、不创建 `<dataDir>/superbot/state.json`；显式停用后同样不启动任何工作；退出时只有真正取消/改变了任务才写存储。
 - **前端已实现**：`/superbot` 是独立懒加载路由（`frontend/src/pages/superbot/`），只通过上述两条命令和失效事件工作；不硬编码 TTL，只用宿主 `expiresAt`。宿主发出 `anvil://browser-show` 时，页面在右侧打开宿主拥有的浏览器面板并上报 `browser_bounds`，专用隔离标签因此在同一右侧面板可见；排队/运行中的浏览器任务会锁定面板保持可见，等待接管的任务保持打开但用户可收起；离开页面、失焦、隐藏或卸载时发送 `visible:false` 归还控制并把面板矩形归零。
 - **浏览器控制消息**：CORE 通过任务内 `mpsc::Receiver<Value>` 发送 `{type:'steer',text}`、`{type:'stop'}`、`{type:'handoff',reason?}`；接收端断开也按停止处理（并兼容 `{type:'visible',visible:false}` / `hidden` 等显式停止形状）。`stop` 或页面隐藏/离开会取消规划子进程并不再执行剩余计划；`host.check` 与 bridge 绑定校验失败时安全暂停/接管，不重放结果不确定的写入。
 - 从普通输入实测会话时间只保留粗粒度时间戳，不保存键盘字符；UI 只在 `enabled && proactive` 时发送 `{type:'activity'}`，且不含按键/文本内容。
@@ -16,7 +16,7 @@
 
 ```ts
 interface SuperbotSnapshot {
-  enabled: boolean;          // 默认 false；关闭时不启动 Pi、不轮询、不写存储
+  enabled: boolean;          // 默认 true 但空闲；关闭时不启动 Pi、不轮询、不写存储
   proactive: boolean;        // 主动跟进独立开关，默认 false
   idleMinutes: number;       // 默认 60，范围 1..=1440
   busy: boolean;             // 主 Bot 推理中、有排队/运行中任务或审批执行中

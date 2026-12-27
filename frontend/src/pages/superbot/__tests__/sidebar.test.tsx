@@ -481,6 +481,13 @@ function renderAt(path = '/superbot') {
   )
 }
 
+/** The utility sidebar is hidden by default; open it from the topbar toggle. */
+async function openSidebar() {
+  const toggle = await screen.findByTestId('superbot-sidebar-toggle')
+  fireEvent.click(toggle)
+  return screen.findByTestId('superbot-sidebar')
+}
+
 beforeEach(() => {
   window.localStorage.clear()
   document.documentElement.lang = 'zh-CN'
@@ -587,7 +594,7 @@ describe('functional right sidebar', () => {
     const user = userEvent.setup()
     renderAt()
 
-    const sidebar = await screen.findByTestId('superbot-sidebar')
+    const sidebar = await openSidebar()
     expect(sidebar).toHaveTextContent('预定任务')
     const tabs = screen.getAllByRole('tab')
     expect(tabs.map((tab) => tab.getAttribute('data-sidebar-tab'))).toEqual([
@@ -633,6 +640,7 @@ describe('functional right sidebar', () => {
     )
     const host = installHost({ snapshot: baseSnapshot(), schedules: scheduleView(many) })
     renderAt()
+    await openSidebar()
     await screen.findByTestId('superbot-side-schedules')
     expect(within(screen.getByTestId('superbot-side-schedules')).getAllByRole('listitem')).toHaveLength(5)
     expect(screen.getByTestId('superbot-side-schedules-more')).toHaveTextContent('还有 2 项')
@@ -666,6 +674,7 @@ describe('functional right sidebar', () => {
     })
     const user = userEvent.setup()
     renderAt()
+    await openSidebar()
     const error = await screen.findByTestId('superbot-side-error')
     expect(error).toHaveTextContent('读取预定任务失败：schedules unavailable')
     expect(host.commandCalls()).toEqual([])
@@ -684,6 +693,7 @@ describe('functional right sidebar', () => {
   it('shows schedule loading while the real read is pending', async () => {
     installHost({ snapshot: baseSnapshot(), schedulesPending: true })
     renderAt()
+    await openSidebar()
     expect(await screen.findByTestId('superbot-side-schedules-loading')).toHaveTextContent('正在读取预定任务')
   })
 
@@ -700,7 +710,7 @@ describe('functional right sidebar', () => {
     installHost({ snapshot: baseSnapshot({ approvalHistory: history }), schedules: scheduleView([]) })
     const user = userEvent.setup()
     renderAt()
-    await screen.findByTestId('superbot-sidebar')
+    await openSidebar()
     await user.click(screen.getByTestId('superbot-side-tab-approvals'))
 
     const panel = await screen.findByTestId('superbot-side-approvals')
@@ -721,7 +731,7 @@ describe('functional right sidebar', () => {
     })
     const user = userEvent.setup()
     renderAt()
-    await screen.findByTestId('superbot-sidebar')
+    await openSidebar()
     await user.click(screen.getByTestId('superbot-side-tab-persona'))
     const panel = await screen.findByTestId('superbot-side-persona')
     expect(await within(panel).findByText('内置 Pi 1.8.0')).toBeInTheDocument()
@@ -750,7 +760,7 @@ describe('functional right sidebar', () => {
     })
     const user = userEvent.setup()
     renderAt()
-    await screen.findByTestId('superbot-sidebar')
+    await openSidebar()
     await user.click(screen.getByTestId('superbot-side-tab-memory'))
     const panel = await screen.findByTestId('superbot-side-memory')
     expect(within(panel).getByTestId('superbot-side-memory-switches')).toHaveTextContent('注入记忆：开')
@@ -777,7 +787,7 @@ describe('functional right sidebar', () => {
     })
     const user = userEvent.setup()
     renderAt()
-    await screen.findByTestId('superbot-sidebar')
+    await openSidebar()
     await user.click(screen.getByTestId('superbot-side-tab-memory'))
     const error = await screen.findByTestId('superbot-side-error')
     expect(error).toHaveTextContent('读取记忆失败：memory db locked')
@@ -854,6 +864,7 @@ describe('persisted approval selection and browser replacement', () => {
     expect(screen.queryByTestId('superbot-choice-echo-ap-orphan')).toBeNull()
     // Orphan is still listed in the approval-history tab.
     const user = userEvent.setup()
+    await openSidebar()
     await user.click(screen.getByTestId('superbot-side-tab-approvals'))
     expect(await screen.findByTestId('superbot-history-ap-orphan')).toHaveTextContent('已拒绝')
 
@@ -928,7 +939,7 @@ describe('persisted approval selection and browser replacement', () => {
     })
     const user = userEvent.setup()
     renderAt()
-    await screen.findByTestId('superbot-sidebar')
+    await openSidebar()
     await user.click(screen.getByTestId('superbot-side-tab-approvals'))
     expect(await screen.findByTestId('superbot-side-approvals-empty')).toBeInTheDocument()
     await waitFor(() => expect(host.hasListener('anvil://browser-show')).toBe(true))
@@ -956,13 +967,17 @@ describe('persisted approval selection and browser replacement', () => {
   })
 
   it('hides the sidebar while a browser task is live and restores it on completion', async () => {
-    const host = installHost({
-      snapshot: baseSnapshot({
+    const host = installHost({ snapshot: baseSnapshot(), schedules: scheduleView([]) })
+    renderAt()
+    await openSidebar()
+    host.setSnapshot(
+      baseSnapshot({
         tasks: [{ id: 't1', kind: 'browser', title: '查价', status: 'running', detail: '读取页面', tabId: 'tab-1' }],
       }),
-      schedules: scheduleView([]),
+    )
+    await act(async () => {
+      host.triggerChanged()
     })
-    renderAt()
     await screen.findByTestId('superbot-browser-pane')
     expect(screen.queryByTestId('superbot-sidebar')).toBeNull()
     host.setSnapshot(
@@ -977,18 +992,28 @@ describe('persisted approval selection and browser replacement', () => {
     expect(screen.getByTestId('superbot-side-tab-schedules')).toHaveAttribute('aria-selected', 'true')
   })
 
-  it('toggles manually, collapses with Escape and moves tabs with arrow keys', async () => {
+  it('defaults hidden, toggles manually, collapses with Escape and moves tabs with arrow keys', async () => {
     installHost({ snapshot: baseSnapshot(), schedules: scheduleView([]) })
     const user = userEvent.setup()
     renderAt()
+    const toggle = await screen.findByTestId('superbot-sidebar-toggle')
+    const layout = screen.getByTestId('superbot-layout')
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(toggle).toHaveAttribute('aria-label', '显示侧栏')
+    expect(screen.queryByTestId('superbot-sidebar')).toBeNull()
+    expect(layout).not.toHaveClass('has-side')
+    expect(layout).toHaveAttribute('data-sidebar', 'collapsed')
+
+    await user.click(toggle)
     const sidebar = await screen.findByTestId('superbot-sidebar')
-    const toggle = screen.getByTestId('superbot-sidebar-toggle')
     expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    expect(layout).toHaveClass('has-side')
+    expect(layout).toHaveAttribute('data-sidebar', 'open')
 
     await user.click(toggle)
     expect(screen.queryByTestId('superbot-sidebar')).toBeNull()
     expect(toggle).toHaveAttribute('aria-expanded', 'false')
-    expect(screen.getByTestId('superbot-layout')).not.toHaveClass('has-side')
+    expect(layout).not.toHaveClass('has-side')
 
     await user.click(toggle)
     expect(await screen.findByTestId('superbot-sidebar')).toBeInTheDocument()
@@ -1021,6 +1046,64 @@ describe('persisted approval selection and browser replacement', () => {
     expect(screen.queryByTestId('superbot-sidebar')).toBeNull()
     expect(toggle).toHaveFocus()
     expect(sidebar).not.toBeInTheDocument()
+  })
+
+  it('resizes the right pane from its left edge with keyboard, drag, clamps and remembers the width', async () => {
+    const host = installHost({ snapshot: baseSnapshot(), schedules: scheduleView([]) })
+    const user = userEvent.setup()
+    const view = renderAt()
+    await openSidebar()
+    const layout = screen.getByTestId('superbot-layout')
+    expect(layout.style.getPropertyValue('--sb-rail-w')).toBe('400px')
+    const grip = screen.getByTestId('superbot-rail-resizer')
+    expect(grip).toHaveAttribute('role', 'separator')
+    expect(grip).toHaveAttribute('aria-orientation', 'vertical')
+    expect(grip).toHaveAccessibleName('拖动调整右侧栏宽度')
+    expect(grip).toHaveAttribute('tabindex', '0')
+
+    grip.focus()
+    await user.keyboard('{ArrowLeft}')
+    expect(layout.style.getPropertyValue('--sb-rail-w')).toBe('424px')
+    await user.keyboard('{ArrowRight}{ArrowRight}')
+    expect(layout.style.getPropertyValue('--sb-rail-w')).toBe('376px')
+    expect(window.localStorage.getItem('anvil.superbot.railWidth')).toBe('376')
+
+    fireEvent.pointerDown(grip, { button: 0, pointerId: 1, clientX: 500 })
+    fireEvent.pointerMove(grip, { pointerId: 1, clientX: 450 })
+    fireEvent.pointerUp(grip, { pointerId: 1, clientX: 450 })
+    expect(layout.style.getPropertyValue('--sb-rail-w')).toBe('426px')
+    expect(window.localStorage.getItem('anvil.superbot.railWidth')).toBe('426')
+
+    grip.focus()
+    for (let step = 0; step < 10; step += 1) await user.keyboard('{ArrowRight}')
+    expect(layout.style.getPropertyValue('--sb-rail-w')).toBe('300px')
+    expect(window.localStorage.getItem('anvil.superbot.railWidth')).toBe('300')
+
+    const conversationMin = Math.max(360, Math.round(window.innerWidth * 0.18))
+    const expectedMax = Math.max(300, window.innerWidth - conversationMin)
+    for (let step = 0; step < 40; step += 1) await user.keyboard('{ArrowLeft}')
+    expect(layout.style.getPropertyValue('--sb-rail-w')).toBe(`${expectedMax}px`)
+    expect(window.localStorage.getItem('anvil.superbot.railWidth')).toBe(String(expectedMax))
+
+    // Width is a preference: it survives unmount and remount.
+    view.unmount()
+    renderAt()
+    await openSidebar()
+    const restoredLayout = screen.getByTestId('superbot-layout')
+    expect(restoredLayout.style.getPropertyValue('--sb-rail-w')).toBe(`${expectedMax}px`)
+
+    // The same shared separator works for the host-owned browser pane.
+    await waitFor(() => expect(host.hasListener('anvil://browser-show')).toBe(true))
+    await act(async () => {
+      host.triggerEvent('anvil://browser-show', { url: 'https://example.test/page', tabId: 'tab-9' })
+    })
+    await screen.findByTestId('superbot-browser-pane')
+    expect(restoredLayout).toHaveClass('has-browser')
+    expect(screen.queryByTestId('superbot-sidebar')).toBeNull()
+    const browserGrip = screen.getByTestId('superbot-rail-resizer')
+    fireEvent.keyDown(browserGrip, { key: 'ArrowRight' })
+    expect(restoredLayout.style.getPropertyValue('--sb-rail-w')).toBe(`${expectedMax - 24}px`)
+    expect(window.localStorage.getItem('anvil.superbot.railWidth')).toBe(String(expectedMax - 24))
   })
 
   it('renders the sidebar in English without Chinese before switching tabs', async () => {
@@ -1057,7 +1140,7 @@ describe('persisted approval selection and browser replacement', () => {
     })
     const user = userEvent.setup()
     renderAt()
-    const sidebar = await screen.findByTestId('superbot-sidebar')
+    const sidebar = await openSidebar()
     expect(sidebar).toHaveTextContent('Goals')
     expect(sidebar).toHaveTextContent('Schedules')
     expect(sidebar).toHaveTextContent('Approvals')
@@ -1096,7 +1179,7 @@ describe('persisted approval selection and browser replacement', () => {
 async function openMemoryTab() {
   const user = userEvent.setup()
   renderAt()
-  await screen.findByTestId('superbot-sidebar')
+  await openSidebar()
   await user.click(screen.getByTestId('superbot-side-tab-memory'))
   const panel = await screen.findByTestId('superbot-side-memory')
   return { user, panel }
@@ -1423,7 +1506,7 @@ async function openGoalsTab(goals: SuperbotGoal[], options: Partial<HostOptions>
   })
   const user = userEvent.setup()
   renderAt()
-  await screen.findByTestId('superbot-sidebar')
+  await openSidebar()
   await user.click(screen.getByTestId('superbot-side-tab-goals'))
   const panel = await screen.findByTestId('superbot-side-goals')
   return { host, user, panel }
@@ -1638,7 +1721,7 @@ describe('sidebar goals panel', () => {
     })
     renderAt()
     const user = userEvent.setup()
-    await screen.findByTestId('superbot-sidebar')
+    await openSidebar()
     await user.click(screen.getByTestId('superbot-side-tab-goals'))
     const panel = await screen.findByTestId('superbot-side-goals')
 

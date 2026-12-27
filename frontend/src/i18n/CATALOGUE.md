@@ -1192,14 +1192,14 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `nav.restoreSuperbot` | 恢复超级 Bot 导航 | Use Super Bot navigation |
 | `page.superbot.title` | 超级 Bot | Super Bot |
 | `crumb.superbot` | 超级 Bot | Super Bot |
-| `superbot.subtitle` | 常驻的跨工作协调入口。默认关闭，启用后才启动本机 Pi、调度任务和写入记录。 | A persistent, cross-project coordinator. Off by default; enabling starts local Pi, schedules tasks and records activity. |
+| `superbot.subtitle` | 常驻的跨工作协调入口。默认启用但保持空闲，发送消息后才启动本机 Pi；主动跟进默认关闭。 | A persistent, cross-project coordinator. Enabled by default but idle; local Pi starts only when you send, and proactive follow-ups are off by default. |
 | `superbot.loading` | 正在读取超级 Bot 状态… | Reading Super Bot state… |
 | `superbot.readFailed` | 读取超级 Bot 状态失败：{message} | Could not read Super Bot state: {message} |
 | `superbot.refreshFailed` | 刷新失败，下面显示的是上次读取的状态：{message} | Refresh failed; showing the last state read: {message} |
 | `superbot.hostUnavailable` | 未连接桌面宿主，无法读取超级 Bot 状态。 | The desktop host is not connected, so Super Bot state cannot be read. |
 | `superbot.retry` | 重试 | Retry |
 | `superbot.disabled.title` | 超级 Bot 未启用 | Super Bot is disabled |
-| `superbot.disabled.body` | 默认不运行。启用后才会启动本机 Pi、调度任务和写入记录；停用会立即停止自动工作并保留已有记录。 | Stopped by default. Enabling starts local Pi, schedules tasks and records activity; disabling stops automatic work immediately and keeps existing records. |
+| `superbot.disabled.body` | 启用后才会启动本机 Pi、调度任务和写入记录；停用会立即停止自动工作并保留已有记录。 | Enabling starts local Pi, schedules tasks and records activity; disabling stops automatic work immediately and keeps existing records. |
 | `superbot.enable` | 启用超级 Bot | Enable Super Bot |
 | `superbot.busy` | 超级 Bot 正在工作 | Super Bot is working |
 | `superbot.thinking` | 正在处理… | Working… |
@@ -1251,6 +1251,9 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.task.interrupted` | 上次运行在重启时中断，未自动重放。 | The previous run was interrupted by a restart and was not replayed. |
 | `superbot.task.steerPlaceholder` | 只给这个任务补充要求 | Add a requirement for this task only |
 | `superbot.task.steerSend` | 补充 | Steer |
+| `superbot.taskDebug.label` | 显示任务调试信息 | Show task debug details |
+| `superbot.taskDebug.hint` | 默认关闭。开启后任务卡显示原始详情、步骤、计划与补充输入；关闭时只保留标题、状态、附件与操作。 | Off by default. When on, task cards show raw detail, steps, plan and steering input; when off they keep only the title, status, attachments and actions. |
+| `superbot.rail.resize` | 拖动调整右侧栏宽度 | Drag to resize the right pane |
 | `superbot.task.stop` | 停止任务 | Stop task |
 | `superbot.task.handoff` | 交还给我 | Hand off |
 | `superbot.task.stopAll` | 停止全部任务 | Stop all tasks |
@@ -1365,5 +1368,5 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.side.goals.unknownError` | 宿主未返回错误信息 | the host returned no error detail |
 | `settings.nav.superbot` | 超级 Bot | Super Bot |
 | `settings.superbot.title` | 超级 Bot | Super Bot |
-| `settings.superbot.sub` | 常驻协调的运行开关。默认关闭，修改通过本机宿主生效。 | Run switches for the persistent coordinator. Off by default; changes apply through the local host. |
+| `settings.superbot.sub` | 常驻协调的运行开关。默认启用，可在设置中停用；修改通过本机宿主生效。 | Run switches for the persistent coordinator. On by default and can be disabled here; changes apply through the local host. |
 | `settings.superbot.unavailable` | 当前页面无法读取本机超级 Bot 状态（样例或浏览器模式）。请在桌面应用的本机设置中调整。 | This page cannot read local Super Bot state (sample or browser mode). Adjust it in the desktop app's local settings. |

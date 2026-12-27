@@ -19,6 +19,7 @@ import {
   type SuperbotCommand,
   type SuperbotSnapshot,
 } from '../superbot/client'
+import { PREF_SUPERBOT_TASK_DEBUG, useBoolPreference } from '../../preferences/flags'
 import { Card, Empty } from './SettingsPrimitives'
 
 type PanelState = 'unavailable' | 'loading' | 'error' | 'ready'
@@ -49,6 +50,7 @@ function PanelRow({
 
 export default function SuperbotSettingsPanel({ sample }: { sample: boolean }) {
   const { t } = useI18n()
+  const [taskDebug, setTaskDebug] = useBoolPreference(PREF_SUPERBOT_TASK_DEBUG, false)
   const [snapshot, setSnapshot] = useState<SuperbotSnapshot | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -357,6 +359,24 @@ export default function SuperbotSettingsPanel({ sample }: { sample: boolean }) {
                 </button>
               </div>
             </form>
+            <PanelRow
+              title={t('superbot.taskDebug.label')}
+              sub={t('superbot.taskDebug.hint')}
+              hintId="settings-superbot-task-debug-hint"
+            >
+              <button
+                type="button"
+                className="st-switch"
+                role="switch"
+                aria-checked={taskDebug}
+                aria-label={t('superbot.taskDebug.label')}
+                aria-describedby="settings-superbot-task-debug-hint"
+                data-testid="settings-superbot-task-debug"
+                onClick={() => setTaskDebug(!taskDebug)}
+              >
+                <span />
+              </button>
+            </PanelRow>
           </div>
         ) : null}
       </Card>

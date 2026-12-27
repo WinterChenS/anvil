@@ -13,6 +13,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react'
@@ -44,7 +45,7 @@ import {
 import { browserPaneMode } from '../chat/browserPane'
 import { LiveBrowser } from '../chat/ChatRail'
 import { useAutoGrow } from '../chat/useAutoGrow'
-import { useSendShortcut } from '../../preferences/flags'
+import { PREF_SUPERBOT_TASK_DEBUG, useBoolPreference, useSendShortcut } from '../../preferences/flags'
 import { SUPERBOT_ROUTE } from '../../shell/routes'
 import {
   describeSuperbotError,
@@ -150,6 +151,108 @@ function formatAttachmentBytes(bytes: number): string {
     index += 1
   }
   return `${value >= 10 ? Math.round(value) : value.toFixed(1)} ${units[index]}`
+}
+
+const SUPERBOT_RAIL_WIDTH_KEY = 'anvil.superbot.railWidth'
+/** A remembered pane can be as wide as a large monitor allows. */
+const SUPERBOT_MAX_REMEMBERED_RAIL_WIDTH = 4000
+/** Narrowest the right pane may be dragged to. */
+const MIN_SUPERBOT_RAIL_WIDTH = 300
+/** The chat column keeps at least this much room. */
+const MIN_SUPERBOT_CHAT_WIDTH = 360
+/** ...and at least this share of the window on very wide monitors. */
+const MIN_SUPERBOT_CHAT_RATIO = 0.18
+/** One arrow-key press on the separator. */
+const SUPERBOT_RAIL_KEY_STEP = 24
+
+/** The right pane remembers its width; it is a preference, not session state. */
+function readSuperbotRailWidth(): number {
+  try {
+    const raw = window.localStorage.getItem(SUPERBOT_RAIL_WIDTH_KEY)
+    const value = raw ? Number(raw) : Number.NaN
+    if (
+      Number.isFinite(value) &&
+      value >= MIN_SUPERBOT_RAIL_WIDTH &&
+      value <= SUPERBOT_MAX_REMEMBERED_RAIL_WIDTH
+    ) {
+      return value
+    }
+  } catch {
+    /* a browser without storage is fine */
+  }
+  return 400
+}
+
+function writeSuperbotRailWidth(width: number) {
+  try {
+    window.localStorage.setItem(SUPERBOT_RAIL_WIDTH_KEY, String(Math.round(width)))
+  } catch {
+    /* the width simply will not be remembered */
+  }
+}
+
+/**
+ * The right pane's left edge, as a draggable and keyboard-operable separator.
+ * The page owns the grid width; the pane reports the reader's choice.
+ */
+function SuperbotRailResizer({
+  width,
+  onResize,
+}: {
+  width: number
+  onResize: (width: number) => void
+}) {
+  const { t } = useI18n()
+  const drag = useRef<{ pointer: number; startX: number; startWidth: number } | null>(null)
+  const [dragging, setDragging] = useState(false)
+
+  const emit = (width: number) => {
+    const chatMin = Math.max(
+      MIN_SUPERBOT_CHAT_WIDTH,
+      Math.round(window.innerWidth * MIN_SUPERBOT_CHAT_RATIO),
+    )
+    const max = Math.max(MIN_SUPERBOT_RAIL_WIDTH, window.innerWidth - chatMin)
+    onResize(Math.min(max, Math.max(MIN_SUPERBOT_RAIL_WIDTH, Math.round(width))))
+  }
+
+  return (
+    <div
+      className={`sb-rail-resizer${dragging ? ' is-dragging' : ''}`}
+      aria-valuenow={width}
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={t('superbot.rail.resize')}
+      data-testid="superbot-rail-resizer"
+      tabIndex={0}
+      onPointerDown={(event) => {
+        if (event.button !== 0) return
+        drag.current = { pointer: event.pointerId, startX: event.clientX, startWidth: width }
+        event.currentTarget.setPointerCapture?.(event.pointerId)
+        document.body.classList.add('is-resizing-rail')
+        setDragging(true)
+      }}
+      onPointerMove={(event) => {
+        const state = drag.current
+        if (!state || state.pointer !== event.pointerId) return
+        // Dragging left makes the pane wider, so the delta is subtracted.
+        emit(state.startWidth + (state.startX - event.clientX))
+      }}
+      onPointerUp={(event) => {
+        if (drag.current?.pointer !== event.pointerId) return
+        drag.current = null
+        document.body.classList.remove('is-resizing-rail')
+        setDragging(false)
+        event.currentTarget.releasePointerCapture?.(event.pointerId)
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+        event.preventDefault()
+        emit(width + (event.key === 'ArrowLeft' ? SUPERBOT_RAIL_KEY_STEP : -SUPERBOT_RAIL_KEY_STEP))
+      }}
+    >
+      <span aria-hidden="true" />
+    </div>
+  )
 }
 
 type AttachmentSegment =
@@ -448,6 +551,7 @@ function TaskCard({
   onRevealFile,
   onOpenCredential,
   scheduleInline,
+  debug,
 }: {
   task: SuperbotTask
   pending: Record<string, boolean>
@@ -462,6 +566,7 @@ function TaskCard({
   onRevealFile: (attachment: SuperbotFileAttachment) => void
   onOpenCredential: (attachment: SuperbotCredentialAttachment) => void
   scheduleInline: ScheduleInlineController
+  debug: boolean
 }) {
   const [planOpen, setPlanOpen] = useState(false)
   const [steerText, setSteerText] = useState('')
@@ -481,10 +586,11 @@ function TaskCard({
 
   return (
     <article
-      className={`sb-task${live ? ' is-live' : ''}`}
+      className={`sb-task${live ? ' is-live' : ''}${debug ? '' : ' is-compact'}`}
       data-testid={`superbot-task-${task.id}`}
       data-status={task.status}
       data-kind={task.kind}
+      data-debug={debug ? 'true' : 'false'}
     >
       <header className="sb-task-head">
         <span className="sb-task-kind" aria-hidden="true">
@@ -498,7 +604,7 @@ function TaskCard({
           </span>
         </span>
       </header>
-      {task.detail ? <p className="sb-task-detail selectable">{task.detail}</p> : null}
+      {debug && task.detail ? <p className="sb-task-detail selectable">{task.detail}</p> : null}
       <TaskAttachments
         taskId={task.id}
         attachments={task.attachments}
@@ -513,24 +619,24 @@ function TaskCard({
         scheduleInline={scheduleInline}
         t={t}
       />
-      {interrupted ? (
+      {debug && interrupted ? (
         <p className="sb-task-interrupted" data-testid={`superbot-task-interrupted-${task.id}`}>
           {t('superbot.task.interrupted')}
         </p>
       ) : null}
-      {task.step !== undefined ? (
+      {debug && task.step !== undefined ? (
         <p className="sb-task-progress" data-testid={`superbot-task-progress-${task.id}`}>
           {plan.length > 0
             ? t('superbot.task.progress', { step: task.step, total: plan.length })
             : t('superbot.task.step', { step: task.step })}
         </p>
       ) : null}
-      {task.tabId ? (
+      {debug && task.tabId ? (
         <p className="sb-task-tab" data-testid={`superbot-task-tab-${task.id}`}>
           {t('superbot.task.tab', { tabId: task.tabId })}
         </p>
       ) : null}
-      {plan.length > 0 ? (
+      {debug && plan.length > 0 ? (
         <div className="sb-plan">
           <button
             type="button"
@@ -557,7 +663,7 @@ function TaskCard({
       ) : null}
       {live ? (
         <div className="sb-task-actions">
-          {liveBrowser ? (
+          {debug && liveBrowser ? (
             <form
               className="sb-steer"
               onSubmit={(event: FormEvent) => {
@@ -852,6 +958,7 @@ function BubbleAttachments({
 export default function SuperbotPage() {
   const { t, language } = useI18n()
   const [sendShortcut] = useSendShortcut()
+  const [taskDebug] = useBoolPreference(PREF_SUPERBOT_TASK_DEBUG, false)
   const [snapshot, setSnapshot] = useState<SuperbotSnapshot | null>(null)
   const [loading, setLoading] = useState(true)
   const [readFailure, setReadFailure] = useState<ReadFailure | null>(null)
@@ -863,9 +970,10 @@ export default function SuperbotPage() {
   const [localChoices, setLocalChoices] = useState<Record<string, LocalChoice>>({})
   const [localPendingChoices, setLocalPendingChoices] = useState<Record<string, LocalPendingChoice>>({})
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>('schedules')
-  const [sidebarOpen, setSidebarOpen] = useState(true)
+  const [sidebarOpen, setSidebarOpen] = useState(false)
   const [sidebarRevision, setSidebarRevision] = useState(0)
   const [browserPaneOpen, setBrowserPaneOpen] = useState(false)
+  const [railWidth, setRailWidthState] = useState(() => readSuperbotRailWidth())
   const [imagePreview, setImagePreview] = useState<SuperbotFileAttachment | null>(null)
   const [imagePreviewSrc, setImagePreviewSrc] = useState<string | null>(null)
   const [imagePreviewError, setImagePreviewError] = useState<string | null>(null)
@@ -881,6 +989,10 @@ export default function SuperbotPage() {
   browserTabsRef.current = browserTabs
   browserActiveIdRef.current = browserActiveId
 
+  const setRailWidth = useCallback((width: number) => {
+    setRailWidthState(width)
+    writeSuperbotRailWidth(width)
+  }, [])
   const bumpScheduleSidebar = useCallback(() => {
     setSidebarRevision((value) => value + 1)
   }, [])
@@ -1609,6 +1721,8 @@ export default function SuperbotPage() {
   // pane: a live/opened browser replaces it and closing the pane brings it back.
   const showSidebar = !showBrowserPane && sidebarOpen
   const layoutClass = `sb-layout${showBrowserPane ? ' has-browser' : showSidebar ? ' has-side' : ''}`
+  const layoutStyle = { '--sb-rail-w': `${railWidth}px` } as CSSProperties
+  const railResizer = <SuperbotRailResizer width={railWidth} onResize={setRailWidth} />
 
   const collapseSidebar = () => {
     setSidebarOpen(false)
@@ -1831,6 +1945,7 @@ export default function SuperbotPage() {
                   }
                   onOpenCredential={openCredentialRequest}
                   scheduleInline={scheduleInline}
+                  debug={taskDebug}
                 />
               ))}
             </div>
@@ -2067,6 +2182,7 @@ export default function SuperbotPage() {
       ) : (
         <div
           className={layoutClass}
+          style={layoutStyle}
           data-testid="superbot-layout"
           data-sidebar={showSidebar ? 'open' : 'collapsed'}
         >
@@ -2233,6 +2349,7 @@ export default function SuperbotPage() {
               onCommand={runSidebarCommand}
               onTabChange={setSidebarTab}
               onCollapse={collapseSidebar}
+              resizer={railResizer}
             />
           ) : null}
 
@@ -2242,6 +2359,7 @@ export default function SuperbotPage() {
               data-testid="superbot-browser-pane"
               aria-label={t('superbot.browser.title')}
             >
+              {railResizer}
               <header className="sb-panel-head">
                 <h2>{t('superbot.browser.title')}</h2>
                 {browserTaskRunning ? null : (

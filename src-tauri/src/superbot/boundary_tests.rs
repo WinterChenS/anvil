@@ -1,9 +1,9 @@
 //! Minimal SUPERBOT-CORE boundary tests.
 //!
 //! These pin the safe defaults and honest capability surface that must keep
-//! holding alongside the coordinator in `mod.rs`: disabled by default, no
-//! storage or host command side effects, no capability/ACL widening, and
-//! browser work fail-closed when host preconditions are missing.
+//! holding alongside the coordinator in `mod.rs`: enabled by default but idle,
+//! no storage or host command side effects before a mutation, no capability/ACL
+//! widening, and browser work fail-closed when host preconditions are missing.
 
 use std::path::{Path, PathBuf};
 
@@ -30,13 +30,13 @@ fn scratch(label: &str) -> PathBuf {
 }
 
 #[test]
-fn default_superbot_is_disabled_and_load_has_no_side_effects() {
+fn default_superbot_is_enabled_and_load_has_no_side_effects() {
     let dir = scratch("default");
     let data = dir.join("data");
 
     let (persisted, warning) = store::load(&data);
     assert_eq!(warning, None);
-    assert!(!persisted.config.enabled);
+    assert!(persisted.config.enabled);
     assert!(!persisted.config.proactive);
     assert!(!persisted.config.proactive_auto_reply);
     assert_eq!(persisted.config.idle_minutes, 60);
@@ -50,11 +50,11 @@ fn default_superbot_is_disabled_and_load_has_no_side_effects() {
     // Reading defaults must not create the superbot storage directory or file.
     assert!(
         !data.join("superbot").exists(),
-        "disabled/load path must not create storage"
+        "idle default/load path must not create storage"
     );
     // Only the validated SUPERBOT host IPC commands are registered (snapshot,
     // validated command and the encrypted credential submission), and the
-    // default state above stays disabled with no storage side effects.
+    // default state above stays idle with no storage side effects.
     let superbot_commands: Vec<&&str> = crate::APP_COMMANDS
         .iter()
         .filter(|name| name.contains("superbot"))

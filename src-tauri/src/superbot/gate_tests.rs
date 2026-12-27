@@ -1,7 +1,7 @@
 //! SUPERBOT-GATE integration tests for cross-module coordinator contracts.
 //!
-//! These cover fixes made during the gate review: a disabled coordinator must
-//! not create storage on shutdown, shutdown must still persist cancellation of
+//! These cover fixes made during the gate review: an idle coordinator must not
+//! create storage on shutdown, shutdown must still persist cancellation of
 //! live work, and approval expiry must follow the host-issued `expiresAt` from
 //! `actions::prepare`.
 
@@ -190,19 +190,20 @@ fn wait_idle(superbot: &Superbot, now: i64) {
 }
 
 #[test]
-fn shutdown_while_disabled_creates_no_storage() {
-    let dir = scratch("shutdown-disabled");
+fn shutdown_of_idle_default_coordinator_creates_no_storage() {
+    let dir = scratch("shutdown-idle");
     let (superbot, inspect, _) = make(&dir, None);
     let snap = superbot.snapshot(1_000_000).expect("snapshot");
-    assert_eq!(snap["enabled"], json!(false));
+    assert_eq!(snap["enabled"], json!(true));
+    assert_eq!(snap["proactive"], json!(false));
     assert!(
         !dir.join("data").join("superbot").exists(),
-        "disabled snapshot must not create storage"
+        "idle default snapshot must not create storage"
     );
     superbot.shutdown();
     assert!(
         !dir.join("data").join("superbot").exists(),
-        "shutdown of a never-enabled coordinator must not create storage"
+        "shutdown of an idle coordinator must not create storage"
     );
     assert_eq!(*inspect.emits.lock().unwrap(), 0);
     let _ = std::fs::remove_dir_all(&dir);

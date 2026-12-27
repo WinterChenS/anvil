@@ -642,8 +642,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             // the timer and the stop button reachable when Anvil is minimised.
             app.manage(crate::meetings::overlay::OverlayState::default());
             crate::meetings::overlay::spawn(app.handle().clone());
-            // SUPERBOT-CORE: disabled by default, so no Pi or tick runs until
-            // the trusted page enables it; shutdown stops it on exit.
+            // SUPERBOT-CORE: enabled by default but idle — no Pi starts until a
+            // send and the scheduler ticks only while enabled && proactive;
+            // shutdown stops it on exit.
             app.manage(crate::superbot::host::start(app.handle().clone()));
             // Background workers: the queue the `background_worker` tool writes
             // to, the children this host owns, and the wake-up when they finish.

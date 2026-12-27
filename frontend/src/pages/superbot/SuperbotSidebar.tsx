@@ -16,6 +16,7 @@ import {
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
 } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useI18n } from '../../i18n/LanguageProvider'
@@ -1093,6 +1094,7 @@ export default function SuperbotSidebar({
   onCommand,
   onTabChange,
   onCollapse,
+  resizer,
 }: {
   snapshot: SuperbotSnapshot
   tab: SidebarTab
@@ -1100,6 +1102,7 @@ export default function SuperbotSidebar({
   onCommand: SidebarCommand
   onTabChange: (tab: SidebarTab) => void
   onCollapse: () => void
+  resizer?: ReactNode
 }) {
   const { t, language } = useI18n()
   const navigate = useNavigate()
@@ -1248,6 +1251,7 @@ export default function SuperbotSidebar({
         onCollapse()
       }}
     >
+      {resizer}
       <header className="sb-side-head">
         <div
           className="sb-side-tabs"

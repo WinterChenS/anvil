@@ -307,6 +307,8 @@ fn choose_pending_rejects_disabled_and_full_queue_without_touching_pending() {
     let dir = scratch("guards");
     let now = 1_700_000_000_000;
     let (sb, reasoner) = make(&dir, now);
+    sb.command(json!({ "type": "configure", "enabled": false }), now)
+        .expect("disable explicitly");
     // Let the freshly spawned worker thread reach its parked wait before the
     // synthetic queue is filled; under a parallel full test run the worker can
     // otherwise start late and pop an item before the full-queue guard runs.

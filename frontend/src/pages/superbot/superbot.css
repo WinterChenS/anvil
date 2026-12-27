@@ -259,14 +259,12 @@ html[data-window-chrome="linux"] .sb-topbar {
   min-width: 0;
 }
 
-/* The right column is shared: a live browser webview takes precedence, and a
-   future utility sidebar can use the same slot when no browser pane is open. */
-.sb-layout.has-browser {
-  grid-template-columns: minmax(0, 1fr) minmax(320px, 38%);
-}
-
+/* The right column is shared: a live browser webview takes precedence and the
+   utility sidebar uses the same slot when no browser pane is open. Both read
+   the reader's remembered width written by the page's resizer. */
+.sb-layout.has-browser,
 .sb-layout.has-side {
-  grid-template-columns: minmax(0, 1fr) 336px;
+  grid-template-columns: minmax(0, 1fr) var(--sb-rail-w, 400px);
 }
 
 .sb-chat-col {
@@ -654,6 +652,10 @@ html[data-window-chrome="linux"] .sb-topbar {
 
 .sb-task.is-live {
   background: color-mix(in oklab, var(--accent) 6%, transparent);
+}
+
+.sb-task[data-debug="false"] .sb-attachments {
+  margin-top: var(--space-3);
 }
 
 .sb-task-head {
@@ -1152,6 +1154,7 @@ html[data-window-chrome="linux"] .sb-topbar {
    replaces it and closing the pane brings it back. Rounded light surface on
    semantic tokens only, so dark mode follows the same variables. */
 .sb-sidebar {
+  position: relative;
   display: flex;
   min-width: 0;
   min-height: 0;
@@ -1163,6 +1166,46 @@ html[data-window-chrome="linux"] .sb-topbar {
   background: var(--surface);
   box-shadow: var(--shadow-xs);
   container-type: inline-size;
+}
+
+/* The drag edge sits inside the right pane's left edge. Eight pixels stay
+   draggable along the full height, including beside the native browser page,
+   which LiveBrowser places this far in. */
+.sb-rail-resizer {
+  position: absolute;
+  z-index: 3;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 8px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.sb-rail-resizer span {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 1px;
+  background: transparent;
+  transition: background var(--motion-fast) var(--ease-standard);
+}
+
+.sb-rail-resizer:hover span,
+.sb-rail-resizer.is-dragging span,
+.sb-rail-resizer:focus-visible span {
+  background: var(--accent);
+}
+
+.sb-rail-resizer:focus-visible {
+  outline: none;
+}
+
+body.is-resizing-rail,
+body.is-resizing-rail * {
+  cursor: col-resize !important;
+  user-select: none !important;
 }
 
 .sb-side-head {
@@ -1867,6 +1910,7 @@ html[data-window-chrome="linux"] .sb-topbar {
 /* ---------- browser pane ---------- */
 
 .sb-browser-panel {
+  position: relative;
   display: flex;
   min-width: 0;
   min-height: 0;
@@ -1908,12 +1952,9 @@ html[data-window-chrome="linux"] .sb-topbar {
 /* ---------- responsive ---------- */
 
 @media (max-width: 1180px) {
-  .sb-layout.has-browser {
-    grid-template-columns: minmax(0, 1fr) min(360px, 44vw);
-  }
-
+  .sb-layout.has-browser,
   .sb-layout.has-side {
-    grid-template-columns: minmax(0, 1fr) min(336px, 38vw);
+    grid-template-columns: minmax(0, 1fr) min(var(--sb-rail-w, 340px), 44vw);
   }
 
   .sb-topbar,
@@ -1932,7 +1973,7 @@ html[data-window-chrome="linux"] .sb-topbar {
   }
 
   .sb-layout.has-side {
-    grid-template-columns: minmax(0, 1fr) min(304px, 36vw);
+    grid-template-columns: minmax(0, 1fr) min(var(--sb-rail-w, 304px), 36vw);
   }
 
   .sb-layout.has-browser .sb-chat-col {
@@ -1950,6 +1991,11 @@ html[data-window-chrome="linux"] .sb-topbar {
     border-bottom: 0;
     border-radius: var(--r-lg) var(--r-lg) 0 0;
     box-shadow: var(--shadow-lg);
+  }
+
+  /* The narrow browser pane is a fixed bottom sheet, not a resizable column. */
+  .sb-browser-panel .sb-rail-resizer {
+    display: none;
   }
 
   .sb-stream {

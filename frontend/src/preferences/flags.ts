@@ -26,6 +26,8 @@ export const PREF_AUDIT_MASK = 'anvil.settings.auditMask'
  * One-click fallback in the tools menu; off by default.
  */
 export const PREF_NAV_RESTORE_LEGACY = 'anvil.nav.restoreLegacy'
+/** Show raw task debug details on /superbot. Off by default. */
+export const PREF_SUPERBOT_TASK_DEBUG = 'anvil.superbot.taskDebug'
 export type SendShortcut = 'enter' | 'ctrl-enter'
 
 const EVENT = 'anvil:preference'

@@ -318,6 +318,7 @@ describe('rich attachment cards in task bubbles', () => {
     expect(viewButton).toHaveTextContent('查看预定任务')
     expect(viewButton).toHaveClass('sb-btn', 'sb-btn-primary')
     expect(viewButton).toHaveAttribute('aria-expanded', 'false')
+    await user.click(screen.getByTestId('superbot-sidebar-toggle'))
     await screen.findByTestId('superbot-side-schedules')
 
     const overviewBefore = host.commands('schedule_overview').length

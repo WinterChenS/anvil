@@ -28,8 +28,9 @@ pub(crate) const MAX_GOAL_TITLE_CHARS: usize = 120;
 pub(crate) const MAX_GOAL_DESCRIPTION_CHARS: usize = 1_000;
 pub(crate) const MAX_GOAL_STEP_CHARS: usize = 200;
 
-/// Persisted switches. Defaults: enabled off, proactive off, content-driven
-/// proactive replies off, idle 60 minutes.
+/// Persisted switches. Defaults: enabled on (but idle until a send; no Pi
+/// starts and the scheduler stays dormant while proactive is off), proactive
+/// off, content-driven proactive replies off, idle 60 minutes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct Config {
@@ -42,7 +43,7 @@ pub(crate) struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             proactive: false,
             proactive_auto_reply: false,
             idle_minutes: 60,

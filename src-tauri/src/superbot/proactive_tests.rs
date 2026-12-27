@@ -319,11 +319,12 @@ fn send_main_turn(
 #[test]
 fn config_defaults_validate_snapshot_and_legacy_state() {
     let default = Config::default();
-    assert!(!default.enabled);
+    assert!(default.enabled);
     assert!(!default.proactive);
     assert!(!default.proactive_auto_reply);
     assert_eq!(default.idle_minutes, 60);
     let serialized = serde_json::to_value(&default).expect("serialize config");
+    assert_eq!(serialized["enabled"], json!(true));
     assert_eq!(serialized["proactiveAutoReply"], json!(false));
     // Older state files without proactiveAutoReply load as false.
     let legacy: Config = serde_json::from_str(
