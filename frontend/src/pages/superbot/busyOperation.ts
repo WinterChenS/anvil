@@ -1,10 +1,10 @@
-// Current Super Bot busy operation → its quiet placeholder emoji and dots.
+// Current Super Bot busy operation → its quiet placeholder emoji.
 //
 // The host snapshot is the only source: live tasks (queued/running/
 // awaiting_approval) are ranked deterministically, then the chosen task's kind
 // and title/detail text pick one emoji category. No clock, randomness or
-// process wording drives the emoji; the dots only cycle after it and carry no
-// process text.
+// process wording drives the emoji; the three dots behind it are static CSS
+// spans animated in superbot.css and carry no process text.
 
 import type { SuperbotSnapshot, SuperbotTask } from './client'
 
@@ -144,22 +144,4 @@ export function busyOperation(snapshot: Pick<SuperbotSnapshot, 'tasks'>): BusyOp
 /** The single placeholder emoji for the current host busy operation. */
 export function busyOperationEmoji(snapshot: Pick<SuperbotSnapshot, 'tasks'>): string {
   return BUSY_OPERATION_EMOJI[busyOperation(snapshot)]
-}
-
-// Four frames ping-pong: `.` → `..` → `...` → `..` → `.` → …
-export const BUSY_DOTS_FRAMES = ['.', '..', '...', '..']
-export const BUSY_DOTS_INTERVAL_MS = 400
-/** Reduced-motion dots stay static; no timer is started. */
-export const BUSY_DOTS_REDUCED = '...'
-
-export function busyDotsFrame(index: number): string {
-  const length = BUSY_DOTS_FRAMES.length
-  const frame = ((Math.trunc(index) % length) + length) % length
-  return BUSY_DOTS_FRAMES[frame]
-}
-
-/** Reads the OS reduced-motion preference; absent `matchMedia` means no. */
-export function prefersReducedMotion(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
-  return window.matchMedia('(prefers-reduced-motion: reduce)').matches
 }

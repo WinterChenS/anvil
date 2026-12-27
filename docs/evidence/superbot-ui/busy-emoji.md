@@ -103,3 +103,72 @@ colors.
 - No GUI/desktop or real model was launched for this task. Real desktop visual checking
   of emoji glyphs, dot pacing, alignment and reduced-motion appearance is left to the
   final E2E acceptance run.
+
+---
+
+## Follow-up 2026-12-27: reference-style pill with three CSS-animated dots
+
+Status: this follow-up supersedes only the U1 text-dot cycling (`. .. ... .. .`),
+`BUSY_DOTS_*` / JS interval behavior and the related reduced-motion JS branch above.
+The operation emoji mapping, host-task selection rules and every other U1 acceptance
+record above remain unchanged and valid as history.
+
+Reference-driven change requested by user feedback: replace the busy placeholder's
+text-dot cycling with a quiet rounded light-gray pill containing the current
+operation emoji on the left and three separate dots behind it animated in CSS. The
+reference fox is an icon example only; the pill still uses the operation-derived
+emoji from `busyOperationEmoji` (`🤔`/`🔍`/`🌐`/`🤖`/`📖`/`✍️`/`⏳` …).
+
+### Behavior after follow-up
+
+- `frontend/src/pages/superbot/busyOperation.ts`: `busyOperation`, `busyOperationEmoji`
+  and the emoji map are unchanged. The obsolete text-frame exports
+  (`BUSY_DOTS_FRAMES`, `BUSY_DOTS_INTERVAL_MS`, `BUSY_DOTS_REDUCED`, `busyDotsFrame`)
+  and the then-unused `prefersReducedMotion` helper were removed; the header comment
+  now describes CSS dots.
+- `frontend/src/pages/superbot/SuperbotPage.tsx`: removed the dot index state, the
+  interval effect and all dot-frame imports. `sb-thinking-dots` now renders exactly
+  three `<span className="sb-thinking-dot" aria-hidden="true" />` children next to the
+  `.sb-thinking-emoji` node and the unchanged `sb-sr-only` label (`正在处理…` /
+  `Working…`). `data-testid="superbot-thinking-placeholder"`, `role="status"`,
+  no-process-text behavior and emoji switching stay unchanged. Visible text is the
+  emoji only, with no punctuation characters.
+- `frontend/src/pages/superbot/superbot.css`: `.sb-thinking-bubble` is styled as a
+  quiet pill with the existing `var(--surface-2)` surface background inherited from
+  `.sb-bubble-assistant`, `border-radius: var(--r-full)`, centered emoji + dots and
+  compact padding; the emoji and bubble do not bounce or float. `.sb-thinking-dots`
+  is inline-flex, centered with an even `var(--space-2)` gap. `.sb-thinking-dot` is a
+  6px round dot in `var(--muted)` with
+  `animation: sb-thinking-dot-pulse 1.2s var(--ease-standard) infinite`; the three
+  dots are staggered via `:nth-child(1/2/3)` delays `0s` / `0.15s` / `0.3s`.
+  `@keyframes sb-thinking-dot-pulse` changes only `opacity` and `transform`; no
+  `will-change`, no raw colors and no layout shift. The
+  `@media (prefers-reduced-motion: reduce)` block sets `animation: none` for
+  `.sb-thinking-dot`, so all three dots stay visible and static.
+- `frontend/src/pages/superbot/__tests__/thinking.test.tsx`: updated to the new
+  contract. Tests cover three separate dot spans (aria-hidden, empty text), visible
+  emoji-only text with punctuation gone, live emoji switching across all operation
+  families, hide on next assistant reply / settle / disabled / already answered /
+  snapshot read failure, and CSS assertions for pill styling, staggered infinite
+  transform/opacity-only keyframes, reduced-motion `animation: none`, absent
+  `will-change` and no raw colors. The old text-cycling and interval-timer tests were
+  removed (no JS timer is required now). Existing emoji classification/priority tests
+  are unchanged.
+
+### Automated verification (2026-12-27)
+
+| Command | Exit | Result |
+|---|---|---|
+| `npm --prefix frontend test -- src/pages/superbot/__tests__/thinking.test.tsx` | 0 | 1 file, 7 tests passed (run twice) |
+| `npm --prefix frontend test -- src/pages/superbot/__tests__` | 0 | 11 files, 138 tests passed |
+| `npm --prefix frontend test` | 0 | 142 files, 1348 tests passed |
+| `npm --prefix frontend run build` | 0 | `tsc -b && vite build` clean; only existing chunk-size advisory (main client 1,042.01 kB) |
+| `git diff --check` | 0 | clean |
+
+No new dependencies, no backend changes, no prompt/credentials in this evidence.
+
+### Limitations
+
+- Same as U1: no GUI/desktop or real model was launched for this follow-up. Real
+  desktop visual checking of pill radius, emoji/dot alignment, dot pacing and
+  reduced-motion appearance is left to the final E2E acceptance run.

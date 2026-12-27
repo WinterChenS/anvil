@@ -62,14 +62,9 @@ import {
 } from './client'
 import { readImagePreview } from '../../workspace/client'
 import {
-  BUSY_DOTS_FRAMES,
-  BUSY_DOTS_INTERVAL_MS,
-  BUSY_DOTS_REDUCED,
   BUSY_OPERATION_EMOJI,
-  busyDotsFrame,
   busyOperationEmoji,
   isLiveTask,
-  prefersReducedMotion,
 } from './busyOperation'
 import CredentialCard from './CredentialCard'
 import CredentialModal from './CredentialModal'
@@ -1714,23 +1709,10 @@ export default function SuperbotPage() {
     readFailure === null &&
     lastUserIndex >= 0 &&
     !assistantAfterUser
-  const [busyDotsIndex, setBusyDotsIndex] = useState(0)
-  const busyReducedMotion = showThinking && prefersReducedMotion()
-
-  useEffect(() => {
-    setBusyDotsIndex(0)
-    if (!showThinking || busyReducedMotion) return
-    const timer = window.setInterval(() => {
-      setBusyDotsIndex((index) => (index + 1) % BUSY_DOTS_FRAMES.length)
-    }, BUSY_DOTS_INTERVAL_MS)
-    return () => window.clearInterval(timer)
-  }, [showThinking, busyReducedMotion])
-
   const busyEmoji =
     showThinking && snapshot !== null
       ? busyOperationEmoji(snapshot)
       : BUSY_OPERATION_EMOJI.thinking
-  const busyDots = busyReducedMotion ? BUSY_DOTS_REDUCED : busyDotsFrame(busyDotsIndex)
 
   // One unified chronological timeline built from host timestamps and anchors:
   // cards stay at their original assistant reply even after later user or
@@ -2420,7 +2402,9 @@ export default function SuperbotPage() {
                           {busyEmoji}
                         </span>
                         <span className="sb-thinking-dots" aria-hidden="true">
-                          {busyDots}
+                          <span className="sb-thinking-dot" aria-hidden="true" />
+                          <span className="sb-thinking-dot" aria-hidden="true" />
+                          <span className="sb-thinking-dot" aria-hidden="true" />
                         </span>
                         <span className="sb-sr-only">{t('superbot.thinking')}</span>
                       </div>

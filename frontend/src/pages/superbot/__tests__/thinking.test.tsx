@@ -7,14 +7,9 @@ import { AppRoutes } from '../../../App'
 import type { TauriInternals } from '../../../host/tauri'
 import { emptySuperbotContext, type SuperbotSnapshot, type SuperbotTask } from '../client'
 import {
-  BUSY_DOTS_FRAMES,
-  BUSY_DOTS_INTERVAL_MS,
-  BUSY_DOTS_REDUCED,
   BUSY_OPERATION_EMOJI,
-  busyDotsFrame,
   busyOperation,
   busyOperationEmoji,
-  prefersReducedMotion,
   type BusyOperation,
 } from '../busyOperation'
 
@@ -57,39 +52,6 @@ function liveTask(overrides: Partial<SuperbotTask> = {}): SuperbotTask {
     status: 'running',
     detail: '',
     ...overrides,
-  }
-}
-
-const originalMatchMedia: typeof window.matchMedia | undefined = window.matchMedia
-
-function installMatchMedia(matches: boolean) {
-  const matchMedia = vi.fn((query: string) => ({
-    matches: matches && query === '(prefers-reduced-motion: reduce)',
-    media: query,
-    onchange: null,
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn(),
-    addListener: vi.fn(),
-    removeListener: vi.fn(),
-    dispatchEvent: vi.fn(),
-  }))
-  Object.defineProperty(window, 'matchMedia', {
-    configurable: true,
-    writable: true,
-    value: matchMedia,
-  })
-  return matchMedia
-}
-
-function restoreMatchMedia() {
-  if (originalMatchMedia === undefined) {
-    delete (window as unknown as { matchMedia?: unknown }).matchMedia
-  } else {
-    Object.defineProperty(window, 'matchMedia', {
-      configurable: true,
-      writable: true,
-      value: originalMatchMedia,
-    })
   }
 }
 
@@ -178,29 +140,8 @@ function thinkingEmoji(placeholder: Element): string {
   return placeholder.querySelector('.sb-thinking-emoji')?.textContent ?? ''
 }
 
-function thinkingDots(placeholder: Element): string {
-  return placeholder.querySelector('.sb-thinking-dots')?.textContent ?? ''
-}
-
-async function flushUntilPlaceholder(): Promise<HTMLElement> {
-  for (let index = 0; index < 60; index += 1) {
-    await act(async () => {
-      await Promise.resolve()
-    })
-    const placeholder = screen.queryByTestId('superbot-thinking-placeholder')
-    if (placeholder) return placeholder
-  }
-  throw new Error('thinking placeholder did not appear')
-}
-
-async function flushUntilPlaceholderGone(): Promise<void> {
-  for (let index = 0; index < 60; index += 1) {
-    await act(async () => {
-      await Promise.resolve()
-    })
-    if (screen.queryByTestId('superbot-thinking-placeholder') === null) return
-  }
-  throw new Error('thinking placeholder did not hide')
+function thinkingDotSpans(placeholder: Element): Element[] {
+  return Array.from(placeholder.querySelectorAll('.sb-thinking-dots .sb-thinking-dot'))
 }
 
 function cssBlock(css: string, selector: string): string {
@@ -227,8 +168,6 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
-  vi.useRealTimers()
-  restoreMatchMedia()
   delete (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__
 })
 
@@ -373,37 +312,10 @@ describe('busy operation derived from the host snapshot', () => {
     const noStampNewer = liveTask({ id: 'b', title: '动作 search_sessions' })
     expect(busyOperationEmoji({ tasks: [noStampOlder, noStampNewer] })).toBe('🔍')
   })
-
-  it('cycles dots through . .. ... .. . and reports reduced motion safely', () => {
-    expect(BUSY_DOTS_FRAMES).toEqual(['.', '..', '...', '..'])
-    expect([0, 1, 2, 3, 4, 5, 6, 7, 8].map(busyDotsFrame)).toEqual([
-      '.',
-      '..',
-      '...',
-      '..',
-      '.',
-      '..',
-      '...',
-      '..',
-      '.',
-    ])
-    expect(BUSY_DOTS_REDUCED).toBe('...')
-
-    delete (window as unknown as { matchMedia?: unknown }).matchMedia
-    expect(prefersReducedMotion()).toBe(false)
-    const matchMedia = installMatchMedia(true)
-    expect(prefersReducedMotion()).toBe(true)
-    expect(matchMedia).toHaveBeenCalledWith('(prefers-reduced-motion: reduce)')
-    installMatchMedia(false)
-    expect(prefersReducedMotion()).toBe(false)
-  })
 })
 
 describe('thinking placeholder', () => {
-  it('cycles . .. ... .. . over the thinking emoji while busy and exposes no process text', async () => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
-    const intervalSpy = vi.spyOn(window, 'setInterval')
-    const clearSpy = vi.spyOn(window, 'clearInterval')
+  it('renders a quiet pill with the operation emoji and three separate dot spans while busy', async () => {
     const host = installHost(
       snapshot({
         busy: true,
@@ -419,20 +331,28 @@ describe('thinking placeholder', () => {
         ],
       }),
     )
-    const view = renderAt()
-    const placeholder = await flushUntilPlaceholder()
+    renderAt()
+    const placeholder = await screen.findByTestId('superbot-thinking-placeholder')
     expect(placeholder).toHaveClass('sb-message', 'sb-message-assistant', 'sb-message-thinking')
     expect(placeholder.querySelector('.sb-thinking-bubble')).toHaveAttribute('role', 'status')
     expect(placeholder.querySelectorAll('.sb-thinking-emoji')).toHaveLength(1)
     expect(placeholder.querySelectorAll('.sb-thinking-dots')).toHaveLength(1)
     expect(placeholder.querySelector('.sb-thinking-emoji')).toHaveAttribute('aria-hidden', 'true')
     expect(placeholder.querySelector('.sb-thinking-dots')).toHaveAttribute('aria-hidden', 'true')
+    expect(placeholder.querySelector('.sb-thinking-dots')?.textContent).toBe('')
     expect(placeholder.querySelector('.sb-thinking-bubble .sb-sr-only')?.textContent).toBe(
       '正在处理…',
     )
     expect(thinkingEmoji(placeholder)).toBe('🤔')
-    expect(thinkingDots(placeholder)).toBe('.')
-    expect(visibleText(placeholder)).toBe('🤔.')
+    const dots = thinkingDotSpans(placeholder)
+    expect(dots).toHaveLength(3)
+    for (const dot of dots) {
+      expect(dot).toHaveAttribute('aria-hidden', 'true')
+      expect(dot.textContent).toBe('')
+    }
+    // Visible text is the emoji only: no punctuation cycling and no process text.
+    expect(visibleText(placeholder)).toBe('🤔')
+    expect(visibleText(placeholder)).not.toMatch(/[.…]/)
     expect(placeholder.textContent).not.toContain('动作 create_bot')
     expect(placeholder.textContent).not.toContain('已完成')
     expect(placeholder.textContent).not.toMatch(/工具|搜索|思考|调用|thinking|search|tool/i)
@@ -440,24 +360,7 @@ describe('thinking placeholder', () => {
     // Task cards stay separate real records alongside the placeholder.
     expect(screen.getByTestId('superbot-task-t1')).toHaveTextContent('动作 create_bot')
 
-    const seen = [thinkingDots(placeholder)]
-    for (const expected of ['..', '...', '..', '.', '..']) {
-      await act(async () => {
-        vi.advanceTimersByTime(BUSY_DOTS_INTERVAL_MS)
-      })
-      expect(thinkingDots(placeholder)).toBe(expected)
-      seen.push(thinkingDots(placeholder))
-    }
-    expect(seen).toEqual(['.', '..', '...', '..', '.', '..'])
-    expect(visibleText(placeholder)).toBe('🤔..')
-    const dotCall = intervalSpy.mock.calls.findIndex(
-      (call) => call[1] === BUSY_DOTS_INTERVAL_MS,
-    )
-    expect(dotCall).toBeGreaterThanOrEqual(0)
-    const dotTimerId = intervalSpy.mock.results[dotCall]?.value
-
-    // The next assistant reply hides the placeholder and clears the dot timer.
-    clearSpy.mockClear()
+    // The next assistant reply hides the placeholder; dots are plain CSS, no timers.
     host.setSnapshot(
       snapshot({
         busy: true,
@@ -471,56 +374,10 @@ describe('thinking placeholder', () => {
     await act(async () => {
       host.triggerChanged()
     })
-    await flushUntilPlaceholderGone()
-    expect(clearSpy).toHaveBeenCalledWith(dotTimerId)
-    view.unmount()
-  })
-
-  it('clears the dot timer on unmount without leaving intervals behind', async () => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
-    const intervalSpy = vi.spyOn(window, 'setInterval')
-    const clearSpy = vi.spyOn(window, 'clearInterval')
-    installHost(snapshot({ busy: true, messages: [USER_MESSAGE] }))
-    const view = renderAt()
-    const placeholder = await flushUntilPlaceholder()
-    expect(thinkingDots(placeholder)).toBe('.')
-    const dotCall = intervalSpy.mock.calls.findIndex(
-      (call) => call[1] === BUSY_DOTS_INTERVAL_MS,
-    )
-    expect(dotCall).toBeGreaterThanOrEqual(0)
-    const dotTimerId = intervalSpy.mock.results[dotCall]?.value
-    clearSpy.mockClear()
-    view.unmount()
-    expect(clearSpy).toHaveBeenCalledWith(dotTimerId)
-  })
-
-  it('keeps dots static as ... with no timer under prefers-reduced-motion: reduce', async () => {
-    const matchMedia = installMatchMedia(true)
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
-    const intervalSpy = vi.spyOn(window, 'setInterval')
-    installHost(snapshot({ busy: true, messages: [USER_MESSAGE] }))
-    const view = renderAt()
-    const placeholder = await flushUntilPlaceholder()
-    expect(thinkingEmoji(placeholder)).toBe('🤔')
-    expect(thinkingDots(placeholder)).toBe(BUSY_DOTS_REDUCED)
-    expect(visibleText(placeholder)).toBe('🤔...')
-    expect(matchMedia).toHaveBeenCalledWith('(prefers-reduced-motion: reduce)')
-    const dotCall = intervalSpy.mock.calls.findIndex(
-      (call) => call[1] === BUSY_DOTS_INTERVAL_MS,
-    )
-    expect(dotCall).toBe(-1)
-    await act(async () => {
-      vi.advanceTimersByTime(BUSY_DOTS_INTERVAL_MS * 5)
-    })
-    expect(thinkingDots(placeholder)).toBe('...')
-    expect(
-      intervalSpy.mock.calls.some((call) => call[1] === BUSY_DOTS_INTERVAL_MS),
-    ).toBe(false)
-    view.unmount()
+    await waitFor(() => expect(screen.queryByTestId('superbot-thinking-placeholder')).toBeNull())
   })
 
   it('switches the emoji live from the host snapshot for every operation family', async () => {
-    installMatchMedia(true)
     const host = installHost(
       snapshot({
         busy: true,
@@ -531,7 +388,8 @@ describe('thinking placeholder', () => {
     renderAt()
     const initial = await screen.findByTestId('superbot-thinking-placeholder')
     expect(thinkingEmoji(initial)).toBe('🔍')
-    expect(visibleText(initial)).toBe('🔍...')
+    expect(visibleText(initial)).toBe('🔍')
+    expect(thinkingDotSpans(initial)).toHaveLength(3)
 
     const steps: Array<{ tasks: SuperbotTask[]; emoji: string }> = [
       { tasks: [], emoji: '🤔' },
@@ -581,13 +439,13 @@ describe('thinking placeholder', () => {
         expect(thinkingEmoji(screen.getByTestId('superbot-thinking-placeholder'))).toBe(step.emoji),
       )
       const placeholder = screen.getByTestId('superbot-thinking-placeholder')
-      expect(visibleText(placeholder)).toBe(`${step.emoji}...`)
+      expect(visibleText(placeholder)).toBe(step.emoji)
+      expect(thinkingDotSpans(placeholder)).toHaveLength(3)
       expect(placeholder.textContent).not.toMatch(/工具|搜索|思考|调用|thinking|search|tool/i)
     }
   })
 
   it('hides the placeholder when the next assistant reply arrives or the bot settles', async () => {
-    installMatchMedia(true)
     const host = installHost(
       snapshot({
         messages: [USER_MESSAGE],
@@ -623,7 +481,6 @@ describe('thinking placeholder', () => {
   })
 
   it('does not show the placeholder when disabled, already answered, or the snapshot read fails', async () => {
-    installMatchMedia(true)
     installHost(
       snapshot({
         enabled: false,
@@ -666,13 +523,15 @@ describe('thinking placeholder', () => {
     second.unmount()
   })
 
-  it('keeps thinking motionless and other animations transform/opacity-only with reduced motion', () => {
+  it('animates only the three dot spans and keeps them static under reduced motion', () => {
     const css = readFileSync(resolve(process.cwd(), 'src/pages/superbot/superbot.css'), 'utf8')
     for (const token of [
       '.sb-message-thinking',
       '.sb-thinking-bubble',
       '.sb-thinking-emoji',
       '.sb-thinking-dots',
+      '.sb-thinking-dot',
+      '@keyframes sb-thinking-dot-pulse',
       '@keyframes sb-user-enter',
       '@keyframes sb-assistant-enter',
       '@keyframes sb-check-pop',
@@ -681,37 +540,60 @@ describe('thinking placeholder', () => {
       expect(css, token).toContain(token)
     }
     expect(css).not.toContain('sb-thinking-bounce')
-    expect(css).not.toMatch(/@keyframes\s+sb-thinking\b/)
+    expect(css).not.toMatch(/@keyframes\s+sb-thinking\s*\{/)
     expect(css).not.toContain('will-change')
 
     const emojiBlock = cssBlock(css, '.sb-thinking-emoji {')
     const dotsBlock = cssBlock(css, '.sb-thinking-dots {')
+    const dotBlock = cssBlock(css, '.sb-thinking-dot {')
     const bubbleBlock = cssBlock(css, '.sb-thinking-bubble {')
+    const assistantBlock = cssBlock(css, '.sb-bubble-assistant {')
+
+    // Quiet rounded pill: existing surface background, pill radius, centered.
+    expect(assistantBlock).toContain('background: var(--surface-2)')
     expect(bubbleBlock).toContain('display: inline-flex')
-    expect(bubbleBlock).toContain('gap: 0.15em')
+    expect(bubbleBlock).toContain('align-items: center')
+    expect(bubbleBlock).toContain('justify-content: center')
+    expect(bubbleBlock).toContain('border-radius: var(--r-full)')
+    expect(bubbleBlock).not.toMatch(/animation|transform|translate|scale|rotate|will-change/)
+
+    // The emoji and dot container stay static; only the three dots animate.
     for (const block of [emojiBlock, dotsBlock]) {
       expect(block).not.toMatch(/animation|transform|translate|scale|rotate|will-change/)
     }
-    expect(dotsBlock).toContain('min-width')
-    expect(dotsBlock).toContain('text-align: left')
-    expect(dotsBlock).toContain('white-space: nowrap')
+    expect(dotsBlock).toContain('display: inline-flex')
+    expect(dotsBlock).toContain('align-items: center')
+    expect(dotsBlock).toContain('gap: ')
+
+    // Three round dots sized ~6-7px in the semantic muted token.
+    expect(dotBlock).toContain('width: 6px')
+    expect(dotBlock).toContain('height: 6px')
+    expect(dotBlock).toContain('border-radius: var(--r-full)')
+    expect(dotBlock).toContain('background: var(--muted)')
+    expect(dotBlock).toContain('animation: sb-thinking-dot-pulse')
+    expect(dotBlock).toContain('infinite')
+
+    const stagger = [1, 2, 3].map((nth) =>
+      cssBlock(css, `.sb-thinking-dot:nth-child(${nth}) {`),
+    )
+    for (const block of stagger) expect(block).toContain('animation-delay:')
+    expect(new Set(stagger.map((block) => block.trim())).size).toBe(3)
 
     const userBlock = cssBlock(css, '.sb-bubble-user {')
     expect(userBlock).toContain('animation: sb-user-enter')
-    const assistantBlock = cssBlock(css, '.sb-bubble-assistant {')
     expect(assistantBlock).toContain('animation: sb-assistant-enter')
     expect(css).toContain('.sb-approval-choice.is-selected')
 
     const reduced = css.slice(css.lastIndexOf('@media (prefers-reduced-motion: reduce)'))
     expect(reduced).toContain('scroll-behavior: auto')
-    expect(reduced).toContain('.sb-thinking-emoji')
-    expect(reduced).toContain('.sb-thinking-dots')
+    expect(reduced).toMatch(/\.sb-thinking-dot\s*,/)
     expect(reduced).toContain('animation: none')
     expect(reduced).toContain('transition: none')
 
-    // Every remaining keyframe only keys transform/opacity (no layout or
+    // Every keyframe only keys transform/opacity (no layout or
     // translate/rotate/scale keyframe left for the thinking placeholder).
     for (const keyframe of [
+      'sb-thinking-dot-pulse',
       'sb-pulse',
       'sb-pop-in',
       'sb-user-enter',
