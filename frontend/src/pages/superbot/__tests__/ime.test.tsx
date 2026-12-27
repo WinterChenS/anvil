@@ -124,7 +124,7 @@ describe('IME composition guard', () => {
     fireEvent.compositionEnd(composer)
     fireEvent.keyDown(composer, { key: 'Enter' })
     await waitFor(() =>
-      expect(host.commandCalls()).toContainEqual({ type: 'send', text: '你好世界' }),
+      expect(host.commandCalls()).toContainEqual({ type: 'send', text: '你好世界', attachments: [] }),
     )
     await waitFor(() => expect(composer).toHaveValue(''))
     expect(host.commandCalls().filter((call) => call.type === 'send')).toHaveLength(1)

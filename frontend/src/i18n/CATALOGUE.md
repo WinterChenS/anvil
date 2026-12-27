@@ -1229,6 +1229,11 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.send` | 发送 | Send |
 | `superbot.jump.latest` | 回到最新 | Jump to latest |
 | `superbot.send.disabledHint` | 启用后才能发送。 | Enable Super Bot to send. |
+| `superbot.composer.addAttachment` | 添加文件或文件夹 | Add files or folders |
+| `superbot.composer.attachmentsLabel` | 已添加的附件 | Attached files |
+| `superbot.composer.dropHint` | 松开即可添加附件 | Drop to attach files |
+| `superbot.composer.limit` | 最多添加 8 个附件。 | You can attach up to 8 items. |
+| `superbot.composer.dropNoPath` | 拖入的文件没有本机路径，请用“+”选择文件或文件夹。 | The dropped files have no local path; use + to choose files or folders. |
 | `superbot.compaction.auto` | 上下文已自动压缩 · 覆盖 {count} 条消息 | Context auto-compacted · {count} messages covered |
 | `superbot.compaction.manual` | 上下文已手动压缩 · 覆盖 {count} 条消息 | Context compacted manually · {count} messages covered |
 | `superbot.tasks.title` | 任务 | Tasks |

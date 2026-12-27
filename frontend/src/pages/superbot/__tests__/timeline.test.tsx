@@ -495,6 +495,7 @@ describe('non-blocking generic cards and free-text replies', () => {
       expect(host.commandCalls()).toContainEqual({
         type: 'send',
         text: '我更倾向第二家，预算五万内',
+        attachments: [],
       }),
     )
     expect(host.commandCalls().some((call) => call.type === 'choose_pending')).toBe(false)
@@ -506,7 +507,9 @@ describe('non-blocking generic cards and free-text replies', () => {
     // changes; no heuristic closes the card.
     await user.type(composer, '选 A')
     await user.keyboard('{Enter}')
-    await waitFor(() => expect(host.commandCalls()).toContainEqual({ type: 'send', text: '选 A' }))
+    await waitFor(() =>
+      expect(host.commandCalls()).toContainEqual({ type: 'send', text: '选 A', attachments: [] }),
+    )
     expect(host.commandCalls().some((call) => call.type === 'choose_pending')).toBe(false)
     expect(screen.getByTestId('superbot-pending-p-1')).toBeInTheDocument()
 
@@ -514,7 +517,7 @@ describe('non-blocking generic cards and free-text replies', () => {
     await user.type(composer, '批准执行')
     await user.keyboard('{Enter}')
     await waitFor(() =>
-      expect(host.commandCalls()).toContainEqual({ type: 'send', text: '批准执行' }),
+      expect(host.commandCalls()).toContainEqual({ type: 'send', text: '批准执行', attachments: [] }),
     )
     expect(host.commandCalls().some((call) => call.type === 'decide')).toBe(false)
     expect(screen.getByTestId('superbot-approval-ap-1')).toHaveAttribute('data-selected', 'none')

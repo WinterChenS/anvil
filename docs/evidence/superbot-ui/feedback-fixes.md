@@ -133,3 +133,106 @@ Worktree platform: macOS (Darwin dev volume); Rust `1.95.0` with
 - Real-model / bundled-Pi tests remain ignored without `ANVIL_NATIVE_BUNDLE_DIR` or
   the local magpie endpoint; no external service or model was called.
 - Browser native gate and attachments were intentionally not changed in this task.
+
+## SUPERBOT-FEEDBACK Task 2B — Composer attachments UI
+
+Worktree: `/Volumes/work/anvil-wt/pi-superbot-integration`, base/HEAD `c40629b`
+(`[SUPERBOT-ATTACH-CORE] Carry user files, folders and images into Superbot turns`).
+Frontend only; no backend, browser-gate, dependency, external service or credential
+changes.
+
+### Client contract
+
+- `frontend/src/pages/superbot/client.ts`:
+  - Added `SuperbotInputAttachment { kind: 'file' | 'dir'; path; label?; name? }`
+    and `SuperbotMessageAttachment { kind; name; path; label?; bytes? }`.
+  - `SuperbotMessage.attachments?` is parsed strictly when present (array, valid
+    kind, string name/path, optional string label, optional non-negative integer
+    bytes) and defaults to `[]` for legacy snapshots/messages.
+  - `SuperbotCommand` send accepts optional `attachments?: SuperbotInputAttachment[]`;
+    existing text-only callers stay type-compatible.
+- `SuperbotPage.tsx` sends `{ type: 'send', text, attachments: [{ kind, path, label }] }`
+  with `label` set to the draft alias (`[图片1]` / `[文件1]` / `[文件夹1]`, language-aware
+  via `chat/attachmentTokens`).
+
+### Composer interaction
+
+- `data-testid="superbot-composer-plus"` opens `data-testid="superbot-attachment-drawer"`
+  with file multi-select (`pickWorkspaceFiles`, `superbot-add-file`) and folder
+  select (`pickWorkspace`, `superbot-add-dir`); disabled while the page is off or
+  eight attachments are present. Drawer closes on selection, Escape and outside
+  press.
+- Local list capped at 8 (backend `MAX_INPUT_ATTACHMENTS`), rendered as wrapping
+  chips in `data-testid="superbot-composer-attachments"`
+  (`data-testid="superbot-composer-attachment-{index}"`,
+  `data-testid="superbot-composer-attachment-remove-{index}"`) above the textarea.
+  Picker/paste inserts aliases at the caret with `insertAttachmentTokens`, focuses
+  the field and restores the caret; remove drops the chip and `removeAttachmentToken`;
+  re-picking the same path updates metadata without a duplicate chip/token; overflow
+  shows the safe limit notice.
+- Textarea `onPaste` reuses `pastedImageFiles` / `pasteSignature` / `savePastedImages`
+  with a 400 ms duplicate-paste guard; text paste is untouched and disabled pages do
+  not save images. Paste failures show the existing safe action error.
+- DOM drag events on `/superbot` show `data-testid="superbot-drop-overlay"` when
+  `dataTransfer.types` contains `Files`, dismiss on leave/drop, save dropped images
+  through `savePastedImages`, and show a safe notice for non-image files without a
+  local path.
+- Native Tauri drag events (`tauri://drag-enter|drag-over|drag-leave|drag-drop`) are
+  subscribed through existing `listenHost` only while enabled and unsubscribed on
+  disable/unmount. Native drops classify each path with `ensureWorkspace` (success =
+  folder, failure = file), attach `dir`/`file`, dedupe repeated paths and ignore an
+  immediate DOM echo.
+- Send is allowed with trimmed text or attachments alone; success clears both the
+  draft and chips, failure keeps both and surfaces the existing safe error, and
+  pending sends block duplicate submits. IME/Enter/Ctrl+Enter behavior is unchanged.
+- Sent user messages render quiet attachment chips
+  (`data-testid="superbot-user-attachments-{message.id}"`,
+  `data-testid="superbot-user-attachment-{message.id}-{index}"`) with kind icon and
+  label/name, including empty-text attachment turns; legacy messages render none.
+- `superbot.css` adds semantic-token styles for chips, drawer, drop overlay and user
+  chips, wrapping/narrow rules and reduced-motion handling; existing busy-dots
+  animation, resizable pane and compact task card styles are unchanged.
+- Added i18n keys `superbot.composer.{addAttachment,attachmentsLabel,dropHint,limit,dropNoPath}`
+  in `catalogue.ts` zh/en and `CATALOGUE.md`; existing `chat.composer.*` picker/remove
+  keys reused where suitable.
+
+### Tests added and updated
+
+- New `frontend/src/pages/superbot/__tests__/attachments.test.tsx` (12 tests):
+  client attachment parsing (legacy default + strict invalid rejection), + drawer
+  file/folder selection at caret, Escape/outside dismissal and disabled state,
+  chip removal/re-pick dedupe/8-item cap, pasted screenshot save + echo dedupe +
+  text paste untouched, paste failure/disabled, DOM drop overlay/image/non-image
+  notice, native drag-enter/leave/drop path classification + dedupe + unmount
+  unsubscribe, attachment-only send payload/clear, failure keeps draft and pending
+  duplicate send guard, sent/legacy user message chips.
+- Updated exact send-payload assertions in
+  `frontend/src/pages/superbot/__tests__/ime.test.tsx` and
+  `timeline.test.tsx` to include `attachments: []`.
+
+### Validation (actual runs)
+
+- Focused frontend (new attachments suite):
+  `npm --prefix frontend test -- src/pages/superbot/__tests__/attachments.test.tsx --run`
+  → exit 0, `1 passed` file, `12 passed` tests.
+- Focused frontend (superbot + settings + i18n):
+  `npm --prefix frontend test -- src/pages/superbot src/pages/settings src/i18n --run`
+  → exit 0, `22 passed` files, `256 passed` tests.
+- Full frontend:
+  `npm --prefix frontend test -- --run`
+  → exit 0, `144 passed` files, `1368 passed` tests.
+- Frontend build:
+  `npm --prefix frontend run build` (`tsc -b && vite build`)
+  → exit 0; `SuperbotPage-*.js` and `SuperbotPage-*.css` chunks emitted.
+- Whitespace check: `git diff --check` → exit 0.
+
+### Limitations
+
+- No real desktop GUI, OS file-manager drag gesture or Windows 10 22H2 real-machine
+  acceptance was run in this pass; behavior is covered by DOM/Vitest assertions with
+  mocked host commands/events and the production build.
+- Real image thumbnails were not added; image chips use the existing icon.
+- Optional click-to-preview from a sent user attachment chip was not implemented;
+  task-attachment image preview unchanged.
+- Backend attachment validation/turn preparation and the browser gate were not
+  changed.

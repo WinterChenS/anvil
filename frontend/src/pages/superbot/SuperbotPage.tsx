@@ -10,10 +10,13 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type ClipboardEvent as ReactClipboardEvent,
   type CSSProperties,
+  type DragEvent as ReactDragEvent,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react'
@@ -60,7 +63,24 @@ import {
   type SuperbotSnapshot,
   type SuperbotTask,
 } from './client'
-import { readImagePreview } from '../../workspace/client'
+import {
+  ensureWorkspace,
+  pickWorkspace,
+  pickWorkspaceFiles,
+  readImagePreview,
+} from '../../workspace/client'
+import {
+  insertAttachmentTokens,
+  isImageAttachment,
+  nextAttachmentAlias,
+  removeAttachmentToken,
+} from '../chat/attachmentTokens'
+import {
+  PASTED_IMAGE_TYPES,
+  pasteSignature,
+  pastedImageFiles,
+  savePastedImages,
+} from '../chat/paste'
 import {
   BUSY_OPERATION_EMOJI,
   busyOperationEmoji,
@@ -139,6 +159,41 @@ function formatRemaining(remainingMs: number): string {
 }
 
 type RunCommand = (key: string | null, command: SuperbotCommand) => Promise<boolean>
+
+/** Backend `MAX_INPUT_ATTACHMENTS`; the composer refuses more picks/drops. */
+const MAX_COMPOSER_ATTACHMENTS = 8
+
+interface ComposerAttachment {
+  id: string
+  kind: 'file' | 'dir'
+  name: string
+  path: string
+  /** Display token inserted into the draft, e.g. `[图片1]`; sent as `label`. */
+  label: string
+  size?: number
+  image: boolean
+}
+
+function attachmentNameFromPath(path: string): string {
+  return path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path
+}
+
+function dragHasFiles(event: ReactDragEvent<HTMLElement>): boolean {
+  const types = event.dataTransfer?.types
+  return Boolean(types && Array.from(types).includes('Files'))
+}
+
+function nativeDragPaths(payload: unknown): string[] {
+  if (Array.isArray(payload)) {
+    return payload.filter(
+      (path): path is string => typeof path === 'string' && path.trim().length > 0,
+    )
+  }
+  if (!payload || typeof payload !== 'object') return []
+  const paths = (payload as { paths?: unknown }).paths
+  if (!Array.isArray(paths)) return []
+  return paths.filter((path): path is string => typeof path === 'string' && path.trim().length > 0)
+}
 
 function formatAttachmentBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
@@ -965,6 +1020,9 @@ export default function SuperbotPage() {
   const [actionFailure, setActionFailure] = useState<string | null>(null)
   const [pending, setPending] = useState<Record<string, boolean>>({})
   const [composer, setComposer] = useState('')
+  const [attachments, setAttachments] = useState<ComposerAttachment[]>([])
+  const [attachmentOpen, setAttachmentOpen] = useState(false)
+  const [dropOverlay, setDropOverlay] = useState(false)
   const [now, setNow] = useState(() => Date.now())
   const [showJump, setShowJump] = useState(false)
   const [localChoices, setLocalChoices] = useState<Record<string, LocalChoice>>({})
@@ -988,6 +1046,21 @@ export default function SuperbotPage() {
   const localTabSeqRef = useRef(0)
   browserTabsRef.current = browserTabs
   browserActiveIdRef.current = browserActiveId
+  const composerRef = useRef('')
+  const attachmentsRef = useRef<ComposerAttachment[]>([])
+  const snapshotRef = useRef<SuperbotSnapshot | null>(null)
+  composerRef.current = composer
+  attachmentsRef.current = attachments
+  snapshotRef.current = snapshot
+  const caretTargetRef = useRef<number | null>(null)
+  const attachmentDrawerRef = useRef<HTMLDivElement>(null)
+  const composerPlusRef = useRef<HTMLButtonElement>(null)
+  /** Last paste event's picture list, so a duplicated event cannot add twice. */
+  const pasteGuardRef = useRef<{ key: string; at: number } | null>(null)
+  /** True while the native host reports an OS file drag; DOM drop defers to it. */
+  const nativeDragActiveRef = useRef(false)
+  /** Short cooldown after a native drop so a DOM echo of the same gesture is ignored. */
+  const nativeDropUntilRef = useRef(0)
 
   const setRailWidth = useCallback((width: number) => {
     setRailWidthState(width)
@@ -1008,6 +1081,18 @@ export default function SuperbotPage() {
   const sidebarToggleRef = useRef<HTMLButtonElement>(null)
 
   useAutoGrow(textareaRef, sizerRef, composer)
+
+  // React rewrites the textarea value, which parks the caret at the end. An
+  // attachment token insert leaves it right after the inserted token instead.
+  useLayoutEffect(() => {
+    const target = caretTargetRef.current
+    if (target === null) return
+    caretTargetRef.current = null
+    const field = textareaRef.current
+    if (!field) return
+    field.focus()
+    field.setSelectionRange(target, target)
+  }, [composer])
 
   const mountedRef = useRef(true)
   const seqRef = useRef(0)
@@ -1664,11 +1749,352 @@ export default function SuperbotPage() {
     void sendCommand('enable', { type: 'configure', enabled: !snapshot.enabled })
   }
 
+  const updateComposer = useCallback((value: string) => {
+    composerRef.current = value
+    setComposer(value)
+  }, [])
+
+  const updateAttachments = useCallback((next: ComposerAttachment[]) => {
+    attachmentsRef.current = next
+    setAttachments(next)
+  }, [])
+
+  // Caret range for token insertion. A picker leaves the textarea blurred, so
+  // the last selection is read from the field itself; drops and pastes use the
+  // caret only while the field owns focus and otherwise append at the end.
+  const caretRange = useCallback((preferCaret: boolean) => {
+    const length = composerRef.current.length
+    const field = textareaRef.current
+    if (!field) return { start: length, end: length }
+    if (!preferCaret && document.activeElement !== field) return { start: length, end: length }
+    const start = Math.max(0, Math.min(field.selectionStart ?? length, length))
+    const end = Math.max(start, Math.min(field.selectionEnd ?? start, length))
+    return { start, end }
+  }, [])
+
+  const attachPaths = useCallback(
+    (paths: string[], kind: 'file' | 'dir', options: { preferCaret?: boolean } = {}) => {
+      if (snapshotRef.current?.enabled !== true) return
+      const current = attachmentsRef.current
+      const next = [...current]
+      const tokens: string[] = []
+      let overflow = false
+      for (const raw of paths) {
+        const path = raw.trim()
+        if (!path) continue
+        const name = attachmentNameFromPath(path)
+        const image = kind === 'file' && isImageAttachment({ path, name })
+        const index = next.findIndex((item) => item.path === path)
+        if (index >= 0) {
+          // Re-picking a path updates its metadata without duplicating the chip
+          // or inserting a second token.
+          next[index] = { ...next[index], name, kind, image }
+          continue
+        }
+        if (next.length >= MAX_COMPOSER_ATTACHMENTS) {
+          overflow = true
+          continue
+        }
+        const label = nextAttachmentAlias(
+          { path, name, kind },
+          next.map((item) => ({ alias: item.label })),
+          language,
+        )
+        next.push({ id: `composer:${path}`, kind, name, path, label, image })
+        tokens.push(label)
+      }
+      updateAttachments(next)
+      if (overflow) setActionFailure(t('superbot.composer.limit'))
+      if (tokens.length > 0) {
+        const { start, end } = caretRange(options.preferCaret !== false)
+        const inserted = insertAttachmentTokens(composerRef.current, start, end, tokens)
+        caretTargetRef.current = inserted.caret
+        updateComposer(inserted.value)
+      }
+    },
+    [caretRange, language, t, updateAttachments, updateComposer],
+  )
+
+  const removeAttachment = useCallback(
+    (id: string) => {
+      const current = attachmentsRef.current
+      const target = current.find((item) => item.id === id)
+      if (!target) return
+      updateAttachments(current.filter((item) => item.id !== id))
+      if (composerRef.current.includes(target.label)) {
+        updateComposer(removeAttachmentToken(composerRef.current, target.label))
+      }
+      textareaRef.current?.focus()
+    },
+    [updateAttachments, updateComposer],
+  )
+
+  const pasteImages = useCallback(
+    async (files: File[]) => {
+      if (snapshotRef.current?.enabled !== true) return
+      const now = Date.now()
+      const signature = pasteSignature(files)
+      const last = pasteGuardRef.current
+      // Some macOS webviews dispatch the same clipboard paste twice; ignore
+      // the echo while a deliberate second paste after the window works.
+      if (last && last.key === signature && now - last.at < 400) return
+      pasteGuardRef.current = { key: signature, at: now }
+      if (attachmentsRef.current.length >= MAX_COMPOSER_ATTACHMENTS) {
+        pasteGuardRef.current = null
+        setActionFailure(t('superbot.composer.limit'))
+        return
+      }
+      try {
+        const paths = await savePastedImages(files)
+        if (snapshotRef.current?.enabled !== true) return
+        attachPaths(paths, 'file', { preferCaret: true })
+        textareaRef.current?.focus()
+      } catch (cause) {
+        pasteGuardRef.current = null
+        setActionFailure(describeSuperbotError(cause))
+      }
+    },
+    [attachPaths, t],
+  )
+
+  const onComposerPaste = (event: ReactClipboardEvent<HTMLTextAreaElement>) => {
+    if (snapshotRef.current?.enabled !== true) return
+    const clipboard = event.clipboardData
+    if (!clipboard) return
+    const files = pastedImageFiles(
+      Array.from(clipboard.items ?? []).map((item) => ({
+        kind: item.kind,
+        type: item.type,
+        getAsFile: () => item.getAsFile(),
+      })),
+    )
+    // Only a picture paste is ours; text pasting stays the field's job.
+    if (files.length === 0) return
+    event.preventDefault()
+    void pasteImages(files)
+  }
+
+  const addFilesFromPicker = useCallback(async () => {
+    setAttachmentOpen(false)
+    if (snapshotRef.current?.enabled !== true) return
+    if (attachmentsRef.current.length >= MAX_COMPOSER_ATTACHMENTS) {
+      setActionFailure(t('superbot.composer.limit'))
+      return
+    }
+    try {
+      const picked = await pickWorkspaceFiles()
+      if (picked.length > 0) {
+        attachPaths(picked, 'file', { preferCaret: true })
+        textareaRef.current?.focus()
+      }
+    } catch (cause) {
+      setActionFailure(describeSuperbotError(cause))
+    }
+  }, [attachPaths, t])
+
+  const addDirFromPicker = useCallback(async () => {
+    setAttachmentOpen(false)
+    if (snapshotRef.current?.enabled !== true) return
+    if (attachmentsRef.current.length >= MAX_COMPOSER_ATTACHMENTS) {
+      setActionFailure(t('superbot.composer.limit'))
+      return
+    }
+    try {
+      const picked = await pickWorkspace()
+      if (picked) {
+        attachPaths([picked], 'dir', { preferCaret: true })
+        textareaRef.current?.focus()
+      }
+    } catch (cause) {
+      setActionFailure(describeSuperbotError(cause))
+    }
+  }, [attachPaths, t])
+
+  const attachNativeDrop = useCallback(
+    async (paths: string[]) => {
+      if (snapshotRef.current?.enabled !== true || paths.length === 0) return
+      const classified = await Promise.all(
+        paths.map(async (path) => {
+          try {
+            const canonical = await ensureWorkspace(path)
+            return {
+              path: typeof canonical === 'string' && canonical.trim() ? canonical : path,
+              kind: 'dir' as const,
+            }
+          } catch {
+            return { path, kind: 'file' as const }
+          }
+        }),
+      )
+      if (snapshotRef.current?.enabled !== true) return
+      for (const item of classified) {
+        attachPaths([item.path], item.kind, { preferCaret: false })
+      }
+    },
+    [attachPaths],
+  )
+
+  // Native Tauri file drops arrive as host events; the overlay mirrors the DOM
+  // drag state and the drop handler receives real absolute paths.
+  useEffect(() => {
+    if (!snapshot?.enabled || !isTauriHost()) {
+      if (!snapshot?.enabled) {
+        nativeDragActiveRef.current = false
+        setDropOverlay(false)
+      }
+      return
+    }
+    let disposed = false
+    const stops: Array<() => void> = []
+    const subscribe = (event: string, handler: (payload: unknown) => void) => {
+      void listenHost<unknown>(event, handler)
+        .then((unsubscribe) => {
+          if (disposed) unsubscribe()
+          else stops.push(unsubscribe)
+        })
+        .catch(() => undefined)
+    }
+    const showNativeDrag = () => {
+      if (snapshotRef.current?.enabled !== true) return
+      nativeDragActiveRef.current = true
+      setDropOverlay(true)
+    }
+    const hideNativeDrag = () => {
+      nativeDragActiveRef.current = false
+      setDropOverlay(false)
+    }
+    subscribe('tauri://drag-enter', showNativeDrag)
+    subscribe('tauri://drag-over', showNativeDrag)
+    subscribe('tauri://drag-leave', hideNativeDrag)
+    subscribe('tauri://drag-drop', (payload) => {
+      hideNativeDrag()
+      nativeDropUntilRef.current = Date.now() + 500
+      void attachNativeDrop(nativeDragPaths(payload)).catch((cause: unknown) => {
+        if (snapshotRef.current?.enabled === true) setActionFailure(describeSuperbotError(cause))
+      })
+    })
+    return () => {
+      disposed = true
+      for (const stop of stops) stop()
+    }
+  }, [attachNativeDrop, snapshot?.enabled])
+
+  // The "+" drawer dismisses on an outside press or Escape; presses on the
+  // button that opened it are left to its own toggle.
+  useEffect(() => {
+    if (!attachmentOpen) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      setAttachmentOpen(false)
+      composerPlusRef.current?.focus()
+    }
+    const onOutside = (event: Event) => {
+      const node = event.target as Node | null
+      if (!node) return
+      const path = typeof event.composedPath === 'function' ? event.composedPath() : []
+      const drawer = attachmentDrawerRef.current
+      const plus = composerPlusRef.current
+      if (drawer && (drawer.contains(node) || path.includes(drawer))) return
+      if (plus && (plus.contains(node) || path.includes(plus))) return
+      setAttachmentOpen(false)
+    }
+    document.addEventListener('keydown', onKeyDown)
+    document.addEventListener('pointerdown', onOutside, true)
+    document.addEventListener('mousedown', onOutside, true)
+    return () => {
+      document.removeEventListener('keydown', onKeyDown)
+      document.removeEventListener('pointerdown', onOutside, true)
+      document.removeEventListener('mousedown', onOutside, true)
+    }
+  }, [attachmentOpen])
+
+  useEffect(() => {
+    if (!attachmentOpen) return
+    if (!snapshot?.enabled || attachments.length >= MAX_COMPOSER_ATTACHMENTS) {
+      setAttachmentOpen(false)
+    }
+  }, [attachmentOpen, snapshot?.enabled, attachments.length])
+
+  const onPageDragEnter = (event: ReactDragEvent<HTMLElement>) => {
+    if (!dragHasFiles(event)) return
+    event.preventDefault()
+    if (snapshotRef.current?.enabled !== true) return
+    setDropOverlay(true)
+  }
+
+  const onPageDragOver = (event: ReactDragEvent<HTMLElement>) => {
+    if (!dragHasFiles(event)) return
+    event.preventDefault()
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
+    if (snapshotRef.current?.enabled !== true) return
+    setDropOverlay(true)
+  }
+
+  const onPageDragLeave = (event: ReactDragEvent<HTMLElement>) => {
+    const related = event.relatedTarget as Node | null
+    if (related && event.currentTarget.contains(related)) return
+    setDropOverlay(false)
+  }
+
+  const onPageDrop = (event: ReactDragEvent<HTMLElement>) => {
+    const files = Array.from(event.dataTransfer?.files ?? [])
+    // A file drop always carries `Files` in types; files alone are still enough
+    // to accept it (some webviews and tests omit types).
+    if (!dragHasFiles(event) && files.length === 0) return
+    event.preventDefault()
+    setDropOverlay(false)
+    if (snapshotRef.current?.enabled !== true) return
+    // The native Tauri drop carries the real paths for the same gesture.
+    if (nativeDragActiveRef.current || Date.now() < nativeDropUntilRef.current) return
+    if (files.length === 0) return
+    const images = pastedImageFiles(
+      files.map((file) => ({
+        kind: 'file',
+        type: file.type,
+        getAsFile: () => file,
+      })),
+    )
+    const otherCount = files.filter(
+      (file) => !PASTED_IMAGE_TYPES.includes((file.type ?? '').toLowerCase()),
+    ).length
+    void (async () => {
+      if (images.length > 0) {
+        if (attachmentsRef.current.length >= MAX_COMPOSER_ATTACHMENTS) {
+          setActionFailure(t('superbot.composer.limit'))
+        } else {
+          try {
+            const paths = await savePastedImages(images)
+            if (snapshotRef.current?.enabled !== true) return
+            attachPaths(paths, 'file', { preferCaret: false })
+          } catch (cause) {
+            setActionFailure(describeSuperbotError(cause))
+          }
+        }
+      }
+      if (otherCount > 0) setActionFailure(t('superbot.composer.dropNoPath'))
+    })()
+  }
+
   const sendDraft = async () => {
     // A submit while an IME composition is active is never a send.
-    if (composingRef.current || !snapshot?.enabled || !composer.trim()) return
-    const ok = await sendCommand('send', { type: 'send', text: composer })
-    if (ok && mountedRef.current) setComposer('')
+    if (composingRef.current || snapshotRef.current?.enabled !== true) return
+    if (pendingRef.current.has('send')) return
+    const text = composerRef.current
+    const currentAttachments = attachmentsRef.current
+    if (!text.trim() && currentAttachments.length === 0) return
+    const command: SuperbotCommand = {
+      type: 'send',
+      text,
+      attachments: currentAttachments.map(({ kind, path, label }) => ({ kind, path, label })),
+    }
+    const ok = await sendCommand('send', command)
+    if (ok && mountedRef.current) {
+      updateAttachments([])
+      updateComposer('')
+      setAttachmentOpen(false)
+      pasteGuardRef.current = null
+    }
   }
 
   const onComposerCompositionStart = () => {
@@ -1703,7 +2129,7 @@ export default function SuperbotPage() {
   }
 
   const pickStarter = (key: MessageKey) => {
-    setComposer(t(key))
+    updateComposer(t(key))
     textareaRef.current?.focus()
   }
 
@@ -2006,6 +2432,7 @@ export default function SuperbotPage() {
       </time>
     )
     if (message.role === 'user') {
+      const userAttachments = message.attachments ?? []
       return (
         <li
           key={entry.key}
@@ -2017,8 +2444,32 @@ export default function SuperbotPage() {
           <div className="sb-bubble-wrap">
             <span className="sb-sr-only sb-role">{t(ROLE_KEYS.user)}</span>
             {timestamp}
-            <div className="sb-bubble sb-bubble-user">
-              <p className="sb-message-text selectable">{message.text}</p>
+            <div
+              className={`sb-bubble sb-bubble-user${userAttachments.length > 0 ? ' has-attachments' : ''}`}
+            >
+              {message.text || userAttachments.length === 0 ? (
+                <p className="sb-message-text selectable">{message.text}</p>
+              ) : null}
+              {userAttachments.length > 0 ? (
+                <div
+                  className="sb-user-attachments"
+                  data-testid={`superbot-user-attachments-${message.id}`}
+                  aria-label={t('superbot.composer.attachmentsLabel')}
+                >
+                  {userAttachments.map((attachment, index) => (
+                    <span
+                      key={`${attachment.path}:${index}`}
+                      className="sb-user-attachment"
+                      data-testid={`superbot-user-attachment-${message.id}-${index}`}
+                      data-kind={attachment.kind}
+                    >
+                      <Icon name={attachment.kind === 'dir' ? 'folder' : 'file'} size={12} />
+                      <b>{attachment.label ?? attachment.name}</b>
+                      {attachment.label ? <small>{attachment.name}</small> : null}
+                    </span>
+                  ))}
+                </div>
+              ) : null}
             </div>
           </div>
         </li>
@@ -2108,6 +2559,10 @@ export default function SuperbotPage() {
       data-testid="superbot-page"
       data-state={pageState}
       data-enabled={snapshot ? (snapshot.enabled ? 'true' : 'false') : 'unknown'}
+      onDragEnter={onPageDragEnter}
+      onDragOver={onPageDragOver}
+      onDragLeave={onPageDragLeave}
+      onDrop={onPageDrop}
     >
       <span className="sb-sr-only" id="route-marker" data-testid="page-marker">
         {SUPERBOT_ROUTE.marker}
@@ -2298,6 +2753,36 @@ export default function SuperbotPage() {
                 data-testid="superbot-composer-form"
                 onSubmit={submitComposer}
               >
+                {attachments.length > 0 ? (
+                  <div
+                    className="sb-composer-attachments"
+                    data-testid="superbot-composer-attachments"
+                    aria-live="polite"
+                    aria-label={t('superbot.composer.attachmentsLabel')}
+                  >
+                    {attachments.map((attachment, index) => (
+                      <span
+                        key={attachment.id}
+                        className="sb-attach-chip"
+                        data-testid={`superbot-composer-attachment-${index}`}
+                        data-kind={attachment.kind}
+                        data-image={attachment.image ? 'true' : 'false'}
+                      >
+                        <Icon name={attachment.kind === 'dir' ? 'folder' : 'file'} size={12} />
+                        <b>{attachment.label}</b>
+                        <small>{attachment.name}</small>
+                        <button
+                          type="button"
+                          data-testid={`superbot-composer-attachment-remove-${index}`}
+                          aria-label={t('chat.composer.remove', { name: attachment.name })}
+                          onClick={() => removeAttachment(attachment.id)}
+                        >
+                          <Icon name="x" size={11} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
                 <div className="sb-composer-field">
                   <div className="sb-composer-sizer" aria-hidden="true" ref={sizerRef}>
                     {composer || ' '}
@@ -2312,27 +2797,101 @@ export default function SuperbotPage() {
                     data-testid="superbot-composer"
                     rows={2}
                     value={composer}
-                    onChange={(event) => setComposer(event.target.value)}
+                    onChange={(event) => updateComposer(event.target.value)}
+                    onPaste={onComposerPaste}
                     onCompositionStart={onComposerCompositionStart}
                     onCompositionEnd={onComposerCompositionEnd}
                     onKeyDown={onComposerKeyDown}
                   />
                 </div>
-                <div className="sb-composer-bar">
-                  {!snapshot.enabled ? (
-                    <div className="sb-composer-hints">
-                      <span className="sb-hint" data-testid="superbot-send-hint">
-                        {t('superbot.send.disabledHint')}
-                      </span>
+                {attachmentOpen ? (
+                  <div
+                    ref={attachmentDrawerRef}
+                    className="sb-attachment-drawer"
+                    role="menu"
+                    aria-label={t('chat.composer.addContext')}
+                    data-testid="superbot-attachment-drawer"
+                  >
+                    <div className="sb-pick-head">
+                      <Icon name="plus" size={13} />
+                      <b>{t('chat.composer.addContext')}</b>
                     </div>
-                  ) : null}
+                    <div className="sb-attachment-group">
+                      <div className="sb-pick-group-label">{t('chat.composer.attachLocal')}</div>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="superbot-add-file"
+                        disabled={!snapshot.enabled || attachments.length >= MAX_COMPOSER_ATTACHMENTS}
+                        title={t('chat.composer.chooseFilesDesc')}
+                        onClick={() => void addFilesFromPicker()}
+                      >
+                        <span className="sb-pick-icon is-file">
+                          <Icon name="file" size={14} />
+                        </span>
+                        <span>
+                          <b>{t('chat.composer.chooseFiles')}</b>
+                          <small>{t('chat.composer.chooseFilesDesc')}</small>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="superbot-add-dir"
+                        disabled={!snapshot.enabled || attachments.length >= MAX_COMPOSER_ATTACHMENTS}
+                        title={t('chat.composer.chooseDirDesc')}
+                        onClick={() => void addDirFromPicker()}
+                      >
+                        <span className="sb-pick-icon is-dir">
+                          <Icon name="folder" size={14} />
+                        </span>
+                        <span>
+                          <b>{t('chat.composer.chooseDir')}</b>
+                          <small>{t('chat.composer.chooseDirDesc')}</small>
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+                <div className="sb-composer-bar">
+                  <div className="sb-composer-actions">
+                    <button
+                      ref={composerPlusRef}
+                      type="button"
+                      className="sb-composer-plus"
+                      data-testid="superbot-composer-plus"
+                      aria-label={t('superbot.composer.addAttachment')}
+                      title={
+                        attachments.length >= MAX_COMPOSER_ATTACHMENTS
+                          ? t('superbot.composer.limit')
+                          : t('superbot.composer.addAttachment')
+                      }
+                      aria-haspopup="menu"
+                      aria-expanded={attachmentOpen}
+                      disabled={!snapshot.enabled || attachments.length >= MAX_COMPOSER_ATTACHMENTS}
+                      onClick={() => setAttachmentOpen((open) => !open)}
+                    >
+                      <Icon name="plus" size={14} />
+                    </button>
+                    {!snapshot.enabled ? (
+                      <div className="sb-composer-hints">
+                        <span className="sb-hint" data-testid="superbot-send-hint">
+                          {t('superbot.send.disabledHint')}
+                        </span>
+                      </div>
+                    ) : null}
+                  </div>
                   <button
                     type="submit"
                     className="sb-btn sb-btn-primary sb-send-btn"
                     data-testid="superbot-send"
                     aria-label={t('superbot.send')}
                     title={t('superbot.send')}
-                    disabled={!snapshot.enabled || !composer.trim() || Boolean(pending['send'])}
+                    disabled={
+                      !snapshot.enabled ||
+                      (!composer.trim() && attachments.length === 0) ||
+                      Boolean(pending['send'])
+                    }
                   >
                     <Icon name="send" size={14} />
                   </button>
@@ -2394,6 +2953,14 @@ export default function SuperbotPage() {
           ) : null}
         </div>
       )}
+      {dropOverlay && snapshot?.enabled ? (
+        <div className="sb-drop-overlay" data-testid="superbot-drop-overlay" aria-hidden="true">
+          <div className="sb-drop-card">
+            <Icon name="upload" size={16} />
+            <span>{t('superbot.composer.dropHint')}</span>
+          </div>
+        </div>
+      ) : null}
       {imagePreview ? (
         <div
           className="sb-attach-modal-backdrop"

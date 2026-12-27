@@ -14,6 +14,7 @@
 /* ---------- page frame ---------- */
 
 .sb-page {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -604,6 +605,55 @@ html[data-window-chrome="linux"] .sb-topbar {
   margin: 0;
 }
 
+/* User-sent attachments read as quiet chips under the user bubble; they wrap
+   on narrow layouts and stay compact even when the message text is empty. */
+.sb-user-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.sb-message-text + .sb-user-attachments {
+  margin-top: var(--space-3);
+}
+
+.sb-user-attachment {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  max-width: min(100%, 300px);
+  padding: 2px var(--space-3);
+  border: 1px solid color-mix(in oklab, var(--fg) 10%, transparent);
+  border-radius: var(--r-full);
+  background: color-mix(in oklab, var(--surface) 60%, transparent);
+  color: var(--fg-2);
+  font-size: var(--text-2xs);
+  line-height: 1.6;
+}
+
+.sb-user-attachment > svg {
+  flex: none;
+  color: var(--muted);
+}
+
+.sb-user-attachment b {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sb-user-attachment small {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .sb-system-chip {
   display: inline-flex;
   align-items: baseline;
@@ -1048,6 +1098,7 @@ html[data-window-chrome="linux"] .sb-topbar {
 
 /* A wide rounded pill, not a bordered form card. */
 .sb-composer {
+  position: relative;
   max-width: 820px;
   margin: 0 auto;
   border: 1px solid var(--border);
@@ -1145,6 +1196,267 @@ html[data-window-chrome="linux"] .sb-topbar {
   margin-left: auto;
   padding: 0;
   border-radius: var(--r-full);
+}
+
+/* ---------- attachment chips, "+" drawer, drop overlay ---------- */
+
+.sb-composer-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.sb-composer-plus {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--r-full);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition:
+    border-color var(--motion-fast) var(--ease-standard),
+    background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+}
+
+.sb-composer-plus:hover:not(:disabled) {
+  border-color: var(--border);
+  background: var(--surface-2);
+  color: var(--fg);
+}
+
+.sb-composer-plus:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.sb-composer-plus:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.sb-composer-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-4) var(--space-6) 0;
+}
+
+.sb-attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  max-width: 100%;
+  height: 28px;
+  padding: 0 var(--space-2) 0 var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--fg-2);
+  font-size: var(--text-2xs);
+}
+
+.sb-attach-chip > svg {
+  flex: none;
+  color: var(--muted);
+}
+
+.sb-attach-chip b {
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--text-2xs);
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sb-attach-chip small {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sb-attach-chip button {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.sb-attach-chip button:hover {
+  background: var(--surface-3);
+  color: var(--fg);
+}
+
+.sb-attach-chip button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.sb-attachment-drawer {
+  position: absolute;
+  z-index: 40;
+  left: var(--space-4);
+  bottom: 48px;
+  width: 264px;
+  max-width: calc(100% - var(--space-8));
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg), 0 18px 48px color-mix(in oklab, var(--fg) 12%, transparent);
+  animation: sb-menu-in 0.12s ease-out;
+}
+
+@keyframes sb-menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.sb-pick-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  height: 38px;
+  padding: 0 var(--space-4);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--accent);
+}
+
+.sb-pick-head b {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fg);
+  font-size: var(--text-xs-plus);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sb-attachment-group {
+  padding: var(--space-2) 0;
+}
+
+.sb-pick-group-label {
+  padding: var(--space-2) var(--space-4);
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.sb-attachment-group button {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  min-height: 42px;
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  background: transparent;
+  color: var(--fg-2);
+  text-align: left;
+  cursor: pointer;
+}
+
+.sb-attachment-group button:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--fg);
+}
+
+.sb-attachment-group button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.sb-attachment-group button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.sb-attachment-group button > span:last-child {
+  min-width: 0;
+}
+
+.sb-pick-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--r-sm);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.sb-attachment-group b,
+.sb-attachment-group small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sb-attachment-group b {
+  font-size: var(--text-xs-plus);
+  font-weight: 600;
+}
+
+.sb-attachment-group small {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+.sb-drop-overlay {
+  position: absolute;
+  z-index: 80;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: var(--space-12);
+  background: color-mix(in oklab, var(--bg) 72%, transparent);
+  pointer-events: none;
+}
+
+.sb-drop-card {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-5) var(--space-8);
+  border: 1.5px dashed color-mix(in oklab, var(--accent) 55%, var(--border));
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  color: var(--fg-2);
+  font-size: var(--text-base);
+  font-weight: 550;
+  box-shadow: var(--shadow-md);
 }
 
 
@@ -2088,6 +2400,15 @@ body.is-resizing-rail * {
     padding: var(--space-3) var(--space-5) var(--space-5);
   }
 
+  .sb-composer-attachments {
+    padding: var(--space-3) var(--space-4) 0;
+  }
+
+  .sb-attachment-drawer {
+    left: var(--space-2);
+    max-width: calc(100% - var(--space-4));
+  }
+
   .sb-composer-bar {
     flex-wrap: wrap;
     gap: var(--space-3);
@@ -2129,6 +2450,10 @@ body.is-resizing-rail * {
   .sb-thinking-dot,
   .sb-approval-check,
   .sb-pending-check {
+    animation: none;
+  }
+
+  .sb-attachment-drawer {
     animation: none;
   }
 

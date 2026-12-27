@@ -12,12 +12,36 @@ export const SUPERBOT_CHANGED_EVENT = 'anvil://superbot-changed'
 export type SuperbotMessageRole = 'user' | 'assistant' | 'followup' | 'system'
 export type SuperbotTaskKind = 'browser' | 'action' | 'subagent'
 
+export type SuperbotAttachmentKind = 'file' | 'dir'
+
+/** One attachment the composer sends with a turn; the host validates the path. */
+export interface SuperbotInputAttachment {
+  kind: SuperbotAttachmentKind
+  path: string
+  label?: string
+  name?: string
+}
+
+/** One user attachment recorded on the host timeline. */
+export interface SuperbotMessageAttachment {
+  kind: SuperbotAttachmentKind
+  name: string
+  path: string
+  label?: string
+  bytes?: number
+}
+
 export interface SuperbotMessage {
   id: string
   role: SuperbotMessageRole
   text: string
   /** Unix milliseconds. */
   at: number
+  /**
+   * User attachments carried by the turn. Hosts before attachments omit the
+   * field; the parser fills an empty list so legacy messages render no chips.
+   */
+  attachments?: SuperbotMessageAttachment[]
 }
 
 export interface SuperbotScheduleAttachment {
@@ -272,7 +296,7 @@ export interface SuperbotSnapshot {
 
 export type SuperbotCommand =
   | { type: 'configure'; enabled?: boolean; proactive?: boolean; proactiveAutoReply?: boolean; idleMinutes?: number }
-  | { type: 'send'; text: string }
+  | { type: 'send'; text: string; attachments?: SuperbotInputAttachment[] }
   | { type: 'steer'; taskId: string; text: string }
   | { type: 'stop'; taskId?: string }
   | { type: 'handoff'; taskId: string }
@@ -331,18 +355,51 @@ function numberField(raw: Record<string, unknown>, key: string): number {
   return value
 }
 
+function readMessageAttachment(value: unknown, label: string): SuperbotMessageAttachment {
+  const raw = record(value, label)
+  const kind = stringField(raw, 'kind')
+  if (kind !== 'file' && kind !== 'dir') throw invalid(`${label}.kind is not valid`)
+  const attachment: SuperbotMessageAttachment = {
+    kind,
+    name: stringField(raw, 'name'),
+    path: stringField(raw, 'path'),
+  }
+  if (raw.label !== undefined) attachment.label = stringField(raw, 'label')
+  if (raw.bytes !== undefined) {
+    const bytes = numberField(raw, 'bytes')
+    if (bytes < 0 || !Number.isInteger(bytes)) {
+      throw invalid(`${label}.bytes must be a non-negative integer`)
+    }
+    attachment.bytes = bytes
+  }
+  return attachment
+}
+
 function readMessage(value: unknown, index: number): SuperbotMessage {
   const raw = record(value, `messages[${index}]`)
   const role = stringField(raw, 'role')
   if (role !== 'user' && role !== 'assistant' && role !== 'followup' && role !== 'system') {
     throw invalid(`messages[${index}].role is not valid`)
   }
-  return {
+  const message: SuperbotMessage = {
     id: stringField(raw, 'id'),
     role,
     text: stringField(raw, 'text'),
     at: numberField(raw, 'at'),
   }
+  // Older snapshots/messages never carried attachments; a present field is
+  // validated strictly entry by entry.
+  if (raw.attachments !== undefined) {
+    if (!Array.isArray(raw.attachments)) {
+      throw invalid(`messages[${index}].attachments must be an array`)
+    }
+    message.attachments = raw.attachments.map((entry, at) =>
+      readMessageAttachment(entry, `messages[${index}].attachments[${at}]`),
+    )
+  } else {
+    message.attachments = []
+  }
+  return message
 }
 
 function readTask(value: unknown, index: number): SuperbotTask {
