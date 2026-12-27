@@ -155,6 +155,7 @@ function baseSnapshot(overrides: Partial<SuperbotSnapshot> = {}): SuperbotSnapsh
   return {
     enabled: true,
     proactive: false,
+    proactiveAutoReply: false,
     idleMinutes: 60,
     busy: false,
     messages: [],
@@ -232,6 +233,7 @@ function installHost(options: HostOptions = {}) {
           ...current,
           enabled: request.enabled ?? current.enabled,
           proactive: request.proactive ?? current.proactive,
+          proactiveAutoReply: request.proactiveAutoReply ?? current.proactiveAutoReply,
           idleMinutes: request.idleMinutes ?? current.idleMinutes,
         }
       }

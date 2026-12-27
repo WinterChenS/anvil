@@ -21,6 +21,7 @@ function snapshot(overrides: Partial<SuperbotSnapshot> = {}): SuperbotSnapshot {
   return {
     enabled: true,
     proactive: false,
+    proactiveAutoReply: false,
     idleMinutes: 60,
     busy: false,
     messages: [],

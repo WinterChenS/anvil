@@ -6,7 +6,7 @@ import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppRoutes } from '../../../App'
 import type { TauriInternals } from '../../../host/tauri'
-import { emptySuperbotContext, type SuperbotCommand, type SuperbotSnapshot } from '../client'
+import { emptySuperbotContext, parseSuperbotSnapshot, type SuperbotCommand, type SuperbotSnapshot } from '../client'
 import { ACTIVITY_THROTTLE_MS } from '../SuperbotPage'
 
 function clone<T>(value: T): T {
@@ -17,6 +17,7 @@ function disabledSnapshot(overrides: Partial<SuperbotSnapshot> = {}): SuperbotSn
   return {
     enabled: false,
     proactive: false,
+    proactiveAutoReply: false,
     idleMinutes: 60,
     busy: false,
     messages: [],
@@ -47,12 +48,14 @@ function applyHostCommand(state: SuperbotSnapshot, request: SuperbotCommand): Su
     case 'configure': {
       const enabled = request.enabled ?? state.enabled
       const proactive = request.proactive ?? state.proactive
+      const proactiveAutoReply = request.proactiveAutoReply ?? state.proactiveAutoReply
       const idleMinutes = request.idleMinutes ?? state.idleMinutes
       if (!enabled) {
         return {
           ...state,
           enabled,
           proactive,
+          proactiveAutoReply,
           idleMinutes,
           busy: false,
           approvals: [],
@@ -63,7 +66,7 @@ function applyHostCommand(state: SuperbotSnapshot, request: SuperbotCommand): Su
           ),
         }
       }
-      return { ...state, enabled, proactive, idleMinutes }
+      return { ...state, enabled, proactive, proactiveAutoReply, idleMinutes }
     }
     case 'send':
       return {
@@ -387,6 +390,52 @@ describe('enable and configuration', () => {
       expect(host.commandCalls()).toContainEqual({ type: 'configure', idleMinutes: 45 }),
     )
     expect(idle).toHaveValue(45)
+  })
+
+  it('toggles content-driven proactive reply only after proactive is enabled', async () => {
+    const host = installHost({ snapshot: disabledSnapshot({ enabled: true, proactive: false }) })
+    const user = userEvent.setup()
+    renderAt()
+    await screen.findByTestId('superbot-settings-toggle')
+
+    await user.click(screen.getByTestId('superbot-settings-toggle'))
+    const settings = await screen.findByTestId('superbot-settings-popover')
+    const proactive = within(settings).getByRole('switch', { name: '主动跟进' })
+    const reply = within(settings).getByRole('switch', { name: '内容主动回复' })
+    expect(reply).toHaveAttribute('aria-checked', 'false')
+    expect(reply).toBeDisabled()
+    expect(reply).toHaveAccessibleDescription(/默认关闭/)
+
+    await user.click(proactive)
+    await waitFor(() => expect(proactive).toHaveAttribute('aria-checked', 'true'))
+    const enabledReply = within(settings).getByRole('switch', { name: '内容主动回复' })
+    expect(enabledReply).toBeEnabled()
+
+    await user.click(enabledReply)
+    await waitFor(() => expect(enabledReply).toHaveAttribute('aria-checked', 'true'))
+    expect(host.commandCalls()).toContainEqual({ type: 'configure', proactiveAutoReply: true })
+
+    await user.click(enabledReply)
+    await waitFor(() => expect(enabledReply).toHaveAttribute('aria-checked', 'false'))
+    expect(host.commandCalls()).toContainEqual({ type: 'configure', proactiveAutoReply: false })
+  })
+
+  it('disables content-driven proactive reply while disabled and parses legacy snapshots', async () => {
+    installHost({ snapshot: disabledSnapshot({ enabled: false, proactive: true }) })
+    const user = userEvent.setup()
+    renderAt()
+    await screen.findByTestId('superbot-disabled')
+    await user.click(screen.getByTestId('superbot-settings-toggle'))
+    const settings = await screen.findByTestId('superbot-settings-popover')
+    expect(within(settings).getByTestId('superbot-proactive-reply-toggle')).toBeDisabled()
+
+    const legacy = { ...disabledSnapshot() } as Record<string, unknown>
+    delete legacy.proactiveAutoReply
+    expect(parseSuperbotSnapshot(legacy).proactiveAutoReply).toBe(false)
+    expect(parseSuperbotSnapshot({ ...legacy, proactiveAutoReply: true }).proactiveAutoReply).toBe(true)
+    expect(() => parseSuperbotSnapshot({ ...legacy, proactiveAutoReply: 'yes' })).toThrow(
+      /proactiveAutoReply/,
+    )
   })
 
   it('refetches the snapshot on invalidation and ignores the event payload', async () => {

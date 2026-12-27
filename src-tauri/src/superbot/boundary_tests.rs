@@ -38,6 +38,7 @@ fn default_superbot_is_disabled_and_load_has_no_side_effects() {
     assert_eq!(warning, None);
     assert!(!persisted.config.enabled);
     assert!(!persisted.config.proactive);
+    assert!(!persisted.config.proactive_auto_reply);
     assert_eq!(persisted.config.idle_minutes, 60);
     assert!(persisted.messages.is_empty());
     assert!(persisted.tasks.is_empty());

@@ -448,6 +448,7 @@ fn default_is_disabled_and_has_no_side_effects() {
     let snap = snapshot(&sb, now);
     assert_eq!(snap["enabled"], json!(false));
     assert_eq!(snap["proactive"], json!(false));
+    assert_eq!(snap["proactiveAutoReply"], json!(false));
     assert_eq!(snap["idleMinutes"], json!(60));
     assert_eq!(snap["busy"], json!(false));
     assert_eq!(snap["messages"], json!([]));
@@ -481,6 +482,13 @@ fn default_is_disabled_and_has_no_side_effects() {
     assert!(
         sb.command(json!({ "type": "configure", "idleMinutes": 2000 }), now)
             .is_err()
+    );
+    assert!(
+        sb.command(
+            json!({ "type": "configure", "proactiveAutoReply": "yes" }),
+            now
+        )
+        .is_err()
     );
     assert!(
         sb.command(json!({ "type": "unknown-command" }), now)
@@ -541,6 +549,7 @@ fn one_timeline_is_persisted_isolated_and_bounded() {
     let restored = snapshot(&sb_a2, now + 1000);
     assert_eq!(restored["enabled"], json!(true));
     assert_eq!(restored["proactive"], json!(false));
+    assert_eq!(restored["proactiveAutoReply"], json!(false));
     // A restarted host gives a fresh idle window; messages and config persist.
     assert_eq!(role_texts(&restored, "user"), vec!["第一条消息"]);
     assert_eq!(role_texts(&restored, "assistant"), vec!["第一条回复"]);
@@ -2164,6 +2173,11 @@ fn legacy_state_without_timeline_fields_loads_with_empty_anchors_and_zero_time()
     assert_eq!(snap["pending"][0]["anchorMessageId"], Value::Null, "{snap}");
     assert_eq!(snap["approvalHistory"][0]["anchorMessageId"], Value::Null, "{snap}");
     assert_eq!(snap["approvalHistory"][0]["decidedAt"], json!(now - 250), "{snap}");
+    assert_eq!(
+        snap["proactiveAutoReply"],
+        json!(false),
+        "legacy state without proactiveAutoReply loads as false"
+    );
     sb.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

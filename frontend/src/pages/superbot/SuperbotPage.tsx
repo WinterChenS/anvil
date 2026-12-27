@@ -2186,6 +2186,36 @@ export default function SuperbotPage() {
                       <span aria-hidden="true" />
                     </button>
                   </div>
+                  <div className="sb-setting-row">
+                    <div className="sb-setting-copy">
+                      <span id="sb-proactive-reply-label" className="sb-setting-label">
+                        {t('superbot.proactiveReply.label')}
+                      </span>
+                      <p id="sb-proactive-reply-hint" className="sb-hint">
+                        {t('superbot.proactiveReply.hint')}
+                      </p>
+                    </div>
+                    <button
+                      id="sb-proactive-reply-switch"
+                      type="button"
+                      role="switch"
+                      className={`sb-switch${snapshot.proactiveAutoReply ? ' is-on' : ''}`}
+                      aria-checked={snapshot.proactiveAutoReply}
+                      aria-labelledby="sb-proactive-reply-label"
+                      aria-describedby="sb-proactive-reply-hint"
+                      data-testid="superbot-proactive-reply-toggle"
+                      disabled={!snapshot.enabled || !snapshot.proactive || Boolean(pending['proactiveAutoReply'])}
+                      onClick={() => {
+                        if (pendingRef.current.has('proactiveAutoReply')) return
+                        void sendCommand('proactiveAutoReply', {
+                          type: 'configure',
+                          proactiveAutoReply: !snapshot.proactiveAutoReply,
+                        })
+                      }}
+                    >
+                      <span aria-hidden="true" />
+                    </button>
+                  </div>
                   <form
                     className="sb-setting-row sb-idle-form"
                     data-testid="superbot-idle-form"

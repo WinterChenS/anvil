@@ -23,12 +23,14 @@ pub(crate) const CONTEXT_SUMMARY_MAX_CHARS: usize = 3_000;
 pub(crate) const CONTEXT_KEEP_RECENT_MESSAGES: usize = 4;
 pub(crate) const MAX_COMPACTIONS: usize = 50;
 
-/// Persisted switches. Defaults: enabled off, proactive off, idle 60 minutes.
+/// Persisted switches. Defaults: enabled off, proactive off, content-driven
+/// proactive replies off, idle 60 minutes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct Config {
     pub enabled: bool,
     pub proactive: bool,
+    pub proactive_auto_reply: bool,
     pub idle_minutes: u32,
 }
 
@@ -37,6 +39,7 @@ impl Default for Config {
         Self {
             enabled: false,
             proactive: false,
+            proactive_auto_reply: false,
             idle_minutes: 60,
         }
     }

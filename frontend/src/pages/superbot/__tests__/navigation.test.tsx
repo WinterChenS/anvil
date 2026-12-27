@@ -12,6 +12,7 @@ import { emptySuperbotContext, type SuperbotCommand, type SuperbotSnapshot } fro
 const disabledSnapshot: SuperbotSnapshot = {
   enabled: false,
   proactive: false,
+  proactiveAutoReply: false,
   idleMinutes: 60,
   busy: false,
   messages: [],
@@ -65,6 +66,7 @@ function installHost({ withChat = false }: { withChat?: boolean } = {}) {
           ...superbot,
           enabled: request.enabled ?? superbot.enabled,
           proactive: request.proactive ?? superbot.proactive,
+          proactiveAutoReply: request.proactiveAutoReply ?? superbot.proactiveAutoReply,
           idleMinutes: request.idleMinutes ?? superbot.idleMinutes,
         }
       }

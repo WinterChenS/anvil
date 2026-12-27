@@ -226,6 +226,7 @@ export function emptySuperbotContext(): SuperbotContextState {
 export interface SuperbotSnapshot {
   enabled: boolean
   proactive: boolean
+  proactiveAutoReply: boolean
   idleMinutes: number
   busy: boolean
   messages: SuperbotMessage[]
@@ -239,7 +240,7 @@ export interface SuperbotSnapshot {
 }
 
 export type SuperbotCommand =
-  | { type: 'configure'; enabled?: boolean; proactive?: boolean; idleMinutes?: number }
+  | { type: 'configure'; enabled?: boolean; proactive?: boolean; proactiveAutoReply?: boolean; idleMinutes?: number }
   | { type: 'send'; text: string }
   | { type: 'steer'; taskId: string; text: string }
   | { type: 'stop'; taskId?: string }
@@ -674,6 +675,10 @@ export function parseSuperbotSnapshot(value: unknown): SuperbotSnapshot {
   if (!Number.isInteger(idleMinutes) || idleMinutes < 1 || idleMinutes > 1440) {
     throw invalid('idleMinutes must be an integer from 1 to 1440')
   }
+  // Hosts before content-driven proactive replies omit the field; a present
+  // field must be a boolean.
+  const proactiveAutoReply =
+    raw.proactiveAutoReply === undefined ? false : booleanField(raw, 'proactiveAutoReply')
   if (!Array.isArray(raw.messages)) throw invalid('messages must be an array')
   if (!Array.isArray(raw.tasks)) throw invalid('tasks must be an array')
   if (!Array.isArray(raw.approvals)) throw invalid('approvals must be an array')
@@ -699,6 +704,7 @@ export function parseSuperbotSnapshot(value: unknown): SuperbotSnapshot {
   return {
     enabled: booleanField(raw, 'enabled'),
     proactive: booleanField(raw, 'proactive'),
+    proactiveAutoReply,
     idleMinutes,
     busy: booleanField(raw, 'busy'),
     messages: raw.messages.map(readMessage),
