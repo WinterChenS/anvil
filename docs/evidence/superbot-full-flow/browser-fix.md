@@ -132,3 +132,64 @@
 - `docs/superpowers/specs/2026-12-25-superbot-ipc.md`
 - `docs/superpowers/specs/2026-12-27-superbot-muse-gap-design.md`
 - `docs/evidence/superbot-full-flow/browser-fix.md`
+
+---
+
+# SUPERBOT-BROWSER-MODEL：浏览器 operator 复用 Superbot 主 Bot 的 Pi 有效默认模型（无需额外配置）
+
+日期：2026-12-27
+分支/工作树：`/Volumes/work/anvil-wt/pi-superbot-integration`
+范围：Rust 后端 + 测试 + 文档/证据；未改前端/UI 设置；无新增依赖；无外部服务、账号或凭据；所有测试使用隔离临时目录与 fixture/scripted doubles。
+
+## 1. 根因
+
+- 主 Bot 启动 bundled Pi 时不传 `--model`，由 Pi 自身按 `settings.json` + `models.json` 解析有效默认模型（例如仅有 `defaultProvider: "magpie"` 时，models.json 的 `magpie` 首模型 `auto/deepseek-v4.1-flash` 即为有效默认）。
+- `src-tauri/src/superbot/browser/native.rs::preflight_native_browser` 之前只读 `settings.json` 的 `defaultProvider/defaultModel/defaultThinkingLevel`，并要求在已启用 `pi` catalog 行中唯一匹配；无 `defaultModel` 且 catalog 为空/多个/歧义时直接失败，并提示用户在模型设置里另选默认模型。
+- 浏览器任务与主 Bot 实际运行的是同一个本地 Pi 与同一份配置；浏览器不应要求第二份默认模型配置，也不应因为 host-selected Pi 模型没有已启用 catalog 行而拒绝启动。
+
+## 2. 实现（复用主 Bot 的有效默认，不新增 UI 配置）
+
+- `src-tauri/src/superbot/browser/native.rs`
+  - 安全读取 `bundle.agent_dir/models.json`（≤8MB，拒绝符号链接/非普通文件，与 `settings.json` 共用 bounded reader）；`parse_pi_models_config` 只保留 `providers[*].models[*].id`，忽略且不记录 `apiKey`/endpoint 等字段；对 provider id / model id 做非空、trim、无控制字符、长度边界校验。
+  - `resolve_host_model_thinking` 按主 Bot/Pi 有效默认顺序解析，并始终产出 provider-qualified full id（如 `magpie/auto/deepseek-v4.1-flash`）：
+
+    | 优先级 | 本地 Pi 输入 | 解析结果 |
+    |---|---|---|
+    | 1 | 显式 `defaultProvider` + `defaultModel` | 规范化 `provider/model`；若 model 已带同一 provider 前缀则去重一次；显式主机选择即使无 catalog 行也接受 |
+    | 2 | 仅 `defaultModel`（无 provider） | 先按 provider-qualified 精确匹配、再 bare id 匹配 `models.json`（多个 provider 同 id 则歧义失败），否则同样在启用 catalog 行中唯一匹配 |
+    | 3 | 仅 `defaultProvider`（无 defaultModel） | 取该 provider 在 `models.json` 中声明的首个模型（Pi 行为）；无则回退启用 catalog 的 default（`is_default && enabled` runtime `pi`）或唯一 enabled pi 行 |
+    | 4 | 无显式默认 | 若 `models.json` 有配置模型：确定性取字典序 provider 的首个声明模型；否则回退启用 catalog default，再否则唯一 enabled pi 行 |
+    | 5 | catalog 重复（provider-qualified / bare） | 优先 provider-qualified 精确匹配，不因重复行失败 |
+
+  - thinking：显式 `defaultThinkingLevel` 必须在支持的 thinking 级别内；缺省沿用 `"off"`；若解析到的模型在启用 catalog 中有对应行且声明 `thinking_levels`，所选级别不支持则失败；无 catalog 行或行未声明 levels 则允许。
+  - `preflight_native_browser` 现在读取 `settings.json` + `models.json` + `session.native_model_catalog()` + `session.native_model_catalog_default()`，并用 browser-scope 宿主选择校验。
+- `src-tauri/src/superbot/subagent.rs`
+  - 抽取共享模型格式/边界校验与 thinking 语法校验；新增 `validate_host_browser_model`：要求精确 `provider/id`、非空、无控制字符/thinking 后缀/`inherit`、长度边界有效、thinking 在允许列表内；若存在匹配启用 catalog 行则强制其 `thinking_levels`，否则接受 host-selected 模型；不从主 Bot 输出、页面或 child 文本取模型。
+  - `dispatch_with_scope`：Browser scope 走 `validate_host_browser_model`；Generic scope 继续走原有严格 `validate_model_thinking`（要求 enabled catalog 精确行），安全要求不变。
+  - `dispatch_browser` 的 async/agent/label/owner session/精确请求策略/角色与工具白名单/隔离不变。
+- `src-tauri/src/session.rs`
+  - 新增 `native_model_catalog_default()`：从启用 `pi` catalog 取 `is_default && enabled` 行的 provider-qualified id，作为浏览器模型解析的最后 fallback。
+
+## 3. 测试与验证
+
+| 命令（`CARGO_TARGET_DIR=/Volumes/work/anvil-target`） | 结果 |
+|---|---|
+| `cargo test --locked --offline -p anvil --lib superbot::browser::native_tests::` | **PASS**：39 passed; 0 failed |
+| `cargo test --locked --offline -p anvil --lib superbot::actions::dispatch_tests` | **PASS**：6 passed; 0 failed |
+| `cargo test --locked --offline -p anvil --lib superbot::subagent_tests` | **PASS**：6 passed; 0 failed |
+| `cargo test --locked --offline -p anvil --lib session::tests::native_model_catalog` | **PASS**：1 passed; 0 failed |
+| `cargo test --locked --offline -p anvil --lib superbot::` | **PASS**：291 passed; 0 failed; 17 ignored |
+| `cargo test --locked --offline --workspace` | **PASS**：anvil lib 704 passed / 24 ignored；anvil-session lib 359 passed；anvil-catalog lib 126 passed；anvil-devtools lib 55 passed；host_contract 32 passed；session_contract 24 passed；catalog_contract 42 passed；bundled_pi_status 6 passed；全部集成/示例/文档测试 0 failed（live/real-model 按既有 `ignored`） |
+
+新增/更新的覆盖点：
+- 用户场景回归：`settings.json` 仅 `defaultProvider: "magpie"`（以及无 settings 默认） + `models.json` 自定义 magpie 模型 + catalog 空/多个无关模型 → preflight 解析 `magpie/auto/deepseek-v4.1-flash` + `off`，无 “defaultModel not configured” 失败；dispatch validation 接受 host-selected 模型。
+- 解析矩阵：显式 provider+model 优先（含已前缀 model 去重）、仅 defaultModel 匹配 models.json/catalog、仅 defaultProvider 取 provider 首模型、无显式取 models.json 确定性首模型、无 models.json 时 catalog default / 唯一 enabled 行、provider-qualified 与 bare 重复行优先 qualified、显式 host model 无 catalog 行接受、无效 setting/model 与歧义清晰失败。
+- 安全与边界：`models.json` 符号链接拒绝、>8MB 拒绝、control char/超长/畸形 JSON/provider/entry 拒绝、错误与解析结果不泄露 `apiKey`；browser dispatch 继续拒绝 malformed model/句柄 thinking suffix/`inherit`/unsupported thinking；Generic `dispatch` 仍拒绝无 enabled catalog 行的 host-selected 模型；policy/role/tool/isolation 测试维持通过。
+- `session::tests` 覆盖 enabled default catalog id 提取；preflight 测试覆盖 `models.json` 优先于无关 catalog 行、settings 缺省走 models.json 首模型、以及无 models.json 时回退 catalog default。
+
+## 4. 限制
+
+- 未在本任务运行真实桌面或真实模型端点（无外部服务/凭据约束）；验证为隔离 Rust 单元测试与 fixture/scripted reader。真实本机 Pi + 桌面复验留待后续任务。
+- Provider 限定沿用宿主既有 `provider/id` 约定（首个 `/` 前为 provider，model id 可保留后续 `/`）；provider id 自身含 `/` 的 Pi 自定义 provider 不在本仓库 catalog 表达范围内，未单独支持。
+- 已启用 catalog 行存在且声明 `thinking_levels` 时仍严格拒绝不支持的 thinking（不静默切换）；缺省 thinking 仍为 `off`。
+- 本次未改前端、legacy planner、Generic subtree/catalog 严格校验、策略/角色/工具白名单与隔离机制；未新增依赖。

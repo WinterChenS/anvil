@@ -134,9 +134,16 @@ Super Bot 现在的浏览器任务由宿主自研的 planner/control 循环驱�
 - 浏览器子代理派发复用 `superbot/subagent.rs` 的 PI-08 dispatcher/policy 扩展面，但
   只允许 `browser-operator` 角色、`async=true`、`context=fresh` 与非敏感标签
   `browser:task`；通用 `ALLOWED_DISPATCH_AGENTS` 保持 `scout`/`reviewer` 不变。
-- 模型/思考级别由宿主从本地 Pi 默认设置（`defaultProvider`/`defaultModel`/
-  `defaultThinkingLevel`）解析并用原生 catalog 校验；无法解析或歧义时 fail-closed，
-  不从主 Bot 或浏览器 child 接受模型。
+- 模型/思考级别由宿主按主 Bot 的 bundled Pi 有效默认解析：读取本地 `settings.json`
+  （`defaultProvider`/`defaultModel`/`defaultThinkingLevel`）与有界安全的 `models.json`
+  （仅 provider/model id），按「显式 provider+model → defaultModel 唯一匹配 →
+  defaultProvider 首模型 → models.json 首模型 → enabled catalog default/single」解析，
+  产出 provider-qualified full id（如 `magpie/auto/deepseek-v4.1-flash`）。Browser scope
+  使用宿主选择校验（格式/边界/thinking/匹配 catalog 行 thinking ladder；不要求存在已启用
+  catalog 行），Generic scope 保持严格 enabled catalog 校验；无法解析、歧义、无效
+  settings/models 或 unsupported thinking 时 fail-closed，不从主 Bot 输出、页面或浏览器
+  child 接受模型。2026-12-27 `SUPERBOT-BROWSER-MODEL` 更新，详见
+  `docs/evidence/superbot-full-flow/browser-fix.md`。
 - B3a 的停止/接管控制走既有 PI-04 `execute_stop_or_interrupt`/verified termination
   （宿主发起的可信停止，不改写终态 binding）；PI-07 受信任 UI 审批台账的 steer/stop/
   handoff 与实时 steer 文件收件箱留给 B3b；B3a 对 `steer` 控制消息明确在进度中显示

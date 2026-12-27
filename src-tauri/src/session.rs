@@ -178,6 +178,13 @@ impl SessionState {
         native_model_catalog(&self.catalog_database)
     }
 
+    /// The enabled `pi` default model's provider-qualified id from the live
+    /// host catalog, used only as the browser-operator fallback when Pi's own
+    /// settings/models.json declare no default.
+    pub(crate) fn native_model_catalog_default(&self) -> Option<String> {
+        native_model_catalog_default(&self.catalog_database)
+    }
+
     /// Reject a session id that is not in the ledger before any native status
     /// or control read. This keeps "invalid target / non-session" explicit
     /// instead of looking like an empty native run list.
@@ -2233,6 +2240,17 @@ fn native_model_catalog(catalog_database: &Path) -> Vec<anvil_session::subagents
         .collect()
 }
 
+/// The enabled `pi` default model's catalog id, if one is marked default.
+fn native_model_catalog_default(catalog_database: &Path) -> Option<String> {
+    let store = anvil_catalog::Store::open(catalog_database).ok()?;
+    let models = store.models().ok()?;
+    models
+        .into_iter()
+        .filter(|model| model.runtime_id == "pi" && model.enabled && model.is_default)
+        .map(|model| model.model_id.trim().to_string())
+        .find(|model_id| !model_id.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2943,6 +2961,14 @@ mod tests {
         assert_eq!(entries[0].provider, "fixture");
         assert_eq!(entries[0].id, "family/model-a");
         assert_eq!(entries[0].thinking_levels, vec!["off", "low", "high"]);
+        assert_eq!(native_model_catalog_default(&catalog), None);
+        store
+            .set_default_model("pi", "fixture/family/model-a")
+            .expect("default pi model");
+        assert_eq!(
+            native_model_catalog_default(&catalog).as_deref(),
+            Some("fixture/family/model-a")
+        );
         assert!(native_model_catalog(&dir.join("missing.sqlite")).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }

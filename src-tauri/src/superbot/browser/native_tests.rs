@@ -41,8 +41,8 @@ use super::native::{
     BrowserRuntimeAction, BrowserRuntimeControl, BrowserTaskOutcome, HandoffSnapshot,
     NATIVE_BROWSER_LAUNCH_POLL_MS, NATIVE_BROWSER_MAX_TICK_ERRORS, NATIVE_BROWSER_POLL_MS,
     NativeBrowserConfig, NativeBrowserRuntime, OperatorSessionHandle, TerminalObservation,
-    cleanup_stale_data, map_terminal_outcome, parse_pi_default_settings,
-    resolve_host_model_thinking, run_native_flow,
+    cleanup_stale_data, map_terminal_outcome, parse_pi_default_settings, parse_pi_models_config,
+    resolve_host_model_thinking, run_native_flow, PiModelsConfig,
 };
 use super::{BrowserBackend, BrowserTaskGuard, browser_backend};
 
@@ -149,6 +149,16 @@ fn write_settings(dir: &Path, value: Value) {
         serde_json::to_vec_pretty(&value).expect("settings json"),
     )
     .expect("write settings");
+}
+
+fn write_models(dir: &Path, value: Value) {
+    let agent = dir.join("pi-agent");
+    std::fs::create_dir_all(&agent).expect("pi agent dir");
+    std::fs::write(
+        agent.join("models.json"),
+        serde_json::to_vec_pretty(&value).expect("models json"),
+    )
+    .expect("write models");
 }
 
 fn native_gate_state(dir: &Path) -> (SessionState, PathBuf) {
@@ -1663,14 +1673,30 @@ fn browser_dispatch_rejections_fail_before_any_process_or_gate_bypass() {
     assert!(error.contains("generic Super Bot dispatch"), "{error}");
 
     // Model/thinking, brief, label and timeout validation all fail before gate.
-    let mut request = browser_request("goal");
-    request.model = "fixture/missing/model".to_string();
-    let error = subagent::dispatch_browser(&state, &request, None).expect_err("missing model");
-    assert!(error.contains("catalog") || error.contains("unavailable"), "{error}");
+    for bad_model in [
+        "fixture/",
+        "missing-model",
+        "inherit",
+        "fixture/family/model-a:low",
+        "fixture/bad\nmodel",
+    ] {
+        let mut request = browser_request("goal");
+        request.model = bad_model.to_string();
+        let error = subagent::dispatch_browser(&state, &request, None)
+            .expect_err("malformed browser model");
+        assert!(
+            error.contains("provider/id") || error.contains("inherit") || error.contains("thinking suffix"),
+            "{bad_model:?}: {error}"
+        );
+    }
 
     let mut request = browser_request("goal");
     request.thinking = "medium".to_string();
     let error = subagent::dispatch_browser(&state, &request, None).expect_err("unsupported thinking");
+    assert!(error.contains("thinking"), "{error}");
+    let mut request = browser_request("goal");
+    request.thinking = "turbo".to_string();
+    let error = subagent::dispatch_browser(&state, &request, None).expect_err("invalid thinking");
     assert!(error.contains("thinking"), "{error}");
 
     let request = browser_request(&"x".repeat(subagent::MAX_BRIEF_CHARS + 1));
@@ -1687,16 +1713,80 @@ fn browser_dispatch_rejections_fail_before_any_process_or_gate_bypass() {
     let error = subagent::dispatch_browser(&state, &request, None).expect_err("small timeout");
     assert!(error.contains("timeoutMs"), "{error}");
 
-    // A valid browser request still fails closed on an explicit persisted
-    // legacy switch: never falls back to the legacy planner or spawns a process.
+    // A host-selected browser model without an enabled catalog row passes
+    // browser-scope validation and still fails closed on an explicit persisted
+    // legacy switch before any process can start.
     write_mode(&data, SubagentRuntimeMode::Legacy).expect("legacy switch");
     let mut request = browser_request("goal");
+    request.model = "magpie/auto/deepseek-v4.1-flash".to_string();
+    request.provider = "magpie".to_string();
+    request.model_id = "auto/deepseek-v4.1-flash".to_string();
     request.gate_open = false;
     let error = subagent::dispatch_browser(&state, &request, None).expect_err("legacy switch");
     assert!(
         error.contains("native") && error.contains("legacy"),
-        "legacy-switch refusal must be explicit: {error}"
+        "host-selected browser model must reach the gate and legacy-refuse: {error}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn browser_and_generic_dispatch_scope_keep_host_model_validation_separate() {
+    let dir = scratch("scope-host-model");
+    let (state, data) = native_gate_state(&dir);
+    let host_model = "magpie/auto/deepseek-v4.1-flash";
+
+    let validated = subagent::validate_host_browser_model(&state, host_model, "off")
+        .expect("browser accepts host-selected model");
+    assert_eq!(validated.full_id, host_model);
+    assert_eq!(validated.provider, "magpie");
+    assert_eq!(validated.model, "auto/deepseek-v4.1-flash");
+    assert_eq!(validated.thinking, "off");
+
+    let generic_error = subagent::validate_model_thinking(&state, host_model, "off")
+        .expect_err("generic still requires enabled catalog row");
+    assert!(
+        generic_error.contains("unavailable") || generic_error.contains("catalog"),
+        "{generic_error}"
+    );
+
+    // Generic dispatch rejects the same host-selected model before the gate.
+    let mut generic = browser_request("goal");
+    generic.mode = DispatchMode::Sync;
+    generic.agent = "scout".to_string();
+    generic.model = host_model.to_string();
+    generic.provider = "magpie".to_string();
+    generic.model_id = "auto/deepseek-v4.1-flash".to_string();
+    generic.label = None;
+    generic.gate_open = false;
+    write_mode(&data, SubagentRuntimeMode::Legacy).expect("legacy switch");
+    let error = subagent::dispatch(&state, &generic, None)
+        .expect_err("generic host-selected model rejected");
+    assert!(
+        error.contains("unavailable") || error.contains("catalog"),
+        "generic validation must reject before gate: {error}"
+    );
+    assert!(!error.contains("legacy"), "{error}");
+
+    // Browser dispatch accepts the host-selected model up to the same legacy gate.
+    let mut browser = browser_request("goal");
+    browser.model = host_model.to_string();
+    browser.provider = "magpie".to_string();
+    browser.model_id = "auto/deepseek-v4.1-flash".to_string();
+    browser.gate_open = false;
+    let error = subagent::dispatch_browser(&state, &browser, None)
+        .expect_err("browser host-selected model reaches legacy gate");
+    assert!(error.contains("legacy"), "{error}");
+
+    // Browser validation still enforces a matching enabled catalog row's ladder.
+    let error = subagent::validate_host_browser_model(&state, "fixture/no-off", "off")
+        .expect_err("catalog thinking ladder");
+    assert!(error.contains("thinking"), "{error}");
+    let error = subagent::validate_host_browser_model(&state, "fixture/family/model-a", "medium")
+        .expect_err("catalog thinking ladder");
+    assert!(error.contains("thinking"), "{error}");
+    assert!(subagent::validate_host_browser_model(&state, "fixture/family/model-a", "low").is_ok());
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1721,9 +1811,65 @@ fn catalog_entries(models: &[(&str, &[&str])]) -> Vec<ModelCatalogEntry> {
         .collect()
 }
 
+fn empty_models() -> PiModelsConfig {
+    PiModelsConfig::default()
+}
+
 #[test]
-fn host_model_resolution_requires_unambiguous_catalog_and_supported_thinking() {
+fn parse_pi_models_config_keeps_only_declared_ids_and_rejects_malformed_input() {
+    let config = parse_pi_models_config(&json!({
+        "providers": {
+            "zeta": {
+                "api": "openai-completions",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "apiKey": "sk-fixture-secret-never-log",
+                "models": [
+                    { "id": "m1", "name": "One", "input": ["text"] },
+                    { "id": "m2" }
+                ]
+            },
+            "alpha": {
+                "models": [{ "id": "auto/deepseek-v4.1-flash", "name": "DeepSeek" }]
+            }
+        }
+    }))
+    .expect("parse models");
+    assert_eq!(config.providers.len(), 2);
+    assert_eq!(config.providers[0].id, "alpha");
+    assert_eq!(config.providers[0].models, vec!["auto/deepseek-v4.1-flash"]);
+    assert_eq!(config.providers[1].id, "zeta");
+    assert_eq!(config.providers[1].models, vec!["m1", "m2"]);
+    assert!(
+        !format!("{config:?}").contains("sk-fixture-secret-never-log"),
+        "credentials must never enter the parsed model config"
+    );
+    for empty in [json!({}), json!({"providers": {}}), json!({"providers": null}), Value::Null] {
+        assert!(parse_pi_models_config(&empty).expect("empty models").providers.is_empty());
+    }
+    for bad in [
+        json!("not object"),
+        json!({"providers": []}),
+        json!({"providers": {"bad": []}}),
+        json!({"providers": {"bad": {"models": {}}}}),
+        json!({"providers": {"bad": {"models": ["not object"]}}}),
+        json!({"providers": {"bad": {"models": [{"name": "no id"}]}}}),
+        json!({"providers": {"bad": {"models": [{"id": 7}]}}}),
+        json!({"providers": {"bad\nprovider": {"models": []}}}),
+        json!({"providers": {"bad": {"models": [{"id": "bad\nid"}]}}}),
+        json!({"providers": {"bad": {"models": [{"id": ""}]}}}),
+        json!({"providers": {"bad": {"models": [{"id": "x".repeat(201)}]}}}),
+        json!({"providers": {"p".repeat(121): {"models": []}}}),
+    ] {
+        let error = parse_pi_models_config(&bad).expect_err("malformed models");
+        assert!(!error.is_empty(), "{bad}");
+        assert!(!error.contains("sk-fixture-secret-never-log"), "{error}");
+    }
+}
+
+#[test]
+fn host_model_resolution_matches_explicit_settings_and_catalog_rules() {
     let catalog = catalog_entries(DEFAULT_MODELS);
+    let models = empty_models();
     let settings = parse_pi_default_settings(&json!({
         "defaultProvider": "fixture",
         "defaultModel": "family/model-a",
@@ -1731,8 +1877,32 @@ fn host_model_resolution_requires_unambiguous_catalog_and_supported_thinking() {
     }))
     .expect("parse settings");
     assert_eq!(
-        resolve_host_model_thinking(&settings, &catalog).expect("resolve"),
+        resolve_host_model_thinking(&settings, &models, &catalog, None).expect("resolve"),
         ("fixture/family/model-a".to_string(), "low".to_string())
+    );
+
+    // Explicit host-selected model is accepted even without an enabled catalog row.
+    let settings = parse_pi_default_settings(&json!({
+        "defaultProvider": "fixture",
+        "defaultModel": "missing/model",
+        "defaultThinkingLevel": "low"
+    }))
+    .expect("parse");
+    assert_eq!(
+        resolve_host_model_thinking(&settings, &models, &catalog, None)
+            .expect("host-selected model"),
+        ("fixture/missing/model".to_string(), "low".to_string())
+    );
+
+    // Already provider-prefixed defaultModel is normalized once, not doubled.
+    let settings = parse_pi_default_settings(&json!({
+        "defaultProvider": "fixture",
+        "defaultModel": "fixture/family/model-b"
+    }))
+    .expect("parse");
+    assert_eq!(
+        resolve_host_model_thinking(&settings, &models, &catalog, None).expect("prefixed"),
+        ("fixture/family/model-b".to_string(), "off".to_string())
     );
 
     // No defaultProvider, provider-qualified model.
@@ -1741,7 +1911,7 @@ fn host_model_resolution_requires_unambiguous_catalog_and_supported_thinking() {
     }))
     .expect("parse");
     assert_eq!(
-        resolve_host_model_thinking(&settings, &catalog).expect("resolve full id"),
+        resolve_host_model_thinking(&settings, &models, &catalog, None).expect("resolve full id"),
         ("fixture/family/model-b".to_string(), "off".to_string()),
         "missing defaultThinkingLevel matches Pi's default off"
     );
@@ -1754,7 +1924,8 @@ fn host_model_resolution_requires_unambiguous_catalog_and_supported_thinking() {
     }))
     .expect("parse");
     assert_eq!(
-        resolve_host_model_thinking(&settings, &catalog).expect("resolve provider/id"),
+        resolve_host_model_thinking(&settings, &models, &catalog, None)
+            .expect("resolve provider/id"),
         ("fixture/family/model-b".to_string(), "high".to_string())
     );
 
@@ -1762,23 +1933,21 @@ fn host_model_resolution_requires_unambiguous_catalog_and_supported_thinking() {
     let settings = parse_pi_default_settings(&json!({"defaultThinkingLevel": "low"})).expect("parse");
     let single = catalog_entries(&[("fixture/family/model-a", &["off", "low"])]);
     assert_eq!(
-        resolve_host_model_thinking(&settings, &single).expect("single catalog"),
+        resolve_host_model_thinking(&settings, &models, &single, None).expect("single catalog"),
         ("fixture/family/model-a".to_string(), "low".to_string())
     );
-    // No defaultModel with multiple entries is ambiguous.
-    assert!(resolve_host_model_thinking(&settings, &catalog).is_err());
+    // No defaultModel with multiple entries is ambiguous without a catalog default.
+    assert!(resolve_host_model_thinking(&settings, &models, &catalog, None).is_err());
+    // The enabled catalog default resolves the same ambiguous list.
+    assert_eq!(
+        resolve_host_model_thinking(&settings, &models, &catalog, Some("fixture/family/model-b"))
+            .expect("catalog default"),
+        ("fixture/family/model-b".to_string(), "low".to_string())
+    );
 
-    // Empty / unknown / unsupported thinking / ambiguous id / no catalog fail closed.
+    // Empty / unsupported thinking / ambiguous id / unsupported catalog level fail closed.
     let empty = parse_pi_default_settings(&json!({})).expect("empty");
-    assert!(resolve_host_model_thinking(&empty, &[]).is_err());
-
-    let settings = parse_pi_default_settings(&json!({
-        "defaultProvider": "fixture",
-        "defaultModel": "missing/model",
-        "defaultThinkingLevel": "low"
-    }))
-    .expect("parse");
-    assert!(resolve_host_model_thinking(&settings, &catalog).is_err());
+    assert!(resolve_host_model_thinking(&empty, &models, &[], None).is_err());
 
     let settings = parse_pi_default_settings(&json!({
         "defaultProvider": "fixture",
@@ -1786,7 +1955,8 @@ fn host_model_resolution_requires_unambiguous_catalog_and_supported_thinking() {
         "defaultThinkingLevel": "medium"
     }))
     .expect("parse");
-    let error = resolve_host_model_thinking(&settings, &catalog).expect_err("unsupported");
+    let error = resolve_host_model_thinking(&settings, &models, &catalog, None)
+        .expect_err("unsupported");
     assert!(error.contains("ThinkingLevel") || error.contains("thinking"), "{error}");
 
     let settings = parse_pi_default_settings(&json!({
@@ -1795,7 +1965,15 @@ fn host_model_resolution_requires_unambiguous_catalog_and_supported_thinking() {
         "defaultThinkingLevel": "off"
     }))
     .expect("parse");
-    assert!(resolve_host_model_thinking(&settings, &catalog).is_err());
+    assert!(resolve_host_model_thinking(&settings, &models, &catalog, None).is_err());
+
+    let settings = parse_pi_default_settings(&json!({
+        "defaultProvider": "fixture",
+        "defaultModel": "family/model-a",
+        "defaultThinkingLevel": "turbo"
+    }))
+    .expect("parse");
+    assert!(resolve_host_model_thinking(&settings, &models, &catalog, None).is_err());
 
     // Same bare id across two providers is ambiguous without a provider.
     let settings = parse_pi_default_settings(&json!({
@@ -1803,7 +1981,8 @@ fn host_model_resolution_requires_unambiguous_catalog_and_supported_thinking() {
         "defaultThinkingLevel": "low"
     }))
     .expect("parse");
-    let error = resolve_host_model_thinking(&settings, &catalog).expect_err("ambiguous id");
+    let error = resolve_host_model_thinking(&settings, &models, &catalog, None)
+        .expect_err("ambiguous id");
     assert!(error.contains("ambiguous"), "{error}");
 
     // Settings parser rejects non-objects, wrong types, control chars and oversize.
@@ -1816,6 +1995,163 @@ fn host_model_resolution_requires_unambiguous_catalog_and_supported_thinking() {
     ] {
         assert!(parse_pi_default_settings(&bad).is_err(), "bad settings: {bad}");
     }
+}
+
+#[test]
+fn host_model_resolution_uses_pi_models_json_like_superbot_default() {
+    let catalog = catalog_entries(DEFAULT_MODELS);
+    let magpie_models = parse_pi_models_config(&json!({
+        "providers": {
+            "magpie": {
+                "apiKey": "sk-fixture-secret-never-log",
+                "models": [
+                    { "id": "auto/deepseek-v4.1-flash", "name": "DeepSeek" },
+                    { "id": "auto/other" }
+                ]
+            }
+        }
+    }))
+    .expect("models");
+
+    // User regression: only defaultProvider in settings plus custom provider in
+    // models.json resolves the same effective model Pi starts for the main Bot,
+    // with empty or multiple-unrelated catalog rows and no extra model config.
+    let settings = parse_pi_default_settings(&json!({"defaultProvider": "magpie"})).expect("parse");
+    assert_eq!(
+        resolve_host_model_thinking(&settings, &magpie_models, &[], None)
+            .expect("empty catalog"),
+        ("magpie/auto/deepseek-v4.1-flash".to_string(), "off".to_string())
+    );
+    assert_eq!(
+        resolve_host_model_thinking(&settings, &magpie_models, &catalog, None)
+            .expect("unrelated catalog"),
+        ("magpie/auto/deepseek-v4.1-flash".to_string(), "off".to_string())
+    );
+
+    // No explicit settings at all: models.json still supplies Pi's first model.
+    let settings = parse_pi_default_settings(&json!({})).expect("parse");
+    assert_eq!(
+        resolve_host_model_thinking(&settings, &magpie_models, &catalog, None)
+            .expect("models first"),
+        ("magpie/auto/deepseek-v4.1-flash".to_string(), "off".to_string())
+    );
+
+    // Multiple declared providers without defaults choose deterministically:
+    // first provider id lexicographically, then its first declared model.
+    let multi = parse_pi_models_config(&json!({
+        "providers": {
+            "zeta": { "models": [{ "id": "z/2" }, { "id": "z/1" }] },
+            "alpha": { "models": [{ "id": "a/2" }, { "id": "a/1" }] }
+        }
+    }))
+    .expect("multi");
+    assert_eq!(
+        resolve_host_model_thinking(&settings, &multi, &catalog, None).expect("multi"),
+        ("alpha/a/2".to_string(), "off".to_string())
+    );
+    let settings = parse_pi_default_settings(&json!({"defaultProvider": "zeta"})).expect("parse");
+    assert_eq!(
+        resolve_host_model_thinking(&settings, &multi, &catalog, None).expect("named provider"),
+        ("zeta/z/2".to_string(), "off".to_string())
+    );
+
+    // Explicit defaultProvider+defaultModel wins over models.json/catalog.
+    let settings = parse_pi_default_settings(&json!({
+        "defaultProvider": "fixture",
+        "defaultModel": "family/model-b",
+        "defaultThinkingLevel": "high"
+    }))
+    .expect("parse");
+    assert_eq!(
+        resolve_host_model_thinking(&settings, &magpie_models, &catalog, None)
+            .expect("explicit wins"),
+        ("fixture/family/model-b".to_string(), "high".to_string())
+    );
+
+    // defaultModel without provider resolves uniquely from models.json, bare or prefixed.
+    for model in ["auto/deepseek-v4.1-flash", "magpie/auto/deepseek-v4.1-flash"] {
+        let settings = parse_pi_default_settings(&json!({"defaultModel": model})).expect("parse");
+        assert_eq!(
+            resolve_host_model_thinking(&settings, &magpie_models, &[], None)
+                .expect("named model"),
+            ("magpie/auto/deepseek-v4.1-flash".to_string(), "off".to_string())
+        );
+    }
+    let ambiguous_models = parse_pi_models_config(&json!({
+        "providers": {
+            "alpha": { "models": [{ "id": "shared/model" }] },
+            "beta": { "models": [{ "id": "shared/model" }] }
+        }
+    }))
+    .expect("ambiguous models");
+    let settings = parse_pi_default_settings(&json!({"defaultModel": "shared/model"})).expect("parse");
+    let error = resolve_host_model_thinking(&settings, &ambiguous_models, &[], None)
+        .expect_err("ambiguous models id");
+    assert!(error.contains("ambiguous"), "{error}");
+    // A provider-qualified reference picks its exact provider without ambiguity.
+    let settings = parse_pi_default_settings(&json!({"defaultModel": "beta/shared/model"}))
+        .expect("parse");
+    assert_eq!(
+        resolve_host_model_thinking(&settings, &ambiguous_models, &[], None)
+            .expect("qualified"),
+        ("beta/shared/model".to_string(), "off".to_string())
+    );
+
+    // Thinking defaults off, accepts a valid explicit host level without a catalog
+    // row, and an unresolvable model/provider fails with an actionable message.
+    let settings = parse_pi_default_settings(&json!({"defaultThinkingLevel": "medium"})).expect("parse");
+    assert_eq!(
+        resolve_host_model_thinking(&settings, &magpie_models, &[], None).expect("host thinking"),
+        ("magpie/auto/deepseek-v4.1-flash".to_string(), "medium".to_string())
+    );
+    let settings = parse_pi_default_settings(&json!({"defaultModel": "unknown/model"})).expect("parse");
+    let error = resolve_host_model_thinking(&settings, &magpie_models, &[], None)
+        .expect_err("unresolvable model");
+    assert!(error.contains("default model") && error.contains("provider"), "{error}");
+    let settings = parse_pi_default_settings(&json!({"defaultProvider": "unknown"})).expect("parse");
+    let error = resolve_host_model_thinking(&settings, &magpie_models, &[], None)
+        .expect_err("unresolvable provider");
+    assert!(error.contains("unknown") || error.contains("defaultModel"), "{error}");
+}
+
+#[test]
+fn host_model_resolution_chooses_provider_qualified_catalog_match_on_duplicates() {
+    let catalog = vec![
+        ModelCatalogEntry {
+            provider: String::new(),
+            id: "fixture/family/model-a".to_string(),
+            thinking_levels: vec!["off".to_string(), "low".to_string()],
+        },
+        ModelCatalogEntry {
+            provider: "fixture".to_string(),
+            id: "family/model-a".to_string(),
+            thinking_levels: vec!["off".to_string(), "low".to_string()],
+        },
+        ModelCatalogEntry {
+            provider: "fixture".to_string(),
+            id: "family/model-a".to_string(),
+            thinking_levels: vec!["off".to_string(), "low".to_string()],
+        },
+    ];
+    let models = empty_models();
+    let settings = parse_pi_default_settings(&json!({
+        "defaultModel": "fixture/family/model-a",
+        "defaultThinkingLevel": "low"
+    }))
+    .expect("parse");
+    assert_eq!(
+        resolve_host_model_thinking(&settings, &models, &catalog, None).expect("qualified"),
+        ("fixture/family/model-a".to_string(), "low".to_string())
+    );
+    let settings = parse_pi_default_settings(&json!({
+        "defaultProvider": "fixture",
+        "defaultModel": "family/model-a"
+    }))
+    .expect("parse");
+    assert_eq!(
+        resolve_host_model_thinking(&settings, &models, &catalog, None).expect("provider/id"),
+        ("fixture/family/model-a".to_string(), "off".to_string())
+    );
 }
 
 #[test]
@@ -1901,6 +2237,162 @@ fn preflight_native_browser_requires_gate_policy_bundle_and_settings() {
             .expect_err("symlink settings");
         assert!(error.contains("symlink"), "{error}");
     }
+
+    state.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preflight_native_browser_reuses_superbot_default_model_without_extra_config() {
+    let dir = scratch("preflight-host-model");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).expect("data");
+    let catalog = dir.join("catalog.sqlite");
+    seed_catalog(&catalog, &[]);
+    let state = SessionState::new(
+        data.join("sessions.sqlite"),
+        data.join("state"),
+        catalog.clone(),
+    );
+    state.set_pi(&Ok(fake_bundle(&dir)));
+    write_mode(&data, SubagentRuntimeMode::Native).expect("native");
+    let goal = "比较报价";
+
+    write_settings(&dir, json!({"defaultProvider": "magpie"}));
+    write_models(
+        &dir,
+        json!({
+            "providers": {
+                "magpie": {
+                    "api": "openai-completions",
+                    "baseUrl": "http://127.0.0.1:3425/v1",
+                    "apiKey": "sk-fixture-secret-never-log",
+                    "models": [
+                        { "id": "auto/deepseek-v4.1-flash", "name": "DeepSeek", "input": ["text"] },
+                        { "id": "auto/other" }
+                    ]
+                }
+            }
+        }),
+    );
+
+    let spec = super::native::preflight_native_browser(&state, true, goal)
+        .expect("models.json default resolves with empty catalog");
+    assert_eq!(spec.model, "magpie/auto/deepseek-v4.1-flash");
+    assert_eq!(spec.provider, "magpie");
+    assert_eq!(spec.model_id, "auto/deepseek-v4.1-flash");
+    assert_eq!(spec.thinking, "off");
+    assert_eq!(spec.agent, BROWSER_OPERATOR_AGENT);
+    assert_eq!(spec.label, BROWSER_TASK_LABEL);
+
+    // Multiple unrelated enabled catalog rows still resolve the same Pi default.
+    seed_catalog(&catalog, DEFAULT_MODELS);
+    let spec = super::native::preflight_native_browser(&state, true, goal)
+        .expect("models.json default wins over unrelated catalog");
+    assert_eq!(spec.model, "magpie/auto/deepseek-v4.1-flash");
+    assert_eq!(spec.thinking, "off");
+
+    // No settings defaults still resolves the first Pi models.json model.
+    write_settings(&dir, json!({}));
+    let spec = super::native::preflight_native_browser(&state, true, goal)
+        .expect("models.json first model");
+    assert_eq!(spec.model, "magpie/auto/deepseek-v4.1-flash");
+
+    // Browser-scope validation accepts the host-selected model without a catalog row;
+    // generic scope keeps the strict enabled-catalog requirement.
+    let validated = subagent::validate_host_browser_model(
+        &state,
+        "magpie/auto/deepseek-v4.1-flash",
+        "off",
+    )
+    .expect("browser accepts host-selected model");
+    assert_eq!(validated.full_id, "magpie/auto/deepseek-v4.1-flash");
+    assert_eq!(validated.provider, "magpie");
+    assert_eq!(validated.model, "auto/deepseek-v4.1-flash");
+    assert_eq!(validated.thinking, "off");
+    let strict_error = subagent::validate_model_thinking(
+        &state,
+        "magpie/auto/deepseek-v4.1-flash",
+        "off",
+    )
+    .expect_err("generic scope keeps strict catalog validation");
+    assert!(
+        strict_error.contains("unavailable") || strict_error.contains("catalog"),
+        "{strict_error}"
+    );
+
+    // With Pi models.json and settings absent, the enabled catalog default is the
+    // same fallback the main Bot's runtime would resolve from the host catalog.
+    let _ = std::fs::remove_file(dir.join("pi-agent/models.json"));
+    let mut store = CatalogStore::open(&catalog).expect("open catalog");
+    store
+        .set_default_model("pi", "fixture/family/model-b")
+        .expect("set default");
+    let spec = super::native::preflight_native_browser(&state, true, goal)
+        .expect("catalog default fallback");
+    assert_eq!(spec.model, "fixture/family/model-b");
+    assert_eq!(spec.provider, "fixture");
+    assert_eq!(spec.model_id, "family/model-b");
+    assert_eq!(spec.thinking, "off");
+
+    state.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preflight_native_browser_rejects_invalid_or_unsafe_pi_models() {
+    let dir = scratch("preflight-models-invalid");
+    let (state, _data) = native_gate_state(&dir);
+    let goal = "查报价";
+    write_settings(&dir, json!({}));
+
+    write_models(&dir, json!("not object"));
+    let error = super::native::preflight_native_browser(&state, true, goal)
+        .expect_err("malformed models root");
+    assert!(error.contains("models.json"), "{error}");
+
+    write_models(
+        &dir,
+        json!({
+            "providers": {
+                "magpie": {
+                    "apiKey": "sk-fixture-secret-never-log",
+                    "models": [{ "id": "bad\nmodel" }]
+                }
+            }
+        }),
+    );
+    let error = super::native::preflight_native_browser(&state, true, goal)
+        .expect_err("control model id");
+    assert!(error.contains("printable"), "{error}");
+    assert!(!error.contains("sk-fixture-secret-never-log"), "{error}");
+
+    write_models(&dir, json!({"providers": {"magpie": {"models": {}}}}));
+    let error = super::native::preflight_native_browser(&state, true, goal)
+        .expect_err("malformed models entry");
+    assert!(error.contains("models must be an array"), "{error}");
+
+    let models_path = dir.join("pi-agent/models.json");
+    #[cfg(unix)]
+    {
+        let outside = dir.join("outside-models.json");
+        std::fs::write(
+            &outside,
+            br#"{"providers":{"magpie":{"models":[{"id":"auto/deepseek-v4.1-flash"}]}}}"#,
+        )
+        .expect("outside");
+        let _ = std::fs::remove_file(&models_path);
+        std::os::unix::fs::symlink(&outside, &models_path).expect("symlink");
+        let error = super::native::preflight_native_browser(&state, true, goal)
+            .expect_err("symlink models");
+        assert!(error.contains("symlink"), "{error}");
+        let _ = std::fs::remove_file(&models_path);
+    }
+    let file = std::fs::File::create(&models_path).expect("oversize models");
+    file.set_len((8 << 20) + 1).expect("sparse oversize");
+    let error = super::native::preflight_native_browser(&state, true, goal)
+        .expect_err("oversize models");
+    assert!(error.contains("byte bound"), "{error}");
 
     state.shutdown();
     let _ = std::fs::remove_dir_all(&dir);

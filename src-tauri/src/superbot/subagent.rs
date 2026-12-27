@@ -258,6 +258,58 @@ pub(super) fn ensure_gate(session: &SessionState, gate_open: bool) -> Result<Bun
     Ok((*bundle).clone())
 }
 
+/// Validate the shared explicit model shape before either dispatch scope runs.
+/// Trimmed, bounded provider/id with no control characters, thinking suffix or
+/// inheritance marker; the model text is never allowed to carry thinking.
+fn validate_model_shape(model: &str, scope: &str) -> Result<(String, String), String> {
+    if model.trim() != model
+        || model.is_empty()
+        || model.chars().count() > 160
+        || model.chars().any(char::is_control)
+    {
+        return Err("model must be a non-empty exact provider/id".to_string());
+    }
+    if model.eq_ignore_ascii_case("inherit") {
+        return Err(format!(
+            "{scope} requires an explicit provider/id model; inherit is not allowed"
+        ));
+    }
+    if split_known_thinking_suffix(model).1.is_some() {
+        return Err(
+            "model must be an exact provider/id without a thinking suffix; pass thinking separately"
+                .to_string(),
+        );
+    }
+    let Some((provider, model_id)) = model.split_once('/') else {
+        return Err(format!(
+            "model {model:?} must be an exact non-empty provider/id"
+        ));
+    };
+    if provider.trim().is_empty()
+        || model_id.trim().is_empty()
+        || provider.trim() != provider
+        || model_id.trim() != model_id
+        || provider.chars().count() > 120
+        || model_id.chars().count() > 200
+        || provider.chars().any(char::is_control)
+        || model_id.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "model {model:?} must be an exact non-empty provider/id"
+        ));
+    }
+    Ok((provider.to_string(), model_id.to_string()))
+}
+
+fn validate_thinking_syntax(thinking: &str) -> Result<(), String> {
+    if thinking.trim() != thinking || !THINKING_LEVELS.contains(&thinking) {
+        return Err(format!(
+            "invalid requested thinking level {thinking:?}: expected one of {THINKING_LEVELS:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// Validate an explicit model/thinking pair against the live host catalog.
 /// Unavailable, ambiguous, bare, inherit or invalid thinking requests fail
 /// closed before any process can start, with no silent fallback.
@@ -266,31 +318,8 @@ pub(super) fn validate_model_thinking(
     model: &str,
     thinking: &str,
 ) -> Result<ValidatedModel, String> {
-    if model.trim() != model || model.is_empty() || model.chars().count() > 160 {
-        return Err("model must be a non-empty exact provider/id".to_string());
-    }
-    if model.eq_ignore_ascii_case("inherit") {
-        return Err(
-            "generic subagent dispatch requires an explicit provider/id model; inherit is not allowed"
-                .to_string(),
-        );
-    }
-    if split_known_thinking_suffix(model).1.is_some() {
-        return Err(
-            "model must be an exact provider/id without a thinking suffix; pass thinking separately"
-                .to_string(),
-        );
-    }
-    if !model.contains('/') {
-        return Err(format!(
-            "model {model:?} must be an exact provider/id registered in the host catalog"
-        ));
-    }
-    if thinking.trim() != thinking || !THINKING_LEVELS.contains(&thinking) {
-        return Err(format!(
-            "invalid requested thinking level {thinking:?}: expected one of {THINKING_LEVELS:?}"
-        ));
-    }
+    let (provider, model_id) = validate_model_shape(model, "generic subagent dispatch")?;
+    validate_thinking_syntax(thinking)?;
     let catalog = session.native_model_catalog();
     let model_value = ModelValue::known(model, SOURCE_EXPLICIT_TOOL_ARG, Some(model.to_string()));
     let thinking_value =
@@ -307,7 +336,10 @@ pub(super) fn validate_model_thinking(
     let full = decision
         .full_id
         .ok_or_else(|| "host model catalog did not resolve the requested model".to_string())?;
-    if full != model {
+    if full != model
+        || decision.provider.as_deref() != Some(provider.as_str())
+        || decision.model.as_deref() != Some(model_id.as_str())
+    {
         return Err(format!(
             "model {model:?} must be an exact provider/id registered in the host catalog (resolved {full})"
         ));
@@ -320,6 +352,46 @@ pub(super) fn validate_model_thinking(
         .ok_or_else(|| "host model catalog did not resolve a model id".to_string())?;
     Ok(ValidatedModel {
         full_id: full,
+        provider,
+        model: model_id,
+        thinking: thinking.to_string(),
+    })
+}
+
+/// Validate a host-selected browser-operator model. The model is chosen by the
+/// host from Pi's own effective default (`settings.json`/`models.json`), so it
+/// does not need an enabled host catalog row; format/bounds, inheritance,
+/// thinking suffix, supported thinking level and any matching enabled catalog
+/// row's thinking ladder are still enforced before any process can start.
+pub(super) fn validate_host_browser_model(
+    session: &SessionState,
+    model: &str,
+    thinking: &str,
+) -> Result<ValidatedModel, String> {
+    let (provider, model_id) = validate_model_shape(model, "browser-operator dispatch")?;
+    validate_thinking_syntax(thinking)?;
+    let catalog = session.native_model_catalog();
+    let matching = catalog
+        .iter()
+        .find(|entry| {
+            entry.provider.trim() == provider.as_str() && entry.id.trim() == model_id.as_str()
+        })
+        .or_else(|| {
+            catalog.iter().find(|entry| {
+                entry.provider.trim().is_empty() && entry.id.trim() == model
+            })
+        });
+    if let Some(entry) = matching
+        && !entry.thinking_levels.is_empty()
+        && !entry.thinking_levels.iter().any(|level| level == thinking)
+    {
+        return Err(format!(
+            "thinking level {thinking:?} is not supported by {}/{} (supported: {:?})",
+            entry.provider, entry.id, entry.thinking_levels
+        ));
+    }
+    Ok(ValidatedModel {
+        full_id: model.to_string(),
         provider,
         model: model_id,
         thinking: thinking.to_string(),
@@ -982,7 +1054,14 @@ fn dispatch_with_scope(
     scope: DispatchScope,
 ) -> Result<DispatchOutcome, String> {
     // Defense in depth: the host action revalidates the exact bound request.
-    let validated = validate_model_thinking(session, &request.model, &request.thinking)?;
+    // Browser scope accepts host-selected Pi models (settings.json/models.json)
+    // without requiring an enabled catalog row; generic scope keeps the strict
+    // catalog requirement unchanged.
+    let validated = if scope == DispatchScope::Browser {
+        validate_host_browser_model(session, &request.model, &request.thinking)?
+    } else {
+        validate_model_thinking(session, &request.model, &request.thinking)?
+    };
     if validated.full_id != request.model
         || validated.provider != request.provider
         || validated.model != request.model_id

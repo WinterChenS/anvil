@@ -72,6 +72,9 @@ const MAX_PROGRESS_DETAIL_CHARS: usize = 400;
 const MAX_OUTCOME_TEXT_CHARS: usize = 2_000;
 const MAX_TASK_CHARS: usize = super::MAX_GOAL_CHARS;
 const MAX_SETTINGS_BYTES: u64 = 1 << 20;
+const MAX_MODELS_BYTES: u64 = 8 << 20;
+const MAX_PROVIDER_CHARS: usize = 120;
+const MAX_MODEL_ID_CHARS: usize = 200;
 /// Short one-shot 60s approval lifetime for each host-trusted browser control
 /// (within the helper's `BROWSER_CONTROL_APPROVAL_MAX_TTL_MS` bound).
 const BROWSER_CONTROL_APPROVAL_TTL_MS: u64 = 60_000;
@@ -993,6 +996,22 @@ pub(super) struct PiDefaultSettings {
     pub thinking: Option<String>,
 }
 
+/// Provider/model declarations read from the host's own Pi `models.json`.
+/// Only ids are kept: credentials, endpoints and other fields in that file are
+/// never read into resolution, logged or returned in errors.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct PiModelsConfig {
+    /// Declared providers in deterministic lexicographic id order; each
+    /// provider's model ids keep their declaration order.
+    pub providers: Vec<PiModelsProvider>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PiModelsProvider {
+    pub id: String,
+    pub models: Vec<String>,
+}
+
 fn bounded_setting(value: Option<&Value>, key: &str, max_chars: usize) -> Result<Option<String>, String> {
     match value {
         None | Some(Value::Null) => Ok(None),
@@ -1020,130 +1039,392 @@ pub(super) fn parse_pi_default_settings(value: &Value) -> Result<PiDefaultSettin
         .as_object()
         .ok_or_else(|| "local Pi settings.json must be a JSON object".to_string())?;
     Ok(PiDefaultSettings {
-        provider: bounded_setting(object.get("defaultProvider"), "defaultProvider", 120)?,
-        model: bounded_setting(object.get("defaultModel"), "defaultModel", 200)?,
+        provider: bounded_setting(object.get("defaultProvider"), "defaultProvider", MAX_PROVIDER_CHARS)?,
+        model: bounded_setting(object.get("defaultModel"), "defaultModel", MAX_MODEL_ID_CHARS)?,
         thinking: bounded_setting(object.get("defaultThinkingLevel"), "defaultThinkingLevel", 32)?,
     })
 }
 
-fn read_pi_default_settings(bundle: &BundledPi) -> Result<PiDefaultSettings, String> {
-    let path = bundle.agent_dir.join("settings.json");
-    let meta = match std::fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(PiDefaultSettings::default());
+fn validate_pi_models_field(raw: &str, field: &str, max_chars: usize) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err(format!("local Pi models.json {field} must not be empty"));
+    }
+    if raw.trim() != raw || raw.chars().any(char::is_control) {
+        return Err(format!("local Pi models.json {field} is not printable text"));
+    }
+    if raw.chars().count() > max_chars {
+        return Err(format!("local Pi models.json {field} exceeds {max_chars} characters"));
+    }
+    Ok(raw.to_string())
+}
+
+pub(super) fn parse_pi_models_config(value: &Value) -> Result<PiModelsConfig, String> {
+    if value.is_null() {
+        return Ok(PiModelsConfig::default());
+    }
+    let object = value
+        .as_object()
+        .ok_or_else(|| "local Pi models.json must be a JSON object".to_string())?;
+    let Some(providers_value) = object.get("providers") else {
+        return Ok(PiModelsConfig::default());
+    };
+    if providers_value.is_null() {
+        return Ok(PiModelsConfig::default());
+    }
+    let providers = providers_value
+        .as_object()
+        .ok_or_else(|| "local Pi models.json providers must be an object".to_string())?;
+    let mut config = PiModelsConfig::default();
+    for (raw_provider, provider_value) in providers {
+        let provider = validate_pi_models_field(raw_provider, "provider id", MAX_PROVIDER_CHARS)?;
+        let provider_object = provider_value.as_object().ok_or_else(|| {
+            format!("local Pi models.json provider {provider:?} must be an object")
+        })?;
+        let mut models = Vec::new();
+        match provider_object.get("models") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) => {
+                for item in items {
+                    let item_object = item.as_object().ok_or_else(|| {
+                        format!(
+                            "local Pi models.json provider {provider:?} model entry must be an object"
+                        )
+                    })?;
+                    let raw_id = item_object.get("id").and_then(Value::as_str).ok_or_else(|| {
+                        format!(
+                            "local Pi models.json provider {provider:?} model entry requires a string id"
+                        )
+                    })?;
+                    models.push(validate_pi_models_field(
+                        raw_id,
+                        "model id",
+                        MAX_MODEL_ID_CHARS,
+                    )?);
+                }
+            }
+            Some(_) => {
+                return Err(format!(
+                    "local Pi models.json provider {provider:?} models must be an array"
+                ));
+            }
         }
+        config.providers.push(PiModelsProvider { id: provider, models });
+    }
+    config.providers.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(config)
+}
+
+fn read_bounded_json_file(
+    path: &std::path::Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Option<Value>, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("stat {}: {error}", path.display())),
     };
     if meta.file_type().is_symlink() {
         return Err(format!(
-            "refusing symlinked local Pi settings file {}",
+            "refusing symlinked local Pi {label} {}",
             path.display()
         ));
     }
     if !meta.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
-    if meta.len() > MAX_SETTINGS_BYTES {
+    if meta.len() > max_bytes {
         return Err(format!(
-            "local Pi settings {} exceeds the {MAX_SETTINGS_BYTES} byte bound",
+            "local Pi {label} {} exceeds the {max_bytes} byte bound",
             path.display()
         ));
     }
     let bytes =
-        std::fs::read(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
-    let value: Value = serde_json::from_slice(&bytes)
+        std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    let value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("parse {}: {error}", path.display()))?;
-    parse_pi_default_settings(&value)
+    Ok(Some(value))
 }
 
-/// Resolve the explicit host model/thinking for `browser-operator` from the
-/// local Pi default settings, validated against the enabled native catalog.
-/// Unresolvable/ambiguous/unsupported choices fail closed; nothing from the
-/// main Bot model output or the browser child can choose either value.
+fn read_pi_default_settings(bundle: &BundledPi) -> Result<PiDefaultSettings, String> {
+    let path = bundle.agent_dir.join("settings.json");
+    match read_bounded_json_file(&path, MAX_SETTINGS_BYTES, "settings.json")? {
+        None => Ok(PiDefaultSettings::default()),
+        Some(value) => parse_pi_default_settings(&value),
+    }
+}
+
+pub(super) fn read_pi_models_config(bundle: &BundledPi) -> Result<PiModelsConfig, String> {
+    let path = bundle.agent_dir.join("models.json");
+    match read_bounded_json_file(&path, MAX_MODELS_BYTES, "models.json")? {
+        None => Ok(PiModelsConfig::default()),
+        Some(value) => parse_pi_models_config(&value),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostModelIdentity {
+    provider: String,
+    model: String,
+    full_id: String,
+}
+
+impl HostModelIdentity {
+    fn new(provider: &str, model: &str) -> Self {
+        Self {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            full_id: format!("{provider}/{model}"),
+        }
+    }
+}
+
+fn declared_model_identities(models: &PiModelsConfig) -> Vec<HostModelIdentity> {
+    let mut identities: Vec<HostModelIdentity> = Vec::new();
+    for provider in &models.providers {
+        for id in &provider.models {
+            if identities
+                .iter()
+                .any(|existing| existing.provider == provider.id && existing.model == *id)
+            {
+                continue;
+            }
+            identities.push(HostModelIdentity::new(&provider.id, id));
+        }
+    }
+    identities
+}
+
+fn catalog_model_identities(
+    catalog: &[ModelCatalogEntry],
+    fallback_provider: Option<&str>,
+) -> Vec<HostModelIdentity> {
+    let mut identities: Vec<HostModelIdentity> = Vec::new();
+    for entry in catalog {
+        let entry_provider = entry.provider.trim();
+        let provider = if entry_provider.is_empty() {
+            fallback_provider.unwrap_or_default().trim()
+        } else {
+            entry_provider
+        };
+        let model = entry.id.trim();
+        if provider.is_empty() || model.is_empty() {
+            continue;
+        }
+        if identities
+            .iter()
+            .any(|existing| existing.provider == provider && existing.model == model)
+        {
+            continue;
+        }
+        identities.push(HostModelIdentity::new(provider, model));
+    }
+    identities
+}
+
+fn matching_catalog_entry<'a>(
+    catalog: &'a [ModelCatalogEntry],
+    full_id: &str,
+) -> Option<&'a ModelCatalogEntry> {
+    let (provider, model) = full_id.split_once('/')?;
+    catalog
+        .iter()
+        .find(|entry| entry.provider.trim() == provider && entry.id.trim() == model)
+        .or_else(|| {
+            catalog
+                .iter()
+                .find(|entry| entry.provider.trim().is_empty() && entry.id.trim() == full_id)
+        })
+}
+
+fn unique_model_match<'a>(
+    matches: Vec<&'a HostModelIdentity>,
+    model_text: &str,
+    source: &str,
+) -> Result<Option<&'a HostModelIdentity>, String> {
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(Some(matches[0])),
+        count => {
+            let providers: Vec<&str> = matches
+                .iter()
+                .map(|identity| identity.provider.as_str())
+                .collect();
+            Err(format!(
+                "local Pi default model {model_text:?} is ambiguous across {count} {source} providers: {}; set defaultProvider or provider/model",
+                providers.join(", ")
+            ))
+        }
+    }
+}
+
+fn resolve_explicit_provider_model(provider: &str, model: &str) -> Result<HostModelIdentity, String> {
+    let prefix = format!("{provider}/");
+    let model_id = model.strip_prefix(&prefix).unwrap_or(model);
+    if model_id.is_empty() {
+        return Err(format!(
+            "local Pi defaultModel {model:?} does not name a model id for provider {provider:?}"
+        ));
+    }
+    Ok(HostModelIdentity::new(provider, model_id))
+}
+
+fn resolve_named_model(
+    model_text: &str,
+    declared: &[HostModelIdentity],
+    catalog: &[ModelCatalogEntry],
+) -> Result<HostModelIdentity, String> {
+    let exact_declared: Vec<&HostModelIdentity> = declared
+        .iter()
+        .filter(|identity| identity.full_id == model_text)
+        .collect();
+    if let Some(identity) = unique_model_match(exact_declared, model_text, "Pi models.json")? {
+        return Ok(identity.clone());
+    }
+    let bare_declared: Vec<&HostModelIdentity> = declared
+        .iter()
+        .filter(|identity| identity.model == model_text)
+        .collect();
+    if let Some(identity) = unique_model_match(bare_declared, model_text, "Pi models.json")? {
+        return Ok(identity.clone());
+    }
+    let catalog_identities = catalog_model_identities(catalog, None);
+    let exact_catalog: Vec<&HostModelIdentity> = catalog_identities
+        .iter()
+        .filter(|identity| identity.full_id == model_text)
+        .collect();
+    if let Some(identity) = unique_model_match(exact_catalog, model_text, "host catalog")? {
+        return Ok(identity.clone());
+    }
+    let bare_catalog: Vec<&HostModelIdentity> = catalog_identities
+        .iter()
+        .filter(|identity| identity.model == model_text)
+        .collect();
+    if let Some(identity) = unique_model_match(bare_catalog, model_text, "host catalog")? {
+        return Ok(identity.clone());
+    }
+    Err(format!(
+        "local Pi default model {model_text:?} could not be resolved to a provider; set defaultProvider in local Pi settings or declare it in Pi models.json"
+    ))
+}
+
+fn catalog_default_identity<'a>(
+    identities: &'a [HostModelIdentity],
+    catalog_default: Option<&str>,
+) -> Option<&'a HostModelIdentity> {
+    let default_full_id = catalog_default?.trim();
+    if default_full_id.is_empty() {
+        return None;
+    }
+    identities
+        .iter()
+        .find(|identity| identity.full_id == default_full_id)
+        .or_else(|| {
+            identities
+                .iter()
+                .find(|identity| identity.model == default_full_id)
+        })
+}
+
+fn resolve_catalog_fallback(
+    catalog: &[ModelCatalogEntry],
+    catalog_default: Option<&str>,
+    fallback_provider: Option<&str>,
+) -> Result<HostModelIdentity, String> {
+    let identities = catalog_model_identities(catalog, fallback_provider);
+    if let Some(identity) = catalog_default_identity(&identities, catalog_default) {
+        return Ok(identity.clone());
+    }
+    if identities.len() == 1 {
+        return Ok(identities[0].clone());
+    }
+    if identities.is_empty() {
+        return Err(match fallback_provider {
+            Some(provider) => format!(
+                "local Pi defaultModel is not configured for provider {provider:?} and the host catalog has no enabled Pi models; set defaultModel in local Pi settings or enable a Pi model"
+            ),
+            None => "local Pi default model is not configured and the host catalog has no enabled Pi models; set defaultModel in local Pi settings or enable a Pi model".to_string(),
+        });
+    }
+    Err(format!(
+        "local Pi defaultModel is not configured and the host catalog has {} enabled models; set defaultModel in local Pi settings or enable one default Pi model",
+        identities.len()
+    ))
+}
+
+fn resolve_named_provider(
+    provider: &str,
+    declared: &[HostModelIdentity],
+    catalog: &[ModelCatalogEntry],
+    catalog_default: Option<&str>,
+) -> Result<HostModelIdentity, String> {
+    if let Some(first) = declared
+        .iter()
+        .find(|identity| identity.provider == provider)
+    {
+        return Ok(first.clone());
+    }
+    let catalog_identities = catalog_model_identities(catalog, Some(provider));
+    let provider_catalog: Vec<&HostModelIdentity> = catalog_identities
+        .iter()
+        .filter(|identity| identity.provider == provider)
+        .collect();
+    if !provider_catalog.is_empty() {
+        if let Some(default_identity) = catalog_default_identity(&catalog_identities, catalog_default)
+            && default_identity.provider == provider
+        {
+            return Ok(default_identity.clone());
+        }
+        if provider_catalog.len() == 1 {
+            return Ok(provider_catalog[0].clone());
+        }
+        return Err(format!(
+            "local Pi defaultModel is not configured and provider {provider:?} has {} enabled host catalog models; set defaultModel in local Pi settings",
+            provider_catalog.len()
+        ));
+    }
+    resolve_catalog_fallback(catalog, catalog_default, Some(provider))
+}
+
+/// Resolve the explicit host model/thinking for `browser-operator` the same
+/// way the Super Bot main coordinator's bundled Pi resolves its effective
+/// default: explicit `settings.json` first, then `models.json` provider/model
+/// declarations in Pi's start-up spirit, then the enabled host catalog default
+/// or single enabled model. Host-selected models do not need an enabled
+/// catalog row; unresolvable/ambiguous/unsupported choices fail closed and
+/// nothing from the main Bot model output or the browser child chooses either.
 pub(super) fn resolve_host_model_thinking(
     settings: &PiDefaultSettings,
+    models: &PiModelsConfig,
     catalog: &[ModelCatalogEntry],
+    catalog_default: Option<&str>,
 ) -> Result<(String, String), String> {
-    if catalog.is_empty() {
-        return Err(
-            "host model catalog has no enabled Pi models; cannot resolve browser-operator model"
-                .to_string(),
-        );
-    }
-    let entries: Vec<(String, &ModelCatalogEntry)> = catalog
-        .iter()
-        .map(|entry| {
-            let full = if entry.provider.trim().is_empty() {
-                entry.id.clone()
+    let declared = declared_model_identities(models);
+    let identity = match (settings.provider.as_deref(), settings.model.as_deref()) {
+        (Some(provider), Some(model)) => resolve_explicit_provider_model(provider, model)?,
+        (None, Some(model)) => resolve_named_model(model, &declared, catalog)?,
+        (Some(provider), None) => {
+            resolve_named_provider(provider, &declared, catalog, catalog_default)?
+        }
+        (None, None) => {
+            if let Some(first) = declared.first() {
+                first.clone()
             } else {
-                format!("{}/{}", entry.provider, entry.id)
-            };
-            (full, entry)
-        })
-        .collect();
-
-    let matches: Vec<&(String, &ModelCatalogEntry)> = match settings.model.as_deref() {
-        Some(model) => match settings.provider.as_deref() {
-            Some(provider) => {
-                let candidate = if model.starts_with(&format!("{provider}/")) {
-                    model.to_string()
-                } else {
-                    format!("{provider}/{model}")
-                };
-                entries
-                    .iter()
-                    .filter(|(full, entry)| {
-                        full == &candidate || (entry.provider == provider && entry.id == model)
-                    })
-                    .collect()
-            }
-            None => {
-                let exact: Vec<&(String, &ModelCatalogEntry)> =
-                    entries.iter().filter(|(full, _)| full == model).collect();
-                if exact.is_empty() {
-                    entries
-                        .iter()
-                        .filter(|(_, entry)| entry.id == model)
-                        .collect()
-                } else {
-                    exact
-                }
-            }
-        },
-        None => {
-            if entries.len() == 1 {
-                entries.iter().collect()
-            } else {
-                return Err(format!(
-                    "local Pi defaultModel is not configured and the host catalog has {} enabled models; cannot resolve browser-operator model",
-                    entries.len()
-                ));
+                resolve_catalog_fallback(catalog, catalog_default, None)?
             }
         }
     };
-    if matches.len() != 1 {
-        return Err(if matches.is_empty() {
-            format!(
-                "local Pi default model {:?} is not in the enabled host catalog",
-                settings.model.as_deref().unwrap_or("")
-            )
-        } else {
-            format!(
-                "local Pi default model {:?} is ambiguous in the enabled host catalog ({} matches)",
-                settings.model.as_deref().unwrap_or(""),
-                matches.len()
-            )
-        });
-    }
-    let (full, entry) = (matches[0].0.clone(), matches[0].1);
-    let thinking = settings.thinking.clone().unwrap_or_else(|| "off".to_string());
+    let thinking = settings
+        .thinking
+        .clone()
+        .unwrap_or_else(|| "off".to_string());
     if !anvil_session::model::THINKING_LEVELS.contains(&thinking.as_str()) {
         return Err(format!(
             "local Pi defaultThinkingLevel {thinking:?} is not a supported thinking level"
         ));
     }
-    if !entry.thinking_levels.is_empty()
+    if let Some(entry) = matching_catalog_entry(catalog, &identity.full_id)
+        && !entry.thinking_levels.is_empty()
         && !entry.thinking_levels.iter().any(|level| level == &thinking)
     {
         return Err(format!(
@@ -1151,7 +1432,7 @@ pub(super) fn resolve_host_model_thinking(
             entry.provider, entry.id, entry.thinking_levels
         ));
     }
-    Ok((full, thinking))
+    Ok((identity.full_id, thinking))
 }
 
 /// Gate + policy lifecycle + explicit model resolution preflight for one
@@ -1169,9 +1450,12 @@ pub(super) fn preflight_native_browser(
     }
     let bundle = subagent::ensure_gate(session, gate_open)?;
     let settings = read_pi_default_settings(&bundle)?;
+    let models = read_pi_models_config(&bundle)?;
     let catalog = session.native_model_catalog();
-    let (model, thinking) = resolve_host_model_thinking(&settings, &catalog)?;
-    let validated = subagent::validate_model_thinking(session, &model, &thinking)?;
+    let catalog_default = session.native_model_catalog_default();
+    let (model, thinking) =
+        resolve_host_model_thinking(&settings, &models, &catalog, catalog_default.as_deref())?;
+    let validated = subagent::validate_host_browser_model(session, &model, &thinking)?;
     Ok(BrowserDispatchSpec {
         agent: BROWSER_OPERATOR_AGENT.to_string(),
         brief: goal.to_string(),
