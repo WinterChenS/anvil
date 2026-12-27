@@ -5871,6 +5871,15 @@ const superbotZh = {
   'superbot.side.memory.manage': '管理记忆',
   'superbot.side.memory.scopeUser': '长期',
   'superbot.side.memory.scopeSession': '会话',
+  'superbot.side.memory.edit': '编辑',
+  'superbot.side.memory.delete': '删除',
+  'superbot.side.memory.promote': '转长期',
+  'superbot.side.memory.save': '保存',
+  'superbot.side.memory.cancel': '取消',
+  'superbot.side.memory.editText': '记忆内容',
+  'superbot.side.memory.kindLabel': '类型',
+  'superbot.side.memory.charCount': '{count}/{max} 字',
+  'superbot.side.memory.actionError': '操作失败：{message}',
   'superbot.error.dismiss': '关闭错误提示',
 }
 
@@ -6068,6 +6077,15 @@ const superbotEn: Record<keyof typeof superbotZh, string> = {
   'superbot.side.memory.manage': 'Manage memory',
   'superbot.side.memory.scopeUser': 'Long-term',
   'superbot.side.memory.scopeSession': 'Session',
+  'superbot.side.memory.edit': 'Edit',
+  'superbot.side.memory.delete': 'Delete',
+  'superbot.side.memory.promote': 'Promote',
+  'superbot.side.memory.save': 'Save',
+  'superbot.side.memory.cancel': 'Cancel',
+  'superbot.side.memory.editText': 'Memory text',
+  'superbot.side.memory.kindLabel': 'Kind',
+  'superbot.side.memory.charCount': '{count}/{max} chars',
+  'superbot.side.memory.actionError': 'Action failed: {message}',
   'superbot.error.dismiss': 'Dismiss error',
 }
 

@@ -1350,3 +1350,12 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.side.memory.manage` | 管理记忆 | Manage memory |
 | `superbot.side.memory.scopeUser` | 长期 | Long-term |
 | `superbot.side.memory.scopeSession` | 会话 | Session |
+| `superbot.side.memory.edit` | 编辑 | Edit |
+| `superbot.side.memory.delete` | 删除 | Delete |
+| `superbot.side.memory.promote` | 转长期 | Promote |
+| `superbot.side.memory.save` | 保存 | Save |
+| `superbot.side.memory.cancel` | 取消 | Cancel |
+| `superbot.side.memory.editText` | 记忆内容 | Memory text |
+| `superbot.side.memory.kindLabel` | 类型 | Kind |
+| `superbot.side.memory.charCount` | {count}/{max} 字 | {count}/{max} chars |
+| `superbot.side.memory.actionError` | 操作失败：{message} | Action failed: {message} |

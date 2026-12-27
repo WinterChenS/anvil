@@ -12,7 +12,7 @@ import {
   type SuperbotSnapshot,
 } from '../client'
 import type { ScheduleRecord, ScheduleView } from '../../schedules/client'
-import type { MemoryOverview } from '../../settings/memoryClient'
+import type { MemoryOverview, MemoryRow } from '../../settings/memoryClient'
 
 function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T
@@ -65,40 +65,45 @@ function scheduleView(schedules: ScheduleRecord[]): ScheduleView {
   }
 }
 
+function memoryRow(overrides: Partial<MemoryRow> = {}): MemoryRow {
+  return {
+    id: 'mem-x',
+    scope: 'user',
+    sessionId: '',
+    sessionTitle: '',
+    agentId: '',
+    kind: 'fact',
+    text: '记忆内容',
+    source: 'manual',
+    pinned: false,
+    enabled: true,
+    createdAt: '2026-12-20T00:00:00Z',
+    updatedAt: '2026-12-20T00:00:00Z',
+    ...overrides,
+  }
+}
+
 function memoryOverview(overrides: Partial<MemoryOverview> = {}): MemoryOverview {
   return {
     settings: { inject: true, recordSessions: false },
     user: [
-      {
+      memoryRow({
         id: 'mem-u1',
-        scope: 'user',
-        sessionId: '',
-        sessionTitle: '',
-        agentId: '',
         kind: 'preference',
         text: '回答先给结论，再补充理由。',
-        source: 'manual',
         pinned: true,
-        enabled: true,
-        createdAt: '2026-12-20T00:00:00Z',
-        updatedAt: '2026-12-20T00:00:00Z',
-      },
+      }),
     ],
     session: [
-      {
+      memoryRow({
         id: 'mem-s1',
         scope: 'session',
         sessionId: 's1',
         sessionTitle: '发布检查',
         agentId: 'agent-1',
-        kind: 'fact',
         text: '发布窗口定在周四晚八点。',
         source: 'session',
-        pinned: false,
-        enabled: true,
-        createdAt: '2026-12-20T00:00:00Z',
-        updatedAt: '2026-12-20T00:00:00Z',
-      },
+      }),
     ],
     counts: { user: 1, session: 1, enabled: 2 },
     database: 'memory.sqlite',
@@ -176,6 +181,12 @@ interface HostOptions {
   memory?: MemoryOverview
   memoryPending?: boolean
   memoryFail?: () => string | null
+  memorySavePending?: boolean
+  memorySaveFail?: () => string | null
+  memoryUpdatePending?: boolean
+  memoryUpdateFail?: () => string | null
+  memoryDeletePending?: boolean
+  memoryDeleteFail?: () => string | null
   pi?: unknown
   piFail?: () => string | null
   catalog?: unknown
@@ -184,6 +195,18 @@ interface HostOptions {
 
 function installHost(options: HostOptions = {}) {
   let current = clone(options.snapshot ?? baseSnapshot())
+  let memoryState = clone(
+    options.memory ??
+      memoryOverview({ user: [], session: [], counts: { user: 0, session: 0, enabled: 0 } }),
+  )
+  const recountMemory = () => {
+    const all = [...memoryState.user, ...memoryState.session]
+    memoryState.counts = {
+      user: memoryState.user.length,
+      session: memoryState.session.length,
+      enabled: all.filter((row) => row.enabled).length,
+    }
+  }
   const calls: Array<{ command: string; args?: Record<string, unknown> }> = []
   const callbacks = new Map<number, (event: unknown) => void>()
   const listeners = new Map<string, (event: unknown) => void>()
@@ -259,7 +282,69 @@ function installHost(options: HostOptions = {}) {
       if (options.memoryPending) return new Promise<never>(() => undefined)
       const failure = options.memoryFail?.()
       if (failure) throw new Error(failure)
-      return clone(options.memory ?? memoryOverview({ user: [], session: [], counts: { user: 0, session: 0, enabled: 0 } }))
+      return clone(memoryState)
+    }
+    if (command === 'memory_update') {
+      if (options.memoryUpdatePending) return new Promise<never>(() => undefined)
+      const failure = options.memoryUpdateFail?.()
+      if (failure) throw new Error(failure)
+      const id = String(args?.id ?? '')
+      const patch = (args?.patch ?? {}) as Partial<MemoryRow>
+      const apply = (row: MemoryRow) => (row.id === id ? { ...row, ...patch } : row)
+      memoryState.user = memoryState.user.map(apply)
+      memoryState.session = memoryState.session.map(apply)
+      recountMemory()
+      return clone(memoryState)
+    }
+    if (command === 'memory_delete') {
+      if (options.memoryDeletePending) return new Promise<never>(() => undefined)
+      const failure = options.memoryDeleteFail?.()
+      if (failure) throw new Error(failure)
+      const id = String(args?.id ?? '')
+      memoryState.user = memoryState.user.filter((row) => row.id !== id)
+      memoryState.session = memoryState.session.filter((row) => row.id !== id)
+      recountMemory()
+      return clone(memoryState)
+    }
+    if (command === 'memory_save') {
+      if (options.memorySavePending) return new Promise<never>(() => undefined)
+      const failure = options.memorySaveFail?.()
+      if (failure) throw new Error(failure)
+      const draft = (args?.memory ?? {}) as {
+        scope?: string
+        kind?: MemoryRow['kind']
+        text?: string
+        pinned?: boolean
+      }
+      const text = (draft.text ?? '').trim()
+      if (!text) {
+        throw new Error(JSON.stringify({ code: 'rejected', message: 'a memory needs some text' }))
+      }
+      if (draft.scope === 'session') {
+        memoryState.session = [
+          memoryRow({
+            id: 'mem-s-new',
+            scope: 'session',
+            sessionId: 's1',
+            kind: draft.kind ?? 'fact',
+            text,
+            source: 'session',
+          }),
+          ...memoryState.session,
+        ]
+      } else {
+        memoryState.user = [
+          memoryRow({
+            id: `mem-${memoryState.user.length + 1}`,
+            kind: draft.kind ?? 'fact',
+            text,
+            pinned: draft.pinned ?? false,
+          }),
+          ...memoryState.user,
+        ]
+      }
+      recountMemory()
+      return clone(memoryState)
     }
     if (command === 'pi_runtime_status') {
       const failure = options.piFail?.()
@@ -863,7 +948,331 @@ describe('persisted approval selection and browser replacement', () => {
     expect(within(memory).getByTestId('superbot-side-memory-counts')).toHaveTextContent(
       'Long-term 1 · session 0 · enabled 1',
     )
+    expect(within(memory).getByTestId('superbot-memory-edit-mem-en')).toHaveTextContent('Edit')
+    expect(within(memory).getByTestId('superbot-memory-delete-mem-en')).toHaveTextContent('Delete')
     expect(memory.textContent ?? '').not.toMatch(/[\u4e00-\u9fff]/)
     expect(screen.getByTestId('superbot-sidebar-toggle')).toHaveTextContent('Hide sidebar')
+  })
+})
+
+async function openMemoryTab() {
+  const user = userEvent.setup()
+  renderAt()
+  await screen.findByTestId('superbot-sidebar')
+  await user.click(screen.getByTestId('superbot-side-tab-memory'))
+  const panel = await screen.findByTestId('superbot-side-memory')
+  return { user, panel }
+}
+
+describe('sidebar memory edit, delete and promote', () => {
+  it('edits a memory row inline and applies the host overview', async () => {
+    const host = installHost({
+      snapshot: baseSnapshot(),
+      schedules: scheduleView([]),
+      memory: memoryOverview(),
+    })
+    const { user, panel } = await openMemoryTab()
+    const row = within(panel).getByTestId('superbot-memory-mem-u1')
+    expect(within(row).queryByTestId('superbot-memory-promote-mem-u1')).toBeNull()
+    await user.click(within(row).getByTestId('superbot-memory-edit-mem-u1'))
+
+    const text = within(panel).getByTestId('superbot-memory-edit-text')
+    expect(text).toHaveValue('回答先给结论，再补充理由。')
+    expect(text).toHaveAttribute('maxlength', '500')
+    const kind = within(panel).getByTestId('superbot-memory-edit-kind')
+    expect(kind).toHaveValue('preference')
+
+    await user.clear(text)
+    await user.type(text, '回答先给结论，再列步骤。')
+    await user.selectOptions(kind, 'workflow')
+    await user.click(within(panel).getByTestId('superbot-memory-edit-save'))
+
+    await waitFor(() => expect(host.commands('memory_update')).toHaveLength(1))
+    expect(host.commands('memory_update')[0]?.args).toMatchObject({
+      id: 'mem-u1',
+      patch: { text: '回答先给结论，再列步骤。', kind: 'workflow' },
+    })
+    await waitFor(() => expect(within(panel).queryByTestId('superbot-memory-edit-text')).toBeNull())
+    const updated = within(panel).getByTestId('superbot-memory-mem-u1')
+    expect(updated).toHaveTextContent('回答先给结论，再列步骤。')
+    expect(updated).toHaveAttribute('data-kind', 'workflow')
+    expect(within(panel).getByTestId('superbot-side-memory-counts')).toHaveTextContent(
+      '长期 1 · 会话 1 · 启用 2',
+    )
+    expect(within(panel).queryByTestId('superbot-side-error')).toBeNull()
+  })
+
+  it('cancels inline editing without calling the host', async () => {
+    const host = installHost({
+      snapshot: baseSnapshot(),
+      schedules: scheduleView([]),
+      memory: memoryOverview(),
+    })
+    const { user, panel } = await openMemoryTab()
+    await user.click(within(panel).getByTestId('superbot-memory-edit-mem-u1'))
+    const text = within(panel).getByTestId('superbot-memory-edit-text')
+    await user.clear(text)
+    await user.type(text, '不要保存')
+    await user.click(within(panel).getByTestId('superbot-memory-edit-cancel'))
+
+    expect(within(panel).queryByTestId('superbot-memory-edit-text')).toBeNull()
+    expect(within(panel).getByTestId('superbot-memory-mem-u1')).toHaveTextContent(
+      '回答先给结论，再补充理由。',
+    )
+    expect(host.commands('memory_update')).toHaveLength(0)
+  })
+
+  it('keeps save disabled when the edit text is empty or blank', async () => {
+    const host = installHost({
+      snapshot: baseSnapshot(),
+      schedules: scheduleView([]),
+      memory: memoryOverview(),
+    })
+    const { user, panel } = await openMemoryTab()
+    await user.click(within(panel).getByTestId('superbot-memory-edit-mem-u1'))
+    const text = within(panel).getByTestId('superbot-memory-edit-text')
+    const save = within(panel).getByTestId('superbot-memory-edit-save')
+    expect(save).not.toBeDisabled()
+
+    await user.clear(text)
+    expect(save).toBeDisabled()
+    fireEvent.change(text, { target: { value: '   ' } })
+    expect(save).toBeDisabled()
+    fireEvent.click(save)
+    expect(host.commands('memory_update')).toHaveLength(0)
+  })
+
+  it('shows a safe error and keeps real state when an edit fails', async () => {
+    const host = installHost({
+      snapshot: baseSnapshot(),
+      schedules: scheduleView([]),
+      memory: memoryOverview(),
+      memoryUpdateFail: () =>
+        JSON.stringify({ code: 'rejected', message: 'a memory needs some text' }),
+    })
+    const { user, panel } = await openMemoryTab()
+    await user.click(within(panel).getByTestId('superbot-memory-edit-mem-u1'))
+    const text = within(panel).getByTestId('superbot-memory-edit-text')
+    await user.clear(text)
+    await user.type(text, '保存失败')
+    await user.click(within(panel).getByTestId('superbot-memory-edit-save'))
+
+    const error = await within(panel).findByTestId('superbot-side-error')
+    expect(error).toHaveTextContent('操作失败：rejected: a memory needs some text')
+    expect(within(panel).getByTestId('superbot-memory-edit-text')).toHaveValue('保存失败')
+    await user.click(within(panel).getByTestId('superbot-memory-edit-cancel'))
+    expect(within(panel).getByTestId('superbot-memory-mem-u1')).toHaveTextContent(
+      '回答先给结论，再补充理由。',
+    )
+    expect(within(panel).getByTestId('superbot-side-memory-counts')).toHaveTextContent(
+      '长期 1 · 会话 1 · 启用 2',
+    )
+    expect(host.commands('memory_update')).toHaveLength(1)
+  })
+
+  it('disables the editor while a save is in flight', async () => {
+    const host = installHost({
+      snapshot: baseSnapshot(),
+      schedules: scheduleView([]),
+      memory: memoryOverview(),
+      memoryUpdatePending: true,
+    })
+    const { user, panel } = await openMemoryTab()
+    await user.click(within(panel).getByTestId('superbot-memory-edit-mem-u1'))
+    const text = within(panel).getByTestId('superbot-memory-edit-text')
+    await user.clear(text)
+    await user.type(text, '保存中')
+    await user.click(within(panel).getByTestId('superbot-memory-edit-save'))
+
+    await waitFor(() =>
+      expect(within(panel).getByTestId('superbot-memory-edit-save')).toBeDisabled(),
+    )
+    expect(within(panel).getByTestId('superbot-memory-edit-cancel')).toBeDisabled()
+    expect(within(panel).getByTestId('superbot-memory-edit-text')).toBeDisabled()
+    expect(within(panel).getByTestId('superbot-memory-edit-kind')).toBeDisabled()
+    expect(within(panel).getByTestId('superbot-memory-edit-text')).toHaveValue('保存中')
+    expect(panel).toHaveAttribute('aria-busy', 'true')
+    expect(host.commands('memory_update')).toHaveLength(1)
+  })
+
+  it('deletes a memory row through the host and updates counts from the overview', async () => {
+    const host = installHost({
+      snapshot: baseSnapshot(),
+      schedules: scheduleView([]),
+      memory: memoryOverview(),
+    })
+    const { user, panel } = await openMemoryTab()
+    await user.click(within(panel).getByTestId('superbot-memory-delete-mem-u1'))
+
+    await waitFor(() => expect(host.commands('memory_delete')).toHaveLength(1))
+    expect(host.commands('memory_delete')[0]?.args).toMatchObject({ id: 'mem-u1' })
+    await waitFor(() => expect(within(panel).queryByTestId('superbot-memory-mem-u1')).toBeNull())
+    expect(within(panel).getByTestId('superbot-memory-mem-s1')).toBeInTheDocument()
+    expect(within(panel).getByTestId('superbot-side-memory-counts')).toHaveTextContent(
+      '长期 0 · 会话 1 · 启用 1',
+    )
+    expect(host.commands('memory_update')).toHaveLength(0)
+  })
+
+  it('keeps the row and shows a safe error when delete fails', async () => {
+    const host = installHost({
+      snapshot: baseSnapshot(),
+      schedules: scheduleView([]),
+      memory: memoryOverview(),
+      memoryDeleteFail: () =>
+        JSON.stringify({ code: 'not_found', message: 'memory "mem-u1" not found' }),
+    })
+    const { user, panel } = await openMemoryTab()
+    await user.click(within(panel).getByTestId('superbot-memory-delete-mem-u1'))
+
+    const error = await within(panel).findByTestId('superbot-side-error')
+    expect(error).toHaveTextContent('操作失败：not_found: memory "mem-u1" not found')
+    expect(within(panel).getByTestId('superbot-memory-mem-u1')).toBeInTheDocument()
+    expect(within(panel).getByTestId('superbot-side-memory-counts')).toHaveTextContent(
+      '长期 1 · 会话 1 · 启用 2',
+    )
+    expect(host.commands('memory_delete')).toHaveLength(1)
+  })
+
+  it('disables memory actions while a request is in flight and keeps rows until the host answers', async () => {
+    const host = installHost({
+      snapshot: baseSnapshot(),
+      schedules: scheduleView([]),
+      memory: memoryOverview(),
+      memoryDeletePending: true,
+    })
+    const { user, panel } = await openMemoryTab()
+    await user.click(within(panel).getByTestId('superbot-memory-delete-mem-u1'))
+
+    await waitFor(() =>
+      expect(within(panel).getByTestId('superbot-memory-delete-mem-u1')).toBeDisabled(),
+    )
+    expect(within(panel).getByTestId('superbot-memory-edit-mem-u1')).toBeDisabled()
+    expect(within(panel).getByTestId('superbot-memory-delete-mem-s1')).toBeDisabled()
+    expect(within(panel).getByTestId('superbot-memory-promote-mem-s1')).toBeDisabled()
+    expect(within(panel).getByTestId('superbot-memory-mem-u1')).toBeInTheDocument()
+    expect(within(panel).getByTestId('superbot-side-memory-counts')).toHaveTextContent(
+      '长期 1 · 会话 1 · 启用 2',
+    )
+    expect(panel).toHaveAttribute('aria-busy', 'true')
+    expect(host.commands('memory_delete')).toHaveLength(1)
+  })
+
+  it('promotes a session row to long-term memory and drops the session record', async () => {
+    const host = installHost({
+      snapshot: baseSnapshot(),
+      schedules: scheduleView([]),
+      memory: memoryOverview(),
+    })
+    const { user, panel } = await openMemoryTab()
+    const sessionRow = within(panel).getByTestId('superbot-memory-mem-s1')
+    expect(within(sessionRow).getByTestId('superbot-memory-promote-mem-s1')).toBeInTheDocument()
+    await user.click(within(sessionRow).getByTestId('superbot-memory-promote-mem-s1'))
+
+    await waitFor(() => expect(host.commands('memory_save')).toHaveLength(1))
+    await waitFor(() => expect(host.commands('memory_delete')).toHaveLength(1))
+    expect(host.commands('memory_save')[0]?.args).toMatchObject({
+      memory: { scope: 'user', kind: 'fact', text: '发布窗口定在周四晚八点。' },
+    })
+    expect(host.commands('memory_delete')[0]?.args).toMatchObject({ id: 'mem-s1' })
+    const mutations = host.calls
+      .filter((call) => call.command === 'memory_save' || call.command === 'memory_delete')
+      .map((call) => call.command)
+    expect(mutations).toEqual(['memory_save', 'memory_delete'])
+
+    await waitFor(() => expect(within(panel).queryByTestId('superbot-memory-mem-s1')).toBeNull())
+    const promoted = within(panel).getByTestId('superbot-memory-mem-2')
+    expect(promoted).toHaveTextContent('发布窗口定在周四晚八点。')
+    expect(promoted).toHaveAttribute('data-scope', 'user')
+    expect(within(panel).getByTestId('superbot-side-memory-counts')).toHaveTextContent(
+      '长期 2 · 会话 0 · 启用 2',
+    )
+    expect(host.commands('memory_update')).toHaveLength(0)
+  })
+
+  it('keeps the session row and shows a safe error when promote save fails', async () => {
+    const host = installHost({
+      snapshot: baseSnapshot(),
+      schedules: scheduleView([]),
+      memory: memoryOverview(),
+      memorySaveFail: () =>
+        JSON.stringify({ code: 'rejected', message: 'store is read-only' }),
+    })
+    const { user, panel } = await openMemoryTab()
+    await user.click(within(panel).getByTestId('superbot-memory-promote-mem-s1'))
+
+    const error = await within(panel).findByTestId('superbot-side-error')
+    expect(error).toHaveTextContent('操作失败：rejected: store is read-only')
+    expect(host.commands('memory_delete')).toHaveLength(0)
+    expect(within(panel).getByTestId('superbot-memory-mem-s1')).toBeInTheDocument()
+    expect(within(panel).getByTestId('superbot-side-memory-counts')).toHaveTextContent(
+      '长期 1 · 会话 1 · 启用 2',
+    )
+  })
+
+  it('reconciles to the saved overview and reports failure when promote delete fails', async () => {
+    const host = installHost({
+      snapshot: baseSnapshot(),
+      schedules: scheduleView([]),
+      memory: memoryOverview(),
+      memoryDeleteFail: () =>
+        JSON.stringify({ code: 'not_found', message: 'memory "mem-s1" not found' }),
+    })
+    const { user, panel } = await openMemoryTab()
+    await user.click(within(panel).getByTestId('superbot-memory-promote-mem-s1'))
+
+    const error = await within(panel).findByTestId('superbot-side-error')
+    expect(error).toHaveTextContent('操作失败：not_found: memory "mem-s1" not found')
+    await waitFor(() =>
+      expect(within(panel).getByTestId('superbot-side-memory-counts')).toHaveTextContent(
+        '长期 2 · 会话 1 · 启用 3',
+      ),
+    )
+    // The saved row is real host state; the session row stays until delete succeeds.
+    expect(within(panel).getByTestId('superbot-memory-mem-2')).toHaveTextContent(
+      '发布窗口定在周四晚八点。',
+    )
+    expect(within(panel).getByTestId('superbot-memory-mem-s1')).toBeInTheDocument()
+    await waitFor(() =>
+      expect(within(panel).getByTestId('superbot-memory-promote-mem-s1')).not.toBeDisabled(),
+    )
+    expect(host.commands('memory_save')).toHaveLength(1)
+    expect(host.commands('memory_delete')).toHaveLength(1)
+  })
+
+  it('keeps the six-row memory cap and recomputes the truncated count from host state', async () => {
+    const userRows = Array.from({ length: 5 }, (_, index) =>
+      memoryRow({ id: `mem-u${index + 1}`, text: `长期记忆 ${index + 1}` }),
+    )
+    const sessionRows = Array.from({ length: 3 }, (_, index) =>
+      memoryRow({
+        id: `mem-s${index + 1}`,
+        scope: 'session',
+        sessionId: 's1',
+        kind: 'conclusion' as unknown as MemoryRow['kind'],
+        text: `会话结论 ${index + 1}`,
+        source: 'session',
+      }),
+    )
+    installHost({
+      snapshot: baseSnapshot(),
+      schedules: scheduleView([]),
+      memory: memoryOverview({
+        user: userRows,
+        session: sessionRows,
+        counts: { user: 5, session: 3, enabled: 8 },
+      }),
+    })
+    const { user, panel } = await openMemoryTab()
+    expect(within(panel).getAllByRole('listitem')).toHaveLength(6)
+    expect(within(panel).getByTestId('superbot-side-memory-more')).toHaveTextContent('还有 2 条')
+
+    await user.click(within(panel).getByTestId('superbot-memory-delete-mem-u1'))
+    await waitFor(() => expect(within(panel).queryByTestId('superbot-memory-mem-u1')).toBeNull())
+    expect(within(panel).getAllByRole('listitem')).toHaveLength(6)
+    expect(within(panel).getByTestId('superbot-side-memory-counts')).toHaveTextContent(
+      '长期 4 · 会话 3 · 启用 7',
+    )
+    expect(within(panel).getByTestId('superbot-side-memory-more')).toHaveTextContent('还有 1 条')
   })
 })

@@ -3,9 +3,9 @@
 // Four pill tabs over real host data: scheduled tasks (`schedule_overview`),
 // persisted approval decision history (snapshot `approvalHistory`), read-only
 // persona/runtime facts (snapshot + bundled Pi status + model catalog) and
-// memory (`memory_overview`). Nothing here writes host state or fakes an edit:
-// every action either reads an existing host command or navigates to the real
-// settings/schedules page that owns the write.
+// memory (`memory_overview`). Schedules and persona only read; memory rows can
+// be edited, deleted or promoted through the host memory commands the settings
+// page already uses, and every state update comes from the returned overview.
 
 import {
   useCallback,
@@ -21,7 +21,16 @@ import type { Language, MessageKey } from '../../i18n/catalogue'
 import Icon from '../../shell/Icon'
 import { isTauriHost, listenHost } from '../../host/tauri'
 import { loadSchedules, SCHEDULE_EVENT, type ScheduleRecord, type ScheduleView } from '../schedules/client'
-import { loadMemories, memoryError, type MemoryOverview, type MemoryRow } from '../settings/memoryClient'
+import {
+  deleteMemory,
+  loadMemories,
+  memoryError,
+  saveMemory,
+  updateMemory,
+  type MemoryKind,
+  type MemoryOverview,
+  type MemoryRow,
+} from '../settings/memoryClient'
 import { loadCatalog, piRuntimeStatus, type CatalogSnapshot } from '../../catalog/client'
 import { browserPaneMode } from '../chat/browserPane'
 import type {
@@ -60,10 +69,18 @@ const MEMORY_KIND_KEYS: Record<string, MessageKey> = {
   conclusion: 'memory.kind.conclusion',
 }
 
+const MEMORY_EDITABLE_KINDS: Array<{ id: MemoryKind; key: MessageKey }> = [
+  { id: 'preference', key: 'memory.kind.preference' },
+  { id: 'fact', key: 'memory.kind.fact' },
+  { id: 'constraint', key: 'memory.kind.constraint' },
+  { id: 'workflow', key: 'memory.kind.workflow' },
+]
+
 const MAX_SCHEDULE_ROWS = 5
 const MAX_HISTORY_ROWS = 8
 const MAX_MEMORY_ROWS = 6
 const MAX_MEMORY_TEXT_CHARS = 160
+const MAX_MEMORY_EDIT_CHARS = 500
 
 type Translate = (key: MessageKey, params?: Record<string, string | number>) => string
 
@@ -114,6 +131,11 @@ function readScheduleView(raw: unknown): ScheduleView {
     throw new Error('schedule_overview is missing schedules')
   }
   return raw as ScheduleView
+}
+
+function editableMemoryKind(kind: string): MemoryKind {
+  const found = MEMORY_EDITABLE_KINDS.find((entry) => entry.id === kind)
+  return found ? found.id : 'fact'
 }
 
 function readMemoryOverview(raw: unknown): MemoryOverview {
@@ -472,14 +494,318 @@ function PersonaPanel({
   )
 }
 
+type MemoryEditDraft = {
+  id: string
+  text: string
+  kind: MemoryKind
+}
+
+function MemoryReadyPanel({
+  overview,
+  onApply,
+  onManage,
+  t,
+}: {
+  overview: MemoryOverview
+  onApply: (overview: MemoryOverview) => void
+  onManage: () => void
+  t: Translate
+}) {
+  const [editing, setEditing] = useState<MemoryEditDraft | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [actionError, setActionError] = useState('')
+  const busyRef = useRef(false)
+
+  const begin = (): boolean => {
+    if (busyRef.current) return false
+    busyRef.current = true
+    setBusy(true)
+    setActionError('')
+    return true
+  }
+
+  const end = () => {
+    busyRef.current = false
+    setBusy(false)
+  }
+
+  const startEdit = (row: MemoryRow) => {
+    if (busyRef.current) return
+    setActionError('')
+    setEditing({ id: row.id, text: row.text, kind: editableMemoryKind(row.kind) })
+  }
+
+  const saveEdit = async (row: MemoryRow) => {
+    if (!editing || editing.id !== row.id) return
+    const text = editing.text.trim()
+    if (!text || !begin()) return
+    try {
+      const next = readMemoryOverview(await updateMemory(row.id, { text, kind: editing.kind }))
+      onApply(next)
+      setEditing(null)
+    } catch (cause) {
+      setActionError(memoryError(cause))
+    } finally {
+      end()
+    }
+  }
+
+  const remove = async (row: MemoryRow) => {
+    if (!begin()) return
+    try {
+      const next = readMemoryOverview(await deleteMemory(row.id))
+      onApply(next)
+      if (editing?.id === row.id) setEditing(null)
+    } catch (cause) {
+      setActionError(memoryError(cause))
+    } finally {
+      end()
+    }
+  }
+
+  // Promote copies the session conclusion into long-term memory first, then
+  // drops the session row. Each returned overview is applied as it arrives, so
+  // a delete failure after a successful save keeps the real saved state.
+  const promote = async (row: MemoryRow) => {
+    if (!begin()) return
+    try {
+      const saved = readMemoryOverview(
+        await saveMemory({ scope: 'user', kind: 'fact', text: row.text }),
+      )
+      onApply(saved)
+      const next = readMemoryOverview(await deleteMemory(row.id))
+      onApply(next)
+      if (editing?.id === row.id) setEditing(null)
+    } catch (cause) {
+      setActionError(memoryError(cause))
+    } finally {
+      end()
+    }
+  }
+
+  const userRows = overview.user.slice(0, MAX_MEMORY_ROWS)
+  const remainingForSession = Math.max(0, MAX_MEMORY_ROWS - userRows.length)
+  const sessionRows = overview.session.slice(0, remainingForSession)
+  const shown: MemoryRow[] = [...userRows, ...sessionRows]
+  const total = overview.counts.user + overview.counts.session
+  return (
+    <div
+      className="sb-side-panel"
+      data-testid="superbot-side-memory"
+      aria-busy={busy ? 'true' : 'false'}
+    >
+      <div className="sb-memory-switches" data-testid="superbot-side-memory-switches">
+        <span className={`sb-memory-switch${overview.settings.inject ? ' is-on' : ''}`}>
+          {t('superbot.side.memory.inject')}：
+          {overview.settings.inject ? t('superbot.side.memory.on') : t('superbot.side.memory.off')}
+        </span>
+        <span className={`sb-memory-switch${overview.settings.recordSessions ? ' is-on' : ''}`}>
+          {t('superbot.side.memory.record')}：
+          {overview.settings.recordSessions ? t('superbot.side.memory.on') : t('superbot.side.memory.off')}
+        </span>
+      </div>
+      <p className="sb-side-summary" data-testid="superbot-side-memory-counts">
+        {t('superbot.side.memory.counts', {
+          user: overview.counts.user,
+          session: overview.counts.session,
+          enabled: overview.counts.enabled,
+        })}
+      </p>
+      {actionError ? (
+        <div className="sb-side-state sb-side-error" role="alert" data-testid="superbot-side-error">
+          <span>{t('superbot.side.memory.actionError', { message: actionError })}</span>
+        </div>
+      ) : null}
+      {shown.length === 0 ? (
+        <p className="sb-side-empty" data-testid="superbot-side-memory-empty">
+          {t('superbot.side.memory.empty')}
+        </p>
+      ) : (
+        <ul className="sb-side-list">
+          {shown.map((row) => {
+            const isEditing = editing?.id === row.id
+            return (
+              <li
+                key={`${row.scope}-${row.id}`}
+                className={`sb-side-item sb-side-memory-row${isEditing ? ' is-editing' : ''}`}
+                data-testid={`superbot-memory-${row.id}`}
+                data-scope={row.scope}
+                data-kind={row.kind}
+              >
+                <span className="sb-side-item-icon" aria-hidden="true">
+                  <Icon name="brain" size={14} />
+                </span>
+                <div className="sb-side-item-copy">
+                  {isEditing && editing ? (
+                    <div
+                      className="sb-memory-edit"
+                      onKeyDown={(event) => {
+                        if (event.key !== 'Escape') return
+                        event.preventDefault()
+                        event.stopPropagation()
+                        if (!busy) setEditing(null)
+                      }}
+                    >
+                      <textarea
+                        className="sb-memory-edit-text"
+                        rows={3}
+                        value={editing.text}
+                        maxLength={MAX_MEMORY_EDIT_CHARS}
+                        disabled={busy}
+                        aria-label={t('superbot.side.memory.editText')}
+                        data-testid="superbot-memory-edit-text"
+                        onChange={(event) =>
+                          setEditing({ ...editing, text: event.target.value })
+                        }
+                        onKeyDown={(event) => {
+                          if (
+                            event.key === 'Enter' &&
+                            (event.metaKey || event.ctrlKey) &&
+                            !event.nativeEvent.isComposing
+                          ) {
+                            event.preventDefault()
+                            void saveEdit(row)
+                          }
+                        }}
+                      />
+                      <div className="sb-memory-edit-row">
+                        <label className="sb-memory-edit-field">
+                          <span>{t('superbot.side.memory.kindLabel')}</span>
+                          <select
+                            className="sb-memory-edit-select"
+                            value={editing.kind}
+                            disabled={busy}
+                            aria-label={t('superbot.side.memory.kindLabel')}
+                            data-testid="superbot-memory-edit-kind"
+                            onChange={(event) =>
+                              setEditing({
+                                ...editing,
+                                kind: editableMemoryKind(event.target.value),
+                              })
+                            }
+                          >
+                            {MEMORY_EDITABLE_KINDS.map((entry) => (
+                              <option key={entry.id} value={entry.id}>
+                                {t(entry.key)}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <span className="sb-memory-edit-count">
+                          {t('superbot.side.memory.charCount', {
+                            count: editing.text.length,
+                            max: MAX_MEMORY_EDIT_CHARS,
+                          })}
+                        </span>
+                      </div>
+                      <div className="sb-memory-edit-actions">
+                        <button
+                          type="button"
+                          className="sb-btn sb-btn-sm"
+                          disabled={busy}
+                          data-testid="superbot-memory-edit-cancel"
+                          onClick={() => setEditing(null)}
+                        >
+                          {t('superbot.side.memory.cancel')}
+                        </button>
+                        <button
+                          type="button"
+                          className="sb-btn sb-btn-sm sb-btn-primary"
+                          disabled={busy || !editing.text.trim()}
+                          data-testid="superbot-memory-edit-save"
+                          onClick={() => void saveEdit(row)}
+                        >
+                          <Icon name="check" size={12} />
+                          <span>{t('superbot.side.memory.save')}</span>
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <p className="sb-side-item-meta">
+                        <span className="sb-side-kind">
+                          {MEMORY_KIND_KEYS[row.kind] ? t(MEMORY_KIND_KEYS[row.kind]) : row.kind}
+                        </span>
+                        <span aria-hidden="true"> · </span>
+                        <span>
+                          {row.scope === 'user'
+                            ? t('superbot.side.memory.scopeUser')
+                            : t('superbot.side.memory.scopeSession')}
+                        </span>
+                      </p>
+                      <p className="sb-side-item-text">
+                        {clip(row.text, MAX_MEMORY_TEXT_CHARS)}
+                      </p>
+                      <div className="sb-memory-row-actions">
+                        {row.scope === 'session' ? (
+                          <button
+                            type="button"
+                            className="sb-memory-action is-promote"
+                            disabled={busy}
+                            data-testid={`superbot-memory-promote-${row.id}`}
+                            onClick={() => void promote(row)}
+                          >
+                            <Icon name="upload" size={11} />
+                            <span>{t('superbot.side.memory.promote')}</span>
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="sb-memory-action"
+                          disabled={busy}
+                          data-testid={`superbot-memory-edit-${row.id}`}
+                          onClick={() => startEdit(row)}
+                        >
+                          <Icon name="pen" size={11} />
+                          <span>{t('superbot.side.memory.edit')}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="sb-memory-action is-danger"
+                          disabled={busy}
+                          data-testid={`superbot-memory-delete-${row.id}`}
+                          onClick={() => void remove(row)}
+                        >
+                          <Icon name="trash" size={11} />
+                          <span>{t('superbot.side.memory.delete')}</span>
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+      {total > shown.length ? (
+        <p className="sb-side-more" data-testid="superbot-side-memory-more">
+          {t('superbot.side.memory.more', { count: total - shown.length })}
+        </p>
+      ) : null}
+      <button
+        type="button"
+        className="sb-btn sb-btn-sm sb-side-link"
+        data-testid="superbot-side-memory-manage"
+        onClick={onManage}
+      >
+        <span>{t('superbot.side.memory.manage')}</span>
+        <Icon name="chevron" size={12} />
+      </button>
+    </div>
+  )
+}
+
 function MemoryPanel({
   memory,
   onRetry,
+  onApply,
   onManage,
   t,
 }: {
   memory: LoadState<MemoryOverview>
   onRetry: () => void
+  onApply: (overview: MemoryOverview) => void
   onManage: () => void
   t: Translate
 }) {
@@ -499,77 +825,13 @@ function MemoryPanel({
       />
     )
   }
-  const overview = memory.value
-  const userRows = overview.user.slice(0, MAX_MEMORY_ROWS)
-  const remainingForSession = Math.max(0, MAX_MEMORY_ROWS - userRows.length)
-  const sessionRows = overview.session.slice(0, remainingForSession)
-  const shown: MemoryRow[] = [...userRows, ...sessionRows]
-  const total = overview.counts.user + overview.counts.session
   return (
-    <div className="sb-side-panel" data-testid="superbot-side-memory">
-      <div className="sb-memory-switches" data-testid="superbot-side-memory-switches">
-        <span className={`sb-memory-switch${overview.settings.inject ? ' is-on' : ''}`}>
-          {t('superbot.side.memory.inject')}：
-          {overview.settings.inject ? t('superbot.side.memory.on') : t('superbot.side.memory.off')}
-        </span>
-        <span className={`sb-memory-switch${overview.settings.recordSessions ? ' is-on' : ''}`}>
-          {t('superbot.side.memory.record')}：
-          {overview.settings.recordSessions ? t('superbot.side.memory.on') : t('superbot.side.memory.off')}
-        </span>
-      </div>
-      <p className="sb-side-summary" data-testid="superbot-side-memory-counts">
-        {t('superbot.side.memory.counts', {
-          user: overview.counts.user,
-          session: overview.counts.session,
-          enabled: overview.counts.enabled,
-        })}
-      </p>
-      {shown.length === 0 ? (
-        <p className="sb-side-empty" data-testid="superbot-side-memory-empty">
-          {t('superbot.side.memory.empty')}
-        </p>
-      ) : (
-        <ul className="sb-side-list">
-          {shown.map((row) => (
-            <li
-              key={`${row.scope}-${row.id}`}
-              className="sb-side-item sb-side-memory-row"
-              data-testid={`superbot-memory-${row.id}`}
-              data-scope={row.scope}
-              data-kind={row.kind}
-            >
-              <span className="sb-side-item-icon" aria-hidden="true">
-                <Icon name="brain" size={14} />
-              </span>
-              <div className="sb-side-item-copy">
-                <p className="sb-side-item-meta">
-                  <span className="sb-side-kind">
-                    {MEMORY_KIND_KEYS[row.kind] ? t(MEMORY_KIND_KEYS[row.kind]) : row.kind}
-                  </span>
-                  <span aria-hidden="true"> · </span>
-                  <span>{row.scope === 'user' ? t('superbot.side.memory.scopeUser') : t('superbot.side.memory.scopeSession')}</span>
-                </p>
-                <p className="sb-side-item-text">{clip(row.text, MAX_MEMORY_TEXT_CHARS)}</p>
-              </div>
-            </li>
-          ))}
-        </ul>
-      )}
-      {total > shown.length ? (
-        <p className="sb-side-more" data-testid="superbot-side-memory-more">
-          {t('superbot.side.memory.more', { count: total - shown.length })}
-        </p>
-      ) : null}
-      <button
-        type="button"
-        className="sb-btn sb-btn-sm sb-side-link"
-        data-testid="superbot-side-memory-manage"
-        onClick={onManage}
-      >
-        <span>{t('superbot.side.memory.manage')}</span>
-        <Icon name="chevron" size={12} />
-      </button>
-    </div>
+    <MemoryReadyPanel
+      overview={memory.value}
+      onApply={onApply}
+      onManage={onManage}
+      t={t}
+    />
   )
 }
 
@@ -662,6 +924,10 @@ export default function SuperbotSidebar({
     if (tab !== 'memory') return
     loadMemoryTab()
   }, [tab, revision, loadMemoryTab])
+
+  const applyMemoryOverview = useCallback((overview: MemoryOverview) => {
+    setMemory({ status: 'ready', value: overview })
+  }, [])
 
   const loadPersonaTab = useCallback(() => {
     if (!isTauriHost()) {
@@ -794,6 +1060,7 @@ export default function SuperbotSidebar({
           <MemoryPanel
             memory={memory}
             onRetry={loadMemoryTab}
+            onApply={applyMemoryOverview}
             onManage={() => navigate('/settings#memory')}
             t={t}
           />
