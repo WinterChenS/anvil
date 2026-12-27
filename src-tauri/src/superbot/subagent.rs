@@ -73,6 +73,10 @@ pub(super) const MAX_LABEL_CHARS: usize = 80;
 pub(super) const ALLOWED_DISPATCH_AGENTS: [&str; 2] = ["scout", "reviewer"];
 const MAX_TEXT_CHARS: usize = 4_000;
 const MAX_DISPATCHER_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+/// Bounded concurrent generic subagent dispatches (matches Pi native
+/// `maxActiveAsyncRunsPerSession=2`); browser tasks keep their single-flight
+/// guard in `browser.rs`.
+pub(super) const MAX_ACTIVE_DISPATCHES: usize = 2;
 
 const DISPATCHER_SYSTEM_PROMPT: &str = "You are Anvil's isolated generic subagent dispatcher. You may call only the subagent tool, exactly once, with the exact JSON arguments provided in the user message. Do not call any other tool. After the tool returns, reply with one short line.";
 
@@ -469,9 +473,12 @@ fn register_active(key: &str) -> Result<(Arc<AtomicBool>, String), String> {
             "another generic subagent dispatch is already active ({key}); stop it first"
         ));
     }
-    if let Some(other) = map.keys().next() {
+    if map.len() >= MAX_ACTIVE_DISPATCHES {
+        let mut active: Vec<&str> = map.keys().map(String::as_str).collect();
+        active.sort_unstable();
         return Err(format!(
-            "another generic subagent dispatch is already active ({other}); only one active dispatch is allowed"
+            "generic subagent dispatch limit reached: at most {MAX_ACTIVE_DISPATCHES} active dispatches are allowed (active: {}); stop one first",
+            active.join(", ")
         ));
     }
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1485,4 +1492,112 @@ pub(super) fn cancel(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod active_dispatch_tests {
+    use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    // `active_map` is process-wide, so these tests use unique keys and run one
+    // at a time to avoid interfering with each other.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn serial() -> MutexGuard<'static, ()> {
+        SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn register_active_allows_two_distinct_and_rejects_third() {
+        let _guard = serial();
+        assert_eq!(MAX_ACTIVE_DISPATCHES, 2);
+        let pid = std::process::id();
+        let k1 = format!("test-active-limit-{pid}-a");
+        let k2 = format!("test-active-limit-{pid}-b");
+        let k3 = format!("test-active-limit-{pid}-c");
+        unregister_active(&k1);
+        unregister_active(&k2);
+        unregister_active(&k3);
+
+        let (cancel1, returned1) = register_active(&k1).expect("first slot");
+        assert_eq!(returned1, k1);
+        assert!(!cancel1.load(Ordering::SeqCst));
+        let (cancel2, returned2) = register_active(&k2).expect("second slot");
+        assert_eq!(returned2, k2);
+        assert!(!Arc::ptr_eq(&cancel1, &cancel2));
+
+        let error = register_active(&k3).expect_err("third distinct key rejected");
+        assert!(error.contains("at most 2 active dispatches"), "{error}");
+        assert!(error.contains("stop one first"), "{error}");
+        assert!(
+            active_cancel_flag(&k3).is_none(),
+            "rejected key must not reserve a slot"
+        );
+
+        let duplicate = register_active(&k1).expect_err("duplicate key rejected");
+        assert!(duplicate.contains(&format!("already active ({k1})")), "{duplicate}");
+        assert_eq!(
+            active_cancel_flag(&k1).map(|flag| Arc::ptr_eq(&flag, &cancel1)),
+            Some(true),
+            "duplicate rejection must not replace the original cancel flag"
+        );
+
+        unregister_active(&k1);
+        assert!(active_cancel_flag(&k1).is_none());
+        assert!(
+            active_cancel_flag(&k2).is_some(),
+            "unregistering one key must keep the other active slot"
+        );
+        let (cancel3, _) = register_active(&k3).expect("freed slot accepts a new key");
+        assert!(!Arc::ptr_eq(&cancel2, &cancel3));
+        unregister_active(&k2);
+        unregister_active(&k3);
+        assert!(active_cancel_flag(&k2).is_none());
+        assert!(active_cancel_flag(&k3).is_none());
+    }
+
+    #[test]
+    fn active_cancel_flags_and_cleanup_are_independent_per_key() {
+        let _guard = serial();
+        let pid = std::process::id();
+        let k1 = format!("test-active-flags-{pid}-a");
+        let k2 = format!("test-active-flags-{pid}-b");
+        let k3 = format!("test-active-flags-{pid}-c");
+        unregister_active(&k1);
+        unregister_active(&k2);
+        unregister_active(&k3);
+
+        let (flag1, _) = register_active(&k1).expect("first slot");
+        let (flag2, _) = register_active(&k2).expect("second slot");
+        let observed1 = active_cancel_flag(&k1).expect("first flag");
+        let observed2 = active_cancel_flag(&k2).expect("second flag");
+        assert!(Arc::ptr_eq(&observed1, &flag1));
+        assert!(Arc::ptr_eq(&observed2, &flag2));
+
+        observed1.store(true, Ordering::SeqCst);
+        assert!(flag1.load(Ordering::SeqCst));
+        assert!(
+            !flag2.load(Ordering::SeqCst),
+            "cancelling one active dispatch must not cancel the other"
+        );
+        assert!(active_cancel_flag(&k3).is_none());
+
+        unregister_active(&k1);
+        assert!(active_cancel_flag(&k1).is_none());
+        assert!(
+            active_cancel_flag(&k2).is_some(),
+            "unregister must remove only its own key"
+        );
+        let (flag3, _) = register_active(&k3).expect("released slot can be reused");
+        assert!(!flag3.load(Ordering::SeqCst));
+        let duplicate = register_active(&k2).expect_err("duplicate at full capacity");
+        assert!(duplicate.contains("already active"), "{duplicate}");
+
+        unregister_active(&k2);
+        unregister_active(&k3);
+        assert!(active_cancel_flag(&k2).is_none());
+        assert!(active_cancel_flag(&k3).is_none());
+    }
 }

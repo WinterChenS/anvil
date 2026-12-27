@@ -70,6 +70,9 @@ pub(crate) const APPROVAL_TTL_MS: i64 = actions::ACTION_TTL_MS;
 
 const MAX_QUEUED_USER: usize = 32;
 const MAX_QUEUED_RESULTS: usize = 32;
+/// Bounded concurrent generic readonly subagent tasks in active states; matches
+/// Pi native `maxActiveAsyncRunsPerSession=2`. Browser tasks stay single-flight.
+const MAX_ACTIVE_SUBAGENT_TASKS: usize = 2;
 const MAX_PROMPT_CHARS: usize = 36_000;
 const MAX_TASK_DETAIL_CHARS: usize = 4_000;
 const MAX_PROMPT_TASKS: usize = 10;
@@ -2372,15 +2375,24 @@ impl Superbot {
         if name == "dispatch_subagent" {
             let active = {
                 let inner = self.lock();
-                inner.tasks.iter().any(|task| {
-                    task.kind == "subagent"
-                        && matches!(task.status.as_str(), "queued" | "running" | "awaiting_approval")
-                })
+                inner
+                    .tasks
+                    .iter()
+                    .filter(|task| {
+                        task.kind == "subagent"
+                            && matches!(
+                                task.status.as_str(),
+                                "queued" | "running" | "awaiting_approval"
+                            )
+                    })
+                    .count()
             };
-            if active {
+            if active >= MAX_ACTIVE_SUBAGENT_TASKS {
                 self.append_message(
                     "system",
-                    "superbot: 已有一个子代理任务在运行或等待确认，请先停止或等待它完成".to_string(),
+                    format!(
+                        "superbot: 子代理任务已达上限（最多 {MAX_ACTIVE_SUBAGENT_TASKS} 个在运行或等待确认），请等待或停止其中一个后再试"
+                    ),
                     at,
                 );
                 return;

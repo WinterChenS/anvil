@@ -1,5 +1,5 @@
 //! PI-SUBAGENT-08 coordinator tests for the restricted `dispatch_subagent`
-//! action: UI-only one-time approval, single active dispatch, sync result
+//! action: UI-only one-time approval, bounded two active dispatches, sync result
 //! ordering behind user input, async queued result/user priority, explicit
 //! stop/disable/shutdown cleanup and unchanged legacy action semantics.
 //!
@@ -437,17 +437,18 @@ fn enable(sb: &Superbot, now: i64) {
 }
 
 #[test]
-fn dispatch_requires_ui_approval_and_serializes_one_active_subagent() {
-    let dir = scratch("approval-serial");
+fn dispatch_requires_ui_approval_and_bounds_two_active_subagents() {
+    let dir = scratch("approval-concurrency");
     let (sb, backend, inspect, reasoner, prompts) = make(&dir);
     let now = 1_000_000;
     enable(&sb, now);
 
     reasoner.push_value(dispatch_operation("sync"));
-    // Second user turn tries to dispatch while the first approval is pending.
+    // Second user turn dispatches while the first approval is pending (allowed).
+    reasoner.push_value(dispatch_operation("sync"));
+    // Third user turn attempts another dispatch while two are active (rejected).
     reasoner.push_value(dispatch_operation("sync"));
     reasoner.push_value(json!({ "reply": "已收到子代理结果", "operations": [] }));
-    reasoner.push_value(dispatch_operation("sync"));
     reasoner.push_value(dispatch_operation("sync"));
 
     sb.command(json!({ "type": "send", "text": "先派一个子代理" }), now)
@@ -489,8 +490,8 @@ fn dispatch_requires_ui_approval_and_serializes_one_active_subagent() {
     let error = pi::parse_plan(&forged.to_string()).expect_err("forged approval ops rejected");
     assert!(!error.is_empty());
 
-    // A second dispatch attempt while one is awaiting approval is refused before
-    // prepare/token minting (one active dispatch per Super Bot session).
+    // A second dispatch while the first is awaiting approval is allowed
+    // (bounded concurrency of 2), creating an independent approval/task.
     sb.command(json!({ "type": "send", "text": "再派一个" }), now + 10)
         .expect("send second");
     wait_idle(&sb, now + 20);
@@ -498,8 +499,37 @@ fn dispatch_requires_ui_approval_and_serializes_one_active_subagent() {
     let prepare_calls = inspect.prepare_calls.lock().unwrap().clone();
     assert_eq!(
         prepare_calls.iter().filter(|(name, _)| name == "dispatch_subagent").count(),
-        1,
-        "second dispatch must be refused before prepare: {prepare_calls:?}"
+        2,
+        "second active dispatch must be prepared: {prepare_calls:?}"
+    );
+    assert_eq!(snap["approvals"].as_array().unwrap().len(), 2, "{snap}");
+    let second_id = snap["approvals"][1]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let second_task_id = snap["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|task| task["kind"] == json!("subagent"))
+        .nth(1)
+        .expect("second subagent task")
+        ["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // A third dispatch attempt while two are active is refused before
+    // prepare/token minting with a safe system error.
+    sb.command(json!({ "type": "send", "text": "第三个子代理" }), now + 22)
+        .expect("send third");
+    wait_idle(&sb, now + 24);
+    let snap = snapshot(&sb, now + 24);
+    let prepare_calls = inspect.prepare_calls.lock().unwrap().clone();
+    assert_eq!(
+        prepare_calls.iter().filter(|(name, _)| name == "dispatch_subagent").count(),
+        2,
+        "third dispatch must be refused before prepare: {prepare_calls:?}"
     );
     assert!(
         snap["messages"]
@@ -507,10 +537,11 @@ fn dispatch_requires_ui_approval_and_serializes_one_active_subagent() {
             .unwrap()
             .iter()
             .any(|message| message["role"] == json!("system")
-                && message["text"].as_str().unwrap_or("").contains("已有一个子代理任务")),
-        "serialization refusal must be visible: {snap}"
+                && message["text"].as_str().unwrap_or("").contains("最多 2 个")
+                && message["text"].as_str().unwrap_or("").contains("请等待或停止")),
+        "limit refusal must be visible and safe: {snap}"
     );
-    assert_eq!(snap["approvals"].as_array().unwrap().len(), 1);
+    assert_eq!(snap["approvals"].as_array().unwrap().len(), 2, "{snap}");
 
     // Trusted UI approval: one-time execute of the host-held prepared value.
     backend.push_perform_immediate(Ok(sync_subagent_result("run-sync-1")));
@@ -530,7 +561,15 @@ fn dispatch_requires_ui_approval_and_serializes_one_active_subagent() {
     assert!(calls[0].2, "approved=true must reach the host action");
     assert_eq!(calls[0].0, task["id"].as_str().unwrap());
     let snap = snapshot(&sb, now + 40);
-    assert!(snap["approvals"].as_array().unwrap().is_empty());
+    assert_eq!(snap["approvals"].as_array().unwrap().len(), 1, "{snap}");
+    assert_eq!(snap["approvals"][0]["id"], json!(second_id));
+    let still_active = snap["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["id"] == json!(second_task_id))
+        .expect("second task remains");
+    assert_eq!(still_active["status"], json!("awaiting_approval"), "{snap}");
     let completed = snap["tasks"]
         .as_array()
         .unwrap()
@@ -553,28 +592,23 @@ fn dispatch_requires_ui_approval_and_serializes_one_active_subagent() {
     );
     assert_eq!(inspect.perform_calls.lock().unwrap().len(), 1);
 
-    // Rejection stops the task without starting anything.
+    // Rejecting the remaining approval stops its task without starting it.
     wait_idle(&sb, now + 60);
-    sb.command(json!({ "type": "send", "text": "再来一个" }), now + 60)
-        .expect("send reject case");
-    wait_idle(&sb, now + 60);
-    let snap = snapshot(&sb, now + 60);
-    let reject_id = snap["approvals"][0]["id"].as_str().unwrap().to_string();
     sb.command(
-        json!({ "type": "decide", "id": reject_id, "approve": false }),
+        json!({ "type": "decide", "id": second_id, "approve": false }),
         now + 70,
     )
     .expect("reject");
     wait_idle(&sb, now + 70);
     assert_eq!(inspect.perform_calls.lock().unwrap().len(), 1);
-    assert!(
-        snapshot(&sb, now + 70)["tasks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|task| task["kind"] == json!("subagent") && task["status"] == json!("stopped")),
-        "rejection must be recorded"
-    );
+    let snap = snapshot(&sb, now + 70);
+    let rejected = snap["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["id"] == json!(second_task_id))
+        .expect("rejected task recorded");
+    assert_eq!(rejected["status"], json!("stopped"), "{snap}");
 
     // Expiry runs nothing and stops the waiting task.
     sb.command(json!({ "type": "send", "text": "过期测试" }), now + 80)
@@ -593,6 +627,218 @@ fn dispatch_requires_ui_approval_and_serializes_one_active_subagent() {
         .expect_err("expired dispatch approval must be refused");
     assert!(error.contains("过期"), "{error}");
     assert_eq!(inspect.perform_calls.lock().unwrap().len(), 1);
+
+    sb.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dispatch_bounds_two_active_stops_one_and_never_resurrects_stopped_result() {
+    let dir = scratch("concurrency-slot");
+    let (sb, backend, inspect, reasoner, prompts) = make(&dir);
+    let now = 1_000_000;
+    enable(&sb, now);
+
+    // Three dispatches: A waits for approval, B is the second active slot, and
+    // C is dispatched after A is stopped and its slot is released.
+    reasoner.push_value(dispatch_operation("sync"));
+    reasoner.push_value(dispatch_operation("sync"));
+    reasoner.push_value(dispatch_operation("sync"));
+
+    sb.command(json!({ "type": "send", "text": "第一个子代理" }), now)
+        .expect("send first");
+    wait_idle(&sb, now);
+    let snap = snapshot(&sb, now);
+    let first_id = snap["approvals"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let first_task_id = snap["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["kind"] == json!("subagent"))
+        .expect("first task")
+        ["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (perform_started_tx, perform_started_rx) = mpsc::channel();
+    let (perform_release_tx, perform_release_rx) = mpsc::channel();
+    backend.push_perform_blocked(perform_started_tx, perform_release_rx);
+    sb.command(
+        json!({ "type": "decide", "id": first_id, "approve": true }),
+        now + 10,
+    )
+    .expect("approve first");
+    perform_started_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("blocked perform started");
+    let running = snapshot(&sb, now + 12)["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["id"] == json!(first_task_id))
+        .cloned()
+        .expect("running task");
+    assert_eq!(running["status"], json!("running"));
+
+    // Second dispatch while the first is running is allowed (two active slots).
+    sb.command(json!({ "type": "send", "text": "第二个子代理" }), now + 15)
+        .expect("send second");
+    assert!(
+        wait_until(
+            || {
+                let snap = snapshot(&sb, now + 15);
+                let approvals = snap["approvals"].as_array().unwrap().len();
+                let subagents = snap["tasks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|task| task["kind"] == json!("subagent"))
+                    .count();
+                approvals == 1 && subagents == 2
+            },
+            4000
+        ),
+        "second active dispatch must be prepared while the first runs"
+    );
+    let snap = snapshot(&sb, now + 15);
+    let second_id = snap["approvals"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let second_task_id = snap["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|task| task["kind"] == json!("subagent"))
+        .nth(1)
+        .expect("second task")
+        ["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        snap["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["id"] == json!(second_task_id))
+            .expect("second task")
+            ["status"],
+        json!("awaiting_approval")
+    );
+
+    // Stopping the running first dispatch releases only its own slot.
+    sb.command(
+        json!({ "type": "stop", "taskId": first_task_id }),
+        now + 20,
+    )
+    .expect("stop first");
+    let snap = snapshot(&sb, now + 20);
+    let stopped = snap["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["id"] == json!(first_task_id))
+        .cloned()
+        .expect("stopped task");
+    assert_eq!(stopped["status"], json!("stopped"));
+    let cancels = inspect.cancels.lock().unwrap().clone();
+    assert!(
+        cancels
+            .iter()
+            .any(|(task, run)| task == &first_task_id && run.is_none()),
+        "stop must cancel the stopped dispatch: {cancels:?}"
+    );
+    assert_eq!(
+        snap["approvals"].as_array().unwrap().len(),
+        1,
+        "only the other task's approval remains: {snap}"
+    );
+    assert_eq!(snap["approvals"][0]["id"], json!(second_id));
+
+    // A late result for the stopped task is discarded and never resurrects it.
+    perform_release_tx
+        .send(Ok(json!({
+            "ok": true,
+            "action": "dispatch_subagent",
+            "kind": "subagent",
+            "mode": "sync",
+            "state": "completed",
+            "runId": "run-stopped-a",
+            "ownerSession": "superbot:main",
+            "agent": "scout",
+            "model": "fixture/family/model-a",
+            "thinking": "low",
+            "text": "停止后迟到结果-不应出现",
+            "summary": "子代理(scout,sync) 已完成"
+        })))
+        .expect("release stopped perform");
+    assert!(
+        wait_until(|| snapshot(&sb, now + 25)["busy"] == json!(false), 4000),
+        "executor must finish the stopped dispatch"
+    );
+    let snap = snapshot(&sb, now + 25);
+    let stopped = snap["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["id"] == json!(first_task_id))
+        .cloned()
+        .expect("stopped task");
+    assert_eq!(stopped["status"], json!("stopped"), "{snap}");
+    assert!(
+        !prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|prompt| prompt.contains("停止后迟到结果-不应出现")),
+        "stopped dispatch result must never reach the main Bot"
+    );
+
+    // The freed slot accepts a new dispatch while the other active task stays.
+    sb.command(json!({ "type": "send", "text": "第三个子代理" }), now + 30)
+        .expect("send third");
+    wait_idle(&sb, now + 30);
+    let snap = snapshot(&sb, now + 30);
+    let prepare_calls = inspect.prepare_calls.lock().unwrap().clone();
+    assert_eq!(
+        prepare_calls
+            .iter()
+            .filter(|(name, _)| name == "dispatch_subagent")
+            .count(),
+        3,
+        "new dispatch after stopping one must be prepared: {prepare_calls:?}"
+    );
+    assert_eq!(snap["approvals"].as_array().unwrap().len(), 2, "{snap}");
+    let surviving = snap["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["id"] == json!(second_task_id))
+        .cloned()
+        .expect("surviving task");
+    assert_eq!(
+        surviving["status"],
+        json!("awaiting_approval"),
+        "stopping one active task must not disturb the other: {snap}"
+    );
+    let active_subagents = snap["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|task| {
+            task["kind"] == json!("subagent")
+                && matches!(
+                    task["status"].as_str(),
+                    Some("queued" | "running" | "awaiting_approval")
+                )
+        })
+        .count();
+    assert_eq!(active_subagents, 2, "{snap}");
 
     sb.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
