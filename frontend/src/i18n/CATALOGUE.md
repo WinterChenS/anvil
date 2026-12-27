@@ -1227,6 +1227,26 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.role.system` | 系统 | System |
 | `superbot.composer.label` | 给超级 Bot 的消息 | Message to Super Bot |
 | `superbot.send` | 发送 | Send |
+| `superbot.stop` | 停止 | Stop |
+| `superbot.menu.label` | 消息操作 | Message actions |
+| `superbot.menu.today` | 今天 | Today |
+| `superbot.menu.open` | 更多操作 | More actions |
+| `superbot.menu.react` | 回应 {emoji} | React with {emoji} |
+| `superbot.menu.reactions` | 快捷回应 | Quick reactions |
+| `superbot.menu.moreReactions` | 更多回应 | More reactions |
+| `superbot.menu.reply` | 回复 | Reply |
+| `superbot.menu.copy` | 复制 | Copy |
+| `superbot.menu.copySelection` | 复制选中文字 | Copy selected text |
+| `superbot.reply.preview` | 回复 {role} | Replying to {role} |
+| `superbot.reply.quote` | > 回复 {role}：{snippet} | > Replying to {role}: {snippet} |
+| `superbot.reply.cancel` | 取消回复 | Cancel reply |
+| `superbot.copy.done` | 已复制 | Copied |
+| `superbot.copy.failed` | 复制失败 | Copy failed |
+| `superbot.download.saved` | 已保存到 {path} | Saved to {path} |
+| `superbot.download.failed` | 下载失败：{message} | Download failed: {message} |
+| `superbot.attachment.downloadAction` | 下载 | Download |
+| `superbot.attachment.download` | 下载 {name} | Download {name} |
+| `superbot.reaction.remove` | 移除回应 {emoji} | Remove reaction {emoji} |
 | `superbot.jump.latest` | 回到最新 | Jump to latest |
 | `superbot.send.disabledHint` | 启用后才能发送。 | Enable Super Bot to send. |
 | `superbot.composer.addAttachment` | 添加文件或文件夹 | Add files or folders |
@@ -1257,7 +1277,7 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.task.steerPlaceholder` | 只给这个任务补充要求 | Add a requirement for this task only |
 | `superbot.task.steerSend` | 补充 | Steer |
 | `superbot.taskDebug.label` | 显示任务调试信息 | Show task debug details |
-| `superbot.taskDebug.hint` | 默认关闭。开启后任务卡显示原始详情、步骤、计划与补充输入；关闭时只保留标题、状态、附件与操作。 | Off by default. When on, task cards show raw detail, steps, plan and steering input; when off they keep only the title, status, attachments and actions. |
+| `superbot.taskDebug.hint` | 默认关闭。关闭时不显示任务卡，只保留凭证、定时任务、文件、图片和 HTML 等富附件卡片；开启后显示完整任务卡（标题、状态、详情、步骤、计划、补充输入与操作）。 | Off by default. When off, task cards are not shown and only rich attachment cards (credential, schedule, file, image and HTML) stay visible; when on, full task cards show title, status, detail, steps, plan, steering input and actions. |
 | `superbot.rail.resize` | 拖动调整右侧栏宽度 | Drag to resize the right pane |
 | `superbot.task.stop` | 停止任务 | Stop task |
 | `superbot.task.handoff` | 交还给我 | Hand off |

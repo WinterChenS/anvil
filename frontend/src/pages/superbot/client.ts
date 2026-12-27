@@ -117,6 +117,8 @@ export interface SuperbotTask {
   tabId?: string
   /** Native subagent run id bound by the host after dispatch starts. */
   runId?: string
+  /** Delegated live session id; lets the host steer/stop a session-backed action. */
+  sessionId?: string
   /** Host-derived attachment cards; unknown future kinds are ignored here. */
   attachments?: SuperbotAttachment[]
   /**
@@ -435,6 +437,12 @@ function readTask(value: unknown, index: number): SuperbotTask {
   if (raw.runId !== undefined) {
     if (typeof raw.runId !== 'string') throw invalid(`tasks[${index}].runId must be a string`)
     task.runId = raw.runId
+  }
+  if (raw.sessionId !== undefined) {
+    if (typeof raw.sessionId !== 'string') {
+      throw invalid(`tasks[${index}].sessionId must be a string`)
+    }
+    task.sessionId = raw.sessionId
   }
   if (raw.attachments !== undefined) {
     if (!Array.isArray(raw.attachments)) {

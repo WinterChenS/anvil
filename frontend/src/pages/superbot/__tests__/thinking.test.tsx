@@ -316,6 +316,7 @@ describe('busy operation derived from the host snapshot', () => {
 
 describe('thinking placeholder', () => {
   it('renders a quiet pill with the operation emoji and three separate dot spans while busy', async () => {
+    window.localStorage.setItem('anvil.superbot.taskDebug', '1')
     const host = installHost(
       snapshot({
         busy: true,

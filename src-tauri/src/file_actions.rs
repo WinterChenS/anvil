@@ -3,7 +3,8 @@
 //! A model names the files it wrote or read as plain text. The page shows each
 //! one as a chip, and the chip's menu is the reader's shortcut into the system:
 //! read the file here, open it in its own application, show it in the file
-//! manager, put the file or its path on the clipboard.
+//! manager, put the file or its path on the clipboard, or save a copy to the
+//! user's Downloads folder.
 //!
 //! Every command here takes one path and nothing else, because that path comes
 //! from model output. Three rules keep it from becoming a way to run something:
@@ -16,6 +17,9 @@
 //!   argument, never inside a shell string. A path containing `&&`, `;` or a
 //!   quote is then just an unusual file name.
 
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use anvil_session::preview::FilePreview;
@@ -93,6 +97,98 @@ pub async fn path_copy(path: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || copy_file(&target))
         .await
         .map_err(|error| format!("copy file: {error}"))?
+}
+
+/// Copy one existing file into the user's Downloads folder without overwriting.
+///
+/// A download is a real copy, not a move or an open: the original file keeps
+/// its place, and an existing Downloads file with the same name is never
+/// replaced. The returned path is the file actually written, so the UI can tell
+/// the reader where it landed.
+#[tauri::command]
+pub async fn path_download(path: String) -> Result<String, String> {
+    let target = regular_file(&path)?;
+    let downloads = downloads_dir()?;
+    tauri::async_runtime::spawn_blocking(move || copy_into_downloads(&target, &downloads))
+        .await
+        .map_err(|error| format!("download file: the copy ended unexpectedly: {error}"))?
+}
+
+/// The user's Downloads folder, never a caller-chosen destination.
+fn downloads_dir() -> Result<PathBuf, String> {
+    #[cfg(target_os = "windows")]
+    let home = std::env::var_os("USERPROFILE");
+    #[cfg(not(target_os = "windows"))]
+    let home = std::env::var_os("HOME");
+    downloads_dir_from(home)
+}
+
+fn downloads_dir_from(home: Option<OsString>) -> Result<PathBuf, String> {
+    let home = home.filter(|value| !value.is_empty()).ok_or_else(|| {
+        "download file: cannot locate the user home directory (HOME is not set)".to_string()
+    })?;
+    Ok(PathBuf::from(home).join("Downloads"))
+}
+
+/// The next free `name`, `name (1).ext`, `name (2).ext`, ... candidate.
+fn download_candidate_name(file_name: &OsStr, attempt: u32) -> OsString {
+    if attempt == 0 {
+        return file_name.to_os_string();
+    }
+    let path = Path::new(file_name);
+    let mut candidate = path.file_stem().unwrap_or(file_name).to_os_string();
+    candidate.push(format!(" ({attempt})"));
+    if let Some(extension) = path.extension() {
+        candidate.push(".");
+        candidate.push(extension);
+    }
+    candidate
+}
+
+/// Copy `source` into `downloads` under a unique name and return the saved path.
+///
+/// Kept free of host/process state so tests exercise the real copy rules in an
+/// isolated temporary directory instead of the reader's Downloads folder.
+fn copy_into_downloads(source: &Path, downloads: &Path) -> Result<String, String> {
+    fs::create_dir_all(downloads).map_err(|error| {
+        format!(
+            "download file: cannot create {}: {error}",
+            downloads.display()
+        )
+    })?;
+    let name = source
+        .file_name()
+        .ok_or_else(|| format!("{} has no file name", source.display()))?;
+    let mut input = fs::File::open(source)
+        .map_err(|error| format!("download file: cannot open {}: {error}", source.display()))?;
+    for attempt in 0..10_000u32 {
+        let candidate = downloads.join(download_candidate_name(name, attempt));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut output) => {
+                if let Err(error) = io::copy(&mut input, &mut output) {
+                    drop(output);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(format!(
+                        "download file: cannot write {}: {error}",
+                        candidate.display()
+                    ));
+                }
+                return Ok(candidate.display().to_string());
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!(
+                    "download file: cannot create {}: {error}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err("download file: could not choose a free file name".to_string())
 }
 
 /// The platform's own "copy this file" step.
@@ -181,6 +277,17 @@ fn existing_file(path: &str) -> Result<PathBuf, String> {
     Ok(target)
 }
 
+/// A path that is an existing regular file, not a directory or a link to one.
+fn regular_file(path: &str) -> Result<PathBuf, String> {
+    let target = existing_file(path)?;
+    let metadata = fs::metadata(&target)
+        .map_err(|error| format!("{} cannot be read: {error}", target.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("{} is not a regular file", target.display()));
+    }
+    Ok(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,5 +318,101 @@ mod tests {
         let resolved = existing_file(&file.to_string_lossy()).expect("accepted");
         assert_eq!(resolved, file);
         let _ = std::fs::remove_file(&file);
+    }
+
+    fn scratch(label: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-file-actions-{label}-{}-{stamp}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create scratch");
+        dir
+    }
+
+    #[test]
+    fn download_copies_with_unique_names_and_never_overwrites() {
+        let root = scratch("download-copy");
+        let source_dir = root.join("source");
+        let downloads = root.join("Downloads");
+        fs::create_dir_all(&source_dir).expect("create source dir");
+        let source = source_dir.join("report.pdf");
+        fs::write(&source, "first copy").expect("write source");
+
+        let first = copy_into_downloads(&source, &downloads).expect("first copy");
+        assert_eq!(PathBuf::from(&first), downloads.join("report.pdf"));
+        assert_eq!(fs::read_to_string(&first).expect("read first"), "first copy");
+
+        let second = copy_into_downloads(&source, &downloads).expect("second copy");
+        assert_eq!(PathBuf::from(&second), downloads.join("report (1).pdf"));
+        assert_eq!(fs::read_to_string(&second).expect("read second"), "first copy");
+        assert_eq!(fs::read_to_string(downloads.join("report.pdf")).expect("kept"), "first copy");
+
+        fs::write(downloads.join("report (1).pdf"), "existing").expect("seed existing");
+        let third = copy_into_downloads(&source, &downloads).expect("third copy");
+        assert_eq!(PathBuf::from(&third), downloads.join("report (2).pdf"));
+        assert_eq!(
+            fs::read_to_string(downloads.join("report (1).pdf")).expect("kept existing"),
+            "existing"
+        );
+        assert_eq!(fs::read_to_string(&source).expect("source kept"), "first copy");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn download_creates_the_downloads_folder_and_handles_extensionless_names() {
+        let root = scratch("download-folder");
+        let source_dir = root.join("source");
+        fs::create_dir_all(&source_dir).expect("create source dir");
+        let source = source_dir.join("notes");
+        fs::write(&source, "note").expect("write source");
+        let downloads = root.join("nested").join("Downloads");
+        assert!(!downloads.exists());
+
+        let first = copy_into_downloads(&source, &downloads).expect("first copy");
+        assert!(downloads.is_dir());
+        assert_eq!(PathBuf::from(&first), downloads.join("notes"));
+        let second = copy_into_downloads(&source, &downloads).expect("second copy");
+        assert_eq!(PathBuf::from(&second), downloads.join("notes (1)"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn download_refuses_missing_relative_and_directory_paths() {
+        let root = scratch("download-refuse");
+        let directory = root.join("folder");
+        fs::create_dir_all(&directory).expect("create dir");
+
+        let relative = regular_file("notes/report.pdf").expect_err("relative refused");
+        assert!(relative.contains("absolute"), "{relative}");
+        let missing_path = root.join("missing.pdf");
+        let missing = regular_file(&missing_path.to_string_lossy()).expect_err("missing refused");
+        assert!(missing.contains("no longer exists"), "{missing}");
+        let dir = regular_file(&directory.to_string_lossy()).expect_err("dir refused");
+        assert!(dir.contains("not a regular file"), "{dir}");
+
+        #[cfg(unix)]
+        {
+            let link = root.join("dir-link");
+            std::os::unix::fs::symlink(&directory, &link).expect("symlink dir");
+            let linked = regular_file(&link.to_string_lossy()).expect_err("symlink dir refused");
+            assert!(linked.contains("not a regular file"), "{linked}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn download_reports_a_missing_or_empty_home_directory() {
+        for home in [None, Some(OsString::new())] {
+            let error = downloads_dir_from(home).expect_err("missing home refused");
+            assert!(error.contains("home directory"), "{error}");
+        }
+        let resolved = downloads_dir_from(Some(OsString::from("C:/Users/reader")))
+            .expect("home resolves");
+        assert_eq!(resolved, PathBuf::from("C:/Users/reader").join("Downloads"));
     }
 }

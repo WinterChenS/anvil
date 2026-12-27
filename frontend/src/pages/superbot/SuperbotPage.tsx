@@ -19,6 +19,7 @@ import {
   type DragEvent as ReactDragEvent,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
 } from 'react'
 import { useI18n } from '../../i18n/LanguageProvider'
 import type { Language, MessageKey } from '../../i18n/catalogue'
@@ -59,6 +60,7 @@ import {
   type SuperbotCredentialAttachment,
   type SuperbotCredentialResult,
   type SuperbotFileAttachment,
+  type SuperbotMessage,
   type SuperbotScheduleAttachment,
   type SuperbotSnapshot,
   type SuperbotTask,
@@ -94,6 +96,14 @@ import {
   type ScheduleInlineController,
 } from './scheduleInline'
 import SuperbotSidebar, { type SidebarCommand, type SidebarTab } from './SuperbotSidebar'
+import {
+  MessageMenu,
+  readSuperbotReactions,
+  writeSuperbotReactions,
+  type MessageMenuRole,
+  type MessageMenuTarget,
+  type ReactionMap,
+} from './MessageMenu'
 import {
   buildSuperbotTimeline,
   SYNTHETIC_APPROVAL_ATTACH,
@@ -319,6 +329,25 @@ type AttachmentSegment =
 
 type SavedCredentialState = Record<string, { savedAt: number; savedFields: string[] }>
 
+type ReplyTarget = { messageId: string; role: MessageMenuRole; snippet: string }
+
+function replySnippet(text: string): string {
+  return text.replace(/\s+/g, ' ').trim().slice(0, 160)
+}
+
+function selectedTextInRow(row: HTMLElement | null): string {
+  if (!row) return ''
+  const selection = window.getSelection()
+  if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return ''
+  const text = selection.toString().trim()
+  if (!text) return ''
+  const range = selection.getRangeAt(0)
+  const node = range.commonAncestorContainer
+  const element = node.nodeType === Node.TEXT_NODE ? node.parentElement : (node as Element | null)
+  if (!element || !row.contains(element)) return ''
+  return text
+}
+
 function groupTaskAttachments(attachments: SuperbotSnapshot['tasks'][number]['attachments']): AttachmentSegment[] {
   const list = attachments ?? []
   const images = list.filter(
@@ -416,6 +445,7 @@ function TaskAttachments({
   onOpenImage,
   onOpenFile,
   onRevealFile,
+  onDownloadFile,
   onOpenCredential,
   scheduleInline,
   t,
@@ -429,6 +459,7 @@ function TaskAttachments({
   onOpenImage: (attachment: SuperbotFileAttachment) => void
   onOpenFile: (attachment: SuperbotFileAttachment) => void
   onRevealFile: (attachment: SuperbotFileAttachment) => void
+  onDownloadFile: (attachment: SuperbotFileAttachment) => void
   onOpenCredential: (attachment: SuperbotCredentialAttachment) => void
   scheduleInline: ScheduleInlineController
   t: Translate
@@ -487,6 +518,19 @@ function TaskAttachments({
                   </span>
                 </span>
               </button>
+              <div className="sb-attach-html-actions">
+                <button
+                  type="button"
+                  className="sb-btn sb-btn-sm sb-btn-ghost"
+                  data-testid={`superbot-attachment-download-${taskId}-${segment.index}`}
+                  aria-label={t('superbot.attachment.download', { name: attachment.name })}
+                  disabled={!attachment.path.trim()}
+                  onClick={() => onDownloadFile(attachment)}
+                >
+                  <Icon name="download" size={12} />
+                  <span>{t('superbot.attachment.downloadAction')}</span>
+                </button>
+              </div>
             </article>
           )
         }
@@ -502,15 +546,30 @@ function TaskAttachments({
                 {segment.attachments.map((attachment, offset) => {
                   const originalIndex = segment.index + offset
                   return (
-                    <AttachmentImageThumb
+                    <div
                       key={`${attachment.path}-${originalIndex}`}
-                      taskId={taskId}
-                      attachment={attachment}
-                      index={originalIndex}
-                      loadImage={loadImage}
-                      onOpenImage={onOpenImage}
-                      t={t}
-                    />
+                      className="sb-attach-thumb-wrap"
+                    >
+                      <AttachmentImageThumb
+                        taskId={taskId}
+                        attachment={attachment}
+                        index={originalIndex}
+                        loadImage={loadImage}
+                        onOpenImage={onOpenImage}
+                        t={t}
+                      />
+                      <button
+                        type="button"
+                        className="sb-attach-thumb-download"
+                        data-testid={`superbot-attachment-download-${taskId}-${originalIndex}`}
+                        aria-label={t('superbot.attachment.download', { name: attachment.name })}
+                        title={t('superbot.attachment.downloadAction')}
+                        disabled={!attachment.path.trim()}
+                        onClick={() => onDownloadFile(attachment)}
+                      >
+                        <Icon name="download" size={12} />
+                      </button>
+                    </div>
                   )
                 })}
               </div>
@@ -584,6 +643,16 @@ function TaskAttachments({
               >
                 {t('superbot.attachment.file.reveal')}
               </button>
+              <button
+                type="button"
+                className="sb-btn sb-btn-sm sb-btn-ghost"
+                data-testid={`superbot-attachment-download-${taskId}-${segment.index}`}
+                disabled={missing}
+                onClick={() => onDownloadFile(attachment)}
+              >
+                <Icon name="download" size={12} />
+                <span>{t('superbot.attachment.downloadAction')}</span>
+              </button>
             </div>
           </article>
         )
@@ -604,6 +673,7 @@ function TaskCard({
   onOpenImage,
   onOpenFile,
   onRevealFile,
+  onDownloadFile,
   onOpenCredential,
   scheduleInline,
   debug,
@@ -619,6 +689,7 @@ function TaskCard({
   onOpenImage: (attachment: SuperbotFileAttachment) => void
   onOpenFile: (attachment: SuperbotFileAttachment) => void
   onRevealFile: (attachment: SuperbotFileAttachment) => void
+  onDownloadFile: (attachment: SuperbotFileAttachment) => void
   onOpenCredential: (attachment: SuperbotCredentialAttachment) => void
   scheduleInline: ScheduleInlineController
   debug: boolean
@@ -632,6 +703,28 @@ function TaskCard({
   const statusLabel = statusKey ? t(statusKey) : t('superbot.task.status.unknown', { status: task.status })
   const interrupted = task.detail.includes('interrupted by restart')
   const steerKey = `steer:${task.id}`
+  // Debug off: task cards are host debug detail. Only rich user-facing
+  // attachment cards (credential, schedule, file, image, HTML) render; a
+  // generic task with no attachments renders nothing at all.
+  const attachments = (
+    <TaskAttachments
+      taskId={task.id}
+      attachments={task.attachments}
+      language={language}
+      loadImage={loadImage}
+      credentialSaved={credentialSaved}
+      onOpenHtml={onOpenHtml}
+      onOpenImage={onOpenImage}
+      onOpenFile={onOpenFile}
+      onRevealFile={onRevealFile}
+      onDownloadFile={onDownloadFile}
+      onOpenCredential={onOpenCredential}
+      scheduleInline={scheduleInline}
+      t={t}
+    />
+  )
+  if (!debug) return attachments
+  const canSteer = live && (liveBrowser || (task.kind === 'action' && Boolean(task.sessionId)))
 
   const submitSteer = async () => {
     if (!steerText.trim()) return
@@ -641,11 +734,11 @@ function TaskCard({
 
   return (
     <article
-      className={`sb-task${live ? ' is-live' : ''}${debug ? '' : ' is-compact'}`}
+      className={`sb-task${live ? ' is-live' : ''}`}
       data-testid={`superbot-task-${task.id}`}
       data-status={task.status}
       data-kind={task.kind}
-      data-debug={debug ? 'true' : 'false'}
+      data-debug="true"
     >
       <header className="sb-task-head">
         <span className="sb-task-kind" aria-hidden="true">
@@ -659,39 +752,26 @@ function TaskCard({
           </span>
         </span>
       </header>
-      {debug && task.detail ? <p className="sb-task-detail selectable">{task.detail}</p> : null}
-      <TaskAttachments
-        taskId={task.id}
-        attachments={task.attachments}
-        language={language}
-        loadImage={loadImage}
-        credentialSaved={credentialSaved}
-        onOpenHtml={onOpenHtml}
-        onOpenImage={onOpenImage}
-        onOpenFile={onOpenFile}
-        onRevealFile={onRevealFile}
-        onOpenCredential={onOpenCredential}
-        scheduleInline={scheduleInline}
-        t={t}
-      />
-      {debug && interrupted ? (
+      {task.detail ? <p className="sb-task-detail selectable">{task.detail}</p> : null}
+      {attachments}
+      {interrupted ? (
         <p className="sb-task-interrupted" data-testid={`superbot-task-interrupted-${task.id}`}>
           {t('superbot.task.interrupted')}
         </p>
       ) : null}
-      {debug && task.step !== undefined ? (
+      {task.step !== undefined ? (
         <p className="sb-task-progress" data-testid={`superbot-task-progress-${task.id}`}>
           {plan.length > 0
             ? t('superbot.task.progress', { step: task.step, total: plan.length })
             : t('superbot.task.step', { step: task.step })}
         </p>
       ) : null}
-      {debug && task.tabId ? (
+      {task.tabId ? (
         <p className="sb-task-tab" data-testid={`superbot-task-tab-${task.id}`}>
           {t('superbot.task.tab', { tabId: task.tabId })}
         </p>
       ) : null}
-      {debug && plan.length > 0 ? (
+      {plan.length > 0 ? (
         <div className="sb-plan">
           <button
             type="button"
@@ -718,7 +798,7 @@ function TaskCard({
       ) : null}
       {live ? (
         <div className="sb-task-actions">
-          {debug && liveBrowser ? (
+          {canSteer ? (
             <form
               className="sb-steer"
               onSubmit={(event: FormEvent) => {
@@ -1037,6 +1117,10 @@ export default function SuperbotPage() {
   const [imagePreviewError, setImagePreviewError] = useState<string | null>(null)
   const [credentialOpen, setCredentialOpen] = useState<SuperbotCredentialAttachment | null>(null)
   const [credentialSaved, setCredentialSaved] = useState<SavedCredentialState>({})
+  const [reactions, setReactions] = useState<ReactionMap>(() => readSuperbotReactions())
+  const [messageMenu, setMessageMenu] = useState<MessageMenuTarget | null>(null)
+  const [replyTarget, setReplyTarget] = useState<ReplyTarget | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
   const imageCacheRef = useRef(new Map<string, Promise<string>>())
   const [browserTabs, setBrowserTabs] = useState<BrowserTabInfo[]>([])
   const [browserActiveId, setBrowserActiveId] = useState<string | null>(null)
@@ -1071,7 +1155,116 @@ export default function SuperbotPage() {
   }, [])
   const scheduleInline = useScheduleInlineController(bumpScheduleSidebar)
 
+  const downloadsByMessage = useMemo(() => {
+    const map = new Map<string, SuperbotFileAttachment[]>()
+    if (!snapshot) return map
+    for (const task of snapshot.tasks) {
+      const anchor = task.anchorMessageId
+      if (typeof anchor !== 'string' || !anchor) continue
+      for (const attachment of task.attachments ?? []) {
+        if (
+          attachment.kind !== 'file' &&
+          attachment.kind !== 'html' &&
+          attachment.kind !== 'image'
+        ) {
+          continue
+        }
+        const list = map.get(anchor) ?? []
+        list.push(attachment)
+        map.set(anchor, list)
+      }
+    }
+    return map
+  }, [snapshot])
+
+  useEffect(() => {
+    if (!notice) return
+    const timer = window.setTimeout(() => setNotice(null), 5000)
+    return () => window.clearTimeout(timer)
+  }, [notice])
+
+  const openMessageMenu = useCallback(
+    (
+      message: {
+        id: string
+        role: string
+        text: string
+        at: number
+        attachments?: SuperbotMessage['attachments']
+      },
+      x: number,
+      y: number,
+      row: HTMLElement | null,
+    ) => {
+      if (message.role !== 'user' && message.role !== 'assistant' && message.role !== 'followup') {
+        return
+      }
+      const userDownloads: SuperbotFileAttachment[] =
+        message.role === 'user'
+          ? (message.attachments ?? [])
+              .filter((attachment) => attachment.kind === 'file')
+              .map((attachment) => ({
+                kind: 'file' as const,
+                name: attachment.name,
+                path: attachment.path,
+                typeLabel: '',
+                ...(attachment.bytes !== undefined ? { bytes: attachment.bytes } : {}),
+              }))
+          : []
+      setMessageMenu({
+        messageId: message.id,
+        role: message.role,
+        text: message.text,
+        at: message.at,
+        x,
+        y,
+        selectedText: selectedTextInRow(row),
+        downloads:
+          message.role === 'user' ? userDownloads : (downloadsByMessage.get(message.id) ?? []),
+      })
+    },
+    [downloadsByMessage],
+  )
+  const closeMessageMenu = useCallback(() => setMessageMenu(null), [])
+  const showNotice = useCallback((message: string) => setNotice(message), [])
+  const toggleReaction = useCallback((messageId: string, emoji: string) => {
+    setReactions((current) => {
+      const existing = current[messageId] ?? []
+      const nextList = existing.includes(emoji)
+        ? existing.filter((item) => item !== emoji)
+        : [...existing, emoji]
+      const next: ReactionMap = { ...current }
+      if (nextList.length === 0) delete next[messageId]
+      else next[messageId] = nextList
+      writeSuperbotReactions(next)
+      return next
+    })
+  }, [])
+  const downloadAttachment = useCallback(
+    async (attachment: SuperbotFileAttachment) => {
+      if (!attachment.path.trim()) {
+        setActionFailure(t('superbot.attachment.file.missing'))
+        return
+      }
+      try {
+        const savedPath = await invokeHost<string>('path_download', { path: attachment.path })
+        setNotice(t('superbot.download.saved', { path: savedPath }))
+      } catch (cause) {
+        setNotice(t('superbot.download.failed', { message: describeSuperbotError(cause) }))
+      }
+    },
+    [t],
+  )
+
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const beginReply = useCallback((target: MessageMenuTarget) => {
+    setReplyTarget({
+      messageId: target.messageId,
+      role: target.role,
+      snippet: replySnippet(target.text),
+    })
+    textareaRef.current?.focus()
+  }, [])
   // IME composition state: Enter inside a composition confirms candidate text
   // and must never send or clear the draft.
   const composingRef = useRef(false)
@@ -2080,9 +2273,15 @@ export default function SuperbotPage() {
     // A submit while an IME composition is active is never a send.
     if (composingRef.current || snapshotRef.current?.enabled !== true) return
     if (pendingRef.current.has('send')) return
-    const text = composerRef.current
     const currentAttachments = attachmentsRef.current
-    if (!text.trim() && currentAttachments.length === 0) return
+    if (!composerRef.current.trim() && currentAttachments.length === 0) return
+    const quote = replyTarget
+      ? `${t('superbot.reply.quote', {
+          role: t(ROLE_KEYS[replyTarget.role]),
+          snippet: replyTarget.snippet,
+        })}\n\n`
+      : ''
+    const text = `${quote}${composerRef.current}`
     const command: SuperbotCommand = {
       type: 'send',
       text,
@@ -2093,6 +2292,7 @@ export default function SuperbotPage() {
       updateAttachments([])
       updateComposer('')
       setAttachmentOpen(false)
+      setReplyTarget(null)
       pasteGuardRef.current = null
     }
   }
@@ -2155,9 +2355,6 @@ export default function SuperbotPage() {
     sidebarToggleRef.current?.focus()
   }
 
-  const liveTasks = snapshot ? snapshot.tasks.filter(isLiveTask) : []
-  const hasLiveTasks = liveTasks.length > 0
-
   const showEmptyWelcome =
     snapshot?.enabled === true &&
     snapshot.messages.length === 0 &&
@@ -2206,6 +2403,64 @@ export default function SuperbotPage() {
   const syntheticPendingCount = timeline.filter(
     (entry) => entry.kind === 'synthetic' && entry.approvals.length === 0,
   ).length
+
+  const composerHasDraft = composer.trim().length > 0 || attachments.length > 0
+  const stopMode = snapshot?.enabled === true && snapshot.busy && !composerHasDraft
+
+  const messageContextMenuProps = (message: SuperbotMessage) => ({
+    onContextMenu: (event: ReactMouseEvent<HTMLDivElement>) => {
+      event.preventDefault()
+      const row = event.currentTarget.closest('.sb-message') as HTMLElement | null
+      openMessageMenu(message, event.clientX, event.clientY, row)
+    },
+  })
+
+  const renderMessageMore = (message: SuperbotMessage) => (
+    <div className="sb-message-more-row">
+      <button
+        type="button"
+        className="sb-message-more"
+        data-testid={`superbot-message-more-${message.id}`}
+        aria-label={t('superbot.menu.open')}
+        title={t('superbot.menu.open')}
+        aria-haspopup="menu"
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={(event) => {
+          event.stopPropagation()
+          const row = event.currentTarget.closest('.sb-message') as HTMLElement | null
+          const rect = event.currentTarget.getBoundingClientRect()
+          openMessageMenu(message, rect.left, rect.bottom + 4, row)
+        }}
+      >
+        <Icon name="more" size={14} />
+      </button>
+    </div>
+  )
+
+  const renderMessageReactions = (message: SuperbotMessage) => {
+    const emojis = reactions[message.id] ?? []
+    if (emojis.length === 0) return null
+    return (
+      <div
+        className="sb-message-reactions"
+        data-testid={`superbot-message-reactions-${message.id}`}
+      >
+        {emojis.map((emoji) => (
+          <button
+            key={emoji}
+            type="button"
+            className="sb-reaction-pill"
+            data-testid={`superbot-message-reaction-${message.id}-${emoji}`}
+            aria-label={t('superbot.reaction.remove', { emoji })}
+            title={t('superbot.reaction.remove', { emoji })}
+            onClick={() => toggleReaction(message.id, emoji)}
+          >
+            {emoji}
+          </button>
+        ))}
+      </div>
+    )
+  }
 
   const pageState = snapshot
     ? readFailure
@@ -2336,24 +2591,37 @@ export default function SuperbotPage() {
     }
     if (entry.kind === 'tasks') {
       const singleGroup = taskGroupCount === 1
+      const visibleTasks = taskDebug
+        ? entry.tasks
+        : entry.tasks.filter((task) =>
+            (task.attachments ?? []).some(
+              (attachment) =>
+                attachment.kind === 'file' ||
+                attachment.kind === 'html' ||
+                attachment.kind === 'image' ||
+                attachment.kind === 'schedule' ||
+                attachment.kind === 'credential_request',
+            ),
+          )
+      if (visibleTasks.length === 0) return null
       return (
         <li
           key={entry.key}
           data-timeline-key={entry.key}
           className="sb-message sb-message-task"
           data-role="task"
-          data-task-group={entry.tasks.map((task) => task.id).join(',')}
+          data-task-group={visibleTasks.map((task) => task.id).join(',')}
         >
           <section
             className="sb-inline-group sb-inline-tasks"
             data-testid={
-              singleGroup ? 'superbot-inline-tasks' : `superbot-inline-tasks-${entry.tasks[0]?.id ?? 'group'}`
+              singleGroup ? 'superbot-inline-tasks' : `superbot-inline-tasks-${visibleTasks[0]?.id ?? 'group'}`
             }
             aria-label={t('superbot.tasks.title')}
           >
             <h2 className="sb-sr-only">{t('superbot.tasks.title')}</h2>
             <div className="sb-task-list">
-              {entry.tasks.map((task) => (
+              {visibleTasks.map((task) => (
                 <TaskCard
                   key={task.id}
                   task={task}
@@ -2369,6 +2637,7 @@ export default function SuperbotPage() {
                   onRevealFile={(attachment) =>
                     void runAttachmentPathCommand('path_reveal', attachment)
                   }
+                  onDownloadFile={(attachment) => void downloadAttachment(attachment)}
                   onOpenCredential={openCredentialRequest}
                   scheduleInline={scheduleInline}
                   debug={taskDebug}
@@ -2446,6 +2715,7 @@ export default function SuperbotPage() {
             {timestamp}
             <div
               className={`sb-bubble sb-bubble-user${userAttachments.length > 0 ? ' has-attachments' : ''}`}
+              {...messageContextMenuProps(message)}
             >
               {message.text || userAttachments.length === 0 ? (
                 <p className="sb-message-text selectable">{message.text}</p>
@@ -2471,6 +2741,7 @@ export default function SuperbotPage() {
                 </div>
               ) : null}
             </div>
+            {renderMessageMore(message)}
           </div>
         </li>
       )
@@ -2492,6 +2763,7 @@ export default function SuperbotPage() {
             {timestamp}
             <div
               className={`sb-bubble sb-bubble-assistant${attachApprovals ? ' has-attachments' : ''}`}
+              {...messageContextMenuProps(message)}
             >
               <p className="sb-message-text selectable">{message.text}</p>
               {attachApprovals ? (
@@ -2509,6 +2781,8 @@ export default function SuperbotPage() {
                 />
               ) : null}
             </div>
+            {renderMessageReactions(message)}
+            {renderMessageMore(message)}
           </div>
         </li>
       )
@@ -2524,13 +2798,15 @@ export default function SuperbotPage() {
         >
           <div className="sb-bubble-wrap">
             {timestamp}
-            <div className="sb-bubble sb-bubble-followup">
+            <div className="sb-bubble sb-bubble-followup" {...messageContextMenuProps(message)}>
               <span className="sb-followup-badge">
                 <Icon name="zap" size={12} />
                 <span className="sb-role">{t(ROLE_KEYS.followup)}</span>
               </span>
               <p className="sb-message-text selectable">{message.text}</p>
             </div>
+            {renderMessageReactions(message)}
+            {renderMessageMore(message)}
           </div>
         </li>
       )
@@ -2571,23 +2847,6 @@ export default function SuperbotPage() {
       <header className="sb-topbar" data-testid="superbot-topbar">
         {snapshot ? (
           <div className="sb-topbar-actions">
-            {snapshot.busy ? (
-              <span className="sb-status-pill" role="status" data-testid="superbot-busy">
-                {t('superbot.busy')}
-              </span>
-            ) : null}
-            {snapshot.enabled && hasLiveTasks ? (
-              <button
-                type="button"
-                className="sb-btn sb-btn-sm sb-btn-danger"
-                data-testid="superbot-stop-all"
-                disabled={Boolean(pending['stop-all'])}
-                onClick={() => void sendCommand('stop-all', { type: 'stop' })}
-              >
-                <Icon name="stop" size={12} />
-                <span>{t('superbot.task.stopAll')}</span>
-              </button>
-            ) : null}
             <button
               ref={sidebarToggleRef}
               type="button"
@@ -2642,10 +2901,15 @@ export default function SuperbotPage() {
           data-sidebar={showSidebar ? 'open' : 'collapsed'}
         >
           <div className="sb-chat-col">
-            {staleAlert || actionAlert ? (
+            {staleAlert || actionAlert || notice ? (
               <div className="sb-notices">
                 {staleAlert}
                 {actionAlert}
+                {notice ? (
+                  <div className="sb-alert sb-alert-info" role="status" data-testid="superbot-notice">
+                    <span>{notice}</span>
+                  </div>
+                ) : null}
               </div>
             ) : null}
             <div
@@ -2747,6 +3011,29 @@ export default function SuperbotPage() {
                   <Icon name="chevDown" size={13} />
                   <span>{t('superbot.jump.latest')}</span>
                 </button>
+              ) : null}
+              {replyTarget ? (
+                <div className="sb-reply-preview" data-testid="superbot-reply-preview">
+                  <div className="sb-reply-preview-body">
+                    <span className="sb-reply-preview-role">
+                      {t('superbot.reply.preview', { role: t(ROLE_KEYS[replyTarget.role]) })}
+                    </span>
+                    <span className="sb-reply-preview-snippet">{replyTarget.snippet}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="sb-reply-cancel"
+                    data-testid="superbot-reply-cancel"
+                    aria-label={t('superbot.reply.cancel')}
+                    title={t('superbot.reply.cancel')}
+                    onClick={() => {
+                      setReplyTarget(null)
+                      textareaRef.current?.focus()
+                    }}
+                  >
+                    <Icon name="x" size={13} />
+                  </button>
+                </div>
               ) : null}
               <form
                 className={`sb-composer${snapshot.busy ? ' is-working' : ''}`}
@@ -2882,18 +3169,22 @@ export default function SuperbotPage() {
                     ) : null}
                   </div>
                   <button
-                    type="submit"
-                    className="sb-btn sb-btn-primary sb-send-btn"
+                    type={stopMode ? 'button' : 'submit'}
+                    className="sb-send-btn"
                     data-testid="superbot-send"
-                    aria-label={t('superbot.send')}
-                    title={t('superbot.send')}
+                    data-mode={stopMode ? 'stop' : 'send'}
+                    aria-label={t(stopMode ? 'superbot.stop' : 'superbot.send')}
+                    title={t(stopMode ? 'superbot.stop' : 'superbot.send')}
                     disabled={
-                      !snapshot.enabled ||
-                      (!composer.trim() && attachments.length === 0) ||
-                      Boolean(pending['send'])
+                      stopMode
+                        ? Boolean(pending['stop'])
+                        : !snapshot.enabled || !composerHasDraft || Boolean(pending['send'])
+                    }
+                    onClick={
+                      stopMode ? () => void sendCommand('stop', { type: 'stop' }) : undefined
                     }
                   >
-                    <Icon name="send" size={14} />
+                    <Icon name={stopMode ? 'pause' : 'send'} size={14} />
                   </button>
                 </div>
               </form>
@@ -3018,6 +3309,18 @@ export default function SuperbotPage() {
           attachment={credentialOpen}
           onCancel={() => setCredentialOpen(null)}
           onSaved={onCredentialSaved}
+        />
+      ) : null}
+      {messageMenu ? (
+        <MessageMenu
+          key={`${messageMenu.messageId}:${messageMenu.x}:${messageMenu.y}`}
+          target={messageMenu}
+          reactionEmojis={reactions[messageMenu.messageId] ?? []}
+          onClose={closeMessageMenu}
+          onNotice={showNotice}
+          onReply={beginReply}
+          onDownload={(attachment) => void downloadAttachment(attachment)}
+          onToggleReaction={toggleReaction}
         />
       ) : null}
     </section>

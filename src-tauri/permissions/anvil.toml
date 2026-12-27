@@ -214,6 +214,11 @@ description = "Allows putting one existing file itself on the clipboard. Refused
 commands.allow = ["path_copy"]
 
 [[permission]]
+identifier = "allow-path-download"
+description = "Allows copying one existing regular file into the user's Downloads folder without overwriting."
+commands.allow = ["path_download"]
+
+[[permission]]
 identifier = "allow-session-pin"
 description = "Allows pinning or unpinning a session in the history list."
 commands.allow = ["session_pin"]

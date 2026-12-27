@@ -10,6 +10,7 @@ import {
   type SuperbotCommand,
   type SuperbotSnapshot,
 } from '../client'
+import { PREF_SUPERBOT_TASK_DEBUG } from '../../../preferences/flags'
 
 function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T
@@ -177,6 +178,7 @@ afterEach(() => {
 
 describe('strict chronological timeline', () => {
   it('keeps unresolved cards at the original assistant reply and puts a later reply below them', async () => {
+    window.localStorage.setItem(PREF_SUPERBOT_TASK_DEBUG, '1')
     installHost({
       snapshot: snapshot({
         messages: [
@@ -271,6 +273,7 @@ describe('strict chronological timeline', () => {
   })
 
   it('interleaves anchorless synthetic cards, host echoes and tasks by real host time', async () => {
+    window.localStorage.setItem(PREF_SUPERBOT_TASK_DEBUG, '1')
     installHost({
       snapshot: snapshot({
         messages: [
@@ -764,7 +767,7 @@ describe('exact refresh, re-entry and restart restoration', () => {
   it('restores the exact timeline order, selected cards, echoes and attachments after remount, re-entry and reload', async () => {
     const host = installHost({ snapshot: richSnapshot() })
     const first = renderAt()
-    await screen.findByTestId('superbot-task-t-sched')
+    await screen.findByTestId('superbot-task-attachments-t-sched')
     await screen.findByTestId('superbot-attachment-schedule-sc-1')
     await screen.findByTestId('superbot-attachment-credential-t-cred-0')
     await waitFor(() =>
@@ -810,7 +813,7 @@ describe('exact refresh, re-entry and restart restoration', () => {
     // Reload: unmount and mount the route again against the same host snapshot.
     first.unmount()
     renderAt()
-    await screen.findByTestId('superbot-task-t-sched')
+    await screen.findByTestId('superbot-task-attachments-t-sched')
     await screen.findByTestId('superbot-attachment-credential-t-cred-0')
     await waitFor(() =>
       expect(screen.getByTestId('superbot-attachment-thumb-t-sched-2')).toHaveAttribute(
@@ -827,7 +830,7 @@ describe('exact refresh, re-entry and restart restoration', () => {
         <RouteHarness />
       </MemoryRouter>,
     )
-    await screen.findByTestId('superbot-task-t-sched')
+    await screen.findByTestId('superbot-task-attachments-t-sched')
     await waitFor(() =>
       expect(screen.getByTestId('superbot-attachment-thumb-t-sched-2')).toHaveAttribute(
         'data-loaded',
@@ -840,7 +843,7 @@ describe('exact refresh, re-entry and restart restoration', () => {
     expect(screen.queryByTestId('superbot-page')).toBeNull()
     fireEvent.click(screen.getByTestId('route-back'))
     await screen.findByTestId('superbot-page')
-    await screen.findByTestId('superbot-task-t-sched')
+    await screen.findByTestId('superbot-task-attachments-t-sched')
     await screen.findByTestId('superbot-attachment-credential-t-cred-0')
     await waitFor(() =>
       expect(screen.getByTestId('superbot-attachment-thumb-t-sched-2')).toHaveAttribute(

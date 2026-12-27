@@ -124,13 +124,15 @@ pub const APP_COMMANDS: &[&str] = &[
     "session_set_model",
     "session_set_project",
     "file_preview",
-    // A path an answer named: read it, open it, reveal it, copy it. The path
-    // comes from model output, so each command takes one absolute path and
-    // launches a fixed program with it as a single argument.
+    // A path an answer named: read it, open it, reveal it, copy it or save a
+    // copy to Downloads. The path comes from model output, so each command
+    // takes one absolute path and launches a fixed program with it as a single
+    // argument.
     "path_preview",
     "path_open",
     "path_reveal",
     "path_copy",
+    "path_download",
     "worker_overview",
     "browser_open",
     "browser_open_path",

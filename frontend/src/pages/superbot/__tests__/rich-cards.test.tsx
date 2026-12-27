@@ -303,9 +303,8 @@ describe('rich attachment cards in task bubbles', () => {
     })
     const user = userEvent.setup()
     renderAt()
-    const task = await screen.findByTestId('superbot-task-task-1')
-    const cards = within(task).getByTestId('superbot-task-attachments-task-1')
-    expect(cards).toBeInTheDocument()
+    const cards = await screen.findByTestId('superbot-task-attachments-task-1')
+    expect(screen.queryByTestId('superbot-task-task-1')).toBeNull()
     const card = within(cards).getByTestId('superbot-attachment-schedule-sc-1')
     expect(card).toHaveAttribute('data-kind', 'schedule')
     expect(card).toHaveTextContent('定时任务')
@@ -470,8 +469,8 @@ describe('rich attachment cards in task bubbles', () => {
     })
     const user = userEvent.setup()
     const view = renderAt()
-    const task = await screen.findByTestId('superbot-task-task-1')
-    const card = within(task).getByTestId('superbot-attachment-html-task-1-0')
+    const cards = await screen.findByTestId('superbot-task-attachments-task-1')
+    const card = within(cards).getByTestId('superbot-attachment-html-task-1-0')
     expect(card).toHaveTextContent('HTML')
     expect(card).toHaveTextContent('report.html')
     expect(card).toHaveTextContent('out/report.html')
@@ -556,10 +555,10 @@ describe('rich attachment cards in task bubbles', () => {
     })
     const user = userEvent.setup()
     renderAt()
-    const task = await screen.findByTestId('superbot-task-task-1')
-    const gallery = within(task).getByTestId('superbot-attachment-images-task-1-0')
+    const cards = await screen.findByTestId('superbot-task-attachments-task-1')
+    const gallery = within(cards).getByTestId('superbot-attachment-images-task-1-0')
     expect(gallery).toHaveTextContent('2 张图片')
-    const thumbs = within(gallery).getAllByRole('button')
+    const thumbs = within(gallery).getAllByTestId(/^superbot-attachment-thumb-task-1-/)
     expect(thumbs).toHaveLength(2)
     expect(gallery.querySelector('.sb-attach-gallery-row')).not.toBeNull()
     await waitFor(() =>
@@ -649,8 +648,8 @@ describe('rich attachment cards in task bubbles', () => {
     })
     const user = userEvent.setup()
     renderAt()
-    const task = await screen.findByTestId('superbot-task-task-1')
-    const gallery = within(task).getByTestId('superbot-attachment-images-task-1-0')
+    const cards = await screen.findByTestId('superbot-task-attachments-task-1')
+    const gallery = within(cards).getByTestId('superbot-attachment-images-task-1-0')
     await waitFor(() => expect(gallery).toHaveTextContent('图片预览失败'))
     await user.click(within(gallery).getByTestId('superbot-attachment-thumb-task-1-0'))
     const modal = await screen.findByTestId('superbot-image-preview')
@@ -658,7 +657,7 @@ describe('rich attachment cards in task bubbles', () => {
     expect(within(modal).queryByRole('img')).toBeNull()
     await user.click(within(modal).getByTestId('superbot-image-preview-close'))
 
-    const zip = within(task).getByTestId('superbot-attachment-file-task-1-1')
+    const zip = within(cards).getByTestId('superbot-attachment-file-task-1-1')
     expect(zip).toHaveTextContent('bundle.zip')
     expect(zip).toHaveTextContent('ZIP')
     expect(zip).toHaveTextContent('2.0 KB')
@@ -676,7 +675,7 @@ describe('rich attachment cards in task bubbles', () => {
       }),
     )
 
-    const pdf = within(task).getByTestId('superbot-attachment-file-task-1-2')
+    const pdf = within(cards).getByTestId('superbot-attachment-file-task-1-2')
     expect(pdf).toHaveTextContent('PDF')
     expect(pdf).toHaveTextContent('252 KB')
     await user.click(within(pdf).getByTestId('superbot-attachment-file-open-task-1-2'))
@@ -684,7 +683,7 @@ describe('rich attachment cards in task bubbles', () => {
       expect(screen.getByTestId('superbot-action-error')).toHaveTextContent('open failed'),
     )
 
-    const ghost = within(task).getByTestId('superbot-attachment-file-task-1-3')
+    const ghost = within(cards).getByTestId('superbot-attachment-file-task-1-3')
     expect(ghost).toHaveClass('is-missing')
     expect(ghost).toHaveTextContent('文件路径缺失')
     expect(within(ghost).getByTestId('superbot-attachment-file-open-task-1-3')).toBeDisabled()
@@ -788,24 +787,27 @@ describe('rich attachment cards in task bubbles', () => {
       }),
     })
     renderAt()
-    const task = await screen.findByTestId('superbot-task-task-1')
-    expect(within(task).getByTestId('superbot-attachment-schedule-sc-en')).toHaveTextContent(
+    const cards = await screen.findByTestId('superbot-task-attachments-task-1')
+    expect(within(cards).getByTestId('superbot-attachment-schedule-sc-en')).toHaveTextContent(
       'Scheduled task',
     )
-    expect(within(task).getByTestId('superbot-attachment-schedule-view-sc-en')).toHaveTextContent(
+    expect(within(cards).getByTestId('superbot-attachment-schedule-view-sc-en')).toHaveTextContent(
       'View scheduled task',
     )
-    expect(within(task).getByTestId('superbot-attachment-html-task-1-1')).toHaveTextContent(
+    expect(within(cards).getByTestId('superbot-attachment-html-task-1-1')).toHaveTextContent(
       'Opens in the right pane',
     )
-    expect(within(task).getByTestId('superbot-attachment-html-open-task-1-1')).toHaveAccessibleName(
+    expect(within(cards).getByTestId('superbot-attachment-html-open-task-1-1')).toHaveAccessibleName(
       'Open HTML page',
     )
-    expect(within(task).getByTestId('superbot-attachment-file-open-task-1-2')).toHaveTextContent(
+    expect(within(cards).getByTestId('superbot-attachment-file-open-task-1-2')).toHaveTextContent(
       'Open',
     )
-    expect(within(task).getByTestId('superbot-attachment-file-reveal-task-1-2')).toHaveTextContent(
+    expect(within(cards).getByTestId('superbot-attachment-file-reveal-task-1-2')).toHaveTextContent(
       'Show in folder',
+    )
+    expect(within(cards).getByTestId('superbot-attachment-download-task-1-2')).toHaveTextContent(
+      'Download',
     )
     const page = screen.getByTestId('superbot-page')
     expect(page.textContent ?? '').not.toMatch(/[\u4e00-\u9fff]/)

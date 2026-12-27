@@ -340,7 +340,22 @@ describe('enable and configuration', () => {
     const host = installHost({
       snapshot: disabledSnapshot({
         messages: [{ id: 'm1', role: 'assistant', text: '旧的记录', at: 1000 }],
-        tasks: [liveTask({ id: 'task-old', status: 'completed', detail: '完成' })],
+        tasks: [
+          liveTask({
+            id: 'task-old',
+            status: 'completed',
+            detail: '完成',
+            attachments: [
+              {
+                kind: 'file',
+                name: 'old-report.pdf',
+                path: '/tmp/anvil-project/old-report.pdf',
+                typeLabel: 'PDF',
+                bytes: 1024,
+              },
+            ],
+          }),
+        ],
       }),
     })
     const user = userEvent.setup()
@@ -355,7 +370,10 @@ describe('enable and configuration', () => {
     await waitFor(() => expect(host.commandCalls()[0]).toEqual({ type: 'configure', enabled: true }))
     await waitFor(() => expect(screen.queryByTestId('superbot-disabled')).toBeNull())
     expect(screen.getByTestId('superbot-message-m1')).toHaveTextContent('旧的记录')
-    expect(screen.getByTestId('superbot-task-task-old')).toHaveTextContent('完成')
+    expect(screen.queryByTestId('superbot-task-task-old')).toBeNull()
+    expect(screen.getByTestId('superbot-attachment-file-task-old-0')).toHaveTextContent(
+      'old-report.pdf',
+    )
     // Disabling runs from 设置 → 超级 Bot; no page-topbar toggle remains.
     expect(screen.queryByRole('button', { name: '停用超级 Bot' })).toBeNull()
   })
@@ -513,13 +531,15 @@ describe('timeline and task interaction', () => {
 
     await user.click(within(card).getByTestId('superbot-handoff-t1'))
     await waitFor(() => expect(host.commandCalls()).toContainEqual({ type: 'handoff', taskId: 't1' }))
-    // The second task is still queued, so stop-all is available.
-    await user.click(screen.getByTestId('superbot-stop-all'))
-    await waitFor(() => expect(host.commandCalls()).toContainEqual({ type: 'stop' }))
+    // Stop-all was removed from the topbar; the live debug card keeps its own stop.
+    expect(screen.queryByTestId('superbot-stop-all')).toBeNull()
+    const second = screen.getByTestId('superbot-task-t2')
+    await user.click(within(second).getByTestId('superbot-stop-t2'))
+    await waitFor(() => expect(host.commandCalls()).toContainEqual({ type: 'stop', taskId: 't2' }))
     await waitFor(() => expect(screen.getByTestId('superbot-task-t2')).toHaveTextContent('已停止'))
   })
 
-  it('renders a clean compact task card by default and debug details only when the preference is on', async () => {
+  it('hides all task cards by default while rich attachments stay visible, and restores full debug cards', async () => {
     const host = installHost({
       snapshot: disabledSnapshot({
         enabled: true,
@@ -566,43 +586,40 @@ describe('timeline and task interaction', () => {
       }),
     })
     renderAt()
-    const card = await screen.findByTestId('superbot-task-t1')
+    const cards = await screen.findByTestId('superbot-task-attachments-t1')
     expect(window.localStorage.getItem(PREF_SUPERBOT_TASK_DEBUG)).toBeNull()
-    expect(card).toHaveAttribute('data-debug', 'false')
-    expect(card).toHaveClass('is-compact')
-    expect(within(card).getByText('查价任务')).toBeInTheDocument()
-    expect(within(card).getByText('运行中')).toBeInTheDocument()
-    expect(within(card).getByText('浏览器')).toBeInTheDocument()
-    expect(within(card).queryByText('读取第二个站点')).toBeNull()
-    expect(within(card).queryByTestId('superbot-task-progress-t1')).toBeNull()
-    expect(within(card).queryByTestId('superbot-task-tab-t1')).toBeNull()
-    expect(within(card).queryByTestId('superbot-plan-toggle-t1')).toBeNull()
-    expect(within(card).queryByTestId('superbot-steer-input-t1')).toBeNull()
-    expect(within(card).queryByText('步骤 2 / 2')).toBeNull()
-    expect(within(card).queryByText('标签 tab-7')).toBeNull()
-    // Attachments stay visible on the compact card, including credentials.
-    expect(within(card).getByTestId('superbot-attachment-file-t1-0')).toHaveTextContent('report.pdf')
-    expect(within(card).getByTestId('superbot-attachment-schedule-sc-1')).toHaveTextContent(
+    // Debug OFF: no task card shell, header, status, detail, plan, steer or buttons.
+    expect(screen.queryByTestId('superbot-task-t1')).toBeNull()
+    expect(screen.queryByTestId('superbot-task-t2')).toBeNull()
+    expect(screen.queryByText('查价任务')).toBeNull()
+    expect(screen.queryByText('运行中')).toBeNull()
+    expect(screen.queryByText('读取第二个站点')).toBeNull()
+    expect(screen.queryByText('interrupted by restart')).toBeNull()
+    expect(screen.queryByTestId('superbot-task-progress-t1')).toBeNull()
+    expect(screen.queryByTestId('superbot-task-tab-t1')).toBeNull()
+    expect(screen.queryByTestId('superbot-plan-toggle-t1')).toBeNull()
+    expect(screen.queryByTestId('superbot-steer-input-t1')).toBeNull()
+    expect(screen.queryByTestId('superbot-handoff-t1')).toBeNull()
+    expect(screen.queryByTestId('superbot-stop-t1')).toBeNull()
+    // Rich attachment cards stay visible without the task debug shell.
+    expect(within(cards).getByTestId('superbot-attachment-file-t1-0')).toHaveTextContent('report.pdf')
+    expect(within(cards).getByTestId('superbot-attachment-schedule-sc-1')).toHaveTextContent(
       '每日站会提醒',
     )
-    expect(within(card).getByTestId('superbot-attachment-credential-t1-2')).toHaveTextContent(
+    expect(within(cards).getByTestId('superbot-attachment-credential-t1-2')).toHaveTextContent(
       'accounts.google.com',
     )
-    expect(within(card).getByTestId('superbot-handoff-t1')).toBeInTheDocument()
-    expect(within(card).getByTestId('superbot-stop-t1')).toBeInTheDocument()
 
-    const failed = screen.getByTestId('superbot-task-t2')
-    expect(failed).toHaveAttribute('data-debug', 'false')
-    expect(failed).toHaveTextContent('失败')
-    expect(within(failed).queryByTestId('superbot-task-interrupted-t2')).toBeNull()
-    expect(failed).not.toHaveTextContent('interrupted by restart')
-
-    // Turning the Settings preference on shows the previous full debug card.
+    // Turning the Settings preference on restores the full debug card and the
+    // generic failed task, including the restart-interrupted explanation.
     act(() => {
       writeBoolPreference(PREF_SUPERBOT_TASK_DEBUG, true)
     })
     expect(window.localStorage.getItem(PREF_SUPERBOT_TASK_DEBUG)).toBe('1')
+    const card = await screen.findByTestId('superbot-task-t1')
     expect(card).toHaveAttribute('data-debug', 'true')
+    expect(within(card).getByText('查价任务')).toBeInTheDocument()
+    expect(within(card).getByText('运行中')).toBeInTheDocument()
     expect(within(card).getByText('读取第二个站点')).toBeInTheDocument()
     expect(within(card).getByTestId('superbot-task-progress-t1')).toHaveTextContent('步骤 2 / 2')
     expect(within(card).getByTestId('superbot-task-tab-t1')).toHaveTextContent('标签 tab-7')
@@ -611,10 +628,54 @@ describe('timeline and task interaction', () => {
     expect(within(card).getByTestId('superbot-attachment-credential-t1-2')).toBeInTheDocument()
     expect(within(card).getByTestId('superbot-handoff-t1')).toBeInTheDocument()
     expect(within(card).getByTestId('superbot-stop-t1')).toBeInTheDocument()
+    const failed = screen.getByTestId('superbot-task-t2')
+    expect(failed).toHaveTextContent('失败')
     expect(within(failed).getByTestId('superbot-task-interrupted-t2')).toHaveTextContent(
       '上次运行在重启时中断',
     )
     expect(host.commandCalls().filter((call) => call.type !== 'visible')).toEqual([])
+  })
+
+  it('steers a live delegated action session in debug mode but not an action without sessionId', async () => {
+    window.localStorage.setItem(PREF_SUPERBOT_TASK_DEBUG, '1')
+    const host = installHost({
+      snapshot: disabledSnapshot({
+        enabled: true,
+        tasks: [
+          {
+            id: 'delegated',
+            kind: 'action',
+            title: '委派会话任务',
+            status: 'running',
+            detail: '委派会话运行中',
+            sessionId: 'sess-live-1',
+          },
+          {
+            id: 'plain',
+            kind: 'action',
+            title: '动作 list_models',
+            status: 'running',
+            detail: '查询模型',
+          },
+        ],
+      }),
+    })
+    const user = userEvent.setup()
+    renderAt()
+    const delegated = await screen.findByTestId('superbot-task-delegated')
+    const plain = screen.getByTestId('superbot-task-plain')
+    expect(within(plain).queryByTestId('superbot-steer-input-plain')).toBeNull()
+    const input = within(delegated).getByTestId('superbot-steer-input-delegated')
+    await user.type(input, '改为只读')
+    await user.click(within(delegated).getByTestId('superbot-steer-delegated'))
+    await waitFor(() =>
+      expect(host.commandCalls()).toContainEqual({
+        type: 'steer',
+        taskId: 'delegated',
+        text: '改为只读',
+      }),
+    )
+    expect(input).toHaveValue('')
   })
 
   it('stops one task and explains restart-interrupted failures in debug mode', async () => {
@@ -653,6 +714,7 @@ describe('timeline and task interaction', () => {
   })
 
   it('does not steer or hand off non-browser or finished tasks', async () => {
+    window.localStorage.setItem(PREF_SUPERBOT_TASK_DEBUG, '1')
     installHost({
       snapshot: disabledSnapshot({
         enabled: true,
@@ -676,6 +738,7 @@ describe('timeline and task interaction', () => {
   })
 
   it('shows generic subagent tasks honestly with only an explicit stop control', async () => {
+    window.localStorage.setItem(PREF_SUPERBOT_TASK_DEBUG, '1')
     const host = installHost({
       snapshot: disabledSnapshot({
         enabled: true,
@@ -973,9 +1036,11 @@ describe('localization', () => {
 
 describe('chat-first redesign', () => {
   it('renders a compact topbar, scrollable stream, anchored composer and inline work cards', async () => {
+    window.localStorage.setItem(PREF_SUPERBOT_TASK_DEBUG, '1')
     installHost({
       snapshot: disabledSnapshot({
         enabled: true,
+        busy: true,
         messages: [
           { id: 'm1', role: 'user', text: '查价', at: 1000 },
           { id: 'm2', role: 'assistant', text: '已开始', at: 2000 },
@@ -999,7 +1064,8 @@ describe('chat-first redesign', () => {
     expect(within(topbar).queryByTestId('superbot-enable-toggle')).toBeNull()
     expect(within(topbar).queryByTestId('superbot-presence')).toBeNull()
     expect(within(topbar).getByTestId('superbot-sidebar-toggle')).toBeInTheDocument()
-    expect(within(topbar).getByTestId('superbot-stop-all')).toBeInTheDocument()
+    expect(within(topbar).queryByTestId('superbot-stop-all')).toBeNull()
+    expect(within(topbar).queryByTestId('superbot-busy')).toBeNull()
     expect(screen.getByRole('heading', { level: 1, name: '超级 Bot' })).toHaveClass('sb-sr-only')
     // No top settings mega-panel, popover or separate tasks panel.
     expect(screen.queryByTestId('superbot-settings-popover')).toBeNull()
@@ -1166,6 +1232,7 @@ describe('chat-first redesign', () => {
   })
 
   it('shows an awaiting-approval action once inside the assistant bubble and keeps other tasks inline', async () => {
+    window.localStorage.setItem(PREF_SUPERBOT_TASK_DEBUG, '1')
     const approval = {
       id: 'ap-dup',
       title: '确认动作：create_bot',
@@ -1327,8 +1394,10 @@ describe('chat-first redesign', () => {
     ]) {
       expect(css, removed).not.toContain(removed)
     }
-    expect(css).toContain('.sb-status-pill')
     expect(css).toContain('.sb-thinking-dot')
+    expect(css).toContain(".sb-send-btn[data-mode='stop']")
+    expect(css).toContain('.sb-msg-menu')
+    expect(css).toContain('.sb-reply-preview')
     expect(css).toContain('.sb-rail-resizer')
     expect(css).toContain('--sb-rail-w')
     for (const selector of [

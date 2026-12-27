@@ -196,6 +196,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::file_actions::path_open,
             crate::file_actions::path_reveal,
             crate::file_actions::path_copy,
+            crate::file_actions::path_download,
             crate::workers::worker_overview,
             crate::browser::browser_open,
             crate::browser::browser_open_path,
