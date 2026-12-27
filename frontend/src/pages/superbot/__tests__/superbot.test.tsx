@@ -1483,7 +1483,9 @@ describe('right-side browser pane wiring', () => {
         })
       })
       const pane = await screen.findByTestId('superbot-browser-pane')
-      expect(pane).toHaveTextContent('浏览器面板')
+      expect(pane).not.toHaveTextContent('浏览器面板')
+      expect(screen.queryByTestId('superbot-browser-hint')).toBeNull()
+      expect(screen.getByTestId('superbot-browser-close')).toHaveTextContent('收起面板')
       expect(screen.getByTestId('chat-browser-view')).toBeInTheDocument()
       await waitFor(() =>
         expect(host.calls.some((call) => call.command === 'browser_tabs')).toBe(true),
@@ -1529,8 +1531,9 @@ describe('right-side browser pane wiring', () => {
       }),
     })
     renderAt()
-    await screen.findByTestId('superbot-browser-pane')
-    expect(screen.getByTestId('superbot-browser-hint')).toHaveTextContent('浏览器子代理正在使用右侧面板')
+    const pane = await screen.findByTestId('superbot-browser-pane')
+    expect(pane).not.toHaveTextContent('浏览器面板')
+    expect(screen.queryByTestId('superbot-browser-hint')).toBeNull()
     expect(screen.queryByTestId('superbot-browser-close')).toBeNull()
 
     const user = userEvent.setup()
@@ -1559,8 +1562,12 @@ describe('right-side browser pane wiring', () => {
     await act(async () => {
       host.triggerChanged()
     })
-    await waitFor(() => expect(screen.queryByTestId('superbot-browser-hint')).toBeNull())
-    expect(screen.getByTestId('superbot-browser-pane')).toBeInTheDocument()
+    await waitFor(() =>
+      expect(screen.getByTestId('superbot-browser-close')).toHaveTextContent('收起面板'),
+    )
+    const handedOffPane = screen.getByTestId('superbot-browser-pane')
+    expect(handedOffPane).not.toHaveTextContent('浏览器面板')
+    expect(screen.queryByTestId('superbot-browser-hint')).toBeNull()
     await user.click(screen.getByTestId('superbot-browser-close'))
     await waitFor(() => expect(screen.queryByTestId('superbot-browser-pane')).toBeNull())
   })

@@ -952,6 +952,9 @@ describe('persisted approval selection and browser replacement', () => {
     })
     const pane = await screen.findByTestId('superbot-browser-pane')
     expect(pane).toBeInTheDocument()
+    expect(pane).not.toHaveTextContent('浏览器面板')
+    expect(screen.queryByTestId('superbot-browser-hint')).toBeNull()
+    expect(screen.getByTestId('superbot-browser-close')).toHaveTextContent('收起面板')
     expect(screen.queryByTestId('superbot-sidebar')).toBeNull()
     expect(screen.getByTestId('superbot-layout')).toHaveClass('has-browser')
     expect(screen.getByTestId('superbot-layout')).not.toHaveClass('has-side')
@@ -978,7 +981,10 @@ describe('persisted approval selection and browser replacement', () => {
     await act(async () => {
       host.triggerChanged()
     })
-    await screen.findByTestId('superbot-browser-pane')
+    const pane = await screen.findByTestId('superbot-browser-pane')
+    expect(pane).not.toHaveTextContent('浏览器面板')
+    expect(screen.queryByTestId('superbot-browser-hint')).toBeNull()
+    expect(screen.queryByTestId('superbot-browser-close')).toBeNull()
     expect(screen.queryByTestId('superbot-sidebar')).toBeNull()
     host.setSnapshot(
       baseSnapshot({

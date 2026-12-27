@@ -3210,9 +3210,8 @@ export default function SuperbotPage() {
               aria-label={t('superbot.browser.title')}
             >
               {railResizer}
-              <header className="sb-panel-head">
-                <h2>{t('superbot.browser.title')}</h2>
-                {browserTaskRunning ? null : (
+              {browserTaskRunning ? null : (
+                <div className="sb-browser-toolbar">
                   <button
                     type="button"
                     className="sb-btn sb-btn-sm"
@@ -3221,13 +3220,8 @@ export default function SuperbotPage() {
                   >
                     {t('superbot.browser.close')}
                   </button>
-                )}
-              </header>
-              {browserTaskRunning ? (
-                <p className="sb-hint" data-testid="superbot-browser-hint">
-                  {t('superbot.browser.activeHint')}
-                </p>
-              ) : null}
+                </div>
+              )}
               <div className="sb-browser-body">
                 <LiveBrowser
                   view={null}

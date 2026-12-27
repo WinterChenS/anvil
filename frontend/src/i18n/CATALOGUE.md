@@ -1283,7 +1283,6 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.task.handoff` | 交还给我 | Hand off |
 | `superbot.task.stopAll` | 停止全部任务 | Stop all tasks |
 | `superbot.browser.title` | 浏览器面板 | Browser pane |
-| `superbot.browser.activeHint` | 浏览器子代理正在使用右侧面板；停止、交还或离开页面会中止网页动作。 | The browser sub-agent is using this right-side pane; stopping, handing off or leaving the page halts web actions. |
 | `superbot.browser.close` | 收起面板 | Hide pane |
 | `superbot.approvals.title` | 待确认操作 | Approvals |
 | `superbot.approval.expires` | 有效期至 {time} | Expires at {time} |

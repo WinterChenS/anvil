@@ -2262,21 +2262,11 @@ body.is-resizing-rail * {
   background: var(--surface);
 }
 
-.sb-panel-head {
+.sb-browser-toolbar {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-4);
-  padding: var(--space-4) var(--space-5) var(--space-3);
-  border-bottom: 1px solid var(--border);
-}
-
-.sb-panel-head h2 {
-  font-size: var(--text-md-plus);
-}
-
-.sb-browser-panel > .sb-hint {
-  padding: var(--space-3) var(--space-5) 0;
+  flex-shrink: 0;
+  justify-content: flex-end;
+  padding: var(--space-2) var(--space-3);
 }
 
 .sb-browser-body {
