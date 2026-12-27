@@ -159,6 +159,31 @@ impl Backend for HostBackend {
             host.config.log.info(line);
         }
     }
+
+    fn context_window_tokens(&self) -> Option<u32> {
+        let state = self.app.try_state::<SessionState>()?;
+        catalog_context_window(state.catalog_database())
+    }
+}
+
+/// Context window of the catalog's default enabled model, if one is recorded.
+/// A missing or unreadable database yields `None` and this probe never creates
+/// or mutates a catalog file.
+pub(super) fn catalog_context_window(catalog_database: &Path) -> Option<u32> {
+    if catalog_database.as_os_str().is_empty() || !catalog_database.exists() {
+        return None;
+    }
+    let store = anvil_catalog::Store::open(catalog_database).ok()?;
+    default_model_context_window(&store)
+}
+
+fn default_model_context_window(store: &anvil_catalog::Store) -> Option<u32> {
+    let models = store.models().ok()?;
+    let model = models
+        .into_iter()
+        .find(|model| model.is_default && model.enabled)?;
+    let window = model.context_window?;
+    u32::try_from(window).ok().filter(|window| *window > 0)
 }
 
 struct BundledPiReasoner {
@@ -387,6 +412,85 @@ mod tests {
         assert_eq!(CHANGED_EVENT, "anvil://superbot-changed");
         let offset = local_offset_minutes();
         assert!((-840..=840).contains(&offset));
+    }
+
+    #[test]
+    fn catalog_context_window_reads_default_enabled_model_without_side_effects() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-superbot-host-context-{}-{stamp}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("catalog.sqlite");
+        // Missing catalog: unknown window and no file created by the probe.
+        assert_eq!(catalog_context_window(&path), None);
+        assert!(!path.exists(), "probing a missing catalog must not create it");
+        let at = "2026-01-01T00:00:00Z";
+        let row = |model_id: &str, window: Option<i64>| anvil_catalog::model::ModelRecord {
+            runtime_id: "pi".into(),
+            model_id: model_id.into(),
+            display_name: model_id.into(),
+            origin: "discovered".into(),
+            protocol: Some("openai".into()),
+            endpoint: None,
+            verified: false,
+            verified_at: None,
+            is_default: false,
+            enabled: true,
+            updated_at: at.into(),
+            has_credential: false,
+            context_window: window,
+            max_tokens: None,
+            thinking_levels: Vec::new(),
+        };
+        {
+            let mut store = anvil_catalog::Store::open(&path).expect("open catalog");
+            store
+                .replace_models(
+                    "pi",
+                    &[row("auto/default", Some(200_000)), row("auto/other", Some(500_000))],
+                    at,
+                )
+                .expect("replace models");
+            store
+                .set_default_model("pi", "auto/default")
+                .expect("set default model");
+            store
+                .set_model_enabled("pi", "auto/default", true)
+                .expect("enable model");
+        }
+        assert_eq!(catalog_context_window(&path), Some(200_000));
+        {
+            let store = anvil_catalog::Store::open(&path).expect("reopen catalog");
+            store
+                .set_model_enabled("pi", "auto/default", false)
+                .expect("disable default model");
+            assert_eq!(
+                default_model_context_window(&store),
+                None,
+                "a disabled default model must not report a window"
+            );
+        }
+        {
+            let mut store = anvil_catalog::Store::open(&path).expect("reopen catalog");
+            store
+                .set_model_enabled("pi", "auto/default", true)
+                .expect("enable default model");
+            store
+                .replace_models("pi", &[row("auto/default", None)], at)
+                .expect("clear context window");
+        }
+        assert_eq!(
+            catalog_context_window(&path),
+            None,
+            "a model with no declared window must stay unknown"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

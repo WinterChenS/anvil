@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub(crate) const MAX_MESSAGES: usize = 200;
 pub(crate) const MAX_TASKS: usize = 100;
 pub(crate) const MAX_PENDING: usize = 50;
 pub(crate) const MAX_FOLLOWED: usize = 200;
@@ -19,6 +18,10 @@ pub(crate) const MAX_APPROVAL_HISTORY: usize = 100;
 pub(crate) const MAX_PENDING_HISTORY: usize = 100;
 pub(crate) const MAX_TASK_ATTACHMENTS: usize = 8;
 pub(crate) const MAX_TEXT_CHARS: usize = 16_000;
+pub(crate) const CONTEXT_TRIGGER_CHARS: usize = 10_000;
+pub(crate) const CONTEXT_SUMMARY_MAX_CHARS: usize = 3_000;
+pub(crate) const CONTEXT_KEEP_RECENT_MESSAGES: usize = 4;
+pub(crate) const MAX_COMPACTIONS: usize = 50;
 
 /// Persisted switches. Defaults: enabled off, proactive off, idle 60 minutes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +154,38 @@ pub(crate) struct ApprovalHistory {
     pub decided_at: i64,
 }
 
+/// Rolling host-side summary of compacted timeline messages.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct ContextSummary {
+    pub text: String,
+    /// Id of the newest message already covered by this summary. Messages after
+    /// it remain uncompacted and travel verbatim in the prompt.
+    pub through_message_id: Option<String>,
+    /// Cumulative count of messages covered by the active summary.
+    pub covered_messages: u32,
+    pub updated_at: i64,
+    /// `auto` | `manual`.
+    pub trigger: String,
+}
+
+/// One completed host-side compaction, recorded as a timeline marker.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct Compaction {
+    pub id: String,
+    pub at: i64,
+    /// `auto` | `manual`.
+    pub trigger: String,
+    pub through_message_id: Option<String>,
+    /// Number of messages folded by this compaction.
+    pub covered_messages: u32,
+    /// Raw characters of the messages folded in this compaction.
+    pub before_chars: u32,
+    /// Characters of the resulting summary.
+    pub after_chars: u32,
+}
+
 /// Everything that survives a restart. Pending approvals are deliberately not
 /// here: an operation must never become executable again after restart.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -175,16 +210,19 @@ pub(crate) struct Persisted {
     #[serde(default)]
     pub pending_history: Vec<PendingChoice>,
     #[serde(default)]
+    pub context_summary: Option<ContextSummary>,
+    #[serde(default)]
+    pub compactions: Vec<Compaction>,
+    #[serde(default)]
     pub seq: u64,
 }
 
 impl Persisted {
     /// Enforce the bounds on load and before every write.
+    /// Enforce the bounds on load and before every write. Messages are never
+    /// drained: the full timeline is kept and older turns move into the host
+    /// side context summary instead of disappearing.
     pub(crate) fn bound(&mut self) {
-        if self.messages.len() > MAX_MESSAGES {
-            let drain = self.messages.len() - MAX_MESSAGES;
-            self.messages.drain(0..drain);
-        }
         if self.tasks.len() > MAX_TASKS {
             let drain = self.tasks.len() - MAX_TASKS;
             self.tasks.drain(0..drain);
@@ -209,6 +247,14 @@ impl Persisted {
         if self.pending_history.len() > MAX_PENDING_HISTORY {
             let drain = self.pending_history.len() - MAX_PENDING_HISTORY;
             self.pending_history.drain(0..drain);
+        }
+        if self.compactions.len() > MAX_COMPACTIONS {
+            self.compactions.sort_by_key(|entry| entry.at);
+            let drain = self.compactions.len() - MAX_COMPACTIONS;
+            self.compactions.drain(0..drain);
+        }
+        if let Some(summary) = &mut self.context_summary {
+            summary.text = truncate_chars(&summary.text, CONTEXT_SUMMARY_MAX_CHARS);
         }
         for message in &mut self.messages {
             message.text = truncate_chars(&message.text, MAX_TEXT_CHARS);
@@ -344,9 +390,10 @@ mod tests {
     }
 
     #[test]
-    fn bounds_trim_oldest_entries() {
+    fn bounds_keep_all_messages_and_trim_other_entries() {
         let mut state = Persisted::default();
-        for i in 0..(MAX_MESSAGES + 5) {
+        let total = 250;
+        for i in 0..total {
             state.messages.push(Message {
                 id: format!("m-{i}"),
                 role: "user".into(),
@@ -354,9 +401,70 @@ mod tests {
                 at: i as i64,
             });
         }
+        for i in 0..(MAX_TASKS + 5) {
+            state.tasks.push(Task {
+                id: format!("t-{i}"),
+                kind: "action".into(),
+                title: "t".into(),
+                status: "completed".into(),
+                detail: String::new(),
+                plan: None,
+                step: None,
+                tab_id: None,
+                run_id: None,
+                attachments: Vec::new(),
+                anchor_message_id: None,
+                created_at: 0,
+            });
+        }
+        for i in 0..(MAX_PENDING + 5) {
+            state.pending.push(Pending {
+                id: format!("p-{i}"),
+                key: format!("k-{i}"),
+                title: format!("p-{i}"),
+                background: String::new(),
+                options: Vec::new(),
+                next: String::new(),
+                at: i as i64,
+                anchor_message_id: None,
+            });
+        }
+        for i in 0..(MAX_COMPACTIONS + 5) {
+            state.compactions.push(Compaction {
+                id: format!("cmp-{i}"),
+                at: i as i64,
+                trigger: "auto".into(),
+                through_message_id: Some(format!("m-{i}")),
+                covered_messages: 1,
+                before_chars: 10,
+                after_chars: 5,
+            });
+        }
+        state.context_summary = Some(ContextSummary {
+            text: "长".repeat(CONTEXT_SUMMARY_MAX_CHARS + 50),
+            through_message_id: Some("m-0".into()),
+            covered_messages: 1,
+            updated_at: 1,
+            trigger: "auto".into(),
+        });
         state.bound();
-        assert_eq!(state.messages.len(), MAX_MESSAGES);
-        assert_eq!(state.messages[0].id, "m-5");
+        assert_eq!(state.messages.len(), total, "messages must never be drained");
+        assert_eq!(state.messages[0].id, "m-0");
+        assert_eq!(state.messages[total - 1].id, format!("m-{}", total - 1));
+        assert_eq!(state.tasks.len(), MAX_TASKS);
+        assert_eq!(state.tasks[0].id, "t-5");
+        assert_eq!(state.pending.len(), MAX_PENDING);
+        assert_eq!(state.pending[0].id, "p-5");
+        assert_eq!(state.compactions.len(), MAX_COMPACTIONS);
+        assert_eq!(state.compactions[0].id, "cmp-5");
+        assert_eq!(
+            state.compactions.last().unwrap().id,
+            format!("cmp-{}", MAX_COMPACTIONS + 4)
+        );
+        assert_eq!(
+            state.context_summary.as_ref().unwrap().text.chars().count(),
+            CONTEXT_SUMMARY_MAX_CHARS
+        );
     }
 
     #[test]
