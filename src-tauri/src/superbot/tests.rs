@@ -2178,6 +2178,11 @@ fn legacy_state_without_timeline_fields_loads_with_empty_anchors_and_zero_time()
         json!(false),
         "legacy state without proactiveAutoReply loads as false"
     );
+    assert_eq!(
+        snap["goals"],
+        json!([]),
+        "legacy state without goals loads as an empty goal list"
+    );
     sb.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

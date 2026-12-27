@@ -22,6 +22,11 @@ pub(crate) const CONTEXT_TRIGGER_CHARS: usize = 10_000;
 pub(crate) const CONTEXT_SUMMARY_MAX_CHARS: usize = 3_000;
 pub(crate) const CONTEXT_KEEP_RECENT_MESSAGES: usize = 4;
 pub(crate) const MAX_COMPACTIONS: usize = 50;
+pub(crate) const MAX_GOALS: usize = 100;
+pub(crate) const MAX_GOAL_STEPS: usize = 20;
+pub(crate) const MAX_GOAL_TITLE_CHARS: usize = 120;
+pub(crate) const MAX_GOAL_DESCRIPTION_CHARS: usize = 1_000;
+pub(crate) const MAX_GOAL_STEP_CHARS: usize = 200;
 
 /// Persisted switches. Defaults: enabled off, proactive off, content-driven
 /// proactive replies off, idle 60 minutes.
@@ -189,6 +194,32 @@ pub(crate) struct Compaction {
     pub after_chars: u32,
 }
 
+/// One plan step of a persistent goal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GoalStep {
+    pub text: String,
+    /// `pending` | `active` | `completed` | `skipped`.
+    pub status: String,
+}
+
+/// One persistent long-running goal with its plan steps. Goals only record
+/// state: nothing here executes on its own after a restart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Goal {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    /// `active` | `paused` | `completed` | `cancelled`.
+    pub status: String,
+    pub steps: Vec<GoalStep>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_message_id: Option<String>,
+}
+
 /// Everything that survives a restart. Pending approvals are deliberately not
 /// here: an operation must never become executable again after restart.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -216,6 +247,8 @@ pub(crate) struct Persisted {
     pub context_summary: Option<ContextSummary>,
     #[serde(default)]
     pub compactions: Vec<Compaction>,
+    #[serde(default)]
+    pub goals: Vec<Goal>,
     #[serde(default)]
     pub seq: u64,
 }
@@ -256,6 +289,7 @@ impl Persisted {
             let drain = self.compactions.len() - MAX_COMPACTIONS;
             self.compactions.drain(0..drain);
         }
+        bound_goals(&mut self.goals);
         if let Some(summary) = &mut self.context_summary {
             summary.text = truncate_chars(&summary.text, CONTEXT_SUMMARY_MAX_CHARS);
         }
@@ -279,6 +313,47 @@ impl Persisted {
                 .collect();
             task.attachments.truncate(MAX_TASK_ATTACHMENTS);
         }
+    }
+}
+
+/// Bound goals to [`MAX_GOALS`] and their fields to the stored limits. Active
+/// and paused goals are kept first: when over the limit the oldest terminal
+/// goal (by updated, then created time and id) is removed; if every goal is
+/// still open, the oldest goal by created time is removed. The result is
+/// deterministic for a given input list.
+pub(crate) fn bound_goals(goals: &mut Vec<Goal>) {
+    for goal in goals.iter_mut() {
+        goal.title = truncate_chars(&goal.title, MAX_GOAL_TITLE_CHARS);
+        goal.description = truncate_chars(&goal.description, MAX_GOAL_DESCRIPTION_CHARS);
+        if goal.steps.len() > MAX_GOAL_STEPS {
+            goal.steps.truncate(MAX_GOAL_STEPS);
+        }
+        for step in &mut goal.steps {
+            step.text = truncate_chars(&step.text, MAX_GOAL_STEP_CHARS);
+        }
+    }
+    while goals.len() > MAX_GOALS {
+        let terminal = goals
+            .iter()
+            .enumerate()
+            .filter(|(_, goal)| !matches!(goal.status.as_str(), "active" | "paused"))
+            .min_by(|(_, left), (_, right)| {
+                (left.updated_at, left.created_at, left.id.as_str())
+                    .cmp(&(right.updated_at, right.created_at, right.id.as_str()))
+            })
+            .map(|(index, _)| index);
+        let index = terminal.unwrap_or_else(|| {
+            goals
+                .iter()
+                .enumerate()
+                .min_by(|(_, left), (_, right)| {
+                    (left.created_at, left.updated_at, left.id.as_str())
+                        .cmp(&(right.created_at, right.updated_at, right.id.as_str()))
+                })
+                .map(|(index, _)| index)
+                .unwrap_or(0)
+        });
+        goals.remove(index);
     }
 }
 

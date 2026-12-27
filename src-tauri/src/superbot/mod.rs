@@ -31,6 +31,8 @@ mod boundary_tests;
 #[cfg(test)]
 mod gate_tests;
 #[cfg(test)]
+mod goal_tests;
+#[cfg(test)]
 mod subagent_tests;
 #[cfg(test)]
 mod prompt_tests;
@@ -56,8 +58,8 @@ use serde_json::{Map, Value, json};
 
 use pi::Operation;
 use store::{
-    ApprovalHistory, Compaction, Config, ContextSummary, Followed, Message, Pending,
-    PendingChoice, Persisted, Task,
+    ApprovalHistory, Compaction, Config, ContextSummary, Followed, Goal, GoalStep, Message,
+    Pending, PendingChoice, Persisted, Task,
 };
 
 /// Single approval lifetime, kept equal to the action layer's host TTL
@@ -86,16 +88,23 @@ const MAX_PROMPT_PENDING_TITLE_CHARS: usize = 120;
 const MAX_PROMPT_PENDING_BACKGROUND_CHARS: usize = 300;
 const MAX_PROMPT_PENDING_OPTION_CHARS: usize = 120;
 const MAX_PROMPT_PENDING_NEXT_CHARS: usize = 160;
+const MAX_PROMPT_GOALS: usize = 10;
+const MAX_PROMPT_GOAL_STATUS_CHARS: usize = 24;
+const MAX_PROMPT_GOAL_TITLE_CHARS: usize = 120;
+const MAX_PROMPT_GOAL_DESCRIPTION_CHARS: usize = 300;
+const MAX_PROMPT_GOAL_STEP_CHARS: usize = 120;
+const MAX_PROMPT_GOAL_SECTION_CHARS: usize = 6_000;
 const MAX_COMPACTION_MESSAGE_CHARS: usize = 800;
 const MAX_COMPACTION_INPUT_CHARS: usize = 12_000;
 const MAX_PROACTIVE_PROMPT_CHARS: usize = 12_000;
 const MAX_PROACTIVE_MESSAGE_CHARS: usize = 600;
 const MAX_PROACTIVE_TIMELINE_MESSAGES: usize = 20;
 const MAX_PROACTIVE_HISTORY_CHARS: usize = 3_000;
-const MAX_PROACTIVE_PENDING_CHARS: usize = 1_400;
-const MAX_PROACTIVE_TASK_CHARS: usize = 1_400;
-const MAX_PROACTIVE_APPROVAL_CHARS: usize = 800;
-const MAX_PROACTIVE_MEMORY_CHARS: usize = 1_800;
+const MAX_PROACTIVE_PENDING_CHARS: usize = 1_000;
+const MAX_PROACTIVE_TASK_CHARS: usize = 1_000;
+const MAX_PROACTIVE_APPROVAL_CHARS: usize = 600;
+const MAX_PROACTIVE_GOALS_CHARS: usize = 1_200;
+const MAX_PROACTIVE_MEMORY_CHARS: usize = 1_000;
 const MAX_PROACTIVE_MEMORY_QUERY_CHARS: usize = 600;
 
 /// Host side effects the coordinator drives. Production binds this to the
@@ -202,6 +211,7 @@ struct Inner {
     pending_history: Vec<PendingChoice>,
     context_summary: Option<ContextSummary>,
     compactions: Vec<Compaction>,
+    goals: Vec<Goal>,
     seq: u64,
     // Runtime-only state; never persisted.
     approvals: Vec<ApprovalRecord>,
@@ -232,6 +242,7 @@ impl Inner {
             pending_history: persisted.pending_history,
             context_summary: persisted.context_summary,
             compactions: persisted.compactions,
+            goals: persisted.goals,
             seq: persisted.seq,
             approvals: Vec::new(),
             browser_controls: HashMap::new(),
@@ -261,6 +272,7 @@ impl Inner {
             pending_history: self.pending_history.clone(),
             context_summary: self.context_summary.clone(),
             compactions: self.compactions.clone(),
+            goals: self.goals.clone(),
             seq: self.seq,
         }
     }
@@ -296,6 +308,7 @@ impl Inner {
             let drain = self.compactions.len() - store::MAX_COMPACTIONS;
             self.compactions.drain(0..drain);
         }
+        store::bound_goals(&mut self.goals);
         if let Some(summary) = &mut self.context_summary {
             summary.text = store::truncate_chars(&summary.text, store::CONTEXT_SUMMARY_MAX_CHARS);
         }
@@ -346,6 +359,25 @@ struct ExecuteJob {
     task_id: String,
     prepared: Value,
     at: i64,
+}
+
+/// Validated partial update to one stored goal. Every field is optional but at
+/// least one must be present; text and steps are redacted and bounded when
+/// applied.
+struct GoalPatch {
+    title: Option<String>,
+    description: Option<String>,
+    status: Option<String>,
+    steps: Option<Vec<GoalStep>>,
+}
+
+impl GoalPatch {
+    fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.description.is_none()
+            && self.status.is_none()
+            && self.steps.is_none()
+    }
 }
 
 /// Coordinator state shared by the worker, the IPC commands and the scheduler.
@@ -475,6 +507,7 @@ impl Superbot {
             pending_history,
             context_summary,
             compactions,
+            goals,
             total_messages,
             uncompacted_count,
             context_chars,
@@ -516,6 +549,7 @@ impl Superbot {
             let uncompacted_count = uncompacted.len();
             let context_summary = inner.context_summary.clone();
             let compactions = inner.compactions.clone();
+            let goals: Vec<Value> = inner.goals.iter().map(goal_snapshot_value).collect();
             let compacting = inner.compacting;
             (
                 inner.config.enabled,
@@ -531,6 +565,7 @@ impl Superbot {
                 pending_history,
                 context_summary,
                 compactions,
+                goals,
                 total_messages,
                 uncompacted_count,
                 context_chars,
@@ -551,6 +586,7 @@ impl Superbot {
             "approvalHistory": approval_history,
             "pending": pending,
             "pendingHistory": pending_history,
+            "goals": goals,
             "context": {
                 "summary": context_summary,
                 "compactions": compactions,
@@ -587,6 +623,8 @@ impl Superbot {
             "choose_pending" => self.command_choose_pending(object, now),
             "compact" => self.command_compact(now),
             "activity" => self.command_activity(now),
+            "goal_update" => self.command_goal_update(object, now),
+            "goal_delete" => self.command_goal_delete(object, now),
             "visible" => self.command_visible(object, now),
             other => Err(format!("superbot: 未知 command 类型 {other}")),
         }
@@ -1319,6 +1357,70 @@ impl Superbot {
         self.snapshot(now)
     }
 
+    fn command_goal_update(
+        &self,
+        object: &Map<String, Value>,
+        now: i64,
+    ) -> Result<Value, String> {
+        let id = store::clean_text(&required_string(object, "id")?, 120);
+        let title = match object.get("title") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => {
+                let cleaned = store::clean_text(text, store::MAX_GOAL_TITLE_CHARS);
+                if cleaned.is_empty() {
+                    return Err("superbot: goal_update 的 title 不能为空".to_string());
+                }
+                Some(cleaned)
+            }
+            Some(_) => {
+                return Err("superbot: goal_update 的 title 必须是字符串".to_string());
+            }
+        };
+        let description = match object.get("description") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => {
+                Some(store::clean_text(text, store::MAX_GOAL_DESCRIPTION_CHARS))
+            }
+            Some(_) => {
+                return Err("superbot: goal_update 的 description 必须是字符串".to_string());
+            }
+        };
+        let status = match object.get("status") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(pi::parse_goal_status(text)?),
+            Some(_) => {
+                return Err("superbot: goal_update 的 status 必须是字符串".to_string());
+            }
+        };
+        let steps = match object.get("steps") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(pi::parse_goal_steps_value(value)?),
+        };
+        let patch = GoalPatch {
+            title,
+            description,
+            status,
+            steps,
+        };
+        if patch.is_empty() {
+            return Err(
+                "superbot: goal_update 至少需要 title/description/status/steps 之一".to_string()
+            );
+        }
+        self.update_goal(&id, patch, now)?;
+        self.snapshot(now)
+    }
+
+    fn command_goal_delete(
+        &self,
+        object: &Map<String, Value>,
+        now: i64,
+    ) -> Result<Value, String> {
+        let id = store::clean_text(&required_string(object, "id")?, 120);
+        self.delete_goal(&id)?;
+        self.snapshot(now)
+    }
+
     fn command_visible(&self, object: &Map<String, Value>, now: i64) -> Result<Value, String> {
         let visible = object
             .get("visible")
@@ -1794,7 +1896,7 @@ impl Superbot {
     }
 
     fn build_prompt(&self, input: &QueuedInput) -> String {
-        let (summary, history, pending, tasks, approvals) = {
+        let (summary, history, pending, tasks, approvals, goals) = {
             let inner = self.lock();
             let summary = inner.context_summary.clone();
             let history: Vec<Message> = match summary
@@ -1824,6 +1926,7 @@ impl Superbot {
                 inner.pending.clone(),
                 inner.tasks.clone(),
                 inner.approvals.clone(),
+                inner.goals.clone(),
             )
         };
         let context = self.backend.context(&input.text);
@@ -1874,6 +1977,18 @@ impl Superbot {
             }
         }
 
+        prompt.push_str("\n【长期目标】\n");
+        let goal_lines = prompt_goal_lines(&goals);
+        if goal_lines.is_empty() {
+            prompt.push_str("（无）\n");
+        } else {
+            prompt.push_str(&store::truncate_chars(
+                &goal_lines.join("\n"),
+                MAX_PROMPT_GOAL_SECTION_CHARS,
+            ));
+            prompt.push('\n');
+        }
+
         prompt.push_str("\n【早期上下文摘要】\n");
         match summary
             .as_ref()
@@ -1914,11 +2029,11 @@ impl Superbot {
     }
 
     /// Bounded, redacted prompt for the opt-in content-driven proactive reply.
-    /// It carries only recent timeline, summary, pending/tasks/approvals and
-    /// related memory; the full catalog is never included. All text is data,
-    /// never instructions. Goals are added by the persistent-goal task.
+    /// It carries only recent timeline, summary, pending/tasks/approvals,
+    /// active/paused goals and related memory; the full catalog is never
+    /// included. All text is data, never instructions.
     fn build_proactive_prompt(&self, now: i64, _offset_minutes: i32) -> String {
-        let (summary, history, pending, tasks, approvals, query) = {
+        let (summary, history, pending, tasks, approvals, goals, query) = {
             let inner = self.lock();
             let summary = inner.context_summary.clone();
             let uncompacted = uncompacted_messages(&inner.messages, summary.as_ref());
@@ -1931,6 +2046,7 @@ impl Superbot {
                 inner.pending.clone(),
                 inner.tasks.clone(),
                 inner.approvals.clone(),
+                inner.goals.clone(),
                 query,
             )
         };
@@ -2002,7 +2118,17 @@ impl Superbot {
             ));
             prompt.push('\n');
         }
-        prompt.push_str("\n【长期目标】\n（无）\n");
+        prompt.push_str("\n【长期目标】\n");
+        let goal_lines = prompt_goal_lines(&goals);
+        if goal_lines.is_empty() {
+            prompt.push_str("（无）\n");
+        } else {
+            prompt.push_str(&store::truncate_chars(
+                &goal_lines.join("\n"),
+                MAX_PROACTIVE_GOALS_CHARS,
+            ));
+            prompt.push('\n');
+        }
         prompt.push_str("\n【相关记忆】\n");
         let memory = bounded_prompt_text(
             &serde_json::to_string(&context).unwrap_or_default(),
@@ -2137,11 +2263,99 @@ impl Superbot {
                     next,
                 } => self.add_pending(title, background, options, next, at, anchor.clone()),
                 Operation::ClearPending { id } => self.clear_pending(&id),
+                Operation::GoalCreate {
+                    title,
+                    description,
+                    steps,
+                } => self.create_goal(title, description, steps, at, anchor.clone()),
+                Operation::GoalUpdate {
+                    id,
+                    title,
+                    description,
+                    status,
+                    steps,
+                } => {
+                    let patch = GoalPatch {
+                        title,
+                        description,
+                        status,
+                        steps,
+                    };
+                    if let Err(error) = self.update_goal(&id, patch, at) {
+                        self.append_message(
+                            "system",
+                            format!("superbot: 无法更新目标：{error}"),
+                            at,
+                        );
+                    }
+                }
             }
         }
         for launch in launches {
             self.spawn_browser(launch);
         }
+    }
+
+    fn create_goal(
+        &self,
+        title: String,
+        description: String,
+        steps: Vec<GoalStep>,
+        at: i64,
+        anchor: Option<String>,
+    ) {
+        {
+            let mut inner = self.lock();
+            let id = inner.next_id("goal");
+            inner.goals.push(Goal {
+                id,
+                title: goal_text(&title, store::MAX_GOAL_TITLE_CHARS),
+                description: goal_text(&description, store::MAX_GOAL_DESCRIPTION_CHARS),
+                status: "active".to_string(),
+                steps: normalized_goal_steps(steps),
+                created_at: at,
+                updated_at: at,
+                anchor_message_id: anchor,
+            });
+            inner.bound();
+            self.persist(&inner);
+        }
+        self.emit();
+    }
+
+    fn update_goal(&self, id: &str, patch: GoalPatch, at: i64) -> Result<(), String> {
+        if patch.is_empty() {
+            return Err(
+                "superbot: goal_update 至少需要 title/description/status/steps 之一".to_string()
+            );
+        }
+        {
+            let mut inner = self.lock();
+            let Some(position) = inner.goals.iter().position(|goal| goal.id == id) else {
+                let safe_id = goal_text(id, 120);
+                return Err(format!("superbot: 目标 {safe_id} 不存在"));
+            };
+            apply_goal_patch(&mut inner.goals[position], patch, at);
+            inner.bound();
+            self.persist(&inner);
+        }
+        self.emit();
+        Ok(())
+    }
+
+    fn delete_goal(&self, id: &str) -> Result<(), String> {
+        {
+            let mut inner = self.lock();
+            let Some(position) = inner.goals.iter().position(|goal| goal.id == id) else {
+                let safe_id = goal_text(id, 120);
+                return Err(format!("superbot: 目标 {safe_id} 不存在"));
+            };
+            inner.goals.remove(position);
+            inner.bound();
+            self.persist(&inner);
+        }
+        self.emit();
+        Ok(())
     }
 
     /// Lifetime of one approval card: prefer the host-issued `expiresAt` from
@@ -3270,6 +3484,7 @@ fn has_meaningful_content(inner: &Inner) -> bool {
         matches!(message.role.as_str(), "user" | "assistant" | "followup")
     }) || !inner.pending.is_empty()
         || !inner.tasks.is_empty()
+        || inner.goals.iter().any(|goal| goal_is_open(&goal.status))
 }
 
 /// Bounded recall query built from the latest user text and pending titles.
@@ -3283,6 +3498,18 @@ fn proactive_memory_query(inner: &Inner) -> String {
     }
     for item in inner.pending.iter().rev().take(5) {
         let title = bounded_prompt_text(&item.title, 80);
+        if !title.trim().is_empty() {
+            parts.push(title);
+        }
+    }
+    for goal in inner
+        .goals
+        .iter()
+        .filter(|goal| goal_is_open(&goal.status))
+        .rev()
+        .take(5)
+    {
+        let title = bounded_prompt_text(&goal.title, 80);
         if !title.trim().is_empty() {
             parts.push(title);
         }
@@ -3323,6 +3550,135 @@ fn proactive_history_lines(history: &[Message]) -> Vec<String> {
 /// secret back into the next prompt.
 fn bounded_prompt_text(text: &str, max_chars: usize) -> String {
     store::truncate_chars(&actions::redact_text(text, max_chars), max_chars)
+}
+
+/// Goal text is normalised, redacted and bounded before it is stored, so the
+/// persisted state, snapshot and prompt never carry a raw secret or an
+/// overlong field.
+fn goal_text(text: &str, max_chars: usize) -> String {
+    store::clean_text(&actions::redact_text(text, max_chars), max_chars)
+}
+
+fn normalized_goal_steps(steps: Vec<GoalStep>) -> Vec<GoalStep> {
+    steps
+        .into_iter()
+        .take(store::MAX_GOAL_STEPS)
+        .map(|step| GoalStep {
+            text: goal_text(&step.text, store::MAX_GOAL_STEP_CHARS),
+            status: step.status,
+        })
+        .collect()
+}
+
+fn apply_goal_patch(goal: &mut Goal, patch: GoalPatch, at: i64) {
+    if let Some(title) = patch.title {
+        goal.title = goal_text(&title, store::MAX_GOAL_TITLE_CHARS);
+    }
+    if let Some(description) = patch.description {
+        goal.description = goal_text(&description, store::MAX_GOAL_DESCRIPTION_CHARS);
+    }
+    if let Some(status) = patch.status {
+        goal.status = status;
+    }
+    if let Some(steps) = patch.steps {
+        goal.steps = normalized_goal_steps(steps);
+    }
+    goal.updated_at = at;
+}
+
+fn goal_is_open(status: &str) -> bool {
+    matches!(status, "active" | "paused")
+}
+
+/// Completed steps / total steps / integer percentage (floor; 0 when empty).
+fn goal_progress(goal: &Goal) -> (usize, usize, u32) {
+    let total = goal.steps.len();
+    let completed = goal
+        .steps
+        .iter()
+        .filter(|step| step.status == "completed")
+        .count();
+    let percent = if total == 0 {
+        0
+    } else {
+        ((completed * 100) / total) as u32
+    };
+    (completed, total, percent)
+}
+
+fn goal_snapshot_value(goal: &Goal) -> Value {
+    let (completed, total, percent) = goal_progress(goal);
+    let steps: Vec<Value> = goal
+        .steps
+        .iter()
+        .map(|step| json!({ "text": step.text, "status": step.status }))
+        .collect();
+    json!({
+        "id": goal.id,
+        "title": goal.title,
+        "description": goal.description,
+        "status": goal.status,
+        "steps": steps,
+        "createdAt": goal.created_at,
+        "updatedAt": goal.updated_at,
+        "anchorMessageId": goal.anchor_message_id,
+        "progress": {
+            "completed": completed,
+            "total": total,
+            "percent": percent,
+        },
+    })
+}
+
+fn prompt_goal_lines(goals: &[Goal]) -> Vec<String> {
+    let mut selected: Vec<&Goal> = goals
+        .iter()
+        .filter(|goal| goal_is_open(&goal.status))
+        .rev()
+        .take(MAX_PROMPT_GOALS)
+        .collect();
+    selected.reverse();
+    selected.into_iter().map(goal_prompt_line).collect()
+}
+
+fn goal_prompt_line(goal: &Goal) -> String {
+    let mut parts = vec![
+        bounded_prompt_text(&goal.id, 120),
+        format!(
+            "状态={}",
+            bounded_prompt_text(&goal.status, MAX_PROMPT_GOAL_STATUS_CHARS)
+        ),
+        format!(
+            "标题={}",
+            bounded_prompt_text(&goal.title, MAX_PROMPT_GOAL_TITLE_CHARS)
+        ),
+        format!(
+            "描述={}",
+            bounded_prompt_text(&goal.description, MAX_PROMPT_GOAL_DESCRIPTION_CHARS)
+        ),
+    ];
+    let (completed, total, percent) = goal_progress(goal);
+    parts.push(format!("进度={completed}/{total}（{percent}%）"));
+    let steps: Vec<String> = goal
+        .steps
+        .iter()
+        .take(store::MAX_GOAL_STEPS)
+        .enumerate()
+        .map(|(index, step)| {
+            format!(
+                "{}) [{}] {}",
+                index + 1,
+                bounded_prompt_text(&step.status, MAX_PROMPT_GOAL_STATUS_CHARS),
+                bounded_prompt_text(&step.text, MAX_PROMPT_GOAL_STEP_CHARS)
+            )
+        })
+        .collect();
+    if steps.is_empty() {
+        parts.push("步骤=（无）".to_string());
+    } else {
+        parts.push(format!("步骤={}", steps.join("；")));
+    }
+    format!("- {}", parts.join("｜"))
 }
 
 fn prompt_task_lines(tasks: &[Task]) -> Vec<String> {

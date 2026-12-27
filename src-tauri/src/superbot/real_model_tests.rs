@@ -300,6 +300,8 @@ fn operation_label(operation: &Operation) -> String {
         Operation::Stop { .. } => "stop".to_string(),
         Operation::Pending { .. } => "pending".to_string(),
         Operation::ClearPending { .. } => "clear_pending".to_string(),
+        Operation::GoalCreate { .. } => "goal".to_string(),
+        Operation::GoalUpdate { .. } => "goal_update".to_string(),
     }
 }
 
