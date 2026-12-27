@@ -30,6 +30,11 @@ pub(crate) const MAX_PROMPT_CHARS: usize = 48_000;
 pub(crate) const MAX_PROACTIVE_REPLY_CHARS: usize = 4_000;
 pub(crate) const PI_TIMEOUT_MS: u64 = 120_000;
 
+/// Appended once to the same coordinator prompt when the first output does
+/// not satisfy the top-level JSON envelope. It only restates the output
+/// contract; no invalid text, state or user content is echoed back.
+pub(crate) const PLAN_RETRY_REMINDER: &str = "\n\n【格式提醒】上一次输出不是合法的单个 JSON 对象。请只输出一个合法 JSON 对象，不要输出 Markdown、代码块或额外解释：reply 必须是字符串，operations 必须是数组（最多 8 个），例如 {\"reply\":\"给用户的简短摘要\",\"operations\":[]}。";
+
 /// System prompt for the main coordinator, passed as `--system-prompt`.
 pub(crate) const SYSTEM_PROMPT: &str = r#"你是 Anvil 的「超级 Bot」主协调器。你只输出一个 JSON 对象，不包含 Markdown、代码块或内部思考。
 格式：{"reply":"给用户的简短中文进度、结果或决策摘要，可为空","operations":[...]}。
@@ -466,6 +471,29 @@ pub(crate) fn parse_proactive_reply(text: &str) -> Result<String, String> {
         .and_then(Value::as_str)
         .ok_or_else(|| "superbot: 主动回复缺少字符串字段 reply".to_string())?;
     Ok(clean_text(raw, MAX_PROACTIVE_REPLY_CHARS))
+}
+
+/// Validate only the top-level coordinator envelope: code fence, JSON object,
+/// `reply` absent/null/string and `operations` absent/null/array within
+/// [`MAX_OPERATIONS`]. Individual operation entries are deliberately not
+/// checked here so the coordinator keeps its per-operation leniency.
+pub(crate) fn plan_envelope_valid(text: &str) -> bool {
+    let body = strip_code_fence(text.trim());
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    match object.get("reply") {
+        None | Some(Value::Null) | Some(Value::String(_)) => {}
+        Some(_) => return false,
+    }
+    match object.get("operations") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(items)) => items.len() <= MAX_OPERATIONS,
+        Some(_) => false,
+    }
 }
 
 /// Validate and parse the model's single JSON object. Unknown operations,

@@ -45,6 +45,8 @@ mod prompt_tests;
 #[cfg(test)]
 mod memory_tests;
 #[cfg(test)]
+mod json_retry_tests;
+#[cfg(test)]
 mod proactive_tests;
 #[cfg(test)]
 mod real_model_tests;
@@ -1972,7 +1974,36 @@ impl Superbot {
             prompt,
             attachments: images,
         };
-        match self.reasoner.reason(&request) {
+        let text = match self.reasoner.reason(&request) {
+            Ok(text) => text,
+            Err(error) => {
+                self.append_message(
+                    "system",
+                    format!("superbot: 模型推理失败：{error}"),
+                    input.at,
+                );
+                return;
+            }
+        };
+        if pi::plan_envelope_valid(&text) {
+            self.apply_plan_text(&text, input.at);
+            return;
+        }
+        // One bounded retry of the same turn: the first non-envelope output
+        // leaves no timeline trace or side effect. Stop quietly if the host
+        // was disabled or shut down while the first call was in flight.
+        {
+            let inner = self.lock();
+            if self.shutdown.load(Ordering::SeqCst) || !inner.config.enabled {
+                return;
+            }
+        }
+        let retry_request = ReasonRequest {
+            system: request.system,
+            prompt: format!("{}{}", request.prompt, pi::PLAN_RETRY_REMINDER),
+            attachments: request.attachments,
+        };
+        match self.reasoner.reason(&retry_request) {
             Ok(text) => self.apply_plan_text(&text, input.at),
             Err(error) => {
                 self.append_message(

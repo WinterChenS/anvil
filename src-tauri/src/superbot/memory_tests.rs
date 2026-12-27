@@ -194,8 +194,10 @@ fn only_non_empty_assistant_replies_are_recorded_as_session_conclusions() {
     wait_idle(&superbot, start);
     assert_eq!(conclusions.lock().unwrap().len(), 1);
 
-    // Invalid model output becomes a system line, never a conclusion.
+    // Invalid model output is retried once; a still-invalid second output
+    // becomes a system line, never a conclusion.
     reasoner.push_text("not json");
+    reasoner.push_text("still not json");
     superbot
         .command(json!({ "type": "send", "text": "坏输出" }), start)
         .expect("send invalid");
