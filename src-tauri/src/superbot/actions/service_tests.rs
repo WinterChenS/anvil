@@ -750,6 +750,105 @@ fn send_existing_session_binds_seq_refuses_preemption_and_preserves_exact_text()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn delegated_session_actions_report_session_progress_before_dispatch() {
+    let dir = scratch("session-progress");
+    let (state, database, catalog) = test_state(&dir, true);
+    catalog_models(
+        &catalog,
+        "pi",
+        &[("test-model", true, true)],
+        "2026-01-01T00:00:00Z",
+    );
+    save_agent(
+        &catalog,
+        "bot-progress",
+        "Progress Bot",
+        "progress-bot",
+        "test-model",
+        "readonly",
+        "main",
+        true,
+        "2026-01-01T00:00:00Z",
+    );
+    let now = pending::now_ms();
+    let ext = Recorder::new();
+
+    // delegate_to_bot reports the freshly opened session id before the
+    // blocking send so the coordinator can bind and control it.
+    let prepared = prepare(
+        &state,
+        "delegate_to_bot",
+        &json!({ "target": "bot-progress", "task": "整理进度" }),
+        now,
+    )
+    .expect("prepare delegate");
+    let mut updates: Vec<Value> = Vec::new();
+    let mut progress = |value: Value| updates.push(value);
+    let executed = host::execute_with_task_progress(
+        &state,
+        &ext,
+        Some("task-progress-1"),
+        &prepared,
+        true,
+        now,
+        &mut progress,
+    )
+    .expect("delegate executed");
+    let new_id = executed["sessionId"]
+        .as_str()
+        .expect("delegated session id")
+        .to_string();
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    assert_eq!(updates[0]["sessionId"], json!(new_id));
+    assert_eq!(updates[0]["detail"], json!("委派会话运行中"));
+
+    // send_existing_session reports the bound session id before dispatch.
+    let existing = "progress-existing";
+    seed_session(&database, existing, "Existing", &dir);
+    let prepared = prepare(
+        &state,
+        "send_existing_session",
+        &json!({ "sessionId": existing, "text": "继续检查" }),
+        now,
+    )
+    .expect("prepare existing");
+    let mut updates: Vec<Value> = Vec::new();
+    let mut progress = |value: Value| updates.push(value);
+    let executed = host::execute_with_task_progress(
+        &state,
+        &ext,
+        Some("task-progress-2"),
+        &prepared,
+        true,
+        now,
+        &mut progress,
+    )
+    .expect("existing executed");
+    assert_eq!(executed["sessionId"], json!(existing));
+    assert_eq!(
+        updates,
+        vec![json!({ "sessionId": existing, "detail": "既有会话运行中" })]
+    );
+
+    // The legacy wrapper keeps its signature and reports no progress.
+    let other = "progress-existing-2";
+    seed_session(&database, other, "Other", &dir);
+    let prepared = prepare(
+        &state,
+        "send_existing_session",
+        &json!({ "sessionId": other, "text": "再检查" }),
+        now,
+    )
+    .expect("prepare existing 2");
+    let executed = host::execute_with_task(&state, &ext, None, &prepared, true, now)
+        .expect("existing executed 2");
+    assert_eq!(executed["sessionId"], json!(other));
+
+    state.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // Delegation and Bot creation
 // ---------------------------------------------------------------------------

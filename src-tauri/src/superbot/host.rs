@@ -80,6 +80,30 @@ impl Backend for HostBackend {
         actions::execute_task(&self.app, Some(task_id), prepared, approved)
     }
 
+    fn perform_with_progress(
+        &self,
+        task_id: &str,
+        prepared: &Value,
+        approved: bool,
+        progress: &mut dyn FnMut(Value),
+    ) -> Result<Value, String> {
+        actions::execute_task_with_progress(&self.app, Some(task_id), prepared, approved, progress)
+    }
+
+    fn steer_session(&self, session_id: &str, text: &str) -> Result<bool, String> {
+        let Some(state) = self.app.try_state::<SessionState>() else {
+            return Err("superbot: session service is not ready".to_string());
+        };
+        state.steer(session_id, text, &[])
+    }
+
+    fn abort_session(&self, session_id: &str) -> Result<bool, String> {
+        let Some(state) = self.app.try_state::<SessionState>() else {
+            return Err("superbot: session service is not ready".to_string());
+        };
+        state.abort(session_id)
+    }
+
     fn notify_assistant(&self, message_id: &str, text: &str) {
         self.notify_output(message_id, text, false);
     }

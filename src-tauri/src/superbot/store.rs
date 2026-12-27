@@ -17,6 +17,7 @@ pub(crate) const MAX_RESOLVED_APPROVALS: usize = 200;
 pub(crate) const MAX_APPROVAL_HISTORY: usize = 100;
 pub(crate) const MAX_PENDING_HISTORY: usize = 100;
 pub(crate) const MAX_TASK_ATTACHMENTS: usize = 8;
+pub(crate) const MAX_TASK_SESSION_ID_CHARS: usize = 160;
 pub(crate) const MAX_TEXT_CHARS: usize = 16_000;
 pub(crate) const CONTEXT_TRIGGER_CHARS: usize = 10_000;
 pub(crate) const CONTEXT_SUMMARY_MAX_CHARS: usize = 3_000;
@@ -117,6 +118,10 @@ pub(crate) struct Task {
     /// Host-owned native run id for a generic subagent task, when started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// Host session id of the delegated Bot session this task drives, when the
+    /// action layer reports one. Absent on browser tasks and older saved tasks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     /// Host-derived rich attachment cards from this task's real action result.
     /// Empty for browser tasks, failed actions and older saved tasks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -335,6 +340,7 @@ impl Persisted {
             bound_input_attachments(&mut message.attachments);
         }
         for task in &mut self.tasks {
+            bound_task_session_id(&mut task.session_id);
             let task_id = task.id.clone();
             task.attachments = task
                 .attachments
@@ -350,6 +356,20 @@ impl Persisted {
                 })
                 .collect();
             task.attachments.truncate(MAX_TASK_ATTACHMENTS);
+        }
+    }
+}
+
+/// Enforce the stored bound on one task session id: trimmed, no control
+/// characters, bounded to [`MAX_TASK_SESSION_ID_CHARS`]; an empty or invalid
+/// value clears the field instead of persisting a broken binding.
+pub(crate) fn bound_task_session_id(session_id: &mut Option<String>) {
+    if let Some(raw) = session_id.as_deref() {
+        let cleaned = truncate_chars(raw.trim(), MAX_TASK_SESSION_ID_CHARS);
+        if cleaned.is_empty() || cleaned.chars().any(char::is_control) {
+            *session_id = None;
+        } else {
+            *session_id = Some(cleaned);
         }
     }
 }
@@ -529,6 +549,7 @@ mod tests {
                 step: None,
                 tab_id: None,
                 run_id: None,
+                session_id: None,
                 attachments: Vec::new(),
                 anchor_message_id: None,
                 created_at: 0,

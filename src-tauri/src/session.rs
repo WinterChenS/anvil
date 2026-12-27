@@ -910,7 +910,7 @@ impl SessionState {
     }
 
     /// Flip the cancel flag for one session without touching the writer lock.
-    fn abort(&self, session_id: &str) -> Result<bool, String> {
+    pub(crate) fn abort(&self, session_id: &str) -> Result<bool, String> {
         self.ensure()?;
         let guard = self
             .cancels

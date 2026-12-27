@@ -372,6 +372,30 @@ pub(super) fn execute_with_task(
     approved: bool,
     now_ms: i64,
 ) -> Result<Value, String> {
+    execute_with_task_progress(
+        session,
+        external,
+        task_id,
+        prepared,
+        approved,
+        now_ms,
+        &mut |_| {},
+    )
+}
+
+/// Same as [`execute_with_task`], reporting bounded progress updates to the
+/// caller. Only the delegated-session actions report progress today: the
+/// session id is emitted before the blocking run so the coordinator can bind
+/// and steer/stop the live session.
+pub(super) fn execute_with_task_progress(
+    session: &SessionState,
+    external: &dyn External,
+    task_id: Option<&str>,
+    prepared: &Value,
+    approved: bool,
+    now_ms: i64,
+    progress: &mut dyn FnMut(Value),
+) -> Result<Value, String> {
     let object = prepared
         .as_object()
         .ok_or_else(|| "prepared action must be a JSON object".to_string())?;
@@ -401,13 +425,15 @@ pub(super) fn execute_with_task(
     match record.name.as_str() {
         "list_bots" => execute_list_bots(session, args),
         "create_bot" => execute_create_bot(session, args, &record.preconditions),
-        "delegate_to_bot" => execute_delegate_to_bot(session, args, &record.preconditions),
+        "delegate_to_bot" => {
+            execute_delegate_to_bot(session, args, &record.preconditions, progress)
+        }
         "list_models" => execute_list_models(session, args),
         "search_sessions" => execute_search_sessions(session, args),
         "read_session" => execute_read_session(session, args),
         "create_session" => execute_create_session(session, args, &record.preconditions),
         "send_existing_session" => {
-            execute_send_existing(session, args, &record.preconditions)
+            execute_send_existing(session, args, &record.preconditions, progress)
         }
         "search_memory" => execute_search_memory(session, args),
         "save_memory" => execute_save_memory(session, args, &record.preconditions),
@@ -2036,6 +2062,7 @@ fn execute_delegate_to_bot(
     session: &SessionState,
     args: &Map<String, Value>,
     preconditions: &Value,
+    progress: &mut dyn FnMut(Value),
 ) -> Result<Value, String> {
     let agent_id = preconditions["agentId"]
         .as_str()
@@ -2063,6 +2090,10 @@ fn execute_delegate_to_bot(
         return Err("Bot model binding changed since preparation; confirm again".to_string());
     }
     let opened = session.open_for_agent(&agent.id, String::new(), None)?;
+    progress(json!({
+        "sessionId": opened.id,
+        "detail": "委派会话运行中",
+    }));
     let permission = delegated_permission(&agent.permission).to_string();
     let report = session.send(
         &opened.id,
@@ -2144,6 +2175,7 @@ fn execute_send_existing(
     session: &SessionState,
     args: &Map<String, Value>,
     preconditions: &Value,
+    progress: &mut dyn FnMut(Value),
 ) -> Result<Value, String> {
     let session_id = preconditions["sessionId"]
         .as_str()
@@ -2157,6 +2189,10 @@ fn execute_send_existing(
     {
         return Err("prepared dispatch binding is inconsistent; confirm again".to_string());
     }
+    progress(json!({
+        "sessionId": session_id,
+        "detail": "既有会话运行中",
+    }));
     // Revalidate before claiming, then dispatch_existing_guarded claims the
     // in-flight slot and rechecks the sequence inside that critical section.
     let current_seq = session.with_reader(|store| {

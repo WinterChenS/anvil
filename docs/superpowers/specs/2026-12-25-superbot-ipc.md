@@ -1,6 +1,6 @@
 # 超级 Bot 宿主 IPC 与动作契约
 
-2026-12-25 立项；2026-12-26 SUPERBOT-GATE 按已落地实现核对更新；2026-12-27 SUPERBOT-BROWSER-FIX 更新原生默认引擎、终态反馈与观察重试。本文是宿主、前端与合约测试共同的契约说明，不再使用“草案默认 10 分钟”“命令未注册”“前端未写”等停工现场的过期描述。实现核对范围：`src-tauri/src/superbot/`、`src-tauri/src/lib.rs`、`src-tauri/src/desktop.rs`、`src-tauri/permissions/anvil.toml`、`src-tauri/capabilities/main.json`、`src-tauri/tests/host_contract.rs`、`frontend/src/pages/superbot/`。
+2026-12-25 立项；2026-12-26 SUPERBOT-GATE 按已落地实现核对更新；2026-12-27 SUPERBOT-BROWSER-FIX 更新原生默认引擎、终态反馈与观察重试；2026-12-27 SUPERBOT-AGENT-EVENTS 补充宿主生命周期事件唤醒与实时委托会话 steer/stop。本文是宿主、前端与合约测试共同的契约说明，不再使用“草案默认 10 分钟”“命令未注册”“前端未写”等停工现场的过期描述。实现核对范围：`src-tauri/src/superbot/`、`src-tauri/src/lib.rs`、`src-tauri/src/desktop.rs`、`src-tauri/permissions/anvil.toml`、`src-tauri/capabilities/main.json`、`src-tauri/tests/host_contract.rs`、`frontend/src/pages/superbot/`。
 
 - **命令已注册且只授信主窗口**：`superbot_snapshot`、`superbot_command`、`superbot_submit_credential` 在 `desktop.rs` 的 invoke handler 与 `lib.rs::APP_COMMANDS` 中登记；`permissions/anvil.toml` 只新增最小权限 `allow-superbot-snapshot`、`allow-superbot-command`、`allow-superbot-submit-credential`，`capabilities/main.json` 只把它们授给 `main` webview（浏览器子 webview 没有权限），`tests/host_contract.rs` 断言三处清单一致。
 - **`anvil://superbot-changed` 只是失效信号**：宿主在配置、消息、任务、审批变化或工作取消后发出；UI 收到后重新调用 `superbot_snapshot()`，不从事件负载读取业务结果。读取失败必须可见，不把未知展示成空/0，也不静默重试写操作。
@@ -9,6 +9,8 @@
 - **前端已实现**：`/superbot` 是独立懒加载路由（`frontend/src/pages/superbot/`），只通过上述两条命令和失效事件工作；不硬编码 TTL，只用宿主 `expiresAt`。宿主发出 `anvil://browser-show` 时，页面在右侧打开宿主拥有的浏览器面板并上报 `browser_bounds`，专用隔离标签因此在同一右侧面板可见；排队/运行中的浏览器任务会锁定面板保持可见，等待接管的任务保持打开但用户可收起；离开页面、失焦、隐藏或卸载时发送 `visible:false` 归还控制并把面板矩形归零。
 - **浏览器控制消息**：CORE 通过任务内 `mpsc::Receiver<Value>` 发送 `{type:'steer',text}`、`{type:'stop'}`、`{type:'handoff',reason?}`；接收端断开也按停止处理（并兼容 `{type:'visible',visible:false}` / `hidden` 等显式停止形状）。`stop` 或页面隐藏/离开会取消规划子进程并不再执行剩余计划；`host.check` 与 bridge 绑定校验失败时安全暂停/接管，不重放结果不确定的写入。
 - **浏览器终态反馈主 Bot**：`finish_browser_task` 在 `completed`/`handoff`/`failed` 时把有界、脱敏的结构化终态结果写入 `queue_result` 并唤醒 worker（header/详情沿用同类子任务结果语义），用户主动 `stopped` 与已停止任务的迟到结果永不交付/不重复。handoff 保留净化后的 `credentialRequest` 附件，文本说明需要用户接管页面或填写凭证卡（不含凭证值/页面正文/secret）；failed 明确写浏览器任务失败与有界脱敏原因。主 Bot 系统提示与任务上下文说明显著标注：只有 `queued/running` 实时浏览器任务可 steer/stop，`handoff/completed/failed/stopped` 为终态，不得 steer/stop 或声称仍在运行；收到终态结果需向用户简述实际结果与下一步（handoff 说明接管/凭证卡，failed 说明原因与建议），除非用户明确要求或方案有实质变化不要重复派发同一任务。对终态任务的 steer/stop 返回清晰安全错误（单 `superbot:` 前缀，无重复前缀、无副作用）。
+- **宿主生命周期事件唤醒主 Bot**：`command_decide` 在有效批准并成功投递执行任务后把一条有界、脱敏的 `【宿主事件】` 输入写入 `queue_result` 并唤醒 worker（拒绝同样写入事件但绝不执行；过期满/已停止/重放不产生事件）；`finish_action_task` 对执行器路径（`announce=true`）在成功或失败（`ok=false`/`status=failed`/`Err`）时更新任务并写入一条有界、脱敏的完成/失败事件，模型据此生成自然语言回复或下一步操作；宿主从不伪造 assistant 回复。同回合同步动作（`announce=false`）不唤醒模型并保留原失败系统行；用户已 `stopped` 的任务永不复活、不播报、迟到结果不交付；`announce=true` 的失败不再重复写原始 `superbot: 动作执行失败` 系统行。事件队列沿用 `queue_result` 上限 32（满时丢弃最旧）。
+- **实时委托会话 steer/stop**：`Backend` 新增默认方法 `perform_with_progress`/`steer_session`/`abort_session`；动作执行器把 `delegate_to_bot`（新会话 id）与 `send_existing_session`（既有 sessionId）在阻塞运行前上报为进度，协调器记录任务 `sessionId`、保持 `running` 并持久化。`steer` 对 `queued/running` 的 action/subagent 任务且带 `sessionId` 时调用宿主 `SessionState::steer`（不新增审批，仍为该任务既有只读授权）：`Ok(true)` 成功，`Ok(false)` 返回“委托会话已结束”并提示可用 `send_existing_session` 引用该 sessionId，错误有界脱敏且单 `superbot:` 前缀；`awaiting_approval` 与终态任务返回清晰安全错误（不再出现“不是浏览器任务”死路）。`stop`（单个或全部）在释放锁后调用 `abort_session`，停用/退出同样 abort 活动委托会话；任务立即 stopped，迟到结果永不播报。
 - **瞬态观察重试**：`browser/operator.rs` 的纯分类器只把页面未加载完成、snapshot 超时、页面到宿主通道沉默、导航中归为瞬态；`observe_with_pointer` 最多额外重试 2 次（间隔 600 ms，有界总等待），每次重试前重查 host-block；安全/丢失/隐藏/tab-gate/策略/凭证/过期引用错误立即 fail-closed handoff，不重试；失败后沿用既有 forced handoff 与主 Bot 终态反馈。Page guard/stale-ref/sensitive-action/清理语义不变。
 - 从普通输入实测会话时间只保留粗粒度时间戳，不保存键盘字符；UI 只在 `enabled && proactive` 时发送 `{type:'activity'}`，且不含按键/文本内容。
 
@@ -33,6 +35,7 @@ interface SuperbotSnapshot {
     step?: number;
     tabId?: string;
     runId?: string;          // subagent：宿主绑定的 native run id（启动后）
+    sessionId?: string;      // 实时委托/动作任务驱动的 Bot 会话 id（宿主进度上报后持久化，上限 160；浏览器任务与旧数据无）
     anchorMessageId: string | null; // 创建该任务的当前回合 assistant 回复 id；该回合无回复或旧数据为 null
     createdAt: number;       // 创建时刻 Unix ms；旧数据为 0
     attachments?: (            // 仅由宿主真实动作结果/浏览器登录交接派生；上限 8，旧任务可无
@@ -142,8 +145,8 @@ type SuperbotCommand =
 - 未知 `type`、缺少/类型非法的已知字段返回 `Err(String)`；未知的额外字段按实现被忽略。
 - `configure` 字段缺省保持原值；`idleMinutes` 必须是 1..=1440 的整数；任意 `configure` 会重置空闲计时。`enabled=false` 立即取消浏览器/动作任务、清空内存审批与排队输入，但保留消息、任务与未决事项记录。
 - `send` 在 `enabled=false` 或队列已满（上限 32）时返回错误且不启动 Pi/不写状态；空文本（裁剪空白后）返回错误。
-- `steer`/`handoff` 只接受运行中或排队的浏览器任务；对不存在、非浏览器或已结束任务返回 `Err`（终态任务错误明确写出 `已结束（handoff|completed|failed|stopped）` 与不能补充要求/接管/停止，提示向用户说明当前结果，且不产生副作用）。`stop` 对任意活动任务生效（browser 活动态为 queued/running；action 与 subagent 另含 awaiting_approval），不存在的任务或已结束任务返回 `Err`；省略 `taskId` 停止全部活动任务。停止 `subagent` 会通过宿主取消路径终止已校验归属的 dispatcher/runner 并标记 binding cancelled（不交付迟到结果）；停用或应用退出同样取消活动子代理。
-- `decide` 一次性：审批在 `now >= expiresAt` 时返回过期错误、移除该审批并把等待确认的 action 任务标为 stopped，不执行任何副作用；拒绝同样停止任务且无副作用；批准后 action 任务变为 running 并只执行宿主保存的 prepared，`execute` 再次校验 token、动作名、公开参数、前置条件和 `approved=true`，拒绝或冲突都会消耗 token 并需要重新准备。
+- `steer` 对 `queued/running` 的浏览器任务沿用原控制通道；对 `queued/running` 且带 `sessionId` 的 action/subagent 任务调用宿主委托会话 steer（`Ok(false)` 返回委托会话已结束并提示 `send_existing_session` 或重新发起，不产生副作用）；`handoff` 仍只接受运行中或排队的浏览器任务。不存在、`awaiting_approval`、无委托会话的非浏览器任务或已结束任务返回 `Err`（终态任务错误明确写出 `已结束（handoff|completed|failed|stopped）` 与不能补充要求/接管/停止，提示向用户说明当前结果，且不产生副作用）。`stop` 对任意活动任务生效（browser 活动态为 queued/running；action 与 subagent 另含 awaiting_approval），不存在的任务或已结束任务返回 `Err`；省略 `taskId` 停止全部活动任务。停止委托会话任务、`subagent` 任务、停用或应用退出都会在锁外调用对应取消/abort 路径（不交付迟到结果）。
+- `decide` 一次性：审批在 `now >= expiresAt` 时返回过期错误、移除该审批并把等待确认的 action 任务标为 stopped，不执行任何副作用也不产生宿主事件；拒绝同样停止任务且无副作用，并向主 Bot 排入一条拒绝宿主事件由模型生成回复；批准后 action 任务变为 running 并只执行宿主保存的 prepared（执行任务入队成功后向主 Bot 排入批准宿主事件），`execute` 再次校验 token、动作名、公开参数、前置条件和 `approved=true`，拒绝或冲突都会消耗 token 并需要重新准备。
 - `choose_pending` 只来自本机受信主窗口（没有模型路径）。`optionIndex` 必须是 0 基 JSON 整数且在 `pending[id].options` 范围内；未启用、队列已满、id 不存在/已被选择、序号非法或重放都返回 `Err` 且无任何副作用（不删事项、不写历史、不追加消息、不入队、不落盘、不发事件）。成功时原子地：移除该 pending → 追加一条有界 `pendingHistory`（脱敏）→ 追加真实 `role:'user'` 消息（所选选项文本）→ 经与 `send` 相同的 `queue_user` 路径入队一次真实用户回合 → 落盘并返回最新快照。已选事项不再参与主动跟进（从 `pending` 移除，并把其脱敏内容键记入 `followed` 去重）。
 - `activity` 只在 `enabled && proactive` 时更新活动时间戳；不保存任何内容。
 - `visible=true` 无副作用；`visible=false` 会向浏览器任务发 `stop` 并把活动浏览器任务记录为 stopped（保留消息/任务）。窗口隐藏/最小化/退出以及离开超级 Bot 页面同样释放浏览器控制。

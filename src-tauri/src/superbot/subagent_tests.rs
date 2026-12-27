@@ -297,6 +297,13 @@ impl FakeReasoner {
 impl Reasoner for FakeReasoner {
     fn reason(&self, request: &ReasonRequest) -> Result<String, String> {
         self.prompts.lock().unwrap().push(request.prompt.clone());
+        // Open approval decisions and action results wake the model through a
+        // trusted host event. These tests script only user turns, so a host
+        // event turn answers with a plain acknowledgement and never consumes a
+        // scripted reply.
+        if request.prompt.contains("【当前输入】\n【宿主事件】") {
+            return Ok(json!({ "reply": "已收到宿主事件", "operations": [] }).to_string());
+        }
         let script = self.scripts.lock().unwrap().pop_front();
         match script {
             Some(ReasonScript::Text(result)) => result,
@@ -910,8 +917,18 @@ fn sync_subagent_result_waits_behind_user_input_priority() {
     release2_tx.send(()).expect("release call2");
     wait_idle(&sb, now + 60);
 
-    let logs = prompts.lock().unwrap().clone();
-    assert!(logs.len() >= 4, "expected four model calls: {}", logs.len());
+    let all_prompts = prompts.lock().unwrap().clone();
+    assert!(
+        all_prompts
+            .iter()
+            .any(|prompt| prompt.contains("【当前输入】\n【宿主事件】用户已批准审批")),
+        "approval decision must wake the model with a host event: {all_prompts:?}"
+    );
+    let logs: Vec<String> = all_prompts
+        .into_iter()
+        .filter(|prompt| !prompt.contains("【当前输入】\n【宿主事件】"))
+        .collect();
+    assert!(logs.len() >= 4, "expected four user/result model calls: {}", logs.len());
     assert!(logs[0].contains("用户1派子代理"));
     assert!(logs[1].contains("用户2优先"));
     assert!(logs[2].contains("用户3优先"), "user3 before subagent result: {}", logs[2]);

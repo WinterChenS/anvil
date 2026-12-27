@@ -21,6 +21,8 @@ pub(super) mod subagent;
 #[cfg(test)]
 mod approval_history_tests;
 #[cfg(test)]
+mod event_tests;
+#[cfg(test)]
 mod attachment_tests;
 #[cfg(test)]
 mod input_attachment_tests;
@@ -87,6 +89,12 @@ const MAX_PROMPT_TASK_DETAIL_CHARS: usize = 200;
 const MAX_PROMPT_TASK_PLAN_STEPS: usize = 6;
 const MAX_PROMPT_TASK_PLAN_STEP_CHARS: usize = 100;
 const MAX_PROMPT_TAB_ID_CHARS: usize = 120;
+const MAX_PROMPT_TASK_SESSION_ID_CHARS: usize = 160;
+/// One host lifecycle event woken into the model input queue: bounded and
+/// redacted like every other model-facing text.
+const MAX_HOST_EVENT_CHARS: usize = 1_600;
+/// Real action result text carried into one host event.
+const MAX_HOST_EVENT_RESULT_CHARS: usize = 1_200;
 const MAX_PROMPT_APPROVALS: usize = 6;
 const MAX_PROMPT_APPROVAL_TITLE_CHARS: usize = 80;
 const MAX_PROMPT_APPROVAL_PREVIEW_CHARS: usize = 240;
@@ -102,7 +110,7 @@ const MAX_PROMPT_GOAL_DESCRIPTION_CHARS: usize = 300;
 const MAX_PROMPT_GOAL_STEP_CHARS: usize = 120;
 const MAX_PROMPT_GOAL_SECTION_CHARS: usize = 6_000;
 /// Short prompt guidance for terminal vs live task control and reporting.
-const TASK_PROMPT_GUIDANCE: &str = "任务说明：只有 queued/running 的实时任务可以 steer 或 stop；handoff/completed/failed/stopped 是终态，不能 steer/stop，也不得声称仍在运行。收到子任务结果时，向用户简述实际结果和下一步：handoff 说明用户需要接管页面或填写凭证卡（不含凭证值），failed 说明简短原因与可行下一步；除非用户明确要求或方案有实质变化，不要重复派发同一任务。\n";
+const TASK_PROMPT_GUIDANCE: &str = "任务说明：只有 queued/running 的实时任务可以 steer 或 stop；handoff/completed/failed/stopped 是终态，不能 steer/stop，也不得声称仍在运行。收到子任务结果时，向用户简述实际结果和下一步：handoff 说明用户需要接管页面或填写凭证卡（不含凭证值），failed 说明简短原因与可行下一步；除非用户明确要求或方案有实质变化，不要重复派发同一任务。带 sessionId 的实时 action/委托会话任务也可以用 steer 补充要求或 stop 终止，不要声称只有浏览器任务能补充或停止。收到【宿主事件】时按真实任务与审批状态自然回复，不编造结果，也不重复已执行或已被拒绝的动作。\n";
 const MAX_COMPACTION_MESSAGE_CHARS: usize = 800;
 const MAX_COMPACTION_INPUT_CHARS: usize = 12_000;
 const MAX_PROACTIVE_PROMPT_CHARS: usize = 12_000;
@@ -128,6 +136,29 @@ pub(crate) trait Backend: Send + Sync {
     /// [`Backend::execute`] so existing backends keep their exact semantics.
     fn perform(&self, _task_id: &str, prepared: &Value, approved: bool) -> Result<Value, String> {
         self.execute(prepared, approved)
+    }
+    /// Execute one prepared action for a coordinator task while reporting
+    /// bounded progress updates (for example the delegated session id). The
+    /// default drops progress and keeps [`Backend::perform`] semantics so test
+    /// backends compile unchanged.
+    fn perform_with_progress(
+        &self,
+        task_id: &str,
+        prepared: &Value,
+        approved: bool,
+        _progress: &mut dyn FnMut(Value),
+    ) -> Result<Value, String> {
+        self.perform(task_id, prepared, approved)
+    }
+    /// Write one message into a live delegated Bot session turn. `Ok(false)`
+    /// means there was no live turn to steer; the default is unavailable.
+    fn steer_session(&self, _session_id: &str, _text: &str) -> Result<bool, String> {
+        Err("superbot: delegated session steering is unavailable".to_string())
+    }
+    /// Ask one live delegated Bot session run to stop. `Ok(false)` means there
+    /// was nothing running to stop.
+    fn abort_session(&self, _session_id: &str) -> Result<bool, String> {
+        Ok(false)
     }
     /// One assistant reply was appended to the timeline. The default is a
     /// no-op so test doubles and hosts without a notification service keep
@@ -328,6 +359,7 @@ impl Inner {
             store::bound_input_attachments(&mut message.attachments);
         }
         for task in &mut self.tasks {
+            store::bound_task_session_id(&mut task.session_id);
             task.attachments.truncate(store::MAX_TASK_ATTACHMENTS);
         }
     }
@@ -948,17 +980,19 @@ impl Superbot {
         if self.shutdown.swap(true, Ordering::SeqCst) {
             return;
         }
-        let subagent_cancels = {
+        let (subagent_cancels, session_aborts) = {
             let mut inner = self.lock();
             let cancels = live_subagent_targets(&inner);
+            let sessions = live_session_targets(&inner);
             if cancel_all_work(&mut inner) {
                 self.persist(&inner);
             }
-            cancels
+            (cancels, sessions)
         };
         for (task_id, run_id) in subagent_cancels {
             let _ = self.backend.cancel_subagent(&task_id, run_id.as_deref());
         }
+        self.abort_delegated_sessions(session_aborts);
         self.wake_worker.notify_all();
         let worker = self
             .worker
@@ -1067,6 +1101,7 @@ impl Superbot {
             || proactive_auto_reply.is_some()
             || idle_minutes.is_some();
         let mut subagent_cancels: Vec<(String, Option<String>)> = Vec::new();
+        let mut session_aborts: Vec<String> = Vec::new();
         {
             let mut inner = self.lock();
             if let Some(value) = enabled {
@@ -1085,6 +1120,7 @@ impl Superbot {
             inner.last_observed_ms = now;
             if !inner.config.enabled {
                 subagent_cancels = live_subagent_targets(&inner);
+                session_aborts = live_session_targets(&inner);
                 cancel_all_work(&mut inner);
             } else if !inner.config.proactive || !inner.config.proactive_auto_reply {
                 inner.reset_proactive_in_flight();
@@ -1097,6 +1133,7 @@ impl Superbot {
         for (task_id, run_id) in subagent_cancels {
             let _ = self.backend.cancel_subagent(&task_id, run_id.as_deref());
         }
+        self.abort_delegated_sessions(session_aborts);
         if supplied {
             self.wake_worker.notify_all();
             self.emit();
@@ -1262,6 +1299,10 @@ impl Superbot {
             .ok_or_else(|| "superbot: decide 缺少布尔字段 approve".to_string())?;
         let mut job: Option<ExecuteJob> = None;
         let mut outcome: Result<(), String> = Ok(());
+        // Trusted host lifecycle event text, queued only after the decision was
+        // durably applied (and, for approvals, after the job was accepted).
+        let mut approval_event: Option<String> = None;
+        let mut rejection_event: Option<String> = None;
         {
             let mut inner = self.lock();
             let Some(position) = inner.approvals.iter().position(|item| item.id == id) else {
@@ -1274,6 +1315,8 @@ impl Superbot {
                 .iter()
                 .find(|task| task.id == record.task_id)
                 .map(|task| task.status.clone());
+            let safe_title = bounded_prompt_text(&record.title, MAX_PROMPT_APPROVAL_TITLE_CHARS);
+            let safe_preview = bounded_prompt_text(&record.preview, MAX_PROMPT_APPROVAL_PREVIEW_CHARS);
             let history_decision;
             if now >= record.expires_at {
                 if let Some(status) = task_status.as_deref()
@@ -1297,6 +1340,13 @@ impl Superbot {
                     }
                 }
                 history_decision = "rejected";
+                rejection_event = Some(store::truncate_chars(
+                    &format!(
+                        "【宿主事件】用户拒绝了审批 {id}（{safe_title}），任务 {} 未执行。请简短确认并根据需要询问下一步或给出替代方案；不要执行被拒动作。",
+                        record.task_id
+                    ),
+                    MAX_HOST_EVENT_CHARS,
+                ));
             } else {
                 if let Some(task) = inner.tasks.iter_mut().find(|task| task.id == record.task_id) {
                     task.status = "running".to_string();
@@ -1304,6 +1354,13 @@ impl Superbot {
                 }
                 inner.executions_in_flight = inner.executions_in_flight.saturating_add(1);
                 history_decision = "approved";
+                approval_event = Some(store::truncate_chars(
+                    &format!(
+                        "【宿主事件】用户已批准审批 {id}（{safe_title}：{safe_preview}），动作任务 {} 已获授权并开始执行。请根据真实状态用自然语言简短告知用户已安排执行/正在处理；不要重复发起或声称已完成。",
+                        record.task_id
+                    ),
+                    MAX_HOST_EVENT_CHARS,
+                ));
                 job = Some(ExecuteJob {
                     task_id: record.task_id.clone(),
                     prepared: record.prepared.clone(),
@@ -1335,6 +1392,11 @@ impl Superbot {
                 self.persist(&inner);
                 return Err("superbot: 审批执行队列不可用".to_string());
             }
+            if let Some(event) = approval_event {
+                self.queue_host_event(&event, now);
+            }
+        } else if let Some(event) = rejection_event {
+            self.queue_host_event(&event, now);
         }
         self.emit();
         if let Err(error) = outcome {
@@ -1478,7 +1540,15 @@ impl Superbot {
 
     fn executor_loop(self: Arc<Self>, receiver: Receiver<ExecuteJob>) {
         while let Ok(job) = receiver.recv() {
-            let result = self.backend.perform(&job.task_id, &job.prepared, true);
+            let result = {
+                let superbot = Arc::clone(&self);
+                let progress_task = job.task_id.clone();
+                let mut progress = |update: Value| {
+                    superbot.apply_action_progress(&progress_task, &update);
+                };
+                self.backend
+                    .perform_with_progress(&job.task_id, &job.prepared, true, &mut progress)
+            };
             let subagent_result = result
                 .as_ref()
                 .ok()
@@ -1495,8 +1565,58 @@ impl Superbot {
                 let mut inner = self.lock();
                 inner.executions_in_flight = inner.executions_in_flight.saturating_sub(1);
             }
-            self.finish_action_task(&job.task_id, result, job.at);
+            self.finish_action_task(&job.task_id, result, job.at, true);
             self.wake_worker.notify_all();
+        }
+    }
+
+    /// Apply one progress update reported by an in-flight action execution.
+    /// The delegated session id is recorded once (first valid report), the
+    /// task stays live and its detail is bounded/redacted. Updates for a
+    /// stopped or missing task are ignored so a late worker can never
+    /// resurrect a stop.
+    fn apply_action_progress(&self, task_id: &str, update: &Value) {
+        let changed = {
+            let mut inner = self.lock();
+            let Some(task) = inner.tasks.iter_mut().find(|task| task.id == task_id) else {
+                return;
+            };
+            if !matches!(
+                task.status.as_str(),
+                "queued" | "running" | "awaiting_approval"
+            ) {
+                return;
+            }
+            let mut changed = false;
+            if task.status != "running" {
+                task.status = "running".to_string();
+                changed = true;
+            }
+            if task.session_id.is_none()
+                && let Some(raw) = update.get("sessionId").and_then(Value::as_str)
+            {
+                let mut candidate = Some(raw.to_string());
+                store::bound_task_session_id(&mut candidate);
+                if candidate.is_some() {
+                    task.session_id = candidate;
+                    changed = true;
+                }
+            }
+            if let Some(detail) = update.get("detail").and_then(Value::as_str) {
+                let bounded = bounded_prompt_text(detail, MAX_TASK_DETAIL_CHARS);
+                if !bounded.is_empty() && task.detail != bounded {
+                    task.detail = bounded;
+                    changed = true;
+                }
+            }
+            if changed {
+                inner.bound();
+                self.persist(&inner);
+            }
+            changed
+        };
+        if changed {
+            self.emit();
         }
     }
 
@@ -2436,6 +2556,7 @@ impl Superbot {
                     step: None,
                     tab_id: None,
                     run_id: None,
+                    session_id: None,
                     attachments: Vec::new(),
                     anchor_message_id: anchor.clone(),
                     created_at: at,
@@ -2471,6 +2592,7 @@ impl Superbot {
                     step: None,
                     tab_id: None,
                     run_id: None,
+                    session_id: None,
                     attachments: Vec::new(),
                     anchor_message_id: anchor.clone(),
                     created_at: at,
@@ -2481,37 +2603,112 @@ impl Superbot {
             };
             self.emit();
             let result = self.backend.perform(&task_id, &prepared, false);
-            self.finish_action_task(&task_id, result, at);
+            self.finish_action_task(&task_id, result, at, false);
         }
     }
 
-    fn finish_action_task(&self, task_id: &str, result: Result<Value, String>, at: i64) {
-        let (ok, detail, attachments) = match result {
-            Ok(value) => (
-                true,
-                value
+    /// Complete one action task from its real result. Executor jobs announce
+    /// their outcome through one bounded, redacted host event that wakes the
+    /// main Bot to generate the user-facing report; synchronous in-turn actions
+    /// do not announce so an immediate read never triggers a second model turn.
+    /// A stopped task is never resurrected and never announced.
+    fn finish_action_task(
+        &self,
+        task_id: &str,
+        result: Result<Value, String>,
+        at: i64,
+        announce: bool,
+    ) {
+        let (ok, reason, result_text, attachments, result_session) = match result {
+            Ok(value) => {
+                let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true)
+                    && value.get("status").and_then(Value::as_str) != Some("failed");
+                let summary = value
                     .get("summary")
                     .and_then(Value::as_str)
-                    .unwrap_or("已完成")
-                    .to_string(),
-                action_result_attachments(&value),
-            ),
-            Err(error) => (false, error, Vec::new()),
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let text = value
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let error = value
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let reason = if ok {
+                    if summary.is_empty() {
+                        "已完成".to_string()
+                    } else {
+                        summary.to_string()
+                    }
+                } else if !error.is_empty() {
+                    error.to_string()
+                } else if !summary.is_empty() {
+                    summary.to_string()
+                } else {
+                    "动作执行失败".to_string()
+                };
+                (
+                    ok,
+                    reason,
+                    text.to_string(),
+                    action_result_attachments(&value),
+                    value
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                )
+            }
+            Err(error) => (false, error, String::new(), Vec::new(), None),
         };
-        {
+        let (found, title, stopped, session_id) = {
             let mut inner = self.lock();
+            let mut found = false;
+            let mut title = String::new();
+            let mut stopped = false;
+            let mut session_id: Option<String> = None;
             if let Some(task) = inner.tasks.iter_mut().find(|task| task.id == task_id) {
-                if task.status != "stopped" {
+                found = true;
+                title = task.title.clone();
+                if task.status == "stopped" {
+                    stopped = true;
+                } else {
                     task.status = if ok { "completed" } else { "failed" }.to_string();
-                    task.detail = store::truncate_chars(&detail, MAX_TASK_DETAIL_CHARS);
+                    task.detail = store::truncate_chars(&reason, MAX_TASK_DETAIL_CHARS);
                     task.attachments = attachments;
+                    if task.session_id.is_none()
+                        && let Some(sid) = &result_session
+                    {
+                        let mut candidate = Some(sid.to_string());
+                        store::bound_task_session_id(&mut candidate);
+                        task.session_id = candidate;
+                    }
+                    session_id = task.session_id.clone();
                 }
             }
-            inner.bound();
-            self.persist(&inner);
-        }
-        if !ok {
-            self.append_message("system", format!("superbot: 动作执行失败：{detail}"), at);
+            if found {
+                inner.bound();
+                self.persist(&inner);
+            }
+            (found, title, stopped, session_id)
+        };
+        if announce {
+            if found && !stopped {
+                let event = action_host_event(
+                    task_id,
+                    &title,
+                    ok,
+                    &reason,
+                    &result_text,
+                    session_id.as_deref(),
+                );
+                self.queue_host_event(&event, at);
+            }
+        } else if !ok {
+            self.append_message("system", format!("superbot: 动作执行失败：{reason}"), at);
         }
         self.emit();
     }
@@ -2601,6 +2798,7 @@ impl Superbot {
                 step: None,
                 tab_id: None,
                 run_id: None,
+                session_id: None,
                 attachments: Vec::new(),
                 anchor_message_id: anchor,
                 created_at: at,
@@ -2836,22 +3034,62 @@ impl Superbot {
     }
 
     fn steer_task(&self, task_id: &str, text: &str) -> Result<(), String> {
-        let sender = {
+        enum SteerTarget {
+            Browser(Sender<Value>),
+            Delegated(String),
+        }
+        let target = {
             let inner = self.lock();
-            validate_live_browser(&inner, task_id, "补充要求")?;
-            inner
-                .browser_controls
-                .get(task_id)
-                .cloned()
-                .ok_or_else(|| format!("superbot: 任务 {task_id} 的控制通道不可用"))?
+            let Some(task) = inner.tasks.iter().find(|task| task.id == task_id) else {
+                return Err(format!("superbot: 任务 {task_id} 不存在"));
+            };
+            if !matches!(task.status.as_str(), "queued" | "running") {
+                if task.status == "awaiting_approval" {
+                    return Err(format!(
+                        "superbot: 任务 {task_id} 尚未开始执行（awaiting_approval），不能补充要求；请等待审批决定或停止任务"
+                    ));
+                }
+                return Err(format!(
+                    "superbot: 任务 {task_id} 已结束（{}），不能补充要求；请向用户说明当前结果",
+                    task.status
+                ));
+            }
+            if task.kind == "browser" {
+                let sender = inner.browser_controls.get(task_id).cloned().ok_or_else(|| {
+                    format!("superbot: 任务 {task_id} 的控制通道不可用")
+                })?;
+                SteerTarget::Browser(sender)
+            } else if let Some(session_id) = task.session_id.as_deref() {
+                SteerTarget::Delegated(session_id.to_string())
+            } else {
+                return Err(format!(
+                    "superbot: 任务 {task_id} 是 {} 任务且尚未绑定可补充的委托会话；请等待任务结束或停止后重新发起",
+                    task.kind
+                ));
+            }
         };
-        sender
-            .send(json!({ "type": "steer", "text": text }))
-            .map_err(|_| {
-                format!(
-                    "superbot: 任务 {task_id} 已结束（控制通道已关闭），未送达补充要求；请向用户说明当前结果"
-                )
-            })
+        match target {
+            SteerTarget::Browser(sender) => sender
+                .send(json!({ "type": "steer", "text": text }))
+                .map_err(|_| {
+                    format!(
+                        "superbot: 任务 {task_id} 已结束（控制通道已关闭），未送达补充要求；请向用户说明当前结果"
+                    )
+                }),
+            SteerTarget::Delegated(session_id) => {
+                match self.backend.steer_session(&session_id, text) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(format!(
+                        "superbot: 任务 {task_id} 的委托会话已结束，补充要求未送达；如该会话已完成可用 send_existing_session 引用 {session_id}，或重新发起任务"
+                    )),
+                    Err(error) => {
+                        let safe = actions::redact_text(&error, 200);
+                        let detail = safe.strip_prefix("superbot: ").unwrap_or(safe.as_str());
+                        Err(format!("superbot: 任务 {task_id} 补充要求未送达：{detail}"))
+                    }
+                }
+            }
+        }
     }
 
     fn handoff_task(&self, task_id: &str) -> Result<(), String> {
@@ -2876,6 +3114,7 @@ impl Superbot {
     fn stop_task(&self, task_id: Option<&str>) -> Result<(), String> {
         let mut changed = false;
         let mut subagent_cancels: Vec<(String, Option<String>)> = Vec::new();
+        let mut session_aborts: Vec<String> = Vec::new();
         {
             let mut inner = self.lock();
             match task_id {
@@ -2897,12 +3136,18 @@ impl Superbot {
                         ));
                     }
                     let run_id = inner.tasks[position].run_id.clone();
+                    let session_id = inner.tasks[position].session_id.clone();
                     inner.tasks[position].status = "stopped".to_string();
                     inner.tasks[position].detail = "已停止".to_string();
                     if kind == "browser" {
                         if let Some(sender) = inner.browser_controls.remove(id) {
                             let _ = sender.send(json!({ "type": "stop" }));
                         }
+                    } else if let Some(session_id) = session_id {
+                        // A live delegated Bot session is aborted after the
+                        // coordinator lock is released; its late result is
+                        // ignored because this task is already stopped.
+                        session_aborts.push(session_id);
                     }
                     if kind == "subagent" {
                         subagent_cancels.push((id.to_string(), run_id));
@@ -2930,6 +3175,8 @@ impl Superbot {
                             stopped_ids.push(task.id.clone());
                             if task.kind == "browser" {
                                 browser_stops.push(task.id.clone());
+                            } else if let Some(session_id) = task.session_id.clone() {
+                                session_aborts.push(session_id);
                             }
                             if task.kind == "subagent" {
                                 subagent_cancels.push((task.id.clone(), task.run_id.clone()));
@@ -2955,15 +3202,58 @@ impl Superbot {
         for (task_id, run_id) in subagent_cancels {
             let _ = self.backend.cancel_subagent(&task_id, run_id.as_deref());
         }
+        self.abort_delegated_sessions(session_aborts);
         if changed {
             self.emit();
         }
         Ok(())
     }
 
+    /// Abort live delegated Bot sessions without holding the coordinator lock.
+    /// Failures only reach the host log as a bounded, redacted message.
+    fn abort_delegated_sessions(&self, session_ids: Vec<String>) {
+        for session_id in session_ids {
+            if session_id.trim().is_empty() {
+                continue;
+            }
+            if let Err(error) = self.backend.abort_session(&session_id) {
+                let safe = actions::redact_text(&error, 200);
+                self.backend
+                    .log(&format!("superbot: abort delegated session failed: {safe}"));
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------------
+
+    /// Queue one trusted host lifecycle event as model input. The host never
+    /// appends a fake assistant reply: the model generates the user-facing
+    /// response from the real task/approval state. Text is redacted and bounded
+    /// like every other model-facing input; a full result queue drops its
+    /// oldest entry (cap [`MAX_QUEUED_RESULTS`]) and the worker is woken.
+    fn queue_host_event(&self, text: &str, at: i64) {
+        let bounded = store::truncate_chars(
+            &actions::redact_text(text, MAX_HOST_EVENT_CHARS),
+            MAX_HOST_EVENT_CHARS,
+        );
+        if bounded.trim().is_empty() {
+            return;
+        }
+        {
+            let mut inner = self.lock();
+            if inner.queue_result.len() >= MAX_QUEUED_RESULTS {
+                inner.queue_result.pop_front();
+            }
+            inner.queue_result.push_back(QueuedInput {
+                text: bounded,
+                at,
+                attachments: Vec::new(),
+            });
+        }
+        self.wake_worker.notify_all();
+    }
 
     fn append_message(&self, role: &str, text: String, at: i64) -> String {
         let id = {
@@ -3077,6 +3367,66 @@ fn compaction_prompt(previous: Option<&ContextSummary>, candidates: &[Message]) 
     store::truncate_chars(&prompt, MAX_COMPACTION_INPUT_CHARS)
 }
 
+/// One bounded, redacted host lifecycle event for a finished action task.
+/// Only host-observed state and the redacted real result travel here: never a
+/// prompt, credential or raw page content.
+fn action_host_event(
+    task_id: &str,
+    title: &str,
+    ok: bool,
+    detail: &str,
+    result_text: &str,
+    session_id: Option<&str>,
+) -> String {
+    let safe_task = bounded_prompt_text(task_id, 120);
+    let safe_title = bounded_prompt_text(title, MAX_PROMPT_TASK_TITLE_CHARS);
+    if ok {
+        let mut parts: Vec<String> = Vec::new();
+        let session_part = session_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(|id| {
+                format!(
+                    "sessionId={}",
+                    bounded_prompt_text(id, MAX_PROMPT_TASK_SESSION_ID_CHARS)
+                )
+            })
+            .unwrap_or_default();
+        let summary = bounded_prompt_text(detail, 200);
+        if !summary.trim().is_empty() {
+            parts.push(format!("摘要：{summary}"));
+        }
+        // Reserve room for the summary and session id so a long result can
+        // never truncate the session binding out of the event.
+        let reserve = summary.chars().count() + session_part.chars().count() + 32;
+        let text_budget = MAX_HOST_EVENT_RESULT_CHARS
+            .saturating_sub(reserve)
+            .max(200);
+        let text = bounded_prompt_text(result_text, text_budget);
+        if !text.trim().is_empty() {
+            parts.push(format!("结果：{text}"));
+        }
+        if !session_part.is_empty() {
+            parts.push(session_part);
+        }
+        let payload = store::truncate_chars(&parts.join("；"), MAX_HOST_EVENT_RESULT_CHARS);
+        store::truncate_chars(
+            &format!(
+                "【宿主事件】动作任务 {safe_task}（{safe_title}）已执行完成。真实结果：{payload}。请基于真实结果向用户简短汇报结果与需要跟进/决定的下一步；不要重复执行该动作。"
+            ),
+            MAX_HOST_EVENT_CHARS,
+        )
+    } else {
+        let reason = bounded_prompt_text(detail, 600);
+        store::truncate_chars(
+            &format!(
+                "【宿主事件】动作任务 {safe_task}（{safe_title}）执行失败：{reason}。请向用户简短说明真实原因与可行下一步；不要声称成功或自动重试。"
+            ),
+            MAX_HOST_EVENT_CHARS,
+        )
+    }
+}
+
 /// Format a system-line operation error with one `superbot:` prefix so a
 /// coordinator-level error is not duplicated as
 /// `superbot: 无法补充任务：superbot: ...`.
@@ -3132,6 +3482,23 @@ fn cancel_browser_tasks(inner: &mut Inner) -> bool {
         }
     }
     changed
+}
+
+/// Live delegated Bot sessions bound to an active action task.
+fn live_session_targets(inner: &Inner) -> Vec<String> {
+    inner
+        .tasks
+        .iter()
+        .filter(|task| {
+            task.kind != "browser"
+                && matches!(task.status.as_str(), "queued" | "running")
+                && task
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|session_id| !session_id.trim().is_empty())
+        })
+        .filter_map(|task| task.session_id.clone())
+        .collect()
 }
 
 /// Live generic subagent tasks with their host run ids (if known).
@@ -3804,6 +4171,14 @@ fn task_prompt_line(task: &Task) -> String {
     }
     if let Some(step) = task.step {
         parts.push(format!("步骤={step}"));
+    }
+    if let Some(session_id) = &task.session_id {
+        if !session_id.trim().is_empty() {
+            parts.push(format!(
+                "会话={}",
+                bounded_prompt_text(session_id, MAX_PROMPT_TASK_SESSION_ID_CHARS)
+            ));
+        }
     }
     if let Some(tab_id) = &task.tab_id {
         if !tab_id.trim().is_empty() {

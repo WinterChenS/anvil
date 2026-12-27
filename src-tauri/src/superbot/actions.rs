@@ -87,17 +87,30 @@ pub(super) fn execute_task(
     prepared: &Value,
     approved: bool,
 ) -> Result<Value, String> {
+    execute_task_with_progress(app, task_id, prepared, approved, &mut |_| {})
+}
+
+/// Same as [`execute_task`], forwarding bounded progress updates (for example
+/// the delegated session id) reported before a blocking session run.
+pub(super) fn execute_task_with_progress(
+    app: &AppHandle,
+    task_id: Option<&str>,
+    prepared: &Value,
+    approved: bool,
+    progress: &mut dyn FnMut(Value),
+) -> Result<Value, String> {
     let state = app
         .try_state::<SessionState>()
         .ok_or_else(|| "superbot actions: session service is not ready".to_string())?;
     let external = AppExternal { app };
-    host::execute_with_task(
+    host::execute_with_task_progress(
         &state,
         &external,
         task_id,
         prepared,
         approved,
         pending::now_ms(),
+        progress,
     )
 }
 
