@@ -1,0 +1,431 @@
+{
+  "before_fix": {
+    "local_delay_fixture": {
+      "run": "run2",
+      "task": {
+        "id": "task-3",
+        "kind": "browser",
+        "status": "running",
+        "step": 10,
+        "tabId": "t1"
+      },
+      "task_detail_len": 78,
+      "messages": [
+        {
+          "id": "msg-1",
+          "role": "user",
+          "chars": 43
+        },
+        {
+          "id": "msg-2",
+          "role": "assistant",
+          "chars": 26
+        }
+      ],
+      "binding": {
+        "state": "running",
+        "stateReason": "observed running state from status-snapshot",
+        "requiresUserAction": false,
+        "deliveryChannel": null,
+        "operation": "single",
+        "label": "browser:task",
+        "ownerSession": "superbot:browser",
+        "requested": {
+          "model": "magpie/auto/deepseek-v4.1-flash",
+          "thinking": "off",
+          "timeoutMs": 600000
+        }
+      },
+      "operator_tool_calls": 18,
+      "navigate_results_first": [
+        {
+          "dur_ms": 31,
+          "stale_blank_document": true,
+          "url_host": "file://.../dedicated-blank.html"
+        },
+        {
+          "dur_ms": 15,
+          "stale_blank_document": false,
+          "url_host": "127.0.0.1:18496"
+        },
+        {
+          "dur_ms": 3,
+          "stale_blank_document": false,
+          "url_host": null
+        },
+        {
+          "dur_ms": 3,
+          "stale_blank_document": false,
+          "url_host": null
+        }
+      ],
+      "first_step_observation": "Anvil Browser (previous dedicated-blank.html document; stale)"
+    },
+    "real_bing": {
+      "run": "run1",
+      "task": {
+        "id": "task-3",
+        "kind": "browser",
+        "status": "failed",
+        "step": 75,
+        "tabId": "t1"
+      },
+      "task_detail_len": 127,
+      "messages": [
+        {
+          "id": "msg-1",
+          "role": "user",
+          "chars": 18
+        },
+        {
+          "id": "msg-2",
+          "role": "assistant",
+          "chars": 22
+        },
+        {
+          "id": "msg-4",
+          "role": "assistant",
+          "chars": 106
+        }
+      ],
+      "binding": {
+        "state": "timed_out",
+        "stateReason": "host deadline exceeded: runner was already gone; partial artifacts preserved; no retry or mode switch",
+        "requiresUserAction": false,
+        "deliveryChannel": null,
+        "operation": "single",
+        "label": "browser:task",
+        "ownerSession": "superbot:browser",
+        "requested": {
+          "model": "magpie/auto/deepseek-v4.1-flash",
+          "thinking": "off",
+          "timeoutMs": 600000
+        }
+      },
+      "operator_tool_calls": 76,
+      "navigate_results_first": [
+        {
+          "dur_ms": 38,
+          "stale_blank_document": true,
+          "url_host": "file://.../dedicated-blank.html"
+        },
+        {
+          "dur_ms": 32,
+          "stale_blank_document": false,
+          "url_host": "www.bing.com"
+        },
+        {
+          "dur_ms": 29,
+          "stale_blank_document": false,
+          "url_host": "www.bing.com"
+        },
+        {
+          "dur_ms": 24,
+          "stale_blank_document": false,
+          "url_host": "www.bing.com"
+        }
+      ],
+      "first_step_observation": "Anvil Browser (previous dedicated-blank.html document; stale)"
+    }
+  },
+  "after_navigate_wait_before_click_fix": {
+    "real_bing": {
+      "run": "run6",
+      "task": {
+        "id": "task-3",
+        "kind": "browser",
+        "status": "handoff",
+        "step": 9,
+        "tabId": "t1"
+      },
+      "task_detail_len": 22,
+      "messages": [
+        {
+          "id": "msg-1",
+          "role": "user",
+          "chars": 18
+        },
+        {
+          "id": "msg-2",
+          "role": "assistant",
+          "chars": 26
+        },
+        {
+          "id": "msg-4",
+          "role": "assistant",
+          "chars": 117
+        }
+      ],
+      "binding": {
+        "state": "cancelled",
+        "stateReason": "stopped by trusted UI user action; no retry",
+        "requiresUserAction": true,
+        "deliveryChannel": null,
+        "operation": "single",
+        "label": "browser:task",
+        "ownerSession": "superbot:browser",
+        "requested": {
+          "model": "magpie/auto/deepseek-v4.1-flash",
+          "thinking": "off",
+          "timeoutMs": 600000
+        }
+      },
+      "operator_tool_calls": 26,
+      "navigate_results_first": [
+        {
+          "dur_ms": 1250,
+          "stale_blank_document": false,
+          "url_host": "www.bing.com"
+        },
+        {
+          "dur_ms": 2756,
+          "stale_blank_document": false,
+          "url_host": "www.bing.com"
+        },
+        {
+          "dur_ms": 5862,
+          "stale_blank_document": false,
+          "url_host": "www.bing.com"
+        },
+        {
+          "dur_ms": 3053,
+          "stale_blank_document": false,
+          "url_host": "www.bing.com"
+        }
+      ],
+      "note": "navigate returned the Bing page; a click-triggered navigation still produced a stale post-click observation and forced stale-ref handoff at step 9/10; main Bot auto-replied (msg-4 117 chars)"
+    }
+  },
+  "after_full_fix": {
+    "local_delay_fixture": {
+      "run": "run5",
+      "task": {
+        "id": "task-3",
+        "kind": "browser",
+        "status": "completed",
+        "step": 4,
+        "tabId": "t1"
+      },
+      "task_detail_len": 217,
+      "messages": [
+        {
+          "id": "msg-1",
+          "role": "user",
+          "chars": 56
+        },
+        {
+          "id": "msg-2",
+          "role": "assistant",
+          "chars": 22
+        },
+        {
+          "id": "msg-4",
+          "role": "assistant",
+          "chars": 115
+        }
+      ],
+      "binding": {
+        "state": "completed",
+        "stateReason": "observed terminal state from status-snapshot",
+        "requiresUserAction": false,
+        "deliveryChannel": "host_wake",
+        "operation": "single",
+        "label": "browser:task",
+        "ownerSession": "superbot:browser",
+        "requested": {
+          "model": "magpie/auto/deepseek-v4.1-flash",
+          "thinking": "off",
+          "timeoutMs": 600000
+        }
+      },
+      "operator_tool_calls": 4,
+      "navigate_results_first": [
+        {
+          "dur_ms": 3121,
+          "stale_blank_document": false,
+          "url_host": "127.0.0.1:18496"
+        }
+      ]
+    },
+    "local_clicknav_fixture": {
+      "run": "run7",
+      "task": {
+        "id": "task-3",
+        "kind": "browser",
+        "status": "completed",
+        "step": 5,
+        "tabId": "t1"
+      },
+      "task_detail_len": 206,
+      "messages": [
+        {
+          "id": "msg-1",
+          "role": "user",
+          "chars": 81
+        },
+        {
+          "id": "msg-2",
+          "role": "assistant",
+          "chars": 47
+        },
+        {
+          "id": "msg-4",
+          "role": "assistant",
+          "chars": 110
+        }
+      ],
+      "binding": {
+        "state": "completed",
+        "stateReason": "observed terminal state from status-snapshot",
+        "requiresUserAction": false,
+        "deliveryChannel": "host_wake",
+        "operation": "single",
+        "label": "browser:task",
+        "ownerSession": "superbot:browser",
+        "requested": {
+          "model": "magpie/auto/deepseek-v4.1-flash",
+          "thinking": "off",
+          "timeoutMs": 600000
+        }
+      },
+      "operator_tool_calls": 5,
+      "navigate_results_first": [
+        {
+          "dur_ms": 87,
+          "stale_blank_document": false,
+          "url_host": "127.0.0.1:18496"
+        }
+      ]
+    },
+    "real_bing_completed_wake_invalid_json": {
+      "run": "run8",
+      "task": {
+        "id": "task-3",
+        "kind": "browser",
+        "status": "completed",
+        "step": 51,
+        "tabId": "t1"
+      },
+      "task_detail_len": 950,
+      "messages": [
+        {
+          "id": "msg-1",
+          "role": "user",
+          "chars": 18
+        },
+        {
+          "id": "msg-2",
+          "role": "assistant",
+          "chars": 34
+        },
+        {
+          "id": "msg-4",
+          "role": "system",
+          "chars": 50
+        }
+      ],
+      "binding": {
+        "state": "completed",
+        "stateReason": "observed terminal state from status-snapshot",
+        "requiresUserAction": false,
+        "deliveryChannel": "host_wake",
+        "operation": "single",
+        "label": "browser:task",
+        "ownerSession": "superbot:browser",
+        "requested": {
+          "model": "magpie/auto/deepseek-v4.1-flash",
+          "thinking": "off",
+          "timeoutMs": 600000
+        }
+      },
+      "operator_tool_calls": 51,
+      "navigate_results_first": [
+        {
+          "dur_ms": 2061,
+          "stale_blank_document": false,
+          "url_host": "www.bing.com"
+        },
+        {
+          "dur_ms": 1408,
+          "stale_blank_document": false,
+          "url_host": "www.bing.com"
+        },
+        {
+          "dur_ms": 1170,
+          "stale_blank_document": false,
+          "url_host": "www.bing.com"
+        },
+        {
+          "dur_ms": 1782,
+          "stale_blank_document": false,
+          "url_host": "www.bing.com"
+        }
+      ]
+    },
+    "real_bing_submit_guard_handoff_auto_reply": {
+      "run": "run9",
+      "task": {
+        "id": "task-3",
+        "kind": "browser",
+        "status": "handoff",
+        "step": 14,
+        "tabId": "t1"
+      },
+      "task_detail_len": 28,
+      "messages": [
+        {
+          "id": "msg-1",
+          "role": "user",
+          "chars": 18
+        },
+        {
+          "id": "msg-2",
+          "role": "assistant",
+          "chars": 21
+        },
+        {
+          "id": "msg-4",
+          "role": "assistant",
+          "chars": 94
+        }
+      ],
+      "binding": {
+        "state": "cancelled",
+        "stateReason": "stopped by trusted UI user action; no retry",
+        "requiresUserAction": true,
+        "deliveryChannel": null,
+        "operation": "single",
+        "label": "browser:task",
+        "ownerSession": "superbot:browser",
+        "requested": {
+          "model": "magpie/auto/deepseek-v4.1-flash",
+          "thinking": "off",
+          "timeoutMs": 600000
+        }
+      },
+      "operator_tool_calls": 15,
+      "navigate_results_first": [
+        {
+          "dur_ms": 2099,
+          "stale_blank_document": false,
+          "url_host": "www.bing.com"
+        },
+        {
+          "dur_ms": 3699,
+          "stale_blank_document": false,
+          "url_host": "www.bing.com"
+        },
+        {
+          "dur_ms": 768,
+          "stale_blank_document": false,
+          "url_host": "www.bing.com"
+        },
+        {
+          "dur_ms": 1572,
+          "stale_blank_document": false,
+          "url_host": "www.bing.com"
+        }
+      ]
+    }
+  }
+}

@@ -35,6 +35,21 @@ const POINTER_MODE_TIMEOUT: Duration = Duration::from_millis(900);
 pub(super) const PANEL_ATTACH_WAIT: Duration = Duration::from_secs(3);
 pub(super) const PANEL_ATTACH_POLL: Duration = Duration::from_millis(25);
 
+/// Bound the post-navigation wait for the new document to commit before the
+/// operator's observation/action. A page that never commits inside this bound
+/// is reported as unconfirmed instead of observing the previous document.
+pub(super) const NAVIGATION_COMMIT_WAIT: Duration = Duration::from_secs(15);
+
+/// Shorter bound when an observation or non-navigation action finds an earlier
+/// navigation still pending: it returns a transient/tool error rather than
+/// reading the previous document or stalling every retry for the full bound.
+pub(super) const PENDING_NAVIGATION_GRACE: Duration = Duration::from_secs(2);
+
+/// Bounded window after a click/fill/press for the page's `pagehide` report to
+/// arrive when the action started a navigation. A plain UI click never
+/// navigates and must not pay the full commit bound.
+pub(super) const ACTION_NAVIGATION_START_WAIT: Duration = Duration::from_millis(250);
+
 /// Host-owned placeholder page opened in a fresh dedicated tab. A real file
 /// document (not `about:blank`) is required on macOS: the embedded WKWebView
 /// never runs the injected page runtime or reports a finished load on
@@ -302,6 +317,17 @@ pub(super) fn should_close_tab(owned_tab_id: &str, tab_id: &str, keep_open: bool
     !keep_open && owned_tab_id == tab_id
 }
 
+/// Bounded refusal while a requested navigation has not committed a new
+/// document yet. Safe to retry: nothing was executed against the old page.
+fn navigation_in_progress_reply() -> Value {
+    json!({
+        "ok": false,
+        "code": "navigation_in_progress",
+        "error": "页面导航尚未提交新文档，动作未执行；请稍后重试 snapshot 或 waitFor",
+        "disposition": { "delivered": "not_delivered", "retry": "safe" },
+    })
+}
+
 pub(super) trait Host {
     /// The exact tab this task owns. Every check/observe/execute is pinned to it.
     fn tab_id(&self) -> &str;
@@ -314,6 +340,14 @@ pub(super) trait Host {
     /// auto-hide behavior before a tab is closed or handed back. Never fails
     /// the step; fake/legacy hosts keep the default no-op.
     fn set_persistent_pointer(&mut self, _enabled: bool) {}
+    /// Bounded wait after a successful action for a navigation it started (or
+    /// requested) to commit a new document before the post-action observation.
+    /// `navigate` always requests one; click/fill/press may trigger one
+    /// reported by the page's unload signal. `false` means the navigation was
+    /// still pending at the deadline. Fake hosts keep the immediate default.
+    fn wait_for_navigation_commit(&mut self, _method: &str) -> bool {
+        true
+    }
 }
 
 pub(super) struct AppHost {
@@ -414,6 +448,17 @@ impl Host for AppHost {
         if let Err(error) = preflight_step(&self.target.tab_id, step) {
             return json!({ "ok": false, "code": "host_error", "error": error });
         }
+        // A read/action planned for the new page must not run against the
+        // previous document while a requested navigation is still uncommitted.
+        // `navigate` itself is what starts the navigation, so it skips this.
+        if step.method != "navigate"
+            && self.browser.navigation_is_pending(&self.target.tab_id)
+            && !self
+                .browser
+                .wait_for_pending_navigation(&self.target.tab_id, PENDING_NAVIGATION_GRACE)
+        {
+            return navigation_in_progress_reply();
+        }
         let params = step_params_for_target(step, &self.target, self.page_guard.as_ref());
         self.dispatch_bridge(&step.method, params)
     }
@@ -424,6 +469,19 @@ impl Host for AppHost {
                 "观察请求的标签 {tab_id} 不属于本任务的专属标签 {}",
                 self.target.tab_id
             ));
+        }
+        // Never snapshot the previous document while the requested navigation
+        // is still committing. The bounded error is transient so the operator
+        // retries with its bounded budget and fails closed if the page never
+        // commits.
+        if !self
+            .browser
+            .wait_for_pending_navigation(tab_id, PENDING_NAVIGATION_GRACE)
+        {
+            return Err(
+                "navigation in progress: the requested page has not committed a new document yet"
+                    .to_string(),
+            );
         }
         let params = json!({
             "limit": limits.max_refs.min(40),
@@ -447,6 +505,30 @@ impl Host for AppHost {
         if should_close_tab(&self.target.tab_id, tab_id, keep_open) {
             let _ = self.browser.close_tab(&self.app, tab_id);
         }
+    }
+
+    fn wait_for_navigation_commit(&mut self, method: &str) -> bool {
+        let tab_id = self.target.tab_id.clone();
+        if method == "navigate" {
+            return self
+                .browser
+                .wait_for_pending_navigation(&tab_id, NAVIGATION_COMMIT_WAIT);
+        }
+        if matches!(method, "click" | "fill" | "press") {
+            let deadline = Instant::now() + ACTION_NAVIGATION_START_WAIT;
+            loop {
+                if self.browser.navigation_is_pending(&tab_id) {
+                    return self
+                        .browser
+                        .wait_for_pending_navigation(&tab_id, NAVIGATION_COMMIT_WAIT);
+                }
+                if Instant::now() >= deadline {
+                    return true;
+                }
+                std::thread::sleep(PANEL_ATTACH_POLL);
+            }
+        }
+        true
     }
 
     fn set_persistent_pointer(&mut self, enabled: bool) {
@@ -601,6 +683,29 @@ mod tests {
         // an observation, a handoff or cleanup.
         assert!(POINTER_MODE_TIMEOUT > Duration::from_millis(100));
         assert!(POINTER_MODE_TIMEOUT < crate::browser::COMMAND_TIMEOUT);
+    }
+
+    #[test]
+    fn navigation_wait_bounds_are_finite_and_pending_refusal_is_a_retryable_tool_error() {
+        assert!(PENDING_NAVIGATION_GRACE >= Duration::from_millis(500));
+        assert!(PENDING_NAVIGATION_GRACE <= NAVIGATION_COMMIT_WAIT);
+        assert!(NAVIGATION_COMMIT_WAIT <= Duration::from_secs(20));
+        assert!(ACTION_NAVIGATION_START_WAIT >= Duration::from_millis(100));
+        assert!(ACTION_NAVIGATION_START_WAIT <= Duration::from_millis(500));
+        let reply = navigation_in_progress_reply();
+        assert_eq!(reply["ok"], json!(false));
+        assert_eq!(reply["code"], json!("navigation_in_progress"));
+        assert_eq!(reply["disposition"]["delivered"], json!("not_delivered"));
+        assert_eq!(reply["disposition"]["retry"], json!("safe"));
+        let class = super::super::operator::classify_bridge_failure(&reply);
+        assert!(
+            matches!(
+                class,
+                super::super::operator::FailureClass::ToolError { ref code, .. }
+                    if code == "navigation_in_progress"
+            ),
+            "{class:?}"
+        );
     }
 
     #[test]

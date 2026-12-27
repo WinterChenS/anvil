@@ -3250,6 +3250,15 @@
       return result;
     };
   } catch (error) {}
+  // Tell the host when this document starts unloading for a new page, so a
+  // post-action observation waits for the new document instead of reading the
+  // page that is being replaced.
+  function reportNavigating() {
+    try {
+      post({ type: 'navigating' });
+    } catch (error) {}
+  }
+  window.addEventListener('pagehide', reportNavigating);
   window.addEventListener('popstate', reportState);
   window.addEventListener('hashchange', reportState);
   window.addEventListener('load', reportState);

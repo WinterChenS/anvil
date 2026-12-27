@@ -188,6 +188,7 @@ struct FakeState {
     default_observation: Observation,
     replies: VecDeque<Value>,
     default_reply: Value,
+    navigation_wait_result: bool,
     executed: Vec<Step>,
     observed_tabs: Vec<String>,
     checks: usize,
@@ -218,6 +219,7 @@ impl FakeHost {
                 default_observation: normal_observation(),
                 replies: VecDeque::new(),
                 default_reply: success_reply(),
+                navigation_wait_result: true,
                 executed: Vec::new(),
                 observed_tabs: Vec::new(),
                 checks: 0,
@@ -238,6 +240,10 @@ impl FakeHost {
 
     fn set_default_reply(&self, reply: Value) {
         self.lock().default_reply = reply;
+    }
+
+    fn set_navigation_wait_result(&self, result: bool) {
+        self.lock().navigation_wait_result = result;
     }
 
     fn push_reply(&self, reply: Value) {
@@ -329,6 +335,14 @@ impl Host for FakeHost {
         let mut state = self.lock();
         state.pointer_modes.push(enabled);
         state.events.push(format!("pointer:{enabled}"));
+    }
+
+    fn wait_for_navigation_commit(&mut self, method: &str) -> bool {
+        let mut state = self.lock();
+        state
+            .events
+            .push(format!("wait:navigation:{method}"));
+        state.navigation_wait_result
     }
 }
 
@@ -1028,12 +1042,14 @@ fn transient_observation_error_classifier_is_strict_and_never_retries_safety() {
     let channel = "the page did not answer `snapshot` in time (page: https://example.test/): the page finished loading and ran its runtime, but the answer never reached the app; the page-to-host channel is broken";
     let timeout = "the page did not answer `snapshot` in time (page: https://example.test/): snapshot timeout";
     let navigating = "navigation in progress; retry snapshot";
+    let evaluating = "eval: JavaScript execution returned an error while the document was being replaced";
     for (error, expected) in [
         (loading, ObservationFailureClass::PageNotLoaded),
         (loading_moved, ObservationFailureClass::PageNotLoaded),
         (channel, ObservationFailureClass::ChannelSilence),
         (timeout, ObservationFailureClass::SnapshotTimeout),
         (navigating, ObservationFailureClass::NavigationInProgress),
+        (evaluating, ObservationFailureClass::NavigationInProgress),
     ] {
         let class = classify_observation_failure(error);
         assert_eq!(class, expected, "{error}");
@@ -1108,6 +1124,96 @@ fn transient_observation_retries_are_bounded_and_fall_back_to_handoff() {
     assert!(fake.executed().is_empty());
     assert!(core.forced_handoff().is_some());
     assert!(fake.pointer_modes().is_empty(), "failed observations never re-enable the pointer");
+}
+
+#[test]
+fn navigate_waits_for_commit_before_observing_and_times_out_as_a_retryable_tool_error() {
+    // Default: the bounded commit wait sits between `navigate` and the
+    // post-action observation so the model never sees the previous document.
+    let fake = FakeHost::new();
+    let mut core = core_with(&fake);
+    let response = call(
+        &mut core,
+        "navigate",
+        json!({ "url": "https://example.test/next" }),
+    );
+    assert_eq!(response.1["ok"], json!(true), "{response:?}");
+    let events = fake.events();
+    let execute = events
+        .iter()
+        .position(|event| event == "execute:navigate")
+        .unwrap_or_else(|| panic!("missing execute:navigate in {events:?}"));
+    let wait = events
+        .iter()
+        .position(|event| event == "wait:navigation:navigate")
+        .unwrap_or_else(|| panic!("missing wait:navigation:navigate in {events:?}"));
+    let observe_after = events
+        .iter()
+        .skip(wait)
+        .position(|event| event == "observe")
+        .map(|index| index + wait)
+        .unwrap_or_else(|| panic!("missing post-navigate observe in {events:?}"));
+    assert!(execute < wait && wait < observe_after, "{events:?}");
+
+    // A navigation that never commits is reported as a bounded tool error so
+    // the child can retry snapshot/waitFor; it is not an ambiguous handoff.
+    let fake_timeout = FakeHost::new();
+    fake_timeout.set_navigation_wait_result(false);
+    let mut core_timeout = core_with(&fake_timeout);
+    let response = call(
+        &mut core_timeout,
+        "navigate",
+        json!({ "url": "https://example.test/slow" }),
+    );
+    assert_eq!(response.0, 200);
+    assert_eq!(response.1["ok"], json!(false), "{response:?}");
+    assert!(!is_handoff(&response), "{response:?}");
+    assert_eq!(response.1["code"], json!("navigation_timeout"));
+    assert_eq!(
+        fake_timeout.observed_tabs().len(),
+        1,
+        "no post-navigation observation against the previous document"
+    );
+    assert!(core_timeout.forced_handoff().is_none());
+    assert_eq!(core_timeout.last_progress().expect("progress").ok, false);
+
+    // A lost/hidden host during the wait still fails closed to handoff.
+    let fake_blocked = FakeHost::new();
+    fake_blocked.set_navigation_wait_result(false);
+    fake_blocked.push_checks(&[
+        TabState::Ready,
+        TabState::Ready,
+        TabState::Ready,
+        TabState::Hidden("应用窗口已隐藏".to_string()),
+    ]);
+    let mut core_blocked = core_with(&fake_blocked);
+    let response = call(
+        &mut core_blocked,
+        "navigate",
+        json!({ "url": "https://example.test/slow" }),
+    );
+    assert!(is_handoff(&response), "{response:?}");
+    assert!(reason_of(&response).contains("已暂停网页动作"), "{:?}", response.1);
+    assert!(core_blocked.forced_handoff().is_some());
+
+    // A click that started a navigation which never committed is ambiguous:
+    // hand off instead of retrying the action against the old page.
+    let fake_click = FakeHost::new();
+    fake_click.set_navigation_wait_result(false);
+    let mut core_click = core_with(&fake_click);
+    let response = call(&mut core_click, "click", json!({ "ref": "@1" }));
+    assert!(is_handoff(&response), "{response:?}");
+    assert!(
+        reason_of(&response).contains("动作后的页面导航"),
+        "{:?}",
+        response.1
+    );
+    assert_eq!(fake_click.executed_methods(), vec!["click".to_string()]);
+    assert_eq!(
+        fake_click.observed_tabs().len(),
+        1,
+        "only the pre-action observation ran; no post-action observation of the old page"
+    );
 }
 
 #[test]

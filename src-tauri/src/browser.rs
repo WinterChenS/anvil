@@ -388,6 +388,24 @@ fn macos_read(main: usize, child: usize, app: &AppHandle) -> Option<(f64, f64, f
 /// How long a command may take before the caller is told nobody answered.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Poll interval while waiting for a requested navigation to commit.
+const NAVIGATION_COMMIT_POLL: Duration = Duration::from_millis(25);
+
+/// Whether navigating from `current` to `next` only changes the URL fragment.
+/// Browsers apply that to the current document without committing a new one,
+/// so the host must not wait for a commit event that will never come.
+pub(crate) fn is_fragment_only_navigation(current: &str, next: &str) -> bool {
+    let (Ok(mut from), Ok(mut to)) = (tauri::Url::parse(current), tauri::Url::parse(next)) else {
+        return false;
+    };
+    if from.fragment() == to.fragment() {
+        return false;
+    }
+    from.set_fragment(None);
+    to.set_fragment(None);
+    from == to
+}
+
 /// Event telling the window that the pane should come forward on a URL.
 ///
 /// A pane that is closed is a webview parked off-screen: a runtime navigating
@@ -1084,6 +1102,16 @@ struct Tab {
     pending_url: Option<String>,
     /// The URL of the last load that finished, for the silence diagnosis.
     last_load: Option<String>,
+    /// Monotonic counter of host-requested navigations. A post-navigation
+    /// wait compares the committed/finished generations against this so it
+    /// never mistakes the previous document for the requested page.
+    navigation_generation: u64,
+    /// Latest navigation generation whose new document committed
+    /// (`PageLoadEvent::Started`; fragment-only navigations commit at request).
+    committed_generation: u64,
+    /// Latest navigation generation whose load finished
+    /// (`PageLoadEvent::Finished`).
+    finished_generation: u64,
     url: String,
     title: String,
     /// Shared (normal persistent jar) or isolated (incognito child webview).
@@ -1095,6 +1123,18 @@ struct Tab {
     /// the child is created.
     #[cfg(target_os = "macos")]
     views: Option<(usize, usize)>,
+}
+
+impl Tab {
+    /// Record a host-requested navigation. Fragment-only navigations apply to
+    /// the current document without a new commit, so they are marked committed
+    /// at request time and a wait never blocks for an event that cannot come.
+    fn note_navigation_requested(&mut self, fragment_only: bool) {
+        self.navigation_generation = self.navigation_generation.saturating_add(1);
+        if fragment_only {
+            self.committed_generation = self.navigation_generation;
+        }
+    }
 }
 
 struct TabTable {
@@ -1141,6 +1181,9 @@ impl TabTable {
             webview: None,
             pending_url: Some(target.clone()),
             last_load: None,
+            navigation_generation: 0,
+            committed_generation: 0,
+            finished_generation: 0,
             url: target,
             title: String::new(),
             profile,
@@ -3225,6 +3268,7 @@ impl Browser {
             && let Some(tab) = table.tabs.iter_mut().find(|tab| tab.id == tab_id)
         {
             tab.last_load = Some(url.clone());
+            tab.finished_generation = tab.finished_generation.max(tab.navigation_generation);
             if tab.url != url {
                 tab.url = url;
                 changed = true;
@@ -3233,6 +3277,59 @@ impl Browser {
         }
         if changed {
             self.emit_tabs();
+        }
+    }
+
+    /// Remember that the webview committed a new document for this tab's
+    /// latest navigation request (`PageLoadEvent::Started`).
+    fn note_navigation_committed(&self, tab_id: &str) {
+        if let Ok(mut table) = self.tabs.lock()
+            && let Some(tab) = table.tabs.iter_mut().find(|tab| tab.id == tab_id)
+        {
+            tab.committed_generation = tab.committed_generation.max(tab.navigation_generation);
+        }
+    }
+
+    /// Remember that the page reported it is unloading for a new document
+    /// (`pagehide`). This marks a navigation pending until the new document
+    /// commits or finishes, so a post-action observation waits for the new
+    /// page instead of reading the document being replaced.
+    fn note_navigation_started(&self, tab_id: &str) {
+        if let Ok(mut table) = self.tabs.lock()
+            && let Some(tab) = table.tabs.iter_mut().find(|tab| tab.id == tab_id)
+        {
+            tab.navigation_generation = tab.navigation_generation.saturating_add(1);
+        }
+    }
+
+    /// Whether a host-requested navigation on `tab_id` has not committed or
+    /// finished yet.
+    pub(crate) fn navigation_is_pending(&self, tab_id: &str) -> bool {
+        self.tab_by_id(tab_id).is_some_and(|tab| {
+            tab.navigation_generation > tab.committed_generation
+                && tab.finished_generation < tab.navigation_generation
+        })
+    }
+
+    /// Wait (bounded) until any host-requested navigation on `tab_id` has
+    /// committed a new document or finished loading. Returns `true` when no
+    /// navigation is pending or it completed within `timeout`; `false` when it
+    /// is still pending at the deadline or the tab disappeared.
+    pub(crate) fn wait_for_pending_navigation(&self, tab_id: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let Some(tab) = self.tab_by_id(tab_id) else {
+                return false;
+            };
+            if tab.navigation_generation <= tab.committed_generation
+                || tab.finished_generation >= tab.navigation_generation
+            {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(NAVIGATION_COMMIT_POLL);
         }
     }
 
@@ -3391,6 +3488,7 @@ impl Browser {
         parsed: tauri::Url,
         target: String,
     ) -> Result<(), String> {
+        let fragment_only = is_fragment_only_navigation(&tab.url, &target);
         if let Some(webview) = tab.webview.as_ref() {
             if self.views_attached(&tab) == Some(false) {
                 // The view was torn down from under the handle: drop it and
@@ -3399,6 +3497,7 @@ impl Browser {
                     let _ = stale.close();
                 }
                 self.update_tab(&tab.id, |current| {
+                    current.note_navigation_requested(fragment_only);
                     current.webview = None;
                     current.pending_url = Some(target.clone());
                     current.url = target.clone();
@@ -3419,6 +3518,7 @@ impl Browser {
                 .navigate(parsed)
                 .map_err(|error| format!("navigate: {error}"))?;
             self.update_tab(&tab.id, |current| {
+                current.note_navigation_requested(fragment_only);
                 current.url = target;
                 current.title.clear();
             });
@@ -3426,6 +3526,7 @@ impl Browser {
             return Ok(());
         }
         self.update_tab(&tab.id, |current| {
+            current.note_navigation_requested(fragment_only);
             current.pending_url = Some(target.clone());
             current.url = target;
         });
@@ -3624,21 +3725,28 @@ impl Browser {
                 // initialization script can race the first real document when
                 // the page starts on about:blank.
                 .on_page_load(move |webview, payload| {
-                    if payload.event() == tauri::webview::PageLoadEvent::Finished {
-                        if let Some(browser) = watcher_load.as_ref() {
-                            browser.note_loaded(&tab_id_owned, payload.url().to_string());
-                            let _ = webview.eval(&boot);
-                            if let Some(reason) = browser.handoff_reason(&tab_id_owned) {
-                                let params = serde_json::to_string(&json!({ "reason": reason }))
-                                    .unwrap_or_else(|_| "{}".to_string());
-                                let script = format!(
-                                    "window.__anvilBrowser && window.__anvilBrowser.run(0, 'handOff', {params}, {});",
-                                    browser.port()
-                                );
-                                let _ = webview.eval(&script);
+                    match payload.event() {
+                        tauri::webview::PageLoadEvent::Started => {
+                            if let Some(browser) = watcher_load.as_ref() {
+                                browser.note_navigation_committed(&tab_id_owned);
                             }
-                        } else {
-                            let _ = webview.eval(&boot);
+                        }
+                        tauri::webview::PageLoadEvent::Finished => {
+                            if let Some(browser) = watcher_load.as_ref() {
+                                browser.note_loaded(&tab_id_owned, payload.url().to_string());
+                                let _ = webview.eval(&boot);
+                                if let Some(reason) = browser.handoff_reason(&tab_id_owned) {
+                                    let params = serde_json::to_string(&json!({ "reason": reason }))
+                                        .unwrap_or_else(|_| "{}".to_string());
+                                    let script = format!(
+                                        "window.__anvilBrowser && window.__anvilBrowser.run(0, 'handOff', {params}, {});",
+                                        browser.port()
+                                    );
+                                    let _ = webview.eval(&script);
+                                }
+                            } else {
+                                let _ = webview.eval(&boot);
+                            }
                         }
                     }
                 })
@@ -4170,6 +4278,10 @@ impl Browser {
             }
             Some("download") => {
                 self.handle_download_message(tab_id, value);
+                return;
+            }
+            Some("navigating") => {
+                self.note_navigation_started(tab_id);
                 return;
             }
             _ => {}
@@ -7152,6 +7264,149 @@ mod placement_tests {
     }
 
     #[test]
+    fn fragment_only_navigation_never_waits_for_a_new_document_commit() {
+        assert!(is_fragment_only_navigation(
+            "https://example.test/page",
+            "https://example.test/page#section"
+        ));
+        assert!(is_fragment_only_navigation(
+            "https://example.test/page#one",
+            "https://example.test/page#two"
+        ));
+        assert!(is_fragment_only_navigation(
+            "https://example.test/page?q=1#one",
+            "https://example.test/page?q=1"
+        ));
+        // Same URL is a reload; a different path/query/host is a new document.
+        assert!(!is_fragment_only_navigation(
+            "https://example.test/page#one",
+            "https://example.test/page#one"
+        ));
+        assert!(!is_fragment_only_navigation(
+            "https://example.test/page",
+            "https://example.test/page?q=2#section"
+        ));
+        assert!(!is_fragment_only_navigation(
+            "https://example.test/page",
+            "https://example.test/other#section"
+        ));
+        assert!(!is_fragment_only_navigation(
+            "https://example.test/page",
+            "https://other.test/page#section"
+        ));
+        assert!(!is_fragment_only_navigation("not a url", "https://example.test/page#x"));
+    }
+
+    #[test]
+    fn pending_navigation_wait_is_bounded_and_clears_on_commit_or_finish() {
+        let browser = Browser::new();
+        let make_tab = |id: &str| Tab {
+            id: id.to_string(),
+            label: format!("anvil-browser-{id}"),
+            token: format!("token-{id}"),
+            webview: None,
+            pending_url: None,
+            last_load: None,
+            navigation_generation: 0,
+            committed_generation: 0,
+            finished_generation: 0,
+            url: "https://example.test/old".to_string(),
+            title: "Old".to_string(),
+            profile: BrowserProfile::Shared,
+            placed: None,
+            #[cfg(target_os = "macos")]
+            views: None,
+        };
+        {
+            let mut table = browser.tabs.lock().expect("tabs");
+            let mut tab = make_tab("t1");
+            tab.note_navigation_requested(false);
+            table.tabs.push(tab);
+            table.tabs.push(make_tab("t2"));
+            table.active = Some("t1".to_string());
+        }
+        assert!(browser.navigation_is_pending("t1"));
+        assert!(!browser.navigation_is_pending("t2"));
+        let started = Instant::now();
+        assert!(
+            !browser.wait_for_pending_navigation("t1", Duration::from_millis(40)),
+            "an uncommitted navigation must time out instead of reporting the old page ready"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(30));
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // The new document committing satisfies the wait immediately.
+        browser.note_navigation_committed("t1");
+        assert!(!browser.navigation_is_pending("t1"));
+        assert!(browser.wait_for_pending_navigation("t1", Duration::from_millis(10)));
+
+        // A finished load also clears a pending navigation even if no commit
+        // event was observed (for example a platform that only reports finish).
+        {
+            let mut table = browser.tabs.lock().expect("tabs");
+            table.tabs[0].note_navigation_requested(false);
+        }
+        assert!(browser.navigation_is_pending("t1"));
+        browser.note_loaded("t1", "https://example.test/new".to_string());
+        assert!(!browser.navigation_is_pending("t1"));
+        assert!(browser.wait_for_pending_navigation("t1", Duration::from_millis(10)));
+
+        // A fragment-only navigation is current-document work: it commits at
+        // request time and never stalls the wait.
+        {
+            let mut table = browser.tabs.lock().expect("tabs");
+            table.tabs[1].note_navigation_requested(true);
+        }
+        assert!(!browser.navigation_is_pending("t2"));
+        assert!(browser.wait_for_pending_navigation("t2", Duration::from_millis(10)));
+
+        // A vanished tab fails the bounded wait instead of hanging.
+        assert!(!browser.wait_for_pending_navigation("missing", Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn page_unload_report_marks_a_navigation_pending_until_the_new_document_commits() {
+        let browser = Browser::new();
+        let make_tab = |id: &str, token: &str| Tab {
+            id: id.to_string(),
+            label: format!("anvil-browser-{id}"),
+            token: token.to_string(),
+            webview: None,
+            pending_url: None,
+            last_load: None,
+            navigation_generation: 0,
+            committed_generation: 0,
+            finished_generation: 0,
+            url: "https://example.test/news".to_string(),
+            title: "News".to_string(),
+            profile: BrowserProfile::Shared,
+            placed: None,
+            #[cfg(target_os = "macos")]
+            views: None,
+        };
+        {
+            let mut table = browser.tabs.lock().expect("tabs");
+            table.tabs.push(make_tab("t1", "token-a"));
+            table.active = Some("t1".to_string());
+        }
+        assert!(!browser.navigation_is_pending("t1"));
+        browser
+            .settle_from_webview(
+                "anvil-browser-t1",
+                &json!({ "type": "navigating", "tab": "t1", "token": "token-a" }),
+            )
+            .expect("navigating report");
+        assert!(
+            browser.navigation_is_pending("t1"),
+            "a page unload report must hold observations until the new document commits"
+        );
+        assert!(!browser.wait_for_pending_navigation("t1", Duration::from_millis(30)));
+        browser.note_navigation_committed("t1");
+        assert!(!browser.navigation_is_pending("t1"));
+        assert!(browser.wait_for_pending_navigation("t1", Duration::from_millis(10)));
+    }
+
+    #[test]
     fn the_page_runtime_answers_over_the_app_channel_first() {
         let script = page_runtime("t1", "secret-token", 57121);
         // Tauri's IPC is a message handler, so an `https` page can use it.
@@ -7180,6 +7435,11 @@ mod placement_tests {
         assert!(script.contains("payload.tab = tabId"));
         assert!(script.contains("payload.token = token"));
         assert!(script.contains("type: 'state'"));
+        assert!(
+            script.contains("window.addEventListener('pagehide', reportNavigating)"),
+            "a page must report its unload so the host waits for the new document"
+        );
+        assert!(script.contains("post({ type: 'navigating' })"));
     }
 
     #[test]
@@ -7226,6 +7486,9 @@ mod placement_tests {
             webview: None,
             pending_url: None,
             last_load: None,
+            navigation_generation: 0,
+            committed_generation: 0,
+            finished_generation: 0,
             url: "https://example.com/".to_string(),
             title: "Example".to_string(),
             profile: BrowserProfile::Shared,
@@ -7899,6 +8162,9 @@ mod placement_tests {
             webview: None,
             pending_url: None,
             last_load: None,
+            navigation_generation: 0,
+            committed_generation: 0,
+            finished_generation: 0,
             url: url.to_string(),
             title: title.to_string(),
             profile: BrowserProfile::Shared,
@@ -8237,6 +8503,9 @@ mod placement_tests {
             webview: None,
             pending_url: None,
             last_load: None,
+            navigation_generation: 0,
+            committed_generation: 0,
+            finished_generation: 0,
             url: "about:blank".to_string(),
             title: String::new(),
             profile,

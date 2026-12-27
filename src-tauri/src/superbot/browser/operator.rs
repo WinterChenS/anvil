@@ -423,6 +423,9 @@ pub(super) fn classify_observation_failure(error: &str) -> ObservationFailureCla
         || lower.contains("navigation interrupted")
         || lower.contains("page is navigating")
         || lower.contains("still navigating")
+        || lower.starts_with("eval:")
+        || lower.contains("eval_failed")
+        || lower.contains("evaluation failed")
     {
         return ObservationFailureClass::NavigationInProgress;
     }
@@ -1231,6 +1234,30 @@ impl<H: Host> OperatorCore<H> {
                 FailureClass::Handoff(reason) => self.force_handoff(method, &reason, None),
                 FailureClass::ToolError { code, message } => self.tool_error(method, &code, &message),
             };
+        }
+        // A bound `navigate` returns as soon as the WebView starts loading and
+        // a click/fill/press can start a navigation too. Wait (bounded) for
+        // the new document to commit before re-observing so the model never
+        // receives the previous document as the action result and a commit
+        // race cannot turn into a forced handoff.
+        if !self.host.wait_for_navigation_commit(method) {
+            if let Some(reason) = self.host_block_reason() {
+                return self.force_handoff(method, &reason, None);
+            }
+            if method == "navigate" {
+                return self.tool_error(
+                    method,
+                    "navigation_timeout",
+                    "页面导航在限定时间内未提交新文档（网络缓慢或页面阻塞），未确认新页面已打开；请稍后重试 snapshot 或 waitFor",
+                );
+            }
+            // A landed click/fill/press whose page transition never committed
+            // is ambiguous: hand off instead of inviting a duplicate action.
+            return self.force_handoff(
+                method,
+                "动作后的页面导航未在限定时间内提交，未确认页面结果，需要用户接管",
+                None,
+            );
         }
         // Re-observe through the bound bridge after the change so the child
         // gets fresh refs and the host re-checks a sensitive page even when
