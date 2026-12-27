@@ -1,0 +1,525 @@
+{
+  "task": "SUPERBOT-E2E — Full user-flow real desktop acceptance for latest feedback",
+  "date": "2026-12-27 (UTC+8)",
+  "platform": "macOS 15.4.1 arm64 (isolated temp app; no real /Applications/Anvil.app, ~/.anvil, ~/.pi or real Downloads touched)",
+  "worktree": "/Volumes/work/anvil-wt/pi-superbot-integration",
+  "branch": "integration/pi-superbot-candidate",
+  "head_at_build": "0c8ce04073a44a61124bb6dddb8e2238284b4c17",
+  "fix_commit": "d3fe584f521af41231d9e63a6aba17973a22e8c2",
+  "fix_summary": "Browser scope adds the host-selected provider/model identity to the native lifecycle projection catalog so a host-resolved Pi default model without a provider-qualified catalog row is bound; generic dispatch keeps strict catalog validation. Focused test superbot::subagent::browser_model_projection_tests::browser_projection_accepts_host_selected_model_without_enabled_catalog_row passes.",
+  "build": {
+    "binary_sha256": "9adc6e3c5aad2b4e223d7c95cffb8d4896497971b4e54dd5036b07b8a178e2fe",
+    "frontend_index_sha256": "7355b2b15307ee4e135142a81568057d8d81b81d9249939997e8929896841858",
+    "rust_build_exit": 0,
+    "frontend_build_exit": 0,
+    "rust_toolchain": "1.95.0",
+    "pi_version": "1.11.0",
+    "pi_subagents_version": "0.91.0",
+    "node_version": "24.16.0",
+    "bundle_target": "mac-arm64",
+    "temp_gate_patch": "none (source default; HEAD 0c8ce04 + fix d3fe584)",
+    "temp_app": "ignored .tmp/superbot-e2e/AnvilSuperbotE2E.app (display name AnvilSuperbotE2E, id app.anvil.desktop.superbote2e) with vendor/onnxruntime/lib/libonnxruntime.dylib in Resources"
+  },
+  "config_model_scenario": {
+    "settings_initial": "{\"defaultProvider\":\"magpie\"} only — NO defaultModel and NO defaultThinkingLevel",
+    "models_json": "provider magpie (baseUrl http://127.0.0.1:3425/v1, dummy local key) with two models: auto/deepseek-v4.1-flash first, auto/gpt-6.1-sol second",
+    "settings_after_startup": {
+      "defaultProvider": "magpie",
+      "has_defaultModel": false,
+      "has_defaultThinkingLevel": false,
+      "skills_registered": true
+    },
+    "catalog_seed": "none; discovery populated bare rows only (product catalog logic unchanged)",
+    "pi_effective_default_model_check": {
+      "provider": "magpie",
+      "model": "auto/deepseek-v4.1-flash",
+      "stop_reason": "stop",
+      "thinking_level": "medium",
+      "text_committed": false
+    },
+    "isolated_run_env": "env -i HOME=<run>/home TMPDIR=<run>/tmp PATH=/usr/bin:/bin:/usr/sbin:/sbin ANVIL_DATA_DIR=<run>/data ANVIL_WEBVIEW_DATA_DIR=<run>/webview ANVIL_FRONTEND_DIST=<repo>/frontend/dist ANVIL_BUNDLED_PI_DIR=<staged bundle-final> ANVIL_INITIAL_URL=/superbot",
+    "fixture_origin": "http://127.0.0.1:18494",
+    "fixture_log_mode": "metadata-only method/path/status; no bodies/page text logged",
+    "fixture_route_counts": {
+      "listening 127.0.0.1:18494": 1,
+      "GET /start 200": 2,
+      "GET /done 200": 1
+    },
+    "fixture_note": "GET /start 200 twice: one shell pre-check before app launch (20:00:46 local) and one real browser-operator navigation (20:22:24 local); GET /done 200 once (20:22:52 local)."
+  },
+  "policy": {
+    "executionEnabled": true,
+    "blockedBy": [],
+    "policyVersion": "2026-12-27.8",
+    "mode": "native",
+    "lifecycleEnabled": true,
+    "autoResume": false,
+    "policyExtensionSha256": "a7858abc25d5b65222a01c0716c5f05a1983dad90e6223a54c274eaf6de379b1"
+  },
+  "runtime_mode_file_present": false,
+  "startup_assertions": "native pi-subagents policy 2026-12-27.8 prepared and hardened (pi 1.11.0, pi-subagents 0.91.0, executionEnabled=true, agents=[\"browser-operator\", \"reviewer\", \"scout\", \"worker\"], tools=[\"bash\", \"browser\", \"edit\", \"find\", …",
+  "catalog_after_discovery": [
+    {
+      "runtime_id": "pi",
+      "model_id": "auto/deepseek-v4.1-flash",
+      "enabled": 1,
+      "is_default": 1,
+      "origin": "discovered"
+    },
+    {
+      "runtime_id": "pi",
+      "model_id": "auto/gpt-6.1-sol",
+      "enabled": 1,
+      "is_default": 0,
+      "origin": "discovered"
+    }
+  ],
+  "default_agent_binding": {
+    "id": "default",
+    "name": "Default Agent",
+    "runtime_id": "pi",
+    "model_id": "auto/deepseek-v4.1-flash",
+    "is_default": 1,
+    "enabled": 1
+  },
+  "bug_reproduced_before_fix": {
+    "runs": "run1 (no debug prints) and run2 (temporary SBDEBUG instrumentation, removed before fix commit)",
+    "observed_task_error": "browser-operator 启动失败：generic subagent binding was refused: receipt did not identify an agent role",
+    "true_projection_reason": "browser-operator: model request \"magpie/auto/deepseek-v4.1-flash\" is unavailable in the host model catalog",
+    "cause": "native_model_catalog() splits the discovered bare id auto/deepseek-v4.1-flash into provider=auto,id=deepseek-v4.1-flash; the projector queried magpie/auto/deepseek-v4.1-flash and rejected the start, so the end receipt had no pending request and reported the misleading agent-role error.",
+    "fix": "d3fe584; run3 is the clean final run with the fixed binary."
+  },
+  "checks": {
+    "1_fresh_default_chrome_layout": {
+      "status": "PASS",
+      "fresh_state_file_before_first_mutation": false,
+      "state_config_after_first_mutation": {
+        "enabled": true,
+        "proactive": false,
+        "proactiveAutoReply": false,
+        "idleMinutes": 60
+      },
+      "ui_disabled_banner": 0,
+      "ui_enable_cta": 0,
+      "topbar_title_or_settings_or_busy_or_stop_all": {
+        "设置": 0,
+        "停止全部任务": 0,
+        "超级 Bot 正在工作": 0
+      },
+      "sidebar_hidden_default": {
+        "显示侧栏": 2,
+        "隐藏侧栏": 0,
+        "superbot_sidebar_tabs": 0
+      },
+      "composer": {
+        "plus": 2,
+        "send_initial": 2,
+        "stop_initial": 0
+      },
+      "settings_superbot_panel": {
+        "enabled_switch": 1,
+        "task_debug_switch_default": 0,
+        "task_debug_hint_present": true
+      },
+      "note": "Send/stop labels live on the single composer action button (verified in check 2); the 超级 Bot settings panel has no separate send/stop labels."
+    },
+    "2_browser_default_model_reuse_taskcard_proactive": {
+      "status": "PASS",
+      "browser_task": "task-3",
+      "task_status": "completed",
+      "task_step": 11,
+      "task_tab": "t1",
+      "task_detail_len": 248,
+      "task_attachments": 0,
+      "task_detail_has_done_title": true,
+      "task_detail_has_result_code": true,
+      "error_tokens_in_task_or_ui": {
+        "没有设置默认模型": 0,
+        "无法启动": 0,
+        "失败": 0,
+        "system_messages_at_browser_task_completion": 0,
+        "system_messages_in_final_state_after_later_reject": 1
+      },
+      "binding": {
+        "runId": "0a24c24c-aa1e-46eb-ad49-3c12ceb6a8d8",
+        "ownerSession": "superbot:browser",
+        "mode": "async",
+        "operation": "single",
+        "agents": [
+          "browser-operator"
+        ],
+        "requested": {
+          "model": "magpie/auto/deepseek-v4.1-flash",
+          "thinking": "off",
+          "timeoutMs": 600000
+        },
+        "label": "browser:task",
+        "state": "completed",
+        "stateReason": "observed terminal state from status-snapshot",
+        "requiresUserAction": false,
+        "deliveryChannel": "host_wake",
+        "deliveredAtMs": 1798374198787,
+        "nativeNotifyObservedAtMs": null
+      },
+      "delivery_ledger": {
+        "runId": "0a24c24c-aa1e-46eb-ad49-3c12ceb6a8d8",
+        "ownerSession": "superbot:browser",
+        "channel": "host_wake",
+        "claimedAtMs": 1798374198787,
+        "deliveredAtMs": null
+      },
+      "binding_model_matches_main_bot": true,
+      "binding_model_vs_pi_default_check": "binding requested.model=magpie/auto/deepseek-v4.1-flash; isolated Pi default check resolved provider=magpie model=auto/deepseek-v4.1-flash (stop); thinking differs by design: main Pi default medium, browser preflight missing defaultThinkingLevel -> off",
+      "fixture_routes": {
+        "listening 127.0.0.1:18494": 1,
+        "GET /start 200": 2,
+        "GET /done 200": 1
+      },
+      "busy_and_composer": {
+        "while_busy_empty_composer": "stop mode (AX button name 停止; screenshot 03-busy-stop-mode.png; placeholder 正在处理… present)",
+        "busy_placeholder_tokens": 2,
+        "with_draft": "send mode (AX button name 发送; composer value draft-e2e; screenshot 03-c-draft-send-mode.png)",
+        "after_clearing_draft": "stop mode (AX button name 停止)"
+      },
+      "task_card_hidden_while_running": {
+        "task_title_occurrences_only_in_assistant_text": true,
+        "运行中": 0,
+        "当前步骤": 0,
+        "标签 t": 0,
+        "停止任务": 0,
+        "交还给我": 0,
+        "steer_input": 0,
+        "等待接管": 0,
+        "browser_pane_visible": true
+      },
+      "automatic_completion_reply": {
+        "user_messages_between_dispatch_and_reply": 0,
+        "initial_dispatch_reply": {
+          "id": "msg-2",
+          "role": "assistant",
+          "len": 40
+        },
+        "completion_reply": {
+          "id": "msg-4",
+          "role": "assistant",
+          "len": 158
+        },
+        "wall_clock_monitor": "task-3 completed 20:23:21 local; msg-4 appeared 20:23:27 local with no user message in between",
+        "raw_model_text_committed": false
+      },
+      "no_duplicate_or_error_chip": {
+        "运行中": 0,
+        "当前步骤": 0,
+        "停止任务": 0,
+        "交还给我": 0,
+        "只给这个任务补充要求": 0,
+        "失败": 0,
+        "superbot:": 0,
+        "模型输出无效": 0,
+        "没有设置默认模型": 0,
+        "无法启动": 0
+      }
+    },
+    "3_approval_ack_completion_delegated_steer_debug": {
+      "status": "PASS",
+      "approval": {
+        "id": "ap-8",
+        "task_id": "task-7",
+        "decision": "approved",
+        "approval_card_heading": "确认动作：delegate_to_bot",
+        "approve_button": "批准执行",
+        "reject_button": "拒绝",
+        "remaining_visible": true
+      },
+      "delegated_task": {
+        "id": "task-7",
+        "kind": "action",
+        "status": "completed",
+        "session_id": "pi-1798374318074-0",
+        "detail_len": 121
+      },
+      "ack_without_user_input": {
+        "id": "msg-10",
+        "role": "assistant",
+        "len": 56,
+        "generated_by_real_model": true,
+        "note": "model-generated acknowledgement; host queues only a bounded host event, never assistant text"
+      },
+      "steer_window": {
+        "user_steer_request": {
+          "id": "msg-9",
+          "role": "user",
+          "len": 45
+        },
+        "model_steer_reply": {
+          "id": "msg-11",
+          "role": "assistant",
+          "len": 55
+        },
+        "delegated_session": {
+          "id": "pi-1798374318074-0",
+          "runtime_id": "pi",
+          "status": "idle",
+          "model": "auto/deepseek-v4.1-flash",
+          "agent_id": "default",
+          "thinking": "medium"
+        },
+        "session_event_kinds": {
+          "extension_ui": 1,
+          "message_completed": 3,
+          "session_started": 1,
+          "text_delta": 608,
+          "thinking": 699,
+          "tool_call": 1,
+          "tool_result": 1,
+          "turn_completed": 1,
+          "turn_started": 1,
+          "unknown": 12,
+          "usage": 3,
+          "user_steer": 1
+        },
+        "user_steer_count": 1,
+        "user_steer_seq": 634,
+        "steer_blocked_error_tokens": {
+          "不是浏览器任务": 0,
+          "superbot:": 0
+        },
+        "steer_delivered_verified": true
+      },
+      "completion_proactive_report": {
+        "id": "msg-12",
+        "role": "assistant",
+        "len": 99,
+        "appeared_automatically_after_task_completion": true,
+        "raw_system_error_chip_for_delegation": 0,
+        "duplicate_reports": 0,
+        "observation": "The model completion report chose to follow up by requesting read_session; task-13 (action read_session) completed synchronously and its hidden-by-default card holds the session messages (detail_len 269). Because synchronous readonly actions do not wake the model, no second full-text report was generated; the user saw the model-generated completion report plus next step. Recorded as an observation, not changed in this task."
+      },
+      "task_card_debug_toggle": {
+        "default_off": {
+          "任务调试开关": 0,
+          "debug_card_tokens": {
+            "动作 delegate_to_bot": 0,
+            "动作 read_session": 0,
+            "当前步骤": 0,
+            "停止任务": 0
+          }
+        },
+        "on": {
+          "任务调试开关": 1,
+          "debug_card_tokens": {
+            "动作 delegate_to_bot": 3,
+            "动作 read_session": 3,
+            "当前步骤 11": 2,
+            "标签 t1": 2,
+            "已完成": 10,
+            "只给这个任务补充要求": 0
+          }
+        },
+        "off_again": {
+          "任务调试开关": 0,
+          "debug_card_tokens": {
+            "动作 delegate_to_bot": 0,
+            "动作 read_session": 0,
+            "当前步骤 11": 0,
+            "标签 t1": 0,
+            "只给这个任务补充要求": 0,
+            "停止任务": 0,
+            "交还给我": 0
+          }
+        },
+        "live_delegated_steer_input": "not observed in debug card because the delegated session completed before debug was toggled on; live browser/action debug steer input is covered by frontend tests and prior feedback-desktop evidence"
+      }
+    },
+    "4_message_menus_reply_copy_reactions_download": {
+      "status": "PARTIAL",
+      "menus": {
+        "assistant_ellipsis": {
+          "menu_name": "消息操作",
+          "timestamp": "今天 20:25",
+          "reaction_row": true,
+          "base_reactions": [
+            "👍",
+            "❤️",
+            "😂",
+            "😮",
+            "😢",
+            "🙏"
+          ],
+          "more_reactions_plus": true,
+          "reply": true,
+          "copy": true,
+          "share": false,
+          "share_page": false,
+          "download_absent_without_file": true,
+          "extra_reactions": [
+            "👀",
+            "🎉",
+            "🔥",
+            "💯",
+            "🤔",
+            "🙌"
+          ]
+        },
+        "user_ellipsis": {
+          "menu_name": "消息操作",
+          "reply": true,
+          "copy": true,
+          "reaction_row": false,
+          "share": false,
+          "download_absent_without_file": true
+        },
+        "selected_text_copy_menu_entry": "absent when no selection; real-desktop text selection BLOCKED (agent-desktop physical pointer not delivered to WKWebView); covered by messageMenus.test.tsx",
+        "right_click": "BLOCKED in real desktop: mouse-click --button right --headed reported delivered_unverified with no DOM menu; semantic right-click on an enabled approval switch returned ACTION_FAILED (all chain steps exhausted, suggests physical mouse-click); right-click path covered by messageMenus.test.tsx"
+      },
+      "reaction": {
+        "message_id": "msg-11",
+        "emoji": "👍",
+        "pill_label": "移除回应 👍",
+        "persisted_after_route_reentry": true,
+        "persisted_after_app_restart": true,
+        "localstorage_key": "anvil.superbot.reactions"
+      },
+      "copy": {
+        "bot_full_text": {
+          "notice": "已复制",
+          "clipboard_matches": "msg-11",
+          "clipboard_len": 55
+        },
+        "user_full_text": {
+          "notice": "已复制",
+          "clipboard_matches": "msg-101",
+          "clipboard_len": 99
+        },
+        "verification": "system clipboard read via osascript (agent-desktop clipboard-get unavailable: helper path policy); raw clipboard text not committed"
+      },
+      "reply": {
+        "preview": {
+          "role_label": "回复 你",
+          "cancel_button": "取消回复"
+        },
+        "sent_message": {
+          "id": "msg-14",
+          "role": "user",
+          "len": 60,
+          "starts_with_quote": true,
+          "contains_typed_text": true,
+          "blank_separator": true
+        },
+        "preview_cleared_after_send": true
+      },
+      "download": {
+        "seed": "ignored isolated state seed: assistant msg-20 + completed action task-30 anchored to it with 3 attachments (file e2e-report.txt, credential_request cred-task-30, schedule sch-e2e-001); app restarted on same isolated data",
+        "attachments_visible_while_task_header_hidden": {
+          "task_title_生成验收报告与相关卡片": 0,
+          "当前步骤 1": 0,
+          "file_name": 5,
+          "type_label": 2,
+          "credential_site": 3,
+          "schedule_name": 3,
+          "schedule_cron": 2
+        },
+        "attachment_card_download": {
+          "clicked": "下载",
+          "notice_has_saved_to": true,
+          "notice_has_failure": false,
+          "saved_path_isolated": ".tmp/superbot-e2e/run3/home/Downloads/e2e-report.txt",
+          "file_exists": true,
+          "bytes": 59,
+          "sha256": "07bf3fd212b672851d059ddec983be7663a464c4b2a5b73de258536ec01fd5f7",
+          "source_sha256": "07bf3fd212b672851d059ddec983be7663a464c4b2a5b73de258536ec01fd5f7",
+          "match": true
+        },
+        "message_menu_download": {
+          "menu_item": "下载 e2e-report.txt",
+          "reaction_row": true,
+          "share": false,
+          "notice_has_saved_to": true,
+          "notice_has_failure": false,
+          "saved_path_isolated": ".tmp/superbot-e2e/run3/home/Downloads/e2e-report (1).txt",
+          "file_exists": true,
+          "bytes": 59,
+          "sha256": "07bf3fd212b672851d059ddec983be7663a464c4b2a5b73de258536ec01fd5f7",
+          "match": true,
+          "unique_name_non_overwrite": true
+        },
+        "real_downloads_touched": false,
+        "real_downloads_note": "path_download resolves HOME/Downloads; the app HOME is the isolated run directory; all saved paths were under <run>/home/Downloads."
+      }
+    },
+    "5_optional_quick_regression": {
+      "status": "PASS",
+      "sidebar_tabs": {
+        "opened_via": "显示侧栏",
+        "tabs": [
+          "预定任务",
+          "批准记录",
+          "人设",
+          "记忆",
+          "目标"
+        ],
+        "clicked": [
+          "批准记录",
+          "人设",
+          "记忆",
+          "目标"
+        ],
+        "each_clicked_tab_checked_selected": true,
+        "matching_tabpanel_rendered": true,
+        "alerts": 0,
+        "default_tab_empty_schedules": "已启用 0 项 / 还没有启用的预定任务。"
+      },
+      "theme": {
+        "from": "跟随系统 (system dark)",
+        "switched_to": "浅色",
+        "light_screenshot": "22-light-theme.png",
+        "restored": "跟随系统",
+        "restore_checked": true
+      },
+      "raw_i18n_keys": {
+        "snapshots_scanned": 115,
+        "pattern_hits": 0
+      },
+      "screenshots_window_only": true,
+      "ax_summary": "ax-summary.json (23 key snapshots, allowlisted UI tokens + node counts only; all 0 raw i18n hits)",
+      "supporting_real_model_tests": {
+        "command": "cargo test --locked --offline -p anvil --lib superbot::real_model_tests:: -- --ignored --nocapture --test-threads=1",
+        "result": "9 passed; 0 failed; 0 ignored; finished in 76.39s",
+        "raw_text_committed": false
+      },
+      "focused_rust_tests": {
+        "projection_test": "1 passed",
+        "subagent_module_command": "cargo test --locked --offline -p anvil --lib superbot::",
+        "result": "303 passed; 0 failed; 17 ignored; finished in 5.78s"
+      }
+    }
+  },
+  "observations_and_limitations": [
+    "macOS 15.4.1 arm64 only; Windows/Linux/macOS x64 not tested; native gate remains platform-scoped.",
+    "Real model occasionally returned non-JSON on wake turns: before the fix run1 completion wake produced one host system notice (模型输出无效); in run3 the create_schedule rejection wake produced one system notice (msg-105, 50 chars). Host rejected it safely with no loop/duplicate; the approval approve ack, steer and delegated completion wakes all succeeded with valid JSON. Recorded, not changed.",
+    "Right-click menu and selected-text copy could not be exercised through agent-desktop on macOS WKWebView: physical mouse events report delivered_unverified without reaching the web view (verified on the sidebar toggle and bubble right-click); semantic right-click on an enabled approval switch returned ACTION_FAILED. Both paths are covered by frontend messageMenus.test.tsx. Check 4 is therefore PARTIAL.",
+    "Delegated completion report msg-12 asked to read the full session; the synchronous read_session action (task-13) completed and its result is shown only in the debug task card (hidden by default), with no automatic second model report. Observed as a model/host interaction limitation, not changed here.",
+    "Live delegated-session steer input inside the debug task card was not observed because the session completed before debug was toggled on; completed debug cards (title/status/detail/step/tab) and debug off hidden state were verified.",
+    "The seeded download/credential/schedule attachment cards use synthetic isolated state (assistant msg-20 + task-30) to exercise UI/path_download without credentials or real accounts; the browser task completion, approval, delegated steer and automatic replies were real-model/live.",
+    "agent-desktop clipboard-get was unavailable (helper path policy denies /Volumes/work); clipboard contents were verified with osascript and never committed.",
+    "Real-model tests and focused Rust tests use isolated temp dirs; no external network except local model endpoint 127.0.0.1:3425 and local fixture 127.0.0.1:18494."
+  ],
+  "cleanup": {
+    "status": "done",
+    "app_pid": "12525",
+    "fixture_pid": "8410",
+    "app_and_fixture_terminated": true,
+    "own_child_processes_after_run": 0,
+    "list_windows_our_app": "APP_NOT_FOUND",
+    "fixture_port_18494_closed": true,
+    "own_webkit_and_caches_dirs_removed": true,
+    "isolated_temp_dir_removed": "ignored .tmp/superbot-e2e (temp .app, isolated HOME/Downloads/data/webview, raw snapshots, logs, seeded state) removed",
+    "real_anvil_observed": {
+      "pid": 69037,
+      "alive": true,
+      "touched": false
+    },
+    "real_user_data": "real /Applications/Anvil.app, ~/.anvil, ~/.pi, real Downloads, real credentials/accounts not opened or modified; no DMG rebuild; no push/merge/tag",
+    "local_model_endpoint_after": "HTTP 200 (local endpoint unaffected)"
+  }
+}
