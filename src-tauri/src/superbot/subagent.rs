@@ -41,7 +41,8 @@ use anvil_session::native_subagents::{
     roots, validate_native_role,
 };
 use anvil_session::subagents::{
-    ModelValue, SOURCE_EXPLICIT_TOOL_ARG, split_known_thinking_suffix, validate_requested_model,
+    ModelCatalogEntry, ModelValue, SOURCE_EXPLICIT_TOOL_ARG, split_known_thinking_suffix,
+    validate_requested_model,
 };
 use anvil_session::worker::WorkerStatus;
 use anvil_session::model::THINKING_LEVELS;
@@ -956,6 +957,46 @@ fn terminate_unbound_runner(data_dir: &Path, run_id: &str, parent_pid: Option<u3
     );
 }
 
+/// The projector re-validates a subagent request's model against the host
+/// catalog before binding it. Browser dispatch already resolved and validated
+/// its model from the local Pi `settings.json`/`models.json` in
+/// `preflight_native_browser` (a host-selected model need not have an enabled
+/// catalog row), but discovered Pi catalog rows store the bare model id
+/// verbatim (for example `auto/deepseek-v4.1-flash`) while the projection query
+/// is provider-qualified (`magpie/auto/deepseek-v4.1-flash`). Add that exact
+/// host-selected identity for browser scope only; generic dispatch keeps the
+/// strict catalog requirement.
+fn projection_catalog(
+    scope: DispatchScope,
+    request: &DispatchRequest,
+    mut catalog: Vec<ModelCatalogEntry>,
+) -> Vec<ModelCatalogEntry> {
+    if scope != DispatchScope::Browser {
+        return catalog;
+    }
+    let provider = request.provider.trim();
+    let id = request.model_id.trim();
+    if provider.is_empty() || id.is_empty() {
+        return catalog;
+    }
+    let full = format!("{provider}/{id}");
+    let already_known = catalog.iter().any(|entry| {
+        let entry_provider = entry.provider.trim();
+        let entry_id = entry.id.trim();
+        (entry_provider.eq_ignore_ascii_case(provider) && entry_id == id)
+            || (entry_provider.is_empty() && entry_id == full)
+            || format!("{entry_provider}/{entry_id}") == full
+    });
+    if !already_known {
+        catalog.push(ModelCatalogEntry {
+            provider: provider.to_string(),
+            id: id.to_string(),
+            thinking_levels: Vec::new(),
+        });
+    }
+    catalog
+}
+
 fn project_records(
     session: &SessionState,
     data_dir: &Path,
@@ -964,11 +1005,12 @@ fn project_records(
     workspace: &Path,
     parent: Option<anvil_session::native_subagents::ProcessIdentity>,
     owner_session: &str,
+    scope: DispatchScope,
 ) -> Result<(Option<String>, Option<anvil_session::native_lifecycle::NativeRunBinding>), String> {
     let bridge = NativeSessionBridge::new(data_dir, owner_session)?;
     let mut context = NativeProjectionContext::new(workspace.to_string_lossy().as_ref());
     context.parent_model = Some((request.provider.clone(), request.model_id.clone()));
-    context.catalog = session.native_model_catalog();
+    context.catalog = projection_catalog(scope, request, session.native_model_catalog());
     context.parent = parent;
     context.host_deadline_cap_ms = Some(MAX_TIMEOUT_MS);
     let mut run_id = None;
@@ -1018,9 +1060,18 @@ fn payload_binding(
     workspace: &Path,
     parent: Option<anvil_session::native_subagents::ProcessIdentity>,
     owner_session: &str,
+    scope: DispatchScope,
 ) -> Result<(String, anvil_session::native_lifecycle::NativeRunBinding), String> {
-    let (run_id, binding) =
-        project_records(session, data_dir, records, request, workspace, parent, owner_session)?;
+    let (run_id, binding) = project_records(
+        session,
+        data_dir,
+        records,
+        request,
+        workspace,
+        parent,
+        owner_session,
+        scope,
+    )?;
     let run_id = run_id.ok_or_else(|| "generic subagent receipt did not carry a run id".to_string())?;
     let binding = binding.ok_or_else(|| "generic subagent binding was not created".to_string())?;
     if binding.owner_session != owner_session {
@@ -1252,7 +1303,16 @@ fn dispatch_with_scope(
         let outcome = match request.mode {
             DispatchMode::Sync => {
                 let (run_id, binding) =
-                    match payload_binding(session, &data_dir, &records, request, &workspace, parent, owner_session) {
+                    match payload_binding(
+                        session,
+                        &data_dir,
+                        &records,
+                        request,
+                        &workspace,
+                        parent,
+                        owner_session,
+                        scope,
+                    ) {
                         Ok(value) => value,
                         Err(error) => {
                             rpc.kill_now();
@@ -1294,6 +1354,7 @@ fn dispatch_with_scope(
                     &workspace,
                     parent.clone(),
                     owner_session,
+                    scope,
                 ) {
                     Ok(value) => value,
                     Err(error) => {
@@ -1679,5 +1740,120 @@ mod active_dispatch_tests {
         unregister_active(&k3);
         assert!(active_cancel_flag(&k2).is_none());
         assert!(active_cancel_flag(&k3).is_none());
+    }
+}
+
+#[cfg(test)]
+mod browser_model_projection_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn browser_request() -> DispatchRequest {
+        DispatchRequest {
+            mode: DispatchMode::Async,
+            agent: BROWSER_OPERATOR_AGENT.to_string(),
+            brief: "打开本地验收页".into(),
+            model: "magpie/auto/deepseek-v4.1-flash".into(),
+            provider: "magpie".into(),
+            model_id: "auto/deepseek-v4.1-flash".into(),
+            thinking: "off".into(),
+            label: Some("browser:task".into()),
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            gate_open: true,
+        }
+    }
+
+    fn start_record(request: &DispatchRequest) -> Value {
+        json!({
+            "type": "tool_execution_start",
+            "toolName": "subagent",
+            "toolCallId": "call_test",
+            "args": {
+                "agent": request.agent,
+                "task": request.brief,
+                "async": true,
+                "context": "fresh",
+                "model": format!("{}:{}", request.model, request.thinking),
+                "timeoutMs": request.timeout_ms,
+                "label": request.label,
+            }
+        })
+    }
+
+    #[test]
+    fn browser_projection_accepts_host_selected_model_without_enabled_catalog_row() {
+        // What native_model_catalog() returns for the discovered bare Pi rows:
+        // `auto/deepseek-v4.1-flash` splits into provider `auto`, id `deepseek-v4.1-flash`.
+        let catalog = vec![
+            ModelCatalogEntry {
+                provider: "auto".into(),
+                id: "deepseek-v4.1-flash".into(),
+                thinking_levels: Vec::new(),
+            },
+            ModelCatalogEntry {
+                provider: "auto".into(),
+                id: "gpt-6.1-sol".into(),
+                thinking_levels: Vec::new(),
+            },
+        ];
+        let request = browser_request();
+        let record = start_record(&request);
+        let scratch = std::env::temp_dir().join(format!(
+            "anvil-browser-projection-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let context_cwd = scratch.to_string_lossy().into_owned();
+
+        // Without augmentation the lifecycle projector rejects the host-selected model.
+        let bridge =
+            NativeSessionBridge::new(&scratch, DispatchScope::Browser.owner_session()).expect("bridge");
+        let mut context = NativeProjectionContext::new(&context_cwd);
+        context.parent_model = Some((request.provider.clone(), request.model_id.clone()));
+        context.catalog = catalog.clone();
+        let rejected = bridge
+            .project_record(&record, &context, 1)
+            .expect("project start");
+        assert_eq!(rejected[0].kind, "rejected");
+        assert!(
+            rejected[0]
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("unavailable in the host model catalog"),
+            "{:?}",
+            rejected[0].reason
+        );
+
+        // Browser scope accepts the host-resolved Pi default; generic scope does not.
+        context.catalog = projection_catalog(DispatchScope::Browser, &request, catalog.clone());
+        let accepted = bridge
+            .project_record(&record, &context, 1)
+            .expect("project start with browser catalog");
+        assert_eq!(accepted[0].kind, "request_recorded");
+        assert_eq!(accepted[0].tool_call_id.as_deref(), Some("call_test"));
+
+        let generic = projection_catalog(DispatchScope::Generic, &request, catalog.clone());
+        assert_eq!(generic, catalog);
+        context.catalog = generic;
+        let still_rejected = bridge
+            .project_record(&record, &context, 1)
+            .expect("project generic start");
+        assert_eq!(still_rejected[0].kind, "rejected");
+
+        // An already seeded provider-qualified catalog row is kept as-is (including
+        // its thinking levels), so the augmentation never widens a known entry.
+        let seeded = vec![ModelCatalogEntry {
+            provider: "magpie".into(),
+            id: "auto/deepseek-v4.1-flash".into(),
+            thinking_levels: vec!["medium".into()],
+        }];
+        assert_eq!(
+            projection_catalog(DispatchScope::Browser, &request, seeded.clone()),
+            seeded
+        );
+
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }
