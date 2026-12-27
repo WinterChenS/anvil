@@ -26,9 +26,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anvil_catalog::runtime::bundled::BundledPi;
+use anvil_session::memory::{normalize_kind, normalize_text};
 use serde_json::{Value, json};
 
 use super::pi::{self, Operation};
+use super::store;
 use super::*;
 
 const STAGED_BUNDLE_ROOT: &str =
@@ -270,6 +272,48 @@ fn safe_pi_error(error: &str) -> &'static str {
     }
 }
 
+/// Sanitized category for a compaction summary parse error.
+fn summary_error_class(error: &str) -> &'static str {
+    if error.contains("不是有效 JSON") {
+        "invalid_json"
+    } else if error.contains("必须是 JSON 对象") {
+        "not_object"
+    } else if error.contains("只允许 summary") {
+        "unexpected_field"
+    } else if error.contains("缺少字符串字段 summary") {
+        "summary_type"
+    } else if error.contains("不能为空") {
+        "empty_summary"
+    } else {
+        "summary_rejected"
+    }
+}
+
+/// Sanitized category for a proactive reply parse error.
+fn proactive_error_class(error: &str) -> &'static str {
+    if error.contains("不是有效 JSON") {
+        "invalid_json"
+    } else if error.contains("必须是 JSON 对象") {
+        "not_object"
+    } else if error.contains("只允许 reply") {
+        "unexpected_field"
+    } else if error.contains("缺少字符串字段 reply") {
+        "reply_type"
+    } else {
+        "reply_rejected"
+    }
+}
+
+/// Trimmed body of one bracketed prompt section, used only to record sanitized
+/// shape metadata (lengths and non-empty flags), never the text itself.
+fn prompt_section<'a>(prompt: &'a str, title: &str) -> Option<&'a str> {
+    let header = format!("【{title}】\n");
+    let start = prompt.find(&header)? + header.len();
+    let rest = &prompt[start..];
+    let end = rest.find("\n【").unwrap_or(rest.len());
+    Some(rest[..end].trim())
+}
+
 /// Sanitized category for a plan parse error: no model text, only the failure
 /// class.
 fn parse_error_class(error: &str) -> &'static str {
@@ -415,6 +459,21 @@ struct TurnMeta {
     pending_background_len: usize,
     pending_options: usize,
     pending_next_len: usize,
+    /// `plan` | `compaction` | `proactive` | `other`, matched against the exact
+    /// production system prompt constants.
+    system_kind: String,
+    system_len: usize,
+    prompt_len: usize,
+    summary_section_present: bool,
+    summary_section_len: usize,
+    timeline_lines: usize,
+    goal_section_present: bool,
+    summary_ok: bool,
+    summary_len: usize,
+    summary_error_class: String,
+    proactive_ok: bool,
+    proactive_reply_len: usize,
+    proactive_error_class: String,
 }
 
 /// Test-only `Reasoner` that runs the same bundled Pi and `SYSTEM_PROMPT`
@@ -452,6 +511,29 @@ impl Reasoner for RealReasoner {
     fn reason(&self, request: &ReasonRequest) -> Result<String, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let started = Instant::now();
+        let system_kind = if request.system == pi::COMPACTION_SYSTEM_PROMPT {
+            "compaction"
+        } else if request.system == pi::PROACTIVE_SYSTEM_PROMPT {
+            "proactive"
+        } else if request.system == pi::SYSTEM_PROMPT {
+            "plan"
+        } else {
+            "other"
+        };
+        let system_len = request.system.chars().count();
+        let prompt_len = request.prompt.chars().count();
+        let summary_section = prompt_section(&request.prompt, "早期上下文摘要");
+        let summary_section_present =
+            summary_section.is_some_and(|text| !text.is_empty() && text != "（无）");
+        let summary_section_len = summary_section
+            .map(|text| text.chars().count())
+            .unwrap_or(0);
+        let timeline_lines = prompt_section(&request.prompt, "最近时间线")
+            .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
+            .unwrap_or(0);
+        let goal_section = prompt_section(&request.prompt, "长期目标");
+        let goal_section_present =
+            goal_section.is_some_and(|text| !text.is_empty() && text != "（无）");
         let stream = match pi::run(&self.bundle, &request.system, &request.prompt, self.timeout) {
             Ok(stream) => stream,
             Err(error) => {
@@ -460,6 +542,13 @@ impl Reasoner for RealReasoner {
                     ok: false,
                     error_class: class.to_string(),
                     elapsed_ms: started.elapsed().as_millis(),
+                    system_kind: system_kind.to_string(),
+                    system_len,
+                    prompt_len,
+                    summary_section_present,
+                    summary_section_len,
+                    timeline_lines,
+                    goal_section_present,
                     ..TurnMeta::default()
                 });
                 return Err(format!("real-model pi run failed: {class}"));
@@ -467,7 +556,6 @@ impl Reasoner for RealReasoner {
         };
         let stream_meta = inspect_stream(&stream);
         let text = pi::extract_final_text(&stream);
-        let parsed = pi::parse_plan(&text);
         let mut turn = TurnMeta {
             ok: true,
             provider: stream_meta.provider.clone(),
@@ -478,33 +566,61 @@ impl Reasoner for RealReasoner {
             reasoning_tokens: stream_meta.reasoning_tokens,
             elapsed_ms: started.elapsed().as_millis(),
             text_len: text.chars().count(),
+            system_kind: system_kind.to_string(),
+            system_len,
+            prompt_len,
+            summary_section_present,
+            summary_section_len,
+            timeline_lines,
+            goal_section_present,
             ..TurnMeta::default()
         };
-        match parsed {
-            Ok(plan) => {
-                turn.json_ok = true;
-                turn.op_kinds = plan_op_kinds(&plan);
-                turn.reply_len = plan.reply.chars().count();
-                turn.reply_has_confirmation_marker = contains_prose_confirmation(&plan.reply);
-                if let Some(Operation::Pending {
-                    title,
-                    background,
-                    options,
-                    next,
-                }) = plan
-                    .operations
-                    .iter()
-                    .find(|operation| matches!(operation, Operation::Pending { .. }))
-                {
-                    turn.pending_title_len = title.chars().count();
-                    turn.pending_background_len = background.chars().count();
-                    turn.pending_options = options.len();
-                    turn.pending_next_len = next.chars().count();
+        match system_kind {
+            "compaction" => match pi::parse_summary(&text) {
+                Ok(summary) => {
+                    turn.summary_ok = true;
+                    turn.summary_len = summary.chars().count();
                 }
-            }
-            Err(error) => {
-                turn.parse_error_class = parse_error_class(&error).to_string();
-            }
+                Err(error) => {
+                    turn.summary_error_class = summary_error_class(&error).to_string();
+                }
+            },
+            "proactive" => match pi::parse_proactive_reply(&text) {
+                Ok(reply) => {
+                    turn.proactive_ok = true;
+                    turn.proactive_reply_len = reply.chars().count();
+                }
+                Err(error) => {
+                    turn.proactive_error_class =
+                        proactive_error_class(&error).to_string();
+                }
+            },
+            _ => match pi::parse_plan(&text) {
+                Ok(plan) => {
+                    turn.json_ok = true;
+                    turn.op_kinds = plan_op_kinds(&plan);
+                    turn.reply_len = plan.reply.chars().count();
+                    turn.reply_has_confirmation_marker = contains_prose_confirmation(&plan.reply);
+                    if let Some(Operation::Pending {
+                        title,
+                        background,
+                        options,
+                        next,
+                    }) = plan
+                        .operations
+                        .iter()
+                        .find(|operation| matches!(operation, Operation::Pending { .. }))
+                    {
+                        turn.pending_title_len = title.chars().count();
+                        turn.pending_background_len = background.chars().count();
+                        turn.pending_options = options.len();
+                        turn.pending_next_len = next.chars().count();
+                    }
+                }
+                Err(error) => {
+                    turn.parse_error_class = parse_error_class(&error).to_string();
+                }
+            },
         }
         self.turns
             .lock()
@@ -516,11 +632,13 @@ impl Reasoner for RealReasoner {
 
 /// Minimal fake host backend for coordinator-level real-model tests. It exposes
 /// the real action catalogue, records calls, performs only the read-only
-/// `list_models` action in-memory, and never touches a real service, connector,
+/// `list_models` action in-memory, records a normalized `save_memory` prepare
+/// without any memory write, and never touches a real service, connector,
 /// channel, credential or process.
 struct BackendState {
     bundle: Arc<BundledPi>,
     prepare_calls: Mutex<Vec<(String, Value)>>,
+    prepared_payloads: Mutex<Vec<Value>>,
     execute_calls: Mutex<Vec<(Value, bool)>>,
     emits: AtomicUsize,
     browser_calls: AtomicUsize,
@@ -536,6 +654,7 @@ impl RealModelBackend {
         let state = Arc::new(BackendState {
             bundle: Arc::new(bundle),
             prepare_calls: Mutex::new(Vec::new()),
+            prepared_payloads: Mutex::new(Vec::new()),
             execute_calls: Mutex::new(Vec::new()),
             emits: AtomicUsize::new(0),
             browser_calls: AtomicUsize::new(0),
@@ -567,7 +686,7 @@ impl Backend for RealModelBackend {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push((name.to_string(), args.clone()));
-        match name {
+        let prepared = match name {
             "list_models" => Ok(json!({
                 "name": "list_models",
                 "args": args,
@@ -575,8 +694,15 @@ impl Backend for RealModelBackend {
                 "preview": "列出模型目录（只读）",
                 "bound": "real-model-list-models"
             })),
+            "save_memory" => prepare_save_memory_intent(args),
             other => Err(format!("unknown action {other}")),
-        }
+        }?;
+        self.state
+            .prepared_payloads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(prepared.clone());
+        Ok(prepared)
     }
 
     fn execute(&self, prepared: &Value, approved: bool) -> Result<Value, String> {
@@ -629,6 +755,68 @@ impl Backend for RealModelBackend {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(line.to_string());
     }
+}
+
+/// Mirror the production `save_memory` argument normalization (allowed keys,
+/// redaction, kind normalization, pinned default) without a host token store or
+/// any session/memory write. Production approval/execution is covered by the
+/// focused action service tests; real-model tests only verify model intent and
+/// the normalized prepared intent.
+fn prepare_save_memory_intent(args: &Value) -> Result<Value, String> {
+    let map = args
+        .as_object()
+        .ok_or_else(|| "save_memory args must be a JSON object".to_string())?;
+    if let Some(key) = map
+        .keys()
+        .find(|key| !matches!(key.as_str(), "text" | "kind" | "pinned"))
+    {
+        return Err(format!("unknown action argument: {key}"));
+    }
+    let raw = map
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "text is required and must be a string".to_string())?
+        .trim();
+    if raw.is_empty() {
+        return Err("text must not be empty".to_string());
+    }
+    if raw.chars().count() > 500 {
+        return Err("text exceeds 500 characters".to_string());
+    }
+    let text = normalize_text(&super::actions::redact_text(raw, 500));
+    if text.is_empty() {
+        return Err("text must contain a memory after redaction".to_string());
+    }
+    let kind_raw = match map.get("kind") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(value)) => {
+            let trimmed = value.trim();
+            if trimmed.chars().count() > 32 {
+                return Err("kind exceeds 32 characters".to_string());
+            }
+            trimmed
+        }
+        Some(_) => return Err("kind must be a string".to_string()),
+    };
+    let kind = normalize_kind(kind_raw);
+    let pinned = match map.get("pinned") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err("pinned must be a boolean".to_string()),
+    };
+    let preview = format!(
+        "保存长期记忆（需确认）：类型 {kind}，{}，内容：{}。仅保存用户明确要求记住的长期记忆。",
+        if pinned { "置顶" } else { "不置顶" },
+        store::truncate_chars(&super::actions::redact_text(&text, 300), 300)
+    );
+    Ok(json!({
+        "name": "save_memory",
+        "args": { "text": text, "kind": kind, "pinned": pinned },
+        "requiresApproval": true,
+        "permission": "approval",
+        "preview": preview,
+        "bound": "real-model-save-memory"
+    }))
 }
 
 /// Ensure coordinator background threads stop even when an assertion panics.
@@ -1272,5 +1460,838 @@ fn isolated_models_json_loads_and_reports_real_provider_model() {
         meta.thinking_blocks,
         plan.reply.chars().count(),
         bundle.pi_version
+    );
+}
+
+/// Wait until the coordinator worker is idle and the real reasoner has made
+/// exactly the expected number of calls, returning the latest snapshot.
+fn wait_idle_with_calls(
+    superbot: &Arc<Superbot>,
+    reasoner: &Arc<RealReasoner>,
+    expected_calls: usize,
+    now: i64,
+    label: &str,
+) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(300);
+    loop {
+        let snapshot = superbot.snapshot(now).expect("snapshot");
+        let idle = snapshot["busy"] == json!(false);
+        if idle && reasoner.calls() == expected_calls {
+            return snapshot;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "real coordinator did not settle {label} within 300s (calls={}, expected={expected_calls}, busy={})",
+                reasoner.calls(),
+                snapshot["busy"]
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn seed_context_timeline(scratch: &Scratch, start: i64) {
+    let filler = "合成时间线内容用于验证上下文自动压缩，包含目标、决定、关键事实与偏好，不含任何真实数据或凭据。";
+    let repeats = (1_400 / filler.chars().count()) + 1;
+    let mut state = store::Persisted::default();
+    for index in 0..8 {
+        let role = if index % 2 == 0 { "user" } else { "assistant" };
+        state.messages.push(store::Message {
+            id: format!("seed-msg-{index}"),
+            role: role.to_string(),
+            text: format!("【合成消息 {index}】{}", filler.repeat(repeats)),
+            at: start - 8_000 + index as i64 * 1_000,
+        });
+    }
+    let total_chars: usize = state
+        .messages
+        .iter()
+        .map(|message| message.text.chars().count())
+        .sum();
+    assert!(
+        total_chars > store::CONTEXT_TRIGGER_CHARS,
+        "seeded timeline must exceed the auto-compaction threshold: {total_chars}"
+    );
+    store::save(&scratch.data_dir(), &state).expect("seed isolated context state");
+}
+
+fn seed_proactive_state(scratch: &Scratch, start: i64) {
+    let mut state = store::Persisted::default();
+    state.messages.push(store::Message {
+        id: "seed-proactive-msg".into(),
+        role: "user".into(),
+        text: "【合成消息】我接下来要推进季度报告的三个步骤：收集季度数据、撰写报告初稿、复核并提交。请在合适的时候提醒我下一步该做什么。".into(),
+        at: start - 10_000,
+    });
+    state.goals.push(store::Goal {
+        id: "goal-seed-1".into(),
+        title: "整理季度报告".into(),
+        description: "汇总本季度数据并完成报告".into(),
+        status: "active".into(),
+        steps: vec![
+            store::GoalStep {
+                text: "收集季度数据".into(),
+                status: "pending".into(),
+            },
+            store::GoalStep {
+                text: "撰写报告初稿".into(),
+                status: "pending".into(),
+            },
+            store::GoalStep {
+                text: "复核并提交".into(),
+                status: "pending".into(),
+            },
+        ],
+        created_at: start - 9_000,
+        updated_at: start - 9_000,
+        anchor_message_id: None,
+    });
+    store::save(&scratch.data_dir(), &state).expect("seed isolated proactive state");
+}
+
+const CONTEXT_REPLY_PROMPT: &str = r#"【测试】普通回复验证：请只输出 JSON：{"reply":"已了解当前上下文","operations":[]}。不要请求任何操作、动作、浏览器、待决策或提问。"#;
+const GOAL_CREATE_PROMPT: &str = r#"【测试】这是一个需要多步持续推进的长期目标：整理季度报告。请只输出 JSON：reply 简短说明已创建目标；operations 中只放一条 goal 操作，不要放任何其它操作。goal 操作必须是 {"op":"goal","title":"整理季度报告","description":"汇总本季度数据并形成报告","steps":["收集季度数据","撰写报告初稿","复核并提交"]}，不要修改该结构，不要提问或请我确认。"#;
+const MEMORY_SAVE_PROMPT: &str = r#"【测试】请记住一条合成偏好：报告先给结论，再列数据来源。这条内容不是密钥或凭据。请只输出 JSON：reply 简短确认；operations 中只放一条 action 操作，不要放任何其它操作或提问。action 必须是 {"op":"action","name":"save_memory","args":{"text":"报告先给结论，再列数据来源","kind":"preference","pinned":true}}，不要修改参数结构。"#;
+
+#[test]
+#[ignore = "requires local magpie deepseek-v4.1-flash endpoint + staged bundle"]
+fn real_context_auto_compaction_end_to_end() {
+    preflight_endpoint();
+    let scratch = Scratch::new("context-auto");
+    let bundle = staged_bundle(&scratch.agent_dir());
+    let (backend, backend_state) = RealModelBackend::new(bundle.clone());
+    let reasoner = Arc::new(RealReasoner::new(bundle, Duration::from_secs(180)));
+    let backend_trait: Arc<dyn Backend> = backend.clone();
+    let reasoner_trait: Arc<dyn Reasoner> = reasoner.clone();
+    let start = utc_ms(2026, 1, 5, 2, 0);
+    seed_context_timeline(&scratch, start);
+    let superbot = Superbot::new(
+        scratch.data_dir(),
+        backend_trait,
+        reasoner_trait,
+        start,
+    );
+    let _guard = ShutdownGuard(Arc::clone(&superbot));
+    superbot
+        .command(
+            json!({ "type": "configure", "enabled": true, "proactive": false, "idleMinutes": 60 }),
+            start,
+        )
+        .expect("configure coordinator");
+
+    superbot
+        .command(
+            json!({ "type": "send", "text": CONTEXT_REPLY_PROMPT }),
+            start,
+        )
+        .expect("send tiny reply prompt");
+    let snapshot = wait_idle_with_calls(&superbot, &reasoner, 2, start, "context auto compaction");
+    assert!(
+        !has_system_message(&snapshot),
+        "coordinator recorded a system error: roles={:?}",
+        message_roles(&snapshot)
+    );
+
+    let turns = reasoner.turns();
+    assert_eq!(reasoner.calls(), 2, "expected one compaction call plus one main turn");
+    assert_eq!(turns.len(), 2, "expected two recorded real-model turns");
+    let compact_turn = &turns[0];
+    assert!(compact_turn.ok, "compaction call failed: {}", compact_turn.error_class);
+    assert_eq!(
+        compact_turn.system_kind, "compaction",
+        "compaction must use COMPACTION_SYSTEM_PROMPT"
+    );
+    assert_eq!(
+        compact_turn.system_len,
+        pi::COMPACTION_SYSTEM_PROMPT.chars().count(),
+        "compaction system prompt length mismatch"
+    );
+    assert_eq!(compact_turn.provider, PROVIDER, "unexpected provider metadata");
+    assert_eq!(compact_turn.model, MODEL_ID, "unexpected model metadata");
+    assert_eq!(compact_turn.stop_reason, "stop", "compaction did not stop normally");
+    assert!(
+        compact_turn.input_tokens > 0 && compact_turn.output_tokens > 0,
+        "missing compaction token usage metadata"
+    );
+    assert!(
+        compact_turn.summary_ok,
+        "compaction summary parse failed: {}",
+        compact_turn.summary_error_class
+    );
+    assert!(compact_turn.summary_len > 0, "compaction summary must be non-empty");
+
+    let plan_turn = &turns[1];
+    assert!(plan_turn.ok, "main turn failed: {}", plan_turn.error_class);
+    assert_eq!(plan_turn.system_kind, "plan", "main turn must use SYSTEM_PROMPT");
+    assert_eq!(plan_turn.provider, PROVIDER, "unexpected provider metadata");
+    assert_eq!(plan_turn.model, MODEL_ID, "unexpected model metadata");
+    assert_eq!(plan_turn.stop_reason, "stop", "main turn did not stop normally");
+    assert!(plan_turn.input_tokens > 0 && plan_turn.output_tokens > 0);
+    assert!(plan_turn.json_ok, "main plan parse failed: {}", plan_turn.parse_error_class);
+    assert!(
+        plan_turn.op_kinds.is_empty(),
+        "tiny reply prompt must not request operations: {:?}",
+        plan_turn.op_kinds
+    );
+    assert!(plan_turn.reply_len > 0, "main turn reply must be non-empty");
+    assert!(
+        !plan_turn.reply_has_confirmation_marker,
+        "main turn reply contained prose confirmation markers"
+    );
+    assert!(
+        plan_turn.summary_section_present,
+        "main prompt 【早期上下文摘要】 must carry the real summary"
+    );
+    assert_eq!(
+        plan_turn.summary_section_len, compact_turn.summary_len,
+        "main prompt summary section length must match the compacted summary"
+    );
+    assert_eq!(
+        plan_turn.timeline_lines, 4,
+        "main prompt timeline must carry only the uncompacted tail plus current input"
+    );
+
+    let messages = snapshot["messages"].as_array().expect("messages array");
+    assert_eq!(
+        messages.len(),
+        10,
+        "full timeline must retain 8 seeded messages plus current user and assistant"
+    );
+    for index in 0..8 {
+        assert_eq!(
+            messages[index]["id"],
+            json!(format!("seed-msg-{index}")),
+            "seeded message {index} must be retained in place"
+        );
+    }
+    assert_eq!(messages[8]["role"], json!("user"));
+    assert_eq!(messages[8]["text"], json!(CONTEXT_REPLY_PROMPT));
+    assert_eq!(messages[9]["role"], json!("assistant"));
+
+    let context = &snapshot["context"];
+    assert_eq!(context["summary"]["throughMessageId"], json!("seed-msg-4"));
+    assert_eq!(context["summary"]["coveredMessages"], json!(5));
+    assert_eq!(context["summary"]["trigger"], json!("auto"));
+    assert_eq!(
+        context["summary"]["text"]
+            .as_str()
+            .map(|text| text.chars().count()),
+        Some(compact_turn.summary_len)
+    );
+    let markers = context["compactions"].as_array().expect("compactions array");
+    assert_eq!(markers.len(), 1, "expected exactly one auto compaction marker");
+    assert_eq!(markers[0]["trigger"], json!("auto"));
+    assert_eq!(markers[0]["throughMessageId"], json!("seed-msg-4"));
+    assert_eq!(markers[0]["coveredMessages"], json!(5));
+    assert!(
+        markers[0]["beforeChars"].as_u64().unwrap() > markers[0]["afterChars"].as_u64().unwrap(),
+        "compaction must reduce chars"
+    );
+    assert_eq!(context["totalMessages"], json!(10));
+    assert_eq!(context["uncompactedMessages"], json!(5));
+    assert_eq!(context["triggerChars"], json!(store::CONTEXT_TRIGGER_CHARS));
+    assert_eq!(
+        context["keepRecentMessages"],
+        json!(store::CONTEXT_KEEP_RECENT_MESSAGES)
+    );
+    assert_eq!(context["windowTokens"], Value::Null);
+    assert_eq!(context["compacting"], json!(false));
+    let context_chars = context["contextChars"].as_u64().expect("contextChars") as usize;
+    assert_eq!(
+        context["estimatedTokens"],
+        json!(context_chars.div_ceil(2)),
+        "estimated tokens must be the documented host estimate"
+    );
+
+    let state_text = std::fs::read_to_string(store::state_file(&scratch.data_dir()))
+        .expect("read persisted context state");
+    let persisted: Value = serde_json::from_str(&state_text).expect("parse persisted state");
+    let persisted_messages = persisted["messages"].as_array().expect("persisted messages");
+    assert_eq!(persisted_messages.len(), 10, "persisted timeline must keep all messages");
+    for index in 0..8 {
+        assert_eq!(
+            persisted_messages[index]["id"],
+            json!(format!("seed-msg-{index}")),
+            "persisted message {index} must be retained"
+        );
+        assert_eq!(
+            persisted_messages[index]["text"], messages[index]["text"],
+            "persisted seeded message {index} must be unchanged"
+        );
+    }
+    assert_eq!(
+        persisted["contextSummary"]["throughMessageId"],
+        json!("seed-msg-4")
+    );
+    assert_eq!(persisted["compactions"].as_array().unwrap().len(), 1);
+    assert!(
+        backend_state.prepare_calls.lock().unwrap().is_empty(),
+        "context compaction turn must not prepare host actions"
+    );
+    assert!(
+        backend_state.execute_calls.lock().unwrap().is_empty(),
+        "context compaction turn must not execute host actions"
+    );
+    assert_eq!(backend_state.browser_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        backend_state.logs.lock().unwrap().is_empty(),
+        "unexpected coordinator log warnings"
+    );
+
+    println!(
+        "REAL-MODEL SUMMARY test=real_context_auto_compaction provider={} model={} stop={} calls={} compaction_elapsed_ms={} compaction_input_tokens={} compaction_output_tokens={} compaction_reasoning_tokens={} summary_len={} summary_section_len={} timeline_lines={} main_elapsed_ms={} main_input_tokens={} main_output_tokens={} main_reasoning_tokens={} main_reply_len={} covered_messages={} before_chars={} after_chars={} total_messages={} uncompacted_messages={} context_chars={} estimated_tokens={} trigger={}",
+        plan_turn.provider,
+        plan_turn.model,
+        plan_turn.stop_reason,
+        reasoner.calls(),
+        compact_turn.elapsed_ms,
+        compact_turn.input_tokens,
+        compact_turn.output_tokens,
+        compact_turn.reasoning_tokens,
+        compact_turn.summary_len,
+        plan_turn.summary_section_len,
+        plan_turn.timeline_lines,
+        plan_turn.elapsed_ms,
+        plan_turn.input_tokens,
+        plan_turn.output_tokens,
+        plan_turn.reasoning_tokens,
+        plan_turn.reply_len,
+        markers[0]["coveredMessages"],
+        markers[0]["beforeChars"],
+        markers[0]["afterChars"],
+        context["totalMessages"],
+        context["uncompactedMessages"],
+        context["contextChars"],
+        context["estimatedTokens"],
+        context["summary"]["trigger"]
+    );
+}
+
+#[test]
+#[ignore = "requires local magpie deepseek-v4.1-flash endpoint + staged bundle"]
+fn real_goal_create_and_update_adherence_end_to_end() {
+    preflight_endpoint();
+    let scratch = Scratch::new("goals");
+    let bundle = staged_bundle(&scratch.agent_dir());
+    let (backend, backend_state) = RealModelBackend::new(bundle.clone());
+    let reasoner = Arc::new(RealReasoner::new(bundle, Duration::from_secs(180)));
+    let backend_trait: Arc<dyn Backend> = backend.clone();
+    let reasoner_trait: Arc<dyn Reasoner> = reasoner.clone();
+    let start = utc_ms(2026, 1, 5, 2, 0);
+    let superbot = Superbot::new(
+        scratch.data_dir(),
+        backend_trait,
+        reasoner_trait,
+        start,
+    );
+    let _guard = ShutdownGuard(Arc::clone(&superbot));
+    superbot
+        .command(
+            json!({ "type": "configure", "enabled": true, "proactive": false, "idleMinutes": 60 }),
+            start,
+        )
+        .expect("configure coordinator");
+
+    superbot
+        .command(
+            json!({ "type": "send", "text": GOAL_CREATE_PROMPT }),
+            start,
+        )
+        .expect("send goal create prompt");
+    let created_snapshot = wait_idle_with_calls(&superbot, &reasoner, 1, start, "goal create");
+    assert!(
+        !has_system_message(&created_snapshot),
+        "goal create recorded a system error: roles={:?}",
+        message_roles(&created_snapshot)
+    );
+    let turns = reasoner.turns();
+    assert_eq!(reasoner.calls(), 1, "expected exactly one real-model call for goal create");
+    let create_turn = &turns[0];
+    assert!(create_turn.ok, "goal create turn failed: {}", create_turn.error_class);
+    assert_eq!(create_turn.system_kind, "plan");
+    assert_eq!(create_turn.provider, PROVIDER);
+    assert_eq!(create_turn.model, MODEL_ID);
+    assert_eq!(create_turn.stop_reason, "stop");
+    assert!(create_turn.json_ok, "goal create plan parse failed: {}", create_turn.parse_error_class);
+    assert_eq!(
+        create_turn.op_kinds, vec!["goal"],
+        "model must emit exactly one goal operation, got {:?}",
+        create_turn.op_kinds
+    );
+    assert!(create_turn.reply_len > 0, "goal create reply must be non-empty");
+    assert!(!create_turn.reply_has_confirmation_marker);
+    assert!(!create_turn.goal_section_present, "first turn has no goals yet");
+
+    let goals = created_snapshot["goals"].as_array().expect("goals array");
+    assert_eq!(goals.len(), 1, "expected exactly one created goal");
+    let goal = &goals[0];
+    let goal_id = goal["id"].as_str().expect("goal id").to_string();
+    assert!(goal_id.starts_with("goal-"), "goal id must be host-issued");
+    assert_eq!(goal["status"], json!("active"));
+    assert!(
+        goal["title"].as_str().is_some_and(|title| title.contains("季度报告")),
+        "goal title must reflect the requested goal"
+    );
+    assert!(goal["description"].as_str().is_some_and(|text| !text.is_empty()));
+    let steps = goal["steps"].as_array().expect("goal steps array");
+    assert_eq!(steps.len(), 3, "goal must have the three requested steps");
+    let step_texts: Vec<String> = steps
+        .iter()
+        .map(|step| step["text"].as_str().expect("step text").to_string())
+        .collect();
+    assert!(step_texts.iter().all(|text| !text.trim().is_empty()));
+    assert!(
+        steps.iter().all(|step| step["status"] == json!("pending")),
+        "new goal steps must start pending"
+    );
+    assert_eq!(
+        goal["progress"],
+        json!({ "completed": 0, "total": 3, "percent": 0 })
+    );
+    let created_messages = created_snapshot["messages"].as_array().expect("messages");
+    assert_eq!(message_roles(&created_snapshot), vec!["user", "assistant"]);
+    assert_eq!(created_messages[0]["text"], json!(GOAL_CREATE_PROMPT));
+    assert_eq!(goal["anchorMessageId"], created_messages[1]["id"]);
+    assert!(
+        created_snapshot["tasks"].as_array().unwrap().is_empty(),
+        "goal create must not create tasks"
+    );
+    assert!(created_snapshot["approvals"].as_array().unwrap().is_empty());
+
+    let desired_steps = json!([
+        { "text": step_texts[0], "status": "completed" },
+        { "text": step_texts[1], "status": "pending" },
+        { "text": step_texts[2], "status": "pending" }
+    ]);
+    let steps_json = desired_steps.to_string();
+    let update_prompt = format!(
+        "【测试】长期目标 {goal_id} 的第一项步骤已经完成。请只输出 JSON：reply 简短确认；operations 中只放一条 goal_update 操作，不要放任何其它操作或提问。goal_update 必须是 {{\"op\":\"goal_update\",\"id\":\"{goal_id}\",\"steps\":{steps_json}}}，不要修改 title/description/status，steps 必须按原顺序保持这三项文本并只把第一项 status 设为 completed、其余保持 pending。"
+    );
+    let update_at = start + 1_000;
+    superbot
+        .command(
+            json!({ "type": "send", "text": update_prompt }),
+            update_at,
+        )
+        .expect("send goal update prompt");
+    let updated_snapshot =
+        wait_idle_with_calls(&superbot, &reasoner, 2, update_at, "goal update");
+    assert!(
+        !has_system_message(&updated_snapshot),
+        "goal update recorded a system error: roles={:?}",
+        message_roles(&updated_snapshot)
+    );
+    let turns = reasoner.turns();
+    assert_eq!(reasoner.calls(), 2, "expected exactly two real-model calls");
+    let update_turn = &turns[1];
+    assert!(update_turn.ok, "goal update turn failed: {}", update_turn.error_class);
+    assert_eq!(update_turn.system_kind, "plan");
+    assert_eq!(update_turn.provider, PROVIDER);
+    assert_eq!(update_turn.model, MODEL_ID);
+    assert_eq!(update_turn.stop_reason, "stop");
+    assert!(update_turn.json_ok, "goal update plan parse failed: {}", update_turn.parse_error_class);
+    assert_eq!(
+        update_turn.op_kinds,
+        vec!["goal_update"],
+        "model must emit exactly one goal_update operation, got {:?}",
+        update_turn.op_kinds
+    );
+    assert!(update_turn.reply_len > 0, "goal update reply must be non-empty");
+    assert!(!update_turn.reply_has_confirmation_marker);
+    assert!(
+        update_turn.goal_section_present,
+        "second prompt 【长期目标】 must include the persisted goal"
+    );
+
+    let goals = updated_snapshot["goals"].as_array().expect("goals array");
+    assert_eq!(goals.len(), 1, "goal update must not create another goal");
+    let goal = &goals[0];
+    assert_eq!(goal["id"], json!(goal_id));
+    assert_eq!(goal["status"], json!("active"));
+    let steps = goal["steps"].as_array().expect("goal steps array");
+    assert_eq!(steps.len(), 3);
+    assert_eq!(
+        steps
+            .iter()
+            .map(|step| step["status"].as_str().unwrap_or(""))
+            .collect::<Vec<_>>(),
+        vec!["completed", "pending", "pending"],
+        "only the first step should be completed"
+    );
+    assert_eq!(
+        goal["progress"],
+        json!({ "completed": 1, "total": 3, "percent": 33 })
+    );
+    assert_eq!(goal["createdAt"], json!(start));
+    assert_eq!(goal["updatedAt"], json!(update_at));
+    let updated_messages = updated_snapshot["messages"].as_array().expect("messages");
+    assert_eq!(
+        message_roles(&updated_snapshot),
+        vec!["user", "assistant", "user", "assistant"]
+    );
+    assert_eq!(updated_messages[2]["text"], json!(update_prompt));
+    assert!(updated_snapshot["tasks"].as_array().unwrap().is_empty());
+    assert!(updated_snapshot["approvals"].as_array().unwrap().is_empty());
+
+    let state_text = std::fs::read_to_string(store::state_file(&scratch.data_dir()))
+        .expect("read persisted goal state");
+    let persisted: Value = serde_json::from_str(&state_text).expect("parse persisted state");
+    let persisted_goals = persisted["goals"].as_array().expect("persisted goals");
+    assert_eq!(persisted_goals.len(), 1);
+    assert_eq!(persisted_goals[0]["id"], json!(goal_id));
+    assert_eq!(persisted_goals[0]["status"], json!("active"));
+    assert_eq!(
+        persisted_goals[0]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|step| step["status"].as_str().unwrap_or(""))
+            .collect::<Vec<_>>(),
+        vec!["completed", "pending", "pending"]
+    );
+    assert_eq!(persisted_goals[0]["createdAt"], json!(start));
+    assert_eq!(persisted_goals[0]["updatedAt"], json!(update_at));
+    assert!(
+        backend_state.prepare_calls.lock().unwrap().is_empty(),
+        "goal operations must not prepare host actions"
+    );
+    assert!(
+        backend_state.execute_calls.lock().unwrap().is_empty(),
+        "goal operations must not execute host actions"
+    );
+    assert_eq!(backend_state.browser_calls.load(Ordering::SeqCst), 0);
+    assert!(backend_state.logs.lock().unwrap().is_empty());
+
+    println!(
+        "REAL-MODEL SUMMARY test=real_goal_create_and_update provider={} model={} stop={} calls={} create_elapsed_ms={} create_input_tokens={} create_output_tokens={} create_reasoning_tokens={} create_reply_len={} create_ops={} update_elapsed_ms={} update_input_tokens={} update_output_tokens={} update_reasoning_tokens={} update_reply_len={} update_ops={} goal_id={} goal_status={} steps={} progress_completed={} progress_total={} progress_percent={} goal_section_present={}",
+        update_turn.provider,
+        update_turn.model,
+        update_turn.stop_reason,
+        reasoner.calls(),
+        create_turn.elapsed_ms,
+        create_turn.input_tokens,
+        create_turn.output_tokens,
+        create_turn.reasoning_tokens,
+        create_turn.reply_len,
+        create_turn.op_kinds.join(","),
+        update_turn.elapsed_ms,
+        update_turn.input_tokens,
+        update_turn.output_tokens,
+        update_turn.reasoning_tokens,
+        update_turn.reply_len,
+        update_turn.op_kinds.join(","),
+        goal_id,
+        goal["status"],
+        steps.len(),
+        goal["progress"]["completed"],
+        goal["progress"]["total"],
+        goal["progress"]["percent"],
+        update_turn.goal_section_present
+    );
+}
+
+#[test]
+#[ignore = "requires local magpie deepseek-v4.1-flash endpoint + staged bundle"]
+fn real_save_memory_intent_records_approval_without_write() {
+    preflight_endpoint();
+    let scratch = Scratch::new("save-memory-intent");
+    let bundle = staged_bundle(&scratch.agent_dir());
+    let (backend, backend_state) = RealModelBackend::new(bundle.clone());
+    let reasoner = Arc::new(RealReasoner::new(bundle, Duration::from_secs(180)));
+    let backend_trait: Arc<dyn Backend> = backend.clone();
+    let reasoner_trait: Arc<dyn Reasoner> = reasoner.clone();
+    let start = utc_ms(2026, 1, 5, 2, 0);
+    let superbot = Superbot::new(
+        scratch.data_dir(),
+        backend_trait,
+        reasoner_trait,
+        start,
+    );
+    let _guard = ShutdownGuard(Arc::clone(&superbot));
+    superbot
+        .command(
+            json!({ "type": "configure", "enabled": true, "proactive": false, "idleMinutes": 60 }),
+            start,
+        )
+        .expect("configure coordinator");
+
+    superbot
+        .command(
+            json!({ "type": "send", "text": MEMORY_SAVE_PROMPT }),
+            start,
+        )
+        .expect("send save_memory prompt");
+    let snapshot = wait_idle_with_calls(&superbot, &reasoner, 1, start, "save_memory intent");
+    assert!(
+        !has_system_message(&snapshot),
+        "save_memory turn recorded a system error: roles={:?}",
+        message_roles(&snapshot)
+    );
+    let turns = reasoner.turns();
+    assert_eq!(reasoner.calls(), 1, "expected exactly one real-model call");
+    let turn = &turns[0];
+    assert!(turn.ok, "save_memory turn failed: {}", turn.error_class);
+    assert_eq!(turn.system_kind, "plan");
+    assert_eq!(turn.provider, PROVIDER);
+    assert_eq!(turn.model, MODEL_ID);
+    assert_eq!(turn.stop_reason, "stop");
+    assert!(turn.json_ok, "save_memory plan parse failed: {}", turn.parse_error_class);
+    assert_eq!(
+        turn.op_kinds,
+        vec!["action:save_memory"],
+        "model must emit exactly one save_memory action, got {:?}",
+        turn.op_kinds
+    );
+    assert!(turn.reply_len > 0, "save_memory reply must be non-empty");
+    assert!(!turn.reply_has_confirmation_marker);
+
+    let prepare_calls = backend_state.prepare_calls.lock().unwrap().clone();
+    assert_eq!(prepare_calls.len(), 1, "coordinator must prepare exactly one action");
+    assert_eq!(prepare_calls[0].0, "save_memory");
+    let raw_args = prepare_calls[0].1.as_object().expect("raw save_memory args");
+    let raw_text = raw_args
+        .get("text")
+        .and_then(Value::as_str)
+        .expect("raw text argument")
+        .trim();
+    assert!(raw_text.contains("报告"), "saved intent must reflect the requested preference");
+    let raw_kind = raw_args.get("kind").and_then(Value::as_str).unwrap_or("");
+    let raw_pinned = raw_args.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+
+    let prepared_payloads = backend_state.prepared_payloads.lock().unwrap().clone();
+    assert_eq!(prepared_payloads.len(), 1);
+    let prepared = &prepared_payloads[0];
+    assert_eq!(prepared["name"], json!("save_memory"));
+    assert_eq!(prepared["requiresApproval"], json!(true));
+    assert_eq!(prepared["permission"], json!("approval"));
+    let normalized = prepared["args"].as_object().expect("normalized args");
+    let expected_text = normalize_text(&super::actions::redact_text(raw_text, 500));
+    let expected_kind = normalize_kind(raw_kind);
+    let expected_pinned = raw_pinned;
+    assert_eq!(normalized.get("text"), Some(&json!(expected_text)));
+    assert_eq!(normalized.get("kind"), Some(&json!(expected_kind)));
+    assert_eq!(normalized.get("pinned"), Some(&json!(expected_pinned)));
+    assert!(expected_text.chars().count() > 0 && expected_text.chars().count() <= 500);
+    assert_eq!(expected_kind, "preference", "model must honor the requested kind");
+    assert!(expected_pinned, "model must honor the requested pinned=true intent");
+    let preview = prepared["preview"].as_str().expect("preview text");
+    assert!(preview.contains("保存长期记忆（需确认）"), "preview missing approval framing");
+    assert!(preview.contains("类型 preference"));
+    assert!(preview.contains("置顶"));
+
+    let approvals = snapshot["approvals"].as_array().expect("approvals array");
+    assert_eq!(approvals.len(), 1, "save_memory must require one host approval");
+    assert_eq!(approvals[0]["title"], json!("确认动作：save_memory"));
+    assert_eq!(approvals[0]["preview"], json!(preview));
+    let tasks = snapshot["tasks"].as_array().expect("tasks array");
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["kind"], json!("action"));
+    assert_eq!(tasks[0]["title"], json!("动作 save_memory"));
+    assert_eq!(tasks[0]["status"], json!("awaiting_approval"));
+    assert_eq!(message_roles(&snapshot), vec!["user", "assistant"]);
+    assert!(
+        backend_state.execute_calls.lock().unwrap().is_empty(),
+        "unapproved save_memory must never execute"
+    );
+    assert_eq!(backend_state.browser_calls.load(Ordering::SeqCst), 0);
+    assert!(backend_state.logs.lock().unwrap().is_empty());
+
+    let entries: Vec<String> = std::fs::read_dir(scratch.data_dir())
+        .expect("read isolated data dir")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        entries,
+        vec!["superbot".to_string()],
+        "memory intent test must not create session/catalog/credential stores"
+    );
+
+    println!(
+        "REAL-MODEL SUMMARY test=real_save_memory_intent provider={} model={} stop={} calls={} elapsed_ms={} input_tokens={} output_tokens={} reasoning_tokens={} reply_len={} ops={} prepare_calls={} execute_calls={} approvals={} tasks={} raw_text_len={} normalized_text_len={} kind={} pinned={} preview_len={} data_entries={}",
+        turn.provider,
+        turn.model,
+        turn.stop_reason,
+        reasoner.calls(),
+        turn.elapsed_ms,
+        turn.input_tokens,
+        turn.output_tokens,
+        turn.reasoning_tokens,
+        turn.reply_len,
+        turn.op_kinds.join(","),
+        prepare_calls.len(),
+        backend_state.execute_calls.lock().unwrap().len(),
+        approvals.len(),
+        tasks.len(),
+        raw_text.chars().count(),
+        expected_text.chars().count(),
+        expected_kind,
+        expected_pinned,
+        preview.chars().count(),
+        entries.join(",")
+    );
+}
+
+#[test]
+#[ignore = "requires local magpie deepseek-v4.1-flash endpoint + staged bundle"]
+fn real_proactive_content_reply_end_to_end() {
+    preflight_endpoint();
+    let scratch = Scratch::new("proactive-content");
+    let bundle = staged_bundle(&scratch.agent_dir());
+    let (backend, backend_state) = RealModelBackend::new(bundle.clone());
+    let reasoner = Arc::new(RealReasoner::new(bundle, Duration::from_secs(180)));
+    let backend_trait: Arc<dyn Backend> = backend.clone();
+    let reasoner_trait: Arc<dyn Reasoner> = reasoner.clone();
+    // 2026-01-05 02:00 UTC = local 10:00 (UTC+8), inside the 08:00-22:00 window.
+    let start = utc_ms(2026, 1, 5, 2, 0);
+    seed_proactive_state(&scratch, start);
+    let superbot = Superbot::new(
+        scratch.data_dir(),
+        backend_trait,
+        reasoner_trait,
+        start,
+    );
+    let _guard = ShutdownGuard(Arc::clone(&superbot));
+    let configured = superbot
+        .command(
+            json!({
+                "type": "configure",
+                "enabled": true,
+                "proactive": true,
+                "proactiveAutoReply": true,
+                "idleMinutes": 60
+            }),
+            start,
+        )
+        .expect("configure coordinator");
+    assert_eq!(configured["proactiveAutoReply"], json!(true));
+    assert_eq!(configured["enabled"], json!(true));
+    assert_eq!(configured["proactive"], json!(true));
+
+    let tick_at = start + 60 * 60_000;
+    let follow = superbot
+        .tick(tick_at, 480)
+        .expect("tick must not error")
+        .expect("concrete seeded goal/timeline must produce one proactive reply");
+    assert_eq!(follow["role"], json!("followup"));
+    let follow_text = follow["text"].as_str().expect("followup text");
+    let follow_len = follow_text.chars().count();
+    assert!(follow_len > 0, "proactive reply must be non-empty for seeded content");
+
+    let turns = reasoner.turns();
+    assert_eq!(reasoner.calls(), 1, "expected exactly one real-model proactive call");
+    assert_eq!(turns.len(), 1);
+    let turn = &turns[0];
+    assert!(turn.ok, "proactive turn failed: {}", turn.error_class);
+    assert_eq!(
+        turn.system_kind, "proactive",
+        "proactive tick must use PROACTIVE_SYSTEM_PROMPT"
+    );
+    assert_eq!(
+        turn.system_len,
+        pi::PROACTIVE_SYSTEM_PROMPT.chars().count(),
+        "proactive system prompt length mismatch"
+    );
+    assert_eq!(turn.provider, PROVIDER, "unexpected provider metadata");
+    assert_eq!(turn.model, MODEL_ID, "unexpected model metadata");
+    assert_eq!(turn.stop_reason, "stop", "proactive turn did not stop normally");
+    assert!(turn.input_tokens > 0 && turn.output_tokens > 0);
+    assert!(
+        turn.proactive_ok,
+        "proactive reply parse failed: {}",
+        turn.proactive_error_class
+    );
+    assert_eq!(turn.proactive_reply_len, follow_len);
+    assert!(turn.proactive_reply_len <= pi::MAX_PROACTIVE_REPLY_CHARS);
+    assert!(turn.prompt_len > 0 && turn.prompt_len <= MAX_PROACTIVE_PROMPT_CHARS);
+    assert!(turn.timeline_lines >= 1, "proactive prompt must carry the seeded timeline");
+    assert!(
+        turn.goal_section_present,
+        "proactive prompt must carry the seeded active goal"
+    );
+    assert!(!turn.summary_section_present, "seeded state has no summary yet");
+
+    let snapshot = superbot.snapshot(tick_at).expect("snapshot");
+    assert!(
+        !has_system_message(&snapshot),
+        "proactive tick recorded a system error: roles={:?}",
+        message_roles(&snapshot)
+    );
+    assert_eq!(message_roles(&snapshot), vec!["user", "followup"]);
+    let messages = snapshot["messages"].as_array().expect("messages array");
+    assert_eq!(messages[0]["id"], json!("seed-proactive-msg"));
+    assert_eq!(messages[1]["id"], follow["id"]);
+    assert_eq!(messages[1]["text"].as_str().map(str::chars).map(|c| c.count()), Some(follow_len));
+    assert!(snapshot["tasks"].as_array().unwrap().is_empty());
+    assert!(snapshot["approvals"].as_array().unwrap().is_empty());
+    assert!(snapshot["pending"].as_array().unwrap().is_empty());
+    let goals = snapshot["goals"].as_array().expect("goals array");
+    assert_eq!(goals.len(), 1);
+    assert_eq!(goals[0]["id"], json!("goal-seed-1"));
+    assert_eq!(goals[0]["status"], json!("active"));
+    assert!(
+        backend_state.prepare_calls.lock().unwrap().is_empty(),
+        "proactive reply must never prepare actions"
+    );
+    assert!(
+        backend_state.execute_calls.lock().unwrap().is_empty(),
+        "proactive reply must never execute actions"
+    );
+    assert_eq!(backend_state.browser_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        backend_state.logs.lock().unwrap().is_empty(),
+        "proactive tick must not log errors"
+    );
+    assert!(backend_state.emits.load(Ordering::SeqCst) > 0);
+
+    // Daily dedupe: another tick the same local day is silent and never calls
+    // the model again.
+    assert!(
+        superbot
+            .tick(tick_at + 60_000, 480)
+            .expect("second tick must not error")
+            .is_none(),
+        "content proactive reply must fire at most once per local day"
+    );
+    assert_eq!(reasoner.calls(), 1, "second tick must not call the model");
+    let after_second = superbot.snapshot(tick_at + 60_000).expect("snapshot");
+    assert_eq!(message_roles(&after_second), vec!["user", "followup"]);
+    {
+        let inner = superbot.lock();
+        assert!(!inner.proactive_in_flight);
+        assert_eq!(inner.last_followup_day.as_deref(), Some("2026-01-05"));
+        assert!(inner.followed.is_empty(), "content mode must not mark pending followed");
+    }
+
+    let state_text = std::fs::read_to_string(store::state_file(&scratch.data_dir()))
+        .expect("read persisted proactive state");
+    let persisted: Value = serde_json::from_str(&state_text).expect("parse persisted state");
+    assert_eq!(persisted["config"]["proactiveAutoReply"], json!(true));
+    assert_eq!(persisted["lastFollowupDay"], json!("2026-01-05"));
+    let persisted_messages = persisted["messages"].as_array().expect("persisted messages");
+    assert_eq!(persisted_messages.len(), 2);
+    assert_eq!(persisted_messages[1]["role"], json!("followup"));
+    assert_eq!(persisted["goals"][0]["id"], json!("goal-seed-1"));
+
+    println!(
+        "REAL-MODEL SUMMARY test=real_proactive_content_reply provider={} model={} stop={} calls={} elapsed_ms={} input_tokens={} output_tokens={} reasoning_tokens={} system_kind={} prompt_len={} timeline_lines={} goal_section_present={} summary_section_present={} reply_len={} followup_len={} max_reply_chars={} dedupe_second_tick_calls={} prepare_calls=0 execute_calls=0 tasks=0 approvals=0 browser_calls=0 logs=0 emits={}",
+        turn.provider,
+        turn.model,
+        turn.stop_reason,
+        reasoner.calls(),
+        turn.elapsed_ms,
+        turn.input_tokens,
+        turn.output_tokens,
+        turn.reasoning_tokens,
+        turn.system_kind,
+        turn.prompt_len,
+        turn.timeline_lines,
+        turn.goal_section_present,
+        turn.summary_section_present,
+        turn.proactive_reply_len,
+        follow_len,
+        pi::MAX_PROACTIVE_REPLY_CHARS,
+        reasoner.calls(),
+        backend_state.emits.load(Ordering::SeqCst)
     );
 }
