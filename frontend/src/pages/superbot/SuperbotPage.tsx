@@ -1736,6 +1736,24 @@ export default function SuperbotPage() {
     (entry) => entry.kind === 'synthetic' && entry.approvals.length === 0,
   ).length
 
+  // Context status is host-reported only: tokens are an estimate and the
+  // window is shown only when the catalog model really provides one.
+  const contextState = snapshot?.context ?? null
+  const contextCompactedMessages = contextState?.summary?.coveredMessages ?? 0
+  const compactDisabled =
+    snapshot === null ||
+    contextState === null ||
+    !snapshot.enabled ||
+    snapshot.busy ||
+    contextState.compacting ||
+    contextState.uncompactedMessages <= 0 ||
+    contextState.uncompactedMessages <= contextState.keepRecentMessages
+
+  const compactContext = () => {
+    if (compactDisabled || pendingRef.current.has('compact')) return
+    void sendCommand('compact', { type: 'compact' })
+  }
+
   const pageState = snapshot
     ? readFailure
       ? 'stale'
@@ -1781,6 +1799,41 @@ export default function SuperbotPage() {
     ) : null
 
   const renderTimelineEntry = (entry: TimelineEntry) => {
+    if (entry.kind === 'compaction') {
+      const compaction = entry.compaction
+      const clock = formatClock(compaction.at, language)
+      const dateTime = Number.isFinite(compaction.at)
+        ? new Date(compaction.at).toISOString()
+        : undefined
+      return (
+        <li
+          key={entry.key}
+          data-timeline-key={entry.key}
+          className="sb-compaction-marker"
+          data-role="compaction"
+          data-trigger={compaction.trigger}
+          data-compaction-id={compaction.id}
+          data-testid="superbot-compaction-marker"
+        >
+          <span className="sb-compaction-line" aria-hidden="true" />
+          <span className="sb-compaction-label">
+            <Icon name="archive" size={12} />
+            <span>
+              {t(
+                compaction.trigger === 'manual'
+                  ? 'superbot.compaction.manual'
+                  : 'superbot.compaction.auto',
+                { count: compaction.coveredMessages },
+              )}
+            </span>
+            <time className="sb-compaction-time" dateTime={dateTime}>
+              {clock}
+            </time>
+          </span>
+          <span className="sb-compaction-line" aria-hidden="true" />
+        </li>
+      )
+    }
     if (entry.kind === 'echo') {
       const echo = entry.echo
       if (echo.kind === 'approval') {
@@ -2336,6 +2389,47 @@ export default function SuperbotPage() {
             </div>
 
             <div className="sb-composer-wrap">
+              <div
+                className="sb-context-bar"
+                data-testid="superbot-context-bar"
+                role="group"
+                aria-label={t('superbot.context.label')}
+                data-compacting={snapshot.context.compacting ? 'true' : 'false'}
+              >
+                <span className="sb-context-metric" data-testid="superbot-context-tokens">
+                  {t('superbot.context.tokens', { tokens: snapshot.context.estimatedTokens })}
+                </span>
+                <span
+                  className="sb-context-metric"
+                  data-testid="superbot-context-window"
+                  data-known={snapshot.context.windowTokens === null ? 'false' : 'true'}
+                >
+                  {snapshot.context.windowTokens !== null
+                    ? t('superbot.context.window', { tokens: snapshot.context.windowTokens })
+                    : snapshot.context.triggerChars > 0
+                      ? t('superbot.context.windowUnknownBudget', {
+                          chars: snapshot.context.triggerChars,
+                        })
+                      : t('superbot.context.windowUnknown')}
+                </span>
+                <span className="sb-context-metric" data-testid="superbot-context-compacted">
+                  {t('superbot.context.compacted', {
+                    messages: contextCompactedMessages,
+                    count: snapshot.context.compactions.length,
+                  })}
+                </span>
+                <button
+                  type="button"
+                  className="sb-btn sb-btn-sm"
+                  data-testid="superbot-compact"
+                  disabled={compactDisabled || Boolean(pending['compact'])}
+                  onClick={compactContext}
+                >
+                  {snapshot.context.compacting
+                    ? t('superbot.context.compacting')
+                    : t('superbot.context.compact')}
+                </button>
+              </div>
               {showJump ? (
                 <button
                   type="button"

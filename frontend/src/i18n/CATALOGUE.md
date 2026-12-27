@@ -1235,6 +1235,16 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.send` | 发送 | Send |
 | `superbot.jump.latest` | 回到最新 | Jump to latest |
 | `superbot.send.disabledHint` | 启用后才能发送。 | Enable Super Bot to send. |
+| `superbot.context.label` | 上下文状态 | Context status |
+| `superbot.context.tokens` | 约 {tokens} tokens | About {tokens} tokens |
+| `superbot.context.window` | 上下文窗口 {tokens} | Context window {tokens} |
+| `superbot.context.windowUnknown` | 上下文窗口未知 | Context window unknown |
+| `superbot.context.windowUnknownBudget` | 上下文窗口未知 · 约 {chars} 字符触发自动压缩 | Context window unknown · about {chars} chars trigger auto-compaction |
+| `superbot.context.compacted` | 已压缩 {messages} 条消息 · 共 {count} 次 | {messages} messages compacted · {count} runs |
+| `superbot.context.compact` | 压缩上下文 | Compact context |
+| `superbot.context.compacting` | 正在压缩… | Compacting… |
+| `superbot.compaction.auto` | 上下文已自动压缩 · 覆盖 {count} 条消息 | Context auto-compacted · {count} messages covered |
+| `superbot.compaction.manual` | 上下文已手动压缩 · 覆盖 {count} 条消息 | Context compacted manually · {count} messages covered |
 | `superbot.tasks.title` | 任务 | Tasks |
 | `superbot.tasks.empty` | 当前没有任务。 | No tasks yet. |
 | `superbot.task.kind.browser` | 浏览器 | Browser |

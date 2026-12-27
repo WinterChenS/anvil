@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppRoutes } from '../../../App'
 import type { TauriInternals } from '../../../host/tauri'
 import {
+  emptySuperbotContext,
   parseSuperbotSnapshot,
   type SuperbotCommand,
   type SuperbotSnapshot,
@@ -28,6 +29,7 @@ function snapshot(overrides: Partial<SuperbotSnapshot> = {}): SuperbotSnapshot {
     approvalHistory: [],
     pending: [],
     pendingHistory: [],
+    context: emptySuperbotContext(),
     capabilities: { version: 1, actions: [], capabilities: [] },
     ...overrides,
   }
@@ -101,6 +103,7 @@ function applyHostCommand(state: SuperbotSnapshot, request: SuperbotCommand): Su
     case 'handoff':
     case 'decide':
     case 'activity':
+    case 'compact':
     case 'visible':
       return state
   }

@@ -6,7 +6,7 @@ import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppRoutes } from '../../../App'
 import type { TauriInternals } from '../../../host/tauri'
-import type { SuperbotCommand, SuperbotSnapshot } from '../client'
+import { emptySuperbotContext, type SuperbotCommand, type SuperbotSnapshot } from '../client'
 import { ACTIVITY_THROTTLE_MS } from '../SuperbotPage'
 
 function clone<T>(value: T): T {
@@ -25,6 +25,7 @@ function disabledSnapshot(overrides: Partial<SuperbotSnapshot> = {}): SuperbotSn
     approvalHistory: [],
     pending: [],
     pendingHistory: [],
+    context: emptySuperbotContext(),
     capabilities: { version: 1, actions: [], capabilities: [] },
     ...overrides,
   }
@@ -107,6 +108,7 @@ function applyHostCommand(state: SuperbotSnapshot, request: SuperbotCommand): Su
     }
     case 'choose_pending':
     case 'steer':
+    case 'compact':
     case 'activity':
     case 'visible':
       return state

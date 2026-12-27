@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppRoutes } from '../../../App'
 import type { TauriInternals } from '../../../host/tauri'
 import {
+  emptySuperbotContext,
   parseSuperbotSnapshot,
   type SuperbotApprovalHistoryEntry,
   type SuperbotCommand,
@@ -157,6 +158,7 @@ function baseSnapshot(overrides: Partial<SuperbotSnapshot> = {}): SuperbotSnapsh
     approvalHistory: [],
     pending: [],
     pendingHistory: [],
+    context: emptySuperbotContext(),
     capabilities: {
       version: 1,
       actions: [{}, {}],

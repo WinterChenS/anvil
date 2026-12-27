@@ -10,7 +10,7 @@ import type {
   SuperbotCredentialSubmission,
   SuperbotSnapshot,
 } from '../client'
-import { parseSuperbotSnapshot } from '../client'
+import { emptySuperbotContext, parseSuperbotSnapshot } from '../client'
 
 function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T
@@ -28,6 +28,7 @@ function snapshot(overrides: Partial<SuperbotSnapshot> = {}): SuperbotSnapshot {
     approvalHistory: [],
     pending: [],
     pendingHistory: [],
+    context: emptySuperbotContext(),
     capabilities: { version: 1, actions: [], capabilities: [] },
     ...overrides,
   }

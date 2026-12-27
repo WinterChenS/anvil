@@ -5,7 +5,7 @@ import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppRoutes } from '../../../App'
 import type { TauriInternals } from '../../../host/tauri'
-import type { SuperbotSnapshot, SuperbotTask } from '../client'
+import { emptySuperbotContext, type SuperbotSnapshot, type SuperbotTask } from '../client'
 import {
   BUSY_DOTS_FRAMES,
   BUSY_DOTS_INTERVAL_MS,
@@ -41,6 +41,7 @@ function snapshot(overrides: Partial<SuperbotSnapshot> = {}): SuperbotSnapshot {
     approvalHistory: [],
     pending: [],
     pendingHistory: [],
+    context: emptySuperbotContext(),
     capabilities: { version: 1, actions: [], capabilities: [] },
     ...overrides,
   }

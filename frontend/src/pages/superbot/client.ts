@@ -163,6 +163,66 @@ export interface SuperbotPendingHistoryEntry {
   at: number
 }
 
+export type SuperbotCompactionTrigger = 'auto' | 'manual'
+
+/** Rolling host-side summary of compacted timeline messages. */
+export interface SuperbotContextSummary {
+  /** Host-bounded summary text; display-safe, never a prompt or completion. */
+  text: string
+  /** Id of the newest message covered by this summary, when known. */
+  throughMessageId: string | null
+  /** Cumulative number of messages folded into this summary. */
+  coveredMessages: number
+  /** Unix milliseconds. */
+  updatedAt: number
+  trigger: SuperbotCompactionTrigger
+}
+
+/** One completed host-side compaction, rendered as a timeline marker. */
+export interface SuperbotCompaction {
+  id: string
+  /** Unix milliseconds. */
+  at: number
+  trigger: SuperbotCompactionTrigger
+  throughMessageId: string | null
+  /** Number of messages folded by this compaction. */
+  coveredMessages: number
+  beforeChars: number
+  afterChars: number
+}
+
+/** Host context budget and status reported with every snapshot. */
+export interface SuperbotContextState {
+  summary: SuperbotContextSummary | null
+  compactions: SuperbotCompaction[]
+  totalMessages: number
+  uncompactedMessages: number
+  contextChars: number
+  /** Host-side estimate only (chars / 2); never an exact token count. */
+  estimatedTokens: number
+  triggerChars: number
+  keepRecentMessages: number
+  /** Real catalog model window; `null` means unknown and is never invented. */
+  windowTokens: number | null
+  compacting: boolean
+}
+
+/** Safe defaults for hosts that predate context reporting. */
+export function emptySuperbotContext(): SuperbotContextState {
+  return {
+    summary: null,
+    compactions: [],
+    totalMessages: 0,
+    uncompactedMessages: 0,
+    contextChars: 0,
+    estimatedTokens: 0,
+    triggerChars: 0,
+    keepRecentMessages: 0,
+    windowTokens: null,
+    compacting: false,
+  }
+}
+
 export interface SuperbotSnapshot {
   enabled: boolean
   proactive: boolean
@@ -174,6 +234,7 @@ export interface SuperbotSnapshot {
   approvalHistory: SuperbotApprovalHistoryEntry[]
   pending: SuperbotPending[]
   pendingHistory: SuperbotPendingHistoryEntry[]
+  context: SuperbotContextState
   capabilities: unknown
 }
 
@@ -185,6 +246,7 @@ export type SuperbotCommand =
   | { type: 'handoff'; taskId: string }
   | { type: 'decide'; id: string; approve: boolean }
   | { type: 'choose_pending'; id: string; optionIndex: number }
+  | { type: 'compact' }
   | { type: 'activity' }
   | { type: 'visible'; visible: boolean }
 
@@ -494,6 +556,98 @@ function readPending(value: unknown, index: number): SuperbotPending {
   }
 }
 
+function nonNegativeIntegerField(
+  raw: Record<string, unknown>,
+  key: string,
+  label: string,
+): number {
+  const value = raw[key]
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw invalid(`${label}.${key} must be a non-negative integer`)
+  }
+  return value
+}
+
+function compactionTriggerField(
+  raw: Record<string, unknown>,
+  label: string,
+): SuperbotCompactionTrigger {
+  const trigger = raw.trigger
+  if (trigger !== 'auto' && trigger !== 'manual') {
+    throw invalid(`${label}.trigger must be auto or manual`)
+  }
+  return trigger
+}
+
+function nullableStringField(raw: Record<string, unknown>, key: string, label: string): string | null {
+  const value = raw[key]
+  if (value === undefined || value === null) return null
+  if (typeof value !== 'string') throw invalid(`${label}.${key} must be a string or null`)
+  return value
+}
+
+function readContextSummary(value: unknown, label: string): SuperbotContextSummary {
+  const raw = record(value, label)
+  const trigger = compactionTriggerField(raw, label)
+  return {
+    text: stringField(raw, 'text'),
+    throughMessageId: nullableStringField(raw, 'throughMessageId', label),
+    coveredMessages: nonNegativeIntegerField(raw, 'coveredMessages', label),
+    updatedAt: nonNegativeIntegerField(raw, 'updatedAt', label),
+    trigger,
+  }
+}
+
+function readCompaction(value: unknown, index: number): SuperbotCompaction {
+  const label = `context.compactions[${index}]`
+  const raw = record(value, label)
+  const id = stringField(raw, 'id')
+  if (!id.trim()) throw invalid(`${label}.id must not be empty`)
+  return {
+    id,
+    at: nonNegativeIntegerField(raw, 'at', label),
+    trigger: compactionTriggerField(raw, label),
+    throughMessageId: nullableStringField(raw, 'throughMessageId', label),
+    coveredMessages: nonNegativeIntegerField(raw, 'coveredMessages', label),
+    beforeChars: nonNegativeIntegerField(raw, 'beforeChars', label),
+    afterChars: nonNegativeIntegerField(raw, 'afterChars', label),
+  }
+}
+
+function readContextState(value: unknown): SuperbotContextState {
+  const raw = record(value, 'context')
+  if (raw.summary === undefined) throw invalid('context.summary is missing')
+  const summary = raw.summary === null ? null : readContextSummary(raw.summary, 'context.summary')
+  const rawCompactions = raw.compactions
+  if (rawCompactions !== undefined && !Array.isArray(rawCompactions)) {
+    throw invalid('context.compactions must be an array')
+  }
+  // Older hosts may omit the marker list entirely; a present list stays strict.
+  const compactions = Array.isArray(rawCompactions)
+    ? rawCompactions.map((entry, index) => readCompaction(entry, index))
+    : []
+  let windowTokens: number | null = null
+  if (raw.windowTokens !== undefined && raw.windowTokens !== null) {
+    const window = raw.windowTokens
+    if (typeof window !== 'number' || !Number.isInteger(window) || window <= 0) {
+      throw invalid('context.windowTokens must be a positive integer or null')
+    }
+    windowTokens = window
+  }
+  return {
+    summary,
+    compactions,
+    totalMessages: nonNegativeIntegerField(raw, 'totalMessages', 'context'),
+    uncompactedMessages: nonNegativeIntegerField(raw, 'uncompactedMessages', 'context'),
+    contextChars: nonNegativeIntegerField(raw, 'contextChars', 'context'),
+    estimatedTokens: nonNegativeIntegerField(raw, 'estimatedTokens', 'context'),
+    triggerChars: nonNegativeIntegerField(raw, 'triggerChars', 'context'),
+    keepRecentMessages: nonNegativeIntegerField(raw, 'keepRecentMessages', 'context'),
+    windowTokens,
+    compacting: booleanField(raw, 'compacting'),
+  }
+}
+
 function readPendingHistory(value: unknown, index: number): SuperbotPendingHistoryEntry {
   const raw = record(value, `pendingHistory[${index}]`)
   const selectedIndex = numberField(raw, 'selectedIndex')
@@ -538,6 +692,9 @@ export function parseSuperbotSnapshot(value: unknown): SuperbotSnapshot {
   if (rawPendingHistory !== undefined && !Array.isArray(rawPendingHistory)) {
     throw invalid('pendingHistory must be an array')
   }
+  // Hosts before context reporting are tolerated with safe empty defaults; a
+  // present context object is validated strictly field by field.
+  const context = raw.context === undefined ? emptySuperbotContext() : readContextState(raw.context)
   if (raw.capabilities === undefined) throw invalid('capabilities is missing')
   return {
     enabled: booleanField(raw, 'enabled'),
@@ -554,6 +711,7 @@ export function parseSuperbotSnapshot(value: unknown): SuperbotSnapshot {
     pendingHistory: Array.isArray(rawPendingHistory)
       ? rawPendingHistory.map(readPendingHistory)
       : [],
+    context,
     capabilities: raw.capabilities,
   }
 }

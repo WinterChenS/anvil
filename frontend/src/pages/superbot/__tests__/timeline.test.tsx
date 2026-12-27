@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppRoutes } from '../../../App'
 import type { TauriInternals } from '../../../host/tauri'
 import {
+  emptySuperbotContext,
   parseSuperbotSnapshot,
   type SuperbotCommand,
   type SuperbotSnapshot,
@@ -28,6 +29,7 @@ function snapshot(overrides: Partial<SuperbotSnapshot> = {}): SuperbotSnapshot {
     approvalHistory: [],
     pending: [],
     pendingHistory: [],
+    context: emptySuperbotContext(),
     capabilities: { version: 1, actions: [], capabilities: [] },
     ...overrides,
   }
@@ -357,6 +359,79 @@ describe('strict chronological timeline', () => {
       'data-selected-index',
       'none',
     )
+  })
+
+  it('places host compaction markers between messages at their recorded time', async () => {
+    installHost({
+      snapshot: snapshot({
+        messages: [
+          { id: 'u1', role: 'user', text: '开始', at: NOW - 4000 },
+          { id: 'a1', role: 'assistant', text: '前几轮已完成。', at: NOW - 3000 },
+          { id: 'u2', role: 'user', text: '继续', at: NOW - 1000 },
+        ],
+        context: {
+          ...emptySuperbotContext(),
+          summary: {
+            text: '摘要',
+            throughMessageId: 'a1',
+            coveredMessages: 9,
+            updatedAt: NOW - 1500,
+            trigger: 'manual',
+          },
+          compactions: [
+            {
+              id: 'cmp-auto',
+              at: NOW - 2500,
+              trigger: 'auto',
+              throughMessageId: 'a1',
+              coveredMessages: 5,
+              beforeChars: 9000,
+              afterChars: 1000,
+            },
+            {
+              id: 'cmp-manual',
+              at: NOW - 1500,
+              trigger: 'manual',
+              throughMessageId: 'a1',
+              coveredMessages: 4,
+              beforeChars: 8000,
+              afterChars: 900,
+            },
+          ],
+          totalMessages: 3,
+          uncompactedMessages: 3,
+          contextChars: 200,
+          estimatedTokens: 100,
+          triggerChars: 10000,
+          keepRecentMessages: 4,
+          windowTokens: null,
+          compacting: false,
+        },
+      }),
+    })
+    renderAt()
+    await screen.findByTestId('superbot-message-a1')
+    expect(timelineKeys()).toEqual([
+      'message:u1',
+      'message:a1',
+      'compaction:cmp-auto',
+      'compaction:cmp-manual',
+      'message:u2',
+    ])
+    const autoRow = rowByKey('compaction:cmp-auto')
+    expect(autoRow).toHaveAttribute('data-testid', 'superbot-compaction-marker')
+    expect(autoRow).toHaveAttribute('data-trigger', 'auto')
+    expect(autoRow).toHaveTextContent('上下文已自动压缩 · 覆盖 5 条消息')
+    expect(autoRow.classList.contains('sb-message')).toBe(false)
+    expect(autoRow.querySelector('.sb-bubble')).toBeNull()
+    expect(autoRow.querySelector('article')).toBeNull()
+    const manualRow = rowByKey('compaction:cmp-manual')
+    expect(manualRow).toHaveAttribute('data-trigger', 'manual')
+    expect(manualRow).toHaveTextContent('上下文已手动压缩 · 覆盖 4 条消息')
+    expect(
+      screen.getByTestId('superbot-message-u2').compareDocumentPosition(autoRow) &
+        Node.DOCUMENT_POSITION_PRECEDING,
+    ).toBeTruthy()
   })
 })
 

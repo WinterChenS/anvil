@@ -4,7 +4,7 @@ import { MemoryRouter, useLocation } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppRoutes } from '../../../App'
 import type { TauriInternals } from '../../../host/tauri'
-import type { SuperbotCommand, SuperbotSnapshot } from '../client'
+import { emptySuperbotContext, type SuperbotCommand, type SuperbotSnapshot } from '../client'
 import type { ScheduleDraft, ScheduleRecord, ScheduleView } from '../../schedules/client'
 
 function clone<T>(value: T): T {
@@ -92,6 +92,7 @@ function snapshotWith(tasks: SuperbotSnapshot['tasks']): SuperbotSnapshot {
     approvalHistory: [],
     pending: [],
     pendingHistory: [],
+    context: emptySuperbotContext(),
     capabilities: { version: 1, actions: [], capabilities: [] },
   }
 }

@@ -8,6 +8,7 @@
 
 import type {
   SuperbotApproval,
+  SuperbotCompaction,
   SuperbotMessage,
   SuperbotPending,
   SuperbotSnapshot,
@@ -86,6 +87,7 @@ export type TimelineEntry =
       pendings: PendingBubbleEntry[]
     }
   | { kind: 'echo'; key: string; echo: TimelineEcho }
+  | { kind: 'compaction'; key: string; compaction: SuperbotCompaction }
 
 type SortMeta = { sortTime: number; gap: number; stage: number; minor: number }
 
@@ -111,9 +113,13 @@ interface PendingPlan {
 }
 
 const MESSAGE_STAGE = 1
-const TASK_STAGE = 2
-const SYNTHETIC_STAGE = 3
-const ECHO_STAGE = 4
+// Compaction markers sit at their own timestamp: after a message with the same
+// time, before tasks, synthetic cards and echoes, keeping every existing
+// relative order intact.
+const COMPACTION_STAGE = 2
+const TASK_STAGE = 3
+const SYNTHETIC_STAGE = 4
+const ECHO_STAGE = 5
 
 export function buildSuperbotTimeline(
   snapshot: SuperbotSnapshot,
@@ -370,6 +376,23 @@ export function buildSuperbotTimeline(
       },
     })
   })
+
+  // Compaction markers are host-recorded separator rows placed at their real
+  // completion time; ties at one timestamp stay in host list order.
+  for (const compaction of snapshot.context?.compactions ?? []) {
+    const gap = gapAt(compaction.at)
+    const key = `compaction:${compaction.id}`
+    items.push({
+      meta: {
+        sortTime: compaction.at,
+        gap,
+        stage: COMPACTION_STAGE,
+        minor: nextMinor(gap, COMPACTION_STAGE),
+      },
+      key,
+      entry: { kind: 'compaction', key, compaction },
+    })
+  }
 
   const bucketTimes = [...syntheticBuckets.keys()].sort((a, b) => a - b)
   for (const time of bucketTimes) {

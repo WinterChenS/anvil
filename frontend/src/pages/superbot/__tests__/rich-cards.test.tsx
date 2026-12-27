@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppRoutes } from '../../../App'
 import type { TauriInternals } from '../../../host/tauri'
 import type { SuperbotCommand, SuperbotSnapshot } from '../client'
-import { parseSuperbotSnapshot } from '../client'
+import { emptySuperbotContext, parseSuperbotSnapshot } from '../client'
 import type { ScheduleDraft, ScheduleRecord, ScheduleView } from '../../schedules/client'
 
 function clone<T>(value: T): T {
@@ -81,6 +81,7 @@ function snapshot(overrides: Partial<SuperbotSnapshot> = {}): SuperbotSnapshot {
     approvalHistory: [],
     pending: [],
     pendingHistory: [],
+    context: emptySuperbotContext(),
     capabilities: { version: 1, actions: [], capabilities: [] },
     ...overrides,
   }

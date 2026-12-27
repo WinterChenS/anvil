@@ -7,7 +7,7 @@ import type { TauriInternals } from '../../../host/tauri'
 import { PREF_NAV_RESTORE_LEGACY } from '../../../preferences/flags'
 import { DRAFT_STORE_KEY } from '../../chat/useComposerDrafts'
 import { SUPERBOT_ROUTE } from '../../../shell/routes'
-import type { SuperbotCommand, SuperbotSnapshot } from '../client'
+import { emptySuperbotContext, type SuperbotCommand, type SuperbotSnapshot } from '../client'
 
 const disabledSnapshot: SuperbotSnapshot = {
   enabled: false,
@@ -20,6 +20,7 @@ const disabledSnapshot: SuperbotSnapshot = {
   approvalHistory: [],
   pending: [],
   pendingHistory: [],
+  context: emptySuperbotContext(),
   capabilities: { version: 1, actions: [], capabilities: [] },
 }
 

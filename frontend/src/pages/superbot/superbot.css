@@ -588,6 +588,40 @@ html[data-window-chrome="linux"] .sb-topbar {
   list-style: none;
 }
 
+/* Compaction marker: a quiet full-width separator row, not a card or bubble. */
+.sb-compaction-marker {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+  color: var(--muted);
+  font-size: var(--text-xs-plus);
+  line-height: 1.4;
+}
+
+.sb-compaction-line {
+  flex: 1 1 auto;
+  min-width: var(--space-4);
+  height: 1px;
+  background: var(--border);
+}
+
+.sb-compaction-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  color: var(--fg-2);
+  text-align: center;
+}
+
+.sb-compaction-time {
+  flex: none;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .sb-message {
   display: flex;
   min-width: 0;
@@ -1141,6 +1175,32 @@ html[data-window-chrome="linux"] .sb-topbar {
   flex: none;
   padding: var(--space-4) var(--space-12) var(--space-7);
   background: var(--bg);
+}
+
+/* Compact context status strip above the composer. */
+.sb-context-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  width: min(820px, 100%);
+  margin: 0 auto var(--space-3);
+  color: var(--muted);
+  font-size: var(--text-xs-plus);
+}
+
+.sb-context-metric {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.sb-context-bar .sb-btn {
+  margin-left: auto;
+  flex: none;
+}
+
+.sb-context-bar[data-compacting="true"] .sb-context-metric {
+  color: var(--fg-2);
 }
 
 .sb-jump-latest {
