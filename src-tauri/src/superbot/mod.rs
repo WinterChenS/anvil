@@ -35,6 +35,8 @@ mod subagent_tests;
 #[cfg(test)]
 mod prompt_tests;
 #[cfg(test)]
+mod memory_tests;
+#[cfg(test)]
 mod real_model_tests;
 #[cfg(test)]
 mod tests;
@@ -106,6 +108,9 @@ pub(crate) trait Backend: Send + Sync {
     /// no-op so test doubles and hosts without a notification service keep
     /// compiling; production binds it to the shared notification path.
     fn notify_followup(&self, _message_id: &str, _text: &str) {}
+    /// One non-empty assistant reply was appended to the timeline. Production
+    /// records it as a session-scoped conclusion; test doubles keep the no-op.
+    fn record_conclusion(&self, _text: &str) {}
     /// One host observation/wake tick for a generic subagent run.
     fn tick_subagent(&self, _task_id: &str, _run_id: &str) -> Result<SubagentTick, String> {
         Err("superbot: generic subagent observer is unavailable".to_string())
@@ -1798,6 +1803,9 @@ impl Superbot {
             // notify after that so host delivery never runs inside the critical
             // section and a notification failure cannot affect the turn.
             self.backend.notify_assistant(&message_id, &reply);
+            // Session conclusions are a record to review (`scope=session`),
+            // never an injected input; the host decides whether to keep them.
+            self.backend.record_conclusion(&reply);
             Some(message_id)
         };
         let mut operations: Vec<Operation> = Vec::new();

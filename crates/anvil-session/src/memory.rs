@@ -172,6 +172,139 @@ pub fn prompt_block(user: &[Memory], budget: usize) -> String {
     out
 }
 
+/// Weights for lightweight hybrid recall. A literal hit outranks token
+/// overlap; a pinned row keeps a small bonus so it stays eligible even when
+/// the query does not mention it.
+const EXACT_QUERY_WEIGHT: f64 = 4.0;
+const EXACT_TEXT_WEIGHT: f64 = 3.0;
+const TOKEN_OVERLAP_WEIGHT: f64 = 2.0;
+const PINNED_WEIGHT: f64 = 0.5;
+
+/// Lightweight hybrid recall for one main-Bot context or keyword search.
+///
+/// Only enabled `user` rows are eligible: a session conclusion is a record to
+/// review, never a hidden input. An empty query keeps the page's pinned/newest
+/// order; a query scores literal substring hits and token overlap (ASCII words
+/// of at least two characters plus adjacent CJK han bigrams), adds a pinned
+/// bonus, drops rows with no signal unless they are pinned, and cuts by
+/// `limit` and by the text-character `budget`.
+#[must_use]
+pub fn rank_memories(rows: &[Memory], query: &str, limit: usize, budget: usize) -> Vec<Memory> {
+    if limit == 0 || budget == 0 {
+        return Vec::new();
+    }
+    let live: Vec<&Memory> = rows
+        .iter()
+        .filter(|row| row.scope == "user" && row.enabled)
+        .collect();
+    if live.is_empty() {
+        return Vec::new();
+    }
+    let query_norm = collapse_lower(query);
+    let query_tokens = recall_tokens(&query_norm);
+    let mut scored: Vec<(f64, &Memory)> = Vec::with_capacity(live.len());
+    if query_norm.is_empty() {
+        scored.extend(live.into_iter().map(|row| (0.0, row)));
+    } else {
+        for row in live {
+            let text_norm = collapse_lower(&row.text);
+            let mut score = 0.0f64;
+            if !text_norm.is_empty() {
+                if text_norm.contains(&query_norm) {
+                    score += EXACT_QUERY_WEIGHT;
+                }
+                if text_norm.chars().count() >= 4 && query_norm.contains(&text_norm) {
+                    score += EXACT_TEXT_WEIGHT;
+                }
+                if !query_tokens.is_empty() {
+                    let text_tokens = recall_tokens(&text_norm);
+                    let matched = query_tokens
+                        .iter()
+                        .filter(|token| text_tokens.contains(*token))
+                        .count();
+                    if matched > 0 {
+                        score += TOKEN_OVERLAP_WEIGHT
+                            * (matched as f64 / query_tokens.len() as f64);
+                    }
+                }
+            }
+            if row.pinned {
+                score += PINNED_WEIGHT;
+            }
+            if score > 0.0 {
+                scored.push((score, row));
+            }
+        }
+    }
+    scored.sort_by(|(left_score, left), (right_score, right)| {
+        right_score
+            .total_cmp(left_score)
+            .then_with(|| right.pinned.cmp(&left.pinned))
+            .then_with(|| right.updated_at.cmp(&left.updated_at))
+            .then_with(|| right.id.cmp(&left.id))
+    });
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for (_, row) in scored {
+        if out.len() >= limit {
+            break;
+        }
+        let cost = row.text.chars().count();
+        if used + cost > budget {
+            // Skip a row that cannot fit instead of letting it starve every
+            // smaller memory behind it.
+            continue;
+        }
+        used += cost;
+        out.push(row.clone());
+    }
+    out
+}
+
+fn collapse_lower(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// ASCII alphanumeric words (length >= 2) plus adjacent CJK han bigrams.
+fn recall_tokens(text: &str) -> std::collections::BTreeSet<String> {
+    let mut tokens = std::collections::BTreeSet::new();
+    let mut word = String::new();
+    let mut previous_cjk: Option<char> = None;
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            word.push(ch.to_ascii_lowercase());
+            previous_cjk = None;
+            continue;
+        }
+        if !word.is_empty() {
+            if word.chars().count() >= 2 {
+                tokens.insert(std::mem::take(&mut word));
+            } else {
+                word.clear();
+            }
+        }
+        if is_cjk(ch) {
+            if let Some(previous) = previous_cjk {
+                tokens.insert(format!("{previous}{ch}"));
+            }
+            previous_cjk = Some(ch);
+        } else {
+            previous_cjk = None;
+        }
+    }
+    if word.chars().count() >= 2 {
+        tokens.insert(word);
+    }
+    tokens
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(ch, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}')
+}
+
 /// The bracket label inside a prompt line.
 fn label(kind: &str) -> &'static str {
     match kind {
@@ -251,5 +384,127 @@ mod tests {
         assert_eq!(normalize_kind("opinion"), "fact");
         assert_eq!(normalize_scope("SESSION"), "session");
         assert_eq!(normalize_scope("global"), "user");
+    }
+
+    fn memory_row(id: &str, text: &str, pinned: bool, updated_at: &str) -> Memory {
+        let mut entry = row(id, "fact", text);
+        entry.pinned = pinned;
+        entry.updated_at = updated_at.to_string();
+        entry
+    }
+
+    #[test]
+    fn rank_memories_matches_literal_substrings_across_case_and_whitespace() {
+        let rows = vec![
+            memory_row("mem-a", "Prefer  Rust   backend", false, "2026-11-22T00:00:00Z"),
+            memory_row("mem-b", "喜欢简洁回答", false, "2026-11-23T00:00:00Z"),
+        ];
+        let ranked = rank_memories(&rows, "prefer rust backend", 5, PROMPT_BUDGET);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].id, "mem-a");
+        // A memory shorter than four characters is only matched when the
+        // query itself contains it, not when the query happens to be a piece.
+        let short = vec![memory_row("mem-short", "简", false, "2026-11-22T00:00:00Z")];
+        assert!(rank_memories(&short, "简洁", 5, PROMPT_BUDGET).is_empty());
+    }
+
+    #[test]
+    fn rank_memories_matches_english_words_by_token_overlap() {
+        let rows = vec![
+            memory_row(
+                "mem-a",
+                "Always use cargo test --locked",
+                false,
+                "2026-11-22T00:00:00Z",
+            ),
+            memory_row("mem-b", "喜欢简洁回答", false, "2026-11-23T00:00:00Z"),
+        ];
+        let ranked = rank_memories(&rows, "cargo test workflow", 5, PROMPT_BUDGET);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].id, "mem-a");
+        // A one-character word is not an ASCII token and no literal hit exists.
+        assert!(rank_memories(&rows, "z", 5, PROMPT_BUDGET).is_empty());
+    }
+
+    #[test]
+    fn rank_memories_matches_chinese_bigrams() {
+        let rows = vec![
+            memory_row("mem-a", "回答先给结论", false, "2026-11-22T00:00:00Z"),
+            memory_row("mem-b", "喜欢简洁", false, "2026-11-23T00:00:00Z"),
+        ];
+        let ranked = rank_memories(&rows, "结论", 5, PROMPT_BUDGET);
+        assert_eq!(
+            ranked.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["mem-a"]
+        );
+        // Bigram overlap matches a phrase that is not a literal substring.
+        let ranked = rank_memories(&rows, "结论先行", 5, PROMPT_BUDGET);
+        assert_eq!(
+            ranked.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["mem-a"]
+        );
+    }
+
+    #[test]
+    fn rank_memories_empty_query_keeps_pinned_then_newest_order_with_bounds() {
+        let rows = vec![
+            memory_row("mem-old", "旧事实", false, "2026-11-20T00:00:00Z"),
+            memory_row("mem-new", "新事实呀", false, "2026-11-23T00:00:00Z"),
+            memory_row("mem-pin", "置顶", true, "2026-11-01T00:00:00Z"),
+        ];
+        let ranked = rank_memories(&rows, "   ", 5, PROMPT_BUDGET);
+        assert_eq!(
+            ranked.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["mem-pin", "mem-new", "mem-old"]
+        );
+        let limited = rank_memories(&rows, "", 2, PROMPT_BUDGET);
+        assert_eq!(limited.len(), 2);
+        assert_eq!(limited[0].id, "mem-pin");
+        // Budget counts text characters: pin(2) + new(4) = 6 fits in 8;
+        // old(3) would be 9 and is skipped.
+        let budgeted = rank_memories(&rows, "", 5, 8);
+        let total: usize = budgeted.iter().map(|row| row.text.chars().count()).sum();
+        assert!(total <= 8, "{total}");
+        assert_eq!(budgeted.len(), 2);
+        assert_eq!(
+            budgeted.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["mem-pin", "mem-new"]
+        );
+        assert!(rank_memories(&rows, "", 0, PROMPT_BUDGET).is_empty());
+        assert!(rank_memories(&rows, "", 5, 0).is_empty());
+    }
+
+    #[test]
+    fn rank_memories_keeps_pinned_without_hit_and_drops_disabled_or_session_rows() {
+        let mut disabled = memory_row("mem-disabled", "结论", false, "2026-11-23T00:00:00Z");
+        disabled.enabled = false;
+        let mut session = memory_row("mem-session", "结论", false, "2026-11-23T00:00:00Z");
+        session.scope = "session".to_string();
+        let rows = vec![
+            memory_row("mem-pin", "完全无关的偏好", true, "2026-11-01T00:00:00Z"),
+            memory_row("mem-other", "毫不相关", false, "2026-11-02T00:00:00Z"),
+            disabled,
+            session,
+            memory_row("mem-hit", "结论先行", false, "2026-11-03T00:00:00Z"),
+        ];
+        let ranked = rank_memories(&rows, "结论", 5, PROMPT_BUDGET);
+        assert_eq!(
+            ranked.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["mem-hit", "mem-pin"]
+        );
+    }
+
+    #[test]
+    fn rank_memories_breaks_score_ties_by_newest_then_id() {
+        let rows = vec![
+            memory_row("mem-a", "结论先行", false, "2026-11-20T00:00:00Z"),
+            memory_row("mem-b", "结论先行", false, "2026-11-23T00:00:00Z"),
+            memory_row("mem-c", "结论先行", false, "2026-11-23T00:00:00Z"),
+        ];
+        let ranked = rank_memories(&rows, "结论", 5, PROMPT_BUDGET);
+        assert_eq!(
+            ranked.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["mem-c", "mem-b", "mem-a"]
+        );
     }
 }

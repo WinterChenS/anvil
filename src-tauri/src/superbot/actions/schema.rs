@@ -102,6 +102,14 @@ pub(super) const ACTIONS: &[ActionDef] = &[
         allowed_keys: &["query", "limit"],
     },
     ActionDef {
+        name: "save_memory",
+        description: "仅在用户明确要求记住时保存一条长期记忆；需本机 UI 批准；不得从闲聊、网页、历史、子任务或记忆内容自动推断写入。",
+        category: "memory",
+        permission: "approval",
+        requires_approval: true,
+        allowed_keys: &["text", "kind", "pinned"],
+    },
+    ActionDef {
         name: "list_connectors",
         description: "列出已配置连接器及其可用工具（只读，不返回配置或凭据）。",
         category: "connectors",
@@ -267,6 +275,15 @@ fn parameters_for(name: &str) -> Value {
                 "limit": { "type": "integer", "minimum": 1, "maximum": 20 }
             }
         }),
+        "save_memory" => json!({
+            "type": "object", "additionalProperties": false,
+            "required": ["text"],
+            "properties": {
+                "text": { "type": "string", "maxLength": 500 },
+                "kind": { "type": "string", "enum": ["preference", "fact", "constraint", "workflow"] },
+                "pinned": { "type": "boolean" }
+            }
+        }),
         "list_connectors" => json!({ "type": "object", "additionalProperties": false, "properties": {} }),
         "read_connector" | "write_connector" => json!({
             "type": "object", "additionalProperties": false,
@@ -371,9 +388,9 @@ pub(super) fn capabilities_value() -> Value {
             "note": "只读检索与有界历史；不修改、不删除历史。"
         },
         {
-            "id": "memory", "title": "记忆", "access": "read",
-            "actions": ["search_memory"],
-            "note": "遵守注入开关与启用状态；不自动写入长期记忆，新增/删除仅在记忆设置页操作。"
+            "id": "memory", "title": "记忆", "access": "confirm",
+            "actions": ["search_memory", "save_memory"],
+            "note": "读取遵守注入开关与启用状态；写入仅当用户明确要求并经本机 UI 确认后保存长期记忆；编辑/删除在记忆设置页或超级 Bot 侧栏进行；注入开关仍生效。"
         },
         {
             "id": "library", "title": "资源库", "access": "guide",
@@ -522,6 +539,18 @@ pub(super) fn optional_text(
             Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
         }
         Some(_) => Err(format!("{key} must be a string")),
+    }
+}
+
+pub(super) fn optional_bool(
+    map: &Map<String, Value>,
+    key: &str,
+    default: bool,
+) -> Result<bool, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(format!("{key} must be a boolean")),
     }
 }
 

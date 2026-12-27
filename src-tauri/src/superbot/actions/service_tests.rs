@@ -2551,6 +2551,252 @@ fn memory_search_and_context_obey_switches_and_bounds() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn memory_recall_uses_hybrid_matching_for_context_and_search() {
+    let dir = scratch("memory-hybrid");
+    let (state, database, _catalog) = test_state(&dir, false);
+    let at = "2026-01-01T00:00:00Z";
+    {
+        let mut store = SessionStore::open(&database).expect("open ledger");
+        for (kind, text, pinned) in [
+            ("fact", "回答先给结论，保持简洁", false),
+            ("workflow", "Use cargo test --locked for Rust checks", false),
+            ("preference", "喜欢深色主题", false),
+            ("preference", "置顶偏好：先确认范围", true),
+        ] {
+            store
+                .add_memory(
+                    &MemoryDraft {
+                        scope: "user".to_string(),
+                        session_id: String::new(),
+                        agent_id: String::new(),
+                        kind: kind.to_string(),
+                        text: text.to_string(),
+                        source: "manual".to_string(),
+                        pinned,
+                    },
+                    at,
+                )
+                .expect("add memory");
+        }
+    }
+    let now = pending::now_ms();
+    let ext = Recorder::new();
+
+    // Chinese bigram recall ranks the matching row first; the pinned row is
+    // still eligible without a hit.
+    let prepared =
+        prepare(&state, "search_memory", &json!({ "query": "结论" }), now).expect("prepare");
+    let executed = execute(&state, &ext, &prepared, false, now).expect("search");
+    let memories = executed["memories"].as_array().expect("memories");
+    assert_eq!(memories.len(), 2, "{executed}");
+    assert!(
+        memories[0]["text"].as_str().unwrap().contains("回答先给结论"),
+        "{executed}"
+    );
+    assert_eq!(memories[1]["pinned"], json!(true));
+    assert!(
+        executed["summary"]
+            .as_str()
+            .unwrap()
+            .contains("记忆检索：匹配 2 条"),
+        "{executed}"
+    );
+
+    // English word overlap works for context too, and the unrelated row is not
+    // injected ahead of the match.
+    let context = host::context_with(&state, "cargo test checks");
+    let rows = context["memories"].as_array().expect("memories");
+    assert_eq!(rows.len(), 2, "{context}");
+    assert!(
+        rows[0]["text"].as_str().unwrap().contains("cargo test --locked"),
+        "{context}"
+    );
+    assert_eq!(rows[1]["pinned"], json!(true));
+
+    // No query signal: only the pinned row is eligible.
+    let context = host::context_with(&state, "完全无关的问题zzz");
+    let rows = context["memories"].as_array().expect("memories");
+    assert_eq!(rows.len(), 1, "{context}");
+    assert_eq!(rows[0]["pinned"], json!(true));
+
+    state.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn save_memory_prepare_requires_approval_and_redacts_secrets() {
+    let dir = scratch("save-memory");
+    let (state, database, _catalog) = test_state(&dir, false);
+    let now = pending::now_ms();
+    let ext = Recorder::new();
+
+    // Unknown keys, empty/oversized text and wrong types never reach a card.
+    for args in [
+        json!({}),
+        json!({ "text": "   " }),
+        json!({ "text": "x".repeat(501) }),
+        json!({ "text": "ok", "approved": true }),
+        json!({ "text": "ok", "scope": "user" }),
+        json!({ "text": "ok", "pinned": "yes" }),
+    ] {
+        assert!(prepare(&state, "save_memory", &args, now).is_err(), "{args}");
+    }
+
+    let secret_args = json!({
+        "text": "回答先给结论 token=sk-secret-abc Authorization: Bearer bearer-secret password=hunter2",
+        "kind": "Preference",
+        "pinned": true
+    });
+    let prepared = prepare(&state, "save_memory", &secret_args, now).expect("prepare save memory");
+    assert_eq!(prepared["requiresApproval"], json!(true));
+    assert_eq!(prepared["permission"], json!("approval"));
+    let preview = prepared["preview"].as_str().expect("preview");
+    assert!(preview.contains("保存长期记忆（需确认）"), "{preview}");
+    let public_args = prepared["args"]["text"].as_str().expect("public text");
+    assert_eq!(prepared["args"]["kind"], json!("preference"));
+    assert_eq!(prepared["args"]["pinned"], json!(true));
+    let preconditions = &prepared["preconditions"];
+    assert_eq!(preconditions["action"], json!("save_memory"));
+    assert_eq!(preconditions["scope"], json!("user"));
+    assert_eq!(preconditions["agentId"], json!("superbot"));
+    assert_eq!(preconditions["source"], json!("agent"));
+    assert!(preconditions["textDigest"].as_str().is_some());
+    let rendered_prepared = prepared.to_string();
+    for secret in ["sk-secret-abc", "bearer-secret", "hunter2"] {
+        assert!(!preview.contains(secret), "preview leaked {secret}: {preview}");
+        assert!(!public_args.contains(secret), "args leaked {secret}: {public_args}");
+        assert!(!rendered_prepared.contains(secret), "prepared leaked {secret}");
+    }
+    assert!(public_args.contains("token=***"), "{public_args}");
+
+    // Unapproved execution is refused and writes nothing; the token is spent.
+    let error = execute(&state, &ext, &prepared, false, now).expect_err("approval required");
+    assert!(error.contains("requires explicit approval"), "{error}");
+    let rows = SessionStore::open(&database)
+        .expect("open")
+        .memories(Some("user"), None)
+        .expect("rows");
+    assert!(rows.is_empty(), "rejected save must not write: {rows:?}");
+    assert!(execute(&state, &ext, &prepared, true, now).is_err());
+
+    // Approved execution writes exactly one normalized, redacted memory.
+    let prepared = prepare(&state, "save_memory", &secret_args, now).expect("prepare again");
+    let executed = execute(&state, &ext, &prepared, true, now).expect("approved save");
+    assert_eq!(executed["ok"], json!(true));
+    assert_eq!(executed["action"], json!("save_memory"));
+    assert_eq!(executed["kind"], json!("preference"));
+    assert_eq!(executed["pinned"], json!(true));
+    assert_eq!(executed["summary"], json!("已保存记忆（preference）"));
+    let memory_id = executed["memoryId"].as_str().expect("memory id");
+    let rendered = executed.to_string();
+    for secret in ["sk-secret-abc", "bearer-secret", "hunter2"] {
+        assert!(!rendered.contains(secret), "result leaked {secret}: {rendered}");
+    }
+    assert!(
+        !rendered.contains("回答先给结论"),
+        "result must not echo the saved text: {rendered}"
+    );
+    let rows = SessionStore::open(&database)
+        .expect("open")
+        .memories(Some("user"), None)
+        .expect("rows");
+    assert_eq!(rows.len(), 1);
+    let memory = &rows[0];
+    assert_eq!(memory.id, memory_id);
+    assert_eq!(memory.scope, "user");
+    assert_eq!(memory.agent_id, "superbot");
+    assert_eq!(memory.source, "agent");
+    assert_eq!(memory.kind, "preference");
+    assert!(memory.pinned);
+    assert!(memory.enabled);
+    for secret in ["sk-secret-abc", "bearer-secret", "hunter2"] {
+        assert!(
+            !memory.text.contains(secret),
+            "stored text leaked {secret}: {}",
+            memory.text
+        );
+    }
+    assert!(memory.text.contains("token=***"), "{}", memory.text);
+
+    // Replay of the same prepared action is rejected and adds no row.
+    assert!(execute(&state, &ext, &prepared, true, now).is_err());
+    assert_eq!(
+        SessionStore::open(&database)
+            .expect("open")
+            .memories(Some("user"), None)
+            .expect("rows")
+            .len(),
+        1
+    );
+
+    // An expired preparation is refused before any write.
+    let expired = prepare(
+        &state,
+        "save_memory",
+        &json!({ "text": "过期的记忆" }),
+        now,
+    )
+    .expect("prepare expired");
+    let error = execute(&state, &ext, &expired, true, now + ACTION_TTL_MS + 1)
+        .expect_err("expired");
+    assert!(error.contains("expired"), "{error}");
+    assert_eq!(
+        SessionStore::open(&database)
+            .expect("open")
+            .memories(Some("user"), None)
+            .expect("rows")
+            .len(),
+        1
+    );
+
+    state.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn save_memory_is_allowed_with_injection_off_but_retrieval_stays_empty() {
+    let dir = scratch("save-memory-off");
+    let (state, database, _catalog) = test_state(&dir, false);
+    let now = pending::now_ms();
+    let ext = Recorder::new();
+    {
+        let mut store = SessionStore::open(&database).expect("open ledger");
+        store
+            .set_memory_settings(Some(false), None)
+            .expect("inject off");
+    }
+    let prepared = prepare(
+        &state,
+        "save_memory",
+        &json!({ "text": "用户明确要求记住的偏好：先给结论", "kind": "workflow" }),
+        now,
+    )
+    .expect("prepare");
+    let executed = execute(&state, &ext, &prepared, true, now).expect("save with inject off");
+    assert_eq!(executed["ok"], json!(true));
+    assert_eq!(executed["kind"], json!("workflow"));
+    let rows = SessionStore::open(&database)
+        .expect("open")
+        .memories(Some("user"), None)
+        .expect("rows");
+    assert_eq!(rows.len(), 1, "explicit save is independent of injection");
+    assert_eq!(rows[0].source, "agent");
+    assert_eq!(rows[0].agent_id, "superbot");
+
+    let prepared = prepare(&state, "search_memory", &json!({ "query": "先给结论" }), now)
+        .expect("prepare search");
+    let executed = execute(&state, &ext, &prepared, false, now).expect("search off");
+    assert_eq!(executed["inject"], json!(false));
+    assert_eq!(executed["memories"], json!([]));
+    let context = host::context_with(&state, "先给结论");
+    assert_eq!(context["inject"], json!(false));
+    assert_eq!(context["memories"], json!([]));
+
+    state.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // Honest capability catalogue
 // ---------------------------------------------------------------------------
@@ -2566,7 +2812,7 @@ fn capability_catalog_lists_every_action_and_no_privileged_surface() {
         .collect();
     let defined: Vec<&str> = schema::ACTIONS.iter().map(|def| def.name).collect();
     assert_eq!(names, defined);
-    assert_eq!(names.len(), 17);
+    assert_eq!(names.len(), 18);
 
     let readonly = [
         "list_bots",
@@ -2588,6 +2834,7 @@ fn capability_catalog_lists_every_action_and_no_privileged_surface() {
         "create_schedule",
         "send_channel",
         "dispatch_subagent",
+        "save_memory",
     ];
     for name in readonly {
         assert!(defined.contains(&name), "{name}");
@@ -2645,4 +2892,17 @@ fn capability_catalog_lists_every_action_and_no_privileged_surface() {
         .expect("browser row");
     assert_eq!(browser["access"], json!("guide"));
     assert_eq!(browser["actions"], json!([]));
+    let memory = capabilities
+        .iter()
+        .find(|row| row["id"] == json!("memory"))
+        .expect("memory row");
+    assert_eq!(memory["access"], json!("confirm"));
+    assert_eq!(memory["actions"], json!(["search_memory", "save_memory"]));
+    assert!(
+        memory["note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("用户明确要求并经本机 UI 确认"),
+        "{memory}"
+    );
 }

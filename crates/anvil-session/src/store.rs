@@ -90,6 +90,45 @@ fn record_sessions(connection: &Connection) -> bool {
         .unwrap_or(true)
 }
 
+/// Session conclusions keep the memory normalization but allow a little more
+/// room than a hand-written user memory (the host already redacts to 600).
+const SESSION_CONCLUSION_MAX_CHARS: usize = 600;
+
+fn conclusion_text(text: &str) -> String {
+    let flat = text.replace(['\r', '\n'], " ");
+    flat.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(SESSION_CONCLUSION_MAX_CHARS)
+        .collect()
+}
+
+/// One conclusion row per conversation. Returns whether a row was written:
+/// a user-edited (`source='manual'`) row is left alone.
+fn upsert_session_conclusion(
+    connection: &Connection,
+    session_id: &str,
+    agent_id: &str,
+    body: &str,
+    at: &str,
+) -> Result<bool> {
+    let changed = connection.execute(
+        "INSERT INTO memories (id, scope, session_id, agent_id, kind, text, source, pinned, enabled, created_at, updated_at)
+         VALUES (?1, 'session', ?2, ?3, 'conclusion', ?4, 'session', 0, 1, ?5, ?5)
+         ON CONFLICT(id) DO UPDATE SET text = excluded.text, updated_at = excluded.updated_at
+         WHERE memories.source = 'session'",
+        params![
+            format!("session-memory:{session_id}"),
+            session_id,
+            agent_id,
+            body,
+            at
+        ],
+    )?;
+    Ok(changed > 0)
+}
+
 /// Open ledger handle. One connection, used behind the host's mutex.
 pub struct Store {
     connection: Connection,
@@ -621,6 +660,39 @@ impl Store {
             .ok_or_else(|| Error::NotFound(format!("memory {id:?}")))
     }
 
+    /// Record the assistant's conclusion for one conversation. The switch and
+    /// text normalization are enforced here so callers cannot bypass either;
+    /// a row the user edited (`source='manual'`) is never replaced.
+    pub fn record_session_conclusion(
+        &mut self,
+        session_id: &str,
+        agent_id: &str,
+        text: &str,
+        at: &str,
+    ) -> Result<Option<Memory>> {
+        let session_id = session_id.trim();
+        let agent_id = agent_id.trim();
+        if session_id.is_empty() {
+            return Ok(None);
+        }
+        let body = conclusion_text(text);
+        if body.is_empty() {
+            return Ok(None);
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !record_sessions(&transaction) {
+            return Ok(None);
+        }
+        let changed = upsert_session_conclusion(&transaction, session_id, agent_id, &body, at)?;
+        transaction.commit()?;
+        if !changed {
+            return Ok(None);
+        }
+        self.memory(&format!("session-memory:{session_id}")).map(Some)
+    }
+
     /// Save a new memory. The text is flattened and capped here rather than in
     /// the page, so the CLI and the UI cannot produce two different shapes.
     pub fn add_memory(&mut self, draft: &MemoryDraft, at: &str) -> Result<Memory> {
@@ -1082,8 +1154,7 @@ impl Store {
             // answer. A row the user edited (`source='manual'`) or pinned is left
             // alone: their version wins over the machine's.
             if record_sessions(&transaction) {
-                let body = crate::memory::normalize_text(text);
-                let body: String = body.chars().take(600).collect();
+                let body = conclusion_text(text);
                 if !body.is_empty() {
                     let agent: String = transaction
                         .query_row(
@@ -1092,19 +1163,7 @@ impl Store {
                             |row| row.get(0),
                         )
                         .unwrap_or_default();
-                    transaction.execute(
-                        "INSERT INTO memories (id, scope, session_id, agent_id, kind, text, source, pinned, enabled, created_at, updated_at)
-                         VALUES (?1, 'session', ?2, ?3, 'conclusion', ?4, 'session', 0, 1, ?5, ?5)
-                         ON CONFLICT(id) DO UPDATE SET text = excluded.text, updated_at = excluded.updated_at
-                         WHERE memories.source = 'session'",
-                        params![
-                            format!("session-memory:{session_id}"),
-                            session_id,
-                            agent,
-                            body,
-                            at
-                        ],
-                    )?;
+                    upsert_session_conclusion(&transaction, session_id, &agent, &body, at)?;
                 }
             }
         } else {
@@ -2355,5 +2414,115 @@ mod subagent_seal_tests {
             0
         );
         assert!(interrupted_agents(&store).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod memory_conclusion_tests {
+    use super::*;
+
+    fn seed_session(store: &mut Store, id: &str, title: &str) {
+        store
+            .create_session(&NewSession {
+                id,
+                runtime_id: "pi",
+                title,
+                model: "auto/fast",
+                project_path: "D:/work",
+                at: "2026-11-22T04:00:00Z",
+                ..Default::default()
+            })
+            .expect("session");
+    }
+
+    #[test]
+    fn record_session_conclusion_writes_updates_and_keeps_one_row() {
+        let mut store = Store::open_in_memory().expect("store");
+        seed_session(&mut store, "superbot", "超级 Bot");
+        let at = "2026-11-22T04:00:00Z";
+        let created = store
+            .record_session_conclusion("superbot", "superbot", "  第一行\n第二行   结论  ", at)
+            .expect("record")
+            .expect("memory");
+        assert_eq!(created.id, "session-memory:superbot");
+        assert_eq!(created.scope, "session");
+        assert_eq!(created.session_id, "superbot");
+        assert_eq!(created.session_title, "超级 Bot");
+        assert_eq!(created.agent_id, "superbot");
+        assert_eq!(created.kind, "conclusion");
+        assert_eq!(created.text, "第一行 第二行 结论");
+        assert_eq!(created.source, "session");
+        assert!(!created.pinned);
+        assert!(created.enabled);
+
+        let updated = store
+            .record_session_conclusion("superbot", "superbot", "新结论", "2026-11-22T04:01:00Z")
+            .expect("update")
+            .expect("memory");
+        assert_eq!(updated.id, "session-memory:superbot");
+        assert_eq!(updated.text, "新结论");
+        assert_eq!(updated.updated_at, "2026-11-22T04:01:00Z");
+        let rows = store.memories(Some("session"), None).expect("rows");
+        assert_eq!(rows.len(), 1, "one row per conversation, not per reply");
+    }
+
+    #[test]
+    fn record_session_conclusion_respects_the_switch_and_never_overwrites_manual() {
+        let mut store = Store::open_in_memory().expect("store");
+        let at = "2026-11-22T04:00:00Z";
+        let first = store
+            .record_session_conclusion("superbot", "superbot", "第一版结论", at)
+            .expect("record")
+            .expect("memory");
+        store
+            .update_memory(
+                &first.id,
+                &MemoryPatch {
+                    text: Some("我手改的结论".to_string()),
+                    ..Default::default()
+                },
+                at,
+            )
+            .expect("manual edit");
+        let manual = store.memory(&first.id).expect("manual");
+        assert_eq!(manual.source, "manual");
+        assert!(
+            store
+                .record_session_conclusion("superbot", "superbot", "机器结论", at)
+                .expect("record")
+                .is_none()
+        );
+        assert_eq!(store.memory(&first.id).expect("kept").text, "我手改的结论");
+
+        store
+            .set_memory_settings(None, Some(false))
+            .expect("switch off");
+        assert!(
+            store
+                .record_session_conclusion("other-session", "superbot", "不应写入", at)
+                .expect("record")
+                .is_none()
+        );
+        assert!(store.memory("session-memory:other-session").is_err());
+        assert_eq!(store.memories(Some("session"), None).expect("rows").len(), 1);
+    }
+
+    #[test]
+    fn record_session_conclusion_ignores_empty_text_and_caps_at_six_hundred_chars() {
+        let mut store = Store::open_in_memory().expect("store");
+        let at = "2026-11-22T04:00:00Z";
+        assert!(
+            store
+                .record_session_conclusion("superbot", "superbot", " \n\t ", at)
+                .expect("empty")
+                .is_none()
+        );
+        assert!(store.memories(Some("session"), None).expect("rows").is_empty());
+        let long = "字".repeat(900);
+        let memory = store
+            .record_session_conclusion("superbot", "superbot", &long, at)
+            .expect("long")
+            .expect("memory");
+        assert_eq!(memory.text.chars().count(), 600);
     }
 }

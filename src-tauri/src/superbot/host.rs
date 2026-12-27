@@ -88,6 +88,29 @@ impl Backend for HostBackend {
         self.notify_output(message_id, text, true);
     }
 
+    fn record_conclusion(&self, text: &str) {
+        let Some(state) = self.app.try_state::<SessionState>() else {
+            return;
+        };
+        let body = actions::redact_text(text, 600);
+        if body.trim().is_empty() {
+            return;
+        }
+        let at = anvil_session::clock::now_rfc3339();
+        let outcome = state.with_writer(|service| {
+            service
+                .store_mut()
+                .record_session_conclusion("superbot", "superbot", &body, &at)
+                .map(|_| ())
+                .map_err(|error| error.to_wire().to_string())
+        });
+        if let Err(error) = outcome {
+            // Failure only reaches the host log; never the reply or a timeline
+            // message, and the log carries the error code, not the answer text.
+            self.log(&format!("superbot: record session conclusion failed: {error}"));
+        }
+    }
+
     fn tick_subagent(&self, _task_id: &str, run_id: &str) -> Result<SubagentTick, String> {
         let Some(state) = self.app.try_state::<SessionState>() else {
             return Err("superbot: session service is not ready".to_string());

@@ -13,7 +13,9 @@ use anvil_catalog::Store;
 use anvil_catalog::channel::{ChannelPeerRecord, ChannelRecord};
 use anvil_catalog::connector;
 use anvil_catalog::model::{AgentDraft, AgentRecord, ModelRecord};
-use anvil_session::memory::PROMPT_BUDGET;
+use anvil_session::memory::{
+    MemoryDraft, PROMPT_BUDGET, normalize_kind, normalize_text, rank_memories,
+};
 use anvil_session::model::{Role, SessionStatus, THINKING_LEVELS};
 use anvil_session::schedule::{self, ScheduleDraft, ScheduleTarget};
 use anvil_session::SessionQuery;
@@ -26,8 +28,8 @@ use super::redact_output;
 
 use super::pending::{self, ACTION_TTL_MS, Pending};
 use super::schema::{
-    self, bounded_params, only_keys, optional_i64, optional_limit, optional_text, object_args,
-    preview_json, redact_text, redact_value, required_prompt, required_text, truncate,
+    self, bounded_params, only_keys, optional_bool, optional_i64, optional_limit, optional_text,
+    object_args, preview_json, redact_text, redact_value, required_prompt, required_text, truncate,
 };
 
 /// The only host side effects the action layer cannot do directly from a
@@ -314,6 +316,7 @@ pub(super) fn prepare_with_gate(
         "create_session" => prepare_create_session(session, &map)?,
         "send_existing_session" => prepare_send_existing(session, &map)?,
         "search_memory" => prepare_search_memory(&map)?,
+        "save_memory" => prepare_save_memory(&map)?,
         "list_connectors" => prepare_list_connectors(&map)?,
         "read_connector" | "write_connector" => prepare_connector(session, name, &map)?,
         "list_schedules" => prepare_list_schedules(&map)?,
@@ -407,6 +410,7 @@ pub(super) fn execute_with_task(
             execute_send_existing(session, args, &record.preconditions)
         }
         "search_memory" => execute_search_memory(session, args),
+        "save_memory" => execute_save_memory(session, args, &record.preconditions),
         "list_connectors" => execute_list_connectors(session),
         "read_connector" | "write_connector" => execute_connector(
             session,
@@ -699,6 +703,35 @@ fn prepare_search_memory(map: &Map<String, Value>) -> Result<Draft, String> {
         json!({ "action": "search_memory" }),
         format!("只读检索用户长期记忆（关键字：{}，最多 {limit} 条，遵守注入开关）。", if query.is_empty() { "全部" } else { &query }),
     ))
+}
+
+fn prepare_save_memory(map: &Map<String, Value>) -> Result<Draft, String> {
+    let raw = required_text(map, "text", 500)?;
+    let text = normalize_text(&redact_text(&raw, 500));
+    if text.is_empty() {
+        return Err("text must contain a memory after redaction".to_string());
+    }
+    let kind = normalize_kind(&optional_text(map, "kind", 32)?.unwrap_or_default());
+    let pinned = optional_bool(map, "pinned", false)?;
+    let text_digest = subagent::sha256_hex(text.as_bytes());
+    let text_chars = text.chars().count() as i64;
+    let preview_text = truncate(&text, 300);
+    let preview = format!(
+        "保存长期记忆（需确认）：类型 {kind}，{}，内容：{preview_text}。仅保存用户明确要求记住的长期记忆。",
+        if pinned { "置顶" } else { "不置顶" }
+    );
+    let args = json!({ "text": text, "kind": kind, "pinned": pinned });
+    let preconditions = json!({
+        "action": "save_memory",
+        "scope": "user",
+        "agentId": "superbot",
+        "source": "agent",
+        "kind": kind,
+        "pinned": pinned,
+        "textDigest": text_digest,
+        "textChars": text_chars,
+    });
+    Ok(draft(args, preconditions, preview))
 }
 
 fn prepare_list_connectors(_map: &Map<String, Value>) -> Result<Draft, String> {
@@ -1574,14 +1607,14 @@ fn execute_search_memory(
     session: &SessionState,
     args: &Map<String, Value>,
 ) -> Result<Value, String> {
-    let query = optional_text(args, "query", 120)?;
+    let query = optional_text(args, "query", 120)?.unwrap_or_default();
     let limit = optional_limit(args, "limit", 5, 1, 20)?;
     let (settings, rows) = session.with_reader(|store| {
         let settings = store
             .memory_settings()
             .map_err(|error| error.to_wire().to_string())?;
         let rows = store
-            .memories(Some("user"), query.as_deref())
+            .memories(Some("user"), None)
             .map_err(|error| error.to_wire().to_string())?;
         Ok((settings, rows))
     })?;
@@ -1600,18 +1633,19 @@ fn execute_search_memory(
         .into_iter()
         .filter(|row| row.scope == "user" && row.enabled)
         .collect();
-    let total = enabled.len();
+    let total = rank_memories(&enabled, &query, usize::MAX, usize::MAX).len();
+    let selected = rank_memories(&enabled, &query, limit, PROMPT_BUDGET);
+    let entries: Vec<String> = selected
+        .iter()
+        .take(limit.min(5))
+        .map(|row| {
+            let kind = truncate(&redact_text(&row.kind, 20), 20);
+            let text = truncate(&redact_text(&row.text, 60), 60);
+            format!("{kind}：{text}")
+        })
+        .collect();
     let mut summary = format!("记忆检索：匹配 {total} 条");
-    if total > 0 {
-        let entries: Vec<String> = enabled
-            .iter()
-            .take(limit.min(5))
-            .map(|row| {
-                let kind = truncate(&redact_text(&row.kind, 20), 20);
-                let text = truncate(&redact_text(&row.text, 60), 60);
-                format!("{kind}：{text}")
-            })
-            .collect();
+    if total > 0 && !entries.is_empty() {
         summary.push_str(&format!("（显示 {} 条）：{}", entries.len(), entries.join(" ｜ ")));
         if total > entries.len() {
             summary.push_str("…");
@@ -1619,9 +1653,8 @@ fn execute_search_memory(
     } else {
         summary.push_str("（无）");
     }
-    let memories: Vec<Value> = enabled
+    let memories: Vec<Value> = selected
         .into_iter()
-        .take(limit)
         .map(|row| {
             json!({
                 "id": row.id,
@@ -1633,13 +1666,67 @@ fn execute_search_memory(
             })
         })
         .collect();
+    let truncated = total > memories.len();
     Ok(json!({
         "ok": true,
         "action": "search_memory",
         "inject": true,
         "memories": memories,
-        "truncated": total > limit,
+        "truncated": truncated,
         "summary": truncate(&summary, 600),
+    }))
+}
+
+fn execute_save_memory(
+    session: &SessionState,
+    args: &Map<String, Value>,
+    preconditions: &Value,
+) -> Result<Value, String> {
+    let raw = required_text(args, "text", 500)?;
+    let text = normalize_text(&raw);
+    if text.is_empty() {
+        return Err("text must contain a memory".to_string());
+    }
+    let kind = normalize_kind(&optional_text(args, "kind", 32)?.unwrap_or_default());
+    let pinned = optional_bool(args, "pinned", false)?;
+    let digest = subagent::sha256_hex(text.as_bytes());
+    let chars = text.chars().count() as i64;
+    if preconditions.get("action").and_then(Value::as_str) != Some("save_memory")
+        || preconditions.get("scope").and_then(Value::as_str) != Some("user")
+        || preconditions.get("agentId").and_then(Value::as_str) != Some("superbot")
+        || preconditions.get("source").and_then(Value::as_str) != Some("agent")
+        || preconditions.get("kind").and_then(Value::as_str) != Some(kind.as_str())
+        || preconditions.get("pinned") != Some(&json!(pinned))
+        || preconditions.get("textDigest").and_then(Value::as_str) != Some(digest.as_str())
+        || preconditions.get("textChars").and_then(Value::as_i64) != Some(chars)
+    {
+        return Err("prepared memory binding is inconsistent; confirm again".to_string());
+    }
+    let at = anvil_session::clock::now_rfc3339();
+    let saved = session.with_writer(|service| {
+        service
+            .store_mut()
+            .add_memory(
+                &MemoryDraft {
+                    scope: "user".to_string(),
+                    session_id: String::new(),
+                    agent_id: "superbot".to_string(),
+                    kind: kind.clone(),
+                    text: text.clone(),
+                    source: "agent".to_string(),
+                    pinned,
+                },
+                &at,
+            )
+            .map_err(|error| error.to_wire().to_string())
+    })?;
+    Ok(json!({
+        "ok": true,
+        "action": "save_memory",
+        "summary": format!("已保存记忆（{}）", saved.kind),
+        "memoryId": saved.id,
+        "kind": saved.kind,
+        "pinned": saved.pinned,
     }))
 }
 
@@ -2306,32 +2393,29 @@ pub(super) fn context_with(session: &SessionState, query: &str) -> Value {
                 "notice": "memory injection is disabled in settings",
             }));
         }
-        let needle = (!query.is_empty()).then_some(query.as_str());
         let rows = store
-            .memories(Some("user"), needle)
+            .memories(Some("user"), None)
             .map_err(|error| error.to_wire().to_string())?;
-        let total = rows.iter().filter(|row| row.scope == "user" && row.enabled).count();
-        let mut used = 0usize;
-        let mut memories = Vec::new();
-        for row in rows.into_iter().filter(|row| row.scope == "user" && row.enabled) {
-            if memories.len() >= 5 {
-                break;
-            }
-            let text = redact_text(&row.text, 800);
-            let cost = text.chars().count();
-            if used + cost > PROMPT_BUDGET {
-                break;
-            }
-            used += cost;
-            memories.push(json!({
-                "id": row.id,
-                "kind": row.kind,
-                "text": text,
-                "pinned": row.pinned,
-                "updatedAt": row.updated_at,
-                "source": "user_memory",
-            }));
-        }
+        let enabled: Vec<_> = rows
+            .into_iter()
+            .filter(|row| row.scope == "user" && row.enabled)
+            .collect();
+        let total = rank_memories(&enabled, &query, usize::MAX, usize::MAX).len();
+        let selected = rank_memories(&enabled, &query, 5, PROMPT_BUDGET);
+        let memories: Vec<Value> = selected
+            .into_iter()
+            .map(|row| {
+                let text = redact_text(&row.text, 800);
+                json!({
+                    "id": row.id,
+                    "kind": row.kind,
+                    "text": text,
+                    "pinned": row.pinned,
+                    "updatedAt": row.updated_at,
+                    "source": "user_memory",
+                })
+            })
+            .collect();
         Ok(json!({
             "ok": true,
             "inject": true,
