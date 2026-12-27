@@ -1915,6 +1915,10 @@ fn pi_child_is_isolated_and_only_outputs_structured_data() {
     assert!(!args.iter().any(|arg| arg == "--tools"), "{args:?}");
     assert!(!args.iter().any(|arg| arg == "--skill"), "{args:?}");
     assert!(!args.iter().any(|arg| arg == "--model"), "uses the local pi default model: {args:?}");
+    assert!(
+        !args.iter().any(|arg| arg.starts_with('@')),
+        "a turn without image attachments must keep the old argv: {args:?}"
+    );
     assert_eq!(
         command.get_envs().find(|(key, _)| *key == "PI_CODING_AGENT_DIR").and_then(|(_, value)| value),
         Some(std::ffi::OsStr::new(bundle.agent_dir.as_os_str()))
@@ -1966,6 +1970,50 @@ fn pi_child_is_isolated_and_only_outputs_structured_data() {
 
     // Plain text stream (not structured): parse_plan rejects, no execution.
     assert!(pi::parse_plan("just prose").is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pi_command_passes_image_attachments_before_prompt_and_keeps_plain_argv() {
+    let dir = test_dir("pi-attach-args");
+    let node = dir.join("node");
+    let cli = dir.join("cli.js");
+    std::fs::write(&node, "node").unwrap();
+    std::fs::write(&cli, "cli").unwrap();
+    let bundle = fake_bundle(&dir, &node, &cli);
+    let plain = pi::command(&bundle, "SYS", "PROMPT");
+    let plain_args: Vec<String> = plain
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let same = pi::command_with_attachments(&bundle, "SYS", "PROMPT", &[]);
+    let same_args: Vec<String> = same
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(plain_args, same_args, "empty attachments must keep old argv");
+
+    let images = vec![
+        PathBuf::from("/tmp/red shot.png"),
+        PathBuf::from("/tmp/another image.png"),
+    ];
+    let command = pi::command_with_attachments(&bundle, "SYS", "PROMPT", &images);
+    let args: Vec<String> = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let tail = &args[args.len() - 3..];
+    assert_eq!(
+        tail,
+        [
+            "@/tmp/red shot.png".to_owned(),
+            "@/tmp/another image.png".to_owned(),
+            "PROMPT".to_owned()
+        ],
+        "each attachment must stay one argv entry before the prompt: {args:?}"
+    );
+    assert!(!args.iter().any(|arg| arg == "--tools"), "{args:?}");
+    assert!(!args.iter().any(|arg| arg == "--approve"), "{args:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

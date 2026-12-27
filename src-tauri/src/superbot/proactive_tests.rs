@@ -665,6 +665,7 @@ fn content_mode_without_meaningful_content_makes_no_model_call() {
             role: "system".into(),
             text: "系统记录".into(),
             at: start,
+            attachments: Vec::new(),
         });
     }
     assert!(superbot.tick(start + 60 * 60_000, 480).unwrap().is_none());
@@ -683,6 +684,7 @@ fn content_mode_without_meaningful_content_makes_no_model_call() {
             role: "user".into(),
             text: "请帮我安排今天的报价对比".into(),
             at: start + 60 * 60_000,
+            attachments: Vec::new(),
         });
     }
     reasoner.push_value(json!({ "reply": "报价对比还没开始，下一步可以先确认范围。" }));
@@ -982,6 +984,7 @@ fn proactive_prompt_is_bounded_redacted_and_uses_related_memory() {
             role: "user".into(),
             text: "旧消息被摘要覆盖".into(),
             at: 1,
+            attachments: Vec::new(),
         });
         for index in 1..=18 {
             inner.messages.push(Message {
@@ -989,6 +992,7 @@ fn proactive_prompt_is_bounded_redacted_and_uses_related_memory() {
                 role: if index % 2 == 0 { "assistant" } else { "user" }.into(),
                 text: format!("历史消息 {index}"),
                 at: 1 + index as i64,
+                attachments: Vec::new(),
             });
         }
         inner.messages.push(Message {
@@ -999,12 +1003,14 @@ fn proactive_prompt_is_bounded_redacted_and_uses_related_memory() {
                 "很长".repeat(600)
             ),
             at: 100,
+            attachments: Vec::new(),
         });
         inner.messages.push(Message {
             id: "m20".into(),
             role: "user".into(),
             text: "最新用户需求：确认含税报价和交期".into(),
             at: 101,
+            attachments: Vec::new(),
         });
         inner.pending.push(Pending {
             id: "pending-real".into(),

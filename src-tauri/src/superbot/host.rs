@@ -217,10 +217,11 @@ struct BundledPiReasoner {
 impl Reasoner for BundledPiReasoner {
     fn reason(&self, request: &ReasonRequest) -> Result<String, String> {
         let bundle = self.backend.bundled_pi()?;
-        let stream = pi::run_with_cancel(
+        let stream = pi::run_with_attachments_with_cancel(
             &bundle,
             &request.system,
             &request.prompt,
+            &request.attachments,
             Duration::from_millis(pi::PI_TIMEOUT_MS),
             &self.cancel,
         )?;

@@ -344,6 +344,7 @@ fn choose_pending_rejects_disabled_and_full_queue_without_touching_pending() {
             inner.queue_user.push_back(QueuedInput {
                 text: format!("queued-{index}"),
                 at: now,
+                attachments: Vec::new(),
             });
         }
     }

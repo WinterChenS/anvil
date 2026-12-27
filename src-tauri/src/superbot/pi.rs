@@ -7,6 +7,7 @@
 //! sees and which host operations to request; the host validates every field.
 
 use std::io::Read;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -146,6 +147,18 @@ pub(crate) struct Plan {
 /// `bundle` is the installer's own runtime: `node <cli>` with the Anvil agent
 /// directory pinned. The model is the local Pi default (no `--model` override).
 pub(crate) fn command(bundle: &BundledPi, system: &str, prompt: &str) -> Command {
+    command_with_attachments(bundle, system, prompt, &[])
+}
+
+/// Same isolated turn, with image paths appended as `@<absolute-path>` CLI
+/// file arguments ahead of the prompt. Each path stays one argv entry, even
+/// when it contains spaces.
+pub(crate) fn command_with_attachments(
+    bundle: &BundledPi,
+    system: &str,
+    prompt: &str,
+    attachments: &[PathBuf],
+) -> Command {
     let mut command = bundle.command();
     command
         .current_dir(&bundle.root)
@@ -170,8 +183,11 @@ pub(crate) fn command(bundle: &BundledPi, system: &str, prompt: &str) -> Command
         .arg("--no-session")
         .arg("--no-tools")
         .arg("--system-prompt")
-        .arg(system)
-        .arg(prompt);
+        .arg(system);
+    for path in attachments {
+        command.arg(format!("@{}", path.to_string_lossy()));
+    }
+    command.arg(prompt);
     // No background-worker, bridge or skill authorization travels by env.
     command.env("ANVIL_WORKER_DIR", "");
     command
@@ -186,10 +202,12 @@ pub(crate) fn run(
     prompt: &str,
     timeout: Duration,
 ) -> Result<String, String> {
-    run_bounded(bundle, system, prompt, timeout, None)
+    run_bounded(bundle, system, prompt, &[], timeout, None)
 }
 
-/// Same turn, additionally interrupted promptly when the host exits.
+/// Same turn, additionally interrupted promptly when the host exits. Kept as
+/// the attachment-free wrapper for existing tests and callers.
+#[allow(dead_code)]
 pub(crate) fn run_with_cancel(
     bundle: &BundledPi,
     system: &str,
@@ -197,18 +215,42 @@ pub(crate) fn run_with_cancel(
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
-    run_bounded(bundle, system, prompt, timeout, Some(cancel))
+    run_bounded(bundle, system, prompt, &[], timeout, Some(cancel))
+}
+
+/// Attachment-aware turn without host cancellation.
+pub(crate) fn run_with_attachments(
+    bundle: &BundledPi,
+    system: &str,
+    prompt: &str,
+    attachments: &[PathBuf],
+    timeout: Duration,
+) -> Result<String, String> {
+    run_bounded(bundle, system, prompt, attachments, timeout, None)
+}
+
+/// Attachment-aware turn, interrupted promptly when the host exits.
+pub(crate) fn run_with_attachments_with_cancel(
+    bundle: &BundledPi,
+    system: &str,
+    prompt: &str,
+    attachments: &[PathBuf],
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    run_bounded(bundle, system, prompt, attachments, timeout, Some(cancel))
 }
 
 fn run_bounded(
     bundle: &BundledPi,
     system: &str,
     prompt: &str,
+    attachments: &[PathBuf],
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<String, String> {
     let prompt = truncate_chars(prompt, MAX_PROMPT_CHARS);
-    let mut command = command(bundle, system, &prompt);
+    let mut command = command_with_attachments(bundle, system, &prompt, attachments);
     let mut child = command
         .spawn()
         .map_err(|error| format!("superbot: pi spawn failed: {error}"))?;

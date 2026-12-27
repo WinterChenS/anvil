@@ -1389,6 +1389,7 @@ fn goal_text_redaction_and_truncation_across_state_snapshot_and_prompt() {
     let prompt = superbot.build_prompt(&QueuedInput {
         text: "现在进度如何".to_string(),
         at: update_at + 1,
+        attachments: Vec::new(),
     });
     assert!(prompt.contains("【长期目标】"), "{prompt}");
     assert!(prompt.contains("***"), "redaction marker missing in prompt");
@@ -1407,6 +1408,7 @@ fn build_prompt_includes_bounded_redacted_open_goals_in_order() {
     let empty_prompt = superbot.build_prompt(&QueuedInput {
         text: "你好".to_string(),
         at: START,
+        attachments: Vec::new(),
     });
     assert!(
         empty_prompt.contains("【长期目标】\n（无）"),
@@ -1483,6 +1485,7 @@ fn build_prompt_includes_bounded_redacted_open_goals_in_order() {
     let prompt = superbot.build_prompt(&QueuedInput {
         text: "看下长期目标".to_string(),
         at: START + 10,
+        attachments: Vec::new(),
     });
     let pending_pos = prompt.find("【未决事项】").expect("pending section");
     let goals_pos = prompt.find("【长期目标】").expect("goals section");
@@ -1540,6 +1543,7 @@ fn build_prompt_includes_bounded_redacted_open_goals_in_order() {
     let prompt = superbot.build_prompt(&QueuedInput {
         text: "目标列表".to_string(),
         at: START + 100,
+        attachments: Vec::new(),
     });
     let goal_section = prompt
         .split("【长期目标】")
@@ -1581,6 +1585,7 @@ fn proactive_prompt_includes_open_goals_redacted_and_uses_goal_title_query() {
             role: "user".to_string(),
             text: "请帮我跟进发布".to_string(),
             at: now,
+            attachments: Vec::new(),
         });
         inner.goals.push(Goal {
             id: "goal-active".to_string(),
@@ -1708,6 +1713,7 @@ fn proactive_prompt_with_max_content_and_many_goals_stays_within_budget() {
             role: "user".to_string(),
             text: "被摘要覆盖".to_string(),
             at: 0,
+            attachments: Vec::new(),
         });
         for index in 1..=20 {
             inner.messages.push(Message {
@@ -1715,6 +1721,7 @@ fn proactive_prompt_with_max_content_and_many_goals_stays_within_budget() {
                 role: if index % 2 == 0 { "assistant" } else { "user" }.to_string(),
                 text: format!("消息 {index} {}", "内容".repeat(400)),
                 at: index as i64,
+                attachments: Vec::new(),
             });
         }
         inner.pending.push(Pending {

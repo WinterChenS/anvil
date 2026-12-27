@@ -270,6 +270,7 @@ fn push_message(inner: &mut Inner, role: &str, text: String, at: i64) -> String 
         role: role.to_string(),
         text,
         at,
+        attachments: Vec::new(),
     });
     id
 }
@@ -371,24 +372,28 @@ fn estimate_tokens_and_context_snapshot_defaults_are_honest() {
                 role: "user".into(),
                 text: "aa".into(),
                 at: now,
+                attachments: Vec::new(),
             },
             Message {
                 id: "m-2".into(),
                 role: "assistant".into(),
                 text: "bbb".into(),
                 at: now + 1,
+                attachments: Vec::new(),
             },
             Message {
                 id: "m-3".into(),
                 role: "user".into(),
                 text: "cccc".into(),
                 at: now + 2,
+                attachments: Vec::new(),
             },
             Message {
                 id: "m-4".into(),
                 role: "assistant".into(),
                 text: "ddddd".into(),
                 at: now + 3,
+                attachments: Vec::new(),
             },
         ];
         inner.context_summary = Some(ContextSummary {
@@ -851,6 +856,7 @@ fn auto_compaction_merges_previous_summary_and_emits_marker() {
     let prompt = sb.build_prompt(&QueuedInput {
         text: "下一轮".into(),
         at: now + 200,
+        attachments: Vec::new(),
     });
     assert!(prompt.contains("【早期上下文摘要】"));
     assert!(prompt.contains("合并后摘要 MERGED"));
@@ -990,6 +996,7 @@ fn prompt_uses_summary_and_uncompacted_messages_with_fallbacks_and_bounds() {
                 role: if index % 2 == 0 { "user" } else { "assistant" }.into(),
                 text,
                 at: now + index as i64,
+                attachments: Vec::new(),
             });
         }
         inner.context_summary = Some(ContextSummary {
@@ -1006,6 +1013,7 @@ fn prompt_uses_summary_and_uncompacted_messages_with_fallbacks_and_bounds() {
     let input = QueuedInput {
         text: "当前问题".into(),
         at: now + 100,
+        attachments: Vec::new(),
     };
     let prompt = sb.build_prompt(&input);
     let order = [

@@ -464,6 +464,10 @@ struct TurnMeta {
     system_kind: String,
     system_len: usize,
     prompt_len: usize,
+    /// Number of image paths passed natively to Pi for this turn.
+    attachment_count: usize,
+    attachment_section_present: bool,
+    attachment_section_len: usize,
     summary_section_present: bool,
     summary_section_len: usize,
     timeline_lines: usize,
@@ -522,6 +526,13 @@ impl Reasoner for RealReasoner {
         };
         let system_len = request.system.chars().count();
         let prompt_len = request.prompt.chars().count();
+        let attachment_count = request.attachments.len();
+        let attachment_section = prompt_section(&request.prompt, "用户附件");
+        let attachment_section_present =
+            attachment_section.is_some_and(|text| !text.is_empty() && text != "（无）");
+        let attachment_section_len = attachment_section
+            .map(|text| text.chars().count())
+            .unwrap_or(0);
         let summary_section = prompt_section(&request.prompt, "早期上下文摘要");
         let summary_section_present =
             summary_section.is_some_and(|text| !text.is_empty() && text != "（无）");
@@ -534,7 +545,13 @@ impl Reasoner for RealReasoner {
         let goal_section = prompt_section(&request.prompt, "长期目标");
         let goal_section_present =
             goal_section.is_some_and(|text| !text.is_empty() && text != "（无）");
-        let stream = match pi::run(&self.bundle, &request.system, &request.prompt, self.timeout) {
+        let stream = match pi::run_with_attachments(
+            &self.bundle,
+            &request.system,
+            &request.prompt,
+            &request.attachments,
+            self.timeout,
+        ) {
             Ok(stream) => stream,
             Err(error) => {
                 let class = safe_pi_error(&error);
@@ -545,6 +562,9 @@ impl Reasoner for RealReasoner {
                     system_kind: system_kind.to_string(),
                     system_len,
                     prompt_len,
+                    attachment_count,
+                    attachment_section_present,
+                    attachment_section_len,
                     summary_section_present,
                     summary_section_len,
                     timeline_lines,
@@ -569,6 +589,9 @@ impl Reasoner for RealReasoner {
             system_kind: system_kind.to_string(),
             system_len,
             prompt_len,
+            attachment_count,
+            attachment_section_present,
+            attachment_section_len,
             summary_section_present,
             summary_section_len,
             timeline_lines,
@@ -1501,6 +1524,7 @@ fn seed_context_timeline(scratch: &Scratch, start: i64) {
             role: role.to_string(),
             text: format!("【合成消息 {index}】{}", filler.repeat(repeats)),
             at: start - 8_000 + index as i64 * 1_000,
+            attachments: Vec::new(),
         });
     }
     let total_chars: usize = state
@@ -1522,6 +1546,7 @@ fn seed_proactive_state(scratch: &Scratch, start: i64) {
         role: "user".into(),
         text: "【合成消息】我接下来要推进季度报告的三个步骤：收集季度数据、撰写报告初稿、复核并提交。请在合适的时候提醒我下一步该做什么。".into(),
         at: start - 10_000,
+        attachments: Vec::new(),
     });
     state.goals.push(store::Goal {
         id: "goal-seed-1".into(),
@@ -2293,5 +2318,247 @@ fn real_proactive_content_reply_end_to_end() {
         pi::MAX_PROACTIVE_REPLY_CHARS,
         reasoner.calls(),
         backend_state.emits.load(Ordering::SeqCst)
+    );
+}
+
+const REAL_ATTACH_TOKEN: &str = "ANVIL-ATTACH-TOKEN-4821";
+const REAL_RED_PNG_HEX: &str = "89504e470d0a1a0a0000000d4948445200000040000000400802000000250be6890000004b4944415478daedcf410900000800b1eb5f5a23f816062bb0a65e4b404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040e0b2a9dcf0e260e8b9f70000000049454e44ae426082";
+
+fn solid_red_png() -> Vec<u8> {
+    fn nibble(byte: u8) -> u8 {
+        match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            b'A'..=b'F' => byte - b'A' + 10,
+            _ => panic!("invalid hex digit"),
+        }
+    }
+    REAL_RED_PNG_HEX
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| (nibble(pair[0]) << 4) | nibble(pair[1]))
+        .collect()
+}
+
+#[test]
+#[ignore = "requires local magpie deepseek-v4.1-flash endpoint + staged bundle"]
+fn real_attachments_file_and_image_reach_model_end_to_end() {
+    preflight_endpoint();
+    let scratch = Scratch::new("attachments");
+    let bundle = staged_bundle(&scratch.agent_dir());
+    let attachment_dir = scratch.root().join("attachments dir");
+    std::fs::create_dir_all(&attachment_dir).expect("create attachment dir");
+    let text_path = attachment_dir.join("notes 1.txt");
+    std::fs::write(
+        &text_path,
+        format!("Anvil 附件合成测试文件。唯一令牌是 {REAL_ATTACH_TOKEN}。\n"),
+    )
+    .expect("write text attachment");
+    let image_path = attachment_dir.join("red image.png");
+    let png = solid_red_png();
+    std::fs::write(&image_path, &png).expect("write image attachment");
+    let text_canonical = std::fs::canonicalize(&text_path)
+        .expect("canonicalize text attachment")
+        .to_string_lossy()
+        .into_owned();
+    let image_canonical = std::fs::canonicalize(&image_path)
+        .expect("canonicalize image attachment")
+        .to_string_lossy()
+        .into_owned();
+    let text_bytes = std::fs::metadata(&text_path).expect("text metadata").len();
+    let png_bytes = png.len() as u64;
+
+    let (backend, backend_state) = RealModelBackend::new(bundle.clone());
+    let reasoner = Arc::new(RealReasoner::new(bundle, Duration::from_secs(180)));
+    let backend_trait: Arc<dyn Backend> = backend.clone();
+    let reasoner_trait: Arc<dyn Reasoner> = reasoner.clone();
+    let start = 1_700_000_000_000;
+    let superbot = Superbot::new(scratch.data_dir(), backend_trait, reasoner_trait, start);
+    let _guard = ShutdownGuard(Arc::clone(&superbot));
+    superbot
+        .command(
+            json!({ "type": "configure", "enabled": true, "proactive": false, "idleMinutes": 60 }),
+            start,
+        )
+        .expect("configure coordinator");
+    let prompt_text = "【测试】请阅读我附加的文件 [文件1] 并查看图片 [图片1]。请只输出 JSON，operations 必须是空数组：{\"reply\":\"...\",\"operations\":[]}。reply 中必须包含文件 [文件1] 里的唯一令牌，以及图片 [图片1] 的主色调中文颜色词（例如 红/蓝）。不要请求任何操作，不要提问，不要请我确认。";
+    let after_send = superbot
+        .command(
+            json!({
+                "type": "send",
+                "text": prompt_text,
+                "attachments": [
+                    { "kind": "file", "path": text_path.to_string_lossy(), "name": "notes 1.txt", "label": "[文件1]" },
+                    { "kind": "file", "path": image_path.to_string_lossy(), "name": "red image.png", "label": "[图片1]" }
+                ]
+            }),
+            start,
+        )
+        .expect("send attachment turn");
+    assert_eq!(after_send["messages"][0]["role"], json!("user"));
+
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let completed = loop {
+        let snapshot = superbot.snapshot(start).expect("snapshot");
+        let idle = snapshot["busy"] == json!(false);
+        let assistant = snapshot["messages"].as_array().is_some_and(|messages| {
+            messages
+                .iter()
+                .any(|message| message["role"] == json!("assistant"))
+        });
+        let system_error = has_system_message(&snapshot);
+        if idle && (assistant || system_error) {
+            break assistant && !system_error;
+        }
+        if Instant::now() >= deadline {
+            panic!("real coordinator did not finish the attachment turn within 180s");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    let snapshot = superbot.snapshot(start).expect("snapshot");
+    let turns = reasoner.turns();
+    assert_eq!(
+        reasoner.calls(),
+        1,
+        "real reasoner must be invoked exactly once for one attachment turn"
+    );
+    assert!(
+        completed,
+        "attachment turn did not complete cleanly: roles={:?} turns={:?}",
+        message_roles(&snapshot),
+        turns
+    );
+    let turn = turns.last().expect("real reasoner turn metadata");
+    assert!(turn.ok, "real reasoner turn failed: {}", turn.error_class);
+    assert_eq!(turn.provider, PROVIDER, "unexpected provider metadata");
+    assert_eq!(turn.model, MODEL_ID, "unexpected model metadata");
+    assert_eq!(turn.stop_reason, "stop", "completion did not stop normally");
+    assert!(
+        turn.json_ok,
+        "model output was not valid plan: {}",
+        turn.parse_error_class
+    );
+    assert!(
+        turn.op_kinds.is_empty(),
+        "attachment turn must not request operations: {:?}",
+        turn.op_kinds
+    );
+    assert_eq!(
+        turn.attachment_count, 1,
+        "only the image path reaches Pi as a native attachment; text is inlined in the prompt"
+    );
+    assert!(
+        turn.attachment_section_present,
+        "prompt must carry the attachment metadata section"
+    );
+    assert!(turn.attachment_section_len > 0);
+    assert!(turn.input_tokens > 0 && turn.output_tokens > 0);
+
+    assert!(
+        !has_system_message(&snapshot),
+        "coordinator recorded a system error: roles={:?}",
+        message_roles(&snapshot)
+    );
+    assert_eq!(
+        message_roles(&snapshot),
+        vec!["user", "assistant"],
+        "timeline must be the user input followed by one assistant reply"
+    );
+    let messages = snapshot["messages"].as_array().expect("messages array");
+    assert_eq!(messages[0]["text"].as_str(), Some(prompt_text));
+    let attachments = messages[0]["attachments"]
+        .as_array()
+        .expect("snapshot attachments");
+    assert_eq!(attachments.len(), 2);
+    assert_eq!(attachments[0]["kind"], json!("file"));
+    assert_eq!(attachments[0]["name"], json!("notes 1.txt"));
+    assert_eq!(attachments[0]["path"], json!(text_canonical));
+    assert_eq!(attachments[0]["label"], json!("[文件1]"));
+    assert_eq!(attachments[0]["bytes"], json!(text_bytes));
+    assert_eq!(attachments[1]["kind"], json!("file"));
+    assert_eq!(attachments[1]["name"], json!("red image.png"));
+    assert_eq!(attachments[1]["path"], json!(image_canonical));
+    assert_eq!(attachments[1]["label"], json!("[图片1]"));
+    assert_eq!(attachments[1]["bytes"], json!(png_bytes));
+
+    let reply = messages[1]["text"].as_str().unwrap_or("");
+    assert!(
+        reply.to_uppercase().contains(REAL_ATTACH_TOKEN),
+        "assistant reply did not include the file token (reply_len={})",
+        reply.chars().count()
+    );
+    assert!(
+        reply.contains('红') || reply.to_lowercase().contains("red"),
+        "assistant reply did not include the red color word (reply_len={})",
+        reply.chars().count()
+    );
+    assert!(reply.chars().count() <= 400, "reply should stay concise");
+
+    assert!(
+        backend_state.prepare_calls.lock().unwrap().is_empty(),
+        "attachment turn must not prepare host actions"
+    );
+    assert!(
+        backend_state.execute_calls.lock().unwrap().is_empty(),
+        "attachment turn must not execute host actions"
+    );
+    assert_eq!(backend_state.browser_calls.load(Ordering::SeqCst), 0);
+    let logs = backend_state.logs.lock().unwrap().clone();
+    assert!(logs.is_empty(), "unexpected coordinator logs: {logs:?}");
+
+    let state_text = std::fs::read_to_string(store::state_file(&scratch.data_dir()))
+        .expect("read persisted attachment state");
+    let persisted: Value = serde_json::from_str(&state_text).expect("parse persisted state");
+    let persisted_messages = persisted["messages"].as_array().expect("persisted messages");
+    assert_eq!(persisted_messages.len(), 2);
+    let persisted_attachments = persisted_messages[0]["attachments"]
+        .as_array()
+        .expect("persisted input attachments");
+    assert_eq!(persisted_attachments.len(), 2);
+    for attachment in persisted_attachments {
+        let object = attachment.as_object().expect("attachment object");
+        for key in object.keys() {
+            assert!(
+                matches!(key.as_str(), "kind" | "name" | "path" | "label" | "bytes"),
+                "unexpected persisted attachment field: {key}"
+            );
+        }
+        assert!(object.get("content").is_none());
+        assert!(object.get("text").is_none());
+    }
+    assert_eq!(persisted_messages[0]["text"].as_str(), Some(prompt_text));
+    let persisted_attachment_text =
+        serde_json::to_string(persisted_attachments).expect("serialize persisted attachments");
+    assert!(
+        !persisted_attachment_text.contains(REAL_ATTACH_TOKEN),
+        "attachment metadata must never carry file content"
+    );
+    assert!(
+        !persisted_attachment_text.contains("iVBOR") && !persisted_attachment_text.contains("89504e47"),
+        "attachment metadata must never carry image bytes"
+    );
+    assert!(
+        !state_text.contains(API_KEY_DUMMY),
+        "the dummy credential must never be persisted in state"
+    );
+
+    println!(
+        "REAL-MODEL SUMMARY test=real_attachments provider={} model={} stop={} json_ok=true operations={} elapsed_ms={} input_tokens={} output_tokens={} reasoning_tokens={} text_len={} reply_len={} attachment_count={} attachment_section_present={} attachment_section_len={} user_attachments={} persisted_attachments={} prepare_calls=0 execute_calls=0 browser_calls=0 logs=0",
+        turn.provider,
+        turn.model,
+        turn.stop_reason,
+        if turn.op_kinds.is_empty() { "none".to_owned() } else { turn.op_kinds.join(",") },
+        turn.elapsed_ms,
+        turn.input_tokens,
+        turn.output_tokens,
+        turn.reasoning_tokens,
+        turn.text_len,
+        turn.reply_len,
+        turn.attachment_count,
+        turn.attachment_section_present,
+        turn.attachment_section_len,
+        attachments.len(),
+        persisted_attachments.len()
     );
 }

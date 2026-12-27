@@ -11,6 +11,7 @@
 pub mod host;
 
 pub(crate) mod actions;
+mod attachments;
 pub(crate) mod browser;
 mod credential;
 mod pi;
@@ -21,6 +22,8 @@ pub(super) mod subagent;
 mod approval_history_tests;
 #[cfg(test)]
 mod attachment_tests;
+#[cfg(test)]
+mod input_attachment_tests;
 #[cfg(test)]
 mod context_tests;
 #[cfg(test)]
@@ -59,8 +62,8 @@ use serde_json::{Map, Value, json};
 
 use pi::Operation;
 use store::{
-    ApprovalHistory, Compaction, Config, ContextSummary, Followed, Goal, GoalStep, Message,
-    Pending, PendingChoice, Persisted, Task,
+    ApprovalHistory, Compaction, Config, ContextSummary, Followed, Goal, GoalStep, InputAttachment,
+    Message, Pending, PendingChoice, Persisted, Task,
 };
 
 /// Single approval lifetime, kept equal to the action layer's host TTL
@@ -166,6 +169,9 @@ pub(crate) trait Backend: Send + Sync {
 pub(crate) struct ReasonRequest {
     pub(crate) system: String,
     pub(crate) prompt: String,
+    /// Image paths attached natively to this model turn; empty for compaction,
+    /// proactive replies and turns without images.
+    pub(crate) attachments: Vec<PathBuf>,
 }
 
 /// Structured reasoning. Production runs the bundled Pi; tests script replies.
@@ -187,6 +193,7 @@ pub(crate) struct SubagentTick {
 struct QueuedInput {
     text: String,
     at: i64,
+    attachments: Vec<InputAttachment>,
 }
 
 #[derive(Debug, Clone)]
@@ -316,6 +323,7 @@ impl Inner {
         }
         for message in &mut self.messages {
             message.text = store::truncate_chars(&message.text, store::MAX_TEXT_CHARS);
+            store::bound_input_attachments(&mut message.attachments);
         }
         for task in &mut self.tasks {
             task.attachments.truncate(store::MAX_TASK_ATTACHMENTS);
@@ -796,6 +804,7 @@ impl Superbot {
                 role: "followup".to_string(),
                 text: store::truncate_chars(&followup_text(&candidate), store::MAX_TEXT_CHARS),
                 at: now,
+                attachments: Vec::new(),
             };
             inner.messages.push(message.clone());
             inner.followed.push(Followed {
@@ -864,6 +873,7 @@ impl Superbot {
         let request = ReasonRequest {
             system: pi::PROACTIVE_SYSTEM_PROMPT.to_string(),
             prompt,
+            attachments: Vec::new(),
         };
         let parsed = match self.reasoner.reason(&request) {
             Ok(output) => pi::parse_proactive_reply(&output),
@@ -911,6 +921,7 @@ impl Superbot {
                 role: "followup".to_string(),
                 text,
                 at: now,
+                attachments: Vec::new(),
             };
             inner.messages.push(message.clone());
             inner.bound();
@@ -1092,13 +1103,14 @@ impl Superbot {
     }
 
     fn command_send(&self, object: &Map<String, Value>, now: i64) -> Result<Value, String> {
-        let raw = object
-            .get("text")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "superbot: send 缺少字符串字段 text".to_string())?;
-        let text = store::clean_text(raw, store::MAX_TEXT_CHARS);
-        if text.is_empty() {
-            return Err("superbot: send 的 text 不能为空".to_string());
+        let text = match object.get("text") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(raw)) => store::clean_text(raw, store::MAX_TEXT_CHARS),
+            Some(_) => return Err("superbot: send 的 text 必须是字符串".to_string()),
+        };
+        let attachments = attachments::parse_input_attachments(object)?;
+        if text.is_empty() && attachments.is_empty() {
+            return Err("superbot: send 的 text 和附件不能同时为空".to_string());
         }
         {
             let mut inner = self.lock();
@@ -1114,11 +1126,16 @@ impl Superbot {
                 role: "user".to_string(),
                 text: text.clone(),
                 at: now,
+                attachments: attachments.clone(),
             });
             inner.bound();
             inner.last_activity_ms = now;
             inner.last_observed_ms = now;
-            inner.queue_user.push_back(QueuedInput { text, at: now });
+            inner.queue_user.push_back(QueuedInput {
+                text,
+                at: now,
+                attachments,
+            });
             self.persist(&inner);
         }
         self.wake_worker.notify_all();
@@ -1185,6 +1202,7 @@ impl Superbot {
                 role: "user".to_string(),
                 text: selected_text.clone(),
                 at: now,
+                attachments: Vec::new(),
             });
             inner.last_activity_ms = now;
             inner.last_observed_ms = now;
@@ -1192,6 +1210,7 @@ impl Superbot {
             inner.queue_user.push_back(QueuedInput {
                 text: selected_text,
                 at: now,
+                attachments: Vec::new(),
             });
             self.persist(&inner);
         }
@@ -1592,6 +1611,7 @@ impl Superbot {
             inner.queue_result.push_back(QueuedInput {
                 text: payload,
                 at,
+                attachments: Vec::new(),
             });
             inner.bound();
             self.persist(&inner);
@@ -1633,6 +1653,7 @@ impl Superbot {
             inner.queue_result.push_back(QueuedInput {
                 text: payload,
                 at,
+                attachments: Vec::new(),
             });
             inner.bound();
             self.persist(&inner);
@@ -1774,6 +1795,7 @@ impl Superbot {
         let request = ReasonRequest {
             system: String::from(pi::COMPACTION_SYSTEM_PROMPT),
             prompt,
+            attachments: Vec::new(),
         };
         let output = self.reasoner.reason(&request)?;
         let summary_text = pi::parse_summary(&output)?;
@@ -1822,10 +1844,11 @@ impl Superbot {
 
     fn run_turn(self: &Arc<Self>, input: &QueuedInput) {
         self.maybe_auto_compact(input.at);
-        let prompt = self.build_prompt(input);
+        let (prompt, images) = self.build_prompt_and_images(input);
         let request = ReasonRequest {
             system: pi::SYSTEM_PROMPT.to_string(),
             prompt,
+            attachments: images,
         };
         match self.reasoner.reason(&request) {
             Ok(text) => self.apply_plan_text(&text, input.at),
@@ -1840,6 +1863,11 @@ impl Superbot {
     }
 
     fn build_prompt(&self, input: &QueuedInput) -> String {
+        self.build_prompt_and_images(input).0
+    }
+
+    fn build_prompt_and_images(&self, input: &QueuedInput) -> (String, Vec<PathBuf>) {
+        let turn_attachments = attachments::prepare_turn_attachments(&input.attachments);
         let (summary, history, pending, tasks, approvals, goals) = {
             let inner = self.lock();
             let summary = inner.context_summary.clone();
@@ -1876,8 +1904,13 @@ impl Superbot {
         let context = self.backend.context(&input.text);
         let catalog = self.backend.catalog();
         let mut prompt = String::new();
+        let folded = anvil_session::context::fold(&input.text, &turn_attachments.prepared);
         prompt.push_str("【当前输入】\n");
-        prompt.push_str(&input.text);
+        prompt.push_str(&folded);
+        if !turn_attachments.section.is_empty() {
+            prompt.push_str("\n\n【用户附件】\n");
+            prompt.push_str(&turn_attachments.section);
+        }
 
         prompt.push_str("\n\n【活动任务】\n");
         let task_lines = prompt_task_lines(&tasks);
@@ -1969,7 +2002,10 @@ impl Superbot {
             &serde_json::to_string(&context).unwrap_or_default(),
             4_000,
         ));
-        store::truncate_chars(&prompt, MAX_PROMPT_CHARS)
+        (
+            store::truncate_chars(&prompt, MAX_PROMPT_CHARS),
+            turn_attachments.images,
+        )
     }
 
     /// Bounded, redacted prompt for the opt-in content-driven proactive reply.
@@ -2747,7 +2783,11 @@ impl Superbot {
                     inner.queue_result.pop_front();
                 }
                 let at = inner.last_observed_ms;
-                inner.queue_result.push_back(QueuedInput { text, at });
+                inner.queue_result.push_back(QueuedInput {
+                    text,
+                    at,
+                    attachments: Vec::new(),
+                });
                 wake = true;
             }
             inner.bound();
@@ -2888,6 +2928,7 @@ impl Superbot {
                 role: role.to_string(),
                 text: store::truncate_chars(&text, store::MAX_TEXT_CHARS),
                 at,
+                attachments: Vec::new(),
             });
             inner.bound();
             self.persist(&inner);

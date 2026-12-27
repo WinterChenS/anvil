@@ -306,6 +306,7 @@ fn prompt_includes_bounded_active_tasks_approvals_and_pending_options() {
     let input = QueuedInput {
         text: "帮我看下现在进度".to_string(),
         at: now,
+        attachments: Vec::new(),
     };
     let prompt = superbot.build_prompt(&input);
 
@@ -361,6 +362,7 @@ fn empty_state_prompt_stays_clear_and_small() {
     let prompt = superbot.build_prompt(&QueuedInput {
         text: "你好".to_string(),
         at: START,
+        attachments: Vec::new(),
     });
     for section in ["【活动任务】", "【待审批】", "【未决事项】", "【长期目标】"] {
         let position = prompt

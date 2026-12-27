@@ -27,6 +27,10 @@ pub(crate) const MAX_GOAL_STEPS: usize = 20;
 pub(crate) const MAX_GOAL_TITLE_CHARS: usize = 120;
 pub(crate) const MAX_GOAL_DESCRIPTION_CHARS: usize = 1_000;
 pub(crate) const MAX_GOAL_STEP_CHARS: usize = 200;
+pub(crate) const MAX_INPUT_ATTACHMENTS: usize = 8;
+pub(crate) const MAX_ATTACHMENT_PATH_CHARS: usize = 1024;
+pub(crate) const MAX_ATTACHMENT_NAME_CHARS: usize = 200;
+pub(crate) const MAX_ATTACHMENT_LABEL_CHARS: usize = 80;
 
 /// Persisted switches. Defaults: enabled on (but idle until a send; no Pi
 /// starts and the scheduler stays dormant while proactive is off), proactive
@@ -51,6 +55,22 @@ impl Default for Config {
     }
 }
 
+/// One user-selected file or folder carried into a Super Bot turn. Paths are
+/// absolute and canonicalized when the command is accepted; file content is
+/// never stored here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InputAttachment {
+    /// `file` | `dir`.
+    pub kind: String,
+    pub name: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+}
+
 /// One line in the superbot timeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,6 +80,22 @@ pub(crate) struct Message {
     pub role: String,
     pub text: String,
     pub at: i64,
+    /// Attachment metadata for one user turn. Empty on older saved states and
+    /// non-user messages; serialized only when present.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<InputAttachment>,
+}
+
+/// Enforce the stored attachment bounds on load and before every write.
+pub(crate) fn bound_input_attachments(attachments: &mut Vec<InputAttachment>) {
+    attachments.truncate(MAX_INPUT_ATTACHMENTS);
+    for attachment in attachments.iter_mut() {
+        attachment.name = truncate_chars(&attachment.name, MAX_ATTACHMENT_NAME_CHARS);
+        attachment.path = truncate_chars(&attachment.path, MAX_ATTACHMENT_PATH_CHARS);
+        if let Some(label) = &attachment.label {
+            attachment.label = Some(truncate_chars(label, MAX_ATTACHMENT_LABEL_CHARS));
+        }
+    }
 }
 
 /// One browser/action task as shown in the timeline.
@@ -296,6 +332,7 @@ impl Persisted {
         }
         for message in &mut self.messages {
             message.text = truncate_chars(&message.text, MAX_TEXT_CHARS);
+            bound_input_attachments(&mut message.attachments);
         }
         for task in &mut self.tasks {
             let task_id = task.id.clone();
@@ -478,6 +515,7 @@ mod tests {
                 role: "user".into(),
                 text: "x".into(),
                 at: i as i64,
+                attachments: Vec::new(),
             });
         }
         for i in 0..(MAX_TASKS + 5) {
