@@ -1,0 +1,351 @@
+# CONTEXT HANDOFF — 2026-12-28 — Anvil / Anvi 协作式持久 Agent 架构改造
+
+> 用途：上下文压缩/交接文档。记录目标、约束、当前分支/提交、正在运行的 subagent、已完成实现与证据、未完成事项和恢复步骤。**不要丢失本文件。**
+> 当前状态：**等待唯一活跃异步任务 ANVI-INT-01 完成；用户要求该任务完成后先停下来做上下文压缩，不再自动派发后续实现任务。**
+
+---
+
+## 1. 当前用户指令与暂停要求
+
+- 用户最后指令（2026-12-28）：**“等这个异步任务做完，先停一下，上下文太大了，我要压缩一下，你写个文档吧，压缩之后我怕都是了关键的信息”**
+- 因此：
+  1. 让当前唯一活跃 subagent（ANVI-INT-01，见 §3）继续完成，不要停止它。
+  2. 它完成后：review diff/evidence、cherry-pick 到集成分支、跑相关验证、更新本文档记录 commit/结果。
+  3. **然后停止派发新的实现任务**，回复用户并等待其压缩上下文/新指令。不要自动开始 ARCH-05/06/07 或 E2E/DMG。
+- 用户长期偏好/红线：
+  - 所有代码实现由 subagent 在隔离 worktree 完成；coordinator 只 review、commit、dispatch、re-verify、合并冲突。
+  - 不要写死站点逻辑/关键词；主 Anvi 与 browser-operator 都应基于真实上下文/页面观察动态规划与重规划。
+  - 用户已主动提供的凭证绝不再让用户重新输入安全凭证卡；只有无凭证或模型明确请求更新凭证时才请求。
+  - 消息气泡原样保留用户输入，不再替换成占位符（仅模型上下文用占位符）。
+  - 未真实验收不宣称完成；真实桌面验收用本地合成站点 + 真实本地模型，不访问真实站点/账号/凭证；不启动会议/不调用麦克风/录音。
+  - 不碰真实 `/Applications/Anvil.app`、真实运行中 Anvil PID、`~/.anvil`、`~/.pi`、真实账户/连接器/IM。所有桌面测试用隔离 temp `.app` / temp data 目录，单 GUI 实例，只杀自己验证过的 PID。
+  - 不自动 merge/push/tag/release；当前 main/origin/main 仍停在旧 `bf885e9`，用户未授权推送新提交。
+  - 不在日志/证据/截图/代码中写真实/合成凭证明文；截图若要展示合成账号密码须打码；raw AX 只留在 ignored `.tmp`。
+  - 模型测试/真实桌面验收一律打真实本地 magpie `http://127.0.0.1:3425/v1`，模型 `auto/deepseek-v4.1-flash`，dummy local key 不入证据；禁止 fixture/mock provider。
+
+---
+
+## 2. 仓库与分支状态（2026-12-28）
+
+### 2.1 主仓库 / 集成分支
+- 工作树（主集成）：`/Volumes/work/anvil-wt/pi-superbot-integration`
+- 分支：`integration/pi-superbot-candidate`
+- 当前 HEAD：`8e62236 [ANVI-ARCH-03] Add persistent browser broker and collaborative runtime adapter`
+- 工作树状态：clean（只有 untracked `.openidea/`，不要提交/删除它）。
+- `main`（`/Volumes/work/projects/my-agent-go`）：`bf885e9`；`origin/main` 也停在 `bf885e9`（早先唯一一次用户授权推送）。后续所有提交仅在本集成分支，**尚未推送**。
+- 旧主仓库 `/Users/winterchen/orca/workspaces/my-agent-go/超级Bot`（`1995baf`）和 `问题处理`（`6613f96`）不是当前交付工作树。
+
+### 2.2 最近提交（集成分支，最新在上）
+```
+8e62236 [ANVI-ARCH-03] Add persistent browser broker and collaborative runtime adapter
+f8d234d [ANVI-ARCH-04] Add Anvi main agent tool loop and workspace tools
+232a285 [ANVI-ARCH-02] Add collaborative browser session protocol and state machine
+5583c11 [ANVI-ARCH-01] Add persistent workspace, event bus, policy, tools core
+8eb0893 [SUPERBOT-BROWSER] Do not re-request already provided credentials; let model request updates
+16f1ddb [ANVI-ARCH] Plan collaborative workspace and persistent agent architecture
+36c7e84 [SUPERBOT-BROWSER] Ignore hidden SPA login fields in sensitive-page flags
+032c20f [SUPERBOT-BROWSER] Ignore pointer overlay descendants in guarded target hit test
+7c6b584 [SUPERBOT-BROWSER] Align prompt assertion with owned-tab reuse
+279f776 [SUPERBOT-BROWSER] Reuse the owned browser tab across follow-up tasks
+2926f4c [SUPERBOT-BROWSER] Let browser_operator plan saved-login submit and results
+1fe623b [SUPERBOT-BROWSER] Do not treat post-login dashboard menus as sensitive login pages
+26c3d92 [SUPERBOT-BROWSER] Match spaced submit labels and wait for SPA login results
+3bc9f30 [WINDOW-CLOSE] Use robust main-window/webview handles for remaining call sites
+36f4571 [SUPERBOT-E2E] Verify final credential, occlusion, Anvi, timeline and close fixes
+8b562a8 [WINDOW-CLOSE] Hide and reopen the main window via its window handle when browser tabs exist
+463953f [WINDOW-CLOSE] Keep window close responsive with bounded main-thread waits and recoverable exit prompt
+f4780e2 [ANVI-RENAME] Rename remaining inline-credential disabled error
+80b22b6 [ANVI-RENAME] Rename user-facing Super Bot to Anvi
+c777e13 [SUPERBOT-TIMELINE] Order bubbles by actual event time and preserve host message order
+92eb28f [SUPERBOT-INLINE-CRED] Keep user-typed message visible while redacting model context
+b56c01c [BROWSER-NATIVE-OCCLUSION] Park native browser view under modals and overlays
+6a8b3fd [SUPERBOT-INLINE-CRED] Wait for saved-login submit navigation before re-observing
+d798e66 [SUPERBOT-INLINE-CRED] Use securely stored inline login credentials and auto-continue after credential card
+```
+
+### 2.3 Worktrees（均已保留，便于找回实现/证据）
+| 路径 | 分支/HEAD | 说明 |
+|---|---|---|
+| `/Volumes/work/anvil-wt/pi-superbot-integration` | `integration/pi-superbot-candidate` @ `8e62236` | 主集成分支（交付源） |
+| `/Volumes/work/anvil-wt/anvi-browser-wiring` | `feature/anvi-browser-wiring` @ `8e62236` | **当前唯一活跃 worker 的工作树**（ANVI-INT-01） |
+| `/Volumes/work/anvil-wt/anvi-agent-core` | `feature/anvi-agent-core` @ `d5e27b9` | ARCH-01 已完成并合入 |
+| `/Volumes/work/anvil-wt/anvi-browser-session` | `feature/anvi-browser-session` @ `d1639bb` | ARCH-02 已完成并合入 |
+| `/Volumes/work/anvil-wt/anvi-browser-runtime` | `feature/anvi-browser-runtime` @ `014ec75` | ARCH-03 已完成并合入 |
+| `/Volumes/work/anvil-wt/anvi-agent-loop` | `feature/anvi-agent-loop` @ `a91cc00` | ARCH-04 已完成并合入 |
+| `/Volumes/work/anvil-wt/no-credential-reprompt` | `fix/no-credential-reprompt` @ `906a72e` | 已合入 `8eb0893` |
+| `/Volumes/work/anvil-wt/login-submit-flex` | `fix/login-submit-flex` @ `55f112b` | 已合入 `26c3d92`/`1fe623b` |
+| `/Volumes/work/anvil-wt/model-driven-login` | `feature/model-driven-login` @ `229c2cd` | 已合入 `2926f4c` |
+| `/Volumes/work/anvil-wt/browser-tab-continuation` | `feature/browser-tab-continuation` @ `b69f806` | 已合入 `279f776` |
+| `/Volumes/work/anvil-wt/anvi-rename` | `feature/anvi-rename` @ `d3ad442` | 已合入 `80b22b6` |
+| `/Volumes/work/anvil-wt/browser-native-occlusion` | `fix/browser-native-surface-occlusion` @ `289c6e8` | 已合入 `b56c01c` |
+| `/Volumes/work/anvil-wt/preserve-user-display` | `fix/preserve-user-message-display` @ `5224a7c` | 已合入 `92eb28f` |
+| `/Volumes/work/anvil-wt/timeline-order` | `fix/timeline-order` @ `1ff0bfa` | 已合入 `c777e13` |
+| `/Volumes/work/anvil-wt/window-close-safe` | `fix/window-close-safe` @ `9543592` | 已合入 `463953f` |
+| `/Volumes/work/anvil-wt/window-close-after-hours` | `fix/window-close-after-hours` @ `323c87a` | 旧调查分支，仅保留；旧 worker 曾越界用真实麦克风，已停止并删除临时录音；不要使用 |
+| `/Volumes/work/anvil-wt/pi-subagents-20261225` | `feature/pi-subagents` @ `1cd9de4` | PI-SUBAGENT 早期完成；`bundle-final` Pi 运行时 stage 在此 |
+| 其他 | `chat-stability-20261225`、`superbot-isolated`、`handoff-20261225` | 历史早先交付/交接 |
+
+### 2.4 当前唯一活跃 subagent（不要丢）
+- **Run ID**: `772abcf4-7f6e-4af5-8c0d-6f31265dc88d`
+- **Agent**: worker（`magpie/auto/deepseek-v4.1-flash` 环境）
+- **Worktree**: `/Volumes/work/anvil-wt/anvi-browser-wiring`（branch `feature/anvi-browser-wiring`，base `8e62236`）
+- **Brief**: `/Volumes/work/anvil-wt/anvi-browser-wiring/.tmp/anvi-browser-wiring-brief.md`
+- **任务**: ANVI-INT-01 — 把 ARCH-03 `AnviBrowserRuntime` 接入 ARCH-04 主 Agent `BrowserToolBackend` + 真实协作式 browser-operator 启动 + auth 自动注入 + policy grants。
+- **状态**: 2026-12-28 已启动，尚未收到完成通知；不要再次启动重复 worker。
+- **它完成时要做**：
+  1. 读输出 artifact / `git -C /Volumes/work/anvil-wt/anvi-browser-wiring status/log`。
+  2. review commit/diff/evidence；预期 evidence `docs/evidence/anvi-architecture/05-browser-wiring.md`。
+  3. cherry-pick 到 `/Volumes/work/anvil-wt/pi-superbot-integration`；若冲突（可能 Cargo.toml/Cargo.lock/work_tools/prompt/tests）手动合并；不要带入 unintended formatting noise。
+  4. 运行 focused tests + `CARGO_TARGET_DIR=/Volumes/work/anvil-target-integration RUSTUP_AUTO_INSTALL=0 cargo test --locked --offline --workspace`（integration 有 `frontend/dist`；注意 `dispatch_policy_source...` 在含 "browser" 的 worktree 路径下会因子串 `browser` 报错，integration 路径 `pi-superbot-integration` 应正常）。
+  5. 更新本文档 §11（记录 ANVI-INT-01 commit/结果/余留），然后**停止派发新任务**，按用户要求等待压缩后再继续。
+
+---
+
+## 3. 架构方向（用户已批准，按 Muse 公开架构原则本地化）
+
+- 设计文档：`docs/superpowers/specs/2026-12-28-anvi-collaborative-agent-architecture.md`
+- 实施计划：`docs/superpowers/plans/2026-12-28-anvi-collaborative-agent-plan.md`
+- ADR 计划：后续可补 ADR 0011（尚未写）；现有 ADR 0010 browser operator 仍为旧基础。
+- 参考公开资料（不是内部源码）：
+  - Meta Muse 官网 <https://muse.ai/>
+  - Muse 安全架构博客 <https://muse.ai/blog/security-and-safety-for-ai-agents-our-approach-with-muse>
+  - Muse 安全与隐私 <https://muse.ai/security-and-privacy>
+  - Muse Connector 文档 <https://platform.muse.ai/docs>
+- 核心架构原则（绝不能退回旧一次性 RPC 加站点补丁模式）：
+  1. **持久 Anvi Workspace**：每会话隔离工作区（files/memory/plan/tasks/events/audit/browser-session binding），跨轮保留；用户可介入。
+  2. **主 Agent 真实工具循环**：模型输出 `tool_calls`，宿主校验/执行/审计，将真实 `tool_result` 回填模型继续循环/重规划；保留旧 `operations` 兼容。
+  3. **协作式 BrowserBroker + browser-operator**：自有持久隔离 tab/页面跨 activation/回合复用；operator 不直接 DOM，经 broker observe/act；双向协议 `PageReport/Progress/Question/AuthRequired/ApprovalNeeded/Done/Blocked/Failed` ↔ `Continue/Steer/Answer/AuthDecision/Stop` + Host credential notices；`auth_required` 不终止页面/任务，主 Agent 可观察页面、决策、询问用户、让 operator 继续同页。
+  4. **独立 Policy/Credential 权威**：凭证值永不进模型/事件/日志；policy 对 Read/Write/SensitiveWrite、scope/task/session/time/one-shot approvals、untrusted escalation、idempotency、audit 落盘；模型不能自批。
+  5. **多 Agent/Skills/Schedules**：子 Agent 共享 Workspace/消息、可 steer/stop/read real results；skills 动态目录；后台/schedules 写 Event Bus 唤醒主 Agent（尚未实现，见 §7）。
+  6. **普通 Agent 浏览器完全不变**：`/rpc`、`active_tab`、`anvil-browser` CLI、tab strip/LiveBrowser、risk/audit/config 不动；Super Bot 永不以 `active_tab` 或共享/用户 tab 作为回退。
+
+---
+
+## 4. 已完成的旧 Super Bot/UI bug 修复（都在集成分支，用户已反馈过；不要重新引入）
+
+1. **Anvi 改名**：侧边栏/页面/设置/通知/提示词用户可见名称为 `Anvi`；技术 ID/路由/命令仍 `superbot`。证据 `docs/evidence/superbot-ui/anvi-rename.md`。
+2. **首条消息凭证安全保存与自动使用 + 卡片保存自动继续**：`inline_credentials.rs` 解析 URL+账号+密码，host 加密存到 `superbot-login:<origin>`；失败安全拒绝发送；凭证卡保存后 host event 自动唤醒模型继续；`saved-login` 提交后等待导航/correct render。证据 `docs/evidence/superbot-full-flow/inline-credential.md` + `login-submit-flex.md` + `model-driven-login.md`。
+3. **用户消息原文保留**：`store::Message.text` 存用户原文（刷新/重启可见），`model_text`/`modelText` 存脱敏占位上下文（snapshot 不下发 modelText）；模型上下文用占位符；用户气泡不再被替换。证据 `docs/evidence/superbot-full-flow/inline-credential-display.md`。
+4. **原生浏览器视图遮挡弹窗修复**：任何 `[role=dialog][aria-modal=true]` / `dialog[open]` 或与 pane 重叠的 menu/listbox 出现时，`LiveBrowser` 发 zero bounds 停靠 WKWebView；关闭后恢复原位不刷新页面。证据 `docs/evidence/superbot-ui/browser-native-occlusion.md`。
+5. **气泡时间线乱序修复**：异步任务完成/事件使用真实完成时间（`finish_browser_task`/executor 用 `unix_millis()`，不再用 stale `last_observed_ms`/`job.at`）；前端时间线对消息时间做 host 顺序单调归一化。证据 `docs/evidence/superbot-ui/timeline-order-fix.md`。
+6. **X 关闭窗口失效修复**：
+   - 根因 `get_webview_window("main")` 在存在浏览器 child webview（子 tab）时返回 None，导致 `tray::hide_main_window/show_main_window` 找不到窗口；`tray.rs`/其余调用点统一 `get_window("main")`（eval 用 `get_webview("main")`）。真机验证：默认 closeToBackground=true 点 X 立即隐藏且 Dock 可重开；false 时 0.1s 退出。证据 `docs/evidence/desktop/window-close-investigation.md` + `final-fixes-e2e/decision.md`。
+   - 同时增加 bounded main-thread dispatch/waits、ExitPromptState 可轮询/恢复、prefs poison 修复、bounded shutdown joins。
+7. **指针覆盖层导致自动填写失败**：`browser_runtime.js` 的 pointer arrow `all:initial` 重置 `pointer-events`，guarded fill 中心命中箭头 `<svg>` 子节点误报被遮挡；修复箭头/气泡 `pointer-events:none` + `isAnvilOwnedNode` 沿祖先链识别 agent overlay（深度 16），外部遮挡仍拒绝；`scripts/browser-runtime-check.mjs` + browser test。证据在 `final-fixes-e2e`/后续 E2E 记录（commit `032c20f`）。
+8. **模型驱动 saved-login**：宿主只安全填字段；browser-operator 模型读快照自己选 submit 控件/等待/判断；移除正向站点关键词 submit 分类；保留 `validate_model_login_action` 结构安全（button-like/ref/未禁用/非 link/tab/checkbox/radio/switch，负向危险动作列表），`wait_between_login_polls` bounded settle；隐藏 SPA 字段不影响敏感页判定 (`36c7e84`)；已合入 `2926f4c`/`1fe623b`/`36c7e84`。
+9. **不重复索要已提供凭证**：`operator` 追踪 `saved_credential_present`，有已保存/用户提供凭证时不自动附加 credential card，fill 失败/验证码/提交上限/host handoff 只给接管提示；`structured_output` 可选 `requestCredential: bool`，只有模型判断凭证错误/过期需更新时才附上安全卡元数据（`NativeStructuredOutput.request_credential` 解析 fail closed）；fill 失败最多重试 2 次。证据 `docs/evidence/superbot-full-flow/no-credential-reprompt.md`。**注意**: 这是架构改造前的行为，ARCH-03 的 collaboration 模式中 operator 侧也有对应逻辑；ANVI-INT-01 要确保 runtime/auth 机器一致。
+10. **已提供凭证仍弹卡 bug + 背景**：`crates/anvil-agent` builtin `browser.act` risk 当前是 `SensitiveWrite`（ARCH-01 定义），主 loop 无 session grant；`AnviActionGate` 对 click/fill Write 及 untrusted escalation 也要按 ANVI-INT-01 设计调整，否则主 Agent/operator 的正常点击/登录会被审批阻断或行为不一致。ANVI-INT-01 brief 有明确调整要求。
+
+---
+
+## 5. 已完成的 Anvi 架构任务（ARCH-01..04）细节与测试
+
+### ARCH-01 `crates/anvil-agent`（commit `5583c11`，原分支 `d5e27b9`）
+- 位置：`crates/anvil-agent/**`；证据 `docs/evidence/anvi-architecture/01-agent-core.md`
+- 模块：
+  - `workspace.rs`: `WorkspaceStore` at `<dataDir>/anvi/workspaces/<id>/` (`workspace.json`, `plan.json`, `tasks.json`, `events.jsonl`, `audit.jsonl`, `files/`), atomic writes, path confinement/no symlink/Windows reserved names, bounded file/list/metadata/plan/tasks/events, restart recovery, `load_plan/save_plan/update_plan/load_tasks/save_tasks/append_event/events_since`, `audit_log_path()`.
+  - `events.rs`: `AgentId`, `EventKind` (18 kinds), `AgentEvent`, `EventDraft`, `EventLog` JSONL append/cursor/retention/compaction; payload object ≤8KiB, secret keys redacted, thinking omitted, untrusted fence.
+  - `messages.rs`: bounded `MessageBus` inbox/outbox/broadcast/cursors/wait_for_message, body ≤4KiB.
+  - `plan.rs`: `Plan/PlanStep/PlanStatus/StepStatus/PlanProgress`, `TaskRecord/TaskStatus/TaskList`, event helpers.
+  - `policy.rs`: `RiskClass{Read,Write,SensitiveWrite}`, `PolicyRequest`, `Authorization{Execute,Replay,RequireApproval,Denied}`, `PolicyDecision`, `ApprovalTicket`, `Grant/GrantKind{Once,Session,Task,Time}`, `AuditEntry/AuditLog` (now `AuditLog: Send+Sync` from ARCH-03), `InMemoryPolicyEngine`, `WorkspaceAuditLog`. Rules: read allow; write requires approval/grant; sensitive always explicit + Once; untrusted escalates; scope/expiry; agent cannot self-approve; idempotency cache; audit redacted.
+  - `credentials.rs`: `CredentialState{Missing,Available,UserSupplied,Rejected}`, `CredentialStatus`, `CredentialFieldMeta`, `SecretString` (Debug redacted, no Serialize), `CredentialSecrets`, `FillOutcome{Filled{fields},VerificationRequired,Rejected,Unavailable{state}}`, `CredentialBroker` trait + `InMemoryCredentialBroker`; origin normalization.
+  - `tools.rs`: `ToolRegistry`, 24 builtin names (`workspace.read/write/list`, `plan.get/update`, `task.get/list`, `browser.open/observe/act/operator.start/send/wait/stop`, `agent.spawn/send/wait/stop`, `ask_user`, `approval.request`, `schedule.create/list/cancel`, `memory.search`), JSON-schema-subset validation, risk metadata.
+  - `protocol.rs`: generic `UserQuestion`, `ApprovalDecision`, `WakeReason`, `ToolCallRequest`.
+- 测试：`cargo test -p anvil-agent` 90 passed（85 unit + 5 integration）; workspace `--exclude anvil` 通过（fresh worktree 的 anvil build script 需 frontend/dist）。
+- 备注：`InMemoryPolicyEngine` grants/idempotency/MessageBus/InMemoryCredentialBroker 仅内存；持久化/重启恢复批准/idempotency/interrupted task 留 ARCH-07。SecretString 未 zeroize（adapter concern）。
+
+### ARCH-02 `crates/anvil-browser-session`（commit `232a285`，原 `d1639bb`）
+- 位置：`crates/anvil-browser-session/**`；证据 `docs/evidence/anvi-architecture/02-browser-session.md`
+- 协议 (`protocol.rs`)：camelCase serde internally tagged `OperatorEvent` (`progress/page_report/question/auth_required/approval_needed/done/blocked/failed`), `SupervisorCommand` (`continue/steer/answer/auth_decision/stop`), `HostCredentialNotice` (`credential_filled/unavailable/rejected/verification_required`), `SessionEnvelope<T>`, IDs/bounds/redaction; `AuthRequiredReason`, `AuthDecisionKind`, `CredentialFieldMeta`, `PageAuthState`, `CredentialState`.
+- Broker (`broker.rs`): `BrowserBroker` trait (`open/observe/act/inject_credential_fill/close/status`), `BrowserAct` safe public acts (`click/fill/press/scroll/navigate/wait_for` + FillValue), `CredentialFillRequest/FillOutcome`, `BrowserSessionStore`, `BrowserSessionRecord`, `InMemoryBrowserSessionStore`, `SessionState`.
+- State machine (`machine.rs`): `BrowserSessionMachine` with injected store/broker/policy/gate/clock; methods: `ensure_session`, `session_record`, `activation_status`, `open_page`, `observe_current`, `start_activation/continue_activation/close_session`, `apply_operator_event`, `apply_supervisor_command`, `events_since`, `deliveries_for`, `perform_credential_injection`, `user_supplied_credentials`, `user_completed_verification`, `resolve_approval`, `act/act_approved`, `tick/timeout_waiting/stop_activation/disconnect_operator/on_tab_closed`, `decide_auth_required`.
+- 关键不变量：同 session persistent tab；Done/Blocked/Failed/Stop 不关闭页面；只有 user 关闭/失效才重开；`CredentialsMissing + CredentialState Available/UserSupplied` → `SupervisorAction::InjectSavedCredential`（绝不 AskUserForCredentials/card）；Missing → AskUserForCredentials；Rejected → supervisor decision/更新（不自动重注入）；VerificationRequired/ManualTakeover → waiting_user/same page resume；approvals Read auto/Write require/Sensitive one-shot（untrusted escalation）；事件/凭证无值。`tests/auth_flow.rs` 等 45 项全通过。
+
+### ARCH-03 `src-tauri/src/anvi/**` + opera collab bridge（commit `8e62236`，原 `014ec75`）
+- 证据：`docs/evidence/anvi-architecture/03-browser-runtime.md`
+- 新模块：
+  - `src-tauri/src/anvi/mod.rs`: `AnviBrowserRuntime<B: BrowserBroker>` (managed `HostAnviBrowserRuntime = AnviBrowserRuntime<TauriBrowserBroker>`, wrapper `AnviRuntimeHandle(pub Arc<...>)`); `AnviRuntimeConfig`; `SystemRuntimeClock`; session/machine/store/policy/gate; methods `ensure_session`, `session_record`, `activation_status`, `broker_status`, `open`, `observe_current`, `act`, `act_approved`, `start_operator/at`, `continue_operator`, `send_supervisor_command`, `apply_operator_event`, `events_since`, `deliveries_for`, `perform_credential_injection`, `fill_saved_login`, `user_supplied_credentials`, `user_completed_verification`, `resolve_approval`, `tick`, `stop_operator`, `disconnect_operator`, `on_tab_closed`, `close_session`, `store_user_credentials`, `store_account_credentials`, `credential_status`, `mark_credentials_rejected`, `audit_entries`, `pending_policy_approvals`, `workspace_events_since`, `latest_workspace_event_seq`, `collaboration_for` (crate); `AnviBrowserRuntime::host(app,browser,data_dir,catalog_db)` desktop constructor; emits `anvil://anvi-changed` (`sessionId`/`kind` only) and mirrors machine events/actions/deliveries into `anvil-agent` workspace EventLog.
+  - `browser_broker.rs`: `TauriBrowserBroker` real impl: persistent owned isolated tab reuse via `Browser::rebind_dedicated_tab`/new dedicated only if none usable; `SHOW_EVENT` + panel attach wait; snapshot→bounded `BrowserObservation`; public act planning/preflight/guard; `inject_credential_fill` exact origin via encrypted catalog + field slots + fresh verification + ≤2 fill attempts; returns value-free `FillOutcome`; explicit close only. Never `active_tab`/shared tabs.
+  - `credentials.rs`: `CatalogCredentialPolicy` over encrypted catalog `superbot-login:<origin>` rows; `store_user_credentials` validates/stores encrypted via secrets protect; `mark_rejected` runtime-only (doesn't delete encrypted row; no auto re-prompt); errors static no secrets.
+  - `gate.rs`: `AnviActionGate` over `InMemoryPolicyEngine::with_audit(WorkspaceAuditLog)` scope `browser:<session>`; classify click/fill/press/hover Write, scroll/navigate/wait Read; declared risk never downgraded; read auto allow; write/sensitive approval via policy; audit in `<workspace>/audit.jsonl`; no operator self-approval.
+  - `store.rs`: `WorkspaceBrowserSessionStore` (`workspace/files/browser-sessions.json`, binding metadata, max 8 sessions, sanitized/bounded/atomic).
+  - `operator_bridge.rs`: `AnviBrowserControl` trait + `RuntimeCollaboration` (`OperatorCollaboration` sink) forwards events to runtime machine and polls supervision deliveries by cursor (50ms poll, bounded).
+  - `runtime_tests.rs`: 29 tests (`cargo test -p anvil --lib anvi::`) for broker helpers/policy/gate/store/runtime/auth flows/collab.
+  - `src-tauri/src/superbot/browser/collab.rs` + `collab_tests.rs`: opt-in `OperatorCollaboration` trait/hook helpers `page_report_event`, `auth_required_event`, `progress_event`, `terminal_event`, `credential_fields_meta`, `verification_fields_meta`, `refs_summary`, `page_auth_state`, `next_auth_request_id`, `CollaborativeOperatorSession::prepare_on_session_tab` (uses `AppHost::attach_existing`); `OperatorCore`/`OperatorSession` opt-in collaboration hooks (`with_collaboration`, `with_collab_auth_wait`, `prepare_with_collaboration`, `report_collaboration_terminal`) — **when sink absent legacy behavior unchanged**; collab mode emits PageReport/Progress/AuthRequired (credentials_missing/verification_required/manual_takeover), waits bounded for host credential notice/supervisor decisions, suppresses legacy cards, keeps page open on handoff/timeout/stop; delivery notices surfaced in next tool response; 12 collab tests.
+- Wiring:
+  - `src-tauri/src/lib.rs` `pub mod anvi;`
+  - `desktop.rs` setup manages `AnviRuntimeHandle` after `BrowserHandle` & catalog DB; failure logged not block startup.
+  - `superbot/browser.rs` declares `pub(crate) mod collab` + tests; widens `host/observation/operator_credentials/plan` to pub(crate), `Limits.max_refs`, etc.
+  - `host.rs` adds `AppHost::attach_existing(app, tab_id)` (exact owned tab via rebind, SHOW_EVENT, bounded wait, fail-closed, never active_tab) + visibility.
+  - `operator_credentials.rs` widened loaders/structs + bound aliases; no behavior change.
+  - `operator.rs` opt-in collab hooks (not active without sink; existing 191 browser tests passed).
+- Validation from worker: anvi 29, collab 12, `superbot::browser` 191 passed; workspace 1633 passed/52 ignored/1 filtered under worktree path (skip path-dependent `dispatch_policy_source` due path containing `browser`).
+
+**ARCH-03 重要未接线/局限（ANVI-INT-01 要解决）**：
+- `RuntimeCollaboration::emit_operator_event` 目前调用 apply_operator_event 但**丢弃 MachineOutcome.actions**，不会自动执行 `InjectSavedCredential`/凭证填充；`AnviBrowserRuntime::apply_operator_event` 也只 mirror outcome，不自动注入。需要 ANVI-INT-01 在 runtime/collab 中自动处理 `SupervisorAction::InjectSavedCredential`（调用 perform_credential_injection 并投递 CredentialFilled/VerificationRequired/Rejected/Unavailable），并把 AskUser/Update/TakeOver/Approval actions 镜像为 supervisor 可见事件；`UseVault` 同理。
+- `CollaborativeOperatorSession` 尚未实现 `OperatorSessionHandle`，native `run_native` 目前仍创建新 tab `BrowserOperatorHost` 而非协作挂载现有 session tab；`AnviBrowserRuntime` 未真正启动 Pi operator 子进程；ANVI-INT-01 brief 要求实现 collaborative native runner。
+- ARCH-04 `BrowserToolBackend` 默认是 `UnavailableBrowserToolBackend`，未注册真实 `AnviBrowserRuntime` adapter；`Superbot` 的 `browser.*` 工具当前会返回“尚未接入”错误。
+- `AnviActionGate` click/fill Write 需审批且 untrusted 会升级；普通用户授权的浏览器点击/填表流程需要 host session/task Write grant 并避免对 owned page 低风险交互的 indiscriminate untrusted approval 阻塞，同时保留 SensitiveWrite 审批（ANVI-INT-01 brief #4）。
+- `OperatorCore` collaboration mode 的 `AuthRequired` 依赖 host notices；`AnviBrowserRuntime::apply_operator_event` 需自动注入，否则 operator 等 20s 超时 fail closed。
+- 未做真实 GUI/desktop E2E；`TauriBrowserBroker` 真实 WebView/Panel/SHOW_EVENT 绑定仅单元/编译验证。
+- `docs/evidence/anvi-architecture/03-browser-runtime.md` 记录 limitations。
+
+### ARCH-04 主 Agent 工具循环（commit `f8d234d`，原 `a91cc00`）
+- 证据：`docs/evidence/anvi-architecture/04-agent-loop.md`
+- 文件：`src-tauri/Cargo.toml` add `anvil-agent`; `Cargo.lock`; `src-tauri/src/superbot/{mod.rs,pi.rs,prompt_tests.rs}`; new `agent_loop.rs`, `work_tools.rs`, `tool_backend.rs`, `agent_loop_tests.rs`。
+- 关键：
+  - `pi.rs` `tool_calls` envelope optional max 8 `{name,arguments,callId?}`, legacy `{reply,operations}` intact; `PLAN_RETRY_REMINDER` updated; invalid envelope single retry.
+  - `agent_loop.rs`: `Superbot::run_turn` delegates; max 16 model calls/turn, 32 tool calls/turn; each tool validated via `ToolRegistry::with_builtin_catalog()`, `TurnPolicy` (InMemoryPolicyEngine + WorkspaceAuditLog), audit events to workspace; results fed back in `【工具调用与结果】` bounded 20k prompt (max 44k total); untrusted browser output fenced `<untrusted-content>`; shutdown/disabled/global user stop checked; 65s per browser/memory call thread timeout; intermediate reply dropped; final reply generated.
+  - `TurnPolicy`: host session grants `workspace:workspace-default` and `browser:workspace-default` Risk Write; read auto; `browser.act` is `SensitiveWrite` so no grant/requires explicit `HostApprovalGate`; default `PendingHostApprovalGate` returns Pending (tool result approval_required, no execution) until host integration; no model self-approve; `approval.request` refused; events/audit argument summaries redacted.
+  - Workspace runtime lazy `<dataDir>/anvi/workspaces/workspace-default`; additive snapshot `workspace` field; prompt adds `【工作区与计划】` + dynamic `【Anvi 工具】` catalog; `initial_runtime` opens existing workspace for snapshot.
+  - Handlers: `workspace.read/write/list`, `plan.get/update`, `task.get/list`, `memory.search`, `ask_user` (creates real coordinator Pending card via `add_pending`, result pending_question), `approval.request` refusal; `agent.*`/`schedule.*` explicit Phase-3 unavailable tool errors; `browser.*` delegated to `BrowserToolBackend` trait.
+  - `tool_backend.rs`: `BrowserToolBackend` trait methods `open/observe/act/operator_start/operator_send/operator_wait/operator_stop` all take `&Value` and return `Result<Value,String>`; `UnavailableBrowserToolBackend` default; `HostApprovalGate` trait + `PendingHostApprovalGate`; `Superbot::set_browser_tool_backend(Arc<dyn ...>)`, `browser_tool_backend()`, `set_host_approval_gate`, getters; backend results marked untrusted for policy/fence.
+  - Tests: `superbot::agent_loop_tests` 13 passed (workspace/plan persistence, fake browser backend, invalid tool/args replan, loop caps, shutdown/stop, approval deny/one-shot, workspace failure fallback, **browser_act_requires_explicit_one_shot_approval_and_deny_is_audited** — will need adjustment if ANVI-INT-01 changes browser.act risk/grant; inspect intentional).
+
+---
+
+## 6. 当前工具/API 速查（供后续 worker 使用）
+
+### 6.1 `crates/anvil-agent`（LIB）
+```rust
+WorkspaceStore::open(data_dir, "workspace-default") / open_with_clock(...)
+store.snapshot(), read_file/list_files/write_file, load_plan/save_plan/update_plan, load_tasks/save_tasks, append_event/events_since/latest_event_seq, audit_log_path()
+EventDraft::new(EventKind::..., AgentId::..., payload).with_task_id/..; workspace.append_event(draft)
+PolicyEngine::authorize(&PolicyRequest) -> Authorization; approve(...); deny(...); record_grant(...); record_result(...)
+WorkspaceAuditLog::new(path) / for_workspace(&workspace)
+ToolRegistry::with_builtin_catalog(); validate_call(&ToolCall); ToolSpec/risk/schema
+CredentialFieldMeta::new(key, field_type, label, required, secret); SecretString/CredentialSecrets (no Serialize)
+```
+
+### 6.2 `crates/anvil-browser-session`（LIB）
+```rust
+BrowserSessionMachine<Store,Broker,CredentialPolicy,ActionGate>
+machine.ensure_session(&sid); start_activation(sid, StartActivation::new(goal).with_url?); continue_activation; apply_operator_event(sid, OperatorEvent); apply_supervisor_command(sid, SupervisorCommand); events_since(sid,cursor,limit); deliveries_for(sid,cursor,limit); open_page; observe_current; act/act_approved; perform_credential_injection(sid,&RequestId); fill_saved_login; user_supplied_credentials; user_completed_verification; resolve_approval(sid,&ApprovalId,bool); tick; timeout_waiting; stop_activation; disconnect_operator; on_tab_closed; close_session.
+decide_auth_required(reason, CredentialState) -> AuthRecommendation
+OperatorEvent::{...}; SupervisorCommand::{...}; HostCredentialNotice::{...}; CredentialFieldMeta; FillOutcome
+```
+注意字段名/枚举 wire camelCase/snake_case；见 crate 代码/evidence，勿凭记忆。
+
+### 6.3 `src-tauri/src/anvi`（ARCH-03）
+- Entity `AnviRuntimeHandle` managed via `app.state::<crate::anvi::AnviRuntimeHandle>()` -> `.runtime()` / deref to `Arc<HostAnviBrowserRuntime>` (`AnviBrowserRuntime<TauriBrowserBroker>`).
+- Default session `BrowserSessionId::from("default")`, workspace `workspace-default`; `AnviRuntimeConfig { data_dir, workspace_id, session_id, catalog_database, app }`.
+- `host(app,browser,data_dir,catalog_db)` constructor; `assemble(config, broker, clock, agentClock)` for tests fake broker.
+- `fill_saved_login(session, request_id) -> Result<FillOutcome, SessionError>`; `collaboration_for(&Arc<Self>, &session) -> Arc<dyn OperatorCollaboration>` currently only crate accessor.
+- `operator_bridge::RuntimeCollaboration` sink; `Cancellation/Stop` etc; see evidence for full methods.
+- `superbot/browser/collab.rs`: `OperatorCollaboration` trait; `CollaborativeOperatorSession::prepare_on_session_tab(app,data_dir,catalog_db,tab_id,collaboration)`; `AppHost::attach_existing(app, tab_id)`.
+- `operator.rs` supports `prepare_with_collaboration(host,data_dir,catalog_db,Some(sink))`, `with_collab_auth_wait`.
+
+### 6.4 常用测试/构建命令（在 integration worktree）
+```bash
+CARGO_TARGET_DIR=/Volumes/work/anvil-target-integration RUSTUP_AUTO_INSTALL=0 cargo test --locked --offline -p anvil-agent
+CARGO_TARGET_DIR=/Volumes/work/anvil-target-integration RUSTUP_AUTO_INSTALL=0 cargo test --locked --offline -p anvil-browser-session
+CARGO_TARGET_DIR=/Volumes/work/anvil-target-integration RUSTUP_AUTO_INSTALL=0 cargo test --locked --offline -p anvil --lib 'anvi::'
+CARGO_TARGET_DIR=/Volumes/work/anvil-target-integration RUSTUP_AUTO_INSTALL=0 cargo test --locked --offline -p anvil --lib 'superbot::browser::collab'
+CARGO_TARGET_DIR=/Volumes/work/anvil-target-integration RUSTUP_AUTO_INSTALL=0 cargo test --locked --offline -p anvil --lib superbot::agent_loop_tests
+CARGO_TARGET_DIR=/Volumes/work/anvil-target-integration RUSTUP_AUTO_INSTALL=0 cargo test --locked --offline --workspace
+node scripts/browser-runtime-check.mjs
+npm --prefix frontend test -- --run
+npm --prefix frontend run build
+git diff --check
+```
+- macOS Rust commands需 `RUSTUP_AUTO_INSTALL=0`、`CARGO_TARGET_DIR=/Volumes/work/anvil-target-integration`；`.cargo/config.toml` 默认 Windows `D:/anvil-target`。
+- fresh worktree 的 `src-tauri` build script 需要 `frontend/dist`（可从 integration/dist 复制 ignored，不提交）；若 worktree 路径包含字符串 `browser`，已有 `dispatch_policy_source_stays_narrow_and_native_state_keeps_extension_controls` 测试会因绝对路径含 `browser` 断言失败（环境问题，可换路径/跳过并说明；integration 路径 `pi-superbot-integration` 不含）。
+- 前端最新（架构改造前）：147 files / 1399 tests passed；frontend build passed。架构改造暂未改 frontend。
+
+---
+
+## 7. 尚未完成 / 后续路线（用户压缩恢复后继续）
+
+**立即（等 ANVI-INT-01 完成）**
+- ANVI-INT-01 完成后 review/merge/update doc/pause（见 §2.4）。不要提前派新任务。
+
+**Phase 3/4 待办**
+1. **ARCH-05**: `agent.spawn/send/wait/stop` 接现有 Pi native subagents（shared workspace/消息总线/并发/预算/steer/stop）、`schedule.create/list/cancel` 接现有 schedules、Skills 目录动态注册/注入、workspace files/memory/plan 工具/UI 可读写；ARCH-04 当前 `agent.*`/`schedule.*` 返回 unavailable。
+2. **ARCH-06**: Trusted UI 协作时间线/Workspace/Plan/Audit 面板/审批/安全卡/`ask_user`/operator page_report/auth_required/question 展示；当前 backend 只发 `anvil://anvi-changed`，尚无完整 Tauri command/snapshot 协作数据；用户可见 `Anvi` 名称保留；敏感输入仅本机 UI -> host；普通 Agent UI 不变。
+3. **ARCH-07**: 迁移兼容旧 state/operations；PolicyEngine/CredentialBroker 接入所有写/敏感/凭证路径、host approval gate 与现有 UI 审批整合；持久化重启恢复（grants/approvals/idempotency/pending tasks interrupted）；operator 深度 pause/resume/approvals；Windows/Linux 平台诚实 BLOCKED/后续。
+4. **真实桌面 + 真实模型全场景 E2E**（本地合成站点，不用真实站点/凭证）：
+   - 用户给 URL → 主 Agent `browser.observe` 或 operator `page_report`（非终态）→ 规划；
+   - 登录 `auth_required` → 已提供凭证自动注入（无卡/无重输）→ operator 自主选择提交/异步 SPA/重规划成功；同 tab 第二回复继续不新开/reload；
+   - 缺失凭证首登安全卡；错误/过期凭证仅模型 `requestCredential:true`/更新流程，不重复索要已有凭证；
+   - 验证码/二次验证用户接管同页继续；审批/审计/多 Agent/Workspace/Plan/Skills；
+   - 普通 Agent 浏览器回归。
+   - 验收通过后重建 DMG 并给新 SHA-256。
+5. **E2E 尚未完成/临时状态**：
+   - `032c20f` pointer overlay fix 后曾重启的旧模型 E2E 被用户要求停止（用户在屏幕上看到测试）；已 stop worker 并清理 `.tmp/model-tab-e2e` 进程和未提交截图；**当前没有运行中 GUI 测试/无 active app**。
+   - `docs/evidence/superbot-full-flow/model-driven-tab-continuation-e2e/` 被删除（partial untracked cleanup）；`final-fixes-e2e` 是更早（架构前）的 PASS 证据（Flow A/B、Anvi rename、凭证自动登录/卡片 auto-continue、occlusion、x close root cause）但仍有用。
+   - 架构改造后的 cooperative flow 尚未真实桌面验收；旧 `final-fixes-e2e` 里的 `3bc9f30` 后又有 032c20f/36c7e84/8eb0893 修复，未重新全量 GUI 验证。
+6. **DMG**：
+   - 现有最新 DMG（**旧架构/13:23 构建，不含 032c20f/36c7e84/8eb0893/架构提交**）：`/Volumes/work/anvil-target-integration/release/bundle/dmg/Anvil_0.1.53_aarch64.dmg`
+   - SHA-256：`510c6875bd39047990f1b237d8702b627ba969a054e9dce2dc97fc3e40c2f1e4`；96 MB；ad-hoc signed（未公证）；bundle id `app.anvil.desktop`；已通过 hdiutil verify/codesign verify/bundled Pi 1.11.0/frontend dist 检查。
+   - 架构验收后**必须**重建新 DMG；构建前需 `npm --prefix frontend run build`，`src-tauri/bundle-runtime/pi`（298M staged）与 vendor ONNX 保留；命令：`cd src-tauri && CARGO_TARGET_DIR=/Volumes/work/anvil-target-integration RUSTUP_AUTO_INSTALL=0 cargo tauri build --ci --bundles dmg --config tauri.bundle.conf.json --config '{"bundle":{"createUpdaterArtifacts":false}}'`；验证 SHA/hdiutil/codesign/mount check（mount 后 `hdiutil detach /dev/diskX`，不要 rm 挂载点；此前残留 /Volumes/Anvil 1..16 是旧验证 mounts，别乱卸用户挂载）。
+   - `Anvil.app` `/Applications` 真实应用用户正在运行（最近 PID 变过，不重要；**严禁触碰**）。
+
+---
+
+## 8. 关键 bug 根因/修复细节（压缩后若遇回归可查）
+
+- **X 按钮关闭失效**：Tauri `get_webview_window("main")` 在 main window 有 child webview（浏览器 tab）时返回 None（Window::is_webview_window 要求所有 webviews label == window label），所以 tray hide/show 全部失败；修复统一 `get_window("main")`（`tray::main_window` pub(crate)）并在其余文件选择/全屏/会议浮窗等调用点替换；`get_webview("main")` 用于 eval。Window close 还增加 bounded main-thread wait/join、lock-free meeting recording summary、ExitPromptState 可恢复、prefs poison 不回落默认 true。证据 `window-close-investigation.md`、`final-fixes-e2e`。
+- **自动填写失败（指针遮挡）**：浏览器 runtime 的 pointer arrow `<svg>` 子节点命中 guarded fill 的 `elementFromPoint` 被误判 target covered；`isAnvilOwnedNode` 只查根节点；修复 pointer-events none + ancestor walk + tests。
+- **用户消息被替换为 marker**：`Message.text` 同时做显示/模型上下文；拆出 `model_text`（存 state.json，snapshot 不下发），显示保留原文；模型上下文仍用 marker。`state.json` 明文保留用户可见原文是用户要求；logs/catalog 仍无明文。
+- **凭据自动弹卡/重复要**：旧逻辑每个 login-page handoff 都生成 credential_request；后改为 `saved_credential_present` 抑制卡片 + 模型 `requestCredential:true` 才更新卡 + fill 重试 + prompt 条件化；在 ARCH collaboration 还需 runtime/collab 自动注入（ANVI-INT-01）。
+- **旧登录按钮匹配失败**：`登 录` 空格/方法 tab；最初用关键词修补（f7c029c/55f112b），后用户要求不要写死 → `2926f4c` 改为 host 只自动填字段、browser-operator 模型读快照自主选 submit/等待/重判；保留结构安全检查 `validate_model_login_action` + negative safety keywords（register/forgot/payment/delete/...），不恢复正向 `登录`/`钉钉` 等匹配。
+- **登录后 dashboard 误报风险页**：`looks_like_sensitive_login_page` 的 权限/授权/支付/订单 菜单误判；`1fe623b` 限定 post-login 仅 still-login 才敏感判定；`36c7e84` 隐藏 SPA 登录字段不污染敏感页标志。`36c7e84` 由被停止的 E2E worker 在停止前提交，已合入。
+- **时间线乱序**：`finish_browser_task` 用 `last_observed_ms`（旧）；模型/结果消息时间戳旧导致前端按 at 排序乱；后端实际完成时间 + 前端 monotonic normalization。
+- **Anvi 改名**：`80b22b6` + `f4780e2`（补 inline 凭证 disabled error 字符串）。用户可见全 Anvi，技术标识不变。
+
+---
+
+## 9. 重要文件/证据索引
+
+- 架构：`docs/superpowers/specs/2026-12-28-anvi-collaborative-agent-architecture.md`, `docs/superpowers/plans/2026-12-28-anvi-collaborative-agent-plan.md`, `docs/evidence/anvi-architecture/{01-agent-core,02-browser-session,03-browser-runtime,04-agent-loop}.md`（05 待 ANVI-INT-01）
+- 旧修复证据：
+  - `docs/evidence/superbot-full-flow/inline-credential.md`
+  - `docs/evidence/superbot-full-flow/inline-credential-display.md`
+  - `docs/evidence/superbot-full-flow/login-submit-flex.md`
+  - `docs/evidence/superbot-full-flow/model-driven-login.md`
+  - `docs/evidence/superbot-full-flow/no-credential-reprompt.md`
+  - `docs/evidence/superbot-full-flow/browser-tab-continuation.md`
+  - `docs/evidence/superbot-full-flow/final-fixes-e2e/decision.md` + screenshots（架构前真实桌面 PASS）
+  - `docs/evidence/superbot-ui/anvi-rename.md`, `browser-native-occlusion.md`, `timeline-order-fix.md`, `…`
+  - `docs/evidence/desktop/window-close-investigation.md`
+  - ADR `docs/adr/0010-native-superbot-browser-operator.md`
+- 新源码：
+  - `crates/anvil-agent/**`（14 modules + tests）
+  - `crates/anvil-browser-session/**`（protocol/broker/machine + tests）
+  - `src-tauri/src/anvi/{mod,browser_broker,credentials,gate,store,operator_bridge,runtime_tests}.rs`
+  - `src-tauri/src/superbot/browser/collab.rs`, `collab_tests.rs`
+  - `src-tauri/src/superbot/{agent_loop,work_tools,tool_backend,agent_loop_tests}.rs`
+  - `src-tauri/src/superbot/pi.rs`（`tool_calls` envelope + SYSTEM prompt）, `mod.rs`, `host.rs`, `store.rs`, `browser/{operator,operator_credentials,operator_extension,observation,host,native,plan}.rs`
+  - `src-tauri/src/browser.rs`, `browser_runtime.js`, `desktop.rs`, `lib.rs`, `tray.rs`
+  - `frontend/src/pages/superbot/**`, `frontend/src/pages/settings/**`, `frontend/src/i18n/catalogue.ts`
+- 当前已启动但未完成：`/Volumes/work/anvil-wt/anvi-browser-wiring/.tmp/anvi-browser-wiring-brief.md`（ANVI-INT-01）
+- 旧桌面 rig 脚本（ignored `.tmp`）：`.tmp/model-tab-e2e/`（fixture_server.py/ui.py/launch_app.sh/prepare_run.py）、`.tmp/final-fixes-e2e/`（旧 PASS 脚本/日志）；可复用但需检查当前结构并重建 binary；旧 `AnvilModelTabE2E.app` / temp fixture process 已清理；不要再使用真实 site。
+
+---
+
+## 10. 已知陷阱 / 注意事项
+
+1. **不要自动把后续提交 merge/push 到 main**（main/origin 仍 `bf885e9`）；需要明确用户授权。
+2. **不要停止当前 ANVI-INT-01 worker**；完成通知后按 §2.4 合并并暂停。
+3. **工作树路径含 `browser`** 会触发已有 `dispatch_policy_source_stays_narrow...` 测试失败（绝对路径含 "browser"）；不是业务 bug；在 integration（路径 `pi-superbot-integration`）运行全 workspace 可避免；若需跳过说明。
+4. **fresh worktree** 无 `frontend/dist` / `vendor/onnxruntime` 时 `cargo test --workspace` 会卡 Tauri build script；可从 `/Volumes/work/anvil-wt/pi-superbot-integration/frontend/dist` 复制 ignored 资源或只在 integration 验证；不要提交 dist/vendor。
+5. **不要全局 `cargo fmt`/`rustfmt` 已有文件**：之前 ARCH-03 worker 首轮造成大量格式噪声后手工回退；新文件可 rustfmt，已有文件只手改必要行。
+6. **macOS 挂载校验**：mount DMG 用 temp mountpoint，verify 后 `hdiutil detach`，不要 `rm -rf` 挂载点（会刷满错误）；已有 /Volumes/Anvil 1..16 旧 mounts 不动。
+7. **GUI 桌面测试**：只允许一个 GUI app；先确认没有自己遗留的 `Anvil*E2E` 进程；使用 `env -i HOME/TMPDIR/... ANVIL_DATA_DIR/...` 隔离；真实 `/Applications/Anvil.app`/PID 绝不 touch；agent-desktop 操作只点自己 app；截图 window-only，合成凭证必须遮罩；不启动会议/麦克风。
+8. **凭证/安全**：任何证据/日志/截图不得含凭证值/真实用户数据/模型 thinking/原始 AX；模型测试只能用本地 magpie 真实模型 + dummy key 不入证据；凭证测试用 synthetic sentinel，确认不 leak。
+9. **旧 worker 已停止**：旧 window-close-after-hours worker 曾越界用真实麦克风，已被 stop、临时录音/数据已删除；新 window-close-safe 是纯单元测试；今后不要再启动真实录音/会议测试。
+10. **用户情绪**：用户对反复小修/写死逻辑非常不满；后续必须按架构路线做“真正可用”的协作闭环，先完整技术方案 + 多场景合成 E2E，不要用单站点补丁或未验证宣称交付。
+11. **Anvi 命名**：用户明确要求显示名 `Anvi`，不要改回 Super Bot/超级 Bot（技术标识仍 superbot 保持兼容）。
+12. **旧 main / origin main**：`bf885e9` 是用户上次授权合并推送点；之后大量提交只在 integration，不要假定已推送。
+
+---
+
+## 11. 当前 ANVI-INT-01 完成后的更新（待补）
+
+> 收到 `772abcf4-7f6e-4af5-8c0d-6f31265dc88d` 完成通知后在此填写：
+- Commit / changed files:
+- Tests run / results:
+- Cherry-pick result into integration / conflicts:
+- Remaining bugs/limitations:
+- Follow-up commands/next steps:
+- Then: **停止派发新任务，等待用户压缩后继续**。
