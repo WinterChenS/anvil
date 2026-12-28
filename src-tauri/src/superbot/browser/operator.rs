@@ -47,7 +47,7 @@ use url::Url;
 
 use super::host::{AppHost, Host, TabState, preflight_step};
 use super::observation::{self, Observation};
-use super::operator_credentials::{self, SavedCredential, SavedCredentialFill};
+use super::operator_credentials::{self, PostLoginOutcome, SavedCredential, SavedCredentialFill};
 use super::operator_extension::GeneratedOperatorFiles;
 use super::operator_server::{MAX_REQUEST_BODY_BYTES, ToolHandler, ToolServer, random_token};
 use super::plan::{self, Step};
@@ -70,6 +70,12 @@ const MAX_CODE_CHARS: usize = 40;
 pub(super) const MAX_OBSERVATION_RETRIES: u32 = 2;
 /// Short grace delay between transient observation retries (500-800 ms).
 pub(super) const OBSERVATION_RETRY_DELAY_MS: u64 = 600;
+/// Bounded post-submit login result observations: the first observation is
+/// immediate, then up to this total with `POST_LOGIN_POLL_DELAY_MS` between
+/// polls (~5.5 s worst case). Exactly one submit is never retried.
+pub(super) const MAX_POST_LOGIN_POLL_OBSERVATIONS: u32 = 12;
+/// Delay between post-submit login result polls on the real host.
+pub(super) const POST_LOGIN_POLL_DELAY_MS: u64 = 500;
 
 const FENCE_OPEN: &str = "<untrusted_page_data>\n";
 const FENCE_CLOSE: &str = "\n</untrusted_page_data>";
@@ -1052,32 +1058,63 @@ impl<H: Host> OperatorCore<H> {
                 observation: fresh,
             };
         }
-        // Bounded single re-observation after the one controlled submit.
-        let after = match self.observe_with_pointer() {
-            Ok(observation) => observation,
-            Err(error) => {
+        // Bounded post-submit result polling for async SPA login pages: the
+        // navigation-commit wait only covers document navigation, while a
+        // SPA login API or hash-route transition can settle later. The first
+        // observation is immediate; a plain still-login page is `Waiting` and
+        // re-observed after a bounded delay up to
+        // `MAX_POST_LOGIN_POLL_OBSERVATIONS` total observations. Explicit
+        // failures, captcha/OTP, risky pages, invalid URLs, host blocks and
+        // observation errors fail fast. Fill and submit are never retried.
+        let mut last = fresh;
+        let mut attempt = 1u32;
+        loop {
+            let after = match self.observe_with_pointer() {
+                Ok(observation) => observation,
+                Err(error) => {
+                    return SavedLoginOutcome::Failed {
+                        reason: format!(
+                            "登录提交后无法重新观察页面（{}），需要用户接管",
+                            bounded_text(&error, 120)
+                        ),
+                        observation: last,
+                    };
+                }
+            };
+            if let Some(reason) = self.host_block_reason() {
                 return SavedLoginOutcome::Failed {
-                    reason: format!(
-                        "登录提交后无法重新观察页面（{}），需要用户接管",
-                        bounded_text(&error, 120)
-                    ),
-                    observation: fresh,
+                    reason,
+                    observation: after,
                 };
             }
-        };
-        if let Some(reason) = self.host_block_reason() {
-            return SavedLoginOutcome::Failed {
-                reason,
-                observation: after,
-            };
+            match operator_credentials::classify_post_login(&after) {
+                PostLoginOutcome::Succeeded => return SavedLoginOutcome::Succeeded(after),
+                PostLoginOutcome::Failed(reason) => {
+                    return SavedLoginOutcome::Failed {
+                        reason,
+                        observation: after,
+                    };
+                }
+                PostLoginOutcome::Waiting => {
+                    last = after;
+                    if attempt >= MAX_POST_LOGIN_POLL_OBSERVATIONS {
+                        return SavedLoginOutcome::Failed {
+                            reason: operator_credentials::STILL_LOGIN_HANDOFF_REASON
+                                .to_string(),
+                            observation: last,
+                        };
+                    }
+                    self.host.wait_between_post_login_polls();
+                    if let Some(reason) = self.host_block_reason() {
+                        return SavedLoginOutcome::Failed {
+                            reason,
+                            observation: last,
+                        };
+                    }
+                    attempt += 1;
+                }
+            }
         }
-        if let Some(reason) = operator_credentials::post_login_handoff_reason(&after) {
-            return SavedLoginOutcome::Failed {
-                reason,
-                observation: after,
-            };
-        }
-        SavedLoginOutcome::Succeeded(after)
     }
 
     /// Force a handoff after a failed saved-login attempt with a fresh

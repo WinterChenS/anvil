@@ -7,8 +7,8 @@ use serde_json::json;
 
 use super::observation::{Observation, RefEntry};
 use super::operator_credentials::{
-    self, MAX_SAVED_CREDENTIAL_CIPHERTEXT_BYTES, SavedCredential, SavedCredentialRejection,
-    choose_login_submit,
+    self, MAX_SAVED_CREDENTIAL_CIPHERTEXT_BYTES, PostLoginOutcome, SavedCredential,
+    SavedCredentialRejection, choose_login_submit, classify_post_login,
 };
 
 const SITE: &str = "https://accounts.example.test";
@@ -649,6 +649,186 @@ fn choose_login_submit_prefers_one_safe_button_else_bounded_enter_press() {
     assert_eq!(step.params, json!({ "key": "Enter", "ref": "@1" }));
     assert_eq!(step.tab_id, "t-owned");
     assert!(choose_login_submit(&no_button, None, "t-owned").is_none());
+}
+
+#[test]
+fn choose_login_submit_matches_spaced_or_obfuscated_labels_and_skips_method_tabs_third_party() {
+    // Real-page structure reported by the user (synthetic refs only): method
+    // tabs `账号登录` / `钉钉一键登录`, account + password inputs, remember
+    // checkbox, forgot link and the bottom submit labelled `登 录`.
+    let observation = page_observation(
+        SITE,
+        vec![
+            entry("@1", "input", "textbox", "账号 / 手机号", "", "text"),
+            entry("@2", "input", "textbox", "登录密码", "", "password"),
+            entry("@3", "button", "tab", "账号登录", "账号登录", "button"),
+            entry("@4", "button", "button", "钉钉一键登录", "钉钉一键登录", "button"),
+            entry("@5", "input", "checkbox", "记住账号", "", "checkbox"),
+            entry("@6", "a", "link", "忘记密码?", "忘记密码?", ""),
+            entry("@7", "button", "button", "登 录", "登 录", "submit"),
+        ],
+    );
+    let step = choose_login_submit(&observation, Some("@2"), "t-owned").expect("submit");
+    assert_eq!(step.method, "click");
+    assert_eq!(step.tab_id, "t-owned");
+    assert_eq!(step.params, json!({ "ref": "@7" }));
+
+    // Even when the active method tab loses its role and looks like a plain
+    // button, the exact spaced submit still outscores the generic tab label.
+    let mut generic_tab = observation.clone();
+    generic_tab.refs[2].role = "button".to_string();
+    let step = choose_login_submit(&generic_tab, Some("@2"), "t-owned").expect("submit");
+    assert_eq!(
+        step.params,
+        json!({ "ref": "@7" }),
+        "exact submit beats generic account-login button"
+    );
+}
+
+#[test]
+fn choose_login_submit_normalizes_spaces_zero_width_and_english_labels() {
+    let cases = [
+        ("登\u{200b}录", "button", "button", "submit"),
+        ("登\u{3000}录", "button", "button", "button"),
+        ("Sign in", "button", "button", "submit"),
+        ("Log  in", "input", "button", "submit"),
+    ];
+    for (label, tag, role, kind) in cases {
+        let observation = page_observation(
+            SITE,
+            vec![
+                entry("@1", "input", "textbox", "Password", "", "password"),
+                entry("@2", tag, role, label, label, kind),
+            ],
+        );
+        let step = choose_login_submit(&observation, Some("@1"), "t-owned").expect(label);
+        assert_eq!(step.method, "click", "{label}");
+        assert_eq!(step.params, json!({ "ref": "@2" }), "{label}");
+    }
+
+    // Never clicks a link, tab or third-party login control, even when its
+    // label contains login: bounded Enter on the password ref instead.
+    let no_safe_control = page_observation(
+        SITE,
+        vec![
+            entry("@1", "input", "textbox", "Password", "", "password"),
+            entry("@2", "a", "link", "Sign in", "Sign in", ""),
+            entry("@3", "button", "tab", "账号登录", "账号登录", "button"),
+            entry("@4", "button", "button", "微信登录", "微信登录", "button"),
+            entry("@5", "button", "button", "钉钉一键登录", "钉钉一键登录", "button"),
+        ],
+    );
+    let step = choose_login_submit(&no_safe_control, Some("@1"), "t-owned").expect("enter");
+    assert_eq!(step.method, "press");
+    assert_eq!(step.params, json!({ "key": "Enter", "ref": "@1" }));
+    assert!(choose_login_submit(&no_safe_control, None, "t-owned").is_none());
+}
+
+#[test]
+fn choose_login_submit_prefers_exact_then_generic_and_favors_the_later_tie() {
+    // Exact label placed before a generic account-login button: scoring, not
+    // observation order, decides.
+    let observation = page_observation(
+        SITE,
+        vec![
+            entry("@1", "input", "textbox", "密码", "", "password"),
+            entry("@2", "button", "button", "登录", "登录", "submit"),
+            entry("@3", "button", "button", "账号登录", "账号登录", "button"),
+        ],
+    );
+    let step = choose_login_submit(&observation, Some("@1"), "t-owned").expect("exact");
+    assert_eq!(step.params, json!({ "ref": "@2" }));
+
+    // Some sites label the submit itself `账号登录`/`密码登录`; when it is the
+    // only login control it stays eligible.
+    let only_generic = page_observation(
+        SITE,
+        vec![
+            entry("@1", "input", "textbox", "密码", "", "password"),
+            entry("@2", "button", "button", "账号登录", "账号登录", "button"),
+            entry("@3", "button", "button", "钉钉一键登录", "钉钉一键登录", "button"),
+        ],
+    );
+    let step = choose_login_submit(&only_generic, Some("@1"), "t-owned").expect("generic");
+    assert_eq!(step.method, "click");
+    assert_eq!(step.params, json!({ "ref": "@2" }));
+
+    // Ties prefer the later control (the form action sits below a header).
+    let tie = page_observation(
+        SITE,
+        vec![
+            entry("@1", "button", "button", "登录", "登录", "submit"),
+            entry("@2", "button", "button", "登 录", "登 录", "submit"),
+        ],
+    );
+    let step = choose_login_submit(&tie, None, "t-owned").expect("tie");
+    assert_eq!(step.params, json!({ "ref": "@2" }));
+}
+
+#[test]
+fn classify_post_login_waits_only_for_plain_still_login_and_fails_fast_otherwise() {
+    let dashboard = page_observation(
+        "https://accounts.example.test/home",
+        vec![entry("@1", "button", "button", "退出", "退出", "button")],
+    );
+    assert_eq!(classify_post_login(&dashboard), PostLoginOutcome::Succeeded);
+
+    let still_login = login_observation(SITE);
+    assert_eq!(classify_post_login(&still_login), PostLoginOutcome::Waiting);
+    assert!(
+        operator_credentials::post_login_handoff_reason(&still_login)
+            .unwrap()
+            .contains("密码")
+    );
+
+    // Explicit login error on a still-login page must fail fast, not wait.
+    let mut still_with_error = login_observation(SITE);
+    still_with_error.title = "密码错误".to_string();
+    match classify_post_login(&still_with_error) {
+        PostLoginOutcome::Failed(reason) => assert!(reason.contains("登录失败"), "{reason}"),
+        other => panic!("expected immediate failure, got {other:?}"),
+    }
+
+    let mut captcha = login_observation(SITE);
+    captcha.has_captcha = true;
+    match classify_post_login(&captcha) {
+        PostLoginOutcome::Failed(reason) => assert!(reason.contains("验证码"), "{reason}"),
+        other => panic!("expected immediate failure, got {other:?}"),
+    }
+
+    let otp = page_observation(
+        "https://accounts.example.test/verify",
+        vec![entry("@1", "input", "textbox", "短信验证码", "", "text")],
+    );
+    match classify_post_login(&otp) {
+        PostLoginOutcome::Failed(reason) => assert!(reason.contains("验证"), "{reason}"),
+        other => panic!("expected immediate failure, got {other:?}"),
+    }
+
+    let mut error = page_observation(
+        "https://accounts.example.test/home",
+        vec![entry("@1", "button", "button", "重试", "重试", "button")],
+    );
+    error.title = "登录失败".to_string();
+    match classify_post_login(&error) {
+        PostLoginOutcome::Failed(reason) => assert!(reason.contains("登录失败"), "{reason}"),
+        other => panic!("expected immediate failure, got {other:?}"),
+    }
+
+    let risk = page_observation(
+        "https://accounts.example.test/home",
+        vec![entry("@1", "text", "text", "二次验证", "二次验证", "")],
+    );
+    match classify_post_login(&risk) {
+        PostLoginOutcome::Failed(reason) => assert!(reason.contains("二次验证"), "{reason}"),
+        other => panic!("expected immediate failure, got {other:?}"),
+    }
+
+    let bad_url = page_observation(
+        "javascript:alert(1)",
+        vec![entry("@1", "button", "button", "下一步", "下一步", "button")],
+    );
+    assert!(matches!(classify_post_login(&bad_url), PostLoginOutcome::Failed(_)));
 }
 
 #[test]

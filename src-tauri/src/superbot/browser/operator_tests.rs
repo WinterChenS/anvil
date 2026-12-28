@@ -17,9 +17,9 @@ use super::host::{Host, TabState, step_params_for_target};
 use super::observation::{Observation, PageGuard, RefEntry};
 use super::operator::{
     BROWSER_OPERATOR_AGENT, BROWSER_OPERATOR_TIMEOUT_MS, BrowserOperatorHost, FailureClass,
-    MAX_OBSERVATION_RETRIES, MAX_TOOL_TEXT_CHARS, OBSERVATION_RETRY_DELAY_MS, ObservationFailureClass,
-    OperatorCore, OperatorSession, classify_bridge_failure, classify_observation_failure,
-    parse_request,
+    MAX_OBSERVATION_RETRIES, MAX_POST_LOGIN_POLL_OBSERVATIONS, MAX_TOOL_TEXT_CHARS,
+    OBSERVATION_RETRY_DELAY_MS, ObservationFailureClass, OperatorCore, OperatorSession,
+    classify_bridge_failure, classify_observation_failure, parse_request,
 };
 use super::operator_extension::{
     BROWSER_EXTENSION_TOOL, EXTENSION_FETCH_TIMEOUT_MS, GeneratedOperatorFiles,
@@ -343,6 +343,11 @@ impl Host for FakeHost {
             .events
             .push(format!("wait:navigation:{method}"));
         state.navigation_wait_result
+    }
+
+    fn wait_between_post_login_polls(&mut self) {
+        let mut state = self.lock();
+        state.events.push("wait:post-login".to_string());
     }
 }
 
@@ -2864,6 +2869,15 @@ fn saved_login_post_submit_otp_captcha_error_or_still_login_forces_handoff_fresh
         let response = call(&mut core, "snapshot", json!({}));
         assert!(is_handoff(&response), "case {index}: {:?}", response.1);
         assert_eq!(fake.executed_methods(), vec!["fill", "fill", "click"]);
+        assert_eq!(
+            fake.observed_tabs().len(),
+            5,
+            "case {index}: immediate failure never polls for a late SPA result"
+        );
+        assert!(
+            !fake.events().iter().any(|event| event == "wait:post-login"),
+            "case {index}: fail fast without post-login poll waits"
+        );
         let reason = reason_of(&response);
         assert!(
             reason.contains("密码")
@@ -2892,6 +2906,179 @@ fn saved_login_post_submit_otp_captcha_error_or_still_login_forces_handoff_fresh
         );
         assert_no_sentinels(&format!("saved login post-submit case {index}"), &observable);
     }
+}
+
+#[test]
+fn saved_login_polls_bounded_post_submit_observations_for_async_spa_login() {
+    let scratch = scratch_dir("saved-spa-poll");
+    let db = seed_saved_credential(
+        &scratch,
+        SAVED_SITE,
+        &[
+            ("email", SAVED_EMAIL_SENTINEL),
+            ("password", SAVED_PASSWORD_SENTINEL),
+        ],
+    );
+    let fake = FakeHost::new();
+    fake.set_observation(saved_login_base());
+    fake.push_observation(Ok(saved_login_base()));
+    fake.push_observation(Ok(saved_observation(
+        "https://accounts.example.test/signin",
+        "登录",
+        "doc-1",
+        "snap-2",
+        "@11",
+        "@12",
+        "@13",
+    )));
+    fake.push_observation(Ok(saved_observation(
+        "https://accounts.example.test/signin",
+        "登录",
+        "doc-1",
+        "snap-3",
+        "@21",
+        "@22",
+        "@23",
+    )));
+    fake.push_observation(Ok(saved_observation(
+        "https://accounts.example.test/signin",
+        "登录",
+        "doc-1",
+        "snap-4",
+        "@31",
+        "@32",
+        "@33",
+    )));
+    // Two post-submit polls still show the plain login page while the SPA
+    // login API / hash-route transition settles, then the dashboard appears.
+    fake.push_observation(Ok(saved_login_base()));
+    fake.push_observation(Ok(saved_login_base()));
+    fake.push_observation(Ok(saved_dashboard()));
+
+    let mut core = saved_core(&fake, &db);
+    let response = call(&mut core, "snapshot", json!({}));
+    assert_eq!(response.1["ok"], json!(true), "{:?}", response.1);
+    assert!(!is_handoff(&response), "{:?}", response.1);
+    assert!(core.forced_handoff().is_none());
+    assert!(core.credential_request().is_none());
+    assert_eq!(
+        fake.executed_methods(),
+        vec!["fill", "fill", "click"],
+        "one fill per field and exactly one controlled submit, never retried"
+    );
+    assert_eq!(
+        fake.observed_tabs().len(),
+        7,
+        "4 pre-submit + 3 bounded post-submit observations"
+    );
+    let events = fake.events();
+    assert_eq!(
+        events.iter().filter(|event| *event == "wait:post-login").count(),
+        2,
+        "two bounded poll delays between the three post-submit observations: {events:?}"
+    );
+    assert_eq!(
+        events.iter().filter(|event| *event == "execute:click").count(),
+        1,
+        "exactly one submit click: {events:?}"
+    );
+    let text = text_of(&response);
+    assert!(text.contains("已使用已保存凭证登录"), "{text}");
+    assert!(text.contains("控制台"), "{text}");
+    assert_no_sentinels(
+        "async SPA saved login outputs",
+        &format!("{} {:?}", response.1, core.last_progress()),
+    );
+}
+
+#[test]
+fn saved_login_still_login_after_max_polls_hands_off_once_with_fresh_request_no_retry() {
+    let scratch = scratch_dir("saved-spa-timeout");
+    let db = seed_saved_credential(
+        &scratch,
+        SAVED_SITE,
+        &[
+            ("email", SAVED_EMAIL_SENTINEL),
+            ("password", SAVED_PASSWORD_SENTINEL),
+        ],
+    );
+    let fake = FakeHost::new();
+    fake.set_observation(saved_login_base());
+    fake.push_observation(Ok(saved_login_base()));
+    fake.push_observation(Ok(saved_observation(
+        "https://accounts.example.test/signin",
+        "登录",
+        "doc-1",
+        "snap-2",
+        "@11",
+        "@12",
+        "@13",
+    )));
+    fake.push_observation(Ok(saved_observation(
+        "https://accounts.example.test/signin",
+        "登录",
+        "doc-1",
+        "snap-3",
+        "@21",
+        "@22",
+        "@23",
+    )));
+    fake.push_observation(Ok(saved_observation(
+        "https://accounts.example.test/signin",
+        "登录",
+        "doc-1",
+        "snap-4",
+        "@31",
+        "@32",
+        "@33",
+    )));
+    // Remaining post-submit observations fall back to the default still-login
+    // page for every bounded poll.
+    let mut core = saved_core(&fake, &db);
+    let response = call(&mut core, "snapshot", json!({}));
+    assert!(is_handoff(&response), "{:?}", response.1);
+    let reason = reason_of(&response);
+    assert!(reason.contains("密码") && reason.contains("接管"), "{reason}");
+    assert_eq!(
+        fake.executed_methods(),
+        vec!["fill", "fill", "click"],
+        "timeout never submits or fills twice"
+    );
+    let events = fake.events();
+    assert_eq!(
+        events.iter().filter(|event| *event == "wait:post-login").count(),
+        (MAX_POST_LOGIN_POLL_OBSERVATIONS - 1) as usize,
+        "bounded poll wait count: {events:?}"
+    );
+    assert_eq!(
+        fake.observed_tabs().len(),
+        4 + MAX_POST_LOGIN_POLL_OBSERVATIONS as usize,
+        "bounded post-submit observation total"
+    );
+    let credential = core.credential_request().expect("fresh credential request");
+    assert_eq!(credential["resolvedAt"], Value::Null);
+    assert_eq!(credential["site"], json!(SAVED_SITE));
+    for field in credential["fields"].as_array().expect("fields") {
+        assert!(field.get("value").is_none(), "{field}");
+    }
+    // Follow-up calls never retry and never observe again.
+    let executed_before = fake.executed().len();
+    let observed_before = fake.observed_tabs().len();
+    let follow = call(&mut core, "snapshot", json!({}));
+    assert!(is_handoff(&follow), "{:?}", follow.1);
+    assert_eq!(fake.executed().len(), executed_before);
+    assert_eq!(fake.observed_tabs().len(), observed_before);
+    assert_no_sentinels(
+        "async SPA timeout outputs",
+        &format!(
+            "{} {} {:?} {:?} {:?}",
+            response.1,
+            follow.1,
+            core.last_progress(),
+            core.forced_handoff(),
+            core.credential_request()
+        ),
+    );
 }
 
 #[test]

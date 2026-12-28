@@ -340,6 +340,11 @@ pub(super) trait Host {
     /// auto-hide behavior before a tab is closed or handed back. Never fails
     /// the step; fake/legacy hosts keep the default no-op.
     fn set_persistent_pointer(&mut self, _enabled: bool) {}
+    /// Bounded wait between post-submit login result observations so an
+    /// async SPA login API or hash-route transition can settle after the
+    /// navigation-commit wait. Fake hosts keep the immediate default.
+    fn wait_between_post_login_polls(&mut self) {}
+
     /// Bounded wait after a successful action for a navigation it started (or
     /// requested) to commit a new document before the post-action observation.
     /// `navigate` always requests one; click/fill/press may trigger one
@@ -520,6 +525,12 @@ impl Host for AppHost {
         if should_close_tab(&self.target.tab_id, tab_id, keep_open) {
             let _ = self.browser.close_tab(&self.app, tab_id);
         }
+    }
+
+    fn wait_between_post_login_polls(&mut self) {
+        std::thread::sleep(Duration::from_millis(
+            super::operator::POST_LOGIN_POLL_DELAY_MS,
+        ));
     }
 
     fn wait_for_navigation_commit(&mut self, method: &str) -> bool {
