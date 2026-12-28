@@ -259,6 +259,8 @@ function makeStorage() {
   };
 }
 
+let elementFromPointOverride = null;
+
 const documentObject = {
   nodeType: 9,
   title: 'Runtime Check',
@@ -294,6 +296,7 @@ const documentObject = {
       : [];
   },
   elementFromPoint() {
+    if (typeof elementFromPointOverride === 'function') return elementFromPointOverride();
     return documentObject.activeElement || documentObject.body;
   },
 };
@@ -302,6 +305,7 @@ const html = new FakeElement('html', documentObject);
 const body = new FakeElement('body', documentObject);
 documentObject.documentElement = html;
 documentObject.body = body;
+html.parentNode = documentObject;
 html.appendChild(body);
 const emailInput = new HTMLInputElement(documentObject);
 emailInput.setAttribute('id', 'email');
@@ -937,13 +941,64 @@ assert.equal(pointerBubble.style.opacity, '', 'ordinary label bubble stayed hidd
 runLongTimers();
 assert.equal(pointerRoot.style.opacity, '0', 'ordinary action overlay must auto-hide again');
 
+// --- U3: guarded actions ignore agent-owned overlay descendants at the hit point ---
+// Regression: a guarded fill/click moves the persistent pointer arrow onto the
+// target center before revalidating; elementFromPoint then returns the arrow's
+// <svg> child, which isAnvilOwnedNode failed to recognize as agent UI, so the
+// action failed with "target is covered by another element" (target_not_ready).
+assert.ok(String(pointerRoot.style.cssText).includes('pointer-events:none'), pointerRoot.style.cssText);
+assert.ok(
+  String(pointerArrow.style.cssText).includes('pointer-events:none'),
+  `arrow overlay layer must be non-interactive: ${pointerArrow.style.cssText}`
+);
+assert.ok(
+  String(pointerBubble.style.cssText).includes('pointer-events:none'),
+  `bubble overlay layer must be non-interactive: ${pointerBubble.style.cssText}`
+);
+const guardSnapshot = await runAndWait(36, 'snapshot', { limit: 60 });
+assert.equal(guardSnapshot.ok, true, `guard snapshot failed: ${JSON.stringify(guardSnapshot.error || guardSnapshot)}`);
+const guardDocumentId = guardSnapshot.post_state.documentId;
+const guardSnapshotId = guardSnapshot.post_state.snapshotId;
+const guardEmailRow = plain(guardSnapshot.value).find((row) => row.tag === 'input' && row.type === 'text');
+assert.ok(guardEmailRow, 'guard snapshot missing the email input ref');
+const arrowSvgChild = documentObject.createElement('svg');
+pointerArrow.appendChild(arrowSvgChild);
+elementFromPointOverride = () => arrowSvgChild;
+const overlayGuardedFill = await runAndWait(37, 'fill', {
+  ref: guardEmailRow.ref,
+  value: 'guarded fill through overlay',
+  __guard: { documentId: guardDocumentId, snapshotId: guardSnapshotId, waitMs: 80 },
+});
+assert.equal(
+  overlayGuardedFill.ok,
+  true,
+  `guarded fill was blocked by its own pointer overlay: ${JSON.stringify(overlayGuardedFill.error || overlayGuardedFill)}`
+);
+assert.equal(emailInput.value, 'guarded fill through overlay', 'guarded overlay fill did not land');
+// A genuine foreign element covering the target center must still be refused.
+const foreignCover = documentObject.createElement('div');
+foreignCover.setAttribute('id', 'foreign-cover');
+body.appendChild(foreignCover);
+elementFromPointOverride = () => foreignCover;
+const foreignGuardedFill = await runAndWait(38, 'fill', {
+  ref: guardEmailRow.ref,
+  value: 'must not land',
+  __guard: { documentId: guardDocumentId, snapshotId: guardSnapshotId, waitMs: 80 },
+});
+assert.equal(foreignGuardedFill.ok, false, 'foreign cover must still reject the guarded fill');
+assert.equal(foreignGuardedFill.error.code, 'target_not_ready');
+assert.equal(emailInput.value, 'guarded fill through overlay', 'foreign-covered target must not be filled');
+body.removeChild(foreignCover);
+elementFromPointOverride = null;
+
 const errorReplies = invocations.filter((entry) => entry.reply && entry.reply.id != null && entry.reply.ok === false);
-const expectedErrorIds = [selectMissing.replyId || 32, lockedFill.replyId || 33];
+const expectedErrorIds = [selectMissing.replyId || 32, lockedFill.replyId || 33, 38];
 const unexpectedErrors = errorReplies.filter((entry) => !expectedErrorIds.includes(entry.reply.id));
 assert.deepEqual(unexpectedErrors, [], `unexpected runtime errors: ${JSON.stringify(unexpectedErrors)}`);
-assert.equal(errorReplies.length, 2, `expected two deliberate select errors, got ${JSON.stringify(errorReplies.map((e) => e.reply.id))}`);
+assert.equal(errorReplies.length, 3, `expected three deliberate guarded/select errors, got ${JSON.stringify(errorReplies.map((e) => e.reply.id))}`);
 assert.equal(errorReplies.find((e) => e.reply.id === 32)?.reply.error.code, 'option_not_found');
 assert.equal(errorReplies.find((e) => e.reply.id === 33)?.reply.error.code, 'not_editable');
+assert.equal(errorReplies.find((e) => e.reply.id === 38)?.reply.error.code, 'target_not_ready');
 
 console.log(
   JSON.stringify({

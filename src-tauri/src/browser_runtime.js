@@ -445,10 +445,19 @@
   }
   function isAnvilOwnedNode(node) {
     if (!node || node.nodeType !== 1) return false;
-    try { if (node.hasAttribute && node.hasAttribute('data-anvil-ui')) return true; } catch (error) {}
-    var id = '';
-    try { id = node.id || (node.getAttribute && node.getAttribute('id')) || ''; } catch (error) { id = ''; }
-    return String(id).indexOf('__anvil_') === 0;
+    // Walk the ancestor chain: Anvil overlays contain child markup (for example
+    // the pointer arrow's <svg>), and a hit at a target center can land on one
+    // of those descendants. Any node inside an agent-owned overlay subtree is
+    // agent UI and never covers the guarded target.
+    var current = node;
+    for (var depth = 0; current && current.nodeType === 1 && depth < 16; depth++) {
+      try { if (current.hasAttribute && current.hasAttribute('data-anvil-ui')) return true; } catch (error) {}
+      var id = '';
+      try { id = current.id || (current.getAttribute && current.getAttribute('id')) || ''; } catch (error) { id = ''; }
+      if (String(id).indexOf('__anvil_') === 0) return true;
+      current = current.parentElement || null;
+    }
+    return false;
   }
   function targetSignature(el) {
     if (!el) return '';
@@ -1324,7 +1333,10 @@
     actionRoot.style.cssText = 'all:initial;position:fixed;left:0;top:0;z-index:2147483647;pointer-events:none;opacity:0;transition:opacity .12s ease';
     actionArrow = document.createElement('div');
     actionArrow.id = '__anvil_arrow';
-    actionArrow.style.cssText = 'all:initial;position:absolute;left:0;top:0;width:22px;height:22px;filter:drop-shadow(0 2px 5px rgba(0,0,0,.35));transition:transform .34s cubic-bezier(.22,.7,.2,1)';
+    // `all:initial` resets pointer-events to auto, so each overlay layer must
+    // set pointer-events:none itself; otherwise elementFromPoint can hit the
+    // agent's own pointer arrow and make the guarded target look covered.
+    actionArrow.style.cssText = 'all:initial;position:absolute;left:0;top:0;width:22px;height:22px;pointer-events:none;filter:drop-shadow(0 2px 5px rgba(0,0,0,.35));transition:transform .34s cubic-bezier(.22,.7,.2,1)';
     actionArrow.innerHTML = '<svg width="22" height="22" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M3.4 2.2 L3.4 15.6 L7.6 11.5 L10.6 17.7 L12.9 16.6 L10 10.6 L15.6 10.6 Z" fill="#141416" stroke="#ffffff" stroke-width="1.7" stroke-linejoin="round"/></svg>';
     actionPath = actionArrow.querySelector('path');
     actionRipple = document.createElement('div');
@@ -1332,7 +1344,7 @@
     actionRipple.style.cssText = 'all:initial;position:absolute;left:0;top:0;width:22px;height:22px;border-radius:999px;border:2px solid rgba(59,110,245,.9);opacity:0;pointer-events:none';
     actionBubble = document.createElement('div');
     actionBubble.id = '__anvil_bubble';
-    actionBubble.style.cssText = 'all:initial;position:absolute;left:0;top:0;max-width:320px;padding:6px 12px;border-radius:999px;background:rgba(22,22,24,.88);color:#ffffff;font:12.5px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;letter-spacing:.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-shadow:0 0 0 1px rgba(255,255,255,.16),0 4px 16px rgba(0,0,0,.45);transition:transform .34s cubic-bezier(.22,.7,.2,1)';
+    actionBubble.style.cssText = 'all:initial;position:absolute;left:0;top:0;pointer-events:none;max-width:320px;padding:6px 12px;border-radius:999px;background:rgba(22,22,24,.88);color:#ffffff;font:12.5px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;letter-spacing:.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-shadow:0 0 0 1px rgba(255,255,255,.16),0 4px 16px rgba(0,0,0,.45);transition:transform .34s cubic-bezier(.22,.7,.2,1)';
     actionRoot.appendChild(actionRipple);
     actionRoot.appendChild(actionArrow);
     actionRoot.appendChild(actionBubble);

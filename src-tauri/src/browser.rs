@@ -8330,6 +8330,44 @@ mod placement_tests {
     }
 
     #[test]
+    fn browser_runtime_guarded_hit_test_ignores_owned_overlay_descendants() {
+        let script = page_runtime("t1", "secret-token", 57121);
+        // The pointer overlay's children reset pointer-events through
+        // `all:initial`; every layer keeps pointer-events:none itself so
+        // document.elementFromPoint never returns the agent's own arrow.
+        assert!(
+            script.contains("width:22px;height:22px;pointer-events:none;filter:drop-shadow(0 2px 5px"),
+            "pointer arrow layer must stay non-interactive"
+        );
+        assert!(
+            script.contains("left:0;top:0;pointer-events:none;max-width:320px;"),
+            "pointer bubble layer must stay non-interactive"
+        );
+        // A covered-target hit on any descendant of an Anvil-owned overlay
+        // (data-anvil-ui or __anvil_* ancestor) is agent UI, not a real
+        // covering element. Guarded fill/click show the arrow at the target
+        // center before revalidating, so the arrow's <svg> must be ignored.
+        let start = script
+            .find("function isAnvilOwnedNode(node)")
+            .expect("isAnvilOwnedNode missing");
+        let end = script[start..]
+            .find("function targetSignature(el)")
+            .expect("targetSignature missing")
+            + start;
+        let owned = &script[start..end];
+        assert!(
+            owned.contains("current.parentElement"),
+            "isAnvilOwnedNode must walk the ancestor chain"
+        );
+        assert!(owned.contains("depth < 16"));
+        assert!(script.contains("if (isAnvilOwnedNode(hit)) return false;"));
+        // scripts/browser-runtime-check.mjs runs a guarded fill whose
+        // elementFromPoint returns the arrow <svg> (fails before this fix with
+        // target_not_ready "target is covered by another element") and a
+        // foreign covering element (must still be refused).
+    }
+
+    #[test]
     fn switch_tab_alias_resolves_id_title_url_and_index() {
         let browser = Browser::new();
         let make_tab = |id: &str, url: &str, title: &str| Tab {
