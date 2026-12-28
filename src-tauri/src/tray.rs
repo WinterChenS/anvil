@@ -41,6 +41,20 @@ fn log_error(app: &AppHandle, message: impl Into<String>) {
     }
 }
 
+/// The main window handle for window-level calls (show, hide, focus, visibility).
+///
+/// Deliberately `get_window`, never `get_webview_window`: Tauri's
+/// `get_webview_window("main")` answers `None` as soon as the main window owns a
+/// second webview — every browser-pane tab is a child webview of that window —
+/// because `Window::is_webview_window` requires all webviews of the window to
+/// carry the window's own label. With a kept browser tab open that made a close
+/// with `closeToBackground=true` log "the main window is unavailable to hide"
+/// and leave the window on screen, and every reopen path equally dead. The plain
+/// `Window` handle exists whenever the window does.
+fn main_window(app: &AppHandle) -> Option<tauri::Window> {
+    app.get_window("main")
+}
+
 /// Show, unminimize and focus the main window.
 ///
 /// Win32 window and focus calls (`ShowWindow`, `SetForegroundWindow`,
@@ -52,7 +66,7 @@ pub fn show_main_window(app: &AppHandle) {
     {
         let _ = app.show();
     }
-    let Some(window) = app.get_webview_window("main") else {
+    let Some(window) = main_window(app) else {
         log_error(app, "tray: the main window is unavailable to show");
         return;
     };
@@ -103,7 +117,7 @@ pub fn show_main_window(app: &AppHandle) {
 /// callers must be on the main thread; delayed retries marshal with
 /// `AppHandle::run_on_main_thread` first.
 pub fn hide_main_window(app: &AppHandle) -> bool {
-    let Some(window) = app.get_webview_window("main") else {
+    let Some(window) = main_window(app) else {
         log_error(app, "tray: the main window is unavailable to hide");
         return false;
     };
@@ -252,8 +266,7 @@ mod native {
                 if let Err(error) = dispatch.run_on_main_thread(move || {
                     let app = handle;
                     let mut reshown = false;
-                    if app
-                        .get_webview_window("main")
+                    if main_window(&app)
                         .and_then(|window| window.is_visible().ok())
                         == Some(false)
                     {
@@ -445,8 +458,7 @@ mod native {
         static SHOW_GENERATION: AtomicU64 = AtomicU64::new(0);
 
         fn main_hwnd(app: &AppHandle) -> Result<HWND, String> {
-            let window = app
-                .get_webview_window("main")
+            let window = main_window(app)
                 .ok_or_else(|| "the main window is unavailable".to_string())?;
             let raw = window
                 .hwnd()
@@ -545,12 +557,12 @@ mod native {
                         if !needs_activation(hwnd) {
                             return;
                         }
-                        if let Some(window) = app.get_webview_window("main") {
+                        if let Some(window) = main_window(&app) {
                             let _ = window.unminimize();
                             let _ = window.show();
                         }
                         activate_hwnd(hwnd);
-                        if let Some(window) = app.get_webview_window("main") {
+                        if let Some(window) = main_window(&app) {
                             let _ = window.set_focus();
                         }
                         if needs_activation(hwnd) {

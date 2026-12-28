@@ -1262,6 +1262,33 @@ fn the_browser_pane_may_only_report_an_answer() {
     );
 }
 
+/// Close-to-background hide/show must look the main window up as a window, not
+/// as a webview window.
+///
+/// Tauri's `get_webview_window("main")` returns `None` as soon as the main
+/// window owns another webview — every browser-pane tab is a child webview of
+/// that window — because `Window::is_webview_window` requires all webviews of
+/// the window to share the window's own label. With a kept handoff tab open, a
+/// close with the default `closeToBackground=true` then logged `tray: the main
+/// window is unavailable to hide` and left the window visible instead of
+/// hiding it.
+#[test]
+fn tray_window_controls_use_the_window_handle_not_the_webview_window() {
+    let tray = fs::read_to_string(manifest_dir().join("src/tray.rs")).expect("read tray");
+    let code: Vec<&str> = tray
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect();
+    assert!(
+        code.iter().all(|line| !line.contains("get_webview_window")),
+        "tray window controls must not use get_webview_window: it answers None once the browser pane adds a child webview"
+    );
+    assert!(
+        code.iter().any(|line| line.contains("app.get_window(\"main\")")),
+        "the main window lookup must stay window-level so it survives browser tabs"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // System theme
 // ---------------------------------------------------------------------------
