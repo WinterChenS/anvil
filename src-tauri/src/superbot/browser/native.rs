@@ -34,7 +34,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anvil_catalog::runtime::bundled::BundledPi;
@@ -53,6 +53,7 @@ use tauri::{AppHandle, Manager};
 use crate::session::SessionState;
 
 use super::super::subagent::{self, DispatchMode, DispatchRequest};
+use super::collab::{CollaborativeOperatorSession, OperatorCollaboration};
 use super::control::{ControlEvent, decode};
 use super::operator::{
     BROWSER_OPERATOR_AGENT, BROWSER_OPERATOR_TIMEOUT_MS, BrowserOperatorHost, OperatorHandoff,
@@ -153,6 +154,50 @@ pub(super) trait OperatorSessionHandle {
     fn last_progress(&self) -> Option<OperatorProgress>;
     /// Idempotent terminal cleanup; `keep_open` is true only for a handoff.
     fn cleanup(&self, keep_open: bool);
+    /// Reports the child's structured terminal outcome (`done|blocked|failed`)
+    /// through the collaboration sink when one is attached. Legacy hosts keep
+    /// the default `false`.
+    fn report_outcome(&self, _outcome: &str, _text: &str) -> bool {
+        false
+    }
+}
+
+impl OperatorSessionHandle for CollaborativeOperatorSession {
+    fn tab_id(&self) -> String {
+        CollaborativeOperatorSession::tab_id(self).to_string()
+    }
+
+    fn forced_handoff(&self) -> Option<String> {
+        CollaborativeOperatorSession::forced_handoff(self)
+    }
+
+    fn take_handoff(&self) -> Option<OperatorHandoff> {
+        CollaborativeOperatorSession::take_handoff(self)
+    }
+
+    fn credential_request(&self) -> Option<Value> {
+        CollaborativeOperatorSession::credential_request(self)
+    }
+
+    fn credential_update_request(&self) -> Option<Value> {
+        CollaborativeOperatorSession::credential_update_request(self)
+    }
+
+    fn saved_credential_present(&self) -> bool {
+        CollaborativeOperatorSession::saved_credential_present(self)
+    }
+
+    fn last_progress(&self) -> Option<OperatorProgress> {
+        CollaborativeOperatorSession::last_progress(self)
+    }
+
+    fn cleanup(&self, keep_open: bool) {
+        CollaborativeOperatorSession::cleanup(self, keep_open);
+    }
+
+    fn report_outcome(&self, outcome: &str, text: &str) -> bool {
+        CollaborativeOperatorSession::report_outcome(self, outcome, text)
+    }
 }
 
 impl OperatorSessionHandle for BrowserOperatorHost {
@@ -252,6 +297,17 @@ pub(super) trait NativeBrowserRuntime: Sync {
     /// Host-trusted steer/stop for the current browser run through the
     /// browser-only PI-07 helper (trusted-UI approval + one-shot ledger).
     fn control(&self, control: &BrowserRuntimeControl) -> Result<NativeControlReceipt, String>;
+    /// Mount a prepared collaborative operator session on the **existing**
+    /// persistent Anvi browser-session tab (no new tab is created). Runtime
+    /// implementations that only support legacy dedicated tabs keep the
+    /// fail-closed default.
+    fn prepare_collaborative_operator(
+        &self,
+        _tab_id: &str,
+        _collaboration: Arc<dyn OperatorCollaboration>,
+    ) -> Result<Box<dyn OperatorSessionHandle>, String> {
+        Err("browser operator collaborative mount is unavailable".to_string())
+    }
 }
 
 /// Forced or observed host handoff state passed into terminal mapping.
@@ -1578,6 +1634,21 @@ impl NativeBrowserRuntime for AppRuntime<'_> {
         Ok(Box::new(host))
     }
 
+    fn prepare_collaborative_operator(
+        &self,
+        tab_id: &str,
+        collaboration: Arc<dyn OperatorCollaboration>,
+    ) -> Result<Box<dyn OperatorSessionHandle>, String> {
+        let session = CollaborativeOperatorSession::prepare_on_session_tab(
+            self.app,
+            &self.data_dir,
+            Some(self.session.catalog_database()),
+            tab_id,
+            collaboration,
+        )?;
+        Ok(Box::new(session))
+    }
+
     fn launch(&self, spec: &BrowserDispatchSpec) -> Result<String, String> {
         let request = spec.dispatch_request();
         let outcome = subagent::dispatch_browser(self.session, &request, Some(BROWSER_LAUNCH_KEY))?;
@@ -1650,6 +1721,122 @@ impl NativeBrowserRuntime for AppRuntime<'_> {
             &mut ledger,
         )
     }
+}
+
+/// Maps one collaborative native result to the collaboration terminal event
+/// kind (`done|blocked|failed`) and bounded summary text.
+fn collaborative_terminal(result: &Result<Value, String>) -> (&'static str, String) {
+    match result {
+        Ok(value) => {
+            let summary = value
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(|text| bounded_outcome_text(text, MAX_OUTCOME_TEXT_CHARS))
+                .unwrap_or_default();
+            let handoff = value.get("handoff").and_then(Value::as_bool) == Some(true);
+            if handoff {
+                (
+                    "blocked",
+                    if summary.is_empty() {
+                        "browser-operator 已交由用户接管".to_string()
+                    } else {
+                        summary
+                    },
+                )
+            } else {
+                (
+                    "done",
+                    if summary.is_empty() {
+                        "browser-operator 已完成".to_string()
+                    } else {
+                        summary
+                    },
+                )
+            }
+        }
+        Err(error) => (
+            "failed",
+            bounded_outcome_text(error, MAX_OUTCOME_TEXT_CHARS),
+        ),
+    }
+}
+
+/// Runs the existing native browser-operator lifecycle over an injected
+/// runtime, but mounts its operator session on the existing persistent Anvi
+/// session tab through [`NativeBrowserRuntime::prepare_collaborative_operator`]
+/// (never a new tab). Whatever the outcome, the page is kept open
+/// (`cleanup(true)`), and the terminal `done|blocked|failed` event is reported
+/// through the collaboration sink.
+pub(super) fn run_collaborative_flow_with<R: NativeBrowserRuntime>(
+    runtime: &R,
+    control: &Receiver<Value>,
+    progress: &mut dyn FnMut(Value),
+    config: &NativeBrowserConfig,
+    spec: &BrowserDispatchSpec,
+    tab_id: &str,
+    collaboration: Arc<dyn OperatorCollaboration>,
+) -> Result<Value, String> {
+    if tab_id.trim().is_empty() {
+        return Err("browser operator: existing session tab id is empty".to_string());
+    }
+    runtime.cleanup_stale()?;
+    let pre_events = drain_control(control);
+    if let Some(event) = terminal_control(&pre_events) {
+        return control_terminal_without_run(event, None, Some(tab_id));
+    }
+    let pre_steers = steer_messages(&pre_events);
+
+    let handle = runtime.prepare_collaborative_operator(tab_id, collaboration)?;
+    let result = run_with_handle(
+        runtime,
+        handle.as_ref(),
+        control,
+        progress,
+        config,
+        spec,
+        pre_steers,
+    );
+    let (outcome_kind, outcome_text) = collaborative_terminal(&result);
+    let _ = handle.report_outcome(outcome_kind, &outcome_text);
+    // The collaborative page is persistent: never close the existing session
+    // tab, even on failure or stop.
+    handle.cleanup(true);
+    result
+}
+
+/// Production collaborative browser-operator entry: reuses the existing
+/// Anvi session tab (`tab_id`), never creates a dedicated tab and keeps the
+/// page open on every exit path. Gate/platform/policy/bundle/catalog/model are
+/// validated by [`preflight_native_browser`] before the operator mounts.
+pub(crate) fn run_collaborative(
+    app: &AppHandle,
+    goal: &str,
+    control: &Receiver<Value>,
+    progress: &mut dyn FnMut(Value),
+    gate_open: bool,
+    tab_id: &str,
+    collaboration: Arc<dyn OperatorCollaboration>,
+) -> Result<Value, String> {
+    let Some(state) = app.try_state::<SessionState>() else {
+        return Err("superbot browser: native session state is unavailable".to_string());
+    };
+    let session: &SessionState = &state;
+    let spec = preflight_native_browser(session, gate_open, goal)?;
+    let runtime = AppRuntime {
+        app,
+        session,
+        data_dir: session.data_dir(),
+        ledger: Mutex::new(ApprovalLedger::default()),
+    };
+    run_collaborative_flow_with(
+        &runtime,
+        control,
+        progress,
+        &NativeBrowserConfig::production(),
+        &spec,
+        tab_id,
+        collaboration,
+    )
 }
 
 /// Production native browser entry. `gate_open` is the explicit seam standing

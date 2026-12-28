@@ -443,7 +443,7 @@ fn sensitive_write_always_requires_explicit_approval_even_when_gate_allows() {
 }
 
 #[test]
-fn untrusted_page_context_escalates_write_approval_but_not_read() {
+fn untrusted_page_context_allows_basic_write_but_sensitive_write_needs_approval() {
     let mut env = TestEnv::new();
     let (session, _) = start(&mut env);
     env.gate.allow_all();
@@ -475,13 +475,31 @@ fn untrusted_page_context_escalates_write_approval_but_not_read() {
         }
     )));
     assert!(env.gate.requests().last().unwrap().action.untrusted_context);
-    assert!(env.gate.requests().last().unwrap().action.untrusted_context);
 
+    // Basic page-local interaction writes stay allowed under the host scope
+    // grant even after untrusted observations (the taint is still recorded on
+    // the gate request), while declared SensitiveWrite always needs approval.
     let write = env
         .machine
         .apply_operator_event(&session, approval_needed("act-write", RiskClass::Write))
         .unwrap();
     assert!(write.actions.iter().any(|action| matches!(
+        action,
+        SupervisorAction::ApprovalDecided {
+            approved: true,
+            auto: true,
+            ..
+        }
+    )));
+    let last = env.gate.requests().last().unwrap().clone();
+    assert!(last.action.untrusted_context);
+    assert_eq!(last.effective_risk, RiskClass::Write);
+
+    let sensitive = env
+        .machine
+        .apply_operator_event(&session, approval_needed("act-sensitive", RiskClass::SensitiveWrite))
+        .unwrap();
+    assert!(sensitive.actions.iter().any(|action| matches!(
         action,
         SupervisorAction::ApprovalRequested {
             untrusted_context: true,
@@ -695,13 +713,29 @@ fn untrusted_broker_observation_taints_active_activation_for_writes() {
         .unwrap();
     assert!(write.actions.iter().any(|action| matches!(
         action,
+        SupervisorAction::ApprovalDecided {
+            approved: true,
+            auto: true,
+            ..
+        }
+    )));
+    let request = env.gate.requests().last().unwrap().clone();
+    assert!(request.action.untrusted_context);
+    assert_eq!(request.effective_risk, RiskClass::Write);
+
+    let sensitive = env
+        .machine
+        .apply_operator_event(&session, approval_needed("act-sensitive", RiskClass::SensitiveWrite))
+        .unwrap();
+    assert!(sensitive.actions.iter().any(|action| matches!(
+        action,
         SupervisorAction::ApprovalRequested {
             untrusted_context: true,
             ..
         }
     )));
-    assert!(write.deliveries.is_empty());
+    assert!(sensitive.deliveries.is_empty());
     let request = env.gate.requests().last().unwrap().clone();
     assert!(request.action.untrusted_context);
-    assert_eq!(request.effective_risk, RiskClass::Write);
+    assert_eq!(request.effective_risk, RiskClass::SensitiveWrite);
 }

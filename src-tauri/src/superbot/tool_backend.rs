@@ -111,11 +111,13 @@ impl HostApprovalGate for PendingHostApprovalGate {
 /// backed by a scripted decision queue. Only the host constructs it; the model
 /// never controls it.
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) struct ScriptedApprovalGate {
     decisions: std::sync::Mutex<std::collections::VecDeque<ApprovalOutcome>>,
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 impl ScriptedApprovalGate {
     pub(crate) fn new(decisions: impl IntoIterator<Item = ApprovalOutcome>) -> Arc<Self> {
         Arc::new(Self {

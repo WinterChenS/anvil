@@ -381,7 +381,31 @@ pub fn start(app: AppHandle) -> SuperbotState {
         .map(|state| state.config.data_dir.clone())
         .unwrap_or_default();
     let now = anvil_session::clock::unix_millis();
-    let superbot = Superbot::new(data_dir, backend, reasoner, now);
+    let superbot = Superbot::new(data_dir.clone(), backend, reasoner, now);
+
+    // Wire the persistent collaborative Anvi browser runtime (ARCH-03) as the
+    // main agent's browser tool backend before any turn can run. Managed
+    // runtime availability is authoritative; its absence keeps the fail-closed
+    // `UnavailableBrowserToolBackend` default.
+    if let Some(anvi) = app.try_state::<crate::anvi::AnviRuntimeHandle>() {
+        let anvi_data_dir = app
+            .try_state::<HostState>()
+            .map(|state| state.config.data_dir.clone())
+            .unwrap_or_else(|| data_dir.clone());
+        let anvi_catalog = app
+            .try_state::<SessionState>()
+            .map(|state| state.catalog_database().to_path_buf());
+        let launcher = crate::anvi::tool_backend::NativeCollaborativeLauncher::new(
+            app.clone(),
+            anvi_data_dir,
+            anvi_catalog,
+        );
+        let backend = crate::anvi::tool_backend::AnviRuntimeBrowserToolBackend::new(
+            anvi.runtime().clone(),
+            Arc::new(launcher),
+        );
+        superbot.set_browser_tool_backend(Arc::new(backend));
+    }
 
     let stop = Arc::new((Mutex::new(false), Condvar::new()));
     let scheduler = {

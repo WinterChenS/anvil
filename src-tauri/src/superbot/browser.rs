@@ -14,7 +14,7 @@ pub(crate) mod collab;
 mod collab_tests;
 mod control;
 pub(crate) mod host;
-mod native;
+pub(crate) mod native;
 pub(crate) mod observation;
 // B2 host-bound `browser-operator` tool session (loopback tool server,
 // generated agent/extension/binding). Covered here by fake-host and loopback
@@ -116,10 +116,10 @@ pub(super) fn disabled_reason() -> String {
 /// dedicated browser path at a time. A second concurrent entry fails closed.
 static BROWSER_TASK_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-pub(super) struct BrowserTaskGuard;
+pub(crate) struct BrowserTaskGuard;
 
 impl BrowserTaskGuard {
-    pub(super) fn acquire() -> Result<Self, String> {
+    pub(crate) fn acquire() -> Result<Self, String> {
         if BROWSER_TASK_ACTIVE
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()

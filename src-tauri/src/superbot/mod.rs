@@ -19,7 +19,7 @@ mod inline_credentials;
 mod pi;
 mod store;
 pub(super) mod subagent;
-mod tool_backend;
+pub(crate) mod tool_backend;
 mod work_tools;
 
 #[cfg(test)]

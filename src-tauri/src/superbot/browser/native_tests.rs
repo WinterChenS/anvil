@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -3066,4 +3066,241 @@ fn native_flow_saved_credential_model_handoff_card_requires_request_credential_t
         let serialized = serde_json::to_string(&result).unwrap();
         assert!(!serialized.contains("SYNTHETIC"), "{serialized}");
     }
+}
+
+// ───────────────────── Collaborative session-tab flow ─────────────────────
+
+#[derive(Default)]
+struct RecordingCollab {
+    events: Mutex<Vec<anvil_browser_session::OperatorEvent>>,
+}
+
+impl super::collab::OperatorCollaboration for RecordingCollab {
+    fn emit_operator_event(&self, event: anvil_browser_session::OperatorEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+
+    fn wait_for_delivery(
+        &self,
+        _timeout: Duration,
+    ) -> Option<anvil_browser_session::OperatorDelivery> {
+        None
+    }
+
+    fn take_ready_deliveries(
+        &self,
+        _limit: usize,
+    ) -> Vec<anvil_browser_session::OperatorDelivery> {
+        Vec::new()
+    }
+}
+
+#[derive(Default)]
+struct CollabFakeState {
+    prepare_operator_calls: usize,
+    collaborative_prepare: Vec<String>,
+    cleanup_calls: Vec<bool>,
+    outcomes: Vec<(String, String)>,
+    result: Option<Result<Option<NativeResultData>, String>>,
+}
+
+struct CollabFakeOperator {
+    tab_id: String,
+    collaboration: Arc<dyn super::collab::OperatorCollaboration>,
+    state: Arc<Mutex<CollabFakeState>>,
+}
+
+impl OperatorSessionHandle for CollabFakeOperator {
+    fn tab_id(&self) -> String {
+        self.tab_id.clone()
+    }
+
+    fn forced_handoff(&self) -> Option<String> {
+        None
+    }
+
+    fn take_handoff(&self) -> Option<OperatorHandoff> {
+        None
+    }
+
+    fn credential_request(&self) -> Option<Value> {
+        None
+    }
+
+    fn credential_update_request(&self) -> Option<Value> {
+        None
+    }
+
+    fn saved_credential_present(&self) -> bool {
+        false
+    }
+
+    fn last_progress(&self) -> Option<OperatorProgress> {
+        None
+    }
+
+    fn cleanup(&self, keep_open: bool) {
+        self.state.lock().unwrap().cleanup_calls.push(keep_open);
+    }
+
+    fn report_outcome(&self, outcome: &str, text: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .outcomes
+            .push((outcome.to_string(), text.to_string()));
+        self.collaboration
+            .emit_operator_event(super::collab::terminal_event(outcome, text));
+        true
+    }
+}
+
+struct CollabFakeRuntime {
+    state: Arc<Mutex<CollabFakeState>>,
+}
+
+impl CollabFakeRuntime {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Arc::new(Mutex::new(CollabFakeState::default())),
+        })
+    }
+}
+
+impl NativeBrowserRuntime for CollabFakeRuntime {
+    fn cleanup_stale(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn prepare_operator(
+        &self,
+        _previous_tab: Option<&str>,
+    ) -> Result<Box<dyn OperatorSessionHandle>, String> {
+        self.state.lock().unwrap().prepare_operator_calls += 1;
+        Err("legacy dedicated-tab prepare must not be called".into())
+    }
+
+    fn prepare_collaborative_operator(
+        &self,
+        tab_id: &str,
+        collaboration: Arc<dyn super::collab::OperatorCollaboration>,
+    ) -> Result<Box<dyn OperatorSessionHandle>, String> {
+        self.state
+            .lock()
+            .unwrap()
+            .collaborative_prepare
+            .push(tab_id.to_string());
+        Ok(Box::new(CollabFakeOperator {
+            tab_id: tab_id.to_string(),
+            collaboration,
+            state: Arc::clone(&self.state),
+        }))
+    }
+
+    fn launch(&self, _spec: &BrowserDispatchSpec) -> Result<String, String> {
+        Ok("run-collab-1".into())
+    }
+
+    fn cancel_launch(&self) {}
+
+    fn tick(&self, _run_id: &str) -> Result<BrowserObserverTick, String> {
+        Ok(BrowserObserverTick {
+            terminal: true,
+            state: NativeRunState::Completed,
+            state_reason: None,
+        })
+    }
+
+    fn stop(&self, _run_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn result_data(&self, _run_id: &str) -> Result<Option<NativeResultData>, String> {
+        self.state
+            .lock()
+            .unwrap()
+            .result
+            .clone()
+            .unwrap_or_else(|| Ok(Some(done_data("collaboration finished"))))
+    }
+
+    fn control(
+        &self,
+        _control: &BrowserRuntimeControl,
+    ) -> Result<NativeControlReceipt, String> {
+        Err("control unavailable in fake".into())
+    }
+}
+
+#[test]
+fn collaborative_flow_mounts_existing_tab_reports_done_and_keeps_page_open() {
+    let runtime = CollabFakeRuntime::new();
+    let collab = Arc::new(RecordingCollab::default());
+    let collaboration: Arc<dyn super::collab::OperatorCollaboration> = collab.clone();
+    let (_tx, rx) = mpsc::channel::<Value>();
+    let mut progress = |_value: Value| {};
+    let spec = test_spec("协作任务");
+    let result = super::native::run_collaborative_flow_with(
+        runtime.as_ref(),
+        &rx,
+        &mut progress,
+        &test_config(),
+        &spec,
+        "shared-session-tab-7",
+        collaboration,
+    )
+    .expect("collaborative flow");
+    assert_eq!(result["summary"], json!("collaboration finished"));
+    assert_eq!(result["tabId"], json!("shared-session-tab-7"));
+    let state = runtime.state.lock().unwrap();
+    assert_eq!(state.prepare_operator_calls, 0, "no new dedicated tab");
+    assert_eq!(state.collaborative_prepare, vec!["shared-session-tab-7"]);
+    assert_eq!(state.cleanup_calls, vec![true], "page must stay open");
+    assert_eq!(state.outcomes.len(), 1);
+    assert_eq!(state.outcomes[0].0, "done");
+    let events = collab.events.lock().unwrap();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            anvil_browser_session::OperatorEvent::Done { summary }
+                if summary == "collaboration finished"
+        )),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn collaborative_flow_handoff_reports_blocked_and_keeps_page_open() {
+    let runtime = CollabFakeRuntime::new();
+    runtime.state.lock().unwrap().result = Some(Ok(Some(structured_data(
+        StructuredOutcome::Handoff,
+        "需要用户登录",
+        Some("需要用户登录"),
+    ))));
+    let collab = Arc::new(RecordingCollab::default());
+    let collaboration: Arc<dyn super::collab::OperatorCollaboration> = collab.clone();
+    let (_tx, rx) = mpsc::channel::<Value>();
+    let mut progress = |_value: Value| {};
+    let spec = test_spec("协作登录");
+    let result = super::native::run_collaborative_flow_with(
+        runtime.as_ref(),
+        &rx,
+        &mut progress,
+        &test_config(),
+        &spec,
+        "shared-session-tab-8",
+        collaboration,
+    )
+    .expect("collaborative handoff");
+    assert_eq!(result["handoff"], json!(true));
+    let state = runtime.state.lock().unwrap();
+    assert_eq!(state.prepare_operator_calls, 0);
+    assert_eq!(state.collaborative_prepare, vec!["shared-session-tab-8"]);
+    assert_eq!(state.cleanup_calls, vec![true]);
+    assert_eq!(state.outcomes[0].0, "blocked");
+    let events = collab.events.lock().unwrap();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        anvil_browser_session::OperatorEvent::Blocked { .. }
+    )));
 }

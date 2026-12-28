@@ -12,14 +12,21 @@
 //!
 //! * `observe`, `navigate`, `scroll`, `wait_for` (and other read-only actions)
 //!   are `read` and auto-allowed (audited).
-//! * `click`, `fill`, `press`, `hover` are `write`: they request approval
-//!   unless a matching grant already exists (one-shot/session/task/time, per the
-//!   ARCH-01 policy rules).
+//! * `click`, `fill`, `press`, `hover` are `write`. A host-issued session
+//!   `Write` grant for the exact `browser:<sessionId>` scope authorizes these
+//!   ordinary interactions on the owned isolated page without a per-click
+//!   approval; every decision is still audited with the grant id.
 //! * Anything the operator/supervisor already declared `sensitive_write` stays
 //!   `sensitive_write` (always explicit one-shot approval; the gate never
-//!   downgrades a declared class).
-//! * Actions requested while untrusted page content was read are escalated by
-//!   the policy engine (writes need an explicit one-shot approval).
+//!   downgrades a declared class and standing grants never cover it).
+//! * Untrusted page content taints the request (`untrusted_context` is kept on
+//!   the policy request for sensitive actions/audit), but on the owned isolated
+//!   collaborative page it does **not** escalate ordinary click/fill/press
+//!   `write` interactions into a per-click approval: browser interaction is
+//!   page-local input, not an external sensitive write. `sensitive_write`
+//!   (payment/delete/authorization/explicit risk) still requires an explicit
+//!   one-shot approval even after untrusted observations. The operator's
+//!   structural safety guard remains in force for web-side risk actions.
 //!
 //! Scope: every request binds to `browser:<sessionId>` so a grant given for
 //! one collaborative browser session can never authorize another session.
@@ -30,13 +37,13 @@
 //! supervisor/UI approval resolution path — operator events have no route to
 //! it.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anvil_agent::clock::Clock;
 use anvil_agent::events::AgentId as AgentEventAgentId;
 use anvil_agent::policy::{
-    AuditEntry, Authorization, GrantKind, InMemoryPolicyEngine, PolicyEngine, PolicyRequest,
+    AuditEntry, Authorization, Grant, GrantKind, InMemoryPolicyEngine, PolicyEngine, PolicyRequest,
     RiskClass as AgentRiskClass, WorkspaceAuditLog,
 };
 use anvil_browser_session::machine::{ActionDescriptor, ActionGate, GateDecision, GateRequest};
@@ -66,8 +73,10 @@ struct PendingPolicyApproval {
 /// log. `InMemoryPolicyEngine::with_audit` stores every decision in the
 /// workspace `audit.jsonl` file via `WorkspaceAuditLog`.
 pub struct AnviActionGate {
+    clock: Arc<dyn Clock>,
     policy: InMemoryPolicyEngine,
     pending: VecDeque<PendingPolicyApproval>,
+    granted_scopes: BTreeSet<String>,
 }
 
 impl std::fmt::Debug for AnviActionGate {
@@ -75,6 +84,7 @@ impl std::fmt::Debug for AnviActionGate {
         formatter
             .debug_struct("AnviActionGate")
             .field("pending", &self.pending.len())
+            .field("granted_scopes", &self.granted_scopes.len())
             .finish()
     }
 }
@@ -140,10 +150,36 @@ impl AnviActionGate {
     /// `workspace.audit_log_path()`, i.e. `<workspace>/audit.jsonl`).
     pub fn new(clock: Arc<dyn Clock>, audit_path: impl Into<std::path::PathBuf>) -> Self {
         let audit = WorkspaceAuditLog::new(audit_path);
-        let policy = InMemoryPolicyEngine::with_audit(clock, Box::new(audit));
+        let policy = InMemoryPolicyEngine::with_audit(clock.clone(), Box::new(audit));
         Self {
+            clock,
             policy,
             pending: VecDeque::new(),
+            granted_scopes: BTreeSet::new(),
+        }
+    }
+
+    /// Issues (once per session scope) the host-authorized session `Write`
+    /// grant for `browser:<sessionId>`. Ordinary click/fill/press/hover
+    /// interactions on the owned isolated page are allowed and audited under
+    /// this grant; `SensitiveWrite` never matches a standing grant and still
+    /// requires an explicit one-shot approval.
+    fn ensure_session_write_grant(&mut self, scope_key: &str) {
+        if self.granted_scopes.contains(scope_key) {
+            return;
+        }
+        let now = self.clock.now_ms();
+        let Ok(grant) = Grant::new(
+            scope_key,
+            AgentRiskClass::Write,
+            GrantKind::Session,
+            now,
+            "host",
+        ) else {
+            return;
+        };
+        if self.policy.record_grant(grant).is_ok() {
+            self.granted_scopes.insert(scope_key.to_string());
         }
     }
 
@@ -163,6 +199,7 @@ impl AnviActionGate {
         args_summary: &str,
     ) -> bool {
         let scope_key = policy_scope_key(session);
+        self.ensure_session_write_grant(&scope_key);
         let request = PolicyRequest::new(
             AgentEventAgentId::anvi(),
             tool,
@@ -228,10 +265,17 @@ impl ActionGate for AnviActionGate {
         let agent = AgentEventAgentId::new(request.action.agent.as_str())
             .unwrap_or_else(|_| AgentEventAgentId::host());
         let scope_key = policy_scope_key(&request.session_id);
+        self.ensure_session_write_grant(&scope_key);
         let tool = policy_tool(&request.action.agent);
+        // Untrusted page content is retained on the policy request for
+        // sensitive actions/audit, but ordinary page-local browser writes
+        // (click/fill/press) are not escalated into per-click approvals: they
+        // are authorized by the host session grant above. SensitiveWrite still
+        // always requires an explicit one-shot approval.
+        let untrusted = request.action.untrusted_context && risk == AgentRiskClass::SensitiveWrite;
         let mut policy_request = PolicyRequest::new(agent, tool, risk, &scope_key)
             .with_args_summary(&request.action.args_summary)
-            .with_untrusted(request.action.untrusted_context);
+            .with_untrusted(untrusted);
         if let Some(task_id) = &request.task_id {
             policy_request = policy_request.with_task_id(task_id.as_str());
         }
@@ -463,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn write_requests_approval_and_explicit_resolution_records_grant_or_denial() {
+    fn write_actions_allowed_under_host_session_grant_and_audited() {
         let dir = scratch("write");
         let audit_path = dir.join("audit.jsonl");
         let clock = Arc::new(ManualClock::new(1_000));
@@ -475,106 +519,106 @@ mod tests {
             action: descriptor("browser act click", "click ref=@1", AnviRiskClass::Write),
             effective_risk: AnviRiskClass::Write,
         };
-        let decision = gate.check(&request);
-        match &decision {
-            GateDecision::RequireApproval { reason } => {
-                assert!(reason.contains("browser:default"), "{reason}");
-            }
-            other => panic!("unexpected decision {other:?}"),
-        }
-        assert_eq!(gate.pending_policy_approval_count(), 1);
-
-        // Trusted approval path records a one-shot grant and an audit entry.
-        let resolved = gate
-            .resolve_policy_approval(&BrowserSessionId::from("default"), true)
-            .expect("resolved");
-        assert!(resolved.approved);
-        assert!(gate.pending_policy_approval_count() == 0);
-        let entries = gate.audit_entries(50);
-        assert_eq!(entries.len(), 2);
-        assert_eq!(
-            entries[0].decision,
-            anvil_agent::policy::AuditDecision::RequireApproval
-        );
-        assert_eq!(
-            entries[1].decision,
-            anvil_agent::policy::AuditDecision::Allow
-        );
-        assert!(entries[1].grant_id.is_some());
-
-        // The one-shot grant now authorizes exactly one matching action.
+        // Ordinary click/fill/press writes on the owned page are allowed by
+        // the host-issued session grant, without per-click approval.
         assert_eq!(gate.check(&request), GateDecision::Allow);
-        let again = gate.check(&request);
-        assert!(
-            matches!(again, GateDecision::RequireApproval { .. }),
-            "{again:?}"
-        );
-
-        // Denial is audited and grants nothing.
-        let denied = gate
-            .resolve_policy_approval(&BrowserSessionId::from("default"), false)
-            .expect("resolved deny");
-        assert!(!denied.approved);
-        let after_deny = gate.check(&request);
-        assert!(matches!(after_deny, GateDecision::RequireApproval { .. }));
-        assert!(
-            gate.resolve_policy_approval(&BrowserSessionId::from("unknown"), true)
-                .is_none()
-        );
-
-        let persisted = std::fs::read_to_string(&audit_path).expect("audit file");
-        assert!(persisted.contains("\"require_approval\""));
-        assert!(persisted.contains("\"deny\""));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn sensitive_write_needs_one_shot_even_if_gate_allows_and_untrusted_escalates() {
-        let dir = scratch("sensitive");
-        let clock = Arc::new(ManualClock::new(1_000));
-        let mut gate = AnviActionGate::new(clock, dir.join("audit.jsonl"));
-        let sensitive = GateRequest {
+        assert_eq!(gate.pending_policy_approval_count(), 0);
+        // The same is true for untrusted page context: page-local interaction
+        // writes are not escalated into per-click approvals.
+        let mut untrusted_fill = GateRequest {
             session_id: BrowserSessionId::from("default"),
             activation_id: None,
             task_id: None,
             action: descriptor(
-                "pay invoice",
+                "browser act fill",
+                "fill ref=@2 text=<redacted>",
+                AnviRiskClass::Write,
+            ),
+            effective_risk: AnviRiskClass::Write,
+        };
+        untrusted_fill.action.untrusted_context = true;
+        assert_eq!(gate.check(&untrusted_fill), GateDecision::Allow);
+        assert_eq!(gate.pending_policy_approval_count(), 0);
+        let entries = gate.audit_entries(50);
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.decision == anvil_agent::policy::AuditDecision::Allow)
+        );
+        assert!(entries.iter().all(|entry| entry.grant_id.is_some()));
+        assert_eq!(entries[0].risk, AgentRiskClass::Write);
+        assert_eq!(entries[0].tool, "browser.act");
+        assert_eq!(entries[0].args_summary, "click ref=@1");
+        let persisted = std::fs::read_to_string(&audit_path).expect("audit file");
+        assert!(persisted.contains("allowed by grant"), "{persisted}");
+        assert!(persisted.contains("\"browser.act\""), "{persisted}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sensitive_write_needs_explicit_one_shot_approval_even_untrusted() {
+        let dir = scratch("sensitive");
+        let audit_path = dir.join("audit.jsonl");
+        let clock = Arc::new(ManualClock::new(1_000));
+        let mut gate = AnviActionGate::new(clock, audit_path.clone());
+        let mut sensitive = GateRequest {
+            session_id: BrowserSessionId::from("default"),
+            activation_id: None,
+            task_id: None,
+            action: descriptor(
+                "operator action pay invoice",
                 "pay amount=100",
                 AnviRiskClass::SensitiveWrite,
             ),
             effective_risk: AnviRiskClass::SensitiveWrite,
         };
+        sensitive.action.untrusted_context = true;
+        // Declared SensitiveWrite always requires an explicit one-shot ticket,
+        // even while untrusted context is active.
         assert!(matches!(
             gate.check(&sensitive),
             GateDecision::RequireApproval { .. }
         ));
-        let _ = gate.resolve_policy_approval(&BrowserSessionId::from("default"), true);
-        // One-shot grant authorizes once.
+        assert_eq!(gate.pending_policy_approval_count(), 1);
+        let resolved = gate
+            .resolve_policy_approval(&BrowserSessionId::from("default"), true)
+            .expect("resolved");
+        assert!(resolved.approved);
+        assert_eq!(gate.pending_policy_approval_count(), 0);
+        // One-shot grant authorizes exactly once.
         assert_eq!(gate.check(&sensitive), GateDecision::Allow);
         assert!(matches!(
             gate.check(&sensitive),
             GateDecision::RequireApproval { .. }
         ));
-
-        // Untrusted context forces an approval for a plain write as well.
-        let mut untrusted = GateRequest {
-            session_id: BrowserSessionId::from("other"),
-            activation_id: None,
-            task_id: None,
-            action: descriptor("browser act click", "click ref=@3", AnviRiskClass::Write),
-            effective_risk: AnviRiskClass::Write,
-        };
-        untrusted.action.untrusted_context = true;
+        // Denial is audited and grants nothing.
+        let denied = gate
+            .resolve_policy_approval(&BrowserSessionId::from("default"), false)
+            .expect("resolved deny");
+        assert!(!denied.approved);
         assert!(matches!(
-            gate.check(&untrusted),
+            gate.check(&sensitive),
             GateDecision::RequireApproval { .. }
         ));
-        let _ = gate.resolve_policy_approval(&BrowserSessionId::from("other"), true);
-        assert_eq!(gate.check(&untrusted), GateDecision::Allow);
-        assert!(matches!(
-            gate.check(&untrusted),
-            GateDecision::RequireApproval { .. }
-        ));
+        assert!(
+            gate.resolve_policy_approval(&BrowserSessionId::from("unknown"), true)
+                .is_none()
+        );
+        let entries = gate.audit_entries(100);
+        assert!(entries.iter().any(|entry| {
+            entry.decision == anvil_agent::policy::AuditDecision::RequireApproval
+                && entry.risk == AgentRiskClass::SensitiveWrite
+                && entry.untrusted_context
+        }));
+        assert!(entries.iter().any(|entry| {
+            entry.decision == anvil_agent::policy::AuditDecision::Deny
+                && entry.risk == AgentRiskClass::SensitiveWrite
+        }));
+        let persisted = std::fs::read_to_string(&audit_path).expect("audit file");
+        assert!(persisted.contains("\"require_approval\""), "{persisted}");
+        assert!(persisted.contains("\"deny\""), "{persisted}");
+        assert!(persisted.contains("untrusted"), "{persisted}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -619,11 +663,11 @@ mod tests {
             activation_id: None,
             task_id: None,
             action: descriptor(
-                "browser act fill",
-                "fill ref=@1 text=<redacted>",
-                AnviRiskClass::Write,
+                "operator action pay invoice",
+                "pay amount=100",
+                AnviRiskClass::SensitiveWrite,
             ),
-            effective_risk: AnviRiskClass::Write,
+            effective_risk: AnviRiskClass::SensitiveWrite,
         };
         assert!(matches!(
             a.check(&request),
@@ -636,6 +680,10 @@ mod tests {
                 .is_some()
         );
         assert_eq!(a.check(&request), GateDecision::Allow);
+        assert!(matches!(
+            a.check(&request),
+            GateDecision::RequireApproval { .. }
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -36,6 +36,7 @@ pub mod credentials;
 pub mod gate;
 pub mod operator_bridge;
 pub mod store;
+pub(crate) mod tool_backend;
 
 #[cfg(test)]
 mod runtime_tests;
@@ -1139,6 +1140,153 @@ impl<B: BrowserBroker + Send + 'static> RuntimeCore<B> {
         self.mirror_deliveries(session, &outcome.deliveries);
         for action in &outcome.actions {
             match action {
+                SupervisorAction::AskUserForCredentials {
+                    request_id,
+                    origin,
+                    display_site,
+                    fields,
+                    message,
+                } => {
+                    let payload = serde_json::json!({
+                        "source": "supervisor_action",
+                        "action": "ask_user_for_credentials",
+                        "requestId": request_id.as_str(),
+                        "origin": redacted_text(origin, 200),
+                        "displaySite": redacted_text(display_site, 120),
+                        "fields": bounded_fields(fields),
+                        "message": message.as_ref().map(|text| redacted_text(text, 300)),
+                    });
+                    self.append_event(
+                        EventKind::BrowserAuthRequired,
+                        EventAgentId::host(),
+                        None,
+                        session,
+                        false,
+                        payload,
+                    );
+                }
+                SupervisorAction::RequestCredentialUpdate {
+                    request_id,
+                    origin,
+                    display_site,
+                    reason,
+                    fields,
+                } => {
+                    let payload = serde_json::json!({
+                        "source": "supervisor_action",
+                        "action": "request_credential_update",
+                        "requestId": request_id.as_str(),
+                        "origin": redacted_text(origin, 200),
+                        "displaySite": redacted_text(display_site, 120),
+                        "reason": serde_json::to_value(reason).unwrap_or(serde_json::Value::Null),
+                        "fields": bounded_fields(fields),
+                    });
+                    self.append_event(
+                        EventKind::BrowserAuthRequired,
+                        EventAgentId::host(),
+                        None,
+                        session,
+                        false,
+                        payload,
+                    );
+                }
+                SupervisorAction::RequestUserTakeOver {
+                    request_id,
+                    origin,
+                    display_site,
+                    reason,
+                    fields,
+                } => {
+                    let payload = serde_json::json!({
+                        "source": "supervisor_action",
+                        "action": "request_user_take_over",
+                        "requestId": request_id.as_str(),
+                        "origin": redacted_text(origin, 200),
+                        "displaySite": redacted_text(display_site, 120),
+                        "reason": serde_json::to_value(reason).unwrap_or(serde_json::Value::Null),
+                        "fields": fields.as_ref().map(|items| bounded_fields(items)),
+                    });
+                    self.append_event(
+                        EventKind::BrowserAuthRequired,
+                        EventAgentId::host(),
+                        None,
+                        session,
+                        false,
+                        payload,
+                    );
+                }
+                SupervisorAction::InjectSavedCredential {
+                    request_id, origin, ..
+                } => {
+                    let payload = serde_json::json!({
+                        "source": "supervisor_action",
+                        "action": "inject_saved_credential",
+                        "requestId": request_id.as_str(),
+                        "origin": redacted_text(origin, 200),
+                    });
+                    self.append_event(
+                        EventKind::Audit,
+                        EventAgentId::host(),
+                        None,
+                        session,
+                        false,
+                        payload,
+                    );
+                }
+                SupervisorAction::SupervisorDecisionRequired {
+                    request_id,
+                    origin,
+                    reason,
+                } => {
+                    let payload = serde_json::json!({
+                        "source": "supervisor_action",
+                        "action": "supervisor_decision_required",
+                        "requestId": request_id.as_str(),
+                        "origin": redacted_text(origin, 200),
+                        "reason": serde_json::to_value(reason).unwrap_or(serde_json::Value::Null),
+                    });
+                    self.append_event(
+                        EventKind::BrowserAuthRequired,
+                        EventAgentId::host(),
+                        None,
+                        session,
+                        false,
+                        payload,
+                    );
+                }
+                SupervisorAction::WaitingForUser {
+                    request_id, reason,
+                } => {
+                    let payload = serde_json::json!({
+                        "source": "supervisor_action",
+                        "action": "waiting_for_user",
+                        "requestId": request_id.as_str(),
+                        "reason": serde_json::to_value(reason).unwrap_or(serde_json::Value::Null),
+                    });
+                    self.append_event(
+                        EventKind::BrowserAuthRequired,
+                        EventAgentId::host(),
+                        None,
+                        session,
+                        false,
+                        payload,
+                    );
+                }
+                SupervisorAction::QuestionPending { message_id } => {
+                    let payload = serde_json::json!({
+                        "source": "supervisor_action",
+                        "action": "question_pending",
+                        "messageId": message_id.as_str(),
+                    });
+                    self.append_event(
+                        EventKind::BrowserQuestion,
+                        EventAgentId::host(),
+                        None,
+                        session,
+                        false,
+                        payload,
+                    );
+                }
                 SupervisorAction::ApprovalRequested {
                     approval_id,
                     action_id,
@@ -1187,7 +1335,42 @@ impl<B: BrowserBroker + Send + 'static> RuntimeCore<B> {
                         payload,
                     );
                 }
-                _ => {}
+                SupervisorAction::WaitTimedOut { wait } => {
+                    let payload = serde_json::json!({
+                        "source": "supervisor_action",
+                        "action": "wait_timed_out",
+                        "wait": serde_json::to_value(wait).unwrap_or(serde_json::Value::Null),
+                    });
+                    self.append_event(
+                        EventKind::Audit,
+                        EventAgentId::host(),
+                        None,
+                        session,
+                        false,
+                        payload,
+                    );
+                }
+                SupervisorAction::ActivationEnded {
+                    activation_id,
+                    status,
+                    reason,
+                } => {
+                    let payload = serde_json::json!({
+                        "source": "supervisor_action",
+                        "action": "activation_ended",
+                        "activationId": activation_id.as_str(),
+                        "status": activation_status_label(*status),
+                        "reason": bound_text(reason, 300),
+                    });
+                    self.append_event(
+                        EventKind::TaskStatus,
+                        EventAgentId::host(),
+                        None,
+                        session,
+                        false,
+                        payload,
+                    );
+                }
             }
         }
     }

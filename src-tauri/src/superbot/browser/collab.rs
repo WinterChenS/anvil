@@ -354,6 +354,23 @@ impl CollaborativeOperatorSession {
         self.inner.take_handoff()
     }
 
+    /// Host-forced handoff reason, if one was recorded.
+    pub(crate) fn forced_handoff(&self) -> Option<String> {
+        self.inner.forced_handoff()
+    }
+
+    /// Sanitized credential card metadata for a first-time login handoff
+    /// (suppressed when an exact-origin saved credential exists).
+    pub(crate) fn credential_request(&self) -> Option<serde_json::Value> {
+        self.inner.credential_request()
+    }
+
+    /// Latest sanitized credential metadata for a model-requested update
+    /// handoff (never carries values).
+    pub(crate) fn credential_update_request(&self) -> Option<serde_json::Value> {
+        self.inner.credential_update_request()
+    }
+
     /// Whether an exact-origin saved credential exists for this task.
     pub(crate) fn saved_credential_present(&self) -> bool {
         self.inner.saved_credential_present()

@@ -19,8 +19,10 @@
 //!   supervisor decision.
 //! * A rejected credential is never automatically re-injected in a loop.
 //! * `SensitiveWrite` actions always need explicit user/supervisor approval,
-//!   and untrusted page context ({`untrusted`} observations/reports) prevents
-//!   write actions from auto-approval even if the gate returns `Allow`.
+//!   even after untrusted page observations. Ordinary page-local interaction
+//!   writes (click/fill/press) on the owned isolated page follow the host
+//!   session grant/audit; `untrusted_context` is still recorded on the gate
+//!   request and audit record and never downgrades `SensitiveWrite`.
 //! * Credential values never enter this module: requests/outcomes carry field
 //!   metadata/names only, and every free-text ingress is redacted and bounded.
 //! * Queues and logs are bounded; waits expire to a fail-closed `Blocked`
@@ -223,8 +225,8 @@ impl fmt::Debug for GateRequest {
     rename_all_fields = "camelCase"
 )]
 pub enum GateDecision {
-    /// Action may proceed (subject to the machine's Sensitive/untrusted
-    /// escalation rules).
+    /// Action may proceed (subject to the machine's SensitiveWrite escalation
+    /// rule; ordinary interaction writes follow the host scope grant).
     Allow,
     /// Action needs explicit approval; `reason` explains what the UI shows.
     RequireApproval {
@@ -2525,8 +2527,11 @@ where
                 false,
                 stored,
             );
-            let requires_explicit = effective_risk == RiskClass::SensitiveWrite
-                || (meta.untrusted_context && effective_risk >= RiskClass::Write);
+            // Ordinary page-local interaction writes (click/fill/press) are
+            // authorized by the host session grant even after untrusted page
+            // observations; only declared SensitiveWrite always requires an
+            // explicit one-shot approval.
+            let requires_explicit = effective_risk == RiskClass::SensitiveWrite;
             let mut outcome = MachineOutcome::event(env);
             match decision {
                 GateDecision::Deny { reason } => {
@@ -3383,8 +3388,10 @@ where
     /// Supervisor direct browser action. Read-only / plain writes allowed by
     /// the gate execute immediately; any gated action returns
     /// [`SessionError::ApprovalRequired`] after creating a pending ticket.
-    /// `SensitiveWrite` and untrusted write context always require explicit
-    /// approval even if the gate returns `Allow`.
+    /// `SensitiveWrite` always requires explicit approval even if the gate
+    /// returns `Allow`; ordinary write interactions on the owned isolated page
+    /// follow the host session grant/audit while `untrusted_context` is retained
+    /// on the gate request/audit record.
     pub fn act(
         &mut self,
         session: &BrowserSessionId,
@@ -3439,8 +3446,10 @@ where
             action: descriptor.clone(),
             effective_risk,
         });
-        let requires_explicit = effective_risk == RiskClass::SensitiveWrite
-            || (untrusted && effective_risk >= RiskClass::Write);
+        // Untrusted page content does not escalate basic browser interaction
+        // writes on the owned isolated page into per-click approvals; declared
+        // SensitiveWrite always requires an explicit one-shot approval.
+        let requires_explicit = effective_risk == RiskClass::SensitiveWrite;
         match decision {
             GateDecision::Deny { reason } => {
                 return Err(SessionError::PolicyDenied(redact_and_bound(

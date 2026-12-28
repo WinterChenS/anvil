@@ -15,11 +15,9 @@ use std::time::{Duration, Instant};
 use anvil_agent::workspace::WorkspaceStore;
 use serde_json::{Value, json};
 
-use super::tool_backend::{
-    ApprovalOutcome, BrowserToolBackend, ScriptedApprovalGate,
-};
+use super::tool_backend::BrowserToolBackend;
 use super::agent_loop::{
-    MAX_AGENT_ITERATIONS, MAX_TOOL_CALLS_PER_TURN, WORKSPACE_ID, call_with_timeout,
+    MAX_AGENT_ITERATIONS, MAX_TOOL_CALLS_PER_TURN, WORKSPACE_ID, TurnPolicy, call_with_timeout,
 };
 use super::*;
 
@@ -632,17 +630,15 @@ fn missing_browser_backend_returns_structured_error_and_model_replans() {
 }
 
 #[test]
-fn browser_act_requires_explicit_one_shot_approval_and_deny_is_audited() {
-    // First gate approves once; a second sensitive action in the same turn
-    // must not inherit the one-shot grant.
-    let harness = make("browser-act-approval");
+fn browser_act_is_allowed_by_host_session_grant_and_audited() {
+    // Ordinary browser interaction (click/fill/press) is a Write action
+    // authorised by the host-issued session grant for browser:workspace-default;
+    // it executes without per-click approval and every decision is audited.
+    let harness = make("browser-act-grant");
     let fake = FakeBrowser::new();
     harness
         .superbot
         .set_browser_tool_backend(fake.clone() as Arc<dyn BrowserToolBackend>);
-    harness.superbot.set_host_approval_gate(ScriptedApprovalGate::new([
-        ApprovalOutcome::AllowOnce,
-    ]));
     harness.reasoner.push(json!({
         "reply": "",
         "tool_calls": [
@@ -659,71 +655,83 @@ fn browser_act_requires_explicit_one_shot_approval_and_deny_is_audited() {
         ]
     }));
     harness.reasoner.push(json!({
-        "reply": "第一个动作已批准并执行，第二个动作仍在等待审批。",
+        "reply": "两个页面动作都已在宿主授权范围内执行并记录审计。",
         "operations": []
     }));
 
     harness.send("点击页面控件");
 
     let calls = fake.calls();
-    assert_eq!(calls.len(), 1, "one-shot approval covers exactly one call: {calls:?}");
+    assert_eq!(calls.len(), 2, "browser writes execute under session grant: {calls:?}");
     assert_eq!(calls[0].0, "browser.act");
     assert_eq!(calls[0].1["ref"], json!("ref-1"));
+    assert_eq!(calls[1].1["ref"], json!("ref-2"));
     let prompt = &harness.requests()[1].prompt;
     assert!(prompt.contains("已执行受控动作"), "{prompt}");
-    assert!(prompt.contains("等待审批"), "{prompt}");
     let audit = audits(&harness.data_dir);
-    assert!(
-        audit
-            .iter()
-            .any(|entry| entry["tool"] == json!("browser.act")
-                && entry["decision"] == json!("require_approval")),
-        "missing require_approval audit: {audit:?}"
-    );
+    let browser_entries: Vec<&Value> = audit
+        .iter()
+        .filter(|entry| entry["tool"] == json!("browser.act"))
+        .collect();
+    assert_eq!(browser_entries.len(), 2, "{audit:?}");
+    for entry in &browser_entries {
+        assert_eq!(entry["decision"], json!("allow"), "{entry}");
+        assert!(entry["grantId"].is_string(), "grant audit missing: {entry}");
+    }
     let kinds: Vec<String> = events(&harness.data_dir)
         .iter()
         .filter_map(|event| event["kind"].as_str().map(str::to_string))
         .collect();
-    assert!(kinds.iter().any(|kind| kind == "approval_requested"));
-    assert!(kinds.iter().any(|kind| kind == "approval_decided"));
+    assert!(kinds.iter().any(|kind| kind == "tool_call"));
+    assert!(kinds.iter().any(|kind| kind == "tool_result"));
+    assert!(!kinds.iter().any(|kind| kind == "approval_requested"));
     harness.cleanup();
+}
 
-    // Host approval gate deny: no backend action executes and the deny is
-    // persisted in the workspace audit log.
-    let deny = make("browser-act-denied");
-    let fake_deny = FakeBrowser::new();
-    deny.superbot
-        .set_browser_tool_backend(fake_deny.clone() as Arc<dyn BrowserToolBackend>);
-    deny.superbot.set_host_approval_gate(ScriptedApprovalGate::new([
-        ApprovalOutcome::Deny("tester denied this action".to_string()),
-    ]));
-    deny.reasoner.push(json!({
-        "reply": "",
-        "tool_calls": [
-            { "name": "browser.act", "arguments": { "action": "click", "ref": "ref-9" }, "callId": "act-denied" }
-        ]
-    }));
-    deny.reasoner
-        .push(json!({ "reply": "敏感动作未获批准，未执行。", "operations": [] }));
-
-    deny.send("执行敏感点击");
-
-    assert!(fake_deny.calls().is_empty(), "denied action must not execute");
-    let deny_prompt = &deny.requests()[1].prompt;
-    assert!(deny_prompt.contains("审批被拒绝：tester denied this action"), "{deny_prompt}");
-    let denied_audit = audits(&deny.data_dir);
-    assert!(
-        denied_audit
-            .iter()
-            .any(|entry| entry["tool"] == json!("browser.act")
-                && entry["decision"] == json!("deny")),
-        "missing deny audit: {denied_audit:?}"
+#[test]
+fn turn_policy_grants_browser_write_but_requires_explicit_sensitive_approval() {
+    use anvil_agent::policy::{Authorization, GrantKind, PolicyRequest, RiskClass};
+    let mut policy = TurnPolicy::new(None);
+    // Untrusted tainting is only attached to SensitiveWrite by the loop; a plain
+    // browser write on the host-granted browser scope executes under grant.
+    let write = PolicyRequest::new(
+        anvil_agent::AgentId::anvi(),
+        "browser.act",
+        RiskClass::Write,
+        "browser:workspace-default",
     );
-    let denied_events = events(&deny.data_dir);
-    assert!(denied_events.iter().any(|event| {
-        event["kind"] == json!("approval_decided") && event["payload"]["decision"] == json!("denied")
-    }));
-    deny.cleanup();
+    assert!(matches!(
+        policy.authorize_for_test(&write),
+        Ok(Authorization::Execute { grant_id: Some(_) })
+    ));
+    // SensitiveWrite has no standing grant and, with untrusted context, needs
+    // an explicit one-shot ticket (never auto-approved by the loop).
+    let sensitive = PolicyRequest::new(
+        anvil_agent::AgentId::anvi(),
+        "browser.act",
+        RiskClass::SensitiveWrite,
+        "browser:workspace-default",
+    )
+    .untrusted();
+    let approval_id = match policy.authorize_for_test(&sensitive) {
+        Ok(Authorization::RequireApproval { approval_id, .. }) => approval_id,
+        other => panic!("expected explicit approval, got {other:?}"),
+    };
+    assert!(matches!(
+        policy.authorize_for_test(&sensitive),
+        Ok(Authorization::RequireApproval { .. })
+    ));
+    policy
+        .approve_for_test(&approval_id, GrantKind::Once)
+        .expect("approve once");
+    assert!(matches!(
+        policy.authorize_for_test(&sensitive),
+        Ok(Authorization::Execute { .. })
+    ));
+    assert!(matches!(
+        policy.authorize_for_test(&sensitive),
+        Ok(Authorization::RequireApproval { .. })
+    ));
 }
 
 #[test]

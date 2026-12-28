@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anvil_agent::{
     AgentId, ApprovalDecision, AuditDecision, AuditLog, Authorization, CredentialBroker,
     CredentialFieldMeta, CredentialSecrets, CredentialState, EventDraft, EventKind, FillOutcome,
-    GrantKind, InMemoryCredentialBroker, InMemoryPolicyEngine, MessageBus, MessageDraft,
+    Grant, GrantKind, InMemoryCredentialBroker, InMemoryPolicyEngine, MessageBus, MessageDraft,
     MessageKind, Plan, PlanStatus, PolicyDecision, PolicyEngine, PolicyRequest, RiskClass,
     SecretString, TaskList, TaskRecord, TaskStatus, ToolCall, ToolRegistry, ToolResult,
     WorkspaceAuditLog, WorkspaceStore, append_plan_updated, append_task_status,
@@ -476,19 +476,46 @@ fn catalog_risk_metadata_and_argument_validation_feed_policy() {
         PolicyDecision::Allow
     );
 
-    // Sensitive write tool: always requires explicit one-shot approval.
+    // Browser interaction is a Write action: allowed under a host-issued
+    // session grant for the exact browser scope.
     let act = ToolCall::new(
         "c2",
         "browser.act",
         serde_json::json!({ "action": "click", "ref": "e12" }),
     );
     let spec = registry.validate_call(&act).expect("valid act");
-    assert_eq!(spec.risk, RiskClass::SensitiveWrite);
-    let request =
-        PolicyRequest::new(AgentId::anvi(), &act.name, spec.risk, "browser:default").untrusted();
+    assert_eq!(spec.risk, RiskClass::Write);
+    engine
+        .record_grant(
+            Grant::new(
+                "browser:default",
+                RiskClass::Write,
+                GrantKind::Session,
+                1_700_000_000_000,
+                "host",
+            )
+            .expect("grant"),
+        )
+        .expect("record grant");
+    let request = PolicyRequest::new(AgentId::anvi(), &act.name, spec.risk, "browser:default");
+    assert_eq!(
+        engine.decide(&request).expect("decide"),
+        PolicyDecision::Allow
+    );
+
+    // SensitiveWrite (declared by the operator/machine path, not by any
+    // currently registered builtin tool) always requires explicit one-shot
+    // approval and standing grants never cover it.
+    let sensitive = PolicyRequest::new(
+        AgentId::anvi(),
+        "browser.operator",
+        RiskClass::SensitiveWrite,
+        "browser:default",
+    )
+    .untrusted();
     let PolicyDecision::RequireApproval {
         approval_id, risk, ..
-    } = engine.decide(&request).expect("decide")
+    } = engine.decide(&sensitive).expect("decide")
     else {
         panic!("sensitive write requires approval");
     };
@@ -502,11 +529,15 @@ fn catalog_risk_metadata_and_argument_validation_feed_policy() {
         .approve(&approval_id, GrantKind::Once, "user")
         .expect("approve once");
     assert_eq!(
-        engine.authorize(&request).expect("authorize"),
+        engine.authorize(&sensitive).expect("authorize"),
         Authorization::Execute {
             grant_id: Some(grant.id)
         }
     );
+    assert!(matches!(
+        engine.decide(&sensitive).expect("decide"),
+        PolicyDecision::RequireApproval { .. }
+    ));
 
     // Invalid call never reaches policy: validation fails first.
     let invalid = ToolCall::new(

@@ -432,21 +432,29 @@ fn act_uses_gate_audit_approval_and_mirrors_events() {
     assert_eq!(broker.acts(), vec!["scroll"]);
     assert!(runtime.pending_policy_approvals() == 0);
 
-    // Click is classified Write -> requires approval; the ticket is persisted.
+    // Ordinary click/fill/press writes on the owned isolated page are allowed
+    // under the host-issued session grant (audited), even after untrusted
+    // observations; no per-click approval ticket is created.
     let click = BrowserAct::Click { r#ref: "@1".into() };
-    let error = runtime
-        .act(&session, click.clone())
-        .expect_err("approval required");
-    let approval_id = match error {
-        SessionError::ApprovalRequired(approval_id) => approval_id,
-        other => panic!("unexpected error {other:?}"),
-    };
-    assert!(runtime.pending_policy_approvals() >= 1);
+    runtime.act(&session, click.clone()).expect("click allowed");
+    runtime
+        .act(
+            &session,
+            BrowserAct::Fill {
+                r#ref: "@2".into(),
+                value: anvil_browser_session::FillValue::Text {
+                    value: "query".into(),
+                },
+            },
+        )
+        .expect("fill allowed");
+    assert_eq!(broker.acts(), vec!["scroll", "click", "fill"]);
+    assert_eq!(runtime.pending_policy_approvals(), 0);
     let audit = runtime.audit_entries(100);
     let decisions: Vec<&str> = audit.iter().map(|entry| entry.decision.as_str()).collect();
     assert!(decisions.contains(&"allow"), "{decisions:?}");
-    assert!(decisions.contains(&"require_approval"), "{decisions:?}");
-    assert!(audit.iter().any(|entry| entry.tool == "browser.act"));
+    assert!(!decisions.contains(&"require_approval"), "{decisions:?}");
+    assert!(audit.iter().any(|entry| entry.tool == "browser.act" && entry.grant_id.is_some()));
     assert!(
         audit
             .iter()
@@ -457,72 +465,32 @@ fn act_uses_gate_audit_approval_and_mirrors_events() {
             .iter()
             .any(|entry| entry.tool == "browser.observe" && entry.decision.as_str() == "allow")
     );
-    assert!(audit.iter().any(|entry| entry.tool == "browser.act"));
     let audit_path = dir
         .join("anvi")
         .join("workspaces")
         .join(super::DEFAULT_WORKSPACE_ID)
         .join("audit.jsonl");
     let persisted = std::fs::read_to_string(&audit_path).expect("audit file persisted");
-    assert!(persisted.contains("\"require_approval\""), "{persisted}");
+    assert!(persisted.contains("allowed by grant"), "{persisted}");
 
-    // Trusted approval resolves the policy ticket (one-shot grant + audit) and
-    // the machine ticket; the approved act then executes once.
-    let resolved = runtime
-        .resolve_approval(&session, &approval_id, true)
-        .expect("resolve approval");
-    assert!(resolved.actions.iter().any(|action| matches!(
-        action,
-        anvil_browser_session::SupervisorAction::ApprovalDecided {
-            approved: true,
-            auto: false,
-            ..
-        }
-    )));
-    runtime
-        .act_approved(&session, &approval_id, click.clone())
-        .expect("approved click executes");
-    assert_eq!(broker.acts(), vec!["scroll", "click"]);
-    // The one-shot approval cannot be replayed.
-    assert!(
-        runtime
-            .act_approved(&session, &approval_id, click.clone())
-            .is_err()
-    );
-
-    // Deny path on a second session (no standing grant): audited denial, no
-    // grant recorded, the machine approval is not executable.
-    let other = BrowserSessionId::from("deny-session");
-    runtime
-        .open(&other, "https://example.test/page")
-        .expect("open other");
+    // Credential-like fill fails closed before any broker action.
     let error = runtime
-        .act(&other, click.clone())
-        .expect_err("approval required");
-    let second_approval = match error {
-        SessionError::ApprovalRequired(approval_id) => approval_id,
-        other => panic!("unexpected error {other:?}"),
-    };
-    runtime
-        .resolve_approval(&other, &second_approval, false)
-        .expect("deny");
-    assert!(
-        runtime
-            .act_approved(&other, &second_approval, click)
-            .is_err()
-    );
-    let audit = runtime.audit_entries(100);
-    assert!(
-        audit.iter().any(|entry| entry.decision.as_str() == "deny"),
-        "{audit:?}"
-    );
-    assert!(audit.iter().any(|entry| entry.tool == "browser.act"));
+        .act(
+            &session,
+            BrowserAct::Fill {
+                r#ref: "password".into(),
+                value: anvil_browser_session::FillValue::Text {
+                    value: "not-allowed".into(),
+                },
+            },
+        )
+        .expect_err("credential-like fill must fail closed");
+    assert!(matches!(error, SessionError::InvalidPayload(_)), "{error:?}");
+    assert_eq!(broker.acts(), vec!["scroll", "click", "fill"]);
+
+    runtime.start_operator(&session, "inspect").expect("start");
 
     // Operator approval request with read risk auto-allows via the gate.
-    let started = runtime
-        .start_operator(&session, "scroll around")
-        .expect("start");
-    let _ = started;
     let outcome = runtime
         .apply_operator_event(
             &session,
@@ -554,7 +522,59 @@ fn act_uses_gate_audit_approval_and_mirrors_events() {
             .any(|entry| entry.tool == "browser.operator" && entry.decision.as_str() == "allow")
     );
 
-    // Workspace EventLog mirrors observations and approval decisions.
+    // Declared SensitiveWrite while untrusted still requires an explicit
+    // one-shot approval; denial is audited and mirrored.
+    let sensitive = runtime
+        .apply_operator_event(
+            &session,
+            OperatorEvent::ApprovalNeeded {
+                action_id: ActionId::new("act-op-2"),
+                summary: "operator action pay invoice".into(),
+                risk: RiskClass::SensitiveWrite,
+                scope_key: "browser:default".into(),
+                args_summary: "pay amount=100".into(),
+            },
+        )
+        .expect("sensitive approval needed");
+    let approval_id = sensitive
+        .actions
+        .iter()
+        .find_map(|action| match action {
+            anvil_browser_session::SupervisorAction::ApprovalRequested {
+                approval_id,
+                untrusted_context,
+                risk,
+                ..
+            } => {
+                assert_eq!(*risk, RiskClass::SensitiveWrite);
+                assert!(*untrusted_context);
+                Some(approval_id.clone())
+            }
+            _ => None,
+        })
+        .expect("approval requested");
+    assert!(runtime.pending_policy_approvals() >= 1);
+    let denied = runtime
+        .resolve_approval(&session, &approval_id, false)
+        .expect("deny");
+    assert!(denied.actions.iter().any(|action| matches!(
+        action,
+        anvil_browser_session::SupervisorAction::ApprovalDecided {
+            approved: false,
+            auto: false,
+            ..
+        }
+    )));
+    assert!(
+        runtime
+            .audit_entries(100)
+            .iter()
+            .any(|entry| entry.decision.as_str() == "deny"
+                && entry.tool == "browser.operator")
+    );
+
+    // Workspace EventLog mirrors observations, operator action events and
+    // approval decisions.
     let events = runtime
         .workspace_events_since(0, 200)
         .expect("workspace events");
@@ -1096,5 +1116,561 @@ fn runtime_collaboration_sink_forwards_events_and_consumes_deliveries_once() {
     assert!(record.tab.is_some());
     assert_eq!(started.session_id, session);
     assert_eq!(runtime.activation_status(&session).unwrap(), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn runtime_collaboration_auto_injects_user_supplied_and_available_credentials() {
+    use std::time::Duration;
+    let dir = scratch("auto-inject");
+    let clock = TestClock::new(8_000);
+    let catalog = dir.join("catalog.sqlite");
+    let _ = anvil_catalog::Store::open(&catalog).expect("catalog");
+    let broker = FakeBrowserBroker::new("https://accounts.example.test/signin");
+    let runtime = make_runtime(&dir, broker.clone(), &clock, Some(catalog.clone()));
+    let session = session();
+
+    // User-supplied credentials: auth_required is automatically answered by a
+    // host credential injection, no user card/re-prompt, operator continues.
+    runtime
+        .store_account_credentials(ORIGIN, "qa-user@example.test", SECRET_SENTINEL)
+        .expect("store credentials");
+    assert_eq!(
+        runtime.credential_status(ORIGIN).state,
+        CredentialState::UserSupplied
+    );
+    runtime
+        .open(&session, "https://accounts.example.test/signin")
+        .expect("open login");
+    runtime.start_operator(&session, "sign in").expect("start");
+    let sink = runtime.collaboration_for(&session);
+    sink.emit_operator_event(auth_required_event(
+        "auth-auto-user",
+        AuthRequiredReason::CredentialsMissing,
+    ));
+    assert_eq!(broker.credential_requests().len(), 1);
+    let delivery = sink
+        .wait_for_delivery(Duration::from_millis(0))
+        .expect("credential_filled notice queued");
+    assert!(matches!(
+        delivery.as_notice(),
+        Some(anvil_browser_session::HostCredentialNotice::CredentialFilled { .. })
+    ));
+    assert_eq!(
+        runtime.activation_status(&session).unwrap().unwrap().status,
+        anvil_browser_session::ActivationStatus::Running
+    );
+    let events_json =
+        serde_json::to_string(&runtime.workspace_events_since(0, 200).expect("events"))
+            .expect("serialize events");
+    assert!(events_json.contains("credential_filled"), "{events_json}");
+    assert!(!events_json.contains(SECRET_SENTINEL));
+    // Re-emitting the same auth request must not inject a duplicate fill.
+    sink.emit_operator_event(auth_required_event(
+        "auth-auto-user",
+        AuthRequiredReason::CredentialsMissing,
+    ));
+    assert_eq!(broker.credential_requests().len(), 1);
+    sink.emit_operator_event(OperatorEvent::Done {
+        summary: "signed in".into(),
+    });
+    drop(sink);
+    drop(runtime);
+
+    // Restart: the encrypted row is read as Available and is also auto-filled.
+    let restarted = make_runtime(&dir, broker.clone(), &clock, Some(catalog.clone()));
+    assert_eq!(
+        restarted.credential_status(ORIGIN).state,
+        CredentialState::Available
+    );
+    restarted
+        .open(&session, "https://accounts.example.test/signin")
+        .expect("open login");
+    restarted
+        .start_operator(&session, "sign in again")
+        .expect("start again");
+    let sink = restarted.collaboration_for(&session);
+    sink.emit_operator_event(auth_required_event(
+        "auth-auto-available",
+        AuthRequiredReason::CredentialsMissing,
+    ));
+    assert_eq!(broker.credential_requests().len(), 2);
+    let delivery = sink
+        .wait_for_delivery(Duration::from_millis(0))
+        .expect("credential_filled notice queued");
+    assert!(matches!(
+        delivery.as_notice(),
+        Some(anvil_browser_session::HostCredentialNotice::CredentialFilled { .. })
+    ));
+    assert_eq!(
+        restarted
+            .activation_status(&session)
+            .unwrap()
+            .unwrap()
+            .status,
+        anvil_browser_session::ActivationStatus::Running
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn runtime_collaboration_missing_credentials_show_ask_user_action_without_injection() {
+    use std::time::Duration;
+    let dir = scratch("auto-missing");
+    let clock = TestClock::new(9_000);
+    let broker = FakeBrowserBroker::new("https://accounts.example.test/signin");
+    let runtime = make_runtime(&dir, broker.clone(), &clock, None);
+    let session = session();
+    runtime
+        .open(&session, "https://accounts.example.test/signin")
+        .expect("open");
+    runtime.start_operator(&session, "sign in").expect("start");
+    let sink = runtime.collaboration_for(&session);
+    sink.emit_operator_event(auth_required_event(
+        "auth-missing-chat",
+        AuthRequiredReason::CredentialsMissing,
+    ));
+    assert!(broker.credential_requests().is_empty());
+    assert!(
+        sink.wait_for_delivery(Duration::from_millis(0))
+            .is_none()
+    );
+    assert_eq!(
+        runtime.activation_status(&session).unwrap().unwrap().status,
+        anvil_browser_session::ActivationStatus::WaitingUser
+    );
+    let events = runtime.events_since(&session, 0, 50).expect("events");
+    assert!(
+        events
+            .events
+            .iter()
+            .any(|envelope| matches!(envelope.payload, OperatorEvent::AuthRequired { .. }))
+    );
+    let workspace = runtime
+        .workspace_events_since(0, 200)
+        .expect("workspace events");
+    assert!(workspace.iter().any(|event| {
+        event.kind == anvil_agent::events::EventKind::BrowserAuthRequired
+            && event.payload["action"] == serde_json::json!("ask_user_for_credentials")
+    }), "{workspace:?}");
+    assert!(!workspace.iter().any(|event| {
+        event.payload["action"] == serde_json::json!("inject_saved_credential")
+    }));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn runtime_collaboration_rejected_credentials_do_not_auto_reinject_or_reprompt() {
+    use std::time::Duration;
+    let dir = scratch("auto-rejected");
+    let clock = TestClock::new(10_000);
+    let catalog = dir.join("catalog.sqlite");
+    let _ = anvil_catalog::Store::open(&catalog).expect("catalog");
+    let broker = FakeBrowserBroker::new("https://accounts.example.test/signin");
+    let runtime = make_runtime(&dir, broker.clone(), &clock, Some(catalog.clone()));
+    let session = session();
+    runtime
+        .store_account_credentials(ORIGIN, "qa-user@example.test", SECRET_SENTINEL)
+        .expect("store credentials");
+    runtime.mark_credentials_rejected(ORIGIN);
+    assert_eq!(
+        runtime.credential_status(ORIGIN).state,
+        CredentialState::Rejected
+    );
+    runtime
+        .open(&session, "https://accounts.example.test/signin")
+        .expect("open");
+    runtime.start_operator(&session, "sign in").expect("start");
+    let sink = runtime.collaboration_for(&session);
+    sink.emit_operator_event(auth_required_event(
+        "auth-rejected-chat",
+        AuthRequiredReason::CredentialsMissing,
+    ));
+    assert!(
+        broker.credential_requests().is_empty(),
+        "rejected credentials must not be auto-reinjected"
+    );
+    assert!(
+        sink.wait_for_delivery(Duration::from_millis(0))
+            .is_none()
+    );
+    append::assert_rejected_action_visible(&runtime);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+mod append {
+    use super::*;
+
+    pub(super) fn assert_rejected_action_visible(
+        runtime: &Arc<AnviBrowserRuntime<FakeBrowserBroker>>,
+    ) {
+        let session = session();
+        let workspace = runtime
+            .workspace_events_since(0, 200)
+            .expect("workspace events");
+        assert!(workspace.iter().any(|event| {
+            event.kind == anvil_agent::events::EventKind::BrowserAuthRequired
+                && event.payload["action"] == serde_json::json!("request_credential_update")
+        }), "{workspace:?}");
+        assert!(!workspace.iter().any(|event| {
+            event.payload["action"] == serde_json::json!("ask_user_for_credentials")
+        }), "{workspace:?}");
+        assert_eq!(
+            runtime.activation_status(&session).unwrap().unwrap().status,
+            anvil_browser_session::ActivationStatus::WaitingSupervisor
+        );
+    }
+}
+
+struct FakeLaunchRecord {
+    goal: String,
+    tab_id: String,
+    gate_open: bool,
+}
+
+struct FakeCollaborativeLauncher {
+    launches: Mutex<Vec<FakeLaunchRecord>>,
+    controls: Mutex<Vec<serde_json::Value>>,
+    emit_question: bool,
+    emit_auth_required: bool,
+}
+
+impl FakeCollaborativeLauncher {
+    fn with_question() -> Arc<Self> {
+        Arc::new(Self {
+            launches: Mutex::new(Vec::new()),
+            controls: Mutex::new(Vec::new()),
+            emit_question: true,
+            emit_auth_required: false,
+        })
+    }
+
+    fn with_auth_required() -> Arc<Self> {
+        Arc::new(Self {
+            launches: Mutex::new(Vec::new()),
+            controls: Mutex::new(Vec::new()),
+            emit_question: false,
+            emit_auth_required: true,
+        })
+    }
+
+    fn launches(&self) -> Vec<(String, String, bool)> {
+        self.launches
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|record| (record.goal.clone(), record.tab_id.clone(), record.gate_open))
+            .collect()
+    }
+
+    fn controls(&self) -> Vec<serde_json::Value> {
+        self.controls.lock().unwrap().clone()
+    }
+}
+
+impl super::tool_backend::CollaborativeOperatorLauncher for FakeCollaborativeLauncher {
+    fn launch(
+        &self,
+        goal: &str,
+        control: &std::sync::mpsc::Receiver<serde_json::Value>,
+        progress: &mut dyn FnMut(serde_json::Value),
+        gate_open: bool,
+        tab_id: &str,
+        collaboration: Arc<dyn crate::superbot::browser::collab::OperatorCollaboration>,
+    ) -> Result<serde_json::Value, String> {
+        self.launches.lock().unwrap().push(FakeLaunchRecord {
+            goal: goal.into(),
+            tab_id: tab_id.into(),
+            gate_open,
+        });
+        progress(serde_json::json!({
+            "status": "running",
+            "detail": format!("fake operator started: {goal}"),
+            "tabId": tab_id,
+        }));
+        if self.emit_question {
+            collaboration.emit_operator_event(OperatorEvent::PageReport {
+                url: "https://example.test/page".into(),
+                title: "Example page".into(),
+                text_summary: "example text".into(),
+                refs_summary: Some("@1 button \"Go\"".into()),
+                auth: PageAuthState::None,
+                untrusted: true,
+            });
+            collaboration.emit_operator_event(OperatorEvent::Question {
+                message_id: MessageId::new("msg-1"),
+                question: "Continue?".into(),
+                choices: Some(vec!["yes".into(), "no".into()]),
+                context: None,
+            });
+        }
+        if self.emit_auth_required {
+            collaboration.emit_operator_event(auth_required_event(
+                "auth-1",
+                AuthRequiredReason::CredentialsMissing,
+            ));
+        }
+        loop {
+            match control.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(value) => {
+                    let kind = value
+                        .get("type")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    self.controls.lock().unwrap().push(value);
+                    if kind == "stop" {
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        Ok(serde_json::json!({
+            "summary": "fake operator done",
+            "tabId": tab_id,
+        }))
+    }
+}
+
+#[test]
+fn tool_backend_services_browser_and_operator_tools_against_real_runtime() {
+    use crate::superbot::tool_backend::BrowserToolBackend;
+    use super::tool_backend::AnviRuntimeBrowserToolBackend;
+    let dir = scratch("tool-backend");
+    let clock = TestClock::new(11_000);
+    let broker = FakeBrowserBroker::new("https://example.test/a");
+    let runtime = make_runtime(&dir, broker.clone(), &clock, None);
+    let launcher = FakeCollaborativeLauncher::with_question();
+    let backend = AnviRuntimeBrowserToolBackend::new(runtime.clone(), launcher.clone());
+
+    // browser.open returns the bounded public observation shape.
+    let opened = backend
+        .open(&serde_json::json!({ "url": "https://example.test/a" }))
+        .expect("open");
+    assert_eq!(opened["ok"], serde_json::json!(true));
+    assert_eq!(opened["sessionId"], serde_json::json!("default"));
+    assert_eq!(opened["tabId"], serde_json::json!("t1"));
+    assert_eq!(opened["url"], serde_json::json!("https://example.test/a"));
+    assert_eq!(opened["untrusted"], serde_json::json!(true));
+    assert!(opened.get("textSummary").is_some());
+    assert_eq!(broker.fresh_tabs(), 1);
+
+    let observed = backend
+        .observe(&serde_json::json!({}))
+        .expect("observe");
+    assert_eq!(observed["tabId"], serde_json::json!("t1"));
+    assert_eq!(observed["authState"], serde_json::json!("none"));
+    assert!(observed.get("refsSummary").is_some());
+
+    // Ordinary click/fill/scroll actions execute through the runtime audit.
+    let click = backend
+        .act(&serde_json::json!({ "action": "click", "ref": "@1" }))
+        .expect("click act");
+    assert_eq!(click["ok"], serde_json::json!(true));
+    assert_eq!(click["action"], serde_json::json!("click"));
+    let scroll = backend
+        .act(&serde_json::json!({ "action": "scroll", "text": "down" }))
+        .expect("scroll act");
+    assert_eq!(scroll["action"], serde_json::json!("scroll"));
+    assert_eq!(broker.acts(), vec!["click", "scroll"]);
+    // Fill of a credential-like field fails closed before any broker action.
+    let credential_fill = backend.act(&serde_json::json!({
+        "action": "fill",
+        "ref": "password",
+        "text": "plain-text"
+    }));
+    assert!(credential_fill.is_err(), "{credential_fill:?}");
+    assert_eq!(broker.acts(), vec!["click", "scroll"]);
+
+    // operator.start reuses the existing persistent session tab and launches
+    // the collaborative child; the returned shape is bounded.
+    let started = backend
+        .operator_start(&serde_json::json!({ "goal": "inspect page" }))
+        .expect("operator start");
+    assert_eq!(started["ok"], serde_json::json!(true));
+    assert_eq!(started["sessionId"], serde_json::json!("default"));
+    assert_eq!(started["tabId"], serde_json::json!("t1"));
+    assert_eq!(started["reusedTab"], serde_json::json!(true));
+    assert!(started.get("activationId").and_then(|v| v.as_str()).is_some());
+    assert!(started.get("cursor").and_then(|v| v.as_u64()).is_some());
+    let mut launches = launcher.launches();
+    for _ in 0..40 {
+        if !launches.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        launches = launcher.launches();
+    }
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].0, "inspect page");
+    assert_eq!(launches[0].1, "t1");
+    assert!(launches[0].2, "native execution gate passed through");
+    assert_eq!(broker.fresh_tabs(), 1, "no new tab for the operator");
+
+    // Single-flight per session: a second start while active fails safely.
+    let duplicate = backend.operator_start(&serde_json::json!({ "goal": "again" }));
+    assert!(duplicate.is_err(), "{duplicate:?}");
+
+    // operator.wait returns operator events (page_report/question) plus the
+    // mirrored supervisor action events with cursor semantics. The first wait
+    // may return an earlier progress event; callers keep polling with the
+    // returned cursor until the desired events arrive.
+    let mut cursor = 0u64;
+    let mut all_events: Vec<serde_json::Value> = Vec::new();
+    let mut all_workspace: Vec<serde_json::Value> = Vec::new();
+    let mut last_wait = serde_json::Value::Null;
+    for _ in 0..20 {
+        let wait = backend
+            .operator_wait(&serde_json::json!({ "afterSeq": cursor, "timeoutMs": 500 }))
+            .expect("operator wait");
+        assert_eq!(wait["ok"], serde_json::json!(true));
+        cursor = wait["cursor"].as_u64().expect("cursor");
+        all_events.extend(wait["events"].as_array().cloned().unwrap_or_default());
+        if let Some(items) = wait["workspaceEvents"].as_array() {
+            all_workspace.extend(items.iter().cloned());
+        }
+        last_wait = wait;
+        let kinds: Vec<&str> = all_events
+            .iter()
+            .filter_map(|event| event["kind"].as_str())
+            .collect();
+        if kinds.contains(&"page_report") && kinds.contains(&"question") {
+            break;
+        }
+    }
+    let kinds: Vec<&str> = all_events
+        .iter()
+        .filter_map(|event| event["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"page_report"), "{kinds:?}");
+    assert!(kinds.contains(&"question"), "{kinds:?}");
+    assert_eq!(
+        last_wait["activationStatus"],
+        serde_json::json!("waiting_supervisor")
+    );
+    assert!(cursor >= 2, "{cursor}");
+    assert!(all_workspace.iter().any(|event| {
+        event["kind"] == serde_json::json!("browser_question")
+            && event["payload"]["action"] == serde_json::json!("question_pending")
+    }), "{all_workspace:?}");
+    let again = backend
+        .operator_wait(&serde_json::json!({ "afterSeq": cursor, "timeoutMs": 0 }))
+        .expect("wait after cursor");
+    assert_eq!(again["events"].as_array().unwrap().len(), 0);
+    assert_eq!(again["cursor"].as_u64(), Some(cursor));
+
+    // operator.send: messageId -> Answer, running instruction -> Steer (also
+    // forwarded through the control channel).
+    let answered = backend
+        .operator_send(&serde_json::json!({ "messageId": "msg-1", "instruction": "yes" }))
+        .expect("answer");
+    assert_eq!(answered["command"], serde_json::json!("answer"));
+    let steered = backend
+        .operator_send(&serde_json::json!({ "instruction": "focus pricing" }))
+        .expect("steer");
+    assert_eq!(steered["command"], serde_json::json!("steer"));
+    let mut saw_steer = false;
+    for _ in 0..20 {
+        if launcher
+            .controls()
+            .iter()
+            .any(|value| value["type"] == serde_json::json!("steer")
+                && value["text"] == serde_json::json!("focus pricing"))
+        {
+            saw_steer = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(saw_steer, "steer control not forwarded: {:?}", launcher.controls());
+
+    // operator.stop stops the active run while keeping the persistent page.
+    let stopped = backend
+        .operator_stop(&serde_json::json!({ "reason": "done" }))
+        .expect("stop");
+    assert_eq!(stopped["ok"], serde_json::json!(true));
+    assert_eq!(stopped["stopped"], serde_json::json!(true));
+    for _ in 0..20 {
+        if runtime.activation_status(&session()).unwrap().is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(runtime.activation_status(&session()).unwrap().is_none());
+    let record = runtime.session_record(&session()).expect("record kept");
+    assert_eq!(
+        record.tab.as_ref().map(|tab| tab.tab_id.as_str()),
+        Some("t1")
+    );
+    assert_eq!(broker.fresh_tabs(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tool_backend_operator_send_maps_auth_decision_and_missing_auth_is_visible() {
+    use crate::superbot::tool_backend::BrowserToolBackend;
+    use super::tool_backend::AnviRuntimeBrowserToolBackend;
+    let dir = scratch("tool-backend-auth");
+    let clock = TestClock::new(12_000);
+    let broker = FakeBrowserBroker::new("https://accounts.example.test/signin");
+    let runtime = make_runtime(&dir, broker.clone(), &clock, None);
+    let launcher = FakeCollaborativeLauncher::with_auth_required();
+    let backend = AnviRuntimeBrowserToolBackend::new(runtime.clone(), launcher.clone());
+
+    let started = backend
+        .operator_start(&serde_json::json!({
+            "goal": "sign in",
+            "url": "https://accounts.example.test/signin"
+        }))
+        .expect("operator start");
+    assert_eq!(started["tabId"], serde_json::json!("t1"));
+    let wait = backend
+        .operator_wait(&serde_json::json!({ "afterSeq": 0, "timeoutMs": 1_000 }))
+        .expect("wait auth");
+    let events = wait["events"].as_array().expect("events");
+    let auth_event = events
+        .iter()
+        .find(|event| event["kind"] == serde_json::json!("auth_required"))
+        .expect("auth_required event");
+    assert_eq!(auth_event["payload"]["requestId"], serde_json::json!("auth-1"));
+    assert_eq!(
+        wait["activationStatus"],
+        serde_json::json!("waiting_user")
+    );
+    assert!(wait["workspaceEvents"].as_array().is_some_and(|items| items.iter().any(|event| {
+        event["payload"]["action"] == serde_json::json!("ask_user_for_credentials")
+    })));
+    assert!(broker.credential_requests().is_empty());
+
+    let decided = backend
+        .operator_send(&serde_json::json!({
+            "authDecision": "ask_user",
+            "requestId": "auth-1",
+            "instruction": ""
+        }))
+        .expect("auth decision");
+    assert_eq!(decided["command"], serde_json::json!("auth_decision"));
+    assert!(decided["actions"].as_array().is_some_and(|items| items.iter().any(|action| {
+        action["kind"] == serde_json::json!("waiting_for_user")
+    })));
+    assert_eq!(
+        decided["activationStatus"],
+        serde_json::json!("waiting_user")
+    );
+
+    let stopped = backend
+        .operator_stop(&serde_json::json!({}))
+        .expect("stop");
+    assert_eq!(stopped["stopped"], serde_json::json!(true));
+    for _ in 0..20 {
+        if runtime.activation_status(&session()).unwrap().is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(runtime.activation_status(&session()).unwrap().is_none());
+    assert!(broker.credential_requests().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }

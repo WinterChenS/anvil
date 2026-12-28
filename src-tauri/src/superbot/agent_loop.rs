@@ -110,6 +110,23 @@ pub(crate) struct TurnPolicy {
 }
 
 impl TurnPolicy {
+    #[cfg(test)]
+    pub(crate) fn authorize_for_test(
+        &mut self,
+        request: &PolicyRequest,
+    ) -> anvil_agent::error::Result<Authorization> {
+        self.engine.authorize(request)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn approve_for_test(
+        &mut self,
+        approval_id: &str,
+        kind: GrantKind,
+    ) -> anvil_agent::error::Result<Grant> {
+        self.engine.approve(approval_id, kind, "host-approval")
+    }
+
     pub(crate) fn new(audit_path: Option<PathBuf>) -> Self {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let audit: Box<dyn AuditLog> = match audit_path {

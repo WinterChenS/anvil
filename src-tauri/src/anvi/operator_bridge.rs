@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anvil_browser_session::{
-    BrowserSessionId, DeliveryBatch, MachineOutcome, OperatorDelivery, OperatorEvent, SessionError,
+    BrowserSessionId, DeliveryBatch, MachineOutcome, OperatorDelivery, OperatorEvent, RequestId,
+    SessionError, SupervisorAction,
 };
 
 use crate::superbot::browser::collab::{COLLAB_POLL_INTERVAL_MS, OperatorCollaboration};
@@ -33,6 +34,15 @@ pub trait AnviBrowserControl: Send + Sync {
         cursor: u64,
         limit: usize,
     ) -> Result<DeliveryBatch, SessionError>;
+    /// Host-internal credential injection for one pending auth request. Used
+    /// by the collaboration sink to automatically process an
+    /// `InjectSavedCredential` action from the state machine (values never
+    /// leave host memory).
+    fn perform_credential_injection(
+        &self,
+        session: &BrowserSessionId,
+        request_id: &RequestId,
+    ) -> Result<MachineOutcome, SessionError>;
 }
 
 impl<B: anvil_browser_session::BrowserBroker + Send + 'static> AnviBrowserControl
@@ -53,6 +63,14 @@ impl<B: anvil_browser_session::BrowserBroker + Send + 'static> AnviBrowserContro
         limit: usize,
     ) -> Result<DeliveryBatch, SessionError> {
         super::AnviBrowserRuntime::deliveries_for(self, session, cursor, limit)
+    }
+
+    fn perform_credential_injection(
+        &self,
+        session: &BrowserSessionId,
+        request_id: &RequestId,
+    ) -> Result<MachineOutcome, SessionError> {
+        super::AnviBrowserRuntime::perform_credential_injection(self, session, request_id)
     }
 }
 
@@ -102,7 +120,20 @@ impl OperatorCollaboration for RuntimeCollaboration {
     fn emit_operator_event(&self, event: OperatorEvent) {
         // Delivery/validation failures fail closed inside the machine; the
         // operator's own response is unaffected.
-        let _ = self.control.apply_operator_event(&self.session, event);
+        let Ok(outcome) = self.control.apply_operator_event(&self.session, event) else {
+            return;
+        };
+        // Already-saved/user-supplied credentials are injected by the host
+        // automatically when the state machine recommends it; re-emitting a
+        // repeated auth request is idempotently rejected by the machine's
+        // pending status (`RequestNotPending`), so there is no duplicate fill.
+        for action in &outcome.actions {
+            if let SupervisorAction::InjectSavedCredential { request_id, .. } = action {
+                let _ = self
+                    .control
+                    .perform_credential_injection(&self.session, request_id);
+            }
+        }
     }
 
     fn wait_for_delivery(&self, timeout: Duration) -> Option<OperatorDelivery> {
@@ -131,6 +162,8 @@ mod tests {
     struct FakeControl {
         state: Mutex<VecDeque<OperatorDelivery>>,
         emitted: Mutex<Vec<OperatorEvent>>,
+        injected: Mutex<Vec<RequestId>>,
+        actions: Mutex<Vec<SupervisorAction>>,
     }
 
     impl AnviBrowserControl for FakeControl {
@@ -143,7 +176,7 @@ mod tests {
             Ok(MachineOutcome {
                 event: None,
                 deliveries: Vec::new(),
-                actions: Vec::new(),
+                actions: std::mem::take(&mut *self.actions.lock().unwrap()),
             })
         }
 
@@ -167,6 +200,19 @@ mod tests {
             Ok(DeliveryBatch {
                 deliveries,
                 next_cursor,
+            })
+        }
+
+        fn perform_credential_injection(
+            &self,
+            _session: &BrowserSessionId,
+            request_id: &RequestId,
+        ) -> Result<MachineOutcome, SessionError> {
+            self.injected.lock().unwrap().push(request_id.clone());
+            Ok(MachineOutcome {
+                event: None,
+                deliveries: Vec::new(),
+                actions: Vec::new(),
             })
         }
     }
@@ -193,6 +239,8 @@ mod tests {
         let control = Arc::new(FakeControl {
             state: Mutex::new(queue),
             emitted: Mutex::new(Vec::new()),
+            injected: Mutex::new(Vec::new()),
+            actions: Mutex::new(Vec::new()),
         });
         // New sink starts after the already queued deliveries (no replay).
         let collaboration = RuntimeCollaboration::new(control.clone(), session.clone());
@@ -227,5 +275,60 @@ mod tests {
             1,
             "operator event was not forwarded"
         );
+    }
+
+    #[test]
+    fn collaboration_auto_injects_saved_credential_actions_only() {
+        let session = BrowserSessionId::from("default");
+        let control = Arc::new(FakeControl {
+            state: Mutex::new(VecDeque::new()),
+            emitted: Mutex::new(Vec::new()),
+            injected: Mutex::new(Vec::new()),
+            actions: Mutex::new(Vec::new()),
+        });
+        let collaboration = RuntimeCollaboration::new(control.clone(), session.clone());
+        // InjectSavedCredential triggers the host credential injection call.
+        control
+            .actions
+            .lock()
+            .unwrap()
+            .push(SupervisorAction::InjectSavedCredential {
+                request_id: RequestId::new("auth-auto"),
+                origin: "https://accounts.example.test".into(),
+                fields: Vec::new(),
+            });
+        collaboration.emit_operator_event(OperatorEvent::AuthRequired {
+            request_id: RequestId::new("auth-auto"),
+            origin: "https://accounts.example.test".into(),
+            display_site: "accounts.example.test".into(),
+            reason: anvil_browser_session::AuthRequiredReason::CredentialsMissing,
+            fields: Vec::new(),
+            message: None,
+        });
+        assert_eq!(
+            control.injected.lock().unwrap().as_slice(),
+            &[RequestId::new("auth-auto")]
+        );
+        // AskUserForCredentials never triggers an automatic injection.
+        control
+            .actions
+            .lock()
+            .unwrap()
+            .push(SupervisorAction::AskUserForCredentials {
+                request_id: RequestId::new("auth-missing"),
+                origin: "https://accounts.example.test".into(),
+                display_site: "accounts.example.test".into(),
+                fields: Vec::new(),
+                message: None,
+            });
+        collaboration.emit_operator_event(OperatorEvent::AuthRequired {
+            request_id: RequestId::new("auth-missing"),
+            origin: "https://accounts.example.test".into(),
+            display_site: "accounts.example.test".into(),
+            reason: anvil_browser_session::AuthRequiredReason::CredentialsMissing,
+            fields: Vec::new(),
+            message: None,
+        });
+        assert_eq!(control.injected.lock().unwrap().len(), 1);
     }
 }

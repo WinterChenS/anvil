@@ -1020,7 +1020,7 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
         ),
         spec(
             "browser.act",
-            "Perform one guarded action on the owned browser page (sensitive; never accepts credential values).",
+            "Perform one guarded action on the owned browser page (write action; never accepts credential values).",
             object_schema(
                 json!({
                     "sessionId": string_prop(128),
@@ -1032,7 +1032,7 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
                 }),
                 &["action"],
             ),
-            ToolRisk::SensitiveWrite,
+            ToolRisk::Write,
             "browser",
         ),
         spec(
@@ -1051,14 +1051,16 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
         ),
         spec(
             "browser.operator.send",
-            "Send a supervisor message (continue/steer/answer/stop) to the browser operator.",
+            "Send a supervisor message (answer/steer/continue or authDecision) to the browser operator.",
             object_schema(
                 json!({
                     "sessionId": string_prop(128),
                     "messageId": string_prop(128),
+                    "requestId": string_prop(128),
+                    "authDecision": enum_prop(&["use_vault", "ask_user", "take_over", "cancel"]),
                     "instruction": string_prop(4_096)
                 }),
-                &["instruction"],
+                &[],
             ),
             ToolRisk::Write,
             "browser",
@@ -1250,11 +1252,18 @@ mod tests {
             .filter(|spec| spec.risk == ToolRisk::SensitiveWrite)
             .map(|spec| spec.name)
             .collect();
-        assert_eq!(sensitive, vec!["browser.act"]);
+        // Ordinary browser interaction is a write action allowed under the
+        // host-issued browser workspace session grant; none of the currently
+        // registered builtin tools carries a SensitiveWrite class (sensitive
+        // actions are declared through the operator/machine approval path).
+        assert!(sensitive.is_empty(), "{sensitive:?}");
         let read = registry.get("workspace.read").expect("read");
         assert!(!read.requires_approval);
         let write = registry.get("workspace.write").expect("write");
         assert!(write.requires_approval);
+        let browser_act = registry.get("browser.act").expect("browser.act");
+        assert_eq!(browser_act.risk, ToolRisk::Write);
+        assert!(browser_act.requires_approval);
     }
 
     #[test]
