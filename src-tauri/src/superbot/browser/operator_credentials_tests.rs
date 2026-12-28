@@ -832,6 +832,56 @@ fn classify_post_login_waits_only_for_plain_still_login_and_fails_fast_otherwise
 }
 
 #[test]
+fn classify_post_login_accepts_dashboard_menu_vocabulary_but_rejects_sensitive_still_login() {
+    // A logged-in dashboard sidebar/menus legitimately contain 权限/授权/支付/
+    // 订单 words (for example the real `/logManagement` target); a clean page
+    // without a password field must succeed, not hand off.
+    let dashboard_menus = page_observation(
+        "https://accounts.example.test/logManagement",
+        vec![
+            entry("@1", "a", "link", "权限管理", "权限管理", ""),
+            entry("@2", "a", "link", "授权管理", "授权管理", ""),
+            entry("@3", "a", "link", "支付设置", "支付设置", ""),
+            entry("@4", "a", "link", "订单管理", "订单管理", ""),
+        ],
+    );
+    assert!(!dashboard_menus.has_password);
+    assert_eq!(
+        classify_post_login(&dashboard_menus),
+        PostLoginOutcome::Succeeded
+    );
+    assert_eq!(
+        operator_credentials::post_login_handoff_reason(&dashboard_menus),
+        None
+    );
+
+    // The same vocabulary on a page that still shows a password field
+    // (such as an OAuth permission-consent login page) fails fast.
+    let mut sensitive_login = login_observation(SITE);
+    sensitive_login.title = "OAuth 权限授权".to_string();
+    match classify_post_login(&sensitive_login) {
+        PostLoginOutcome::Failed(reason) => assert!(reason.contains("风险"), "{reason}"),
+        other => panic!("expected immediate failure, got {other:?}"),
+    }
+    assert!(
+        operator_credentials::post_login_handoff_reason(&sensitive_login)
+            .unwrap()
+            .contains("风险")
+    );
+
+    // Explicit post-login verification text still fails without a password field.
+    let mut verification_dashboard = page_observation(
+        "https://accounts.example.test/logManagement",
+        vec![entry("@1", "button", "button", "下一步", "下一步", "button")],
+    );
+    verification_dashboard.title = "请输入验证码".to_string();
+    match classify_post_login(&verification_dashboard) {
+        PostLoginOutcome::Failed(reason) => assert!(reason.contains("二次验证"), "{reason}"),
+        other => panic!("expected immediate failure, got {other:?}"),
+    }
+}
+
+#[test]
 fn post_login_handoff_detects_remaining_login_captcha_otp_error_and_risk() {
     let dashboard = page_observation(
         "https://accounts.example.test/home",

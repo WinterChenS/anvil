@@ -588,8 +588,10 @@ fn looks_like_sensitive_login_page(text: &str) -> bool {
 /// plain login page (password field present, no explicit failure/verification/
 /// sensitive/URL signal), so an async SPA login API or hash-route transition
 /// may still be settling and the caller may re-observe within its bounded poll
-/// budget. Explicit failure/verification/risk signals and an invalid URL are
-/// immediate `Failed` and never waited on.
+/// budget. Explicit failure/verification signals and an invalid URL are
+/// immediate `Failed` and never waited on. Risk vocabulary (`权限`/`授权`/
+/// `支付`/...) only rejects a page that still shows the password field, so a
+/// logged-in dashboard whose sidebar/menus mention such words is `Succeeded`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PostLoginOutcome {
     Succeeded,
@@ -616,10 +618,15 @@ pub(super) fn classify_post_login(observation: &Observation) -> PostLoginOutcome
             "页面提示登录失败，需要用户接管并更新已保存凭证".to_string(),
         );
     }
-    if looks_like_post_login_verification(&text) || looks_like_sensitive_login_page(&text) {
+    if looks_like_post_login_verification(&text) {
         return PostLoginOutcome::Failed("页面出现二次验证或风险确认，需要用户接管".to_string());
     }
     if observation.has_password {
+        if looks_like_sensitive_login_page(&text) {
+            return PostLoginOutcome::Failed(
+                "页面出现二次验证或风险确认，需要用户接管".to_string(),
+            );
+        }
         return PostLoginOutcome::Waiting;
     }
     PostLoginOutcome::Succeeded

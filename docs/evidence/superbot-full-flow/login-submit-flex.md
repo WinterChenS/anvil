@@ -162,3 +162,39 @@ New regression tests:
 - `AppHost::wait_between_post_login_polls` sleeps a real bounded 500 ms only
   when a post-submit page is still a plain login page; fake hosts in tests make
   it an event-only no-op, so the test suite stays fast.
+
+## H. Follow-up addendum (POST-LOGIN-DASHBOARD review fix)
+
+Commit subject: `[SUPERBOT-BROWSER] Do not treat post-login dashboard menus as sensitive login pages`
+
+- Review finding: `classify_post_login` ran `looks_like_sensitive_login_page`
+  before checking whether the page still shows a password field, so a
+  logged-in SPA dashboard whose sidebar/menus mention `权限管理`/`授权管理`/
+  `支付设置`/`订单管理` (e.g. the real `/logManagement` target) was classified
+  `Failed("页面出现二次验证或风险确认，需要用户接管")` and triggered handoff after a
+  successful login.
+- `browser/operator_credentials.rs::classify_post_login`: fail-fast checks are
+  unchanged for captcha, verification/OTP field, invalid URL, explicit login
+  error text, and explicit post-login verification text
+  (`looks_like_post_login_verification`: `二次验证`/`验证码`/...).
+  `looks_like_sensitive_login_page` now applies only when the page is still a
+  login page (`has_password == true`), where it returns the same failure reason;
+  a still-login page without risk words stays `Waiting` and a clean page without
+  a password field is `Succeeded`. Pre-submit
+  `fill_refs_for_observation` sensitive-login-page rejection is unchanged.
+- `browser/operator_credentials_tests.rs`: new
+  `classify_post_login_accepts_dashboard_menu_vocabulary_but_rejects_sensitive_still_login`
+  covers (a) a clean `/logManagement` dashboard with `权限管理`/`授权管理`/
+  `支付设置`/`订单管理` links -> `Succeeded` and no handoff reason; (b) the same
+  vocabulary on a still-login page (`OAuth 权限授权`) -> `Failed` risk handoff;
+  (c) explicit `请输入验证码` dashboard with no password field -> `Failed`
+  verification handoff. Existing post-login classification/handoff tests
+  (including `二次验证` risk text without a password field) are unchanged and pass.
+- Verification (macOS host, in-worktree ignored `CARGO_TARGET_DIR=.tmp/cargo-target`):
+  `TAURI_CONFIG='{"bundle":{"resources":[]}}' cargo test --locked --offline -p anvil --lib superbot::browser::operator`
+  -> **75 passed; 0 failed; 0 ignored** (previously 74; +1 new test).
+  The `TAURI_CONFIG` override only skips the macOS platform bundle resource
+  check for the absent ignored `vendor/onnxruntime/lib/libonnxruntime.dylib`
+  during the test build; no product code or config was changed.
+  `git diff --check` -> clean.
+- No GUI, real site, account or credential was used; synthetic fixtures only.
