@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { BrowserTabInfo, RailExec, RailView } from '../../chat/client'
+import { NATIVE_SURFACE_ATTRIBUTES, nativeSurfaceOccluded } from '../../chat/nativeSurface'
 import { useI18n } from '../../i18n/LanguageProvider'
 import { formatTokenAmount } from '../../format/tokens'
 import { invokeHost } from '../../host/tauri'
@@ -700,18 +701,21 @@ export function LiveBrowser({
 
   // Report the pane's rect: on resize, on scroll (the sidebar scrolls under it)
   // and when the tab changes. A closed pane reports a zero size, which parks the
-  // native view off-screen without losing the page.
+  // native view off-screen without losing the page. The same zero parks it under
+  // a modal dialog or a menu that overlaps the pane: the OS draws the view above
+  // the app's DOM, so no z-index or backdrop could cover it the other way.
   useEffect(() => {
     if (!browser || framed) return
     // Scroll fires this many times a second; only a changed rect is worth an
     // IPC round trip.
     let last = ''
     let frame = 0
+    let mutationFrame = 0
     const measure = () => {
       const box = viewRef.current?.getBoundingClientRect()
       // The grip belongs to the app, not to the page: a child webview placed
       // over it would swallow every drag below the address bar.
-      const rect =
+      const measured =
         !box || box.width < 2 + RAIL_GRIP || box.height < 2
           ? { x: 0, y: 0, w: 0, h: 0 }
           : {
@@ -720,6 +724,9 @@ export function LiveBrowser({
               w: Math.round(box.width) - RAIL_GRIP,
               h: Math.round(box.height),
             }
+      // Parked, not closed: the page keeps its URL and state and returns to the
+      // measured rect once the dialog or menu is gone.
+      const rect = nativeSurfaceOccluded(measured) ? { x: 0, y: 0, w: 0, h: 0 } : measured
       return { rect, key: `${rect.x}:${rect.y}:${rect.w}:${rect.h}` }
     }
     const send = (rect: { x: number; y: number; w: number; h: number }, key: string) => {
@@ -757,8 +764,30 @@ export function LiveBrowser({
     // the DOM, so nothing else would move it. One layout read every 300 ms is
     // cheaper than the IPC it avoids, and only a changed rect is reported.
     const sampler = window.setInterval(report, 300)
+    // A dialog or menu opening over the pane moves nothing, so no observer
+    // above sees it. Watch the DOM for the surfaces the occlusion check reads
+    // and re-report on the next frame, coalesced, so the view parks and returns
+    // promptly instead of waiting for the sampler.
+    const onDomChange = () => {
+      if (mutationFrame) return
+      mutationFrame = requestAnimationFrame(() => {
+        mutationFrame = 0
+        report()
+      })
+    }
+    const domObserver = typeof MutationObserver === 'function' ? new MutationObserver(onDomChange) : null
+    if (domObserver && document.body) {
+      domObserver.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: NATIVE_SURFACE_ATTRIBUTES,
+      })
+    }
     return () => {
       if (frame) cancelAnimationFrame(frame)
+      if (mutationFrame) cancelAnimationFrame(mutationFrame)
+      domObserver?.disconnect()
       window.clearInterval(sampler)
       observer?.disconnect()
       window.removeEventListener('resize', report)
