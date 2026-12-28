@@ -84,6 +84,7 @@ fn ref_entry(id: &str, name: &str, text: &str, kind: &str) -> RefEntry {
         selected: false,
         selected_text: String::new(),
         disabled: false,
+        visible: true,
     }
 }
 
@@ -99,6 +100,7 @@ fn input_ref(id: &str, name: &str, text: &str, kind: &str) -> RefEntry {
         selected: false,
         selected_text: String::new(),
         disabled: false,
+        visible: true,
     }
 }
 
@@ -117,16 +119,18 @@ fn observation_with(url: &str, title: &str, refs: Vec<RefEntry>) -> Observation 
     };
     let lower = |text: &str| text.to_lowercase();
     observation.has_password = observation.refs.iter().any(|entry| {
-        entry.kind.eq_ignore_ascii_case("password")
-            || (entry.tag.eq_ignore_ascii_case("input")
-                && (lower(&entry.name).contains("密码")
-                    || lower(&entry.name).contains("password")
-                    || lower(&entry.text).contains("密码")
-                    || lower(&entry.text).contains("password")))
+        entry.visible
+            && (entry.kind.eq_ignore_ascii_case("password")
+                || (entry.tag.eq_ignore_ascii_case("input")
+                    && (lower(&entry.name).contains("密码")
+                        || lower(&entry.name).contains("password")
+                        || lower(&entry.text).contains("密码")
+                        || lower(&entry.text).contains("password"))))
     });
     observation.has_captcha = observation.refs.iter().any(|entry| {
-        super::plan::contains_captcha_keyword(&entry.name)
-            || super::plan::contains_captcha_keyword(&entry.text)
+        entry.visible
+            && (super::plan::contains_captcha_keyword(&entry.name)
+                || super::plan::contains_captcha_keyword(&entry.text))
     });
     observation
 }
@@ -3882,6 +3886,7 @@ fn compact_observation_exposes_checked_and_selected_state_in_tool_text() {
             selected: false,
             selected_text: String::new(),
             disabled: false,
+            visible: true,
         },
         RefEntry {
             id: "@2".to_string(),
@@ -3894,6 +3899,7 @@ fn compact_observation_exposes_checked_and_selected_state_in_tool_text() {
             selected: false,
             selected_text: String::new(),
             disabled: false,
+            visible: true,
         },
         RefEntry {
             id: "@3".to_string(),
@@ -3906,6 +3912,7 @@ fn compact_observation_exposes_checked_and_selected_state_in_tool_text() {
             selected: false,
             selected_text: String::new(),
             disabled: false,
+            visible: true,
         },
         RefEntry {
             id: "@4".to_string(),
@@ -3918,6 +3925,7 @@ fn compact_observation_exposes_checked_and_selected_state_in_tool_text() {
             selected: false,
             selected_text: "硬件".to_string(),
             disabled: false,
+            visible: true,
         },
         RefEntry {
             id: "@5".to_string(),
@@ -3930,6 +3938,7 @@ fn compact_observation_exposes_checked_and_selected_state_in_tool_text() {
             selected: true,
             selected_text: String::new(),
             disabled: false,
+            visible: true,
         },
     ];
     let observation = observation_with("https://example.test/form", "校验表单", refs);
@@ -4094,4 +4103,52 @@ fn saved_login_waits_for_submit_navigation_and_handoffs_when_commit_times_out() 
     assert_eq!(credential["site"], json!(SAVED_SITE));
     assert_eq!(credential["fields"].as_array().expect("fields").len(), 2);
     assert_no_sentinels("navigation timeout handoff", &format!("{}", response.1));
+}
+
+#[test]
+fn hidden_login_form_on_dashboard_does_not_hand_off_follow_up_plan() {
+    // A hash-route SPA keeps the login view hidden in the DOM after login.
+    // The follow-up browser task starts on that same document: the hidden
+    // login fields must not be mistaken for a visible login page.
+    let mut hidden_pw_field = input_ref("@2", "登录密码", "输入密码", "password");
+    let mut hidden_account = input_ref("@1", "账号 / 手机号", "", "text");
+    hidden_account.visible = false;
+    hidden_pw_field.visible = false;
+    let observation = observation_with(
+        "http://127.0.0.1:56683/login?next=/logs#/logs",
+        "Synthetic Log Hub",
+        vec![
+            hidden_account,
+            hidden_pw_field,
+            ref_entry("@3", "加载更多", "加载更多", "button"),
+        ],
+    );
+    assert!(!observation.has_password);
+    assert_eq!(
+        super::plan::observation_handoff_reason(&observation),
+        None,
+        "a hidden SPA login view must not force a handoff on a dashboard follow-up"
+    );
+    let click = super::plan::Step {
+        method: "click".to_string(),
+        params: json!({"ref": "@3"}),
+        tab_id: "t1".to_string(),
+    };
+    assert_eq!(
+        super::plan::step_handoff_reason(&click, Some(&observation)),
+        None
+    );
+
+    // The same page with the password field visible still hands off before any click.
+    let visible_pw_field = input_ref("@2", "登录密码", "", "password");
+    let login = observation_with(
+        "http://127.0.0.1:56683/login?next=/logs",
+        "本地合成登录页（验收用）",
+        vec![
+            visible_pw_field,
+            ref_entry("@3", "加载更多", "加载更多", "button"),
+        ],
+    );
+    assert!(login.has_password);
+    assert!(super::plan::step_handoff_reason(&click, Some(&login)).is_some());
 }

@@ -98,6 +98,7 @@ fn entry(id: &str, tag: &str, role: &str, name: &str, text: &str, kind: &str) ->
         selected: false,
         selected_text: String::new(),
         disabled: false,
+        visible: true,
     }
 }
 
@@ -122,16 +123,18 @@ fn page_observation(url: &str, refs: Vec<RefEntry>) -> Observation {
     };
     let lower = |text: &str| text.to_lowercase();
     observation.has_password = observation.refs.iter().any(|entry| {
-        entry.kind.eq_ignore_ascii_case("password")
-            || (entry.tag.eq_ignore_ascii_case("input")
-                && (lower(&entry.name).contains("密码")
-                    || lower(&entry.name).contains("password")
-                    || lower(&entry.text).contains("密码")
-                    || lower(&entry.text).contains("password")))
+        entry.visible
+            && (entry.kind.eq_ignore_ascii_case("password")
+                || (entry.tag.eq_ignore_ascii_case("input")
+                    && (lower(&entry.name).contains("密码")
+                        || lower(&entry.name).contains("password")
+                        || lower(&entry.text).contains("密码")
+                        || lower(&entry.text).contains("password"))))
     });
     observation.has_captcha = observation.refs.iter().any(|entry| {
-        super::plan::contains_captcha_keyword(&entry.name)
-            || super::plan::contains_captcha_keyword(&entry.text)
+        entry.visible
+            && (super::plan::contains_captcha_keyword(&entry.name)
+                || super::plan::contains_captcha_keyword(&entry.text))
     });
     observation
 }

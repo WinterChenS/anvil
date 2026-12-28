@@ -50,6 +50,10 @@ pub(super) struct RefEntry {
     /// Native disabled state (`disabled` / `aria-disabled`) from the snapshot
     /// row, so host structural guards can refuse disabled controls.
     pub disabled: bool,
+    /// Snapshot row visibility (`visible` from the runtime). Hidden SPA/login
+    /// DOM (for example a display:none login view left behind after an
+    /// in-page hash-route login) is not a visible page state.
+    pub visible: bool,
 }
 
 fn ref_is_checkable(entry: &RefEntry) -> bool {
@@ -323,16 +327,22 @@ pub(super) fn is_login_input_ref(entry: &RefEntry) -> bool {
 
 impl Observation {
     fn set_flags(&mut self) {
+        // Only visible snapshot refs count: SPA pages routinely leave the
+        // previous login view hidden in the DOM after an in-page login, and a
+        // hidden password/captcha field is not a page the user must take over.
         self.has_password = self.refs.iter().any(|entry| {
-            entry.kind.eq_ignore_ascii_case("password")
-                || (entry.tag.eq_ignore_ascii_case("input")
-                    && (entry.name.to_lowercase().contains("密码")
-                        || entry.name.to_lowercase().contains("password")
-                        || entry.text.to_lowercase().contains("密码")
-                        || entry.text.to_lowercase().contains("password")))
+            entry.visible
+                && (entry.kind.eq_ignore_ascii_case("password")
+                    || (entry.tag.eq_ignore_ascii_case("input")
+                        && (entry.name.to_lowercase().contains("密码")
+                            || entry.name.to_lowercase().contains("password")
+                            || entry.text.to_lowercase().contains("密码")
+                            || entry.text.to_lowercase().contains("password"))))
         });
         self.has_captcha = self.refs.iter().any(|entry| {
-            contains_captcha_keyword(&entry.name) || contains_captcha_keyword(&entry.text)
+            entry.visible
+                && (contains_captcha_keyword(&entry.name)
+                    || contains_captcha_keyword(&entry.text))
         });
     }
 
@@ -358,6 +368,9 @@ impl Observation {
                 selected: item.get("selected").and_then(Value::as_bool).unwrap_or(false),
                 selected_text: string_at(item, "selectedText", 60),
                 disabled: item.get("disabled").and_then(Value::as_bool).unwrap_or(false),
+                // Fail closed: a row without a visibility flag is counted as
+                // visible so older/partial snapshot rows keep handing off.
+                visible: item.get("visible").and_then(Value::as_bool).unwrap_or(true),
             });
         }
         self.refs = refs;
@@ -452,6 +465,7 @@ impl Observation {
             entry.selected.hash(&mut hasher);
             entry.selected_text.hash(&mut hasher);
             entry.disabled.hash(&mut hasher);
+            entry.visible.hash(&mut hasher);
         }
         self.has_password.hash(&mut hasher);
         self.has_captcha.hash(&mut hasher);
@@ -643,6 +657,7 @@ mod tests {
             selected: false,
             selected_text: String::new(),
             disabled: false,
+            visible: true,
         }
     }
 
@@ -875,5 +890,66 @@ mod tests {
         let before_disabled = observation.fingerprint();
         observation.refs[0].disabled = true;
         assert_ne!(before_disabled, observation.fingerprint());
+    }
+
+    #[test]
+    fn hidden_login_form_left_in_spa_dom_is_not_a_sensitive_login_observation() {
+        // After an in-page hash-route login an SPA can keep the previous login
+        // view hidden (display:none) in the DOM; the runtime snapshot still
+        // lists those interactive inputs with `visible:false`, alongside the
+        // visible dashboard controls.
+        let dashboard_with_hidden_login = json!({
+            "ok": true,
+            "post_state": {
+                "url": "http://127.0.0.1:56683/login?next=/logs#/logs",
+                "title": "Synthetic Log Hub",
+                "textSummary": "结果代码：ILOG-7421 加载更多",
+                "documentId": "doc-1",
+                "snapshotId": 7
+            },
+            "value": [
+                {"ref":"@1","tag":"input","role":"textbox","name":"账号 / 手机号","text":"","type":"text","visible":false},
+                {"ref":"@2","tag":"input","role":"textbox","name":"登录密码","text":"","type":"password","visible":false},
+                {"ref":"@3","tag":"button","role":"button","name":"加载更多","text":"加载更多","type":"button","visible":true}
+            ]
+        });
+        let mut observation = Observation::from_reply(&dashboard_with_hidden_login, &Limits::default());
+        assert!(!observation.refs[0].visible);
+        assert!(observation.refs[2].visible);
+        assert!(
+            !observation.has_password,
+            "hidden login view is not a page the user must take over"
+        );
+        assert!(observation.requires_handoff().is_none());
+        assert!(observation.credential_request("cred-1", 1).is_none());
+
+        // Visibility participates in the observation fingerprint.
+        let before_visible = observation.fingerprint();
+        observation.refs[0].visible = true;
+        assert_ne!(before_visible, observation.fingerprint());
+        observation.refs[0].visible = false;
+
+        // The same document shape with the password field visible still hands off.
+        let mut visible_login = dashboard_with_hidden_login.clone();
+        visible_login["value"][1]["visible"] = json!(true);
+        visible_login["value"][2]["visible"] = json!(false);
+        let observation = Observation::from_reply(&visible_login, &Limits::default());
+        assert!(observation.has_password);
+        assert!(observation.requires_handoff().is_some());
+
+        // Rows without visibility metadata (older runtime) stay conservative.
+        let legacy = Observation::from_reply(
+            &json!({"ok":true,"value":[{"ref":"@1","tag":"input","role":"textbox","name":"登录密码","text":"","type":"password"}]}),
+            &Limits::default(),
+        );
+        assert!(legacy.refs[0].visible);
+        assert!(legacy.has_password);
+
+        // A hidden captcha field is likewise not a visible verification page.
+        let hidden_captcha = Observation::from_reply(
+            &json!({"ok":true,"value":[{"ref":"@1","tag":"input","role":"textbox","name":"短信验证码","text":"","type":"text","visible":false}]}),
+            &Limits::default(),
+        );
+        assert!(!hidden_captcha.has_captcha);
     }
 }
