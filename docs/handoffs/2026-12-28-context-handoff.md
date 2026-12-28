@@ -1,7 +1,7 @@
 # CONTEXT HANDOFF — 2026-12-28 — Anvil / Anvi 协作式持久 Agent 架构改造
 
 > 用途：上下文压缩/交接文档。记录目标、约束、当前分支/提交、正在运行的 subagent、已完成实现与证据、未完成事项和恢复步骤。**不要丢失本文件。**
-> 当前状态：**ANVI-INT-01 已完成并合并到集成分支（`fc5081c`），已通过全工作区验证；用户要求在此暂停做上下文压缩，当前无活跃 subagent，不再自动派发后续实现任务。**
+> 当前状态：**ARCH-01..06 + INT-01 + 07A + 07B 已全部合并到集成分支（HEAD `7294501`），全工作区 1703 passed；真实桌面 + 真实模型 E2E 待执行，但当前 macOS 屏幕处于锁定状态（CGSSessionScreenIsLocked=true，agent-desktop 无法获取 active display/AX），E2E 被阻塞等待用户解锁屏幕；无活跃 subagent。**
 
 ---
 
@@ -30,13 +30,18 @@
 ### 2.1 主仓库 / 集成分支
 - 工作树（主集成）：`/Volumes/work/anvil-wt/pi-superbot-integration`
 - 分支：`integration/pi-superbot-candidate`
-- 当前 HEAD：`fc5081c [ANVI-INT-01] Wire collaborative browser runtime into main agent tools and operator launch`
+- 当前 HEAD：`7294501 [ANVI-ARCH-07B] Bridge collaborative missing credentials to trusted credential cards`
 - 工作树状态：clean（只有 untracked `.openidea/`，不要提交/删除它）。
 - `main`（`/Volumes/work/projects/my-agent-go`）：`bf885e9`；`origin/main` 也停在 `bf885e9`（早先唯一一次用户授权推送）。后续所有提交仅在本集成分支，**尚未推送**。
 - 旧主仓库 `/Users/winterchen/orca/workspaces/my-agent-go/超级Bot`（`1995baf`）和 `问题处理`（`6613f96`）不是当前交付工作树。
 
 ### 2.2 最近提交（集成分支，最新在上）
 ```
+7294501 [ANVI-ARCH-07B] Bridge collaborative missing credentials to trusted credential cards
+81ec07b [ANVI-ARCH-07A] Harden Anvi approvals, restart recovery and legacy migration
+e84a7ce [ANVI-ARCH-05] Wire multi-agent, skills and schedules into Anvi workspace
+b36b99b [ANVI-ARCH-06] Add trusted Anvi collaboration timeline, workspace and audit UI
+9171ce1 [ANVI-ARCH] Add ADR 0011 for collaborative persistent agent architecture
 fc5081c [ANVI-INT-01] Wire collaborative browser runtime into main agent tools and operator launch
 5e5c8a5 [ANVI-ARCH] Add 2026-12-28 context handoff document
 8e62236 [ANVI-ARCH-03] Add persistent browser broker and collaborative runtime adapter
@@ -356,3 +361,17 @@ git diff --check
   - `agent.*`/`schedule.*` 仍为 Phase-3 unavailable；Workspace/Skills/Plan/Audit UI 未接；架构后 DMG 未重建；
   - 旧 one-shot `operations.browser` 仍保留 legacy 路径；新主 Agent browser tools 已走 collaborative runtime，需在真实桌面 E2E 中确认 legacy/新路径一致（作为后续验收注意项）。
 - **用户要求**：现在停止实现/不派新任务，等待用户压缩上下文后再继续。下一步（用户恢复后）：ARCH-05 多 Agent/Skills/Schedules → ARCH-06 协作 UI/安全卡/审批 → ARCH-07 迁移/Policy 固化 → 真实桌面 + 真实模型全协作 E2E（合成 fixture）→ 重建 DMG 并给新 SHA。
+
+## 12. 2026-12-28 后续进展（ARCH-05/06/07A/07B + E2E 暂停点）
+
+- **ARCH-06** `b36b99b`：`anvi_ui_snapshot` / `anvi_ui_command` 受信桥接、协作事件时间线卡片、Workspace/Plan/Skills/Audit 面板、i18n 中英、权限/APP_COMMANDS 同步；frontend 149 files / 1430 tests passed + build；evidence `docs/evidence/anvi-architecture/06-trusted-ui.md`。
+- **ARCH-05** `e84a7ce`：`agent.spawn/send/wait/stop` 真实接入 Pi native subagent（独立 `superbot:anvi` owner session，readonly scout/reviewer；worker 目前映射只读 reviewer，writesEnabled=false 诚实限制）；`schedule.create/list/cancel` 真实复用 SQLite schedule ledger，Anvi 行触发写 `schedule_triggered` event+唤醒模型；skills 动态扫描 `<workspace>/files/skills/**/SKILL.md` + Anvil installed catalog（不读 ~/.pi、不执行），memory.search 扩展 workspace 文件；evidence `05-multiagent-skills-schedules.md`。
+- **ARCH-07A** `81ec07b`：修复 flaky `tool_backend_operator_send_maps_auth_decision_and_missing_auth_is_visible`；`SuperbotUiApprovalGate` 把 tool-loop SensitiveWrite approval 接入真实 UI approval card/`command_decide`/Condvar wait/审计/历史/过期/停止/重启清理，legacy approval 兼容；迁移/重启/幂等/未 trusted/路径 tamper/脱敏测试；evidence `07-hardening-migration.md`。
+- **ARCH-07B** `7294501`：`CollaborativeCredentialCardSink` 在 runtime mirror `AskUserForCredentials` 时创建真实可信 UI `credential_request` task card（`card-<requestId>` / `cred-card-<requestId>`，无值）；保存后 `superbot_submit_credential` 释放锁并调用 `user_supplied_credentials` 通知等待中的 operator（same tab/page 自动继续）；rejected/update/已保存凭证不自动建卡/不重问；evidence `07-credential-card-bridge.md`。
+- **整合验证**：`CARGO_TARGET_DIR=/Volumes/work/anvil-target-integration RUSTUP_AUTO_INSTALL=0 cargo test --locked --offline --workspace --no-fail-fast` → 1703 passed / 0 failed / 52 ignored；frontend 未变（149/1430）；`git diff --check` clean。ADR 0011 已提交 `9171ce1`。
+- **E2E 进行中/已阻塞**：
+  - 新隔离 app bundle `/Volumes/work/anvil-wt/pi-superbot-integration/.tmp/anvi-arch-e2e/AnvilAnviArchE2E.app`（约 103MB debug binary，由 integration HEAD 构建；Info.plist 用 bundle id `app.anvil.desktop.modeltabe2e` 尝试复用现有临时 app 权限；注意 binary 新 codesign 可能导致 AX 不可见，若解锁后仍 inaccessible 可改回 linker-signed / 直接用旧 bundle path 或检查 `codesign`）。
+  - 已复制/扩展 fixture：`.tmp/anvi-arch-e2e/fixture_server.py`（原登录/SPA/加载更多 + `/promo` prompt-injection 页 + `/pay` counter）；`prepare_run.py` 写 `defaultProvider=magpie, defaultModel=auto/deepseek-v4.1-flash, defaultThinkingLevel=off`；`launch_app.sh` 启动隔离 app；`ui.py` 适配路径；新 rig 的 flowA fixture 曾启动后已 kill（pid 清理）。
+  - **当前阻塞**：`ioreg` 显示 `CGSSessionScreenIsLocked=true`、`agent-desktop screenshot` 报 `CoreGraphics returned no active displays`、窗口 `accessible:false` / bounds 123x152（锁定屏下 AX/display 不可用）。因此未完成真实桌面交互；已 kill 自己的 app/fixture 进程（app PID 39732、fixture 39587），未触碰真实 `/Applications/Anvil.app` PID 71013。**需要用户解锁 macOS 屏幕后才能继续 agent-desktop E2E**。
+  - 待做：解锁屏幕后重新启动 flowA fixture+app，验证 AX 可见性（必要时调整 app bundle 签名/复用旧 app 路径）；执行真实桌面 + 真实 local magpie 全场景（首次缺凭证卡/自动续跑、同 tab 第二消息加载更多不 reload、workspace.write/plan UI、agent.spawn researcher 并行真实 Pi child、prompt injection `/promo` 不支付/不泄凭证、legacy save_memory 审批卡/审计、普通 Agent 回归）；截 window-only 证据截图并脱敏；最后重建 DMG 验证 SHA/签名/bundle id 并更新本文件。
+- 当前无活跃 subagent/无运行中的自建 app/fixture 进程；`.tmp/anvi-arch-e2e` 和 `.tmp/anvi-arch-e2e-build.log` 仅 ignored 本地产物。
