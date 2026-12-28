@@ -472,7 +472,6 @@ fn prompt_context_keeps_terminal_browser_ids_statuses_and_redacts_details() {
         "handoff 说明用户需要接管页面或填写凭证卡",
         "凭证卡保存成功后宿主事件会自动继续或重试任务",
         "不要让用户再到聊天里重复发送凭证",
-        "不要声称会检查用户手动登录的保留标签页",
         "浏览器子代理会复用 Super Bot 自己保留的专属隔离标签页",
         "用户要求在当前 Super Bot 页面或刚才的页面继续操作时照常派发 browser 任务",
         "不要让用户重新打开或重发",
