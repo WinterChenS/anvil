@@ -64,7 +64,15 @@ pub(super) enum SavedCredentialRejection {
     UnknownSavedField,
     MissingRequiredField,
     UnmappedField,
+    AmbiguousIdentity,
     EmptyPlan,
+}
+
+/// Saved identity aliases that may fill a single observed identity slot when
+/// the exact key is not present (for example an inline `account` credential
+/// reused on an `email` or `username` login form).
+fn is_identity_key(key: &str) -> bool {
+    matches!(key, "account" | "username" | "email" | "phone")
 }
 
 fn parse_saved_payload(plaintext: &str, origin: &str) -> Option<BTreeMap<String, String>> {
@@ -223,17 +231,58 @@ impl SavedCredential {
         if slots.is_empty() {
             return Err(SavedCredentialRejection::EmptyPlan);
         }
+        // Exact observed keys always take priority. Unknown non-identity keys
+        // fail closed, as do saved identity aliases that cannot map onto one
+        // single observed identity slot.
         for key in self.fields.keys() {
             let Some(slot) = slots.iter().find(|slot| slot.key == *key) else {
+                if is_identity_key(key) {
+                    continue;
+                }
                 return Err(SavedCredentialRejection::UnknownSavedField);
             };
             if slot.ref_id.is_none() {
                 return Err(SavedCredentialRejection::UnmappedField);
             }
         }
+        let unmapped_saved_identities: Vec<&String> = self
+            .fields
+            .keys()
+            .filter(|key| {
+                is_identity_key(key) && !slots.iter().any(|slot| slot.key == **key)
+            })
+            .collect();
+        if unmapped_saved_identities.len() > 1 {
+            return Err(SavedCredentialRejection::AmbiguousIdentity);
+        }
+        let observed_identity_without_exact: Vec<&CredentialFieldSlot> = slots
+            .iter()
+            .filter(|slot| {
+                is_identity_key(&slot.key) && !self.fields.contains_key(&slot.key)
+            })
+            .collect();
+        let mapped_identity: Option<(&String, &str)> =
+            match unmapped_saved_identities.first() {
+                Some(saved_key) => {
+                    if observed_identity_without_exact.len() > 1 {
+                        return Err(SavedCredentialRejection::AmbiguousIdentity);
+                    }
+                    let Some(slot) = observed_identity_without_exact.first() else {
+                        return Err(SavedCredentialRejection::UnknownSavedField);
+                    };
+                    if slot.ref_id.is_none() {
+                        return Err(SavedCredentialRejection::UnmappedField);
+                    }
+                    Some((*saved_key, slot.key.as_str()))
+                }
+                None => None,
+            };
         for slot in slots {
             if slot.required {
-                if !self.fields.contains_key(&slot.key) {
+                let mapped = self.fields.contains_key(&slot.key)
+                    || mapped_identity
+                        .is_some_and(|(_, observed_key)| observed_key == slot.key);
+                if !mapped {
                     return Err(SavedCredentialRejection::MissingRequiredField);
                 }
                 if slot.ref_id.is_none() {
@@ -243,7 +292,13 @@ impl SavedCredential {
         }
         let mut fills = Vec::new();
         for slot in slots {
-            let Some(value) = self.fields.get(&slot.key) else {
+            let value = if let Some(value) = self.fields.get(&slot.key) {
+                value
+            } else if let Some((saved_key, observed_key)) = mapped_identity
+                && observed_key == slot.key
+            {
+                self.fields.get(saved_key).ok_or(SavedCredentialRejection::UnmappedField)?
+            } else {
                 continue;
             };
             let Some(ref_id) = slot.ref_id.as_ref() else {

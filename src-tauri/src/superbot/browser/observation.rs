@@ -9,7 +9,6 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use serde_json::{Value, json};
-use url::Url;
 
 use super::Limits;
 use super::plan::contains_captcha_keyword;
@@ -19,7 +18,6 @@ pub(super) const MAX_CREDENTIAL_FIELDS: usize = 6;
 const MAX_CREDENTIAL_FIELD_KEY_CHARS: usize = 32;
 const MAX_CREDENTIAL_FIELD_LABEL_CHARS: usize = 80;
 const MAX_CREDENTIAL_FIELD_PLACEHOLDER_CHARS: usize = 80;
-const MAX_CREDENTIAL_SITE_CHARS: usize = 200;
 
 /// 观察字段到当前 DOM 引用的确定性映射槽（宿主内部使用，不含任何值）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,31 +167,9 @@ struct CredentialFieldDraft {
 
 /// 从观察 URL 解析登录站点：只接受 http/https，拒绝 userinfo、空主机和
 /// 无法解析的地址；`site` 是用于提交校验的来源，`displaySite` 面向界面显示。
+/// 与凭证提交校验共用同一个 host 规范化器。
 pub(super) fn credential_site(raw_url: &str) -> Option<(String, String)> {
-    let trimmed = raw_url.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-        return None;
-    }
-    let parsed = Url::parse(trimmed).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return None;
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return None;
-    }
-    let host = parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() {
-        return None;
-    }
-    let site = parsed.origin().ascii_serialization();
-    if site.is_empty() || site.chars().count() > MAX_CREDENTIAL_SITE_CHARS {
-        return None;
-    }
-    let display_site = match parsed.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host,
-    };
-    Some((site, display_site))
+    crate::superbot::credential::canonical_origin(raw_url)
 }
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {

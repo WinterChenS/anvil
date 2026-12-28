@@ -12,15 +12,47 @@ use serde_json::{Value, json};
 
 use super::*;
 
+#[derive(Clone, Debug)]
+struct InlineStoreCall {
+    site: String,
+    account: String,
+    password: String,
+    now_ms: i64,
+}
+
 struct ScriptedBackend {
-    browser_result: Mutex<Option<Result<Value, String>>>,
+    browser_results: Mutex<VecDeque<Result<Value, String>>>,
+    inline_result: Mutex<Option<Result<(), String>>>,
+    inline_calls: Mutex<Vec<InlineStoreCall>>,
+    logs: Mutex<Vec<String>>,
 }
 
 impl ScriptedBackend {
     fn new(browser_result: Result<Value, String>) -> Arc<Self> {
+        let mut browser_results = VecDeque::new();
+        browser_results.push_back(browser_result);
         Arc::new(Self {
-            browser_result: Mutex::new(Some(browser_result)),
+            browser_results: Mutex::new(browser_results),
+            inline_result: Mutex::new(None),
+            inline_calls: Mutex::new(Vec::new()),
+            logs: Mutex::new(Vec::new()),
         })
+    }
+
+    fn push_browser_result(&self, result: Result<Value, String>) {
+        self.browser_results.lock().unwrap().push_back(result);
+    }
+
+    fn set_inline_result(&self, result: Result<(), String>) {
+        *self.inline_result.lock().unwrap() = Some(result);
+    }
+
+    fn inline_calls(&self) -> Vec<InlineStoreCall> {
+        self.inline_calls.lock().unwrap().clone()
+    }
+
+    fn logs(&self) -> Vec<String> {
+        self.logs.lock().unwrap().clone()
     }
 }
 
@@ -41,16 +73,36 @@ impl Backend for ScriptedBackend {
         Err("test: no actions".to_string())
     }
 
+    fn store_inline_credential(
+        &self,
+        site: &str,
+        account: &str,
+        password: &str,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        self.inline_calls.lock().unwrap().push(InlineStoreCall {
+            site: site.to_string(),
+            account: account.to_string(),
+            password: password.to_string(),
+            now_ms,
+        });
+        self.inline_result
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or(Ok(()))
+    }
+
     fn browser_run(
         &self,
         _goal: &str,
         _control: &std::sync::mpsc::Receiver<Value>,
         _progress: &mut dyn FnMut(Value),
     ) -> Result<Value, String> {
-        self.browser_result
+        self.browser_results
             .lock()
             .unwrap()
-            .take()
+            .pop_front()
             .unwrap_or_else(|| Err("test: no browser script".to_string()))
     }
 
@@ -64,15 +116,38 @@ impl Backend for ScriptedBackend {
         false
     }
 
-    fn log(&self, _line: &str) {}
+    fn log(&self, line: &str) {
+        self.logs.lock().unwrap().push(line.to_string());
+    }
 }
 
 struct FakeReasoner {
     replies: Mutex<VecDeque<Value>>,
+    requests: Mutex<Vec<ReasonRequest>>,
+}
+
+impl FakeReasoner {
+    fn request_count(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+
+    fn last_prompt(&self) -> String {
+        self.requests
+            .lock()
+            .unwrap()
+            .last()
+            .map(|request| request.prompt.clone())
+            .unwrap_or_default()
+    }
+
+    fn push_reply(&self, reply: Value) {
+        self.replies.lock().unwrap().push_back(reply);
+    }
 }
 
 impl Reasoner for FakeReasoner {
-    fn reason(&self, _request: &ReasonRequest) -> Result<String, String> {
+    fn reason(&self, request: &ReasonRequest) -> Result<String, String> {
+        self.requests.lock().unwrap().push(request.clone());
         self.replies
             .lock()
             .unwrap()
@@ -108,6 +183,7 @@ fn make(
     let backend: Arc<dyn Backend> = backend;
     let reasoner = Arc::new(FakeReasoner {
         replies: Mutex::new(VecDeque::new()),
+        requests: Mutex::new(Vec::new()),
     });
     (
         Superbot::new(dir.join("data"), backend, reasoner.clone(), now),
@@ -139,6 +215,26 @@ fn wait_idle(sb: &Superbot, now: i64) {
             3000
         ),
         "superbot never became idle"
+    );
+}
+
+fn wait_for_requests(
+    sb: &Superbot,
+    reasoner: &FakeReasoner,
+    expected: usize,
+    now: i64,
+) {
+    assert!(
+        wait_until(
+            || reasoner.request_count() >= expected
+                && sb
+                    .snapshot(now)
+                    .ok()
+                    .and_then(|snap| snap["busy"].as_bool())
+                    == Some(false),
+            5000
+        ),
+        "superbot did not process the expected model request"
     );
 }
 
@@ -178,7 +274,11 @@ fn credential_request_value() -> Value {
     })
 }
 
-fn run_browser_handoff(dir: &Path, now: i64, credential_request: Value) -> (Arc<Superbot>, Value) {
+fn run_browser_handoff(
+    dir: &Path,
+    now: i64,
+    credential_request: Value,
+) -> (Arc<Superbot>, Value, Arc<FakeReasoner>) {
     let backend = ScriptedBackend::new(Ok(json!({
         "handoff": true,
         "summary": "页面出现密码输入框，需要用户本人登录",
@@ -187,7 +287,7 @@ fn run_browser_handoff(dir: &Path, now: i64, credential_request: Value) -> (Arc<
     let (sb, reasoner) = make(dir, backend, now);
     sb.command(json!({ "type": "configure", "enabled": true }), now)
         .expect("enable");
-    reasoner.replies.lock().unwrap().push_back(json!({
+    reasoner.push_reply(json!({
         "reply": "这个页面需要你登录",
         "operations": [{
             "op": "browser",
@@ -199,11 +299,11 @@ fn run_browser_handoff(dir: &Path, now: i64, credential_request: Value) -> (Arc<
         .expect("send");
     wait_idle(&sb, now);
     let snapshot = snap(&sb, now);
-    (sb, snapshot)
+    (sb, snapshot, reasoner)
 }
 
-fn pending_request(dir: &Path, now: i64) -> (Arc<Superbot>, Value) {
-    let (sb, snapshot) = run_browser_handoff(dir, now, credential_request_value());
+fn pending_request(dir: &Path, now: i64) -> (Arc<Superbot>, Value, Arc<FakeReasoner>) {
+    let (sb, snapshot, reasoner) = run_browser_handoff(dir, now, credential_request_value());
     let task = &snapshot["tasks"][0];
     assert_eq!(task["status"], json!("handoff"), "{task}");
     assert_eq!(
@@ -211,14 +311,14 @@ fn pending_request(dir: &Path, now: i64) -> (Arc<Superbot>, Value) {
         Some(1),
         "{task}"
     );
-    (sb, snapshot)
+    (sb, snapshot, reasoner)
 }
 
 #[test]
 fn browser_handoff_credential_request_is_sanitized_persisted_and_restored() {
     let dir = scratch("handoff");
     let now = 1_767_578_400_000;
-    let (sb, snapshot) = run_browser_handoff(&dir, now, credential_request_value());
+    let (sb, snapshot, _reasoner) = run_browser_handoff(&dir, now, credential_request_value());
     let task = &snapshot["tasks"][0];
     let task_id = task["id"].as_str().unwrap();
     assert_eq!(task["status"], json!("handoff"));
@@ -340,7 +440,7 @@ fn malformed_credential_requests_are_dropped_fail_closed() {
 
     // The coordinator ignores a malformed request coming from a browser result.
     let dir = scratch("malformed-flow");
-    let (sb, snapshot) = run_browser_handoff(
+    let (sb, snapshot, _reasoner) = run_browser_handoff(
         &dir,
         now,
         json!({ "kind": "credential_request", "site": "file:///etc/passwd" }),
@@ -355,7 +455,7 @@ fn malformed_credential_requests_are_dropped_fail_closed() {
 fn submit_credential_validates_encrypts_and_never_persists_plaintext() {
     let dir = scratch("submit");
     let now = 1_767_578_400_000;
-    let (sb, snapshot) = pending_request(&dir, now);
+    let (sb, snapshot, reasoner) = pending_request(&dir, now);
     let task_id = snapshot["tasks"][0]["id"].as_str().unwrap().to_string();
     let request_id = format!("cred-{task_id}");
     let catalog = dir.join("data").join("catalog.sqlite");
@@ -367,6 +467,9 @@ fn submit_credential_validates_encrypts_and_never_persists_plaintext() {
         "values": { "email": email, "password": password },
         "save": true,
     });
+    let requests_before = reasoner.request_count();
+    let event_reply = "已保存凭证，将按原目标重新派发浏览器任务继续";
+    reasoner.push_reply(json!({ "reply": event_reply, "operations": [] }));
     let mut stored: Option<(String, String)> = None;
     let result = sb
         .submit_credential(&submission, now + 1000, |name, payload| {
@@ -379,6 +482,18 @@ fn submit_credential_validates_encrypts_and_never_persists_plaintext() {
             )
         })
         .expect("valid submission");
+    wait_for_requests(&sb, &reasoner, requests_before + 1, now + 1000);
+    let event_prompt = reasoner.last_prompt();
+    assert!(
+        event_prompt.contains(
+            "【当前输入】\n【宿主事件】用户已通过凭证卡保存了站点 accounts.example.test 的登录凭证（已加密存储）"
+        ),
+        "{event_prompt}"
+    );
+    assert!(event_prompt.contains("无需再向用户索要或复述密码"));
+    assert!(event_prompt.contains("等待真实任务结果"));
+    assert!(!event_prompt.contains(email), "event prompt leaked email: {event_prompt}");
+    assert!(!event_prompt.contains(password), "event prompt leaked password: {event_prompt}");
     assert_eq!(
         result,
         json!({
@@ -408,6 +523,14 @@ fn submit_credential_validates_encrypts_and_never_persists_plaintext() {
         assert!(!text.contains(email), "{text}");
         assert!(!text.contains(password), "{text}");
     }
+    assert!(
+        after.to_string().contains(event_reply),
+        "user-facing response must be model-generated"
+    );
+    assert!(
+        !after.to_string().contains("【宿主事件】用户已通过凭证卡保存了站点"),
+        "host event must not be hardcoded as assistant text"
+    );
     let state_path = dir.join("data").join("superbot").join("state.json");
     let state_text = std::fs::read_to_string(&state_path).expect("state.json");
     assert!(!state_text.contains(email), "{state_text}");
@@ -429,18 +552,23 @@ fn submit_credential_validates_encrypts_and_never_persists_plaintext() {
         anvil_catalog::secrets::unprotect(catalog_store.dir(), &ciphertext).expect("unprotect");
     assert_eq!(decrypted, stored_payload);
 
-    // Replay after success is rejected with no second store call and no change.
+    // Replay after success is rejected with no second store call, no queued
+    // event, no model wake and no state change.
     let before = snap(&sb, now + 2000);
+    let requests_before_replay = reasoner.request_count();
     let replay = sb.submit_credential(&submission, now + 2000, |_, _| {
         panic!("replay must not call the credential store");
     });
     let error = replay.expect_err("replay rejected");
     assert!(error.contains("已保存") || error.contains("已失效"), "{error}");
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(reasoner.request_count(), requests_before_replay, "replay must not wake the model");
     assert_eq!(snap(&sb, now + 2000), before);
 
-    // Restart keeps the resolved attachment and still refuses replay.
+    // Restart keeps the resolved attachment and still refuses replay without
+    // waking the model.
     sb.shutdown();
-    let (restarted, _) =
+    let (restarted, restarted_reasoner) =
         make(&dir, ScriptedBackend::new(Err("unused".to_string())), now + 5000);
     let restored = snap(&restarted, now + 5000);
     let restored_attachment = &restored["tasks"][0]["attachments"][0];
@@ -455,6 +583,8 @@ fn submit_credential_validates_encrypts_and_never_persists_plaintext() {
         replay_error.contains("已保存") || replay_error.contains("已失效"),
         "{replay_error}"
     );
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(restarted_reasoner.request_count(), 0, "replay after restart must not wake the model");
     restarted.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -463,7 +593,7 @@ fn submit_credential_validates_encrypts_and_never_persists_plaintext() {
 fn submit_credential_rejects_invalid_submissions_without_side_effects() {
     let dir = scratch("invalid");
     let now = 1_767_578_400_000;
-    let (sb, snapshot) = pending_request(&dir, now);
+    let (sb, snapshot, reasoner) = pending_request(&dir, now);
     let task_id = snapshot["tasks"][0]["id"].as_str().unwrap().to_string();
     let request_id = format!("cred-{task_id}");
     let catalog = dir.join("data").join("catalog.sqlite");
@@ -471,6 +601,7 @@ fn submit_credential_rejects_invalid_submissions_without_side_effects() {
     let state_path = dir.join("data").join("superbot").join("state.json");
     let state_before = std::fs::read_to_string(&state_path).expect("state before");
     let secret_probe = "synthetic-secret-probe-value";
+    let requests_before = reasoner.request_count();
 
     let valid_values = json!({ "email": "synthetic@example.test", "password": secret_probe });
     let cases: Vec<(Value, &str)> = vec![
@@ -535,6 +666,8 @@ fn submit_credential_rejects_invalid_submissions_without_side_effects() {
         state_before
     );
     assert!(!catalog.exists());
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(reasoner.request_count(), requests_before, "failed submissions must not wake the model");
     assert!(!before.to_string().contains(secret_probe));
 
     // A store failure also leaves the request unresolved and returns no value.
@@ -557,6 +690,8 @@ fn submit_credential_rejects_invalid_submissions_without_side_effects() {
         std::fs::read_to_string(&state_path).expect("state after store failure"),
         state_before
     );
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(reasoner.request_count(), requests_before, "store failure must not wake the model");
     sb.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -565,7 +700,7 @@ fn submit_credential_rejects_invalid_submissions_without_side_effects() {
 fn optional_fields_can_be_empty_and_store_errors_never_echo_values() {
     let dir = scratch("optional");
     let now = 1_767_578_400_000;
-    let (sb, snapshot) = run_browser_handoff(
+    let (sb, snapshot, reasoner) = run_browser_handoff(
         &dir,
         now,
         json!({
@@ -601,6 +736,8 @@ fn optional_fields_can_be_empty_and_store_errors_never_echo_values() {
     );
     let task_id = snapshot["tasks"][0]["id"].as_str().unwrap().to_string();
     let catalog = dir.join("data").join("catalog.sqlite");
+    let requests_before = reasoner.request_count();
+    reasoner.push_reply(json!({ "reply": "已保存可选字段凭证", "operations": [] }));
     let result = sb
         .submit_credential(
             &json!({
@@ -619,6 +756,7 @@ fn optional_fields_can_be_empty_and_store_errors_never_echo_values() {
             },
         )
         .expect("optional field empty is allowed");
+    wait_for_requests(&sb, &reasoner, requests_before + 1, now + 1000);
     assert_eq!(result["savedFields"], json!(["email", "password"]));
     let store = anvil_catalog::Store::open(&catalog).expect("catalog");
     let ciphertext = store
@@ -648,6 +786,245 @@ fn optional_fields_can_be_empty_and_store_errors_never_echo_values() {
     )
     .expect_err("a directory path is not a catalog database");
     assert!(!error.contains("synthetic-payload-never-echoed"), "{error}");
+    sb.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn command_send_stores_inline_credential_and_only_sanitized_text_enters_state_prompt_and_logs() {
+    let dir = scratch("inline-send");
+    let now = 1_767_578_400_000;
+    let backend = ScriptedBackend::new(Err("unused".to_string()));
+    let (sb, reasoner) = make(&dir, Arc::clone(&backend), now);
+    sb.command(json!({ "type": "configure", "enabled": true }), now)
+        .expect("enable");
+    let account = "synthetic-inline-account";
+    let password = "SYNTHETIC-INLINE-SECRET-GHPC6MOX";
+    let url = "https://Example.COM:8443/#/logManagement";
+    let raw = format!("打开{url} 账号：{account} 密码：{password}");
+    reasoner.push_reply(json!({ "reply": "已收到登录请求", "operations": [] }));
+    let snapshot = sb
+        .command(json!({ "type": "send", "text": raw }), now)
+        .expect("send");
+    wait_for_requests(&sb, &reasoner, 1, now);
+
+    let calls = backend.inline_calls();
+    assert_eq!(calls.len(), 1, "inline credential must be stored exactly once");
+    assert_eq!(calls[0].site, "https://example.com:8443");
+    assert_eq!(calls[0].account, account);
+    assert_eq!(calls[0].password, password);
+    assert_eq!(calls[0].now_ms, now);
+
+    let marker = super::inline_credentials::INLINE_CREDENTIAL_MARKER;
+    let snapshot_text = snapshot.to_string();
+    assert!(snapshot_text.contains(marker), "{snapshot_text}");
+    assert!(snapshot_text.contains(url), "url must stay intact: {snapshot_text}");
+    assert!(!snapshot_text.contains(account), "account leaked in snapshot");
+    assert!(!snapshot_text.contains(password), "password leaked in snapshot");
+
+    let prompt = reasoner.last_prompt();
+    assert!(prompt.contains(marker), "{prompt}");
+    assert!(prompt.contains(url), "{prompt}");
+    assert!(!prompt.contains(account), "account leaked in prompt");
+    assert!(!prompt.contains(password), "password leaked in prompt");
+
+    let state_path = dir.join("data").join("superbot").join("state.json");
+    let state_text = std::fs::read_to_string(&state_path).expect("state.json");
+    assert!(state_text.contains(marker), "sanitized marker must be persisted");
+    assert!(state_text.contains(url), "url must stay persisted");
+    assert!(!state_text.contains(account), "account leaked in state");
+    assert!(!state_text.contains(password), "password leaked in state");
+
+    let logs = backend.logs().join("\n");
+    assert!(!logs.contains(account) && !logs.contains(password), "logs leaked credential");
+    let snapshot_json = snap(&sb, now);
+    let stored_text = snapshot_json["messages"][0]["text"]
+        .as_str()
+        .expect("stored user message")
+        .to_string();
+    assert!(stored_text.contains(marker) && !stored_text.contains(account));
+    assert!(!stored_text.contains(password));
+
+    // Sending the host-sanitized text again must not store the marker as a
+    // credential or call the store a second time.
+    reasoner.push_reply(json!({ "reply": "继续处理", "operations": [] }));
+    sb.command(json!({ "type": "send", "text": stored_text }), now + 1000)
+        .expect("resend sanitized text");
+    wait_for_requests(&sb, &reasoner, 2, now + 1000);
+    assert_eq!(backend.inline_calls().len(), 1, "sanitized text must not be re-processed");
+    assert!(!reasoner.last_prompt().contains(account));
+    assert!(!reasoner.last_prompt().contains(password));
+    sb.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn command_send_inline_credential_store_failure_rejects_without_queueing_or_leaking() {
+    let dir = scratch("inline-fail");
+    let now = 1_767_578_400_000;
+    let backend = ScriptedBackend::new(Err("unused".to_string()));
+    backend.set_inline_result(Err("superbot: 写入凭证失败（store）".to_string()));
+    let (sb, reasoner) = make(&dir, Arc::clone(&backend), now);
+    sb.command(json!({ "type": "configure", "enabled": true }), now)
+        .expect("enable");
+    let before = snap(&sb, now);
+    let account = "synthetic-inline-fail-client";
+    let password = "SYNTHETIC-INLINE-SECRET-G7S6OQNH";
+    let raw = format!(
+        "打开 https://login.example.test/path#frag 账号：{account} 密码：{password}"
+    );
+    let error = sb
+        .command(json!({ "type": "send", "text": raw }), now)
+        .expect_err("store failure must reject the send");
+    assert!(error.contains("登录凭证"), "{error}");
+    assert!(!error.contains(account), "error leaked account");
+    assert!(!error.contains(password), "error leaked password");
+    assert_eq!(backend.inline_calls().len(), 1);
+    let after = snap(&sb, now);
+    assert_eq!(after, before, "failed send must not queue or mutate state");
+    let after_text = after.to_string();
+    assert!(!after_text.contains(account) && !after_text.contains(password));
+    let state_path = dir.join("data").join("superbot").join("state.json");
+    if let Ok(state_text) = std::fs::read_to_string(&state_path) {
+        assert!(!state_text.contains(account), "state leaked account");
+        assert!(!state_text.contains(password), "state leaked password");
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(reasoner.request_count(), 0, "failed send must not wake the model");
+    let logs = backend.logs().join("\n");
+    assert!(!logs.contains(account) && !logs.contains(password));
+    sb.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn command_send_without_inline_pattern_is_unchanged_and_does_not_call_store() {
+    let dir = scratch("inline-absent");
+    let now = 1_767_578_400_000;
+    let backend = ScriptedBackend::new(Err("unused".to_string()));
+    let (sb, reasoner) = make(&dir, Arc::clone(&backend), now);
+    sb.command(json!({ "type": "configure", "enabled": true }), now)
+        .expect("enable");
+    reasoner.push_reply(json!({ "reply": "好的", "operations": [] }));
+    let text = "打开 https://example.com 看看账号密码提示";
+    let snapshot = sb
+        .command(json!({ "type": "send", "text": text }), now)
+        .expect("send without inline pattern");
+    wait_for_requests(&sb, &reasoner, 1, now);
+    assert!(backend.inline_calls().is_empty(), "no inline pattern must not call the store");
+    assert_eq!(snapshot["messages"][0]["text"], json!(text));
+    assert!(!snapshot.to_string().contains(super::inline_credentials::INLINE_CREDENTIAL_MARKER));
+    assert!(reasoner.last_prompt().contains(text));
+    sb.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn submit_credential_event_lets_model_generate_ack_and_redispatch_browser_task() {
+    let dir = scratch("credential-event");
+    let now = 1_767_578_400_000;
+    let backend = ScriptedBackend::new(Ok(json!({
+        "handoff": true,
+        "summary": "页面出现密码输入框，需要用户本人登录",
+        "credentialRequest": credential_request_value(),
+    })));
+    backend.push_browser_result(Ok(json!({
+        "handoff": false,
+        "summary": "已使用已保存凭证登录并继续完成原任务",
+    })));
+    let (sb, reasoner) = make(&dir, Arc::clone(&backend), now);
+    sb.command(json!({ "type": "configure", "enabled": true }), now)
+        .expect("enable");
+    reasoner.push_reply(json!({
+        "reply": "这个页面需要你登录",
+        "operations": [{
+            "op": "browser",
+            "title": "登录账号",
+            "goal": "打开账号登录页"
+        }]
+    }));
+    reasoner.push_reply(json!({
+        "reply": "请在凭证卡填写并保存一次，保存后会自动继续",
+        "operations": []
+    }));
+    sb.command(json!({ "type": "send", "text": "帮我登录后继续" }), now)
+        .expect("send");
+    wait_for_requests(&sb, &reasoner, 2, now);
+    let handoff = snap(&sb, now);
+    let task_id = handoff["tasks"][0]["id"].as_str().unwrap().to_string();
+    let request_id = format!("cred-{task_id}");
+    assert_eq!(handoff["tasks"][0]["status"], json!("handoff"));
+
+    let email = "synthetic-event-user@example.test";
+    let password = "SYNTHETIC-INLINE-SECRET-YXWKE5NH";
+    let event_reply = "已收到凭证，正在重新派发浏览器任务继续原目标";
+    let final_reply = "已使用已保存凭证完成登录并继续原任务";
+    reasoner.push_reply(json!({
+        "reply": event_reply,
+        "operations": [{
+            "op": "browser",
+            "title": "重新登录继续任务",
+            "goal": "打开原站点登录页自动使用已保存凭证并继续原目标"
+        }]
+    }));
+    reasoner.push_reply(json!({ "reply": final_reply, "operations": [] }));
+
+    let requests_before = reasoner.request_count();
+    let result = sb
+        .submit_credential(
+            &json!({
+                "requestId": request_id,
+                "site": "https://accounts.example.test",
+                "values": { "email": email, "password": password },
+                "save": true,
+            }),
+            now + 1000,
+            |name, payload| {
+                host::store_credential_payload(
+                    &dir.join("data").join("catalog.sqlite"),
+                    name,
+                    payload,
+                    "2026-01-01T00:00:01Z",
+                )
+            },
+        )
+        .expect("valid credential submission");
+    assert_eq!(result["ok"], json!(true));
+    wait_for_requests(&sb, &reasoner, requests_before + 2, now + 1000);
+
+    let requests = reasoner.requests.lock().unwrap().clone();
+    let event_prompt = &requests[requests_before].prompt;
+    assert!(
+        event_prompt.contains(
+            "【当前输入】\n【宿主事件】用户已通过凭证卡保存了站点 accounts.example.test 的登录凭证（已加密存储）"
+        ),
+        "{event_prompt}"
+    );
+    assert!(event_prompt.contains("直接重新派发浏览器任务继续完成"));
+    assert!(event_prompt.contains("无需再向用户索要或复述密码"));
+    assert!(!event_prompt.contains(email), "event prompt leaked email");
+    assert!(!event_prompt.contains(password), "event prompt leaked password");
+    let continuation_prompt = &requests[requests_before + 1].prompt;
+    assert!(continuation_prompt.contains("已使用已保存凭证登录并继续完成原任务"));
+    assert!(!continuation_prompt.contains(email) && !continuation_prompt.contains(password));
+
+    let after = snap(&sb, now + 1000);
+    let after_text = after.to_string();
+    assert!(after_text.contains(event_reply), "event acknowledgement must be model-generated");
+    assert!(after_text.contains(final_reply), "final continuation reply must be model-generated");
+    assert!(!after_text.contains(email) && !after_text.contains(password));
+    let tasks = after["tasks"].as_array().expect("tasks");
+    assert_eq!(tasks.len(), 2, "host event must trigger a re-dispatched browser task");
+    assert_eq!(tasks[1]["status"], json!("completed"));
+    assert_eq!(
+        tasks[1]["detail"],
+        json!("已使用已保存凭证登录并继续完成原任务")
+    );
+    let state_text = std::fs::read_to_string(dir.join("data").join("superbot").join("state.json"))
+        .expect("state.json");
+    assert!(!state_text.contains(email) && !state_text.contains(password));
+    let logs = backend.logs().join("\n");
+    assert!(!logs.contains(email) && !logs.contains(password));
     sb.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

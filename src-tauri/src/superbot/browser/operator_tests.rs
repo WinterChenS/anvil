@@ -3430,3 +3430,103 @@ fn compact_observation_exposes_checked_and_selected_state_in_tool_text() {
     assert_eq!(text.matches("<untrusted_page_data>").count(), 1, "{text}");
     assert_eq!(text.matches("</untrusted_page_data>").count(), 1, "{text}");
 }
+
+#[test]
+fn saved_account_credential_reuses_observed_email_login_fixture() {
+    let scratch = scratch_dir("saved-account-email");
+    // The inline credential path stores {account, password}; the observed
+    // login page asks for {email, password}. Reuse maps account -> email.
+    let db = seed_saved_credential(
+        &scratch,
+        SAVED_SITE,
+        &[
+            ("account", SAVED_EMAIL_SENTINEL),
+            ("password", SAVED_PASSWORD_SENTINEL),
+        ],
+    );
+    let fake = FakeHost::new();
+    fake.push_observation(Ok(saved_login_base()));
+    fake.push_observation(Ok(saved_observation(
+        "https://accounts.example.test/signin",
+        "登录",
+        "doc-1",
+        "snap-2",
+        "@11",
+        "@12",
+        "@13",
+    )));
+    fake.push_observation(Ok(saved_observation(
+        "https://accounts.example.test/signin",
+        "登录",
+        "doc-1",
+        "snap-3",
+        "@21",
+        "@22",
+        "@23",
+    )));
+    fake.push_observation(Ok(saved_observation(
+        "https://accounts.example.test/signin",
+        "登录",
+        "doc-1",
+        "snap-4",
+        "@31",
+        "@32",
+        "@33",
+    )));
+    fake.push_observation(Ok(saved_dashboard()));
+
+    let mut core = saved_core(&fake, &db);
+    let response = call(&mut core, "snapshot", json!({}));
+    assert_eq!(response.0, 200);
+    assert_eq!(response.1["ok"], json!(true), "{:?}", response.1);
+    assert!(!is_handoff(&response), "{:?}", response.1);
+    assert!(core.forced_handoff().is_none());
+    assert!(core.credential_request().is_none());
+
+    let executed = fake.executed();
+    assert_eq!(executed.len(), 3, "two fills + one controlled submit");
+    assert_eq!(executed[0].method, "fill");
+    assert_eq!(executed[0].tab_id, OWNED);
+    assert_eq!(
+        executed[0].params,
+        json!({ "ref": "@11", "value": SAVED_EMAIL_SENTINEL }),
+        "saved account fills the observed email field"
+    );
+    assert_eq!(executed[1].method, "fill");
+    assert_eq!(executed[1].tab_id, OWNED);
+    assert_eq!(
+        executed[1].params,
+        json!({ "ref": "@22", "value": SAVED_PASSWORD_SENTINEL })
+    );
+    assert_eq!(executed[2].method, "click");
+    assert_eq!(executed[2].tab_id, OWNED);
+    assert_eq!(executed[2].params, json!({ "ref": "@33" }));
+
+    let text = text_of(&response);
+    assert!(text.contains("已使用已保存凭证登录"), "{text}");
+    assert!(text.contains("<untrusted_page_data>"), "{text}");
+    assert!(text.contains("控制台"), "{text}");
+    assert!(!text.contains("输入密码"), "old login metadata gone: {text}");
+    let progress = core.last_progress().expect("progress");
+    assert_eq!(progress.method, "snapshot");
+    assert!(progress.ok);
+    assert_eq!(
+        progress.notice.as_deref(),
+        Some("已使用已保存凭证登录")
+    );
+    assert_eq!(progress.url, "https://accounts.example.test/home");
+    assert!(!progress.url.contains("URLSECRET"));
+    assert_no_sentinels(
+        "saved account login outputs",
+        &format!(
+            "{} {:?} {:?} {:?}",
+            response.1,
+            progress,
+            core.forced_handoff(),
+            core.credential_request()
+        ),
+    );
+    core.close_owned(true);
+    assert_eq!(fake.cleanups(), vec![(OWNED.to_string(), true)]);
+    assert_pointer_disabled_before_cleanup(&fake, true);
+}

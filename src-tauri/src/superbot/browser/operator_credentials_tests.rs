@@ -12,6 +12,7 @@ use super::operator_credentials::{
 };
 
 const SITE: &str = "https://accounts.example.test";
+const ACCOUNT_SECRET: &str = "SYNTHETIC-ACCOUNT-CRED-SENTINEL-000";
 const EMAIL_SECRET: &str = "SYNTHETIC-EMAIL-CRED-SENTINEL-111";
 const PASSWORD_SECRET: &str = "SYNTHETIC-PASSWORD-CRED-SENTINEL-222";
 const OTP_SECRET: &str = "SYNTHETIC-OTP-CRED-SENTINEL-333";
@@ -730,10 +731,322 @@ fn sentinels_are_synthetic_and_absent_from_helper_debug_texts() {
     let saved = SavedCredential::for_observation(Some(&db), &observation).expect("saved");
     let rejection = saved.fill_refs_for_observation(&observation).err();
     let debug = format!("{:?} {:?}", rejection, saved.site());
-    for secret in [EMAIL_SECRET, PASSWORD_SECRET, OTP_SECRET] {
+    for secret in [ACCOUNT_SECRET, EMAIL_SECRET, PASSWORD_SECRET, OTP_SECRET] {
         assert!(!debug.contains(secret), "{debug}");
     }
     let step = choose_login_submit(&observation, Some("@2"), "t-owned").expect("press");
     let step_debug = format!("{:?}", step);
     assert!(!step_debug.contains(EMAIL_SECRET) && !step_debug.contains(PASSWORD_SECRET));
+}
+
+fn identity_observation(refs: Vec<RefEntry>) -> Observation {
+    page_observation(SITE, refs)
+}
+
+#[test]
+fn saved_identity_aliases_map_to_the_single_observed_identity_slot() {
+    let dir = scratch("identity-map");
+    let db = db_path(&dir);
+
+    // Inline saved credential {account, password} reuses an email login form.
+    seed_fields(
+        &db,
+        SITE,
+        &[("account", ACCOUNT_SECRET), ("password", PASSWORD_SECRET)],
+    );
+    let email = login_observation(SITE);
+    let saved = SavedCredential::for_observation(Some(&db), &email).expect("saved");
+    let fills = saved.fill_refs_for_observation(&email).expect("account -> email");
+    assert_eq!(
+        fills.iter().map(|fill| fill.key.as_str()).collect::<Vec<_>>(),
+        vec!["email", "password"],
+        "order and keys stay observed slot order"
+    );
+    assert_eq!(fills[0].ref_id, "@1");
+    assert_eq!(fills[1].ref_id, "@2");
+    assert!(fills[0].value == ACCOUNT_SECRET, "account value mapped to email");
+    assert!(fills[1].value == PASSWORD_SECRET, "password value mapped");
+    assert_eq!(fills[0].field_type, "email");
+    assert!(!fills[0].secret);
+    assert!(fills[0].required);
+    assert!(fills[1].secret && fills[1].required);
+
+    // Same saved account reuses a username form.
+    let username = identity_observation(vec![
+        entry("@1", "input", "textbox", "用户名", "", "text"),
+        entry("@2", "input", "textbox", "密码", "输入密码", "password"),
+    ]);
+    let saved = SavedCredential::for_observation(Some(&db), &username).expect("saved");
+    let fills = saved
+        .fill_refs_for_observation(&username)
+        .expect("account -> username");
+    assert_eq!(
+        fills.iter().map(|fill| fill.key.as_str()).collect::<Vec<_>>(),
+        vec!["username", "password"]
+    );
+    assert!(fills[0].value == ACCOUNT_SECRET);
+    assert_eq!(fills[0].field_type, "username");
+    assert_eq!(fills[0].ref_id, "@1");
+
+    // Same saved account reuses a phone login form.
+    let phone = identity_observation(vec![
+        entry("@1", "input", "textbox", "手机号", "", "tel"),
+        entry("@2", "input", "textbox", "密码", "", "password"),
+    ]);
+    let saved = SavedCredential::for_observation(Some(&db), &phone).expect("saved");
+    let fills = saved.fill_refs_for_observation(&phone).expect("account -> phone");
+    assert_eq!(
+        fills.iter().map(|fill| fill.key.as_str()).collect::<Vec<_>>(),
+        vec!["phone", "password"]
+    );
+    assert!(fills[0].value == ACCOUNT_SECRET);
+    assert_eq!(fills[0].field_type, "tel");
+
+    // Saved email maps onto an observed account slot and keeps observed order
+    // even when an optional note slot sits between identity and password.
+    seed_fields(
+        &db,
+        SITE,
+        &[("email", EMAIL_SECRET), ("password", PASSWORD_SECRET)],
+    );
+    let account = identity_observation(vec![
+        entry("@1", "input", "textbox", "账号", "", "text"),
+        entry("@2", "input", "textbox", "备注（可选）", "", "text"),
+        entry("@3", "input", "textbox", "密码", "", "password"),
+    ]);
+    let saved = SavedCredential::for_observation(Some(&db), &account).expect("saved");
+    let fills = saved.fill_refs_for_observation(&account).expect("email -> account");
+    assert_eq!(
+        fills.iter().map(|fill| fill.key.as_str()).collect::<Vec<_>>(),
+        vec!["account", "password"],
+        "optional note omitted, observed order preserved"
+    );
+    assert!(fills[0].value == EMAIL_SECRET);
+    assert_eq!(fills[0].ref_id, "@1");
+    assert_eq!(fills[1].ref_id, "@3");
+
+    // Exact-key mapping still wins and preserves the original C1/C2 behavior.
+    let exact = login_observation(SITE);
+    let saved = SavedCredential::for_observation(Some(&db), &exact).expect("saved");
+    let fills = saved.fill_refs_for_observation(&exact).expect("exact keys");
+    assert_eq!(
+        fills.iter().map(|fill| fill.key.as_str()).collect::<Vec<_>>(),
+        vec!["email", "password"]
+    );
+    assert!(fills[0].value == EMAIL_SECRET);
+}
+
+#[test]
+fn identity_mapping_rejects_ambiguity_unknown_keys_and_early_safety_blocks() {
+    let dir = scratch("identity-reject");
+    let db = db_path(&dir);
+
+    // Observed page has two identity slots (email + username) and saved
+    // credential carries one unmapped identity alias: ambiguous, reject.
+    seed_fields(
+        &db,
+        SITE,
+        &[("account", ACCOUNT_SECRET), ("password", PASSWORD_SECRET)],
+    );
+    let two_identity = identity_observation(vec![
+        entry("@1", "input", "textbox", "邮箱", "", "email"),
+        entry("@2", "input", "textbox", "用户名", "", "text"),
+        entry("@3", "input", "textbox", "密码", "", "password"),
+    ]);
+    let saved = SavedCredential::for_observation(Some(&db), &two_identity).expect("saved");
+    assert_eq!(
+        saved.fill_refs_for_observation(&two_identity).err(),
+        Some(SavedCredentialRejection::AmbiguousIdentity)
+    );
+
+    // Saved credential carries two unmapped identity aliases: reject.
+    seed_fields(
+        &db,
+        SITE,
+        &[
+            ("account", ACCOUNT_SECRET),
+            ("email", EMAIL_SECRET),
+            ("password", PASSWORD_SECRET),
+        ],
+    );
+    let username = identity_observation(vec![
+        entry("@1", "input", "textbox", "用户名", "", "text"),
+        entry("@2", "input", "textbox", "密码", "", "password"),
+    ]);
+    let saved = SavedCredential::for_observation(Some(&db), &username).expect("saved");
+    assert_eq!(
+        saved.fill_refs_for_observation(&username).err(),
+        Some(SavedCredentialRejection::AmbiguousIdentity)
+    );
+
+    // Saved identity alias with no observed identity slot left to map onto.
+    let note_only = identity_observation(vec![
+        entry("@1", "button", "button", "查看", "查看", "button"),
+        entry("@2", "input", "textbox", "密码", "", "password"),
+    ]);
+    seed_fields(
+        &db,
+        SITE,
+        &[("account", ACCOUNT_SECRET), ("password", PASSWORD_SECRET)],
+    );
+    let saved = SavedCredential::for_observation(Some(&db), &note_only).expect("saved");
+    assert_eq!(
+        saved.fill_refs_for_observation(&note_only).err(),
+        Some(SavedCredentialRejection::UnknownSavedField)
+    );
+
+    // Unknown non-identity saved key still rejects.
+    seed_fields(
+        &db,
+        SITE,
+        &[
+            ("account", ACCOUNT_SECRET),
+            ("password", PASSWORD_SECRET),
+            ("legacy", "extra"),
+        ],
+    );
+    let email = login_observation(SITE);
+    let saved = SavedCredential::for_observation(Some(&db), &email).expect("saved");
+    assert_eq!(
+        saved.fill_refs_for_observation(&email).err(),
+        Some(SavedCredentialRejection::UnknownSavedField)
+    );
+
+    // Missing required non-identity slot rejects even when mapping succeeds.
+    let missing_required = identity_observation(vec![
+        entry("@1", "input", "textbox", "邮箱", "", "email"),
+        entry("@2", "input", "textbox", "备注", "", "text"),
+        entry("@3", "input", "textbox", "密码", "", "password"),
+    ]);
+    seed_fields(
+        &db,
+        SITE,
+        &[("account", ACCOUNT_SECRET), ("password", PASSWORD_SECRET)],
+    );
+    let saved = SavedCredential::for_observation(Some(&db), &missing_required).expect("saved");
+    assert_eq!(
+        saved.fill_refs_for_observation(&missing_required).err(),
+        Some(SavedCredentialRejection::MissingRequiredField)
+    );
+
+    // Wrong origin, captcha, sensitive page and no-password page reject before
+    // any alias mapping happens.
+    let wrong_origin = login_observation("https://other.example.test/signin");
+    let saved = SavedCredential::for_observation(Some(&db), &wrong_origin);
+    assert!(saved.is_none());
+
+    let captcha = identity_observation(vec![
+        entry("@1", "input", "textbox", "邮箱", "", "email"),
+        entry("@2", "input", "textbox", "密码", "", "password"),
+        entry("@3", "img", "img", "人机验证 captcha", "", "image"),
+    ]);
+    let saved = SavedCredential::for_observation(Some(&db), &captcha).expect("saved");
+    assert_eq!(
+        saved.fill_refs_for_observation(&captcha).err(),
+        Some(SavedCredentialRejection::CaptchaPresent)
+    );
+
+    let sensitive = identity_observation(vec![
+        entry("@1", "input", "textbox", "邮箱", "", "email"),
+        entry("@2", "input", "textbox", "支付密码", "", "password"),
+        entry("@3", "button", "button", "确认支付", "确认支付", "submit"),
+    ]);
+    let saved = SavedCredential::for_observation(Some(&db), &sensitive).expect("saved");
+    assert_eq!(
+        saved.fill_refs_for_observation(&sensitive).err(),
+        Some(SavedCredentialRejection::SensitivePage)
+    );
+
+    let normal = identity_observation(vec![entry("@1", "button", "button", "查看详情", "查看", "button")]);
+    let saved = SavedCredential::for_observation(Some(&db), &normal).expect("saved");
+    assert_eq!(
+        saved.fill_refs_for_observation(&normal).err(),
+        Some(SavedCredentialRejection::NotLoginPage)
+    );
+
+    // Rejection/debug text never contains mapped or stored secret values.
+    let debug = format!(
+        "{:?} {:?} {:?}",
+        SavedCredentialRejection::AmbiguousIdentity,
+        SavedCredentialRejection::UnknownSavedField,
+        saved.site()
+    );
+    for secret in [ACCOUNT_SECRET, EMAIL_SECRET, PASSWORD_SECRET, OTP_SECRET] {
+        assert!(!debug.contains(secret), "debug leaked sentinel");
+    }
+}
+
+#[test]
+fn inline_host_storage_encrypts_payload_and_loads_for_exact_origin() {
+    let dir = scratch("inline-host");
+    let db = db_path(&dir);
+    let account = "SYNTHETIC-INLINE-ACCOUNT-444";
+    let password = "SYNTHETIC-INLINE-PASSWORD-555";
+    let password2 = "SYNTHETIC-INLINE-PASSWORD-666";
+    let now_ms = 1_767_578_400_000i64;
+
+    crate::superbot::host::store_inline_credential_payload(&db, SITE, account, password, now_ms)
+        .expect("store inline credential");
+    let saved = SavedCredential::load_for_origin(Some(&db), SITE).expect("load stored inline");
+    assert_eq!(saved.site(), SITE);
+    assert!(
+        saved.fields().get("account").map(String::as_str) == Some(account),
+        "stored account mismatch"
+    );
+    assert!(
+        saved.fields().get("password").map(String::as_str) == Some(password),
+        "stored password mismatch"
+    );
+    assert_eq!(saved.fields().len(), 2, "inline payload has account + password only");
+
+    let store = anvil_catalog::Store::open(&db).expect("open catalog");
+    let ciphertext = store
+        .load_credential(&format!("superbot-login:{SITE}"))
+        .expect("load row")
+        .expect("row named superbot-login:<origin>");
+    assert!(
+        !ciphertext.windows(password.len()).any(|window| window == password.as_bytes()),
+        "ciphertext leaked plaintext"
+    );
+    let dir_path = store.dir().to_path_buf();
+    let payload = anvil_catalog::secrets::unprotect(&dir_path, &ciphertext).expect("unprotect");
+    let payload_json: serde_json::Value = serde_json::from_str(&payload).expect("payload json");
+    assert_eq!(payload_json["site"], json!(SITE));
+    assert_eq!(payload_json["requestId"], json!(format!("inline-{now_ms}")));
+    assert_eq!(payload_json["savedAt"], json!(now_ms));
+    assert_eq!(payload_json.as_object().map(|object| object.len()), Some(4));
+
+    let db_bytes = std::fs::read(&db).expect("catalog bytes");
+    assert!(
+        !db_bytes.windows(account.len()).any(|window| window == account.as_bytes()),
+        "catalog bytes leaked account"
+    );
+    assert!(
+        !db_bytes.windows(password.len()).any(|window| window == password.as_bytes()),
+        "catalog bytes leaked password"
+    );
+
+    // Overwrite is allowed and the latest value wins under the same row name.
+    crate::superbot::host::store_inline_credential_payload(&db, SITE, account, password2, now_ms + 1)
+        .expect("overwrite inline credential");
+    let saved = SavedCredential::load_for_origin(Some(&db), SITE).expect("reload overwritten");
+    assert!(
+        saved.fields().get("password").map(String::as_str) == Some(password2),
+        "overwritten password mismatch"
+    );
+    assert!(saved.fields().get("password").map(String::as_str) != Some(password));
+    let db_bytes = std::fs::read(&db).expect("catalog bytes after overwrite");
+    for secret in [account, password, password2] {
+        assert!(
+            !db_bytes.windows(secret.len()).any(|window| window == secret.as_bytes()),
+            "catalog bytes leaked plaintext after overwrite"
+        );
+    }
+    assert!(
+        store
+            .load_credential("superbot-login:https://evil.example.test")
+            .expect("load other")
+            .is_none(),
+        "only the exact origin row exists"
+    );
 }

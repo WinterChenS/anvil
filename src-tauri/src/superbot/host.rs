@@ -21,7 +21,10 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::session::SessionState;
 use crate::state::HostState;
 
-use super::{Backend, ReasonRequest, Reasoner, SubagentTick, Superbot, actions, browser, pi, subagent};
+use super::{
+    Backend, ReasonRequest, Reasoner, SubagentTick, Superbot, actions, browser, inline_credentials, pi,
+    subagent,
+};
 
 /// Invalidation event only: the UI must read a fresh snapshot, never treat the
 /// payload as a business result.
@@ -210,6 +213,20 @@ impl Backend for HostBackend {
     fn context_window_tokens(&self) -> Option<u32> {
         let state = self.app.try_state::<SessionState>()?;
         catalog_context_window(state.catalog_database())
+    }
+
+    fn store_inline_credential(
+        &self,
+        site: &str,
+        account: &str,
+        password: &str,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        let Some(state) = self.app.try_state::<SessionState>() else {
+            return Err("superbot: session service is not ready".to_string());
+        };
+        let catalog_database = state.catalog_database().to_path_buf();
+        store_inline_credential_payload(&catalog_database, site, account, password, now_ms)
     }
 }
 
@@ -429,6 +446,22 @@ pub(super) fn store_credential_payload(
         .store_credential(name, &ciphertext, at)
         .map_err(|error| format!("superbot: 写入凭证失败（{}）", error.code()))?;
     Ok(())
+}
+
+/// Encrypt and store one inline login credential from the initial message.
+/// Payload shape and row name match the credential card store so the browser
+/// operator reuses it unchanged; the plaintext never reaches a log or error.
+pub(crate) fn store_inline_credential_payload(
+    catalog_database: &Path,
+    site: &str,
+    account: &str,
+    password: &str,
+    now_ms: i64,
+) -> Result<(), String> {
+    let payload = inline_credentials::inline_credential_payload(site, account, password, now_ms)?;
+    let name = format!("superbot-login:{site}");
+    let at = anvil_catalog::clock::rfc3339(now_ms / 1000);
+    store_credential_payload(catalog_database, &name, &payload, &at)
 }
 
 /// Submit one login credential request from the trusted local UI. Values only

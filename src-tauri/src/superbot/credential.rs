@@ -55,13 +55,12 @@ pub(crate) fn field_key_allowed(raw: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
 }
 
-/// Canonical http/https site used for submission matching and display.
-fn canonical_site(raw: &str) -> Option<(String, String)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().count() > MAX_SITE_CHARS
-        || trimmed.chars().any(char::is_control)
-    {
+/// Canonical http/https origin for any URL (path, query and fragment allowed).
+/// The single canonicalizer shared by credential requests, browser
+/// observation and initial-message inline credential extraction.
+pub(crate) fn canonical_origin(raw_url: &str) -> Option<(String, String)> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return None;
     }
     let parsed = Url::parse(trimmed).ok()?;
@@ -76,13 +75,24 @@ fn canonical_site(raw: &str) -> Option<(String, String)> {
         return None;
     }
     let site = parsed.origin().ascii_serialization();
-    if site != trimmed || site.chars().count() > MAX_SITE_CHARS {
+    if site.is_empty() || site.chars().count() > MAX_SITE_CHARS {
         return None;
     }
     let display_site = match parsed.port() {
         Some(port) => format!("{host}:{port}"),
         None => host,
     };
+    Some((site, display_site))
+}
+
+/// Canonical http/https site used for submission matching and display.
+/// Unlike [`canonical_origin`] the input must already be the exact origin.
+fn canonical_site(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    let (site, display_site) = canonical_origin(trimmed)?;
+    if site != trimmed {
+        return None;
+    }
     Some((site, display_site))
 }
 

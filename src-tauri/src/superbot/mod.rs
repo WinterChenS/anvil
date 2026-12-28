@@ -14,6 +14,7 @@ pub(crate) mod actions;
 mod attachments;
 pub(crate) mod browser;
 mod credential;
+mod inline_credentials;
 mod pi;
 mod store;
 pub(super) mod subagent;
@@ -112,7 +113,7 @@ const MAX_PROMPT_GOAL_DESCRIPTION_CHARS: usize = 300;
 const MAX_PROMPT_GOAL_STEP_CHARS: usize = 120;
 const MAX_PROMPT_GOAL_SECTION_CHARS: usize = 6_000;
 /// Short prompt guidance for terminal vs live task control and reporting.
-const TASK_PROMPT_GUIDANCE: &str = "任务说明：只有 queued/running 的实时任务可以 steer 或 stop；handoff/completed/failed/stopped 是终态，不能 steer/stop，也不得声称仍在运行。收到子任务结果时，向用户简述实际结果和下一步：handoff 说明用户需要接管页面或填写凭证卡（不含凭证值），failed 说明简短原因与可行下一步；除非用户明确要求或方案有实质变化，不要重复派发同一任务。带 sessionId 的实时 action/委托会话任务也可以用 steer 补充要求或 stop 终止，不要声称只有浏览器任务能补充或停止。收到【宿主事件】时按真实任务与审批状态自然回复，不编造结果，也不重复已执行或已被拒绝的动作。\n";
+const TASK_PROMPT_GUIDANCE: &str = "任务说明：只有 queued/running 的实时任务可以 steer 或 stop；handoff/completed/failed/stopped 是终态，不能 steer/stop，也不得声称仍在运行。收到子任务结果时，向用户简述实际结果和下一步：handoff 说明用户需要接管页面或填写凭证卡（不含凭证值），凭证卡保存成功后宿主事件会自动继续或重试任务，不要让用户再到聊天里重复发送凭证，也不要声称会检查用户手动登录的保留标签页（浏览器子代理使用新的隔离标签页）；failed 说明简短原因与可行下一步；除非用户明确要求或方案有实质变化，不要重复派发同一任务。带 sessionId 的实时 action/委托会话任务也可以用 steer 补充要求或 stop 终止，不要声称只有浏览器任务能补充或停止。收到【宿主事件】时按真实任务与审批状态自然回复，不编造结果，也不重复已执行或已被拒绝的动作。用户消息中的凭证值已由宿主替换为安全占位符时，不复述凭证或编造未出现的脱敏占位说法。\n";
 const MAX_COMPACTION_MESSAGE_CHARS: usize = 800;
 const MAX_COMPACTION_INPUT_CHARS: usize = 12_000;
 const MAX_PROACTIVE_PROMPT_CHARS: usize = 12_000;
@@ -173,6 +174,18 @@ pub(crate) trait Backend: Send + Sync {
     /// One non-empty assistant reply was appended to the timeline. Production
     /// records it as a session-scoped conclusion; test doubles keep the no-op.
     fn record_conclusion(&self, _text: &str) {}
+    /// Store one login credential extracted from the initial user message in
+    /// the host's encrypted credential store. The default is unavailable so
+    /// test doubles and hosts without a credential store compile unchanged.
+    fn store_inline_credential(
+        &self,
+        _site: &str,
+        _account: &str,
+        _password: &str,
+        _now_ms: i64,
+    ) -> Result<(), String> {
+        Err("superbot: inline credential storage is unavailable".to_string())
+    }
     /// One host observation/wake tick for a generic subagent run.
     fn tick_subagent(&self, _task_id: &str, _run_id: &str) -> Result<SubagentTick, String> {
         Err("superbot: generic subagent observer is unavailable".to_string())
@@ -724,6 +737,9 @@ impl Superbot {
         };
         let attachment = inner.tasks[task_index].attachments[attachment_index].clone();
         let validated = credential::validate_for_request(&attachment, &parsed, at)?;
+        let display_site = credential::canonical_origin(&validated.site)
+            .map(|(_site, display)| display)
+            .unwrap_or_else(|| validated.site.clone());
         // The closure runs while the coordinator lock is held so a concurrent
         // replay cannot pass validation before the request is marked resolved.
         store(&validated.credential_name, &validated.payload)?;
@@ -735,6 +751,13 @@ impl Superbot {
         self.persist(&inner);
         drop(inner);
         self.emit();
+        let event = store::truncate_chars(
+            &format!(
+                "【宿主事件】用户已通过凭证卡保存了站点 {display_site} 的登录凭证（已加密存储）。如果最近有浏览器任务因该站点登录而交还用户，请根据最近对话中的原目标直接重新派发浏览器任务继续完成；宿主会在同源登录页自动使用已保存凭证，无需再向用户索要或复述密码。不要编造登录成功，等待真实任务结果；无法确定原目标时再简短询问。"
+            ),
+            MAX_HOST_EVENT_CHARS,
+        );
+        self.queue_host_event(&event, at);
         Ok(json!({
             "ok": true,
             "requestId": validated.request_id,
@@ -1144,12 +1167,43 @@ impl Superbot {
     }
 
     fn command_send(&self, object: &Map<String, Value>, now: i64) -> Result<Value, String> {
-        let text = match object.get("text") {
+        let raw_text = match object.get("text") {
             None | Some(Value::Null) => String::new(),
-            Some(Value::String(raw)) => store::clean_text(raw, store::MAX_TEXT_CHARS),
+            Some(Value::String(raw)) => raw.to_string(),
             Some(_) => return Err("superbot: send 的 text 必须是字符串".to_string()),
         };
         let attachments = attachments::parse_input_attachments(object)?;
+        // Extract inline login credentials BEFORE cleaning/queueing/prompting:
+        // the raw message must never enter the timeline, queue, prompt, state
+        // file, snapshot, logs or error strings. A missing pattern leaves the
+        // text and behavior unchanged.
+        let inline = inline_credentials::extract_inline_credential(&raw_text);
+        if inline.is_some() {
+            let inner = self.lock();
+            if !inner.config.enabled {
+                return Err("superbot: 超级 Bot 未启用".to_string());
+            }
+            if inner.queue_user.len() >= MAX_QUEUED_USER {
+                return Err("superbot: 待处理消息队列已满".to_string());
+            }
+        }
+        let text = match inline {
+            Some(credential) => {
+                self.backend
+                    .store_inline_credential(
+                        &credential.site,
+                        &credential.account,
+                        &credential.password,
+                        now,
+                    )
+                    .map_err(|_| {
+                        "superbot: 无法安全保存消息中的登录凭证，消息未发送；请稍后重试或改用凭证卡"
+                            .to_string()
+                    })?;
+                store::clean_text(&credential.sanitized_text, store::MAX_TEXT_CHARS)
+            }
+            None => store::clean_text(&raw_text, store::MAX_TEXT_CHARS),
+        };
         if text.is_empty() && attachments.is_empty() {
             return Err("superbot: send 的 text 和附件不能同时为空".to_string());
         }
