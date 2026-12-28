@@ -408,7 +408,9 @@ pub fn shutdown() {
         return;
     };
     let _ = handle.tx.send(RuntimeCommand::Shutdown);
-    let _ = handle.join.join();
+    if !crate::main_thread::join_bounded(handle.join, std::time::Duration::from_millis(2_000)) {
+        eprintln!("anvil: channels shutdown: supervisor thread did not stop within the bound");
+    }
 }
 
 #[cfg(test)]

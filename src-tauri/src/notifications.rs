@@ -223,12 +223,29 @@ fn should_notify_for_optional_window(
 /// Reads the live main-window state through Tauri. Missing window, read errors
 /// and non-main-thread availability all fail open.
 pub(crate) fn main_window_allows_notification(app: &AppHandle) -> bool {
+    // Called from turn/worker/channel threads. The getters block on the main
+    // thread with no timeout, so dispatch them with a bound and fail open (a
+    // notification is better than a thread wedged behind a busy or exiting
+    // event loop).
     let state = app.get_window("main").map(|window| {
-        (
-            window.is_visible().map_err(|error| format!("{error}")),
-            window.is_minimized().map_err(|error| format!("{error}")),
-            window.is_focused().map_err(|error| format!("{error}")),
+        crate::main_thread::run_on_main(
+            app,
+            std::time::Duration::from_millis(1_000),
+            move || {
+                (
+                    window.is_visible().map_err(|error| format!("{error}")),
+                    window.is_minimized().map_err(|error| format!("{error}")),
+                    window.is_focused().map_err(|error| format!("{error}")),
+                )
+            },
         )
+        .unwrap_or_else(|| {
+            (
+                Err("main thread did not answer in time".to_string()),
+                Err("main thread did not answer in time".to_string()),
+                Err("main thread did not answer in time".to_string()),
+            )
+        })
     });
     should_notify_for_optional_window(state)
 }

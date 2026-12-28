@@ -303,8 +303,10 @@ impl SuperbotState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
-        if let Some(scheduler) = scheduler {
-            let _ = scheduler.join();
+        if let Some(scheduler) = scheduler
+            && !crate::main_thread::join_bounded(scheduler, Duration::from_millis(2_000))
+        {
+            eprintln!("anvil: superbot shutdown: scheduler thread did not stop within the bound");
         }
         self.superbot.shutdown();
     }
@@ -413,14 +415,24 @@ pub async fn superbot_command(app: AppHandle, request: Value) -> Result<Value, S
     if request.get("type").and_then(Value::as_str) == Some("visible")
         && request.get("visible").and_then(Value::as_bool) == Some(false)
     {
-        let (focused, visible, minimized) = match app.get_window("main") {
-            Some(window) => (
-                window.is_focused().unwrap_or(false),
-                window.is_visible().unwrap_or(false),
-                window.is_minimized().unwrap_or(false),
-            ),
-            None => (false, false, false),
-        };
+        // The command runs on a runtime worker; the window state getters block
+        // on the main thread, so bound the hop and treat a busy/exiting main
+        // loop as "still visible" (do not cancel live browser work because the
+        // main thread happened not to answer).
+        let measured = app.get_window("main").and_then(|window| {
+            crate::main_thread::run_on_main(
+                &app,
+                std::time::Duration::from_millis(500),
+                move || {
+                    (
+                        window.is_focused().unwrap_or(false),
+                        window.is_visible().unwrap_or(false),
+                        window.is_minimized().unwrap_or(false),
+                    )
+                },
+            )
+        });
+        let (focused, visible, minimized) = measured.unwrap_or((true, true, false));
         if visibility_false_is_spurious(&request, focused, visible, minimized) {
             return superbot.snapshot(now);
         }

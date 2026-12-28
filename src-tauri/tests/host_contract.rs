@@ -1055,6 +1055,7 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-meeting-import",
             "allow-meeting-cancel-import",
             "allow-meeting-exit-choice",
+            "allow-meeting-exit-prompt",
             "allow-meeting-mark-deletion",
             "allow-meeting-pending-deletions",
             "allow-meeting-delete-line",

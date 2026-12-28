@@ -77,6 +77,10 @@ use store::{
 /// payload carries `expiresAt`, the coordinator uses that value first.
 pub(crate) const APPROVAL_TTL_MS: i64 = actions::ACTION_TTL_MS;
 
+/// Upper bound each shutdown join may hold the main thread. A worker stuck on a
+/// window getter or an in-flight runtime call must not keep the process alive.
+const SHUTDOWN_JOIN_BOUND: Duration = Duration::from_millis(2_000);
+
 const MAX_QUEUED_USER: usize = 32;
 const MAX_QUEUED_RESULTS: usize = 32;
 /// Bounded concurrent generic readonly subagent tasks in active states; matches
@@ -1025,8 +1029,10 @@ impl Superbot {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
-        if let Some(worker) = worker {
-            let _ = worker.join();
+        if let Some(worker) = worker
+            && !crate::main_thread::join_bounded(worker, SHUTDOWN_JOIN_BOUND)
+        {
+            eprintln!("anvil: superbot shutdown: worker thread did not stop within the bound");
         }
         let execute_tx = self
             .execute_tx
@@ -1039,8 +1045,10 @@ impl Superbot {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
-        if let Some(executor) = executor {
-            let _ = executor.join();
+        if let Some(executor) = executor
+            && !crate::main_thread::join_bounded(executor, SHUTDOWN_JOIN_BOUND)
+        {
+            eprintln!("anvil: superbot shutdown: executor thread did not stop within the bound");
         }
         {
             let mut inner = self.lock();
@@ -1055,8 +1063,11 @@ impl Superbot {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             std::mem::take(&mut *handles)
         };
-        for handle in browsers {
-            let _ = handle.join();
+        let stuck_browsers = crate::main_thread::join_all_bounded(browsers, SHUTDOWN_JOIN_BOUND);
+        if stuck_browsers > 0 {
+            eprintln!(
+                "anvil: superbot shutdown: {stuck_browsers} browser thread(s) did not stop within the bound"
+            );
         }
         let subagents: Vec<JoinHandle<()>> = {
             let mut handles = self
@@ -1065,8 +1076,11 @@ impl Superbot {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             std::mem::take(&mut *handles)
         };
-        for handle in subagents {
-            let _ = handle.join();
+        let stuck_subagents = crate::main_thread::join_all_bounded(subagents, SHUTDOWN_JOIN_BOUND);
+        if stuck_subagents > 0 {
+            eprintln!(
+                "anvil: superbot shutdown: {stuck_subagents} subagent thread(s) did not stop within the bound"
+            );
         }
     }
 

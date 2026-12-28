@@ -15,7 +15,7 @@ use crate::host::HostConfig;
 use crate::inject::InitialState;
 use crate::meetings::service::MeetingService;
 use crate::session::SessionState;
-use crate::state::{HostState, create_main_window, start_system_theme_poller};
+use crate::state::{ExitPromptState, HostState, create_main_window, start_system_theme_poller};
 use crate::system_theme;
 
 /// What a main-window close request should do.
@@ -40,6 +40,110 @@ fn close_action(recording: Option<(String, String)>, close_to_background: bool) 
         CloseAction::HideToBackground
     } else {
         CloseAction::Close
+    }
+}
+
+/// Apply the user's close preference when the recording prompt has not been
+/// acknowledged by the page (hidden webview, lost event, dead renderer). This
+/// is the bounded escape hatch: a resident user gets hide-to-background, which
+/// keeps the recording alive; a quit-on-close user gets the quit they asked
+/// for. It deliberately ignores the recording: the page that was supposed to
+/// ask never answered.
+fn exit_prompt_fallback(close_to_background: bool) -> CloseAction {
+    if close_to_background {
+        CloseAction::HideToBackground
+    } else {
+        CloseAction::Close
+    }
+}
+
+/// How long the page has to acknowledge a close-while-recording prompt before
+/// the host applies the close preference instead. The page answers as soon as
+/// its dialog mounts; a hidden or broken webview never does.
+const EXIT_PROMPT_FALLBACK: std::time::Duration = std::time::Duration::from_millis(4_000);
+
+/// Hide the main window and retry once if the platform did not confirm it.
+fn hide_to_background(handle: &tauri::AppHandle) {
+    let hidden = crate::tray::hide_main_window(handle);
+    handle
+        .state::<HostState>()
+        .config
+        .log
+        .info("window-options: close -> hidden to background");
+    if !hidden {
+        handle
+            .state::<HostState>()
+            .config
+            .log
+            .error("window-options: close -> hide to background did not confirm; retrying once");
+        retry_hide_in_background(handle);
+    }
+}
+
+/// Really leave: no hidden floating window or sign-in helper may keep the host
+/// resident after the last window closes.
+fn close_now(handle: &tauri::AppHandle) {
+    // A hidden meeting-overlay is a second Tauri window: left alive it keeps
+    // the event loop from exiting after the main window closes.
+    crate::meetings::overlay::destroy(handle);
+    handle.state::<crate::pi_auth::PiLoginState>().cancel_all();
+    handle
+        .state::<HostState>()
+        .config
+        .log
+        .info("window-options: close -> exiting");
+}
+
+/// If the page never acknowledged the exit prompt, finish the close according
+/// to the user's preference after a bounded delay, on the main thread.
+fn schedule_exit_prompt_fallback(
+    handle: &tauri::AppHandle,
+    token: u64,
+    close_to_background: bool,
+) {
+    let worker = handle.clone();
+    let spawned = std::thread::Builder::new()
+        .name("anvil-exit-fallback".to_string())
+        .spawn(move || {
+            std::thread::sleep(EXIT_PROMPT_FALLBACK);
+            let dispatch = worker.clone();
+            let main_handle = worker.clone();
+            if let Err(error) = dispatch.run_on_main_thread(move || {
+                let Some(prompts) = main_handle.try_state::<ExitPromptState>() else {
+                    return;
+                };
+                if !prompts.unacknowledged(token) {
+                    return;
+                }
+                prompts.clear();
+                let host = main_handle.state::<HostState>();
+                host.config.log.error(
+                    "window-options: recording exit prompt was not acknowledged in time; applying the close preference",
+                );
+                match exit_prompt_fallback(close_to_background) {
+                    CloseAction::HideToBackground => hide_to_background(&main_handle),
+                    CloseAction::Close => {
+                        close_now(&main_handle);
+                        main_handle.exit(0);
+                    }
+                    CloseAction::AskExit { .. } => hide_to_background(&main_handle),
+                }
+            }) {
+                if let Some(host) = worker.try_state::<HostState>() {
+                    host.config.log.error(&format!(
+                        "window-options: exit prompt fallback could not reach the main thread: {error}"
+                    ));
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        handle
+            .state::<HostState>()
+            .config
+            .log
+            .error(&format!(
+                "window-options: exit prompt fallback thread failed: {error}"
+            ));
     }
 }
 
@@ -124,6 +228,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     tauri::Builder::default()
         .manage(state)
+        .manage(ExitPromptState::default())
         .manage(catalog)
         .manage(session)
         // Provider sign-ins outlive the command that starts them; the sessions
@@ -286,6 +391,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::meetings::commands::meeting_import,
             crate::meetings::commands::meeting_cancel_import,
             crate::meetings::commands::meeting_exit_choice,
+            crate::meetings::commands::meeting_exit_prompt,
             crate::meetings::commands::meeting_levels,
             crate::meetings::commands::meeting_mark_deletion,
             crate::meetings::commands::meeting_pending_deletions,
@@ -467,18 +573,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     // would otherwise end a capture the user is relying on with
                     // nothing but a truncated file to show for it.
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        // Check the lock-free flag first. Only a recording that
-                        // really exists takes the service lock; an idle close
-                        // must never wait behind a meeting operation and look
-                        // like an unresponsive close button.
-                        let recording = {
-                            let service = handle.state::<crate::meetings::service::MeetingService>();
-                            if service.recording_active() {
-                                service.active_recording()
-                            } else {
-                                None
-                            }
-                        };
+                        // The active recording comes from a small published
+                        // summary, never from the service's `inner` lock: a
+                        // capture start, seal or database operation holding that
+                        // lock must not freeze the close button on the main
+                        // thread.
+                        let recording = handle
+                            .state::<crate::meetings::service::MeetingService>()
+                            .active_recording();
                         // Closing the window can keep the host resident: the
                         // schedules, workers and any background browser bridge
                         // stay alive while the tray / Dock icon is the way back.
@@ -494,6 +596,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 state,
                             } => {
                                 api.prevent_close();
+                                let token = handle
+                                    .state::<ExitPromptState>()
+                                    .request(&recording_id, &state);
                                 // Bring the page back before emitting: a minimised
                                 // or hidden WebView2 can drop the exit prompt.
                                 crate::tray::show_main_window(&handle);
@@ -503,6 +608,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     serde_json::json!({
                                         "recordingId": recording_id,
                                         "state": state,
+                                        "token": token,
                                     }),
                                 ) {
                                     handle
@@ -518,35 +624,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     .config
                                     .log
                                     .info("window-options: close -> recording exit requested");
+                                schedule_exit_prompt_fallback(&handle, token, background);
                             }
                             CloseAction::HideToBackground => {
                                 api.prevent_close();
-                                let hidden = crate::tray::hide_main_window(&handle);
-                                handle
-                                    .state::<HostState>()
-                                    .config
-                                    .log
-                                    .info("window-options: close -> hidden to background");
-                                if !hidden {
-                                    handle
-                                        .state::<HostState>()
-                                        .config
-                                        .log
-                                        .error("window-options: close -> hide to background did not confirm; retrying once");
-                                    retry_hide_in_background(&handle);
-                                }
+                                handle.state::<ExitPromptState>().clear();
+                                hide_to_background(&handle);
                             }
                             CloseAction::Close => {
-                                // A hidden meeting-overlay is a second Tauri
-                                // window: left alive it keeps the event loop
-                                // from exiting after the main window closes.
-                                crate::meetings::overlay::destroy(&handle);
-                                handle.state::<crate::pi_auth::PiLoginState>().cancel_all();
-                                handle
-                                    .state::<HostState>()
-                                    .config
-                                    .log
-                                    .info("window-options: close -> exiting");
+                                handle.state::<ExitPromptState>().clear();
+                                close_now(&handle);
                             }
                         }
                         return;
@@ -555,6 +642,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         // Fallback for closes that never passed CloseRequested
                         // (OS shutdown or an explicit destroy): no hidden
                         // floating window may keep the host alive.
+                        handle.state::<ExitPromptState>().clear();
                         crate::meetings::overlay::destroy(&handle);
                         handle.state::<crate::pi_auth::PiLoginState>().cancel_all();
                     }
@@ -1053,6 +1141,19 @@ mod tests {
         );
         assert_eq!(close_action(None, true), CloseAction::HideToBackground);
         assert_eq!(close_action(None, false), CloseAction::Close);
+    }
+
+    #[test]
+    fn an_unacknowledged_exit_prompt_falls_back_to_the_close_preference() {
+        // A resident user's fallback keeps the host and recording alive by hiding;
+        // a quit-on-close user's fallback exits instead of staying stuck at a
+        // prompt the page never showed.
+        assert_eq!(exit_prompt_fallback(true), CloseAction::HideToBackground);
+        assert_eq!(exit_prompt_fallback(false), CloseAction::Close);
+        // The fallback deliberately ignores the recording: the page that should
+        // have asked never acknowledged the question.
+        assert_eq!(exit_prompt_fallback(true), close_action(None, true));
+        assert_eq!(exit_prompt_fallback(false), close_action(None, false));
     }
 
     #[test]

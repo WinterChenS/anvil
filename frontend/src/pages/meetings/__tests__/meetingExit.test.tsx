@@ -29,7 +29,11 @@ interface FakeHost {
  * an id, `plugin:event|listen` registers the id, and an event reaches the page
  * as `{ event, id, payload }` through that callback.
  */
-function installHost(answers: Record<string, Answer> = {}): FakeHost {
+function installHost(
+  answers: Record<string, Answer> = {},
+  options: { listenFailures?: number } = {},
+): FakeHost {
+  let listenFailures = options.listenFailures ?? 0
   const calls: Call[] = []
   const callbacks = new Map<number, (value: unknown) => void>()
   const listens: { event: string; handler: number }[] = []
@@ -44,6 +48,10 @@ function installHost(answers: Record<string, Answer> = {}): FakeHost {
     invoke: async (command: string, args?: Record<string, unknown>) => {
       calls.push({ command, args })
       if (command === 'plugin:event|listen') {
+        if (listenFailures > 0) {
+          listenFailures -= 1
+          throw new Error('webview is not ready to carry events')
+        }
         const handler = Number(args?.handler)
         listens.push({ event: String(args?.event), handler })
         return handler
@@ -178,6 +186,49 @@ describe('closing the window while a recording runs', () => {
 
     await waitFor(() => expect(host.listening(MEETING_EXIT_EVENT)).toBe(false))
     expect(host.calls.map((call) => call.command)).toContain('plugin:event|unlisten')
+  })
+
+  it('recovers the close question from host state when the event was lost', async () => {
+    const pending = {
+      recordingId: 'rec-0000000000001-0000',
+      state: 'recording',
+      token: 41,
+    }
+    const host = installHost({
+      meeting_exit_prompt: (_args: Record<string, unknown> | undefined) => pending,
+    })
+    renderDialog()
+
+    expect(await screen.findByRole('dialog', { name: '录音还在进行' })).toBeInTheDocument()
+    await waitFor(() =>
+      expect(host.calls.some((call) => call.command === 'meeting_exit_prompt' && call.args?.ack === 41)).toBe(true),
+    )
+    expect(choice(host)).toBeUndefined()
+  })
+
+  it('retries event subscription after a failed registration', async () => {
+    const host = installHost({}, { listenFailures: 1 })
+    renderDialog()
+
+    await waitFor(() => expect(host.listening(MEETING_EXIT_EVENT)).toBe(true), { timeout: 1500 })
+    host.emit(MEETING_EXIT_EVENT, { recordingId: 'rec-0000000000001-0000', state: 'recording' })
+    expect(await screen.findByRole('dialog', { name: '录音还在进行' })).toBeInTheDocument()
+  })
+
+  it('does not reopen a dismissed prompt from a duplicate event', async () => {
+    const host = installHost()
+    renderDialog()
+    await waitFor(() => expect(host.listening(MEETING_EXIT_EVENT)).toBe(true))
+    const payload = { recordingId: 'rec-0000000000001-0000', state: 'recording', token: 7 }
+    host.emit(MEETING_EXIT_EVENT, payload)
+
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: '继续录音' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+
+    host.emit(MEETING_EXIT_EVENT, payload)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
   it('never subscribes where there is no host to ask', () => {

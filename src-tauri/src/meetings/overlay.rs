@@ -399,18 +399,39 @@ pub fn spawn(app: AppHandle) {
                 // "In front" is focus, not just geometry: a window covered by
                 // another application is exactly when the float is worth having,
                 // and asking the OS about occlusion is unreliable for webviews.
-                let main_in_front = app
-                    .get_webview_window("main")
-                    .and_then(|main| main.is_focused().ok())
-                    .unwrap_or(false);
+                // The poller runs on a worker; these getters block on the main
+                // thread. A timed-out read skips this tick instead of hanging
+                // the thread behind a busy or exiting event loop.
+                let main_in_front = match app.get_webview_window("main") {
+                    Some(main) => match crate::main_thread::run_on_main(
+                        &app,
+                        Duration::from_millis(500),
+                        move || main.is_focused().ok(),
+                    )
+                    .flatten()
+                    {
+                        Some(focused) => focused,
+                        None => continue,
+                    },
+                    None => false,
+                };
                 let pinned = app
                     .try_state::<OverlayState>()
                     .map(|state| state.pinned())
                     .unwrap_or(false);
-                let visible = app
-                    .get_webview_window(WINDOW)
-                    .and_then(|window| window.is_visible().ok())
-                    .unwrap_or(false);
+                let visible = match app.get_webview_window(WINDOW) {
+                    Some(window) => match crate::main_thread::run_on_main(
+                        &app,
+                        Duration::from_millis(500),
+                        move || window.is_visible().ok(),
+                    )
+                    .flatten()
+                    {
+                        Some(visible) => visible,
+                        None => continue,
+                    },
+                    None => false,
+                };
                 if should_show(recording, pinned, main_in_front) {
                     if !visible {
                         on_main(&app, "opening the floating window", |handle| {

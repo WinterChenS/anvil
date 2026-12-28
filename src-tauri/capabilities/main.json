@@ -166,6 +166,7 @@
     "allow-meeting-import",
     "allow-meeting-cancel-import",
     "allow-meeting-exit-choice",
+    "allow-meeting-exit-prompt",
     "allow-meeting-mark-deletion",
     "allow-meeting-pending-deletions",
     "allow-meeting-delete-line",

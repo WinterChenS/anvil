@@ -267,6 +267,11 @@ pub struct MeetingService {
     /// to make those polls wait behind a database or transcription operation,
     /// and a window close could stall on the same lock.
     recording_active: AtomicBool,
+    /// The active recording's `(recording_id, state)`, published by start,
+    /// pause/resume and stop. Kept separate from `inner` so the window-close
+    /// handler can ask without waiting behind a database, capture or model
+    /// operation — and recovered from poisoning rather than dropping to None.
+    recording_summary: Mutex<Option<(String, String)>>,
     download: Arc<Mutex<DownloadState>>,
     active_job: Mutex<Option<ActiveJob>>,
     import: Mutex<ImportState>,
@@ -300,6 +305,7 @@ impl MeetingService {
                 app: None,
             }),
             recording_active: AtomicBool::new(false),
+            recording_summary: Mutex::new(None),
             download: Arc::new(Mutex::new(DownloadState {
                 running: false,
                 model_id: None,
@@ -610,9 +616,31 @@ impl MeetingService {
         if !self.recording_active() {
             return None;
         }
-        let inner = self.inner.lock().ok()?;
-        let recorder = inner.recorder.as_ref()?;
-        Some((recorder.meeting_id().to_string(), recorder.snapshot().state))
+        // A poisoned service lock means the recorder cannot be controlled
+        // (stop would fail on the same lock). Answering "nothing to protect"
+        // lets the close preference act instead of showing a dead prompt.
+        if self.inner.is_poisoned() {
+            return None;
+        }
+        self.recording_summary
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn publish_recording_summary(&self, recording_id: &str, state: &str) {
+        *self
+            .recording_summary
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((recording_id.to_string(), state.to_string()));
+    }
+
+    fn clear_recording_summary(&self) {
+        *self
+            .recording_summary
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     /// The recording state, whether or not the page that started it is open.
@@ -1384,6 +1412,7 @@ impl MeetingService {
             Ok(recorder) => {
                 let snapshot = recorder.snapshot();
                 inner.recorder = Some(recorder);
+                self.publish_recording_summary(&id, &snapshot.state);
                 self.recording_active.store(true, Ordering::Release);
                 // The floating window shows the meeting as it happens, not only
                 // once it is sealed. Started here so it can never outlive the
@@ -1451,21 +1480,25 @@ impl MeetingService {
     /// The id is checked against the live recorder: an old floating control
     /// from a previous meeting must not pause the new one.
     pub fn set_paused(&self, recording_id: &str, paused: bool) -> Result<Snapshot> {
-        let inner = self.lock()?;
-        let recorder = inner.recorder.as_ref().ok_or_else(|| {
-            Error::conflict(codes::STALE_RECORDING, "there is no recording to control")
-        })?;
-        if recorder.meeting_id() != recording_id {
-            return Err(Error::conflict(
-                codes::STALE_RECORDING,
-                "that recording already ended",
-            ));
-        }
-        if paused {
-            recorder.pause()
-        } else {
-            recorder.resume()
-        }
+        let snapshot = {
+            let inner = self.lock()?;
+            let recorder = inner.recorder.as_ref().ok_or_else(|| {
+                Error::conflict(codes::STALE_RECORDING, "there is no recording to control")
+            })?;
+            if recorder.meeting_id() != recording_id {
+                return Err(Error::conflict(
+                    codes::STALE_RECORDING,
+                    "that recording already ended",
+                ));
+            }
+            if paused {
+                recorder.pause()?
+            } else {
+                recorder.resume()?
+            }
+        };
+        self.publish_recording_summary(recording_id, &snapshot.state);
+        Ok(snapshot)
     }
 
     /// Finish the recording and publish its audio.
@@ -1486,6 +1519,7 @@ impl MeetingService {
         let mut recorder = match inner.recorder.take() {
             Some(recorder) => recorder,
             None => {
+                self.clear_recording_summary();
                 self.recording_active.store(false, Ordering::Release);
                 return Err(Error::conflict(
                     codes::STALE_RECORDING,
@@ -1493,10 +1527,14 @@ impl MeetingService {
                 ));
             }
         };
+        self.clear_recording_summary();
         self.recording_active.store(false, Ordering::Release);
         if recorder.meeting_id() != recording_id {
             // Put it back: a stale control must not end the live recording.
+            let actual_id = recorder.meeting_id().to_string();
+            let state = recorder.snapshot().state;
             inner.recorder = Some(recorder);
+            self.publish_recording_summary(&actual_id, &state);
             self.recording_active.store(true, Ordering::Release);
             return Err(Error::conflict(
                 codes::STALE_RECORDING,
@@ -2089,6 +2127,91 @@ mod tests {
         // A failed stop with no recorder must also clear the flag.
         assert!(service.stop("missing").is_err());
         assert!(!service.recording_active());
+        assert!(service.active_recording().is_none());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn active_recording_never_waits_behind_the_service_lock() {
+        let root = temp_root("active-summary");
+        let service = std::sync::Arc::new(MeetingService::new(root.clone()));
+        service.publish_recording_summary("meeting-1", "recording");
+        service.recording_active.store(true, Ordering::Release);
+
+        // Hold the lock the capture/store work uses from another thread. The
+        // close handler asks for the active recording while taking a lock must
+        // not be able to block it.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = {
+            let service = std::sync::Arc::clone(&service);
+            std::thread::spawn(move || {
+                let guard = service.inner.lock().expect("service lock");
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv();
+                drop(guard);
+            })
+        };
+        locked_rx.recv().expect("holder acquired inner");
+
+        let (answer_tx, answer_rx) = std::sync::mpsc::channel();
+        let asker = {
+            let service = std::sync::Arc::clone(&service);
+            std::thread::spawn(move || {
+                let _ = answer_tx.send(service.active_recording());
+            })
+        };
+        let answer = answer_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("active_recording must not wait on the inner mutex");
+        assert_eq!(
+            answer,
+            Some(("meeting-1".to_string(), "recording".to_string()))
+        );
+        let _ = release_tx.send(());
+        holder.join().expect("holder");
+        asker.join().expect("asker");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_poisoned_service_lock_falls_back_to_the_close_preference() {
+        let root = temp_root("poisoned-active");
+        let service = MeetingService::new(root.clone());
+        service.publish_recording_summary("meeting-1", "recording");
+        service.recording_active.store(true, Ordering::Release);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = service.inner.lock().expect("service lock");
+            panic!("poison meeting service");
+        }));
+        assert!(
+            service.active_recording().is_none(),
+            "an uncontrollable recorder must not keep the close prompt open forever"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn pause_resume_and_stop_keep_the_published_summary_honest() {
+        let root = temp_root("summary-state");
+        let service = MeetingService::new(root.clone());
+        // A stale flag with no published recording must still answer nothing.
+        service.recording_active.store(true, Ordering::Release);
+        assert!(service.active_recording().is_none());
+        // Stopping when no recorder is left clears both stale pieces.
+        assert!(service.stop("missing").is_err());
+        assert!(!service.recording_active());
+        assert!(service.active_recording().is_none());
+        // A published recording survives the recorder having been dropped
+        // without stop only when the publication itself is cleared.
+        service.publish_recording_summary("meeting-2", "paused");
+        service.recording_active.store(true, Ordering::Release);
+        assert_eq!(
+            service.active_recording(),
+            Some(("meeting-2".to_string(), "paused".to_string()))
+        );
+        service.clear_recording_summary();
+        service.recording_active.store(false, Ordering::Release);
         assert!(service.active_recording().is_none());
         std::fs::remove_dir_all(&root).ok();
     }

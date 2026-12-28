@@ -41,6 +41,7 @@ pub mod host;
 pub mod inject;
 pub mod library;
 pub mod log;
+pub mod main_thread;
 pub mod meetings;
 pub mod memory;
 pub mod notifications;
@@ -231,6 +232,7 @@ pub const APP_COMMANDS: &[&str] = &[
     "meeting_import",
     "meeting_cancel_import",
     "meeting_exit_choice",
+    "meeting_exit_prompt",
     "meeting_levels",
     "meeting_mark_deletion",
     "meeting_pending_deletions",

@@ -10,6 +10,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import {
   errorCode,
   meetingExitChoice,
+  meetingExitPrompt,
   onMeetingExitRequest,
   type MeetingExitRequest,
 } from '../../meetings/client'
@@ -18,6 +19,11 @@ import { useI18n } from '../../i18n/LanguageProvider'
 import { errorText } from './MeetingsPage'
 import './meetings.css'
 
+/** How often a hidden or dropped event is recovered from host state. */
+const PROMPT_POLL_MS = 1000
+/** First retry delay when the event listener could not register. */
+const LISTENER_RETRY_MS = 100
+
 export default function MeetingExitDialog() {
   const { t } = useI18n()
   const [request, setRequest] = useState<MeetingExitRequest | null>(null)
@@ -25,30 +31,87 @@ export default function MeetingExitDialog() {
   const [pending, setPending] = useState<'continue' | 'stop' | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
   const continueRef = useRef<HTMLButtonElement>(null)
+  const requestRef = useRef<MeetingExitRequest | null>(null)
+  // Prompts already answered with continue: a duplicate event or an in-flight
+  // poll for the same token must not reopen the dialog.
+  const handled = useRef<Set<number>>(new Set())
+  requestRef.current = request
+
+  const accept = useCallback((event: MeetingExitRequest) => {
+    if (event.token !== undefined && handled.current.has(event.token)) return
+    setFailure(null)
+    setRequest((current) =>
+      current && event.token !== undefined && current.token === event.token ? current : event,
+    )
+    // Tell the host the prompt is on screen; without this acknowledgement the
+    // host's bounded fallback would apply the close preference after a delay.
+    if (event.token !== undefined) {
+      void meetingExitPrompt(event.token).catch(() => {})
+    }
+  }, [])
 
   useEffect(() => {
     if (!isTauriHost()) return
     let active = true
     let unsubscribe: (() => void) | null = null
-    void onMeetingExitRequest((event) => {
-      // A late event must not reopen the question on an unmounted dialog.
-      if (!active) return
-      setFailure(null)
-      setRequest(event)
-    })
-      .then((stop) => {
-        // Unmounted while the listener was still registering: drop it here.
-        if (active) unsubscribe = stop
-        else stop()
+    let retryTimer: number | null = null
+    let attempt = 0
+    const subscribe = () => {
+      void onMeetingExitRequest((event) => {
+        // A late event must not reopen the question on an unmounted dialog.
+        if (!active) return
+        accept(event)
       })
-      .catch(() => {
-        // A host that cannot carry events also cannot hold a close open.
-      })
+        .then((stop) => {
+          // Unmounted while the listener was still registering: drop it here.
+          if (active) unsubscribe = stop
+          else stop()
+        })
+        .catch(() => {
+          // A failed registration is retried instead of leaving the page
+          // deaf to the close prompt forever.
+          if (!active) return
+          attempt += 1
+          retryTimer = window.setTimeout(
+            () => {
+              retryTimer = null
+              if (active) subscribe()
+            },
+            Math.min(2000, LISTENER_RETRY_MS * attempt),
+          )
+        })
+    }
+    subscribe()
     return () => {
       active = false
+      if (retryTimer !== null) window.clearTimeout(retryTimer)
       unsubscribe?.()
     }
-  }, [])
+  }, [accept])
+
+  // Fallback discovery: a prompt emitted while the webview was hidden or while
+  // the listener was registering can be lost, and a close blocked on an unseen
+  // prompt looks like a dead button. Polling the host's prompt state recovers it
+  // as soon as this dialog is mounted again.
+  useEffect(() => {
+    if (!isTauriHost()) return
+    let active = true
+    const check = () => {
+      if (!active || requestRef.current) return
+      void meetingExitPrompt()
+        .then((pending) => {
+          if (!active || !pending || requestRef.current) return
+          accept(pending)
+        })
+        .catch(() => {})
+    }
+    check()
+    const timer = window.setInterval(check, PROMPT_POLL_MS)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [accept])
 
   // The answer that keeps the recording is where the keyboard starts. A layout
   // effect puts it there in the same commit as the dialog, so no frame shows an
@@ -63,7 +126,10 @@ export default function MeetingExitDialog() {
     try {
       await meetingExitChoice(action)
       if (action === 'continue') {
-        setRequest(null)
+        setRequest((current) => {
+          if (current?.token !== undefined) handled.current.add(current.token)
+          return null
+        })
         setPending(null)
       }
       // `stop` leaves the dialog up with both buttons disabled: the host is

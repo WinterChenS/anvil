@@ -55,17 +55,30 @@ pub const NATIVE_PANE: bool = cfg!(any(target_os = "windows", target_os = "macos
 /// uses, and does not hold for a title bar AppKit draws (the page then starts a
 /// title bar lower, and the child lands that much too high). `apply_place` uses
 /// the AppKit conversion, which takes the inset into account either way.
-fn place_native(app: &AppHandle, label: &str, x: f64, y: f64, w: f64, h: f64) -> Result<(f64, f64, f64, f64), String> {
+fn place_native(
+    app: &AppHandle,
+    label: &str,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) -> Result<(f64, f64, f64, f64), String> {
     let webview = app
         .get_webview(label)
         .ok_or_else(|| "browser webview not found".to_string())?;
-    webview
-        .set_bounds(rect_for(x, y, w, h))
-        .map_err(|error| format!("browser bounds: {error}"))?;
-    // Read back what the platform actually took so a drift check compares like
-    // with like.
-    let read = webview.bounds().ok().and_then(logical_of).unwrap_or((x, y, w, h));
-    Ok(read)
+    // Both calls must run on the main thread and the read-back is a getter that
+    // otherwise waits without a bound. Bounding the whole hop keeps a busy or
+    // exiting main loop from hanging a placement worker.
+    crate::main_thread::run_on_main(app, Duration::from_secs(2), move || {
+        webview
+            .set_bounds(rect_for(x, y, w, h))
+            .map_err(|error| format!("browser bounds: {error}"))?;
+        // Read back what the platform actually took so a drift check compares like
+        // with like.
+        let read = webview.bounds().ok().and_then(logical_of).unwrap_or((x, y, w, h));
+        Ok(read)
+    })
+    .ok_or_else(|| "browser placement timed out".to_string())?
 }
 
 /// The rect a placement asks for.
@@ -154,7 +167,10 @@ fn macos_describe(main: usize, child: usize, app: &AppHandle) -> Option<String> 
 /// reports, so a drift check compares like with like.
 fn read_native(app: &AppHandle, label: &str) -> Option<(f64, f64, f64, f64)> {
     let webview = app.get_webview(label)?;
-    webview.bounds().ok().and_then(logical_of)
+    crate::main_thread::run_on_main(app, Duration::from_millis(500), move || {
+        webview.bounds().ok().and_then(logical_of)
+    })
+    .flatten()
 }
 
 /// Pin the child view and capture the two AppKit views placement needs.
@@ -1717,19 +1733,46 @@ impl Browser {
         self.app.lock().ok().and_then(|slot| slot.clone())
     }
 
-    fn url_title_for_tab(tab: &Tab) -> (Option<String>, Option<String>) {
-        let url = tab
+    /// Runs a read-only Tauri getter on the main thread with a bound; `None`
+    /// means the app handle is absent (tests) or the main thread did not answer.
+    fn main_value<T: Send + 'static>(
+        &self,
+        timeout: Duration,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let app = self.app_handle()?;
+        crate::main_thread::run_on_main(&app, timeout, work)
+    }
+
+    /// Clone one tab under the tabs lock, release the lock, then run `f`.
+    /// Window getters inside `f` must never run while that lock is held: the
+    /// main thread's `browser_page_reply` takes the same lock.
+    fn with_tab<T>(&self, id: &str, f: impl FnOnce(&Tab) -> T) -> Option<T> {
+        let tab = {
+            let table = self.tabs.lock().ok()?;
+            table.tabs.iter().find(|tab| tab.id == id)?.clone()
+        };
+        Some(f(&tab))
+    }
+
+    fn url_title_for_tab(&self, tab: &Tab) -> (Option<String>, Option<String>) {
+        let live = tab
             .webview
             .as_ref()
-            .and_then(|webview| webview.url().ok())
-            .map(|url| url.to_string())
-            .or_else(|| (!tab.url.is_empty()).then(|| tab.url.clone()));
+            .and_then(|webview| {
+                let webview = webview.clone();
+                self.main_value(Duration::from_millis(400), move || {
+                    webview.url().ok().map(|url| url.to_string())
+                })
+            })
+            .flatten();
+        let url = live.or_else(|| (!tab.url.is_empty()).then(|| tab.url.clone()));
         let title = (!tab.title.is_empty()).then(|| tab.title.clone());
         (url, title)
     }
 
-    fn post_state_for_tab(tab: &Tab) -> Option<Value> {
-        let (url, title) = Self::url_title_for_tab(tab);
+    fn post_state_for_tab(&self, tab: &Tab) -> Option<Value> {
+        let (url, title) = self.url_title_for_tab(tab);
         match (url, title) {
             (None, None) => None,
             (url, title) => Some(json!({
@@ -1743,22 +1786,52 @@ impl Browser {
         let Some(tab) = self.active_tab() else {
             return (None, None);
         };
-        Self::url_title_for_tab(&tab)
+        self.url_title_for_tab(&tab)
     }
 
     pub(crate) fn current_post_state(&self) -> Option<Value> {
         let Some(tab) = self.active_tab() else {
             return None;
         };
-        Self::post_state_for_tab(&tab)
+        self.post_state_for_tab(&tab)
+    }
+
+    /// Validate a bound target and clone its tab under the tabs lock, then run
+    /// `f` after the lock is released. Never call a blocking window getter while
+    /// holding that lock: the main thread's page-reply handler takes it.
+    fn with_target_tab<T>(
+        &self,
+        target: &BrowserTarget,
+        f: impl FnOnce(&Tab) -> Result<T, BrowserError>,
+    ) -> Result<T, BrowserError> {
+        let tab = {
+            let table = self
+                .tabs
+                .lock()
+                .map_err(|_| BrowserError::new("host_error", "browser tabs"))?;
+            if let Err(message) = Self::binding_error_locked(&table, target) {
+                drop(table);
+                return Err(self.target_lost_error(target, message));
+            }
+            let Some(tab) = table.tabs.iter().find(|tab| tab.id == target.tab_id) else {
+                drop(table);
+                return Err(self.target_lost_error(
+                    target,
+                    format!("专属标签 {} 已关闭", target.tab_id),
+                ));
+            };
+            tab.clone()
+        };
+        f(&tab)
     }
 
     /// Page state pinned to one bound target tab. Never falls back to the
-    /// active tab: if the target tab is gone there is no post_state.
+    /// active tab: if the target tab is gone there is no post_state. This is
+    /// also read from `target_lost_error`, so it must not validate the binding
+    /// again or a lost binding would recurse into itself.
     pub(crate) fn target_post_state(&self, target: &BrowserTarget) -> Option<Value> {
-        let table = self.tabs.lock().ok()?;
-        let tab = table.tabs.iter().find(|tab| tab.id == target.tab_id)?;
-        Self::post_state_for_tab(tab)
+        self.with_tab(&target.tab_id, |tab| self.post_state_for_tab(tab))
+            .flatten()
     }
 
     /// Pinned URL/title for wait polling on a bound target.
@@ -1766,22 +1839,7 @@ impl Browser {
         &self,
         target: &BrowserTarget,
     ) -> Result<(Option<String>, Option<String>), BrowserError> {
-        let table = self
-            .tabs
-            .lock()
-            .map_err(|_| BrowserError::new("host_error", "browser tabs"))?;
-        if let Err(message) = Self::binding_error_locked(&table, target) {
-            drop(table);
-            return Err(self.target_lost_error(target, message));
-        }
-        let Some(tab) = table.tabs.iter().find(|tab| tab.id == target.tab_id) else {
-            drop(table);
-            return Err(self.target_lost_error(
-                target,
-                format!("专属标签 {} 已关闭", target.tab_id),
-            ));
-        };
-        Ok(Self::url_title_for_tab(tab))
+        self.with_target_tab(target, |tab| Ok(self.url_title_for_tab(tab)))
     }
 
     fn binding_error_locked(table: &TabTable, target: &BrowserTarget) -> Result<(), String> {
@@ -1860,8 +1918,10 @@ impl Browser {
             ));
         };
         let Some(webview) = tab.webview.clone() else {
+            let tab = tab.clone();
+            drop(table);
             let mut error = BrowserError::new("browser_closed", "the browser pane is not open");
-            error.post_state = Self::post_state_for_tab(tab);
+            error.post_state = self.post_state_for_tab(&tab);
             return Err(error);
         };
         Ok((tab.id.clone(), webview))
@@ -2660,10 +2720,19 @@ impl Browser {
         let (_, _, pane_w, pane_h) = self.bounds_now().unwrap_or((0.0, 0.0, 0.0, 0.0));
         let pane_visible = pane_w > 1.0 && pane_h > 1.0;
         let window = app.as_ref().and_then(|handle| handle.get_window("main"));
-        let focused = window
-            .as_ref()
-            .and_then(|window| window.is_focused().ok())
-            .unwrap_or(false);
+        let focused = match (app.as_ref(), window.as_ref()) {
+            (Some(handle), Some(window)) => {
+                let window = window.clone();
+                crate::main_thread::run_on_main(
+                    handle,
+                    Duration::from_millis(500),
+                    move || window.is_focused().ok(),
+                )
+                .flatten()
+                .unwrap_or(false)
+            }
+            _ => false,
+        };
         if let Err((code, message)) = trusted_input_precondition(
             platform_supported,
             permission_ok,
@@ -2695,23 +2764,40 @@ impl Browser {
                 "trusted_input_unavailable",
                 "the main window is gone; call handOff and let the user handle it",
             )
+            .with_post_state(self.current_post_state())
         })?;
-        let scale = window.scale_factor().unwrap_or(1.0);
-        let origin = window
-            .inner_position()
-            .or_else(|_| window.outer_position())
-            .map_err(|error| {
-                BrowserError::new(
-                    "trusted_input_unavailable",
-                    format!("cannot read the main window position: {error}"),
-                )
-            })?;
+        let measured = crate::main_thread::run_on_main(
+            app,
+            Duration::from_millis(500),
+            move || -> Result<(f64, (i32, i32)), String> {
+                let scale = window.scale_factor().unwrap_or(1.0);
+                let origin = window
+                    .inner_position()
+                    .or_else(|_| window.outer_position())
+                    .map_err(|error| {
+                        format!("cannot read the main window position: {error}")
+                    })?;
+                Ok((scale, (origin.x, origin.y)))
+            },
+        )
+        .ok_or_else(|| {
+            BrowserError::new(
+                "trusted_input_unavailable",
+                "the main window state did not answer in time",
+            )
+            .with_post_state(self.current_post_state())
+        })?
+        .map_err(|message| {
+            BrowserError::new("trusted_input_unavailable", message)
+                .with_post_state(self.current_post_state())
+        })?;
+        let (scale, (origin_x, origin_y)) = measured;
         let pane = self.bounds_now().map_err(|error| BrowserError::new("host_error", error))?;
         Ok(pane_css_to_screen(
             css_x,
             css_y,
             pane,
-            (origin.x as f64, origin.y as f64),
+            (origin_x as f64, origin_y as f64),
             scale,
         ))
     }
@@ -4042,11 +4128,13 @@ impl Browser {
     /// The address the active page is on, for the watchdog's log.
     pub fn page_url(&self) -> Option<String> {
         let tab = self.active_tab()?;
-        tab.webview
-            .as_ref()?
-            .url()
-            .ok()
-            .map(|url| url.to_string())
+        let webview = tab.webview.as_ref()?.clone();
+        let live = self
+            .main_value(Duration::from_millis(500), move || {
+                webview.url().ok().map(|url| url.to_string())
+            })
+            .flatten();
+        live.or_else(|| (!tab.url.is_empty()).then(|| tab.url.clone()))
     }
 
     /// A PNG of what the active page looks like right now.
@@ -4231,10 +4319,14 @@ impl Browser {
                     .lock()
                     .map(|mut pending| pending.remove(&key))
                     .ok();
-                let page = webview
-                    .url()
-                    .map(|url| url.to_string())
-                    .unwrap_or_else(|_| "unreadable".to_string());
+                let page = {
+                    let webview = webview.clone();
+                    self.main_value(Duration::from_millis(300), move || {
+                        webview.url().ok().map(|url| url.to_string())
+                    })
+                    .flatten()
+                    .unwrap_or_else(|| "unreadable".to_string())
+                };
                 let reason = self.silence(&tab_id, &page);
                 let (delivered, retry) = timeout_disposition(method, params);
                 Err(BrowserError {
@@ -8676,6 +8768,71 @@ mod placement_tests {
         let p2 = pane_css_to_screen(5.0, 6.0, (0.0, 0.0, 100.0, 100.0), (300.0, 400.0), 1.0);
         assert_eq!((p2.physical_x, p2.logical_x), (305.0, 305.0));
         assert_eq!((p2.physical_y, p2.logical_y), (406.0, 406.0));
+    }
+
+    #[test]
+    fn target_reads_release_the_tabs_lock_before_reading_window_state() {
+        let browser = Browser::new();
+        let tab = Tab {
+            id: "t1".to_string(),
+            label: "anvil-browser-t1".to_string(),
+            token: "token-t1".to_string(),
+            webview: None,
+            pending_url: None,
+            last_load: None,
+            navigation_generation: 0,
+            committed_generation: 0,
+            finished_generation: 0,
+            url: "https://example.test/page".to_string(),
+            title: "Example".to_string(),
+            profile: BrowserProfile::Shared,
+            placed: None,
+            #[cfg(target_os = "macos")]
+            views: None,
+        };
+        let active_generation = {
+            let mut table = browser.tabs.lock().expect("tabs");
+            let generation = table.active_generation;
+            table.tabs.push(tab);
+            table.active = Some("t1".to_string());
+            generation
+        };
+        let target = BrowserTarget {
+            tab_id: "t1".to_string(),
+            active_generation,
+            profile: BrowserProfile::Shared,
+        };
+
+        // Both helpers invoke their closure only after the tabs lock is free;
+        // before the fix target_url_title/target_post_state held it across
+        // `webview.url()`, which deadlocked against the main thread's
+        // `browser_page_reply` -> `tab_by_label` lock.
+        assert_eq!(
+            browser.with_tab("t1", |_| browser.tabs.try_lock().is_ok()),
+            Some(true)
+        );
+        assert!(matches!(
+            browser.with_target_tab(&target, |_| Ok(browser.tabs.try_lock().is_ok())),
+            Ok(true)
+        ));
+        // A lost binding still answers post_state from the stale tab without
+        // recursing back into validation.
+        let lost = BrowserTarget {
+            tab_id: "t1".to_string(),
+            active_generation: active_generation + 1,
+            profile: BrowserProfile::Shared,
+        };
+        assert!(browser.target_url_title(&lost).is_err());
+        assert_eq!(
+            browser.target_post_state(&target),
+            Some(serde_json::json!({
+                "url": "https://example.test/page",
+                "title": "Example",
+            }))
+        );
+        let (url, title) = browser.target_url_title(&target).expect("target url");
+        assert_eq!(url.as_deref(), Some("https://example.test/page"));
+        assert_eq!(title.as_deref(), Some("Example"));
     }
 
     #[test]

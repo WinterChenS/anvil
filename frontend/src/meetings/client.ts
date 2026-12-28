@@ -257,6 +257,8 @@ export const MEETING_EXIT_EVENT = 'anvil://meeting-exit-requested'
 export interface MeetingExitRequest {
   recordingId: string
   state: string
+  /** Identifies the host prompt so an acknowledgement cannot dismiss a later one. */
+  token?: number
 }
 
 export function hasMeetingHost(): boolean {
@@ -650,6 +652,18 @@ export function onMeetingExitRequest(
   handler: (event: MeetingExitRequest) => void,
 ): Promise<() => void> {
   return listenHost<MeetingExitRequest>(MEETING_EXIT_EVENT, handler)
+}
+
+/**
+ * Reads the host's open close prompt, optionally acknowledging it (`ack` is the
+ * token from the event or an earlier read). Polling recovers a prompt whose
+ * event was dropped while the webview was hidden or reloading.
+ */
+export function meetingExitPrompt(ack?: number): Promise<MeetingExitRequest | null> {
+  return invokeHost<MeetingExitRequest | null>(
+    'meeting_exit_prompt',
+    ack === undefined ? {} : { ack },
+  )
 }
 
 /**

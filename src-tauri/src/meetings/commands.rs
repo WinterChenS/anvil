@@ -263,6 +263,42 @@ pub fn meeting_playback(
         .map_err(WireError::from)
 }
 
+/// The recording-exit prompt currently open, if any.
+///
+/// The page polls this so a dropped `anvil://meeting-exit-requested` event (a
+/// hidden or reloading WebView can lose it) cannot leave the close button
+/// permanently blocked. `ack` marks that exact prompt as seen on screen; it
+/// stays open until the user answers it.
+#[tauri::command]
+pub async fn meeting_exit_prompt(
+    app: tauri::AppHandle,
+    ack: Option<u64>,
+) -> Option<crate::state::ExitPromptView> {
+    let prompts = app.try_state::<crate::state::ExitPromptState>()?;
+    if let Some(token) = ack {
+        prompts.acknowledge(token);
+    }
+    let active = app
+        .try_state::<MeetingService>()
+        .and_then(|service| service.active_recording());
+    match active {
+        Some((recording_id, _)) => match prompts.view() {
+            Some(view) if view.recording_id == recording_id => Some(view),
+            Some(_) => {
+                // A prompt for an older recording is stale; the next window
+                // close creates the question for the current one.
+                prompts.clear();
+                None
+            }
+            None => None,
+        },
+        None => {
+            prompts.clear();
+            None
+        }
+    }
+}
+
 /// Answer the "a recording is running" prompt the host raised on close.
 ///
 /// `continue` leaves everything as it is; `stop` seals the recording and then
@@ -275,14 +311,32 @@ pub fn meeting_exit_choice(
     service: State<'_, MeetingService>,
     action: String,
 ) -> Result<(), WireError> {
+    let prompts = app.try_state::<crate::state::ExitPromptState>();
     match action.as_str() {
-        "continue" => Ok(()),
-        "stop" => {
-            if let Some((recording_id, _)) = service.active_recording() {
-                service
-                    .stop_for_exit(&recording_id)
-                    .map_err(WireError::from)?;
+        "continue" => {
+            if let Some(prompts) = prompts {
+                prompts.clear();
             }
+            Ok(())
+        }
+        "stop" => {
+            // Clear the prompt whatever the seal outcome is: a failed stop has
+            // consumed/cleared the recording flag, so keeping the question up
+            // would make the close button look dead until "continue" is
+            // clicked. The caller still gets the exact error to display.
+            let outcome: Result<(), WireError> =
+                if let Some((recording_id, _)) = service.active_recording() {
+                    service
+                        .stop_for_exit(&recording_id)
+                        .map(|_| ())
+                        .map_err(WireError::from)
+                } else {
+                    Ok(())
+                };
+            if let Some(prompts) = prompts {
+                prompts.clear();
+            }
+            outcome?;
             app.exit(0);
             Ok(())
         }

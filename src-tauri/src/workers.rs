@@ -165,8 +165,16 @@ pub fn shutdown() {
         return;
     };
     for (_, mut running) in inner.running.drain() {
+        // Do not let one unkillable child hold the main thread's exit handler:
+        // kill, then reap with a bound and let the OS finish the job if needed.
         let _ = running.child.kill();
-        let _ = running.child.wait();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            match running.child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
     }
     inner.pending.clear();
 }

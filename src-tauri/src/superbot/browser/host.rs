@@ -436,8 +436,23 @@ impl Host for AppHost {
         let Some(window) = self.app.get_window("main") else {
             return TabState::Hidden("主窗口不可用".to_string());
         };
-        let visible = window.is_visible().map_err(|error| error.to_string());
-        let minimized = window.is_minimized().map_err(|error| error.to_string());
+        // This runs on the browser worker; the window getters otherwise wait for
+        // the main thread with no bound. A busy or exiting main loop must fail
+        // closed (pause the task) instead of wedging the worker.
+        let Some((visible, minimized)) = crate::main_thread::run_on_main(
+            &self.app,
+            Duration::from_millis(500),
+            move || {
+                (
+                    window.is_visible().map_err(|error| error.to_string()),
+                    window
+                        .is_minimized()
+                        .map_err(|error| error.to_string()),
+                )
+            },
+        ) else {
+            return TabState::Hidden("主窗口状态读取超时".to_string());
+        };
         if let Some(reason) = visibility_block(&visible, &minimized) {
             return TabState::Hidden(reason);
         }

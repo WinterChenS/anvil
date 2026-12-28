@@ -181,12 +181,18 @@ impl PreferenceStore {
     }
 
     /// Current in-process preferences.
+    ///
+    /// A poisoned lock still holds the last value the user set: every write is
+    /// a plain field assignment, so there is no half-updated invariant to
+    /// distrust. Recovering the guard (instead of falling back to the defaults)
+    /// keeps `closeToBackground` honest after a panic — the old fallback read as
+    /// `true`, silently turning the close button into hide-to-background.
     #[must_use]
     pub fn snapshot(&self) -> Preferences {
         self.preferences
             .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Validates and persists a theme mode.
@@ -198,7 +204,7 @@ impl PreferenceStore {
             let mut guard = self
                 .preferences
                 .lock()
-                .map_err(|_| "preference state is poisoned".to_string())?;
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.theme = mode.to_string();
             guard.clone()
         };
@@ -216,7 +222,7 @@ impl PreferenceStore {
             let mut guard = self
                 .preferences
                 .lock()
-                .map_err(|_| "preference state is poisoned".to_string())?;
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.language = language.to_string();
             guard.clone()
         };
@@ -232,7 +238,7 @@ impl PreferenceStore {
             let mut guard = self
                 .preferences
                 .lock()
-                .map_err(|_| "preference state is poisoned".to_string())?;
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.close_to_background = value;
             guard.clone()
         };
@@ -247,7 +253,7 @@ impl PreferenceStore {
             let mut guard = self
                 .preferences
                 .lock()
-                .map_err(|_| "preference state is poisoned".to_string())?;
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.notify_on_completion = value;
             guard.clone()
         };
@@ -265,5 +271,75 @@ impl PreferenceStore {
             return Err(error);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_root(label: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "anvil-prefs-{label}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        root
+    }
+
+    fn poison(store: &PreferenceStore) {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = store.preferences.lock().expect("preference lock");
+            panic!("poison preference state");
+        }));
+        assert!(outcome.is_err(), "the panic must poison the preference lock");
+    }
+
+    #[test]
+    fn a_poisoned_store_keeps_the_user_close_preference() {
+        let root = temp_root("poison");
+        let log = HostLog::open(&root.join("logs")).expect("log");
+        let store = PreferenceStore::load(&root, &log);
+        store
+            .set_close_to_background(false)
+            .expect("set closeToBackground false");
+        poison(&store);
+
+        // The old fallback answered Preferences::default(), where
+        // closeToBackground is true: a resident-mode user would find the close
+        // button hiding instead of quitting.
+        assert!(!store.snapshot().close_to_background);
+        // Later writes must keep working too, not report a permanently poisoned
+        // store and leave settings read-only.
+        assert!(store.set_close_to_background(true).is_ok());
+        assert!(store.set_theme(THEME_DARK).is_ok());
+        assert!(store
+            .set_language(LANGUAGE_EN_US, &log)
+            .is_ok());
+        let snapshot = store.snapshot();
+        assert!(snapshot.close_to_background);
+        assert_eq!(snapshot.theme, THEME_DARK);
+        assert_eq!(snapshot.language, LANGUAGE_EN_US);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_poisoned_store_keeps_notify_and_defaults_consistent() {
+        let root = temp_root("poison-notify");
+        let log = HostLog::open(&root.join("logs")).expect("log");
+        let store = PreferenceStore::load(&root, &log);
+        store
+            .set_notify_on_completion(false)
+            .expect("set notify false");
+        poison(&store);
+        assert!(!store.snapshot().notify_on_completion);
+        assert!(store.set_notify_on_completion(true).is_ok());
+        assert!(store.snapshot().notify_on_completion);
+        std::fs::remove_dir_all(&root).ok();
     }
 }

@@ -6,8 +6,8 @@
 //! frozen geometry, the resolved theme background and the first-frame
 //! `initialization_script`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::Serialize;
 use tauri::window::Color;
@@ -40,6 +40,99 @@ pub struct PreferencesResponse {
     /// Whether finishing a turn pushes a system notification.
     #[serde(rename = "notifyOnCompletion")]
     pub notify_on_completion: bool,
+}
+
+/// The recording close question the page has to answer.
+///
+/// Kept as host state, not only as one emitted event: a hidden or reloading
+/// webview can drop the event, and the frontend polls this through
+/// `meeting_exit_prompt` so the question cannot be lost. `token` identifies one
+/// prompt so an acknowledgement cannot dismiss a later one.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExitPromptView {
+    pub recording_id: String,
+    pub state: String,
+    pub token: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ExitPrompt {
+    recording_id: String,
+    state: String,
+    token: u64,
+    acknowledged: bool,
+}
+
+/// The single open recording-exit prompt for the main window.
+#[derive(Default)]
+pub struct ExitPromptState {
+    inner: Mutex<Option<ExitPrompt>>,
+    next_token: AtomicU64,
+}
+
+impl ExitPromptState {
+    fn lock(&self) -> MutexGuard<'_, Option<ExitPrompt>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Open (or refresh) the prompt for one recording. Repeating the window
+    /// close for the same recording keeps the token; a new recording gets a
+    /// fresh one.
+    pub fn request(&self, recording_id: &str, state: &str) -> u64 {
+        let mut slot = self.lock();
+        if let Some(existing) = slot.as_mut()
+            && existing.recording_id == recording_id
+        {
+            existing.state = state.to_string();
+            return existing.token;
+        }
+        let token = self.next_token.fetch_add(1, Ordering::SeqCst) + 1;
+        *slot = Some(ExitPrompt {
+            recording_id: recording_id.to_string(),
+            state: state.to_string(),
+            token,
+            acknowledged: false,
+        });
+        token
+    }
+
+    /// The page has seen this prompt. A stale token does not acknowledge the
+    /// current one.
+    pub fn acknowledge(&self, token: u64) -> bool {
+        let mut slot = self.lock();
+        if let Some(prompt) = slot.as_mut()
+            && prompt.token == token
+        {
+            prompt.acknowledged = true;
+            return true;
+        }
+        false
+    }
+
+    /// True when this exact prompt is still open and no page has seen it.
+    #[must_use]
+    pub fn unacknowledged(&self, token: u64) -> bool {
+        self.lock()
+            .as_ref()
+            .is_some_and(|prompt| prompt.token == token && !prompt.acknowledged)
+    }
+
+    /// The prompt the page should show, if one is open.
+    #[must_use]
+    pub fn view(&self) -> Option<ExitPromptView> {
+        self.lock().as_ref().map(|prompt| ExitPromptView {
+            recording_id: prompt.recording_id.clone(),
+            state: prompt.state.clone(),
+            token: prompt.token,
+        })
+    }
+
+    pub fn clear(&self) {
+        *self.lock() = None;
+    }
 }
 
 /// Payload of the `anvil://system-theme` event.
@@ -418,4 +511,58 @@ pub fn start_system_theme_poller(handle: AppHandle) {
             let _ = handle.emit(SYSTEM_THEME_EVENT, payload);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_exit_prompt_is_acknowledged_by_token_and_cleared() {
+        let prompts = ExitPromptState::default();
+        let first = prompts.request("meeting-1", "recording");
+        assert!(prompts.unacknowledged(first));
+        assert_eq!(
+            prompts.view(),
+            Some(ExitPromptView {
+                recording_id: "meeting-1".to_string(),
+                state: "recording".to_string(),
+                token: first,
+            })
+        );
+
+        // A second close request for the same recording keeps the same prompt.
+        assert_eq!(prompts.request("meeting-1", "paused"), first);
+        assert_eq!(prompts.view().expect("view").state, "paused".to_string());
+        // An old token cannot acknowledge a newer prompt.
+        assert!(!prompts.acknowledge(first + 1));
+        assert!(prompts.unacknowledged(first));
+        assert!(prompts.acknowledge(first));
+        assert!(!prompts.unacknowledged(first));
+        assert!(prompts.view().is_some(), "acknowledgement keeps the question open");
+
+        // A different recording is a new question.
+        let second = prompts.request("meeting-2", "recording");
+        assert_ne!(second, first);
+        assert!(!prompts.acknowledge(first));
+        assert!(prompts.unacknowledged(second));
+
+        prompts.clear();
+        assert!(prompts.view().is_none());
+        assert!(!prompts.acknowledge(second));
+    }
+
+    #[test]
+    fn a_poisoned_exit_prompt_lock_does_not_wedge_the_close_path() {
+        let prompts = ExitPromptState::default();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = prompts.inner.lock().expect("prompt lock");
+            panic!("poison prompt state");
+        }));
+        let token = prompts.request("meeting-1", "recording");
+        assert!(prompts.acknowledge(token));
+        assert!(prompts.view().is_some());
+        prompts.clear();
+        assert!(prompts.view().is_none());
+    }
 }
