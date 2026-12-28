@@ -698,6 +698,27 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let browser = std::sync::Arc::new(crate::browser::Browser::new());
             browser.attach_app(app.handle().clone());
             app.manage(crate::browser::BrowserHandle(browser.clone()));
+            // ANVI-ARCH-03: the collaborative browser-session runtime (broker,
+            // credential policy, action gate, session store) is managed app
+            // state for the Anvi agent tool loop (ARCH-04) and later trusted UI
+            // wiring. Construction only opens the workspace store and policy;
+            // no tab, window, command or capability is created here, and a
+            // construction failure is logged without blocking startup.
+            let anvi_data_dir = app.state::<HostState>().config.data_dir.clone();
+            let anvi_catalog = anvi_data_dir.join("catalog.sqlite");
+            match crate::anvi::AnviBrowserRuntime::host(
+                app.handle().clone(),
+                browser.clone(),
+                anvi_data_dir,
+                Some(anvi_catalog),
+            ) {
+                Ok(runtime) => {
+                    app.manage(crate::anvi::AnviRuntimeHandle(runtime));
+                }
+                Err(error) => {
+                    crate::log::info(format!("anvi: browser runtime unavailable: {error}"));
+                }
+            }
             // A platform can move a child view without telling anyone; this
             // reads the frame back and corrects it.
             #[cfg(target_os = "macos")]

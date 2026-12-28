@@ -421,7 +421,7 @@ impl AuditEntry {
 /// Append-only audit sink. Implementations bound their retained history and
 /// intentionally expose no delete/clear method so agents cannot tamper with
 /// the audit trail.
-pub trait AuditLog {
+pub trait AuditLog: Send + Sync {
     /// Append one entry.
     fn append(&self, entry: &AuditEntry) -> Result<()>;
     /// Return up to `limit` newest entries in chronological order, capped at

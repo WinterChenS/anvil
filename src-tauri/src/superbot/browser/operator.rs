@@ -39,15 +39,24 @@
 //! [`BROWSER_OPERATOR_TIMEOUT_MS`] is shared with B3 for the dispatch deadline.
 //! No Superbot dispatch, PI-04 lifecycle or UI wiring lives here.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use anvil_browser_session::{
+    AuthDecisionKind, AuthRequiredReason, HostCredentialNotice, OperatorInbound, OperatorEvent,
+    SupervisorCommand,
+};
 use anvil_session::clock::unix_millis;
 use serde_json::{Value, json};
 use tauri::AppHandle;
 use url::Url;
 
+use super::collab::{
+    self, COLLAB_CREDENTIAL_FILLED_NOTICE, MAX_COLLAB_NOTICE_CHARS, MAX_COLLAB_SUPERVISOR_NOTICES,
+    MAX_COLLAB_WAIT_DELIVERIES, OperatorCollaboration, default_collab_auth_wait,
+};
 use super::host::{AppHost, Host, TabState, preflight_step};
 use super::observation::{self, Observation};
 use super::operator_credentials::{self, SavedCredential, SavedCredentialFill};
@@ -176,6 +185,35 @@ fn bounded_text(raw: &str, max_chars: usize) -> String {
     observation::sanitize_page_text(raw.trim(), max_chars)
         .trim()
         .to_string()
+}
+
+fn supervisor_continue_notice(instruction: Option<String>) -> String {
+    match instruction
+        .map(|text| bounded_text(&text, MAX_COLLAB_NOTICE_CHARS))
+        .filter(|text| !text.is_empty())
+    {
+        Some(text) => format!("supervisor: continue: {text}"),
+        None => String::from("supervisor: continue"),
+    }
+}
+
+fn supervisor_steer_notice(instruction: &str) -> String {
+    let cleaned = bounded_text(instruction, MAX_COLLAB_NOTICE_CHARS);
+    if cleaned.is_empty() {
+        String::from("supervisor: steer")
+    } else {
+        format!("supervisor: steer: {cleaned}")
+    }
+}
+
+fn supervisor_stop_reason(reason: Option<String>) -> String {
+    match reason
+        .map(|text| bounded_text(&text, MAX_COLLAB_NOTICE_CHARS))
+        .filter(|text| !text.is_empty())
+    {
+        Some(text) => format!("supervisor: stop: {text}"),
+        None => String::from("supervisor stopped the run"),
+    }
 }
 
 fn bounded_method(raw: &str) -> String {
@@ -670,6 +708,36 @@ pub(super) struct OperatorCore<H: Host> {
     last_login_observation: Option<Observation>,
     /// One-shot safe notice consumed by the next tool response/progress.
     saved_login_notice: Option<String>,
+    /// Optional ARCH-03 collaboration sink (opt-in). When `None` this core
+    /// keeps the exact legacy behavior (saved credential fill, forced handoff
+    /// cards and the existing tests).
+    collaboration: Option<Arc<dyn OperatorCollaboration>>,
+    /// Bounded wait for a supervisor credential decision / host credential
+    /// notice after the operator reported `auth_required` (tests use zero).
+    collab_auth_wait: Duration,
+    /// Pending collaborative auth request guarded against duplicate emission.
+    collab_auth: Option<CollabAuthPending>,
+    /// Queued bounded supervisor notices carried into the next tool response.
+    collab_notices: VecDeque<String>,
+}
+
+/// Pending collaborative auth request (request id + exact origin).
+#[derive(Debug, Clone)]
+struct CollabAuthPending {
+    request_id: String,
+    origin: String,
+}
+
+/// Outcome of one collaborative auth wait for supervisor/host deliveries.
+enum CollabAuthOutcome {
+    Filled,
+    VerificationRequired,
+    Rejected,
+    Unavailable,
+    TakeOver,
+    Cancelled,
+    Stop(Option<String>),
+    TimedOut,
 }
 
 impl<H: Host> OperatorCore<H> {
@@ -702,7 +770,285 @@ impl<H: Host> OperatorCore<H> {
             saved_login_submit_attempts: 0,
             last_login_observation: None,
             saved_login_notice: None,
+            collaboration: None,
+            collab_auth_wait: default_collab_auth_wait(),
+            collab_auth: None,
+            collab_notices: VecDeque::new(),
         }
+    }
+
+    /// Attaches the ARCH-03 collaboration sink (opt-in). Without a sink the
+    /// core keeps its exact legacy behavior and emits no collaboration events.
+    pub(super) fn with_collaboration(
+        mut self,
+        collaboration: Arc<dyn OperatorCollaboration>,
+    ) -> Self {
+        self.collaboration = Some(collaboration);
+        self
+    }
+
+    /// Sets the bounded auth wait used after emitting `auth_required` (tests
+    /// use a zero wait to fail closed without blocking).
+    pub(super) fn with_collab_auth_wait(mut self, wait: Duration) -> Self {
+        self.collab_auth_wait = wait;
+        self
+    }
+
+    fn emit_collab_event(&self, event: OperatorEvent) {
+        if let Some(collaboration) = &self.collaboration {
+            collaboration.emit_operator_event(event);
+        }
+    }
+
+    fn queue_collab_notice(&mut self, text: &str) {
+        let cleaned = bounded_text(text, MAX_COLLAB_NOTICE_CHARS);
+        if cleaned.is_empty() {
+            return;
+        }
+        while self.collab_notices.len() >= MAX_COLLAB_SUPERVISOR_NOTICES {
+            self.collab_notices.pop_front();
+        }
+        self.collab_notices.push_back(cleaned);
+    }
+
+    /// Collaboration observation hook: emits the page report, requests auth
+    /// collaboration on login/verification pages (waiting boundedly for a
+    /// supervisor decision or host credential notice) and otherwise drains one
+    /// queued supervisor command. Returns `None` when the page is handed back
+    /// to the normal response path.
+    fn handle_collab_observation(
+        &mut self,
+        method: &str,
+        observation: &Observation,
+    ) -> Option<(u16, Value)> {
+        if self.collaboration.is_none() {
+            return None;
+        }
+        let reason = if observation.has_captcha || observation.has_verification_field() {
+            Some(AuthRequiredReason::VerificationRequired)
+        } else if observation.has_password {
+            match self.saved_login_phase {
+                None => Some(AuthRequiredReason::CredentialsMissing),
+                Some(SavedLoginPhase::Done) => Some(AuthRequiredReason::ManualTakeover),
+                Some(SavedLoginPhase::Prepared | SavedLoginPhase::Submitted) => None,
+            }
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return self.handle_collab_auth(method, observation, reason);
+        }
+        self.drain_collab_inbox_once(method)
+    }
+
+    fn drain_collab_inbox_once(&mut self, method: &str) -> Option<(u16, Value)> {
+        let collaboration = self.collaboration.clone()?;
+        let Some(delivery) = collaboration.wait_for_delivery(Duration::ZERO) else {
+            return None;
+        };
+        match delivery.payload {
+            OperatorInbound::Command { command } => match command {
+                SupervisorCommand::Continue { instruction } => {
+                    let notice = supervisor_continue_notice(instruction);
+                    self.queue_collab_notice(&notice);
+                    None
+                }
+                SupervisorCommand::Steer { instruction } => {
+                    let notice = supervisor_steer_notice(&instruction);
+                    self.queue_collab_notice(&notice);
+                    None
+                }
+                SupervisorCommand::Answer { text, .. } => {
+                    let notice = format!(
+                        "supervisor: answer: {}",
+                        bounded_text(&text, MAX_COLLAB_NOTICE_CHARS)
+                    );
+                    self.queue_collab_notice(&notice);
+                    None
+                }
+                // No pending auth request: decisions cannot stop this operator.
+                SupervisorCommand::AuthDecision { .. } => None,
+                SupervisorCommand::Stop { reason } => {
+                    let reason = supervisor_stop_reason(reason);
+                    let observation = self.observation.clone();
+                    Some(self.force_handoff(method, &reason, observation))
+                }
+            },
+            OperatorInbound::HostNotice { .. } => None,
+        }
+    }
+
+    fn handle_collab_auth(
+        &mut self,
+        method: &str,
+        observation: &Observation,
+        reason: AuthRequiredReason,
+    ) -> Option<(u16, Value)> {
+        let fallback_reason = || {
+            observation
+                .requires_handoff()
+                .unwrap_or_else(|| String::from(LOGIN_HANDOFF_REASON))
+        };
+        let Some((origin, _display)) = collab::observation_site(observation) else {
+            let reason = fallback_reason();
+            return Some(self.force_handoff(method, &reason, Some(observation.clone())));
+        };
+        let request_id = collab::next_auth_request_id(&self.tab_id);
+        let Some(event) = collab::auth_required_event(observation, &request_id, reason) else {
+            let reason = fallback_reason();
+            return Some(self.force_handoff(method, &reason, Some(observation.clone())));
+        };
+        self.emit_collab_event(event);
+        self.collab_auth = Some(CollabAuthPending { request_id, origin });
+        let outcome = self.wait_collab_auth_delivery();
+        self.collab_auth = None;
+        match outcome {
+            CollabAuthOutcome::Filled => {
+                self.saved_login_phase = Some(SavedLoginPhase::Prepared);
+                self.saved_login_submit_attempts = 0;
+                self.last_login_observation = Some(observation.clone());
+                self.saved_login_notice = Some(bounded_text(
+                    &format!(
+                        "supervisor: host filled saved credential fields；{COLLAB_CREDENTIAL_FILLED_NOTICE}"
+                    ),
+                    480,
+                ));
+                None
+            }
+            CollabAuthOutcome::VerificationRequired => {
+                let reason =
+                    String::from("页面需要人工验证/接管，已保留同一页面等待用户在页面上完成验证");
+                Some(self.force_handoff(method, &reason, Some(observation.clone())))
+            }
+            CollabAuthOutcome::TakeOver => {
+                let reason = String::from("supervisor: take over，已保留同一页面供用户接管");
+                Some(self.force_handoff(method, &reason, Some(observation.clone())))
+            }
+            CollabAuthOutcome::Cancelled => {
+                let reason = String::from("supervisor canceled the auth request，已保留同一页面");
+                Some(self.force_handoff(method, &reason, Some(observation.clone())))
+            }
+            CollabAuthOutcome::Rejected => {
+                let reason = String::from(
+                    "已保存凭证被目标站点拒绝，需要 supervisor 决定；页面已保留且不再自动重试",
+                );
+                Some(self.force_handoff(method, &reason, Some(observation.clone())))
+            }
+            CollabAuthOutcome::Unavailable => {
+                let reason = String::from(
+                    "宿主无法注入凭证或页面状态已变化，页面已保留供 supervisor 决定",
+                );
+                Some(self.force_handoff(method, &reason, Some(observation.clone())))
+            }
+            CollabAuthOutcome::Stop(reason) => {
+                let reason = supervisor_stop_reason(reason);
+                Some(self.force_handoff(method, &reason, Some(observation.clone())))
+            }
+            CollabAuthOutcome::TimedOut => {
+                let base = match reason {
+                    AuthRequiredReason::VerificationRequired => String::from(
+                        "页面需要人工验证/接管，等待 supervisor 决定超时，已保留同一页面供用户接管",
+                    ),
+                    _ => String::from(
+                        "等待 supervisor 凭证决定或宿主凭证填写超时，已保留同一页面供用户接管",
+                    ),
+                };
+                let reason = self.saved_credential_handoff_reason(&base);
+                Some(self.force_handoff(method, &reason, Some(observation.clone())))
+            }
+        }
+    }
+
+    fn wait_collab_auth_delivery(&mut self) -> CollabAuthOutcome {
+        let Some(pending) = self.collab_auth.clone() else {
+            return CollabAuthOutcome::TimedOut;
+        };
+        let deadline = Instant::now() + self.collab_auth_wait;
+        let mut processed = 0usize;
+        loop {
+            if processed >= MAX_COLLAB_WAIT_DELIVERIES {
+                return CollabAuthOutcome::TimedOut;
+            }
+            let Some(collaboration) = self.collaboration.clone() else {
+                return CollabAuthOutcome::TimedOut;
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Some(delivery) = collaboration.wait_for_delivery(remaining) else {
+                return CollabAuthOutcome::TimedOut;
+            };
+            processed = processed.saturating_add(1);
+            match delivery.payload {
+                OperatorInbound::HostNotice { notice } => match notice {
+                    HostCredentialNotice::CredentialFilled {
+                        request_id,
+                        origin,
+                        ..
+                    } => {
+                        if origin == pending.origin || request_id.as_str() == pending.request_id {
+                            return CollabAuthOutcome::Filled;
+                        }
+                    }
+                    HostCredentialNotice::CredentialUnavailable {
+                        request_id,
+                        origin,
+                        ..
+                    } => {
+                        if origin == pending.origin || request_id.as_str() == pending.request_id {
+                            return CollabAuthOutcome::Unavailable;
+                        }
+                    }
+                    HostCredentialNotice::CredentialRejected { request_id, origin } => {
+                        if origin == pending.origin || request_id.as_str() == pending.request_id {
+                            return CollabAuthOutcome::Rejected;
+                        }
+                    }
+                    HostCredentialNotice::VerificationRequired {
+                        request_id,
+                        origin,
+                        ..
+                    } => {
+                        if origin == pending.origin || request_id.as_str() == pending.request_id {
+                            return CollabAuthOutcome::VerificationRequired;
+                        }
+                    }
+                },
+                OperatorInbound::Command { command } => match command {
+                    SupervisorCommand::Stop { reason } => {
+                        return CollabAuthOutcome::Stop(reason);
+                    }
+                    SupervisorCommand::AuthDecision { decision, .. } => match decision {
+                        AuthDecisionKind::TakeOver => return CollabAuthOutcome::TakeOver,
+                        AuthDecisionKind::Cancel => return CollabAuthOutcome::Cancelled,
+                        AuthDecisionKind::UseVault | AuthDecisionKind::AskUser => {}
+                    },
+                    SupervisorCommand::Continue { instruction } => {
+                        let notice = supervisor_continue_notice(instruction);
+                        self.queue_collab_notice(&notice);
+                    }
+                    SupervisorCommand::Steer { instruction } => {
+                        let notice = supervisor_steer_notice(&instruction);
+                        self.queue_collab_notice(&notice);
+                    }
+                    SupervisorCommand::Answer { text, .. } => {
+                        let notice = format!(
+                            "supervisor: answer: {}",
+                            bounded_text(&text, MAX_COLLAB_NOTICE_CHARS)
+                        );
+                        self.queue_collab_notice(&notice);
+                    }
+                },
+            }
+        }
+    }
+
+    /// Reports the child's structured terminal outcome to the collaboration
+    /// sink when attached. Returns `false` in legacy mode (no sink attached).
+    pub(super) fn report_collaboration_terminal(&self, outcome: &str, text: &str) -> bool {
+        let Some(collaboration) = &self.collaboration else {
+            return false;
+        };
+        collaboration.emit_operator_event(collab::terminal_event(outcome, text));
+        true
     }
 
     pub(super) fn tab_id(&self) -> &str {
@@ -861,6 +1207,14 @@ impl<H: Host> OperatorCore<H> {
             steps: self.steps,
             notice: notice.map(|text| bounded_text(text, 160)),
         });
+        if let Some(collaboration) = &self.collaboration {
+            collaboration.emit_operator_event(collab::progress_event(
+                method,
+                ok,
+                observation,
+                notice,
+            ));
+        }
     }
 
     fn handoff_payload(&mut self, method: &str, reason: &str) -> (u16, Value) {
@@ -904,6 +1258,7 @@ impl<H: Host> OperatorCore<H> {
     ) -> (u16, Value) {
         if let Some(observation) = observation {
             if observation.has_password
+                && self.collaboration.is_none()
                 && let Some(request) = observation.credential_request("", unix_millis())
             {
                 self.credential_request = Some(request);
@@ -957,7 +1312,18 @@ impl<H: Host> OperatorCore<H> {
         observation: &Observation,
         refreshed: bool,
     ) -> (u16, Value) {
-        let notice = self.saved_login_notice.take();
+        let mut notice_parts: Vec<String> = Vec::new();
+        if let Some(notice) = self.saved_login_notice.take() {
+            notice_parts.push(notice);
+        }
+        while let Some(notice) = self.collab_notices.pop_front() {
+            notice_parts.push(notice);
+        }
+        let notice = if notice_parts.is_empty() {
+            None
+        } else {
+            Some(bounded_text(&notice_parts.join("；"), 480))
+        };
         let prefix = match notice.as_deref() {
             Some(notice) => format!("browser: {method} ok step={} ({notice})", self.steps),
             None => format!("browser: {method} ok step={}", self.steps),
@@ -993,9 +1359,14 @@ impl<H: Host> OperatorCore<H> {
         method: &str,
         observation: Observation,
     ) -> Option<(u16, Value)> {
+        if let Some(collaboration) = &self.collaboration {
+            collaboration.emit_operator_event(collab::page_report_event(&observation));
+        }
         if observation.has_password {
             self.note_saved_credential_presence(&observation);
-            if let Some(request) = observation.credential_request("", unix_millis()) {
+            if self.collaboration.is_none()
+                && let Some(request) = observation.credential_request("", unix_millis())
+            {
                 self.credential_request = Some(request);
             }
             self.last_login_observation = Some(observation.clone());
@@ -1004,6 +1375,11 @@ impl<H: Host> OperatorCore<H> {
         self.observation = Some(observation.clone());
         if let Some(reason) = self.host_block_reason() {
             return Some(self.force_handoff(method, &reason, None));
+        }
+        if self.collaboration.is_some()
+            && let Some(response) = self.handle_collab_observation(method, &observation)
+        {
+            return Some(response);
         }
         let phase = self.saved_login_phase;
         if observation.has_captcha {
@@ -1124,16 +1500,29 @@ impl<H: Host> OperatorCore<H> {
         latest: &Observation,
     ) -> (u16, Value) {
         let reason = self.saved_credential_handoff_reason(reason);
-        let fresh = if latest.has_password {
-            latest.credential_request("", unix_millis())
+        if let Some(collaboration) = &self.collaboration {
+            if reason == SAVED_LOGIN_SUBMIT_CAP_REASON {
+                let request_id = collab::next_auth_request_id(&self.tab_id);
+                if let Some(event) = collab::auth_required_event(
+                    latest,
+                    &request_id,
+                    AuthRequiredReason::CredentialsRejected,
+                ) {
+                    collaboration.emit_operator_event(event);
+                }
+            }
         } else {
-            self.last_login_observation
-                .as_ref()
-                .filter(|observation| observation.has_password)
-                .and_then(|observation| observation.credential_request("", unix_millis()))
-        };
-        if let Some(request) = fresh {
-            self.credential_request = Some(request);
+            let fresh = if latest.has_password {
+                latest.credential_request("", unix_millis())
+            } else {
+                self.last_login_observation
+                    .as_ref()
+                    .filter(|observation| observation.has_password)
+                    .and_then(|observation| observation.credential_request("", unix_millis()))
+            };
+            if let Some(request) = fresh {
+                self.credential_request = Some(request);
+            }
         }
         self.force_handoff(method, &reason, Some(latest.clone()))
     }
@@ -1593,7 +1982,9 @@ impl<H: Host> OperatorCore<H> {
             }
             // Still a login page: keep the freshest credential request from
             // the real login form; the model judges the result.
-            if let Some(request) = after.credential_request("", unix_millis()) {
+            if self.collaboration.is_none()
+                && let Some(request) = after.credential_request("", unix_millis())
+            {
                 self.credential_request = Some(request);
             }
             self.last_login_observation = Some(after.clone());
@@ -1648,17 +2039,43 @@ impl<H: Host + Send + 'static> OperatorSession<H> {
         data_dir: &Path,
         credential_database: Option<PathBuf>,
     ) -> Result<Self, String> {
+        Self::prepare_inner(host, data_dir, credential_database, None)
+    }
+
+    /// Like [`Self::prepare_with_credentials`] but attaches the ARCH-03
+    /// collaboration sink so an operator mounted on the persistent Anvi
+    /// session tab forwards sanitized events and polls supervisor/host
+    /// deliveries. Without a sink the legacy behavior is unchanged.
+    pub(super) fn prepare_with_collaboration(
+        host: H,
+        data_dir: &Path,
+        credential_database: Option<PathBuf>,
+        collaboration: Arc<dyn OperatorCollaboration>,
+    ) -> Result<Self, String> {
+        Self::prepare_inner(host, data_dir, credential_database, Some(collaboration))
+    }
+
+    fn prepare_inner(
+        host: H,
+        data_dir: &Path,
+        credential_database: Option<PathBuf>,
+        collaboration: Option<Arc<dyn OperatorCollaboration>>,
+    ) -> Result<Self, String> {
         let tab_id = host.tab_id().to_string();
         if tab_id.trim().is_empty() {
             let mut host = host;
             host.cleanup(&tab_id, false);
             return Err("browser operator: owned tab id is empty".to_string());
         }
-        let core = Arc::new(Mutex::new(OperatorCore::with_credentials(
+        let mut core = OperatorCore::with_credentials(
             host,
             Limits::default(),
             credential_database,
-        )));
+        );
+        if let Some(collaboration) = collaboration {
+            core = core.with_collaboration(collaboration);
+        }
+        let core = Arc::new(Mutex::new(core));
         let fail = |core: &Arc<Mutex<OperatorCore<H>>>, tab_id: &str| {
             let mut guard = core
                 .lock()
@@ -1759,6 +2176,12 @@ impl<H: Host + Send + 'static> OperatorSession<H> {
     /// Whether an exact-origin saved credential exists for this task.
     pub(super) fn saved_credential_present(&self) -> bool {
         self.lock_core().saved_credential_present()
+    }
+
+    /// Reports the child's structured terminal outcome (`done|blocked|failed`)
+    /// to the collaboration sink when attached. Returns `false` in legacy mode.
+    pub(super) fn report_collaboration_terminal(&self, outcome: &str, text: &str) -> bool {
+        self.lock_core().report_collaboration_terminal(outcome, text)
     }
 
     /// Snapshot of the forced handoff + credential request. Idempotent: the

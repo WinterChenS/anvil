@@ -21,7 +21,7 @@ const MAX_CREDENTIAL_FIELD_PLACEHOLDER_CHARS: usize = 80;
 
 /// 观察字段到当前 DOM 引用的确定性映射槽（宿主内部使用，不含任何值）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct CredentialFieldSlot {
+pub(crate) struct CredentialFieldSlot {
     pub key: String,
     pub field_type: &'static str,
     pub label: String,
@@ -32,7 +32,7 @@ pub(super) struct CredentialFieldSlot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct RefEntry {
+pub(crate) struct RefEntry {
     pub id: String,
     pub tag: String,
     pub role: String,
@@ -108,13 +108,13 @@ fn compact_ref_json(entry: &RefEntry) -> Value {
 /// Host actions bind to this guard so a new document or reassigned snapshot
 /// cannot be mistaken for the observation the planner acted on.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PageGuard {
+pub(crate) struct PageGuard {
     pub document_id: String,
     pub snapshot_id: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct Observation {
+pub(crate) struct Observation {
     pub url: String,
     pub title: String,
     pub focused: String,
@@ -127,7 +127,7 @@ pub(super) struct Observation {
 }
 
 /// 去掉控制字符、替换尖括号并截断，防止页面文本逃逸资料围栏。
-pub(super) fn sanitize_page_text(raw: &str, max_chars: usize) -> String {
+pub(crate) fn sanitize_page_text(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut count = 0usize;
     let mut last_space = false;
@@ -178,7 +178,7 @@ struct CredentialFieldDraft {
 /// 从观察 URL 解析登录站点：只接受 http/https，拒绝 userinfo、空主机和
 /// 无法解析的地址；`site` 是用于提交校验的来源，`displaySite` 面向界面显示。
 /// 与凭证提交校验共用同一个 host 规范化器。
-pub(super) fn credential_site(raw_url: &str) -> Option<(String, String)> {
+pub(crate) fn credential_site(raw_url: &str) -> Option<(String, String)> {
     crate::superbot::credential::canonical_origin(raw_url)
 }
 
@@ -319,7 +319,7 @@ fn credential_field_from_ref(entry: &RefEntry) -> Option<CredentialFieldDraft> {
 
 /// 宿主结构性判定：该引用是否是可作为登录账号/密码字段的输入控件（不含
 /// 验证码/普通备注字段），供模型驱动的 login press Enter 结构校验复用。
-pub(super) fn is_login_input_ref(entry: &RefEntry) -> bool {
+pub(crate) fn is_login_input_ref(entry: &RefEntry) -> bool {
     credential_field_from_ref(entry).is_some_and(|draft| {
         matches!(draft.kind, "password" | "email" | "tel" | "username" | "account")
     })
@@ -405,7 +405,7 @@ impl Observation {
     }
 
     /// 从一次 bridge 成功/失败响应构造观察。
-    pub(super) fn from_reply(reply: &Value, limits: &Limits) -> Self {
+    pub(crate) fn from_reply(reply: &Value, limits: &Limits) -> Self {
         let mut observation = Self::default();
         if let Some(post_state) = reply.get("post_state").filter(|value| value.is_object()) {
             observation.from_post_state(post_state);
@@ -476,7 +476,7 @@ impl Observation {
 
     /// Host-side guard for dedicated page actions; only present when both the
     /// document and snapshot identities were reported by the page runtime.
-    pub(super) fn page_guard(&self) -> Option<PageGuard> {
+    pub(crate) fn page_guard(&self) -> Option<PageGuard> {
         if self.document_id.is_empty() || self.snapshot_id.is_empty() {
             return None;
         }
@@ -549,7 +549,7 @@ impl Observation {
     }
 
     /// 观察中是否存在验证码/二次验证类输入字段（宿主自动登录资格判定）。
-    pub(super) fn has_verification_field(&self) -> bool {
+    pub(crate) fn has_verification_field(&self) -> bool {
         self.refs.iter().any(|entry| {
             credential_field_from_ref(entry).is_some_and(|draft| {
                 matches!(draft.kind, "otp" | "code")

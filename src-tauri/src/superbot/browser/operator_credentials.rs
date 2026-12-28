@@ -24,9 +24,17 @@ use super::plan::Step;
 use crate::superbot::credential;
 
 /// Bounded ciphertext blob read from the catalog credential store.
-pub(super) const MAX_SAVED_CREDENTIAL_CIPHERTEXT_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_SAVED_CREDENTIAL_CIPHERTEXT_BYTES: usize = 256 * 1024;
 /// Bounded decrypted payload before strict JSON parsing.
-pub(super) const MAX_SAVED_CREDENTIAL_PLAINTEXT_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_SAVED_CREDENTIAL_PLAINTEXT_BYTES: usize = 256 * 1024;
+/// Payload contract bounds shared with the Anvi credential policy (ARCH-03).
+pub(crate) const MAX_SAVED_PAYLOAD_FIELDS: usize = MAX_PAYLOAD_FIELDS;
+/// Maximum characters of one saved credential field key.
+pub(crate) const MAX_SAVED_FIELD_KEY_CHARS: usize = MAX_PAYLOAD_FIELD_KEY_CHARS;
+/// Maximum characters of one saved credential field value.
+pub(crate) const MAX_SAVED_VALUE_CHARS: usize = MAX_PAYLOAD_VALUE_CHARS;
+/// Maximum total characters across all saved credential field values.
+pub(crate) const MAX_SAVED_TOTAL_VALUE_CHARS: usize = MAX_PAYLOAD_TOTAL_CHARS;
 
 const MAX_PAYLOAD_FIELD_KEY_CHARS: usize = credential::MAX_FIELD_KEY_CHARS;
 const MAX_PAYLOAD_VALUE_CHARS: usize = credential::MAX_VALUE_CHARS;
@@ -34,17 +42,18 @@ const MAX_PAYLOAD_TOTAL_CHARS: usize = credential::MAX_TOTAL_VALUE_CHARS;
 const MAX_PAYLOAD_SITE_CHARS: usize = credential::MAX_SITE_CHARS;
 const MAX_PAYLOAD_REQUEST_ID_CHARS: usize = credential::MAX_REQUEST_ID_CHARS;
 const MAX_CREDENTIAL_FIELDS: usize = credential::MAX_CREDENTIAL_FIELDS;
+const MAX_PAYLOAD_FIELDS: usize = credential::MAX_CREDENTIAL_FIELDS;
 
 /// Host-only decrypted saved credential. Deliberately not `Debug`/`Serialize`
 /// so values can never be rendered into snapshots, events or logs.
-pub(super) struct SavedCredential {
+pub(crate) struct SavedCredential {
     site: String,
     fields: BTreeMap<String, String>,
 }
 
 /// One host fill slot: observed ref + saved value (plaintext in host memory only).
 /// Deliberately not `Debug`/`Serialize`.
-pub(super) struct SavedCredentialFill {
+pub(crate) struct SavedCredentialFill {
     pub key: String,
     pub field_type: &'static str,
     pub ref_id: String,
@@ -55,7 +64,7 @@ pub(super) struct SavedCredentialFill {
 
 /// Safe rejection class (contains no credential or payload details).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SavedCredentialRejection {
+pub(crate) enum SavedCredentialRejection {
     NotLoginPage,
     OriginMismatch,
     CaptchaPresent,
@@ -71,6 +80,11 @@ pub(super) enum SavedCredentialRejection {
 /// Saved identity aliases that may fill a single observed identity slot when
 /// the exact key is not present (for example an inline `account` credential
 /// reused on an `email` or `username` login form).
+/// Shared payload key rule for the Anvi credential policy (ARCH-03).
+pub(crate) fn saved_field_key_allowed(raw: &str) -> bool {
+    credential::field_key_allowed(raw)
+}
+
 fn is_identity_key(key: &str) -> bool {
     matches!(key, "account" | "username" | "email" | "phone")
 }
@@ -138,7 +152,7 @@ impl SavedCredential {
     /// ciphertext/plaintext, decrypt failure, malformed JSON, wrong payload
     /// site or any bound violation returns `None` (safe fallback); no error
     /// detail is ever surfaced or logged.
-    pub(super) fn load_for_origin(
+    pub(crate) fn load_for_origin(
         catalog_database: Option<&Path>,
         origin: &str,
     ) -> Option<Self> {
@@ -174,7 +188,7 @@ impl SavedCredential {
     }
 
     /// Load the saved credential matching the observation URL's exact origin.
-    pub(super) fn for_observation(
+    pub(crate) fn for_observation(
         catalog_database: Option<&Path>,
         observation: &Observation,
     ) -> Option<Self> {
@@ -182,13 +196,13 @@ impl SavedCredential {
         Self::load_for_origin(catalog_database, &origin)
     }
 
-    pub(super) fn site(&self) -> &str {
+    pub(crate) fn site(&self) -> &str {
         &self.site
     }
 
     /// Host-only field map accessor for future host uses/tests; values must
     /// never be serialized, logged or returned to the model.
-    pub(super) fn fields(&self) -> &BTreeMap<String, String> {
+    pub(crate) fn fields(&self) -> &BTreeMap<String, String> {
         &self.fields
     }
 
@@ -198,7 +212,7 @@ impl SavedCredential {
     /// verification pages, requires every required observed slot to be present
     /// and mapped to an observed ref, rejects extra saved keys and any saved
     /// value whose slot has no observed ref (fail closed).
-    pub(super) fn fill_refs_for_observation(
+    pub(crate) fn fill_refs_for_observation(
         &self,
         observation: &Observation,
     ) -> Result<Vec<SavedCredentialFill>, SavedCredentialRejection> {

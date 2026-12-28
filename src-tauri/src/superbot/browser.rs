@@ -8,10 +8,14 @@
 //! preconditions fail closed instead of falling back to any external Pi,
 //! shared tab or synthetic success.
 
+#[allow(dead_code)]
+pub(crate) mod collab;
+#[cfg(test)]
+mod collab_tests;
 mod control;
-mod host;
+pub(crate) mod host;
 mod native;
-mod observation;
+pub(crate) mod observation;
 // B2 host-bound `browser-operator` tool session (loopback tool server,
 // generated agent/extension/binding). Covered here by fake-host and loopback
 // tests; the production caller arrives with the B3 native browser dispatch,
@@ -19,13 +23,13 @@ mod observation;
 #[allow(dead_code)]
 pub(crate) mod operator;
 #[allow(dead_code)]
-mod operator_credentials;
+pub(crate) mod operator_credentials;
 #[allow(dead_code)]
 mod operator_extension;
 #[allow(dead_code)]
 mod operator_server;
 mod pi;
-mod plan;
+pub(crate) mod plan;
 mod runner;
 
 #[cfg(test)]
@@ -60,9 +64,9 @@ pub(super) const MAX_GOAL_CHARS: usize = 4000;
 
 /// Bounds shared by planning, observation and the host adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Limits {
+pub(crate) struct Limits {
     /// Maximum refs carried into one observation / prompt.
-    pub max_refs: usize,
+    pub(crate) max_refs: usize,
     /// Maximum entries the model may plan.
     pub max_plan_steps: usize,
     /// Maximum steps the host executes in one validated batch.

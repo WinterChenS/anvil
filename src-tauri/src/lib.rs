@@ -26,6 +26,7 @@
 //! modules here are platform-neutral except `system_theme` (registry read).
 
 pub mod assets;
+pub mod anvi;
 pub mod catalog;
 pub mod channels;
 pub mod commands;

@@ -105,7 +105,7 @@ const SENSITIVE_KEYWORDS: &[&str] = &[
 const CAPTCHA_KEYWORDS: &[&str] = &["验证码", "人机验证", "安全验证", "captcha", "recaptcha"];
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct Step {
+pub(crate) struct Step {
     pub method: String,
     pub params: Value,
     pub tab_id: String,
@@ -298,7 +298,7 @@ fn non_empty_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty())
 }
 
-pub(super) fn validate_params(method: &str, params: &Value) -> Result<(), String> {
+pub(crate) fn validate_params(method: &str, params: &Value) -> Result<(), String> {
     let object = params
         .as_object()
         .ok_or_else(|| "params 必须是对象".to_string())?;

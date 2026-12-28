@@ -32,23 +32,23 @@ const POINTER_MODE_TIMEOUT: Duration = Duration::from_millis(900);
 /// pane and reports its rect through `browser_bounds`, and only then does the
 /// host spawn the child webview. 3 s is one grace window, never a per-step
 /// sleep or retry loop.
-pub(super) const PANEL_ATTACH_WAIT: Duration = Duration::from_secs(3);
-pub(super) const PANEL_ATTACH_POLL: Duration = Duration::from_millis(25);
+pub(crate) const PANEL_ATTACH_WAIT: Duration = Duration::from_secs(3);
+pub(crate) const PANEL_ATTACH_POLL: Duration = Duration::from_millis(25);
 
 /// Bound the post-navigation wait for the new document to commit before the
 /// operator's observation/action. A page that never commits inside this bound
 /// is reported as unconfirmed instead of observing the previous document.
-pub(super) const NAVIGATION_COMMIT_WAIT: Duration = Duration::from_secs(15);
+pub(crate) const NAVIGATION_COMMIT_WAIT: Duration = Duration::from_secs(15);
 
 /// Shorter bound when an observation or non-navigation action finds an earlier
 /// navigation still pending: it returns a transient/tool error rather than
 /// reading the previous document or stalling every retry for the full bound.
-pub(super) const PENDING_NAVIGATION_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const PENDING_NAVIGATION_GRACE: Duration = Duration::from_secs(2);
 
 /// Bounded window after a click/fill/press for the page's `pagehide` report to
 /// arrive when the action started a navigation. A plain UI click never
 /// navigates and must not pay the full commit bound.
-pub(super) const ACTION_NAVIGATION_START_WAIT: Duration = Duration::from_millis(250);
+pub(crate) const ACTION_NAVIGATION_START_WAIT: Duration = Duration::from_millis(250);
 
 /// Host-owned placeholder page opened in a fresh dedicated tab. A real file
 /// document (not `about:blank`) is required on macOS: the embedded WKWebView
@@ -64,7 +64,7 @@ const DEDICATED_BLANK_PAGE_RELATIVE: &[&str] = &["superbot", "browser", "dedicat
 /// return its `file://` URL. Refuses a planted symlink/non-regular leaf so a
 /// link can never redirect this host write; the stable file is rewritten per
 /// dedicated task and never exposed to the model as a navigation target.
-pub(super) fn dedicated_blank_page_url(data_dir: &Path) -> Result<String, String> {
+pub(crate) fn dedicated_blank_page_url(data_dir: &Path) -> Result<String, String> {
     if data_dir.as_os_str().is_empty() {
         return Err("browser operator: data directory is unavailable".to_string());
     }
@@ -116,7 +116,7 @@ pub(super) fn dedicated_blank_page_url(data_dir: &Path) -> Result<String, String
 
 /// Wait for the pane to attach its child webview within one deadline. A
 /// bounded state wait: returns immediately when the view is already open.
-pub(super) fn wait_for_attached_view(
+pub(crate) fn wait_for_attached_view(
     deadline: Instant,
     mut is_open: impl FnMut() -> bool,
 ) -> bool {
@@ -132,7 +132,7 @@ pub(super) fn wait_for_attached_view(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum TabState {
+pub(crate) enum TabState {
     Ready,
     /// 面板/窗口不可见：暂停网页动作（不是用户主动接管）。
     Hidden(String),
@@ -189,7 +189,7 @@ pub(super) fn select_created_tab(
 }
 
 /// 校验一个标签仍是本任务拥有的专属隔离活动标签。
-pub(super) fn tab_gate(
+pub(crate) fn tab_gate(
     payload: &Value,
     owned_tab_id: &str,
     requested_tab_id: &str,
@@ -226,7 +226,7 @@ pub(super) fn tab_gate(
 }
 
 /// 窗口可见性判定：读取失败按不可见处理（fail-closed），不能默认安全。
-pub(super) fn visibility_block(
+pub(crate) fn visibility_block(
     visible: &Result<bool, String>,
     minimized: &Result<bool, String>,
 ) -> Option<String> {
@@ -255,7 +255,7 @@ fn previous_owned_tab(previous: Option<&str>) -> Option<&str> {
 }
 
 /// 单步执行前再次校验目标归属与参数权限，越界则拒绝调用 bridge。
-pub(super) fn preflight_step(owned_tab_id: &str, step: &Step) -> Result<(), String> {
+pub(crate) fn preflight_step(owned_tab_id: &str, step: &Step) -> Result<(), String> {
     if step.tab_id != owned_tab_id {
         return Err(format!(
             "步骤 tabId {} 不属于本任务的专属标签 {owned_tab_id}",
@@ -284,7 +284,7 @@ pub(super) fn method_uses_page_guard(method: &str) -> bool {
 /// pinned by the host and, for page actions, the host-injected `__guard`
 /// binds the action to the document/snapshot from the latest observation.
 /// Model-supplied `__guard` is rejected earlier by `plan::parse_plan_output`.
-pub(super) fn step_params_for_target(
+pub(crate) fn step_params_for_target(
     step: &Step,
     target: &BrowserTarget,
     guard: Option<&PageGuard>,
@@ -420,6 +420,44 @@ impl AppHost {
             // 走下方新建路径；若面板本身不可用则在新建路径 fail-closed。
         }
         Self::prepare_fresh(app, browser, &data_dir)
+    }
+
+    /// Attach the operator to an already-created owned isolated tab (`tab_id`)
+    /// without creating a new tab: re-select only that exact tab id with the
+    /// isolated profile proof (`rebind_dedicated_tab`), emit the existing pane
+    /// show event and wait (bounded) for the pane to attach the view. Fails
+    /// closed when the exact tab is gone, not isolated, or the pane cannot
+    /// attach it; never falls back to another tab or `active_tab`.
+    pub(super) fn attach_existing(app: &AppHandle, tab_id: &str) -> Result<Self, String> {
+        let tab_id = tab_id.trim();
+        if tab_id.is_empty() {
+            return Err("browser operator: owned tab id is empty".to_string());
+        }
+        let browser = app
+            .try_state::<BrowserHandle>()
+            .map(|handle| handle.get())
+            .ok_or_else(|| "浏览器运行时尚未就绪".to_string())?;
+        let (target, url) = browser
+            .rebind_dedicated_tab(app, tab_id)
+            .map_err(|_| "既有专属标签不可用或不属于本任务".to_string())?;
+        let _ = app.emit(
+            SHOW_EVENT,
+            json!({
+                "url": url,
+                "tabId": target.tab_id,
+                "profile": target.profile.as_str(),
+            }),
+        );
+        let deadline = Instant::now() + PANEL_ATTACH_WAIT;
+        if !wait_for_attached_view(deadline, || browser.target_is_open(&target)) {
+            return Err("浏览器面板未在限定时间内挂载既有专属标签".to_string());
+        }
+        Ok(Self {
+            app: app.clone(),
+            browser,
+            target,
+            page_guard: None,
+        })
     }
 
     fn prepare_fresh(

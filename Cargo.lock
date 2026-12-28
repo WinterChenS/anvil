@@ -68,6 +68,7 @@ name = "anvil"
 version = "0.1.0"
 dependencies = [
  "anvil-agent",
+ "anvil-browser-session",
  "anvil-catalog",
  "anvil-paths",
  "anvil-session",
