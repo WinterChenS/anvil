@@ -1,4 +1,4 @@
-// Current Super Bot busy operation → its quiet placeholder emoji.
+// Current Anvi busy operation → its quiet placeholder emoji.
 //
 // The host snapshot is the only source: live tasks (queued/running/
 // awaiting_approval) are ranked deterministically, then the chosen task's kind

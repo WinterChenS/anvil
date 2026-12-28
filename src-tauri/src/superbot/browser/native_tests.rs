@@ -1670,7 +1670,7 @@ fn browser_dispatch_rejections_fail_before_any_process_or_gate_bypass() {
     request.agent = BROWSER_OPERATOR_AGENT.to_string();
     request.mode = DispatchMode::Sync;
     let error = subagent::dispatch(&state, &request, None).expect_err("generic browser-role");
-    assert!(error.contains("generic Super Bot dispatch"), "{error}");
+    assert!(error.contains("generic Anvi dispatch"), "{error}");
 
     // Model/thinking, brief, label and timeout validation all fail before gate.
     for bad_model in [

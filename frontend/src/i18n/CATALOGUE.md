@@ -1186,22 +1186,22 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `connectors.probe.what.readPageBody` | 读取页面正文 | Reading the page body |
 | `connectors.probe.what.createPage` | 新建页面 | Creating the page |
 | `channels.type.dingtalkBot` | 钉钉机器人 | DingTalk bot |
-| `nav.superbot` | 超级 Bot | Super Bot |
+| `nav.superbot` | Anvi | Anvi |
 | `nav.botSettings` | Bot 设置 | Bot settings |
 | `nav.restoreLegacy` | 恢复原导航 | Restore original navigation |
-| `nav.restoreSuperbot` | 恢复超级 Bot 导航 | Use Super Bot navigation |
-| `page.superbot.title` | 超级 Bot | Super Bot |
-| `crumb.superbot` | 超级 Bot | Super Bot |
+| `nav.restoreSuperbot` | 恢复 Anvi 导航 | Use Anvi navigation |
+| `page.superbot.title` | Anvi | Anvi |
+| `crumb.superbot` | Anvi | Anvi |
 | `superbot.subtitle` | 常驻的跨工作协调入口。默认启用但保持空闲，发送消息后才启动本机 Pi；主动跟进默认关闭。 | A persistent, cross-project coordinator. Enabled by default but idle; local Pi starts only when you send, and proactive follow-ups are off by default. |
-| `superbot.loading` | 正在读取超级 Bot 状态… | Reading Super Bot state… |
-| `superbot.readFailed` | 读取超级 Bot 状态失败：{message} | Could not read Super Bot state: {message} |
+| `superbot.loading` | 正在读取 Anvi 状态… | Reading Anvi state… |
+| `superbot.readFailed` | 读取 Anvi 状态失败：{message} | Could not read Anvi state: {message} |
 | `superbot.refreshFailed` | 刷新失败，下面显示的是上次读取的状态：{message} | Refresh failed; showing the last state read: {message} |
-| `superbot.hostUnavailable` | 未连接桌面宿主，无法读取超级 Bot 状态。 | The desktop host is not connected, so Super Bot state cannot be read. |
+| `superbot.hostUnavailable` | 未连接桌面宿主，无法读取 Anvi 状态。 | The desktop host is not connected, so Anvi state cannot be read. |
 | `superbot.retry` | 重试 | Retry |
-| `superbot.disabled.title` | 超级 Bot 未启用 | Super Bot is disabled |
+| `superbot.disabled.title` | Anvi 未启用 | Anvi is disabled |
 | `superbot.disabled.body` | 启用后才会启动本机 Pi、调度任务和写入记录；停用会立即停止自动工作并保留已有记录。 | Enabling starts local Pi, schedules tasks and records activity; disabling stops automatic work immediately and keeps existing records. |
-| `superbot.enable` | 启用超级 Bot | Enable Super Bot |
-| `superbot.busy` | 超级 Bot 正在工作 | Super Bot is working |
+| `superbot.enable` | 启用 Anvi | Enable Anvi |
+| `superbot.busy` | Anvi 正在工作 | Anvi is working |
 | `superbot.thinking` | 正在处理… | Working… |
 | `superbot.status.disabled` | 未启用 | Off |
 | `superbot.status.ready` | 已启用 | Ready |
@@ -1216,16 +1216,16 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.idle.invalid` | 空闲分钟数必须是 1 到 1440 的整数。 | Idle minutes must be a whole number from 1 to 1440. |
 | `superbot.timeline.title` | 时间线 | Timeline |
 | `superbot.timeline.empty` | 还没有消息。输入一条消息开始，或等待主动跟进。 | No messages yet. Send one to start, or wait for a proactive follow-up. |
-| `superbot.welcome.title` | 和超级 Bot 聊聊 | Chat with Super Bot |
+| `superbot.welcome.title` | 和 Anvi 聊聊 | Chat with Anvi |
 | `superbot.welcome.body` | 它常驻在这里帮你协调任务、跟进进展，并在需要时请求你确认。直接输入一条消息开始。 | It stays here to coordinate tasks, follow up on progress and ask for your confirmation when needed. Type a message to start. |
 | `superbot.starter.models` | 列出可用的模型 | List the available models |
 | `superbot.starter.bots` | 查看我的 Bot 列表 | Show my bots |
 | `superbot.starter.tasks` | 检查进行中的任务 | Check active tasks |
 | `superbot.role.user` | 你 | You |
-| `superbot.role.assistant` | 超级 Bot | Super Bot |
+| `superbot.role.assistant` | Anvi | Anvi |
 | `superbot.role.followup` | 主动跟进 | Proactive follow-up |
 | `superbot.role.system` | 系统 | System |
-| `superbot.composer.label` | 给超级 Bot 的消息 | Message to Super Bot |
+| `superbot.composer.label` | 给 Anvi 的消息 | Message to Anvi |
 | `superbot.send` | 发送 | Send |
 | `superbot.stop` | 停止 | Stop |
 | `superbot.menu.label` | 消息操作 | Message actions |
@@ -1248,7 +1248,7 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.attachment.download` | 下载 {name} | Download {name} |
 | `superbot.reaction.remove` | 移除回应 {emoji} | Remove reaction {emoji} |
 | `superbot.jump.latest` | 回到最新 | Jump to latest |
-| `superbot.send.disabledHint` | 启用后才能发送。 | Enable Super Bot to send. |
+| `superbot.send.disabledHint` | 启用后才能发送。 | Enable Anvi to send. |
 | `superbot.composer.addAttachment` | 添加文件或文件夹 | Add files or folders |
 | `superbot.composer.attachmentsLabel` | 已添加的附件 | Attached files |
 | `superbot.composer.dropHint` | 松开即可添加附件 | Drop to attach files |
@@ -1390,7 +1390,7 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.side.goals.delete` | 删除 | Delete |
 | `superbot.side.goals.actionError` | 操作失败：{message} | Action failed: {message} |
 | `superbot.side.goals.unknownError` | 宿主未返回错误信息 | the host returned no error detail |
-| `settings.nav.superbot` | 超级 Bot | Super Bot |
-| `settings.superbot.title` | 超级 Bot | Super Bot |
+| `settings.nav.superbot` | Anvi | Anvi |
+| `settings.superbot.title` | Anvi | Anvi |
 | `settings.superbot.sub` | 常驻协调的运行开关。默认启用，可在设置中停用；修改通过本机宿主生效。 | Run switches for the persistent coordinator. On by default and can be disabled here; changes apply through the local host. |
-| `settings.superbot.unavailable` | 当前页面无法读取本机超级 Bot 状态（样例或浏览器模式）。请在桌面应用的本机设置中调整。 | This page cannot read local Super Bot state (sample or browser mode). Adjust it in the desktop app's local settings. |
+| `settings.superbot.unavailable` | 当前页面无法读取本机 Anvi 状态（样例或浏览器模式）。请在桌面应用的本机设置中调整。 | This page cannot read local Anvi state (sample or browser mode). Adjust it in the desktop app's local settings. |

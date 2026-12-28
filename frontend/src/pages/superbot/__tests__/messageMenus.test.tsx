@@ -366,7 +366,7 @@ describe('superbot message menu', () => {
     await user.click(screen.getByTestId('superbot-message-more-a1'))
     await user.click(await screen.findByTestId('superbot-menu-reply'))
     const preview = await screen.findByTestId('superbot-reply-preview')
-    expect(preview).toHaveTextContent('回复 超级 Bot')
+    expect(preview).toHaveTextContent('回复 Anvi')
     const snippet = within(preview).getByText(/^长文甲/).textContent ?? ''
     expect(snippet.length).toBeLessThanOrEqual(160)
     expect(document.activeElement).toBe(screen.getByTestId('superbot-composer'))
@@ -376,12 +376,12 @@ describe('superbot message menu', () => {
     await waitFor(() =>
       expect(
         screen.getByTestId('superbot-message-msg-3').querySelector('.sb-message-text'),
-      ).toHaveTextContent(`> 回复 超级 Bot：${snippet}`),
+      ).toHaveTextContent(`> 回复 Anvi：${snippet}`),
     )
     const sent = screen
       .getByTestId('superbot-message-msg-3')
       .querySelector('.sb-message-text')?.textContent
-    expect(sent).toBe(`> 回复 超级 Bot：${snippet}\n\n我的回复`)
+    expect(sent).toBe(`> 回复 Anvi：${snippet}\n\n我的回复`)
     expect(screen.queryByTestId('superbot-reply-preview')).toBeNull()
 
     // Cancel a reply on a user message: the preview goes away and no quote is sent.
@@ -511,7 +511,7 @@ describe('superbot topbar and composer action', () => {
     expect(within(topbar).getByTestId('superbot-sidebar-toggle')).toBeInTheDocument()
     expect(screen.queryByTestId('superbot-busy')).toBeNull()
     expect(screen.queryByTestId('superbot-stop-all')).toBeNull()
-    expect(screen.queryByText('超级 Bot 正在工作')).toBeNull()
+    expect(screen.queryByText('Anvi 正在工作')).toBeNull()
     expect(screen.queryByText('停止全部任务')).toBeNull()
   })
 

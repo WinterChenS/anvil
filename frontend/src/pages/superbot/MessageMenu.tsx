@@ -1,4 +1,4 @@
-// The per-message context menu for Super Bot bubbles.
+// The per-message context menu for Anvi bubbles.
 //
 // A message can be answered, copied (in full or just its selected text) and
 // downloaded when its anchored task produced a file-class attachment. Reactions

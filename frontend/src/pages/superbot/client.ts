@@ -1,4 +1,4 @@
-// Client for the Super Bot host commands.
+// Client for the Anvi host commands.
 //
 // Only two IPC commands are involved: `superbot_snapshot` reads the current
 // state, and `superbot_command` applies one command and returns the latest

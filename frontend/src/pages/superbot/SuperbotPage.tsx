@@ -1,4 +1,4 @@
-// The independent Super Bot timeline, laid out as a chat-first page.
+// The independent Anvi timeline, laid out as a chat-first page.
 //
 // One page, one persistent conversation: one centred scrollable stream whose
 // bubbles and inline work cards carry the whole story, and a composer anchored
@@ -1030,7 +1030,7 @@ function PendingChoiceCard({
 }
 
 // The single attachment slot inside an assistant bubble. Approval and pending
-// decision cards live here so a decision always reads as part of the Super Bot
+// decision cards live here so a decision always reads as part of the Anvi
 // reply; task attachment cards share their own inline task bubble.
 function BubbleAttachments({
   entries,
@@ -1936,7 +1936,7 @@ export default function SuperbotPage() {
   }
 
   // Only the disabled welcome CTA uses this page-level toggle; enabling and
-  // disabling once running live in 设置 → 超级 Bot.
+  // disabling once running live in 设置 → Anvi.
   const toggleEnabled = () => {
     if (!snapshot || pendingRef.current.has('enable')) return
     void sendCommand('enable', { type: 'configure', enabled: !snapshot.enabled })

@@ -22,7 +22,7 @@ describe('shared shell', () => {
     const expected = [...SIDE_NAV_ROUTES, ...TOOL_ROUTES]
     expect(entries).toHaveLength(expected.length)
     // The prototype's nine are still all reachable; the Bot page moved to the
-    // tools menu while Super Bot took the primary slot at the same position.
+    // tools menu while Anvi took the primary slot at the same position.
     const prototypePaths = SHELL_ROUTES.map((route) => route.path)
     const prototype = entries.filter((entry) =>
       prototypePaths.includes(entry.getAttribute('data-route-path') ?? ''),
@@ -173,7 +173,7 @@ describe('shared shell', () => {
     const { container } = renderAt('/')
     const primary = Array.from(container.querySelectorAll('[data-nav-entry][data-group="primary"]'))
     const tools = Array.from(container.querySelectorAll('[data-nav-entry][data-group="tools"]'))
-    // Primary is the product navigation order (Super Bot replaces the Bot
+    // Primary is the product navigation order (Anvi replaces the Bot
     // slot); the tools list holds the old Bot settings plus product tools.
     expect(primary.map((entry) => entry.getAttribute('data-group'))).toEqual(
       SIDE_NAV_ROUTES.map((route) => route.group),

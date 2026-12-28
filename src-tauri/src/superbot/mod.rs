@@ -1219,7 +1219,7 @@ impl Superbot {
         {
             let mut inner = self.lock();
             if !inner.config.enabled {
-                return Err("superbot: 超级 Bot 未启用".to_string());
+                return Err("superbot: Anvi 未启用".to_string());
             }
             if inner.queue_user.len() >= MAX_QUEUED_USER {
                 return Err("superbot: 待处理消息队列已满".to_string());
@@ -1269,7 +1269,7 @@ impl Superbot {
         {
             let mut inner = self.lock();
             if !inner.config.enabled {
-                return Err("superbot: 超级 Bot 未启用".to_string());
+                return Err("superbot: Anvi 未启用".to_string());
             }
             if inner.queue_user.len() >= MAX_QUEUED_USER {
                 return Err("superbot: 待处理消息队列已满".to_string());

@@ -175,7 +175,7 @@ pub fn assistant_notification(text: &str, language: &str) -> Option<Notification
         return None;
     }
     Some(Notification {
-        title: format_title("Super Bot", RunStatus::Completed, language),
+        title: format_title("Anvi", RunStatus::Completed, language),
         body: format_body(RunStatus::Completed, None, text, language),
     })
 }
@@ -187,9 +187,9 @@ pub fn followup_notification(text: &str, language: &str) -> Option<Notification>
         return None;
     }
     let title = if is_english(language) {
-        "Super Bot · Follow-up"
+        "Anvi · Follow-up"
     } else {
-        "Super Bot · 主动跟进"
+        "Anvi · 主动跟进"
     };
     Some(Notification {
         title: String::from(title),
@@ -1125,14 +1125,14 @@ mod tests {
         assert_eq!(
             assistant_notification("  Hello\u{0007} world\n", "zh-CN"),
             Some(Notification {
-                title: String::from("Super Bot · 已完成"),
+                title: String::from("Anvi · 已完成"),
                 body: String::from("Hello world"),
             })
         );
         assert_eq!(
             assistant_notification("Reply", "en-US"),
             Some(Notification {
-                title: String::from("Super Bot · Done"),
+                title: String::from("Anvi · Done"),
                 body: String::from("Reply"),
             })
         );
@@ -1196,7 +1196,7 @@ mod tests {
             |item| delivered.push(item.clone()),
         ));
         assert_eq!(delivered.len(), 1);
-        assert_eq!(delivered[0].title, "Super Bot · 已完成");
+        assert_eq!(delivered[0].title, "Anvi · 已完成");
         assert_eq!(delivered[0].body, "合成回复");
 
         // A different message id delivers in English copy.
@@ -1211,7 +1211,7 @@ mod tests {
             |item| delivered.push(item.clone()),
         ));
         assert_eq!(delivered.len(), 2);
-        assert_eq!(delivered[1].title, "Super Bot · Done");
+        assert_eq!(delivered[1].title, "Anvi · Done");
         assert_eq!(delivered[1].body, "Done in English");
 
         // Empty replies never notify and do not consume their dedupe id.
@@ -1243,14 +1243,14 @@ mod tests {
         assert_eq!(
             followup_notification("  待决策事项\n请选择  ", "zh-CN"),
             Some(Notification {
-                title: String::from("Super Bot · 主动跟进"),
+                title: String::from("Anvi · 主动跟进"),
                 body: String::from("待决策事项 请选择"),
             })
         );
         assert_eq!(
             followup_notification("Pending decision", "en-US"),
             Some(Notification {
-                title: String::from("Super Bot · Follow-up"),
+                title: String::from("Anvi · Follow-up"),
                 body: String::from("Pending decision"),
             })
         );
@@ -1315,7 +1315,7 @@ mod tests {
             |item| delivered.push(item.clone()),
         ));
         assert_eq!(delivered.len(), 1);
-        assert_eq!(delivered[0].title, "Super Bot · 主动跟进");
+        assert_eq!(delivered[0].title, "Anvi · 主动跟进");
         assert_eq!(delivered[0].body, "待决策事项");
 
         // English locale uses the localized follow-up title.
@@ -1330,7 +1330,7 @@ mod tests {
             |item| delivered.push(item.clone()),
         ));
         assert_eq!(delivered.len(), 2);
-        assert_eq!(delivered[1].title, "Super Bot · Follow-up");
+        assert_eq!(delivered[1].title, "Anvi · Follow-up");
         assert_eq!(delivered[1].body, "Pending item");
 
         // Empty or control-only follow-ups never notify and do not claim the id.
@@ -1355,7 +1355,7 @@ mod tests {
             |item| delivered.push(item.clone()),
         ));
         assert_eq!(delivered.len(), 3);
-        assert_eq!(delivered[2].title, "Super Bot · Follow-up");
+        assert_eq!(delivered[2].title, "Anvi · Follow-up");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1386,7 +1386,7 @@ mod tests {
             |item| delivered.push(item.clone()),
         ));
         assert_eq!(delivered.len(), 1);
-        assert_eq!(delivered[0].title, "Super Bot · 已完成");
+        assert_eq!(delivered[0].title, "Anvi · 已完成");
 
         // Reverse order: the shared `superbot:<id>` namespace dedupes too.
         let reverse_id = format!("msg-reverse-{}", std::process::id());
@@ -1409,7 +1409,7 @@ mod tests {
             |item| delivered.push(item.clone()),
         ));
         assert_eq!(delivered.len(), 2);
-        assert_eq!(delivered[1].title, "Super Bot · Follow-up");
+        assert_eq!(delivered[1].title, "Anvi · Follow-up");
 
         // Distinct message ids deliver separately with their own titles.
         let assistant_id = format!("msg-distinct-assistant-{}", std::process::id());
@@ -1433,8 +1433,8 @@ mod tests {
             |item| delivered.push(item.clone()),
         ));
         assert_eq!(delivered.len(), 4);
-        assert_eq!(delivered[2].title, "Super Bot · 已完成");
-        assert_eq!(delivered[3].title, "Super Bot · 主动跟进");
+        assert_eq!(delivered[2].title, "Anvi · 已完成");
+        assert_eq!(delivered[3].title, "Anvi · 主动跟进");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

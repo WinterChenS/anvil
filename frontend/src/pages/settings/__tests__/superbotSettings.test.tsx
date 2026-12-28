@@ -155,7 +155,7 @@ describe('settings super bot section availability', () => {
     const panel = await screen.findByTestId('settings-superbot-panel')
     expect(panel).toHaveAttribute('data-state', 'unavailable')
     expect(screen.getByTestId('settings-superbot-unavailable')).toHaveTextContent(
-      '当前页面无法读取本机超级 Bot 状态',
+      '当前页面无法读取本机 Anvi 状态',
     )
     expect(screen.queryByRole('switch')).toBeNull()
     expect(screen.queryByTestId('settings-superbot-idle-input')).toBeNull()
@@ -184,7 +184,7 @@ describe('settings super bot controls', () => {
     const panel = await screen.findByTestId('settings-superbot-panel')
     expect(panel).toHaveAttribute('data-state', 'loading')
     expect(screen.getByTestId('settings-superbot-loading')).toHaveTextContent(
-      '正在读取超级 Bot 状态…',
+      '正在读取 Anvi 状态…',
     )
 
     act(() => host.releaseSnapshot())
@@ -211,7 +211,7 @@ describe('settings super bot controls', () => {
     await waitFor(() => expect(panel).toHaveAttribute('data-state', 'ready'))
 
     const enabled = screen.getByTestId('settings-superbot-enabled')
-    expect(enabled).toHaveAccessibleName('启用超级 Bot')
+    expect(enabled).toHaveAccessibleName('启用 Anvi')
     expect(enabled).toHaveAttribute('aria-checked', 'false')
     await user.click(enabled)
     await waitFor(() =>
@@ -310,7 +310,7 @@ describe('settings super bot controls', () => {
     const user = userEvent.setup()
     renderAt()
     const error = await screen.findByTestId('settings-superbot-error')
-    expect(error).toHaveTextContent('读取超级 Bot 状态失败：ledger unavailable')
+    expect(error).toHaveTextContent('读取 Anvi 状态失败：ledger unavailable')
     expect(screen.getByTestId('settings-superbot-retry')).toHaveTextContent('重试')
     expect(screen.queryByRole('switch')).toBeNull()
 
@@ -404,10 +404,10 @@ describe('settings super bot controls', () => {
     installHost({ snapshot: baseSnapshot({ enabled: false, proactive: false }) })
     renderAt()
     await waitFor(() => expect(document.documentElement.lang).toBe('en-US'))
-    expect(screen.getByTestId('settings-nav-superbot')).toHaveTextContent('Super Bot')
+    expect(screen.getByTestId('settings-nav-superbot')).toHaveTextContent('Anvi')
     const panel = screen.getByTestId('settings-superbot-panel')
     await waitFor(() => expect(panel).toHaveAttribute('data-state', 'ready'))
-    expect(screen.getByRole('switch', { name: 'Enable Super Bot' })).toBeInTheDocument()
+    expect(screen.getByRole('switch', { name: 'Enable Anvi' })).toBeInTheDocument()
     expect(screen.getByRole('switch', { name: 'Proactive follow-ups' })).toBeDisabled()
     expect(screen.getByTestId('settings-superbot-idle-input')).toBeDisabled()
     expect(panel.textContent ?? '').not.toMatch(/[\u4e00-\u9fff]/)

@@ -140,7 +140,7 @@ describe('sidebar rows', () => {
     expect(ruleFor(shellCss, '.nav-item > svg:first-child')).toMatch(/width:\s*16px/)
   })
 
-  it('keeps meetings in the primary list, puts Super Bot in the Bot slot and moves channels into the tools menu', () => {
+  it('keeps meetings in the primary list, puts Anvi in the Bot slot and moves channels into the tools menu', () => {
     const { container } = renderAt('/')
     const ids = Array.from(container.querySelectorAll('[data-nav-entry][data-group="primary"]')).map(
       (entry) => entry.id,

@@ -251,8 +251,8 @@ describe('super bot disabled and error states', () => {
     expect(page).toHaveAttribute('data-enabled', 'false')
     expect(page).toHaveAttribute('data-state', 'disabled')
     expect(screen.getByTestId('page-marker')).toHaveTextContent('SUPERBOT timeline · /superbot')
-    expect(screen.getByRole('heading', { level: 1, name: '超级 Bot' })).toBeInTheDocument()
-    expect(disabled).toHaveTextContent('超级 Bot 未启用')
+    expect(screen.getByRole('heading', { level: 1, name: 'Anvi' })).toBeInTheDocument()
+    expect(disabled).toHaveTextContent('Anvi 未启用')
     expect(disabled).toHaveTextContent('启用后才会启动本机 Pi')
     expect(disabled).not.toHaveTextContent('默认')
     expect(screen.getByTestId('superbot-welcome')).toHaveAttribute('data-mode', 'disabled')
@@ -260,7 +260,7 @@ describe('super bot disabled and error states', () => {
     expect(screen.getByRole('region', { name: '时间线' })).toBeInTheDocument()
     expect(screen.queryByTestId('superbot-timeline-empty')).toBeNull()
 
-    // Run settings moved to 设置 → 超级 Bot; the page keeps only live controls.
+    // Run settings moved to 设置 → Anvi; the page keeps only live controls.
     const topbar = screen.getByTestId('superbot-topbar')
     expect(within(topbar).getByTestId('superbot-sidebar-toggle')).toBeInTheDocument()
     expect(within(topbar).queryByTestId('superbot-enable-toggle')).toBeNull()
@@ -288,7 +288,7 @@ describe('super bot disabled and error states', () => {
     const host = installHost({ snapshotPending: true })
     const view = renderAt()
     const loading = await screen.findByTestId('superbot-loading')
-    expect(loading).toHaveTextContent('正在读取超级 Bot 状态…')
+    expect(loading).toHaveTextContent('正在读取 Anvi 状态…')
     expect(screen.getByTestId('superbot-page')).toHaveAttribute('data-state', 'loading')
     expect(screen.queryByTestId('superbot-disabled')).toBeNull()
     expect(screen.queryByTestId('superbot-error')).toBeNull()
@@ -313,7 +313,7 @@ describe('super bot disabled and error states', () => {
     })
     renderAt()
     const alert = await screen.findByRole('alert')
-    expect(alert).toHaveTextContent('读取超级 Bot 状态失败：ledger unavailable')
+    expect(alert).toHaveTextContent('读取 Anvi 状态失败：ledger unavailable')
     expect(screen.queryByTestId('superbot-timeline-empty')).toBeNull()
     expect(screen.queryByTestId('superbot-disabled')).toBeNull()
     expect(host.snapshotCalls()).toBe(1)
@@ -331,7 +331,7 @@ describe('super bot disabled and error states', () => {
     })
     renderAt()
     const alert = await screen.findByRole('alert')
-    expect(alert).toHaveTextContent('读取超级 Bot 状态失败')
+    expect(alert).toHaveTextContent('读取 Anvi 状态失败')
   })
 })
 
@@ -364,7 +364,7 @@ describe('enable and configuration', () => {
 
     expect(screen.queryByTestId('superbot-settings-toggle')).toBeNull()
     expect(screen.queryByTestId('superbot-enable-toggle')).toBeNull()
-    expect(screen.queryByRole('button', { name: '停用超级 Bot' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '停用 Anvi' })).toBeNull()
 
     await user.click(screen.getByTestId('superbot-enable-cta'))
     await waitFor(() => expect(host.commandCalls()[0]).toEqual({ type: 'configure', enabled: true }))
@@ -374,8 +374,8 @@ describe('enable and configuration', () => {
     expect(screen.getByTestId('superbot-attachment-file-task-old-0')).toHaveTextContent(
       'old-report.pdf',
     )
-    // Disabling runs from 设置 → 超级 Bot; no page-topbar toggle remains.
-    expect(screen.queryByRole('button', { name: '停用超级 Bot' })).toBeNull()
+    // Disabling runs from 设置 → Anvi; no page-topbar toggle remains.
+    expect(screen.queryByRole('button', { name: '停用 Anvi' })).toBeNull()
   })
 
   it('parses legacy snapshots without proactiveAutoReply as off', () => {
@@ -434,7 +434,7 @@ describe('timeline and task interaction', () => {
       'system',
     ])
     expect(rows[0]).toHaveTextContent('你')
-    expect(rows[1]).toHaveTextContent('超级 Bot')
+    expect(rows[1]).toHaveTextContent('Anvi')
     expect(rows[2]).toHaveTextContent('主动跟进')
     expect(rows[3]).toHaveTextContent('系统')
     expect(timeline).toHaveTextContent('待决策：是否含税')
@@ -452,7 +452,7 @@ describe('timeline and task interaction', () => {
     renderAt()
     await screen.findByTestId('superbot-page')
 
-    const composer = screen.getByRole('textbox', { name: '给超级 Bot 的消息' })
+    const composer = screen.getByRole('textbox', { name: '给 Anvi 的消息' })
     expect(composer).toBeEnabled()
     await user.type(composer, '继续查价')
     await user.click(screen.getByTestId('superbot-send'))
@@ -934,7 +934,7 @@ describe('visibility and proactive activity', () => {
     const user = userEvent.setup()
     renderAt()
     await screen.findByTestId('superbot-page')
-    const composer = screen.getByRole('textbox', { name: '给超级 Bot 的消息' })
+    const composer = screen.getByRole('textbox', { name: '给 Anvi 的消息' })
     await user.type(composer, 'PRIVATE_TEXT')
     await waitFor(() => expect(host.commandCalls().some((call) => call.type === 'activity')).toBe(true))
     const activity = host.commandCalls().filter((call) => call.type === 'activity')
@@ -1018,7 +1018,7 @@ describe('localization', () => {
     renderAt()
     const page = await screen.findByTestId('superbot-page')
     await waitFor(() => expect(document.documentElement.lang).toBe('en-US'))
-    expect(screen.getByRole('heading', { level: 1, name: 'Super Bot' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { level: 1, name: 'Anvi' })).toBeInTheDocument()
     expect(screen.getByRole('region', { name: 'Timeline' })).toBeInTheDocument()
     expect(screen.getByText('Tasks')).toBeInTheDocument()
     expect(screen.getByTestId('superbot-sidebar-toggle')).toHaveAccessibleName('Show sidebar')
@@ -1066,7 +1066,7 @@ describe('chat-first redesign', () => {
     expect(within(topbar).getByTestId('superbot-sidebar-toggle')).toBeInTheDocument()
     expect(within(topbar).queryByTestId('superbot-stop-all')).toBeNull()
     expect(within(topbar).queryByTestId('superbot-busy')).toBeNull()
-    expect(screen.getByRole('heading', { level: 1, name: '超级 Bot' })).toHaveClass('sb-sr-only')
+    expect(screen.getByRole('heading', { level: 1, name: 'Anvi' })).toHaveClass('sb-sr-only')
     // No top settings mega-panel, popover or separate tasks panel.
     expect(screen.queryByTestId('superbot-settings-popover')).toBeNull()
     expect(container.querySelector('.sb-settings')).toBeNull()
@@ -1144,7 +1144,7 @@ describe('chat-first redesign', () => {
     const host = installHost({ snapshot: disabledSnapshot({ enabled: true }) })
     const user = userEvent.setup()
     renderAt()
-    const composer = await screen.findByRole('textbox', { name: '给超级 Bot 的消息' })
+    const composer = await screen.findByRole('textbox', { name: '给 Anvi 的消息' })
     await user.type(composer, '保持草稿')
     const snapshotCalls = host.snapshotCalls()
     const commandTypes = host.commandCalls().map((call) => call.type)

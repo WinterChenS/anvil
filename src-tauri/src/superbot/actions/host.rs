@@ -474,7 +474,7 @@ fn prepare_dispatch_subagent(
     let agent = optional_text(map, "agent", 32)?.unwrap_or_else(|| "scout".to_string());
     if !subagent::ALLOWED_DISPATCH_AGENTS.contains(&agent.as_str()) {
         return Err(format!(
-            "agent {agent:?} is not allowed for generic Super Bot dispatch; only readonly roles {:?} are allowed (worker/writes/fork/worktree/external CLI disabled)",
+            "agent {agent:?} is not allowed for generic Anvi dispatch; only readonly roles {:?} are allowed (worker/writes/fork/worktree/external CLI disabled)",
             subagent::ALLOWED_DISPATCH_AGENTS
         ));
     }

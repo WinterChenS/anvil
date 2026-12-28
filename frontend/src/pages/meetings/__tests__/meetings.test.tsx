@@ -49,7 +49,7 @@ describe('meetings route', () => {
     expect(SHELL_ROUTES.some((route) => route.id === 'meetings')).toBe(false)
     expect(PRODUCT_ROUTES).toEqual([MEETINGS_ROUTE, CHANNELS_ROUTE, SUPERBOT_ROUTE])
     expect(CHANNELS_ROUTE.group).toBe('tools')
-    // Super Bot takes the Bot slot in the primary sidebar; the old Bot page
+    // Anvi takes the Bot slot in the primary sidebar; the old Bot page
     // stays at /agents from the tools menu, and channels remains a tool.
     expect(SIDE_NAV_ROUTES.map((route) => route.id)).toEqual([
       'workbench',

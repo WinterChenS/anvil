@@ -21,7 +21,7 @@ import { SHELL_ROUTES, WORKBENCH_ROUTE } from './shell/routes'
 import { installInputSanitizer } from './shell/inputSanitizer'
 import { GlobalTextContextMenu } from './shell/GlobalTextContextMenu'
 
-// Super Bot has its own lazy-loaded page, separate from the normal chat and
+// Anvi has its own lazy-loaded page, separate from the normal chat and
 // Bot pages, so visiting it does not bundle its timeline into the normal chat.
 const SuperbotPage = lazy(() => import('./pages/superbot/SuperbotPage'))
 
@@ -98,7 +98,7 @@ function RoutesTree() {
         <Route path="/meetings/:meetingId" element={<MeetingDetailPage />} />
         {/* IM channels: inbound DingTalk bot conversations feed real chats. */}
         <Route path="/channels" element={<ChannelsPage />} />
-        {/* Super Bot: an independent timeline, lazily loaded, at its own URL. */}
+        {/* Anvi: an independent timeline, lazily loaded, at its own URL. */}
         <Route
           path="/superbot"
           element={

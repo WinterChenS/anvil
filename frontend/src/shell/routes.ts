@@ -118,7 +118,7 @@ export const CHANNELS_ROUTE: ShellRoute = {
 }
 
 /**
- * Super Bot: a persistent coordinator with its own independent timeline and
+ * Anvi: a persistent coordinator with its own independent timeline and
  * route. Off by default. It sits in the primary sidebar at the Bot position; the
  * old Bot settings page keeps `/agents` and moves into the tools menu.
  *
@@ -130,8 +130,8 @@ export const SUPERBOT_ROUTE: ShellRoute = {
   path: '/superbot',
   source: '',
   role: 'product',
-  title: '超级 Bot',
-  navLabel: '超级 Bot',
+  title: 'Anvi',
+  navLabel: 'Anvi',
   navKey: 'nav.superbot',
   titleKey: 'page.superbot.title',
   breadcrumbKey: 'crumb.superbot',
@@ -170,7 +170,7 @@ const PRIMARY_WITHOUT_AGENTS = PRIMARY_ROUTES.filter((route) => route.id !== 'ag
 
 /**
  * The default primary sidebar list: the prototype's order, with meetings after
- * the conversation and Super Bot at the Bot position. The old Bot page is not
+ * the conversation and Anvi at the Bot position. The old Bot page is not
  * removed: it moves into the tools menu below.
  */
 export const SIDE_NAV_ROUTES: readonly ShellRoute[] = [
@@ -192,7 +192,7 @@ export const TOOL_ROUTES: readonly ShellRoute[] = [
   ...PROTOTYPE_TOOL_ROUTES.slice(-1),
 ]
 
-/** The navigation before Super Bot was added, kept for the one-click fallback. */
+/** The navigation before Anvi was added, kept for the one-click fallback. */
 export const LEGACY_SIDE_NAV_ROUTES: readonly ShellRoute[] = [
   ...PRIMARY_ROUTES.slice(0, 2),
   MEETINGS_ROUTE,

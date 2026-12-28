@@ -22,7 +22,7 @@ export const PREF_SEND_SHORTCUT = 'anvil.chat.sendShortcut'
 /** Mask secret-looking arguments in exported audit CSVs. On by default. */
 export const PREF_AUDIT_MASK = 'anvil.settings.auditMask'
 /**
- * Restore the sidebar/menu navigation from before Super Bot took the Bot slot.
+ * Restore the sidebar/menu navigation from before Anvi took the Bot slot.
  * One-click fallback in the tools menu; off by default.
  */
 export const PREF_NAV_RESTORE_LEGACY = 'anvil.nav.restoreLegacy'

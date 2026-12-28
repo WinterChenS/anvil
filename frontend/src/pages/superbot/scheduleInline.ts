@@ -78,7 +78,7 @@ function closedState(record: ScheduleRecord | null): ScheduleInlineState {
 }
 
 /**
- * Owns every inline schedule panel on the Super Bot page. `onMutated` fires
+ * Owns every inline schedule panel on the Anvi page. `onMutated` fires
  * only after a successful `schedule_save` or `schedule_toggle`, so the caller
  * can refresh the sidebar with the real host row.
  */

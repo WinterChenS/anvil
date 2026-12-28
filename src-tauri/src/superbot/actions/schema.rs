@@ -390,7 +390,7 @@ pub(super) fn capabilities_value() -> Value {
         {
             "id": "memory", "title": "记忆", "access": "confirm",
             "actions": ["search_memory", "save_memory"],
-            "note": "读取遵守注入开关与启用状态；写入仅当用户明确要求并经本机 UI 确认后保存长期记忆；编辑/删除在记忆设置页或超级 Bot 侧栏进行；注入开关仍生效。"
+            "note": "读取遵守注入开关与启用状态；写入仅当用户明确要求并经本机 UI 确认后保存长期记忆；编辑/删除在记忆设置页或 Anvi 侧栏进行；注入开关仍生效。"
         },
         {
             "id": "library", "title": "资源库", "access": "guide",

@@ -174,7 +174,7 @@ impl DispatchScope {
     fn agent_error(self, agent: &str) -> String {
         match self {
             Self::Generic => format!(
-                "agent {:?} is not allowed for generic Super Bot dispatch; only readonly roles {ALLOWED_DISPATCH_AGENTS:?} are allowed (worker/writes disabled)",
+                "agent {:?} is not allowed for generic Anvi dispatch; only readonly roles {ALLOWED_DISPATCH_AGENTS:?} are allowed (worker/writes disabled)",
                 agent
             ),
             Self::Browser => format!(

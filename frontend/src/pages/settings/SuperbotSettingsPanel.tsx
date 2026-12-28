@@ -1,4 +1,4 @@
-// 设置 → 超级 Bot.
+// 设置 → Anvi.
 //
 // The switches that were once a page popover (enable, proactive follow-ups,
 // content-driven proactive reply and idle minutes) live here. The panel reads

@@ -1,4 +1,4 @@
-// One strict chronological Super Bot timeline built from host state only.
+// One strict chronological Anvi timeline built from host state only.
 //
 // The host persists timestamps and anchors for messages, tasks, approvals and
 // pending decisions. The UI never invents an order by keyword/text matching or

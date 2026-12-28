@@ -216,7 +216,7 @@ describe('structured pending choices', () => {
     expect(choices[0]).toHaveClass('sb-pending-choice', 'is-primary')
     expect(choices[1]).toHaveClass('sb-pending-choice', 'is-primary')
     expect(choices[0]).not.toHaveClass('is-selected')
-    expect(screen.getByText('选择会作为你的真实消息发给超级 Bot', { exact: false })).toBeInTheDocument()
+    expect(screen.getByText('选择会作为你的真实消息发给 Anvi', { exact: false })).toBeInTheDocument()
 
     await user.click(within(card).getByTestId('superbot-pending-option-pending-3-1'))
     await waitFor(() =>
@@ -508,7 +508,7 @@ describe('structured pending choices', () => {
     await screen.findByTestId('superbot-pending-pending-3')
     expect(screen.getByText('Next: Proceed with the choice')).toBeInTheDocument()
     expect(
-      screen.getByText('Your choice is sent to Super Bot as a real message', { exact: false }),
+      screen.getByText('Your choice is sent to Anvi as a real message', { exact: false }),
     ).toBeInTheDocument()
     expect(within(page.container).getByText('Choose below.')).toBeInTheDocument()
     expect(page.container.textContent ?? '').not.toMatch(/[\u4e00-\u9fff]/)

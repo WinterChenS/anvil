@@ -157,7 +157,7 @@ afterEach(() => {
 })
 
 describe('super bot navigation', () => {
-  it('puts Super Bot in the Bot slot while keeping /agents in the tools menu', async () => {
+  it('puts Anvi in the Bot slot while keeping /agents in the tools menu', async () => {
     installHost()
     const user = userEvent.setup()
     const { container } = renderAt('/')
@@ -171,7 +171,7 @@ describe('super bot navigation', () => {
     ])
     const superbot = container.querySelector('#nav-superbot')
     expect(superbot).toHaveAttribute('href', '/superbot')
-    expect(superbot).toHaveAttribute('aria-label', '超级 Bot')
+    expect(superbot).toHaveAttribute('aria-label', 'Anvi')
     expect(primary.some((entry) => entry.id === 'nav-agents')).toBe(false)
     expect(screen.queryByTestId('superbot-page')).toBeNull()
 
@@ -232,7 +232,7 @@ describe('super bot navigation', () => {
     expect(container.querySelector('#tools-menu #nav-settings')).not.toBeNull()
 
     await user.click(screen.getByRole('button', { name: '工具与自动化' }))
-    expect(screen.getByTestId('nav-restore-legacy')).toHaveTextContent('恢复超级 Bot 导航')
+    expect(screen.getByTestId('nav-restore-legacy')).toHaveTextContent('恢复 Anvi 导航')
     await user.click(screen.getByTestId('nav-restore-legacy'))
     expect(primaryIds(container)).toEqual(['nav-workbench', 'nav-chat', 'nav-meetings', 'nav-superbot'])
     expect(container.querySelector('#tools-menu #nav-agents')).not.toBeNull()
@@ -248,7 +248,7 @@ describe('super bot navigation', () => {
     expect(within(container.querySelector('#tools-menu') as HTMLElement).queryByText('Bot 设置')).toBeNull()
   })
 
-  it('does not load Super Bot state or reset a normal chat draft when visiting the route', async () => {
+  it('does not load Anvi state or reset a normal chat draft when visiting the route', async () => {
     const host = installHost({ withChat: true })
     const user = userEvent.setup()
     renderAt('/chat')
@@ -258,7 +258,7 @@ describe('super bot navigation', () => {
     await user.type(composer, '普通对话草稿')
     expect(host.calls.some((call) => call.command === 'superbot_snapshot')).toBe(false)
 
-    await user.click(screen.getByRole('link', { name: '超级 Bot' }))
+    await user.click(screen.getByRole('link', { name: 'Anvi' }))
     await screen.findByTestId('superbot-page')
     await screen.findByTestId('superbot-disabled')
 
