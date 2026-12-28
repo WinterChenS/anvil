@@ -1,13 +1,16 @@
 // The right-side utility sidebar for /superbot.
 //
-// Five pill tabs over real host data: long-term goals (snapshot `goals`),
+// Seven pill tabs over real host data: long-term goals (snapshot `goals`),
 // scheduled tasks (`schedule_overview`), persisted approval decision history
 // (snapshot `approvalHistory`), read-only persona/runtime facts (snapshot +
-// bundled Pi status + model catalog) and memory (`memory_overview`). Schedules
-// and persona only read; memory rows can be edited, deleted or promoted through
-// the host memory commands the settings page already uses, and goals pause,
-// resume, complete, delete or toggle steps through the host `superbot_command`
-// path. Every state update comes from the returned host snapshot/overview.
+// bundled Pi status + model catalog), memory (`memory_overview`), the trusted
+// Anvi workspace (workspace files / plan / skills / browser session from
+// `anvi_ui_snapshot`) and the collaboration + audit log (`anvi_ui_snapshot`
+// events and `audit.jsonl` entries). Schedules and persona only read; memory
+// rows can be edited, deleted or promoted through the host memory commands the
+// settings page already uses, and goals pause, resume, complete, delete or
+// toggle steps through the host `superbot_command` path. Every state update
+// comes from the returned host snapshot/overview or a fresh bounded read.
 
 import {
   useCallback,
@@ -46,8 +49,17 @@ import {
   type SuperbotGoalStepStatus,
   type SuperbotSnapshot,
 } from './client'
+import { AnviAuditPanel, AnviWorkspacePanel } from './AnviPanels'
+import type { AnviUiReadState } from './useAnviUi'
 
-export type SidebarTab = 'goals' | 'schedules' | 'approvals' | 'persona' | 'memory'
+export type SidebarTab =
+  | 'goals'
+  | 'schedules'
+  | 'approvals'
+  | 'persona'
+  | 'memory'
+  | 'workspace'
+  | 'audit'
 
 /** Result of one sidebar-initiated host command; failures stay local to the panel. */
 export type SidebarCommandResult = { ok: true } | { ok: false; message: string }
@@ -57,7 +69,15 @@ export type SidebarCommand = (
   command: SuperbotCommand,
 ) => Promise<SidebarCommandResult>
 
-const TAB_ORDER: SidebarTab[] = ['goals', 'schedules', 'approvals', 'persona', 'memory']
+const TAB_ORDER: SidebarTab[] = [
+  'goals',
+  'schedules',
+  'approvals',
+  'persona',
+  'memory',
+  'workspace',
+  'audit',
+]
 
 const TAB_META: Array<{ id: SidebarTab; icon: string; labelKey: MessageKey }> = [
   { id: 'goals', icon: 'sparkle', labelKey: 'superbot.side.tab.goals' },
@@ -65,6 +85,8 @@ const TAB_META: Array<{ id: SidebarTab; icon: string; labelKey: MessageKey }> = 
   { id: 'approvals', icon: 'shield', labelKey: 'superbot.side.tab.approvals' },
   { id: 'persona', icon: 'bot', labelKey: 'superbot.side.tab.persona' },
   { id: 'memory', icon: 'database', labelKey: 'superbot.side.tab.memory' },
+  { id: 'workspace', icon: 'folder', labelKey: 'superbot.side.tab.workspace' },
+  { id: 'audit', icon: 'layers', labelKey: 'superbot.side.tab.audit' },
 ]
 
 const GOAL_STATUS_KEYS: Record<SuperbotGoalStatus, MessageKey> = {
@@ -1094,6 +1116,9 @@ export default function SuperbotSidebar({
   onCommand,
   onTabChange,
   onCollapse,
+  anvi,
+  onAnviRefresh,
+  onOpenBrowser,
   resizer,
 }: {
   snapshot: SuperbotSnapshot
@@ -1102,6 +1127,9 @@ export default function SuperbotSidebar({
   onCommand: SidebarCommand
   onTabChange: (tab: SidebarTab) => void
   onCollapse: () => void
+  anvi: AnviUiReadState
+  onAnviRefresh: () => void
+  onOpenBrowser?: () => void
   resizer?: ReactNode
 }) {
   const { t, language } = useI18n()
@@ -1323,6 +1351,32 @@ export default function SuperbotSidebar({
             onApply={applyMemoryOverview}
             onManage={() => navigate('/settings#memory')}
             t={t}
+          />
+        ) : null}
+        {tab === 'workspace' ? (
+          <AnviWorkspacePanel
+            snapshot={anvi.snapshot}
+            loading={anvi.loading}
+            error={anvi.error}
+            language={language}
+            t={t}
+            onRefresh={onAnviRefresh}
+            canOpenBrowser={snapshot.enabled}
+            onOpenBrowser={onOpenBrowser}
+          />
+        ) : null}
+        {tab === 'audit' ? (
+          <AnviAuditPanel
+            snapshot={anvi.snapshot}
+            loading={anvi.loading}
+            error={anvi.error}
+            language={language}
+            t={t}
+            onRefresh={onAnviRefresh}
+            enabled={snapshot.enabled}
+            pendingApprovals={snapshot.approvals.length}
+            onOpenApprovals={() => onTabChange('approvals')}
+            onCommand={onCommand}
           />
         ) : null}
       </div>

@@ -1004,3 +1004,18 @@ commands.allow = ["superbot_command"]
 identifier = "allow-superbot-submit-credential"
 description = "Allows submitting one bounded login credential request from the trusted main window to the host's encrypted credential store; values are never returned or logged."
 commands.allow = ["superbot_submit_credential"]
+
+# ANVI-ARCH-06 trusted UI bridge: only the trusted main window may read the
+# bounded Anvi workspace snapshot (events, plan, audit, files, read-only browser
+# session state) and send whitelisted workspace actions. The browser pane and
+# any other webview get no such permission; credential submission and approval
+# decisions keep the superbot permissions above.
+[[permission]]
+identifier = "allow-anvi-ui-snapshot"
+description = "Allows reading one bounded, value-free Anvi workspace snapshot (events, plan, audit, files, read-only session state); no side effects."
+commands.allow = ["anvi_ui_snapshot"]
+
+[[permission]]
+identifier = "allow-anvi-ui-command"
+description = "Allows sending one whitelisted Anvi workspace action (workspace.list, workspace.read, workspace.write, plan.get) from the trusted main window; path-confined and size-bounded."
+commands.allow = ["anvi_ui_command"]

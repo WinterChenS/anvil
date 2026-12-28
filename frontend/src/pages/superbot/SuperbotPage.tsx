@@ -96,6 +96,8 @@ import {
   type ScheduleInlineController,
 } from './scheduleInline'
 import SuperbotSidebar, { type SidebarCommand, type SidebarTab } from './SuperbotSidebar'
+import { CollabEventCard } from './CollabEventCard'
+import { useAnviUi } from './useAnviUi'
 import {
   MessageMenu,
   readSuperbotReactions,
@@ -106,6 +108,7 @@ import {
 } from './MessageMenu'
 import {
   buildSuperbotTimeline,
+  selectTimelineCollabEvents,
   SYNTHETIC_APPROVAL_ATTACH,
   type ApprovalDecision,
   type BubbleChoiceEntry,
@@ -1154,6 +1157,11 @@ export default function SuperbotPage() {
     setSidebarRevision((value) => value + 1)
   }, [])
   const scheduleInline = useScheduleInlineController(bumpScheduleSidebar)
+  const anvi = useAnviUi()
+  const anviRefresh = anvi.refresh
+  const anviEvents = anvi.snapshot.events
+  const collabEvents = useMemo(() => selectTimelineCollabEvents(anviEvents), [anviEvents])
+  const openBrowserPane = useCallback(() => setBrowserPaneOpen(true), [])
 
   const downloadsByMessage = useMemo(() => {
     const map = new Map<string, SuperbotFileAttachment[]>()
@@ -1322,13 +1330,14 @@ export default function SuperbotPage() {
       commitSnapshot(token, next)
       setLoading(false)
       if (hadSnapshot) setSidebarRevision((value) => value + 1)
+      anviRefresh()
     } catch (error) {
       if (!mountedRef.current || token < appliedSeqRef.current) return
       appliedSeqRef.current = token
       setReadFailure({ kind: 'error', message: describeSuperbotError(error) })
       setLoading(false)
     }
-  }, [commitSnapshot])
+  }, [commitSnapshot, anviRefresh])
 
   useEffect(() => {
     mountedRef.current = true
@@ -2362,6 +2371,7 @@ export default function SuperbotPage() {
     snapshot.approvals.length === 0 &&
     snapshot.pending.length === 0 &&
     snapshot.pendingHistory.length === 0 &&
+    collabEvents.length === 0 &&
     Object.keys(localChoices).length === 0 &&
     Object.keys(localPendingChoices).length === 0
 
@@ -2393,8 +2403,11 @@ export default function SuperbotPage() {
   // assistant messages arrive, tasks interleave inline and echoes sit at their
   // real decision/message time.
   const timeline = useMemo(
-    () => (snapshot ? buildSuperbotTimeline(snapshot, localChoices, localPendingChoices) : []),
-    [snapshot, localChoices, localPendingChoices],
+    () =>
+      snapshot
+        ? buildSuperbotTimeline(snapshot, localChoices, localPendingChoices, collabEvents)
+        : [],
+    [snapshot, localChoices, localPendingChoices, collabEvents],
   )
   const taskGroupCount = timeline.filter((entry) => entry.kind === 'tasks').length
   const syntheticApprovalCount = timeline.filter(
@@ -2688,6 +2701,26 @@ export default function SuperbotPage() {
                 t={t}
                 language={language}
               />
+            </div>
+          </div>
+        </li>
+      )
+    }
+    if (entry.kind === 'collab') {
+      const event = entry.event
+      return (
+        <li
+          key={entry.key}
+          data-timeline-key={entry.key}
+          className="sb-message sb-message-collab"
+          data-role="collab"
+          data-collab-seq={event.seq}
+          data-testid={`superbot-collab-event-${event.seq}`}
+        >
+          <div className="sb-bubble-wrap">
+            <span className="sb-sr-only sb-role">{t('superbot.collab.title')}</span>
+            <div className="sb-bubble sb-bubble-collab">
+              <CollabEventCard event={event} language={language} t={t} />
             </div>
           </div>
         </li>
@@ -3199,6 +3232,9 @@ export default function SuperbotPage() {
               onCommand={runSidebarCommand}
               onTabChange={setSidebarTab}
               onCollapse={collapseSidebar}
+              anvi={anvi}
+              onAnviRefresh={anviRefresh}
+              onOpenBrowser={openBrowserPane}
               resizer={railResizer}
             />
           ) : null}

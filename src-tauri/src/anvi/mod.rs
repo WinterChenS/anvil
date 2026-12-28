@@ -36,6 +36,7 @@ pub mod credentials;
 pub mod gate;
 pub mod operator_bridge;
 pub mod store;
+pub mod ui;
 pub(crate) mod tool_backend;
 
 #[cfg(test)]

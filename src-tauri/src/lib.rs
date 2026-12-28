@@ -277,4 +277,9 @@ pub const APP_COMMANDS: &[&str] = &[
     // SUPERBOT credential storage: the trusted main window submits one login
     // credential request; the host encrypts and stores it, never returning values.
     "superbot_submit_credential",
+    // ANVI-ARCH-06 trusted UI bridge: the main window reads one bounded,
+    // value-free Anvi workspace snapshot and sends whitelisted workspace
+    // actions (list/read/write/plan.get). No approval or credential path.
+    "anvi_ui_snapshot",
+    "anvi_ui_command",
 ];

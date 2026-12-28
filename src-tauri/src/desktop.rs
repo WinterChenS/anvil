@@ -435,7 +435,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::skills::skill_remove,
             crate::superbot::host::superbot_snapshot,
             crate::superbot::host::superbot_command,
-            crate::superbot::host::superbot_submit_credential
+            crate::superbot::host::superbot_submit_credential,
+            crate::anvi::ui::anvi_ui_snapshot,
+            crate::anvi::ui::anvi_ui_command
         ])
         .setup(|app| {
             // From here on, background threads that have no state handle can log

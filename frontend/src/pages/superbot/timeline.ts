@@ -17,6 +17,7 @@ import type {
   SuperbotSnapshot,
   SuperbotTask,
 } from './client'
+import type { AnviUiEvent } from './anviClient'
 
 export type ApprovalDecision = 'approve' | 'reject'
 
@@ -91,6 +92,7 @@ export type TimelineEntry =
     }
   | { kind: 'echo'; key: string; echo: TimelineEcho }
   | { kind: 'compaction'; key: string; compaction: SuperbotCompaction }
+  | { kind: 'collab'; key: string; event: AnviUiEvent }
 
 type SortMeta = { sortTime: number; gap: number; stage: number; minor: number }
 
@@ -123,11 +125,50 @@ const COMPACTION_STAGE = 2
 const TASK_STAGE = 3
 const SYNTHETIC_STAGE = 4
 const ECHO_STAGE = 5
+// Collaboration events join the same chronological order at their real host
+// timestamp, after chat/task/echo entries recorded at the same instant.
+const COLLAB_STAGE = 6
+
+/** Maximum collaboration cards rendered inline in the chat timeline. */
+export const MAX_TIMELINE_COLLAB_EVENTS = 50
+
+// Chat messages are already bubbles in the timeline; only collaboration kinds
+// become generic cards. Unknown kinds stay out of the timeline (the audit tab
+// still lists every persisted event).
+const TIMELINE_COLLAB_KINDS = new Set([
+  'browser_page_report',
+  'browser_observation',
+  'browser_question',
+  'browser_auth_required',
+  'browser_approval_needed',
+  'browser_done',
+  'browser_blocked',
+  'browser_failed',
+  'task_status',
+  'plan_updated',
+  'workspace_change',
+  'approval_requested',
+  'approval_decided',
+  'audit',
+  'tool_call',
+  'tool_result',
+])
+
+/** Filter and bound the host collaboration events shown inline in the chat. */
+export function selectTimelineCollabEvents(events: AnviUiEvent[]): AnviUiEvent[] {
+  const matching = events.filter((event) => TIMELINE_COLLAB_KINDS.has(event.kind))
+  const bounded = matching.slice(-MAX_TIMELINE_COLLAB_EVENTS)
+  return [...bounded].sort((left, right) => {
+    if (left.at !== right.at) return left.at - right.at
+    return left.seq - right.seq
+  })
+}
 
 export function buildSuperbotTimeline(
   snapshot: SuperbotSnapshot,
   localChoices: Record<string, LocalChoice>,
   localPendingChoices: Record<string, LocalPendingChoice>,
+  collabEvents: AnviUiEvent[] = [],
 ): TimelineEntry[] {
   // Host message order is authoritative for ties and is chronological by
   // construction; timestamps still place tasks/cards/echoes between messages.
@@ -549,6 +590,24 @@ export function buildSuperbotTimeline(
       }
     }
     items.push({ meta, key, entry: { kind: 'echo', key, echo } })
+  }
+
+  // Collaboration events: host-persisted operator/plan/approval/audit events
+  // sit at their real timestamp, newest kept when the page is huge.
+  for (const event of selectTimelineCollabEvents(collabEvents)) {
+    const at = Number.isFinite(event.at) && event.at > 0 ? event.at : fallbackTime
+    const gap = gapAt(at)
+    const key = `collab:${event.seq}`
+    items.push({
+      meta: {
+        sortTime: at,
+        gap,
+        stage: COLLAB_STAGE,
+        minor: nextMinor(gap, COLLAB_STAGE),
+      },
+      key,
+      entry: { kind: 'collab', key, event },
+    })
   }
 
   items.sort((a, b) => {

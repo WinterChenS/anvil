@@ -582,7 +582,7 @@ describe('snapshot goals parsing', () => {
 })
 
 describe('functional right sidebar', () => {
-  it('renders five pill tabs, loads real schedules with viewer offset and navigates to /schedules', async () => {
+  it('renders seven pill tabs, loads real schedules with viewer offset and navigates to /schedules', async () => {
     const host = installHost({
       snapshot: baseSnapshot(),
       schedules: scheduleView([
@@ -603,6 +603,8 @@ describe('functional right sidebar', () => {
       'approvals',
       'persona',
       'memory',
+      'workspace',
+      'audit',
     ])
     expect(screen.getByTestId('superbot-side-tab-goals')).toHaveTextContent('目标')
     expect(screen.getByTestId('superbot-side-tab-goals')).toHaveAttribute('aria-selected', 'false')
@@ -610,6 +612,8 @@ describe('functional right sidebar', () => {
     expect(screen.getByTestId('superbot-side-tab-approvals')).toHaveTextContent('批准记录')
     expect(screen.getByTestId('superbot-side-tab-persona')).toHaveTextContent('人设')
     expect(screen.getByTestId('superbot-side-tab-memory')).toHaveTextContent('记忆')
+    expect(screen.getByTestId('superbot-side-tab-workspace')).toHaveTextContent('工作区')
+    expect(screen.getByTestId('superbot-side-tab-audit')).toHaveTextContent('协作记录')
     expect(screen.queryByText('收件箱')).toBeNull()
     expect(screen.getByTestId('superbot-layout')).toHaveClass('has-side')
     expect(screen.getByTestId('superbot-layout')).toHaveAttribute('data-sidebar', 'open')
@@ -1028,19 +1032,21 @@ describe('persisted approval selection and browser replacement', () => {
     const goalsTab = screen.getByTestId('superbot-side-tab-goals')
     const schedulesTab = screen.getByTestId('superbot-side-tab-schedules')
     const memoryTab = screen.getByTestId('superbot-side-tab-memory')
+    const auditTab = screen.getByTestId('superbot-side-tab-audit')
+    expect(memoryTab).toBeInTheDocument()
     schedulesTab.focus()
     await user.keyboard('{ArrowRight}')
     expect(screen.getByTestId('superbot-side-tab-approvals')).toHaveAttribute('aria-selected', 'true')
     expect(screen.getByTestId('superbot-side-tab-approvals')).toHaveFocus()
     await user.keyboard('{End}')
-    expect(memoryTab).toHaveAttribute('aria-selected', 'true')
-    expect(memoryTab).toHaveFocus()
+    expect(auditTab).toHaveAttribute('aria-selected', 'true')
+    expect(auditTab).toHaveFocus()
     await user.keyboard('{Home}')
     expect(goalsTab).toHaveAttribute('aria-selected', 'true')
     expect(goalsTab).toHaveFocus()
     expect(await screen.findByTestId('superbot-side-goals-empty')).toBeInTheDocument()
     await user.keyboard('{ArrowLeft}')
-    expect(memoryTab).toHaveAttribute('aria-selected', 'true')
+    expect(auditTab).toHaveAttribute('aria-selected', 'true')
     await user.keyboard('{ArrowRight}')
     expect(goalsTab).toHaveAttribute('aria-selected', 'true')
 

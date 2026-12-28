@@ -1,0 +1,963 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { MemoryRouter } from 'react-router-dom'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { AppRoutes } from '../../../App'
+import type { TauriInternals } from '../../../host/tauri'
+import { emptySuperbotContext, type SuperbotCommand, type SuperbotSnapshot } from '../client'
+
+const NOW = 1_700_000_000_000
+
+function clone<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T
+}
+
+function baseSnapshot(overrides: Partial<SuperbotSnapshot> = {}): SuperbotSnapshot {
+  return {
+    enabled: true,
+    proactive: false,
+    proactiveAutoReply: false,
+    idleMinutes: 60,
+    busy: false,
+    messages: [
+      { id: 'msg-1', role: 'user', text: '打开页面看看', at: NOW + 1000 },
+      { id: 'msg-2', role: 'assistant', text: '好的，我先观察页面。', at: NOW + 5000 },
+    ],
+    tasks: [],
+    approvals: [],
+    approvalHistory: [],
+    pending: [],
+    pendingHistory: [],
+    goals: [],
+    context: emptySuperbotContext(),
+    capabilities: { actions: [], capabilities: [] },
+    ...overrides,
+  }
+}
+
+function anviWorkspace(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'workspace-default',
+    title: 'Anvi',
+    status: 'active',
+    memoryFile: 'memory.md',
+    updatedAt: NOW + 2000,
+    plan: {
+      id: 'plan-1',
+      goal: 'Observe the login page and finish the task',
+      status: 'active',
+      steps: [
+        { id: 'step-1', title: 'Observe login page', status: 'done', note: 'page reported' },
+        { id: 'step-2', title: 'Finish login flow', status: 'doing', note: '' },
+      ],
+      createdAt: NOW,
+      updatedAt: NOW + 2000,
+    },
+    planProgress: { total: 2, done: 1, doing: 1, todo: 0, blocked: 0, skipped: 0, percent: 50 },
+    skills: [
+      { path: 'skills/review/SKILL.md', name: 'Review Helper', description: 'Reviews safely.' },
+    ],
+    ...overrides,
+  }
+}
+
+function anviSnapshot(overrides: Record<string, unknown> = {}) {
+  return {
+    generatedAt: NOW + 3000,
+    initialized: true,
+    workspaceError: null,
+    latestEventSeq: 4,
+    latestAuditSeq: 2,
+    events: [],
+    audit: [],
+    auditSkipped: 0,
+    browser: {
+      sessionId: 'default',
+      tabId: 'tab-7',
+      profile: 'anvi-owned',
+      url: 'https://example.test/login',
+      title: 'Sign in',
+      state: 'active',
+      activationStatus: 'waiting_user',
+      authState: 'login_detected',
+      updatedAt: NOW + 2500,
+    },
+    workspace: anviWorkspace(),
+    tasks: [
+      {
+        id: 'task-1',
+        status: 'running',
+        title: 'Observe login page',
+        detail: '',
+        agent: 'browser-operator',
+        updatedAt: NOW + 2500,
+      },
+    ],
+    files: [
+      { path: 'notes/plan.md', bytes: 17, updatedAt: NOW + 1000 },
+      { path: 'memory.md', bytes: 12, updatedAt: NOW + 1000 },
+    ],
+    supervisorActions: [],
+    truncated: false,
+    hasMore: false,
+    ...overrides,
+  }
+}
+
+function collaborationEvents(): Array<Record<string, any>> {
+  return [
+    {
+      seq: 1,
+      kind: 'browser_page_report',
+      agent: 'browser-operator',
+      at: NOW + 1500,
+      taskId: 'task-1',
+      sessionId: 'default',
+      summary: 'login form text',
+      payload: {
+        kind: 'page_report',
+        payload: {
+          url: 'https://example.test/login',
+          title: 'Sign in',
+          textSummary: 'login form text',
+          untrusted: true,
+        },
+      },
+      untrusted: true,
+      redacted: true,
+    },
+    {
+      seq: 2,
+      kind: 'browser_auth_required',
+      agent: 'browser-operator',
+      at: NOW + 2000,
+      taskId: 'task-1',
+      sessionId: 'default',
+      summary: 'example.test',
+      payload: {
+        kind: 'auth_required',
+        payload: {
+          requestId: 'req-1',
+          origin: 'https://example.test',
+          displaySite: 'example.test',
+          reason: 'credentials_missing',
+          fields: [
+            { key: 'account', label: 'Account', required: true, secret: false },
+            { key: 'identifier', label: 'Password', required: true, secret: true },
+          ],
+        },
+      },
+      untrusted: false,
+      redacted: true,
+    },
+    {
+      seq: 3,
+      kind: 'browser_question',
+      agent: 'browser-operator',
+      at: NOW + 3000,
+      taskId: null,
+      sessionId: null,
+      summary: 'Choose an account?',
+      payload: { payload: { question: 'Choose an account?', choices: ['Work', 'Personal'] } },
+      untrusted: false,
+      redacted: true,
+    },
+    {
+      seq: 4,
+      kind: 'browser_done',
+      agent: 'browser-operator',
+      at: NOW + 6000,
+      taskId: null,
+      sessionId: null,
+      summary: 'Logged in and finished.',
+      payload: { payload: { summary: 'Logged in and finished.' } },
+      untrusted: false,
+      redacted: true,
+    },
+  ]
+}
+
+interface HostOptions {
+  snapshot?: SuperbotSnapshot
+  anvi?: unknown
+  anviPending?: boolean
+  anviFail?: (call: number, args?: Record<string, unknown>) => string | null
+  anviCommand?: (request: Record<string, unknown>) => unknown
+  anviCommandFail?: (request: Record<string, unknown>) => string | null
+  commandFail?: (request: SuperbotCommand) => string | null
+}
+
+function installHost(options: HostOptions = {}) {
+  let current = clone(options.snapshot ?? baseSnapshot())
+  const anviState = {
+    value: options.anvi === undefined ? (anviSnapshot() as unknown) : options.anvi,
+  }
+  const pendingSnapshots: Array<(value: unknown) => void> = []
+  const calls: Array<{ command: string; args?: Record<string, unknown> }> = []
+  const callbacks = new Map<number, (event: unknown) => void>()
+  const listeners = new Map<string, Map<number, (event: unknown) => void>>()
+  let callbackSeq = 0
+  let snapshotCalls = 0
+
+  const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
+    calls.push({ command, args })
+    if (command === 'plugin:event|listen') {
+      const id = Number(args?.handler)
+      const event = String(args?.event ?? '')
+      const callback = callbacks.get(id)
+      if (callback) {
+        const set = listeners.get(event) ?? new Map<number, (event: unknown) => void>()
+        set.set(id, callback)
+        listeners.set(event, set)
+      }
+      return null
+    }
+    if (command === 'plugin:event|unlisten') {
+      const event = String(args?.event ?? '')
+      const id = Number(args?.eventId ?? args?.handler ?? 0)
+      const set = listeners.get(event)
+      if (set) {
+        if (id > 0) set.delete(id)
+        if (set.size === 0) listeners.delete(event)
+      }
+      return null
+    }
+    if (command === 'superbot_snapshot') {
+      snapshotCalls += 1
+      return clone(current)
+    }
+    if (command === 'superbot_command') {
+      const request = (args?.request ?? {}) as SuperbotCommand
+      const failure = options.commandFail?.(request)
+      if (failure) throw new Error(failure)
+      return clone(current)
+    }
+    if (command === 'anvi_ui_snapshot') {
+      if (options.anviFail) {
+        const failure = options.anviFail(
+          calls.filter((entry) => entry.command === 'anvi_ui_snapshot').length,
+          args,
+        )
+        if (failure) throw new Error(failure)
+      }
+      if (options.anviPending) {
+        return new Promise<unknown>((resolve) => {
+          pendingSnapshots.push(resolve)
+        })
+      }
+      return clone(anviState.value)
+    }
+    if (command === 'anvi_ui_command') {
+      const request = (args?.request ?? {}) as Record<string, unknown>
+      if (options.anviCommandFail) {
+        const failure = options.anviCommandFail(request)
+        if (failure) throw new Error(failure)
+      }
+      if (options.anviCommand) return clone(options.anviCommand(request))
+      return null
+    }
+    if (command === 'get_preferences') {
+      return { theme: 'light', systemDark: false, resolved: 'light', language: 'zh-CN' }
+    }
+    if (command === 'session_list') return { sessions: [], total: 0 }
+    if (command === 'session_projects') return []
+    if (command === 'browser_tabs') return null
+    return null
+  })
+
+  Object.defineProperty(window, '__TAURI_INTERNALS__', {
+    configurable: true,
+    value: {
+      invoke,
+      transformCallback: (callback: (event: unknown) => void) => {
+        callbackSeq += 1
+        callbacks.set(callbackSeq, callback)
+        return callbackSeq
+      },
+    } as unknown as TauriInternals,
+  })
+
+  return {
+    calls,
+    get state() {
+      return current
+    },
+    setAnvi(next: unknown) {
+      anviState.value = clone(next)
+    },
+    resolveAnvi(value?: unknown) {
+      while (pendingSnapshots.length > 0) {
+        const resolve = pendingSnapshots.shift()
+        resolve?.(clone(value))
+      }
+    },
+    /** Resolve only the newest pending snapshot (out-of-order answer). */
+    resolveLastAnvi(value: unknown) {
+      const resolve = pendingSnapshots.pop()
+      resolve?.(clone(value))
+    },
+    /** Resolve only the next (oldest) pending snapshot. */
+    resolveNextAnvi(value: unknown) {
+      const resolve = pendingSnapshots.shift()
+      resolve?.(clone(value))
+    },
+    anviCalls: () =>
+      calls
+        .filter((entry) => entry.command === 'anvi_ui_snapshot')
+        .map((entry) => (entry.args?.request ?? {}) as Record<string, unknown>),
+    anviCommandCalls: () =>
+      calls
+        .filter((entry) => entry.command === 'anvi_ui_command')
+        .map((entry) => (entry.args?.request ?? {}) as Record<string, unknown>),
+    commandCalls: () =>
+      calls
+        .filter((entry) => entry.command === 'superbot_command')
+        .map((entry) => (entry.args?.request ?? {}) as SuperbotCommand),
+    snapshotCallCount: () => snapshotCalls,
+    triggerEvent(event: string, payload: unknown = {}) {
+      const set = listeners.get(event)
+      if (!set || set.size === 0) throw new Error(`no listener for ${event}`)
+      set.forEach((callback) => callback({ event, id: 0, payload }))
+    },
+    listenerCount: (event: string) => listeners.get(event)?.size ?? 0,
+  }
+}
+
+function renderAt(path = '/superbot') {
+  return render(
+    <MemoryRouter initialEntries={[path]}>
+      <AppRoutes />
+    </MemoryRouter>,
+  )
+}
+
+async function openSidebar() {
+  const toggle = await screen.findByTestId('superbot-sidebar-toggle')
+  fireEvent.click(toggle)
+  return screen.findByTestId('superbot-sidebar')
+}
+
+async function openTab(testId: string) {
+  await openSidebar()
+  const user = userEvent.setup()
+  await user.click(screen.getByTestId(`superbot-side-tab-${testId}`))
+}
+
+beforeEach(() => {
+  window.localStorage.clear()
+  document.documentElement.lang = 'zh-CN'
+  document.title = ''
+})
+
+afterEach(() => {
+  cleanup()
+  delete (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__
+})
+
+describe('collaboration timeline cards', () => {
+  it('renders page report, auth negotiation, question and done cards chronologically with safe detail', async () => {
+    const events = collaborationEvents()
+    events[1].payload.payload = {
+      ...events[1].payload.payload,
+      message: '<img src=x onerror=alert(1)> synthetic page text',
+    }
+    installHost({
+      anvi: anviSnapshot({ events, latestEventSeq: 4 }),
+    })
+    const { container } = renderAt()
+    await screen.findByTestId('superbot-messages')
+    await waitFor(() => expect(screen.getByTestId('superbot-collab-event-1')).toBeInTheDocument())
+
+    const items = Array.from(
+      container.querySelectorAll('[data-timeline-key]'),
+    ).map((node) => node.getAttribute('data-timeline-key'))
+    expect(items).toEqual([
+      'message:msg-1',
+      'collab:1',
+      'collab:2',
+      'collab:3',
+      'message:msg-2',
+      'collab:4',
+    ])
+
+    const pageCard = screen.getByTestId('superbot-collab-event-1')
+    expect(pageCard).toHaveTextContent('页面观察')
+    expect(pageCard).toHaveTextContent('login form text')
+    expect(pageCard).toHaveTextContent('Sign in')
+    expect(pageCard).toHaveTextContent('https://example.test/login')
+    expect(screen.getByTestId('superbot-collab-untrusted-1')).toHaveTextContent('来自网页（不可信）')
+    expect(pageCard).not.toHaveTextContent('browser-operator')
+
+    const authCard = screen.getByTestId('superbot-collab-event-2')
+    expect(authCard).toHaveTextContent('example.test')
+    expect(authCard).toHaveTextContent('等待首次提供登录凭证')
+    expect(authCard).toHaveTextContent('synthetic page text')
+    expect(container.querySelector('img')).toBeNull()
+    expect(authCard.querySelector('[data-testid="superbot-collab-untrusted-2"]')).toBeNull()
+
+    const questionCard = screen.getByTestId('superbot-collab-event-3')
+    expect(questionCard).toHaveTextContent('Choose an account?')
+    expect(questionCard).toHaveTextContent('Work, Personal')
+
+    const doneCard = screen.getByTestId('superbot-collab-event-4')
+    expect(doneCard).toHaveTextContent('Logged in and finished.')
+  })
+
+  it('ignores chat and unknown kinds and bounds the inline cards to the newest 50', async () => {
+    const raw: Array<Record<string, any>> = Array.from({ length: 60 }, (_, index) => ({
+      seq: index + 1,
+      kind: 'browser_page_report',
+      agent: 'browser-operator',
+      at: NOW + 100 + index * 10,
+      taskId: null,
+      sessionId: null,
+      summary: `page ${index + 1}`,
+      payload: { payload: { textSummary: `page ${index + 1}` } },
+      untrusted: false,
+      redacted: true,
+    }))
+    raw.push(
+      {
+        ...raw[0],
+        seq: 61,
+        kind: 'chat_note',
+        payload: { summary: 'mystery chat note' },
+        summary: 'mystery chat note',
+      },
+      {
+        ...raw[0],
+        seq: 62,
+        kind: 'user_message',
+        payload: { summary: 'duplicate user text' },
+        summary: 'duplicate user text',
+      },
+    )
+    installHost({ anvi: anviSnapshot({ events: raw, latestEventSeq: 62 }) })
+    renderAt()
+    await screen.findByTestId('superbot-messages')
+    await waitFor(() => expect(screen.getByTestId('superbot-collab-event-11')).toBeInTheDocument())
+    expect(screen.queryByTestId('superbot-collab-event-10')).toBeNull()
+    expect(screen.queryByTestId('superbot-collab-event-60')).toBeInTheDocument()
+    expect(screen.queryByTestId('superbot-collab-event-61')).toBeNull()
+    expect(screen.queryByTestId('superbot-collab-event-62')).toBeNull()
+    expect(document.body.textContent ?? '').not.toContain('mystery chat note')
+    expect(document.body.textContent ?? '').not.toContain('duplicate user text')
+  })
+
+  it('stays unchanged when an older host has no Anvi snapshot bridge', async () => {
+    installHost({ anvi: null })
+    const { container } = renderAt()
+    await screen.findByTestId('superbot-messages')
+    expect(container.querySelector('[data-role="collab"]')).toBeNull()
+    expect(screen.getByTestId('superbot-message-msg-1')).toBeInTheDocument()
+    expect(screen.getByTestId('superbot-message-msg-2')).toBeInTheDocument()
+  })
+})
+
+describe('workspace panel', () => {
+  it('shows loading, not-initialized and error-with-retry states without crashing', async () => {
+    const host = installHost({ anviPending: true })
+    renderAt()
+    await openTab('workspace')
+    expect(screen.getByTestId('superbot-anvi-loading')).toHaveTextContent('正在读取')
+    await act(async () => {
+      host.resolveAnvi(anviSnapshot({ initialized: false, workspace: null, browser: null, files: [], tasks: [] }))
+    })
+    expect(screen.getByTestId('superbot-anvi-workspace-empty')).toHaveTextContent('还没有初始化')
+    expect(screen.queryByTestId('superbot-anvi-browser')).toBeNull()
+
+    cleanup()
+    installHost({
+      anvi: anviSnapshot(),
+      anviFail: (call) => (call <= 2 ? 'workspace read failed' : null),
+    })
+    renderAt()
+    await openTab('workspace')
+    expect(await screen.findByTestId('superbot-anvi-error')).toHaveTextContent('workspace read failed')
+    await userEvent.setup().click(screen.getByTestId('superbot-anvi-retry'))
+    expect(await screen.findByTestId('superbot-anvi-workspace-head')).toBeInTheDocument()
+    expect(screen.queryByTestId('superbot-anvi-error')).toBeNull()
+  })
+
+  it('renders workspace head, plan progress, steps, files, skills and read-only browser state', async () => {
+    installHost({
+      snapshot: baseSnapshot({ enabled: true }),
+      anvi: anviSnapshot(),
+    })
+    renderAt()
+    await openTab('workspace')
+    await screen.findByTestId('superbot-anvi-workspace-head')
+    expect(screen.getByTestId('superbot-anvi-workspace-head')).toHaveTextContent('Anvi')
+    expect(screen.getByTestId('superbot-anvi-workspace-head')).toHaveTextContent('workspace-default')
+    expect(screen.getByTestId('superbot-anvi-workspace-status')).toHaveTextContent('使用中')
+    expect(screen.getByTestId('superbot-anvi-plan-goal')).toHaveTextContent(
+      'Observe the login page and finish the task',
+    )
+    expect(screen.getByTestId('superbot-anvi-plan-progress')).toHaveTextContent('已完成 1/2（50%）')
+    expect(screen.getByTestId('superbot-anvi-plan-bar')).toHaveAttribute('aria-valuenow', '50')
+    expect(screen.getByTestId('superbot-anvi-plan-step-step-1')).toHaveTextContent('Observe login page')
+    expect(screen.getByTestId('superbot-anvi-plan-step-step-1')).toHaveTextContent('已完成')
+    expect(screen.getByTestId('superbot-anvi-plan-step-step-1')).toHaveTextContent('page reported')
+    expect(screen.getByTestId('superbot-anvi-plan-step-step-2')).toHaveTextContent('进行中')
+    expect(screen.getByTestId('superbot-anvi-files-count')).toHaveTextContent('共 2 个文件')
+    expect(screen.getByTestId('superbot-anvi-file-0')).toHaveTextContent('notes/plan.md')
+    expect(screen.getByTestId('superbot-anvi-file-1')).toHaveTextContent('memory.md')
+    expect(screen.getByTestId('superbot-anvi-skills')).toHaveTextContent('Review Helper')
+    expect(screen.getByTestId('superbot-anvi-skills')).toHaveTextContent('Reviews safely.')
+    expect(screen.getByTestId('superbot-anvi-browser-session')).toHaveTextContent('default')
+    expect(screen.getByTestId('superbot-anvi-browser-tab')).toHaveTextContent('tab-7')
+    expect(screen.getByTestId('superbot-anvi-browser-url')).toHaveTextContent(
+      'https://example.test/login',
+    )
+    expect(screen.getByTestId('superbot-anvi-browser-activation')).toHaveTextContent('等待你')
+    expect(screen.getByTestId('superbot-anvi-browser-auth')).toHaveTextContent('检测到登录页')
+    expect(screen.getByTestId('superbot-anvi-browser-state')).toHaveTextContent('正常')
+  })
+
+  it('shows empty plan and truncated hints and read-only browser absence', async () => {
+    installHost({
+      anvi: anviSnapshot({
+        workspace: anviWorkspace({
+          plan: { id: 'plan-1', goal: '', status: 'active', steps: [], createdAt: 0, updatedAt: 0 },
+          planProgress: { total: 0, done: 0, doing: 0, todo: 0, blocked: 0, skipped: 0, percent: 0 },
+          skills: [],
+        }),
+        browser: null,
+        files: [],
+        truncated: true,
+      }),
+    })
+    renderAt()
+    await openTab('workspace')
+    await screen.findByTestId('superbot-anvi-plan-empty')
+    expect(screen.getByTestId('superbot-anvi-plan-empty')).toHaveTextContent('还没有计划步骤')
+    expect(screen.getByTestId('superbot-anvi-files-empty')).toHaveTextContent('还没有工作区文件')
+    expect(screen.getByTestId('superbot-anvi-browser-none')).toHaveTextContent(
+      '还没有 Anvi 浏览器会话',
+    )
+    expect(screen.getByTestId('superbot-anvi-truncated')).toBeInTheDocument()
+    expect(screen.queryByTestId('superbot-anvi-skills')).toBeNull()
+  })
+
+  it('reads, edits and saves a workspace file and keeps the draft when a save fails', async () => {
+    const host = installHost({
+      anvi: anviSnapshot(),
+      anviCommandFail: (request) =>
+        request.action === 'workspace.write' && request.content === 'will fail'
+          ? 'anvi ui command: workspace.write: path or request is not allowed'
+          : null,
+      anviCommand: (request) => {
+        if (request.action === 'workspace.read') {
+          return {
+            ok: true,
+            action: 'workspace.read',
+            path: request.path,
+            content: 'line one\nline two',
+            bytes: 17,
+            truncated: false,
+            limit: 32768,
+          }
+        }
+        if (request.action === 'workspace.write') {
+          return {
+            ok: true,
+            action: 'workspace.write',
+            path: request.path,
+            bytes: String(request.content).length,
+            eventSeq: 5,
+            auditId: 'audit-5',
+          }
+        }
+        return null
+      },
+    })
+    const user = userEvent.setup()
+    const { container } = renderAt()
+    await openTab('workspace')
+    await screen.findByTestId('superbot-anvi-file-0')
+    await user.click(screen.getByTestId('superbot-anvi-file-0'))
+    const editor = (await screen.findByTestId('superbot-anvi-editor')) as HTMLTextAreaElement
+    expect(editor.value).toBe('line one\nline two')
+    expect(container.querySelector('[data-testid="superbot-anvi-editor-truncated"]')).toBeNull()
+    expect(screen.getByTestId('superbot-anvi-save')).toBeDisabled()
+
+    await user.clear(editor)
+    await user.type(editor, 'updated plan text')
+    expect(screen.getByTestId('superbot-anvi-save')).toBeEnabled()
+    const beforeRefresh = host.anviCalls().length
+    await user.click(screen.getByTestId('superbot-anvi-save'))
+    await screen.findByTestId('superbot-anvi-editor-saved')
+    expect(screen.getByTestId('superbot-anvi-editor-saved')).toHaveTextContent('notes/plan.md')
+    expect(host.anviCommandCalls()).toContainEqual({
+      action: 'workspace.write',
+      path: 'notes/plan.md',
+      content: 'updated plan text',
+    })
+    await waitFor(() => expect(host.anviCalls().length).toBeGreaterThan(beforeRefresh))
+
+    // A failing save keeps the edited draft and surfaces the static host error.
+    await user.clear(editor)
+    await user.type(editor, 'will fail')
+    await user.click(screen.getByTestId('superbot-anvi-save'))
+    expect(await screen.findByTestId('superbot-anvi-editor-error')).toHaveTextContent(
+      'path or request is not allowed',
+    )
+    expect(editor.value).toBe('will fail')
+    expect(screen.queryByTestId('superbot-anvi-editor-saved')).toBeNull()
+  })
+
+  it('blocks saving a truncated preview and surfaces read failures', async () => {
+    installHost({
+      anvi: anviSnapshot(),
+      anviCommand: (request) => {
+        if (request.action === 'workspace.read') {
+          if (request.path === 'memory.md') {
+            throw new Error('anvi ui command: workspace.read: workspace operation failed')
+          }
+          return {
+            ok: true,
+            action: 'workspace.read',
+            path: request.path,
+            content: 'x'.repeat(20),
+            bytes: 40000,
+            truncated: true,
+            limit: 32768,
+          }
+        }
+        return null
+      },
+    })
+    const user = userEvent.setup()
+    renderAt()
+    await openTab('workspace')
+    await screen.findByTestId('superbot-anvi-file-0')
+    await user.click(screen.getByTestId('superbot-anvi-file-0'))
+    await screen.findByTestId('superbot-anvi-editor-truncated')
+    expect(screen.getByTestId('superbot-anvi-editor')).toBeDisabled()
+    expect(screen.getByTestId('superbot-anvi-save')).toBeDisabled()
+
+    await user.click(screen.getByTestId('superbot-anvi-editor-close'))
+    await user.click(screen.getByTestId('superbot-anvi-file-1'))
+    await screen.findByTestId('superbot-anvi-editor-error')
+    expect(screen.getByTestId('superbot-anvi-editor-error')).toHaveTextContent('workspace operation failed')
+    expect(screen.queryByTestId('superbot-anvi-editor')).toBeNull()
+  })
+
+  it('opens the existing browser pane from the browser section without touching active_tab', async () => {
+    const host = installHost({ anvi: anviSnapshot() })
+    renderAt()
+    await openTab('workspace')
+    await screen.findByTestId('superbot-anvi-browser-open')
+    const user = userEvent.setup()
+    await user.click(screen.getByTestId('superbot-anvi-browser-open'))
+    expect(await screen.findByTestId('superbot-browser-pane')).toBeInTheDocument()
+    expect(screen.queryByTestId('superbot-sidebar')).toBeNull()
+    expect(host.calls.some((call) => call.command === 'browser_tab_select')).toBe(false)
+    expect(host.calls.some((call) => call.command === 'browser_action')).toBe(false)
+  })
+})
+
+describe('audit and collaboration panel', () => {
+  it('lists events newest first with kind, agent, summary, untrusted flag, actions and audit records', async () => {
+    const events = collaborationEvents()
+    events.push({
+      seq: 5,
+      kind: 'task_status',
+      agent: 'host',
+      at: NOW + 7000,
+      taskId: 'task-1',
+      sessionId: 'default',
+      summary: 'task running',
+      payload: { summary: 'task running' },
+      untrusted: false,
+      redacted: true,
+    })
+    const host = installHost({
+      anvi: anviSnapshot({
+        events,
+        latestEventSeq: 5,
+        audit: [
+          {
+            seq: 1,
+            id: 'audit-1',
+            at: NOW + 1000,
+            agent: 'anvi',
+            taskId: 'task-1',
+            tool: 'workspace.read',
+            risk: 'read',
+            decision: 'allow',
+            grantId: null,
+            argsSummary: 'path=notes/plan.md',
+            resultSummary: 'read ok',
+            untrustedContext: false,
+          },
+          {
+            seq: 2,
+            id: 'audit-2',
+            at: NOW + 2000,
+            agent: 'host',
+            taskId: null,
+            tool: 'browser.act',
+            risk: 'write',
+            decision: 'require_approval',
+            grantId: 'grant-7',
+            argsSummary: 'action=click ref=r2',
+            resultSummary: 'awaiting approval',
+            untrustedContext: true,
+          },
+        ],
+        latestAuditSeq: 2,
+        auditSkipped: 3,
+        supervisorActions: [
+          { seq: 2, kind: 'ask_user_for_credentials', summary: 'example.test' },
+        ],
+        truncated: true,
+        hasMore: true,
+      }),
+    })
+    const user = userEvent.setup()
+    renderAt()
+    await openTab('audit')
+    await screen.findByTestId('superbot-anvi-events')
+
+    const rows = within(screen.getByTestId('superbot-anvi-events'))
+      .getAllByRole('listitem')
+      .map((row) => row.getAttribute('data-testid'))
+    expect(rows).toEqual([
+      'superbot-anvi-event-5',
+      'superbot-anvi-event-4',
+      'superbot-anvi-event-3',
+      'superbot-anvi-event-2',
+      'superbot-anvi-event-1',
+    ])
+    expect(screen.getByTestId('superbot-anvi-event-1')).toHaveTextContent('页面观察')
+    expect(screen.getByTestId('superbot-anvi-event-1')).toHaveTextContent('browser-operator')
+    expect(screen.getByTestId('superbot-anvi-event-1')).toHaveTextContent('login form text')
+    expect(screen.getByTestId('superbot-anvi-event-1')).toHaveTextContent('来自网页（不可信）')
+    expect(screen.getByTestId('superbot-anvi-event-2')).toHaveTextContent('等待首次提供登录凭证')
+    expect(screen.getByTestId('superbot-anvi-event-3')).toHaveTextContent('Choose an account?')
+    expect(screen.getByTestId('superbot-anvi-event-4')).toHaveTextContent('Logged in and finished.')
+    expect(screen.getByTestId('superbot-anvi-event-5')).toHaveTextContent('任务状态')
+
+    expect(screen.getByTestId('superbot-anvi-actions')).toHaveTextContent('请求登录凭证')
+    expect(screen.getByTestId('superbot-anvi-actions')).toHaveTextContent('example.test')
+
+    const auditRows = within(screen.getByTestId('superbot-anvi-audit-list'))
+      .getAllByRole('listitem')
+      .map((row) => row.getAttribute('data-testid'))
+    expect(auditRows).toEqual(['superbot-anvi-audit-2', 'superbot-anvi-audit-1'])
+    expect(screen.getByTestId('superbot-anvi-audit-1')).toHaveTextContent('workspace.read')
+    expect(screen.getByTestId('superbot-anvi-audit-1')).toHaveTextContent('只读')
+    expect(screen.getByTestId('superbot-anvi-audit-1')).toHaveTextContent('允许')
+    expect(screen.getByTestId('superbot-anvi-audit-1')).toHaveTextContent('path=notes/plan.md')
+    expect(screen.getByTestId('superbot-anvi-audit-2')).toHaveTextContent('browser.act')
+    expect(screen.getByTestId('superbot-anvi-audit-2')).toHaveTextContent('写入')
+    expect(screen.getByTestId('superbot-anvi-audit-2')).toHaveTextContent('需要审批')
+    expect(screen.getByTestId('superbot-anvi-audit-grant-2')).toHaveTextContent('授权 grant-7')
+    expect(screen.getByTestId('superbot-anvi-audit-2')).toHaveTextContent('awaiting approval')
+    expect(screen.getByTestId('superbot-anvi-audit-2')).toHaveTextContent('来自网页（不可信）')
+    expect(screen.getByTestId('superbot-anvi-audit-skipped')).toHaveTextContent('已跳过 3 行')
+    expect(screen.getByTestId('superbot-anvi-truncated')).toBeInTheDocument()
+
+    const before = host.anviCalls().length
+    await user.click(screen.getByTestId('superbot-anvi-refresh'))
+    await waitFor(() => expect(host.anviCalls().length).toBeGreaterThan(before))
+  })
+
+  it('shows empty states, skips empty actions and bounds the panel lists', async () => {
+    const events = Array.from({ length: 60 }, (_, index) => ({
+      seq: index + 1,
+      kind: 'plan_updated',
+      agent: 'host',
+      at: NOW + index,
+      taskId: null,
+      sessionId: null,
+      summary: `plan step ${index + 1}`,
+      payload: { summary: `plan step ${index + 1}` },
+      untrusted: false,
+      redacted: true,
+    }))
+    const audit = Array.from({ length: 55 }, (_, index) => ({
+      seq: index + 1,
+      id: `audit-${index + 1}`,
+      at: NOW + index,
+      agent: 'host',
+      taskId: null,
+      tool: 'browser.act',
+      risk: 'read',
+      decision: 'allow',
+      grantId: null,
+      argsSummary: `args ${index + 1}`,
+      resultSummary: 'ok',
+      untrustedContext: false,
+    }))
+    installHost({
+      anvi: anviSnapshot({
+        events,
+        latestEventSeq: 60,
+        audit,
+        latestAuditSeq: 55,
+        supervisorActions: [],
+      }),
+    })
+    renderAt()
+    await openTab('audit')
+    await screen.findByTestId('superbot-anvi-events')
+    expect(screen.getByTestId('superbot-anvi-events-more')).toHaveTextContent('还有 10 条')
+    expect(
+      within(screen.getByTestId('superbot-anvi-events')).getAllByRole('listitem'),
+    ).toHaveLength(50)
+    expect(screen.getByTestId('superbot-anvi-audit-more')).toHaveTextContent('还有 5 条')
+    expect(
+      within(screen.getByTestId('superbot-anvi-audit-list')).getAllByRole('listitem'),
+    ).toHaveLength(50)
+    expect(screen.queryByTestId('superbot-anvi-actions')).toBeNull()
+    expect(screen.queryByTestId('superbot-anvi-audit-skipped')).toBeNull()
+  })
+
+  it('shows event/audit empty states for a fresh workspace', async () => {
+    installHost({ anvi: anviSnapshot({ events: [], audit: [], supervisorActions: [] }) })
+    renderAt()
+    await openTab('audit')
+    await screen.findByTestId('superbot-anvi-events-empty')
+    expect(screen.getByTestId('superbot-anvi-events-empty')).toHaveTextContent('还没有协作事件')
+    expect(screen.getByTestId('superbot-anvi-audit-empty')).toHaveTextContent('还没有审计记录')
+  })
+
+  it('reuses superbot_command for continue/stop and the existing approvals tab', async () => {
+    const host = installHost({ anvi: anviSnapshot({ events: [], audit: [] }) })
+    const user = userEvent.setup()
+    renderAt()
+    await openTab('audit')
+    await screen.findByTestId('superbot-anvi-continue')
+    const actions = () => host.commandCalls().filter((command) => command.type !== 'visible')
+    await user.click(screen.getByTestId('superbot-anvi-continue'))
+    await waitFor(() => expect(actions()).toHaveLength(1))
+    expect(actions()[0]).toEqual({
+      type: 'send',
+      text: '请继续处理当前任务；如果需要，重新规划后继续。',
+    })
+    await user.click(screen.getByTestId('superbot-anvi-stop'))
+    await waitFor(() => expect(actions()).toHaveLength(2))
+    expect(actions()[1]).toEqual({ type: 'stop' })
+
+    await user.click(screen.getByTestId('superbot-anvi-open-approvals'))
+    expect(await screen.findByTestId('superbot-side-approvals')).toBeInTheDocument()
+    expect(screen.getByTestId('superbot-side-tab-approvals')).toHaveAttribute('aria-selected', 'true')
+  })
+
+  it('disables continue/stop when Anvi is disabled and shows command failures', async () => {
+    installHost({
+      snapshot: baseSnapshot({ enabled: false }),
+      anvi: anviSnapshot({ events: [], audit: [] }),
+    })
+    renderAt()
+    await openTab('audit')
+    await screen.findByTestId('superbot-anvi-continue')
+    expect(screen.getByTestId('superbot-anvi-continue')).toBeDisabled()
+    expect(screen.getByTestId('superbot-anvi-stop')).toBeDisabled()
+
+    cleanup()
+    installHost({
+      anvi: anviSnapshot({ events: [], audit: [] }),
+      commandFail: () => 'superbot: send rejected',
+    })
+    renderAt()
+    await openTab('audit')
+    await screen.findByTestId('superbot-anvi-continue')
+    await userEvent.setup().click(screen.getByTestId('superbot-anvi-continue'))
+    expect(await screen.findByTestId('superbot-anvi-action-error')).toHaveTextContent(
+      'superbot: send rejected',
+    )
+  })
+})
+
+describe('sidebar tabs, refresh lifecycle and privacy', () => {
+  it('exposes workspace/audit as accessible tabs and moves to them with arrow keys', async () => {
+    installHost({ anvi: anviSnapshot() })
+    renderAt()
+    const sidebar = await openSidebar()
+    const memoryTab = screen.getByTestId('superbot-side-tab-memory')
+    expect(memoryTab).toHaveAttribute('role', 'tab')
+    expect(memoryTab).toHaveAttribute('aria-controls', 'sb-side-panel-memory')
+    const user = userEvent.setup()
+    memoryTab.focus()
+    await user.keyboard('{ArrowRight}')
+    const workspaceTab = screen.getByTestId('superbot-side-tab-workspace')
+    expect(workspaceTab).toHaveAttribute('aria-selected', 'true')
+    expect(workspaceTab).toHaveFocus()
+    expect(await screen.findByTestId('superbot-side-workspace')).toBeInTheDocument()
+    const panel = sidebar.querySelector('[role="tabpanel"]')
+    expect(panel).toHaveAttribute('aria-labelledby', 'sb-side-tab-workspace')
+    await user.keyboard('{ArrowRight}')
+    expect(screen.getByTestId('superbot-side-tab-audit')).toHaveAttribute('aria-selected', 'true')
+    expect(await screen.findByTestId('superbot-side-audit')).toBeInTheDocument()
+  })
+
+  it('refreshes on anvil://anvi-changed and superbot-changed, ignores stale answers and cleans up listeners', async () => {
+    const host = installHost({ anviPending: true })
+    const { unmount } = renderAt()
+    await screen.findByTestId('superbot-page')
+    await waitFor(() => expect(host.anviCalls().length).toBeGreaterThan(0))
+    await act(async () => {
+      host.resolveAnvi(anviSnapshot({ workspace: anviWorkspace({ title: 'First' }) }))
+    })
+    await openSidebar()
+    await userEvent.setup().click(screen.getByTestId('superbot-side-tab-workspace'))
+    expect(await screen.findByTestId('superbot-anvi-workspace-head')).toHaveTextContent('First')
+
+    // Two refreshes in flight: the newer answer wins even if the older arrives last.
+    const before = host.anviCalls().length
+    await act(async () => {
+      host.triggerEvent('anvil://anvi-changed', { sessionId: 'default', kind: 'progress' })
+      host.triggerEvent('anvil://anvi-changed', { sessionId: 'default', kind: 'progress' })
+    })
+    await waitFor(() => expect(host.anviCalls().length).toBe(before + 2))
+    await act(async () => {
+      host.resolveLastAnvi(anviSnapshot({ workspace: anviWorkspace({ title: 'Newest' }) }))
+    })
+    await waitFor(() =>
+      expect(screen.getByTestId('superbot-anvi-workspace-head')).toHaveTextContent('Newest'),
+    )
+    await act(async () => {
+      host.resolveNextAnvi(anviSnapshot({ workspace: anviWorkspace({ title: 'Stale older' }) }))
+    })
+    expect(screen.getByTestId('superbot-anvi-workspace-head')).toHaveTextContent('Newest')
+    expect(screen.getByTestId('superbot-anvi-workspace-head')).not.toHaveTextContent('Stale older')
+
+    // superbot-changed also refreshes the Anvi snapshot.
+    const after = host.anviCalls().length
+    await act(async () => {
+      host.triggerEvent('anvil://superbot-changed', { changed: true })
+    })
+    await waitFor(() => expect(host.anviCalls().length).toBeGreaterThan(after))
+    unmount()
+    expect(host.listenerCount('anvil://anvi-changed')).toBe(0)
+  })
+
+  it('keeps snapshot data out of localStorage and never renders injected HTML', async () => {
+    const sentinel = 'qa-arch06-display-only-sentinel-77'
+    const events = collaborationEvents()
+    events[0].payload.payload = {
+      ...events[0].payload.payload,
+      summary: `<script>window.__pwned = true</script> ${sentinel}`,
+    }
+    events[0].summary = sentinel
+    installHost({ anvi: anviSnapshot({ events }) })
+    const { container } = renderAt()
+    await screen.findByTestId('superbot-messages')
+    await waitFor(() => expect(screen.getByTestId('superbot-collab-event-1')).toBeInTheDocument())
+    expect(screen.getByTestId('superbot-collab-summary-1')).toHaveTextContent(sentinel)
+    expect(container.querySelector('script')).toBeNull()
+    expect((window as unknown as { __pwned?: boolean }).__pwned).toBeUndefined()
+    await openSidebar()
+    await userEvent.setup().click(screen.getByTestId('superbot-side-tab-audit'))
+    await screen.findByTestId('superbot-anvi-events')
+    const stored = Object.keys(window.localStorage)
+      .map((key) => `${key}=${window.localStorage.getItem(key) ?? ''}`)
+      .join('|')
+    expect(stored).not.toContain(sentinel)
+    expect(stored).not.toContain('browser_page_report')
+    expect(container.querySelector('script')).toBeNull()
+  })
+})

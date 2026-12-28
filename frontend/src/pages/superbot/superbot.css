@@ -1564,12 +1564,14 @@ body.is-resizing-rail * {
   border: 1px solid var(--border);
   border-radius: var(--r-full);
   background: var(--surface-2);
+  overflow-x: auto;
+  scrollbar-width: thin;
 }
 
 .sb-side-tab {
   display: inline-flex;
   min-width: 0;
-  flex: 1 1 0;
+  flex: 1 0 auto;
   align-items: center;
   justify-content: center;
   gap: 2px;
@@ -1608,8 +1610,9 @@ body.is-resizing-rail * {
   outline-offset: 1px;
 }
 
-/* Five equal pills share a narrow sidebar; the icons step aside there so the
-   labels stay readable. */
+/* Seven pills share a narrow sidebar; the strip scrolls horizontally before
+   any label is cut off, and the icons step aside there so the labels stay
+   readable. */
 @container (max-width: 360px) {
   .sb-side-tab {
     padding-right: 2px;
@@ -3833,5 +3836,473 @@ body.is-resizing-rail * {
 
   .sb-attach-html-body {
     padding: var(--space-4);
+  }
+}
+
+/* ANVI-ARCH-06 trusted collaboration timeline cards and workspace/audit panels. */
+
+.sb-message-collab {
+  align-items: flex-start;
+}
+
+.sb-bubble-collab {
+  width: 100%;
+  padding: var(--space-4) var(--space-5);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--surface-2);
+  animation: sb-assistant-enter var(--motion-slow) var(--ease-emphasized) both;
+}
+
+.sb-collab-card {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.sb-collab-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.sb-collab-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--fg-2);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+}
+
+.sb-collab-kind > span {
+  overflow-wrap: anywhere;
+}
+
+.sb-collab-untrusted {
+  padding: 1px var(--space-2);
+  border-radius: var(--r-full);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sb-collab-time {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+.sb-collab-summary {
+  margin: 0;
+  color: var(--fg);
+  font-size: var(--text-xs-plus);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.sb-collab-meta {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.sb-collab-detail {
+  margin-top: var(--space-1);
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+.sb-collab-detail > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+.sb-collab-detail > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.sb-collab-detail-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: var(--space-2) 0 0;
+}
+
+.sb-collab-detail-row {
+  display: grid;
+  grid-template-columns: minmax(64px, 120px) minmax(0, 1fr);
+  gap: var(--space-2);
+}
+
+.sb-collab-detail-row dt {
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  overflow-wrap: anywhere;
+}
+
+.sb-collab-detail-row dd {
+  margin: 0;
+  color: var(--fg-2);
+  font-size: var(--text-2xs);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.sb-anvi-panel {
+  gap: var(--space-3);
+}
+
+.sb-anvi-head {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.sb-anvi-title {
+  margin: 0;
+  color: var(--fg);
+  font-size: var(--text-base);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.sb-anvi-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.sb-anvi-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.sb-anvi-section-title {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.sb-anvi-count {
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+.sb-anvi-goal {
+  margin: 0;
+  color: var(--fg);
+  font-size: var(--text-xs-plus);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.sb-anvi-plan-steps {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sb-anvi-plan-step {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--r-md);
+  background: color-mix(in oklab, var(--fg) 3%, transparent);
+}
+
+.sb-anvi-step-badge {
+  flex: none;
+  padding: 1px var(--space-2);
+  border-radius: var(--r-full);
+  background: var(--surface);
+  color: var(--fg-2);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sb-anvi-step-badge.is-done,
+.sb-anvi-step-badge.is-allow,
+.sb-anvi-step-badge.is-read,
+.sb-anvi-step-badge.is-inject_saved_credential {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.sb-anvi-step-badge.is-blocked,
+.sb-anvi-step-badge.is-failed,
+.sb-anvi-step-badge.is-deny,
+.sb-anvi-step-badge.is-sensitive_write,
+.sb-anvi-step-badge.is-request_credential_update,
+.sb-anvi-step-badge.is-request_user_take_over {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.sb-anvi-step-badge.is-doing,
+.sb-anvi-step-badge.is-require_approval,
+.sb-anvi-step-badge.is-ask_user_for_credentials,
+.sb-anvi-step-badge.is-waiting_for_user,
+.sb-anvi-step-badge.is-question_pending,
+.sb-anvi-step-badge.is-wait_timed_out,
+.sb-anvi-step-badge.is-supervisor_decision_required {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.sb-anvi-step-copy {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sb-anvi-step-copy b {
+  color: var(--fg);
+  font-size: var(--text-xs-plus);
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+
+.sb-anvi-step-copy small {
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  overflow-wrap: anywhere;
+}
+
+.sb-anvi-file {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-radius: var(--r-md);
+  background: color-mix(in oklab, var(--fg) 3%, transparent);
+  color: var(--fg);
+  font-size: var(--text-xs-plus);
+  text-align: left;
+  cursor: pointer;
+}
+
+.sb-anvi-file:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--accent) 8%, transparent);
+}
+
+.sb-anvi-file:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.sb-anvi-file:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.sb-anvi-file[aria-pressed='true'] {
+  background: var(--accent-soft);
+}
+
+.sb-anvi-file-path {
+  min-width: 0;
+  flex: 1;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  overflow-wrap: anywhere;
+}
+
+.sb-anvi-file-bytes {
+  flex: none;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+.sb-anvi-editor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+
+.sb-anvi-editor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.sb-anvi-editor-text {
+  width: 100%;
+  min-height: 120px;
+  resize: vertical;
+  font-family: var(--font-mono);
+}
+
+.sb-anvi-saved {
+  margin: 0;
+  color: var(--success);
+  font-size: var(--text-2xs);
+}
+
+.sb-anvi-skill {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--r-md);
+  background: color-mix(in oklab, var(--fg) 3%, transparent);
+  font-size: var(--text-xs-plus);
+}
+
+.sb-anvi-skill b {
+  color: var(--fg);
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+
+.sb-anvi-skill small {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  overflow-wrap: anywhere;
+}
+
+.sb-anvi-skill span {
+  color: var(--fg-2);
+  font-size: var(--text-2xs);
+  overflow-wrap: anywhere;
+}
+
+.sb-anvi-facts {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+}
+
+.sb-anvi-fact {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--r-md);
+  background: color-mix(in oklab, var(--fg) 3%, transparent);
+}
+
+.sb-anvi-fact dt {
+  color: var(--muted);
+  font-size: var(--text-2xs);
+}
+
+.sb-anvi-fact dd {
+  margin: 0;
+  color: var(--fg);
+  font-size: var(--text-xs-plus);
+  overflow-wrap: anywhere;
+}
+
+.sb-anvi-action-list,
+.sb-anvi-event-list,
+.sb-anvi-audit-rows {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sb-anvi-action-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--r-md);
+  background: color-mix(in oklab, var(--warn) 6%, transparent);
+  font-size: var(--text-xs-plus);
+}
+
+.sb-anvi-action-copy {
+  min-width: 0;
+  color: var(--fg-2);
+  overflow-wrap: anywhere;
+}
+
+.sb-anvi-event,
+.sb-anvi-audit-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  border-radius: var(--r-md);
+  background: color-mix(in oklab, var(--fg) 3%, transparent);
+}
+
+.sb-anvi-event-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.sb-anvi-event-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--fg-2);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+}
+
+.sb-anvi-event-summary {
+  margin: 0;
+  color: var(--fg);
+  font-size: var(--text-xs-plus);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.sb-anvi-audit-tool {
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.sb-anvi-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+@media (max-width: 620px) {
+  .sb-collab-detail-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
   }
 }
