@@ -335,7 +335,9 @@ fn pending_request(dir: &Path, now: i64) -> (Arc<Superbot>, Value, Arc<FakeReaso
 fn browser_handoff_credential_request_is_sanitized_persisted_and_restored() {
     let dir = scratch("handoff");
     let now = 1_767_578_400_000;
+    let before = anvil_session::clock::unix_millis();
     let (sb, snapshot, _reasoner) = run_browser_handoff(&dir, now, credential_request_value());
+    let after = anvil_session::clock::unix_millis();
     let task = &snapshot["tasks"][0];
     let task_id = task["id"].as_str().unwrap();
     assert_eq!(task["status"], json!("handoff"));
@@ -344,7 +346,12 @@ fn browser_handoff_credential_request_is_sanitized_persisted_and_restored() {
     assert_eq!(attachment["requestId"], json!(format!("cred-{task_id}")));
     assert_eq!(attachment["site"], json!("https://accounts.example.test"));
     assert_eq!(attachment["displaySite"], json!("accounts.example.test"));
-    assert_eq!(attachment["createdAt"], json!(now));
+    let created_at = attachment["createdAt"].as_i64().expect("createdAt");
+    assert!(
+        (before..=after).contains(&created_at),
+        "credential card createdAt must be the real finish time: {created_at} not in {before}..={after}"
+    );
+    assert!(created_at > now, "stale last_observed_ms must not be reused: {created_at}");
     assert_eq!(attachment["resolvedAt"], Value::Null);
     assert!(attachment.get("extra").is_none());
     assert!(attachment.get("savedAt").is_none());
@@ -1503,6 +1510,136 @@ fn legacy_state_without_model_text_loads_unchanged_and_stays_without_it() {
         state_json["messages"][0].get("modelText").is_none(),
         "a legacy message without separation stays without modelText: {state_json}"
     );
+    sb.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn browser_completion_after_host_event_uses_real_finish_time_and_keeps_host_order() {
+    let dir = scratch("completion-order");
+    let backend = ScriptedBackend::new(Ok(json!({
+        "handoff": true,
+        "summary": "页面出现密码输入框，需要用户本人登录",
+        "credentialRequest": credential_request_value(),
+    })));
+    backend.push_browser_result(Ok(json!({
+        "handoff": false,
+        "summary": "已使用已保存凭证登录并继续完成原任务",
+    })));
+    let send_at = anvil_session::clock::unix_millis();
+    let (sb, reasoner) = make(&dir, Arc::clone(&backend), send_at);
+    sb.command(json!({ "type": "configure", "enabled": true }), send_at)
+        .expect("enable");
+    reasoner.push_reply(json!({
+        "reply": "这个页面需要你登录",
+        "operations": [{
+            "op": "browser",
+            "title": "登录账号",
+            "goal": "打开账号登录页"
+        }]
+    }));
+    reasoner.push_reply(json!({
+        "reply": "请在凭证卡填写并保存一次，保存后会自动继续",
+        "operations": []
+    }));
+    sb.command(json!({ "type": "send", "text": "帮我登录后继续" }), send_at)
+        .expect("send");
+    wait_for_requests(&sb, &reasoner, 2, send_at);
+    let handoff = snap(&sb, send_at);
+    let first_task = handoff["tasks"][0]["id"].as_str().expect("task id").to_string();
+    let request_id = format!("cred-{first_task}");
+    let handoff_messages = handoff["messages"].as_array().expect("messages");
+    assert_eq!(handoff_messages.len(), 3, "{handoff}");
+    assert_eq!(handoff_messages[0]["at"], json!(send_at));
+    assert_eq!(handoff_messages[1]["at"], json!(send_at));
+    let handoff_reply_at = handoff_messages[2]["at"].as_i64().expect("handoff reply at");
+    assert!(handoff_reply_at >= send_at, "{handoff}");
+
+    // A later host-event command must be strictly after the handoff reply.
+    std::thread::sleep(Duration::from_millis(5));
+    let ack_at = anvil_session::clock::unix_millis();
+    assert!(
+        ack_at > handoff_reply_at,
+        "clock did not advance: {ack_at} <= {handoff_reply_at}"
+    );
+    let ack_reply = "已收到凭证，正在重新派发浏览器任务继续原目标";
+    let final_reply = "已使用已保存凭证完成登录并继续原任务";
+    reasoner.push_reply(json!({
+        "reply": ack_reply,
+        "operations": [{
+            "op": "browser",
+            "title": "重新登录继续任务",
+            "goal": "打开原站点登录页自动使用已保存凭证并继续原目标"
+        }]
+    }));
+    reasoner.push_reply(json!({ "reply": final_reply, "operations": [] }));
+
+    let email = "synthetic-order-user@example.test";
+    let password = "SYNTHETIC-ORDER-SECRET";
+    let before_completion = anvil_session::clock::unix_millis();
+    sb.submit_credential(
+        &json!({
+            "requestId": request_id,
+            "site": "https://accounts.example.test",
+            "values": { "email": email, "password": password },
+            "save": true,
+        }),
+        ack_at,
+        |name, payload| {
+            host::store_credential_payload(
+                &dir.join("data").join("catalog.sqlite"),
+                name,
+                payload,
+                "2026-01-01T00:00:01Z",
+            )
+        },
+    )
+    .expect("valid credential submission");
+    wait_for_requests(&sb, &reasoner, 4, ack_at);
+    let after_completion = anvil_session::clock::unix_millis();
+    let after = snap(&sb, ack_at);
+    let messages = after["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 5, "{after}");
+    let texts: Vec<&str> = messages
+        .iter()
+        .map(|message| message["text"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        texts,
+        vec![
+            "帮我登录后继续",
+            "这个页面需要你登录",
+            "请在凭证卡填写并保存一次，保存后会自动继续",
+            ack_reply,
+            final_reply
+        ],
+        "host message array order must stay user, handoff, credential prompt, ack, completion"
+    );
+    let ats: Vec<i64> = messages
+        .iter()
+        .map(|message| message["at"].as_i64().expect("message at"))
+        .collect();
+    assert!(
+        ats.windows(2).all(|pair| pair[0] <= pair[1]),
+        "completion must not sort before the earlier host-event message: {ats:?}"
+    );
+    assert_eq!(ats[0], send_at);
+    assert_eq!(ats[1], send_at);
+    assert_eq!(ats[2], handoff_reply_at);
+    assert_eq!(ats[3], ack_at);
+    let completion_at = ats[4];
+    assert!(
+        (before_completion..=after_completion).contains(&completion_at),
+        "completion report must use the actual finish time: {completion_at} not in {before_completion}..={after_completion}"
+    );
+    assert!(
+        completion_at >= ack_at,
+        "stale last_observed_ms reused for completion: {completion_at} < {ack_at}"
+    );
+    let tasks = after["tasks"].as_array().expect("tasks");
+    assert_eq!(tasks.len(), 2, "{after}");
+    assert_eq!(tasks[1]["status"], json!("completed"));
+    assert_eq!(tasks[1]["anchorMessageId"], messages[3]["id"]);
     sb.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

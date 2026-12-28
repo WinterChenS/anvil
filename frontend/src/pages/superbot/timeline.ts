@@ -4,7 +4,10 @@
 // pending decisions. The UI never invents an order by keyword/text matching or
 // by attaching cards to the latest reply: it places every real item at its own
 // conversation-time position, with deterministic fallbacks for older state
-// whose anchors/timestamps are absent.
+// whose anchors/timestamps are absent. Host message array order stays
+// authoritative: persisted message timestamps are normalized monotonically so
+// a stale or clock-jumped timestamp can never move a later message above an
+// earlier one.
 
 import type {
   SuperbotApproval,
@@ -128,19 +131,29 @@ export function buildSuperbotTimeline(
 ): TimelineEntry[] {
   // Host message order is authoritative for ties and is chronological by
   // construction; timestamps still place tasks/cards/echoes between messages.
+  // Effective times are monotonic in host order: a later message inherits the
+  // previous effective time when its own persisted timestamp is stale, so
+  // host array order always wins over a non-monotonic raw timestamp.
   const ordered = snapshot.messages
   const messageIndex = new Map<string, number>()
-  ordered.forEach((message, index) => messageIndex.set(message.id, index))
+  const effectiveTimes: number[] = []
+  let previousEffective = 0
+  ordered.forEach((message, index) => {
+    messageIndex.set(message.id, index)
+    const raw = Number.isFinite(message.at) && message.at > 0 ? message.at : previousEffective
+    previousEffective = Math.max(previousEffective, raw)
+    effectiveTimes.push(previousEffective)
+  })
   const lastAssistantId =
     [...ordered].reverse().find((message) => message.role === 'assistant')?.id ?? null
-  const lastMessageAt = ordered.length > 0 ? ordered[ordered.length - 1].at : 0
+  const lastMessageAt = effectiveTimes.length > 0 ? effectiveTimes[effectiveTimes.length - 1] : 0
   const lastMessageIndex = ordered.length - 1
-  const fallbackTime = ordered.length > 0 ? lastMessageAt : 0
+  const fallbackTime = lastMessageAt
 
   const gapAt = (time: number): number => {
     let gap = -1
-    ordered.forEach((message, index) => {
-      if (message.at <= time) gap = index
+    effectiveTimes.forEach((effectiveAt, index) => {
+      if (effectiveAt <= time) gap = index
     })
     return gap
   }
@@ -365,7 +378,7 @@ export function buildSuperbotTimeline(
   ordered.forEach((message, index) => {
     const key = `message:${message.id}`
     items.push({
-      meta: { sortTime: message.at, gap: index, stage: MESSAGE_STAGE, minor: 0 },
+      meta: { sortTime: effectiveTimes[index], gap: index, stage: MESSAGE_STAGE, minor: 0 },
       key,
       entry: {
         kind: 'message',
@@ -435,7 +448,7 @@ export function buildSuperbotTimeline(
     if (typeof anchorId === 'string' && messageIndex.has(anchorId)) {
       const index = messageIndex.get(anchorId)!
       groupKey = `anchor:${anchorId}`
-      time = ordered[index].at
+      time = effectiveTimes[index]
       gap = index
     } else if (typeof task.createdAt === 'number' && task.createdAt > 0) {
       groupKey = `created:${task.createdAt}`
@@ -490,7 +503,7 @@ export function buildSuperbotTimeline(
         }
       } else {
         meta = {
-          sortTime: ordered[index].at,
+          sortTime: effectiveTimes[index],
           gap: index,
           stage: ECHO_STAGE,
           minor: nextMinor(index, ECHO_STAGE),
@@ -521,7 +534,7 @@ export function buildSuperbotTimeline(
     if (plan.target !== SYNTHETIC_APPROVAL_ATTACH && messageIndex.has(plan.target)) {
       const index = messageIndex.get(plan.target)!
       meta = {
-        sortTime: ordered[index].at,
+        sortTime: effectiveTimes[index],
         gap: index,
         stage: ECHO_STAGE,
         minor: nextMinor(index, ECHO_STAGE),

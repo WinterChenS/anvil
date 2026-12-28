@@ -272,6 +272,48 @@ describe('strict chronological timeline', () => {
     ).toBeTruthy()
   })
 
+  it('keeps host message array order when a later persisted timestamp is stale (Flow B regression)', async () => {
+    window.localStorage.setItem(PREF_SUPERBOT_TASK_DEBUG, '1')
+    installHost({
+      snapshot: snapshot({
+        messages: [
+          { id: 'u1', role: 'user', text: '帮我登录后继续', at: NOW },
+          { id: 'a-handoff', role: 'assistant', text: '这个页面需要你登录', at: NOW },
+          {
+            id: 'a-ack',
+            role: 'assistant',
+            text: '已收到凭证保存成功，正在重新派发浏览器任务',
+            at: NOW + 190_000,
+          },
+          { id: 'a-complete', role: 'assistant', text: '已完成原浏览器任务', at: NOW },
+        ],
+        tasks: [
+          {
+            id: 't-6',
+            kind: 'browser',
+            title: '重新登录继续任务',
+            status: 'completed',
+            detail: '已使用已保存凭证登录并继续完成原任务',
+            anchorMessageId: 'a-ack',
+            createdAt: NOW + 190_000,
+          },
+        ],
+      }),
+    })
+    renderAt()
+    await screen.findByTestId('superbot-message-a-complete')
+    // The stale completion timestamp (NOW) must not move the later array item
+    // above the earlier ack message (NOW + 190s); its anchored task stays under
+    // the ack and before the completion report.
+    expect(timelineKeys()).toEqual([
+      'message:u1',
+      'message:a-handoff',
+      'message:a-ack',
+      'tasks:t-6',
+      'message:a-complete',
+    ])
+  })
+
   it('interleaves anchorless synthetic cards, host echoes and tasks by real host time', async () => {
     window.localStorage.setItem(PREF_SUPERBOT_TASK_DEBUG, '1')
     installHost({

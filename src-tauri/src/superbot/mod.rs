@@ -415,7 +415,6 @@ struct PendingLaunch {
 struct ExecuteJob {
     task_id: String,
     prepared: Value,
-    at: i64,
 }
 
 /// Validated partial update to one stored goal. Every field is optional but at
@@ -1432,7 +1431,6 @@ impl Superbot {
                 job = Some(ExecuteJob {
                     task_id: record.task_id.clone(),
                     prepared: record.prepared.clone(),
-                    at: now,
                 });
             }
             record_approval_history(&mut inner, &record, history_decision, now);
@@ -1624,8 +1622,11 @@ impl Superbot {
                     value.get("kind").and_then(Value::as_str) == Some("subagent")
                 })
                 .cloned();
+            // Background executor results belong to the moment they actually
+            // finish, never to the approval/job start time.
+            let completed_at = anvil_session::clock::unix_millis();
             if let Some(value) = subagent_result {
-                self.finish_subagent_execution(&job.task_id, &value, job.at);
+                self.finish_subagent_execution(&job.task_id, &value, completed_at);
                 self.wake_worker.notify_all();
                 continue;
             }
@@ -1633,7 +1634,7 @@ impl Superbot {
                 let mut inner = self.lock();
                 inner.executions_in_flight = inner.executions_in_flight.saturating_sub(1);
             }
-            self.finish_action_task(&job.task_id, result, job.at, true);
+            self.finish_action_task(&job.task_id, result, completed_at, true);
             self.wake_worker.notify_all();
         }
     }
@@ -3017,6 +3018,10 @@ impl Superbot {
     }
 
     fn finish_browser_task(&self, task_id: &str, result: Result<Value, String>) {
+        // A browser task can finish long after its last observation tick;
+        // completion artifacts and the queued result use the actual finish
+        // time, never a stale `last_observed_ms`.
+        let completed_at = anvil_session::clock::unix_millis();
         let mut wake = false;
         {
             let mut inner = self.lock();
@@ -3031,12 +3036,11 @@ impl Superbot {
             }
             let title = inner.tasks[index].title.clone();
             let display_title = bounded_prompt_text(&title, MAX_PROMPT_TASK_TITLE_CHARS);
-            let observed_at = inner.last_observed_ms;
             let credential_attachment = match &result {
                 Ok(value) => value
                     .get("credentialRequest")
                     .and_then(|request| {
-                        credential::sanitize_runner_request(request, task_id, observed_at)
+                        credential::sanitize_runner_request(request, task_id, completed_at)
                     }),
                 Err(_) => None,
             };
@@ -3113,10 +3117,9 @@ impl Superbot {
                 if inner.queue_result.len() >= MAX_QUEUED_RESULTS {
                     inner.queue_result.pop_front();
                 }
-                let at = inner.last_observed_ms;
                 inner.queue_result.push_back(QueuedInput {
                     text: bounded,
-                    at,
+                    at: completed_at,
                     attachments: Vec::new(),
                 });
                 wake = true;

@@ -740,6 +740,7 @@ fn approve_wakes_model_for_arranged_reply_and_completion_reports_real_result() {
     assert_eq!(inspect.perform_calls.lock().unwrap().len(), 1);
 
     // Completion: the real result wakes the model to report proactively.
+    let before_release = anvil_session::clock::unix_millis();
     release_tx
         .send(Ok(json!({
             "ok": true,
@@ -768,7 +769,33 @@ fn approve_wakes_model_for_arranged_reply_and_completion_reports_real_result() {
     assert!(done_prompt.contains("写入完成：邮件已发送给用户确认的收件人"), "{done_prompt}");
     assert!(done_prompt.contains("不要重复执行该动作"), "{done_prompt}");
     wait_idle(&sb, now + 12);
+    let after_release = anvil_session::clock::unix_millis();
     let finished = snapshot(&sb, now + 12);
+    let message_ats: Vec<i64> = finished["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .map(|message| message["at"].as_i64().expect("message at"))
+        .collect();
+    assert!(
+        message_ats.windows(2).all(|pair| pair[0] <= pair[1]),
+        "slow action completion must stay chronological: {message_ats:?}"
+    );
+    let done_at = finished["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|message| message["text"] == json!(done_text))
+        .and_then(|message| message["at"].as_i64())
+        .expect("completion report message");
+    assert!(
+        (before_release..=after_release).contains(&done_at),
+        "completion report must use the actual finish time: {done_at} not in {before_release}..={after_release}"
+    );
+    assert!(
+        done_at > now + 10,
+        "stale approval/job timestamp reused for slow completion: {done_at}"
+    );
     let task = task_named(&finished, &task_id).unwrap();
     assert_eq!(task["status"], json!("completed"));
     assert_eq!(task["detail"], json!("写入完成：邮件已发送给用户确认的收件人"));
