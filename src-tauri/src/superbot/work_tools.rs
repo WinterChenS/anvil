@@ -1,12 +1,13 @@
-//! Host handlers for the Anvi main agent's workspace, plan, task, memory and
+//! Host handlers for the Anvi main agent's workspace, plan, task and
 //! user-question tools.
 //!
 //! Every handler receives arguments already validated against the
 //! `anvil_agent` builtin tool schema and returns bounded, redacted output or a
 //! structured error. Nothing here invents results: workspace/plan writes go
 //! through `anvil_agent::WorkspaceStore`, tasks come from the live coordinator
-//! state, memory goes through the existing host memory recall, and unsupported
-//! Phase 3 tools report an explicit unavailable error.
+//! state, memory goes through the existing host memory recall plus a bounded
+//! workspace file keyword search. Multi-agent and schedule tools live in
+//! [`super::agents`] and [`super::schedule_service`] respectively.
 
 use std::sync::Arc;
 
@@ -487,21 +488,30 @@ pub(crate) fn ask_user(
     ))
 }
 
-/// `memory.search`: read-only recall through the existing bounded host memory
-/// context; redacted and bounded, never writing memory.
-pub(crate) fn memory_search(
-    backend: &Arc<dyn Backend>,
-    args: &Value,
-) -> Result<HandlerOutput, String> {
+/// Parse and validate `memory.search` arguments: non-empty bounded query and
+/// optional 1..=50 result limit.
+pub(crate) fn memory_query(args: &Value) -> Result<(String, Option<usize>), String> {
     let query = required_text(args, "query")?.trim();
     if query.is_empty() {
         return Err("memory.search 的 query 不能为空".to_string());
     }
     let limit = match args.get("limit") {
-        Some(Value::Number(number)) => number.as_u64().map(|value| value.min(50) as usize),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .map(|value| (value.clamp(1, 50)) as usize),
         None | Some(Value::Null) => None,
         Some(_) => return Err("memory.search 的 limit 必须是整数".to_string()),
     };
+    Ok((query.to_string(), limit))
+}
+
+/// Existing host memory recall, redacted and truncated to the optional limit.
+/// Never writes memory: approval-gated `save_memory` stays on the legacy path.
+pub(crate) fn memory_context(
+    backend: &Arc<dyn Backend>,
+    query: &str,
+    limit: Option<usize>,
+) -> Value {
     let context = backend.context(query);
     let mut value = redact::redact_value(&context);
     if let Some(limit) = limit
@@ -509,16 +519,90 @@ pub(crate) fn memory_search(
     {
         memories.truncate(limit);
     }
-    let count = value
+    value
+}
+
+/// Maximum workspace files scanned per `memory.search` call.
+const MAX_MEMORY_WORKSPACE_FILES: usize = 24;
+/// Maximum keyword hits returned from workspace files.
+const MAX_MEMORY_WORKSPACE_HITS: usize = 12;
+/// Snippet preview bound per matching line.
+const MAX_MEMORY_SNIPPET_CHARS: usize = 160;
+
+/// `memory.search`: read-only recall through the existing bounded host memory
+/// context plus a bounded keyword search over workspace files (`memory.md`,
+/// plans, notes). Both halves are redacted and bounded; nothing is written.
+pub(crate) fn memory_search_output(context: Value, workspace_hits: Vec<Value>) -> Result<HandlerOutput, String> {
+    let memories = context
         .get("memories")
         .and_then(Value::as_array)
         .map(Vec::len)
         .unwrap_or(0);
+    let mut value = context;
+    if let Some(object) = value.as_object_mut() {
+        object.insert("workspaceFiles".to_string(), Value::Array(workspace_hits.clone()));
+    } else {
+        value = json!({ "context": value, "workspaceFiles": workspace_hits });
+    }
     let output = bounded_json(&value, 4_000);
     Ok(HandlerOutput::trusted(
-        format!("检索到 {count} 条相关记忆"),
+        format!(
+            "检索到 {memories} 条相关记忆、{} 处工作区文件匹配",
+            workspace_hits.len()
+        ),
         Some(output),
     ))
+}
+
+/// Bounded, case-insensitive keyword search over workspace files. Tokens are
+/// split on whitespace; a line matches when it contains any token. Each hit is
+/// a bounded redacted snippet (no whole-file dump).
+pub(crate) fn workspace_memory_search(
+    workspace: &WorkspaceStore,
+    query: &str,
+    limit: Option<usize>,
+) -> Vec<Value> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|token| token.to_lowercase())
+        .filter(|token| !token.is_empty())
+        .take(8)
+        .collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let cap = limit
+        .unwrap_or(MAX_MEMORY_WORKSPACE_HITS)
+        .min(MAX_MEMORY_WORKSPACE_HITS);
+    let Ok(files) = workspace.list_files() else {
+        return Vec::new();
+    };
+    let mut hits: Vec<Value> = Vec::new();
+    for path in files.into_iter().take(MAX_MEMORY_WORKSPACE_FILES) {
+        if hits.len() >= cap {
+            break;
+        }
+        let Ok(content) = workspace.read_file(&path) else {
+            continue;
+        };
+        for (index, line) in content.lines().enumerate() {
+            if hits.len() >= cap {
+                break;
+            }
+            let lowered = line.to_lowercase();
+            if !tokens.iter().any(|token| lowered.contains(token.as_str())) {
+                continue;
+            }
+            let snippet = store::clean_text(line.trim(), MAX_MEMORY_SNIPPET_CHARS);
+            let snippet = super::actions::redact_output(&snippet, MAX_MEMORY_SNIPPET_CHARS);
+            hits.push(json!({
+                "path": path,
+                "line": index + 1,
+                "snippet": snippet,
+            }));
+        }
+    }
+    hits
 }
 
 /// `approval.request`: models cannot self-approve or mint tickets; the host
@@ -528,12 +612,4 @@ pub(crate) fn approval_request_guidance(_args: &Value) -> Result<HandlerOutput, 
         "approval.request 由宿主策略层自动管理：模型不能自批或伪造审批；请直接调用目标工具，由宿主生成审批请求并返回真实结果"
             .to_string(),
     )
-}
-
-/// Tools reserved for Phase 3/5 adapters return an explicit structured error
-/// instead of pretending to succeed.
-pub(crate) fn unsupported_phase_tool(name: &str) -> Result<HandlerOutput, String> {
-    Err(format!(
-        "工具 {name} 尚未接入（多 Agent / Skills / Schedules 属于后续阶段），宿主没有执行任何副作用"
-    ))
 }

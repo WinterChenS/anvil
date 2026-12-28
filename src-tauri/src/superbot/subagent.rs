@@ -62,6 +62,14 @@ pub(super) const OWNER_SESSION: &str = "superbot:main";
 /// observer wakes or deliveries.
 pub(super) const BROWSER_OWNER_SESSION: &str =
     anvil_session::native_lifecycle::BROWSER_OPERATOR_OWNER_SESSION;
+/// Separate owner session for Anvi workspace subagents (`agent.spawn`, ANVI-ARCH-05).
+/// Isolating it keeps Anvi agent wakes/deliveries from colliding with the legacy
+/// generic `superbot:main` observer (and its generic cancel refused foreign bindings).
+pub(super) const ANVI_AGENT_OWNER_SESSION: &str = "superbot:anvi";
+/// Read-only native roles an Anvi subagent may map to. `worker` (native write)
+/// stays disabled until a workspace-only filesystem sandbox exists; the Anvi
+/// `worker` role is mapped to the read-only `reviewer` and says so honestly.
+pub(super) const ANVI_AGENT_ROLES: [&str; 2] = ["scout", "reviewer"];
 /// Default per-dispatch timeout when the request omits `timeoutMs` (10 min).
 pub(super) const DEFAULT_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 /// Hard upper bound shared with the native host deadline (30 min).
@@ -152,6 +160,9 @@ pub(super) struct DispatchOutcome {
 pub(super) enum DispatchScope {
     Generic,
     Browser,
+    /// Anvi workspace subagents (ANVI-ARCH-05): host-selected Pi default model,
+    /// read-only native roles only, separate owner session.
+    Anvi,
 }
 
 impl DispatchScope {
@@ -160,7 +171,16 @@ impl DispatchScope {
         match self {
             Self::Generic => OWNER_SESSION,
             Self::Browser => BROWSER_OWNER_SESSION,
+            Self::Anvi => ANVI_AGENT_OWNER_SESSION,
         }
+    }
+
+    /// Host-resolved models (browser operator and Anvi subagents) come from the
+    /// local Pi defaults, not model output, so they are validated without
+    /// requiring an enabled host catalog row.
+    #[must_use]
+    pub(super) fn host_selected_model(self) -> bool {
+        matches!(self, Self::Browser | Self::Anvi)
     }
 
     #[must_use]
@@ -168,6 +188,7 @@ impl DispatchScope {
         match self {
             Self::Generic => ALLOWED_DISPATCH_AGENTS.contains(&agent),
             Self::Browser => agent == BROWSER_OPERATOR_AGENT,
+            Self::Anvi => ANVI_AGENT_ROLES.contains(&agent),
         }
     }
 
@@ -179,6 +200,10 @@ impl DispatchScope {
             ),
             Self::Browser => format!(
                 "agent {:?} is not allowed for browser-operator dispatch; only the host-generated {BROWSER_OPERATOR_AGENT:?} role is allowed",
+                agent
+            ),
+            Self::Anvi => format!(
+                "agent {:?} is not allowed for Anvi subagent dispatch; only host-readonly roles {ANVI_AGENT_ROLES:?} are allowed (native worker/writes disabled)",
                 agent
             ),
         }
@@ -971,7 +996,7 @@ fn projection_catalog(
     request: &DispatchRequest,
     mut catalog: Vec<ModelCatalogEntry>,
 ) -> Vec<ModelCatalogEntry> {
-    if scope != DispatchScope::Browser {
+    if !scope.host_selected_model() {
         return catalog;
     }
     let provider = request.provider.trim();
@@ -1098,6 +1123,17 @@ pub(super) fn dispatch_browser(
     dispatch_with_scope(session, request, task_id, DispatchScope::Browser)
 }
 
+/// Host-side Anvi workspace subagent dispatch (`agent.spawn`, ANVI-ARCH-05):
+/// async, host-readonly native role, host-selected Pi default model, separate
+/// owner session `superbot:anvi`.
+pub(super) fn dispatch_anvi(
+    session: &SessionState,
+    request: &DispatchRequest,
+    task_id: Option<&str>,
+) -> Result<DispatchOutcome, String> {
+    dispatch_with_scope(session, request, task_id, DispatchScope::Anvi)
+}
+
 fn dispatch_with_scope(
     session: &SessionState,
     request: &DispatchRequest,
@@ -1108,7 +1144,7 @@ fn dispatch_with_scope(
     // Browser scope accepts host-selected Pi models (settings.json/models.json)
     // without requiring an enabled catalog row; generic scope keeps the strict
     // catalog requirement unchanged.
-    let validated = if scope == DispatchScope::Browser {
+    let validated = if scope.host_selected_model() {
         validate_host_browser_model(session, &request.model, &request.thinking)?
     } else {
         validate_model_thinking(session, &request.model, &request.thinking)?
@@ -1131,6 +1167,17 @@ fn dispatch_with_scope(
         if request.label.is_none() {
             return Err("browser-operator dispatch requires a bounded host label".to_string());
         }
+    }
+    if scope == DispatchScope::Anvi {
+        if request.mode != DispatchMode::Async {
+            return Err("Anvi subagent dispatch must be async; no sync mode switch".to_string());
+        }
+        if request.label.is_none() {
+            return Err("Anvi subagent dispatch requires a bounded host label".to_string());
+        }
+    }
+    if !ANVI_AGENT_ROLES.contains(&request.agent.as_str()) && scope == DispatchScope::Anvi {
+        return Err("Anvi subagent dispatch only allows host-readonly native roles".to_string());
     }
     if request.brief.trim().is_empty()
         || request.brief.chars().count() > MAX_BRIEF_CHARS
@@ -1583,6 +1630,145 @@ pub(super) fn stop_browser(session: &SessionState, run_id: &str) -> Result<(), S
         now_unix_ms(),
         grace,
     )?;
+    Ok(())
+}
+
+/// One host observer tick for an Anvi workspace subagent run (`agent.wait`,
+/// ANVI-ARCH-05). Mirrors `tick` but only observes the isolated
+/// `superbot:anvi` owner session and reports the native terminal state so the
+/// host hub can record stopped/interrupted/failed/completed truthfully.
+pub(super) struct AnviTickOutcome {
+    pub terminal: bool,
+    pub delivered: bool,
+    pub ok: bool,
+    pub detail: String,
+    pub state: Option<String>,
+}
+
+impl Default for AnviTickOutcome {
+    fn default() -> Self {
+        Self {
+            terminal: false,
+            delivered: false,
+            ok: false,
+            detail: String::new(),
+            state: None,
+        }
+    }
+}
+
+fn anvi_record_state(state: NativeRunState) -> &'static str {
+    match state {
+        NativeRunState::Completed => "completed",
+        NativeRunState::Failed => "failed",
+        NativeRunState::Cancelled => "stopped",
+        NativeRunState::TimedOut => "failed",
+        NativeRunState::Interrupted => "interrupted",
+        NativeRunState::Pending | NativeRunState::Running | NativeRunState::Unknown => "running",
+    }
+}
+
+/// One observer tick for an Anvi workspace subagent run. A terminal binding
+/// that was cancelled/interrupted surfaces as `delivered:false` with its
+/// native state, so the host hub records the true ending without inventing a
+/// result; a delivered terminal wake is the single claimed host wake.
+pub(super) fn tick_anvi(session: &SessionState, run_id: &str) -> Result<AnviTickOutcome, String> {
+    let data_dir = session.data_dir();
+    let now = now_unix_ms();
+    let tick = tick_session_lifecycle(
+        &data_dir,
+        ANVI_AGENT_OWNER_SESSION,
+        now,
+        true,
+        Duration::from_millis(DEFAULT_TERMINATION_GRACE_MS),
+    )?;
+    if let Some(wake) = tick.wakes.iter().find(|wake| wake.run_id == run_id) {
+        let ok = matches!(wake.report.status, WorkerStatus::Completed);
+        let state = match wake.report.status {
+            WorkerStatus::Completed => "completed",
+            WorkerStatus::Failed => "failed",
+            WorkerStatus::Interrupted => "interrupted",
+            WorkerStatus::Running => "running",
+        };
+        let detail = truncate_chars(&redact_output(&wake.report.text, MAX_TEXT_CHARS), MAX_TEXT_CHARS);
+        return Ok(AnviTickOutcome {
+            terminal: true,
+            delivered: true,
+            ok,
+            detail,
+            state: Some(state.to_string()),
+        });
+    }
+    if let Ok(binding) = load_binding(&data_dir, run_id)
+        && binding.owner_session == ANVI_AGENT_OWNER_SESSION
+        && binding.state.is_terminal()
+    {
+        let ok = binding.state == NativeRunState::Completed;
+        let detail = match &binding.state_reason {
+            Some(reason) => reason.clone(),
+            None if ok => String::new(),
+            None => format!("anvi subagent run {}", binding.state.as_str()),
+        };
+        return Ok(AnviTickOutcome {
+            terminal: true,
+            delivered: false,
+            ok,
+            detail: truncate_chars(&redact_output(&detail, 300), 300),
+            state: Some(anvi_record_state(binding.state).to_string()),
+        });
+    }
+    if !tick.errors.is_empty() {
+        return Err(format!(
+            "anvi subagent observer: {}",
+            truncate_chars(&redact_output(&tick.errors.join("; "), 300), 300)
+        ));
+    }
+    Ok(AnviTickOutcome::default())
+}
+
+/// Explicit host stop/cancel for one Anvi workspace subagent. Mirrors
+/// `cancel` but is confined to bindings owned by `superbot:anvi`; a binding of
+/// another owner session is refused rather than signalled.
+pub(super) fn cancel_anvi(
+    session: &SessionState,
+    task_id: Option<&str>,
+    run_id: Option<&str>,
+) -> Result<(), String> {
+    let data_dir = session.data_dir();
+    let mut flag_set = false;
+    if let Some(task_id) = task_id {
+        if let Some(flag) = active_cancel_flag(task_id) {
+            flag.store(true, Ordering::SeqCst);
+            flag_set = true;
+        }
+    }
+    if let Some(run_id) = run_id {
+        match load_binding(&data_dir, run_id) {
+            Ok(mut binding) if binding.owner_session == ANVI_AGENT_OWNER_SESSION => {
+                if !binding.state.is_terminal() {
+                    let _ = execute_stop_or_interrupt(
+                        &data_dir,
+                        &mut binding,
+                        ControlAction::Stop,
+                        now_unix_ms(),
+                        Duration::from_millis(DEFAULT_TERMINATION_GRACE_MS),
+                    )?;
+                }
+            }
+            Ok(_) => {
+                return Err(
+                    "Anvi subagent cancel refuses a binding owned by another owner session"
+                        .to_string(),
+                );
+            }
+            Err(_) => {}
+        }
+    }
+    if let Some(task_id) = task_id
+        && !flag_set
+    {
+        unregister_active(task_id);
+    }
     Ok(())
 }
 

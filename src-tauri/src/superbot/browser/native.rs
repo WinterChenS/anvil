@@ -1556,6 +1556,27 @@ pub(super) fn resolve_host_model_thinking(
     Ok((identity.full_id, thinking))
 }
 
+/// Resolve the host-selected model/thinking for an Anvi workspace subagent
+/// (`agent.spawn`, ANVI-ARCH-05) exactly like the main coordinator / browser
+/// operator: explicit local Pi `settings.json`, then `models.json`, then the
+/// enabled host catalog default. No model output chooses it; unresolvable,
+/// ambiguous or unsupported defaults fail closed before any dispatch.
+pub(crate) fn resolve_anvi_agent_model(session: &SessionState) -> Result<(String, String), String> {
+    let bundle = subagent::ensure_gate(session, false)?;
+    let settings = read_pi_default_settings(&bundle)?;
+    let models = read_pi_models_config(&bundle)?;
+    let catalog = session.native_model_catalog();
+    let catalog_default = session.native_model_catalog_default();
+    let (model, thinking) = resolve_host_model_thinking(
+        &settings,
+        &models,
+        &catalog,
+        catalog_default.as_deref(),
+    )?;
+    let validated = subagent::validate_host_browser_model(session, &model, &thinking)?;
+    Ok((validated.full_id, validated.thinking))
+}
+
 /// Gate + policy lifecycle + explicit model resolution preflight for one
 /// native browser task. Fails closed before opening a tab when the gate,
 /// platform, switch, policy, bundle or model/thinking is unavailable.

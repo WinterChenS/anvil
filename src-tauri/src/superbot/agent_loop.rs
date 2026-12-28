@@ -59,6 +59,8 @@ pub(crate) struct AgentRuntime {
     pub(crate) workspace: Option<WorkspaceStore>,
     pub(crate) workspace_error: Option<String>,
     pub(crate) registry: ToolRegistry,
+    /// Bounded Anvi subagent registry + shared message bus (ANVI-ARCH-05).
+    pub(crate) agents: super::agents::AgentHub,
 }
 
 impl AgentRuntime {
@@ -75,7 +77,7 @@ impl AgentRuntime {
                 ToolRegistry::new()
             }
         };
-        let (workspace, workspace_error) =
+        let (mut workspace, workspace_error) =
             match WorkspaceStore::open(data_dir, WORKSPACE_ID) {
                 Ok(workspace) => (Some(workspace), None),
                 Err(error) => {
@@ -90,11 +92,18 @@ impl AgentRuntime {
                     )
                 }
             };
+        let mut agents = super::agents::AgentHub::new();
+        // Restart recovery: unfinished Anvi subagents are marked interrupted
+        // (never replayed) and mirrored into the workspace event log.
+        if let Some(workspace) = workspace.as_mut() {
+            let _ = agents.restore(workspace);
+        }
         Self {
             workspace_id,
             workspace,
             workspace_error,
             registry,
+            agents,
         }
     }
 }
@@ -102,9 +111,12 @@ impl AgentRuntime {
 /// Policy/audit engine bound to one user turn. It lives on the worker thread
 /// (so the non-`Send` `AuditLog` trait object never crosses threads) and
 /// records every decision into `<workspace>/audit.jsonl` when available.
-/// Session grants are host-issued for sandboxed workspace-local writes and
-/// host-delegated browser navigation/operator control; sensitive browser
-/// actions are never granted and always require an explicit one-shot ticket.
+/// Session grants are host-issued for sandboxed workspace-local writes,
+/// host-delegated browser navigation/operator control, host-owned Anvi
+/// subagent control (`agent:*`, bounded read-only native roles) and
+/// host-owned Anvi workspace schedules (`schedule:*`, bounded ledger rows).
+/// Sensitive browser actions are never granted and always require an explicit
+/// one-shot ticket.
 pub(crate) struct TurnPolicy {
     engine: InMemoryPolicyEngine,
 }
@@ -138,6 +150,8 @@ impl TurnPolicy {
         for scope in [
             format!("workspace:{WORKSPACE_ID}"),
             format!("browser:{WORKSPACE_ID}"),
+            format!("agent:{WORKSPACE_ID}"),
+            format!("schedule:{WORKSPACE_ID}"),
         ] {
             if let Ok(grant) = Grant::new(&scope, RiskClass::Write, GrantKind::Session, now, "host") {
                 let _ = engine.record_grant(grant);
@@ -163,7 +177,7 @@ pub(crate) fn initial_runtime(
     Some(AgentRuntime::open(data_dir, backend))
 }
 
-fn agent_lock(superbot: &Superbot) -> MutexGuard<'_, Option<AgentRuntime>> {
+pub(crate) fn agent_lock(superbot: &Superbot) -> MutexGuard<'_, Option<AgentRuntime>> {
     superbot
         .agent
         .lock()
@@ -172,7 +186,7 @@ fn agent_lock(superbot: &Superbot) -> MutexGuard<'_, Option<AgentRuntime>> {
 
 /// Lazily initialize the tool runtime on first tool call. Never panics and
 /// never blocks legacy operations when workspace creation fails.
-fn ensure_agent_runtime(superbot: &Arc<Superbot>) {
+pub(crate) fn ensure_agent_runtime(superbot: &Arc<Superbot>) {
     let mut guard = agent_lock(superbot);
     if guard.is_none() {
         *guard = Some(AgentRuntime::open(
@@ -505,19 +519,6 @@ fn execute_tool_call(
                 };
             }
         };
-        if is_unsupported_phase_tool(&call.name) {
-            let message = work_tools::unsupported_phase_tool(&call.name)
-                .err()
-                .unwrap_or_else(|| format!("工具 {} 尚未接入", call.name));
-            append_tool_call_event(runtime, call, Some(&spec), None, untrusted_seen);
-            record_manual_audit(&policy.engine, call, Some(&spec), AuditDecision::Deny, &message);
-            let result = ToolResult::failure(&call_id, &message);
-            append_tool_result_event(runtime, call, &result, false);
-            return ToolOutcome {
-                result,
-                untrusted: false,
-            };
-        }
         let scope_key = scope_key_for_tool(&call.name, &runtime.workspace_id);
         let args_summary = args_summary_redacted(&call.arguments);
         let idempotency_key = format!("{turn_key}:{}", call.call_id);
@@ -683,7 +684,11 @@ fn execute_tool_call(
         }
     };
 
-    let handler_result = run_handler(superbot, &call.name, &call.arguments, at);
+    let agent_context = super::agents::AgentToolContext {
+        call_id: call_id.to_string(),
+        turn_key: turn_key.to_string(),
+    };
+    let handler_result = run_handler(superbot, &call.name, &call.arguments, at, &agent_context);
     let (result, untrusted) = match handler_result {
         Ok(output) => {
             let result = ToolResult::success(&call_id, &output.summary, output.output.as_deref());
@@ -722,6 +727,7 @@ fn run_handler(
     name: &str,
     arguments: &Value,
     at: i64,
+    agent_context: &super::agents::AgentToolContext,
 ) -> Result<HandlerOutput, String> {
     match name {
         "workspace.read"
@@ -793,13 +799,33 @@ fn run_handler(
             }
         }
         "memory.search" => {
+            let (query, limit) = work_tools::memory_query(arguments)?;
             let backend = Arc::clone(&superbot.backend);
-            let args = arguments.clone();
-            call_with_timeout(TOOL_CALL_TIMEOUT_MS, "memory.search", move || {
-                work_tools::memory_search(&backend, &args)
-            })
+            let query_for_call = query.clone();
+            let context = call_with_timeout(TOOL_CALL_TIMEOUT_MS, "memory.search", move || {
+                Ok::<Value, String>(work_tools::memory_context(&backend, &query_for_call, limit))
+            })?;
+            let hits = {
+                let guard = agent_lock(superbot);
+                guard
+                    .as_ref()
+                    .and_then(|runtime| {
+                        runtime
+                            .workspace
+                            .as_ref()
+                            .map(|workspace| work_tools::workspace_memory_search(workspace, &query, limit))
+                    })
+                    .unwrap_or_default()
+            };
+            work_tools::memory_search_output(context, hits)
         }
-        other => work_tools::unsupported_phase_tool(other),
+        name @ ("agent.spawn" | "agent.send" | "agent.wait" | "agent.stop") => {
+            super::agents::handle_agent_tool(superbot, name, arguments, agent_context)
+        }
+        name @ ("schedule.create" | "schedule.list" | "schedule.cancel") => {
+            super::schedule_service::handle_schedule_tool(superbot, name, arguments, at)
+        }
+        other => Err(format!("工具 {other} 没有宿主处理器")),
     }
 }
 
@@ -838,10 +864,6 @@ fn is_browser_tool(name: &str) -> bool {
             | "browser.operator.wait"
             | "browser.operator.stop"
     )
-}
-
-fn is_unsupported_phase_tool(name: &str) -> bool {
-    name.starts_with("agent.") || name.starts_with("schedule.")
 }
 
 fn scope_key_for_tool(tool: &str, workspace_id: &str) -> String {
@@ -893,6 +915,7 @@ pub(crate) fn args_summary_redacted(args: &Value) -> String {
                 | "note"
                 | "background"
                 | "description"
+                | "goal"
         ) && let Some(text) = value.as_str()
         {
             safe.insert(
@@ -902,9 +925,10 @@ pub(crate) fn args_summary_redacted(args: &Value) -> String {
             continue;
         }
         if let Some(text) = value.as_str() {
+            let cleaned = super::store::clean_text(text, 128);
             safe.insert(
                 key.clone(),
-                Value::String(super::store::clean_text(text, 128)),
+                Value::String(super::actions::redact_output(&cleaned, 128)),
             );
         } else {
             safe.insert(key.clone(), value.clone());
@@ -1117,6 +1141,10 @@ pub(crate) fn workspace_summary(superbot: &Superbot) -> Value {
             "steps": [],
         }),
     };
+    let skills = super::skills::snapshot_value(
+        Some(workspace.root()),
+        superbot.installed_skill_catalog().as_deref(),
+    );
     json!({
         "initialized": true,
         "id": workspace.id().as_str(),
@@ -1125,6 +1153,8 @@ pub(crate) fn workspace_summary(superbot: &Superbot) -> Value {
         "files": file_preview,
         "fileCount": file_count,
         "plan": plan_value,
+        "skills": skills,
+        "agents": super::agents::snapshot_value(&runtime.agents),
         "latestEventSeq": workspace.latest_event_seq(),
     })
 }
@@ -1213,7 +1243,46 @@ pub(crate) fn prompt_workspace_section(superbot: &Superbot) -> String {
             }
         }
     }
+    let agents = value.get("agents");
+    let agent_count = agents
+        .and_then(|a| a.get("count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let active_agents = agents
+        .and_then(|a| a.get("active"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if agent_count > 0 {
+        out.push_str(&format!(
+            "子代理 {agent_count} 个（活跃 {active_agents}）：\n"
+        ));
+        if let Some(items) = agents.and_then(|a| a.get("agents")).and_then(Value::as_array) {
+            for item in items.iter().rev().take(4).rev() {
+                out.push_str(&format!(
+                    "- {} [{}] role={} native={}\n",
+                    item.get("agentId").and_then(Value::as_str).unwrap_or("?"),
+                    item.get("state").and_then(Value::as_str).unwrap_or("?"),
+                    item.get("role").and_then(Value::as_str).unwrap_or("?"),
+                    item.get("nativeRole").and_then(Value::as_str).unwrap_or("?")
+                ));
+            }
+        }
+    }
     super::store::truncate_chars(&out, 1_600)
+}
+
+/// Bounded `【可用技能】` prompt section: workspace `skills/**/SKILL.md`
+/// entries (with the `workspace.read` path) plus installed runtime-catalog
+/// skill hints. Read-only, never executes or installs anything.
+pub(crate) fn prompt_skills_section(superbot: &Superbot) -> String {
+    let workspace_root = {
+        let guard = agent_lock(superbot);
+        guard
+            .as_ref()
+            .and_then(|runtime| runtime.workspace.as_ref().map(|workspace| workspace.root().to_path_buf()))
+    };
+    let catalog = superbot.installed_skill_catalog();
+    super::skills::prompt_section(workspace_root.as_deref(), catalog.as_deref())
 }
 
 /// Dynamic compact tool catalog for the model prompt, built from the live

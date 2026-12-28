@@ -1100,7 +1100,8 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
                     "role": enum_prop(&["browser", "researcher", "worker"]),
                     "goal": string_prop(4_096),
                     "tools": string_array(32, 64),
-                    "timeoutMs": integer_prop(0, 600_000)
+                    "timeoutMs": integer_prop(0, 600_000),
+                    "idempotencyKey": string_prop(128)
                 }),
                 &["role", "goal"],
             ),

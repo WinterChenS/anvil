@@ -153,6 +153,12 @@ pub enum EventKind {
     ApprovalDecided,
     WorkspaceChange,
     Audit,
+    /// Bounded inter-agent message copied from the shared message bus
+    /// (ANVI-ARCH-05; body summary only, never credentials).
+    AgentMessage,
+    /// An Anvi workspace schedule fired and woke the main agent
+    /// (ANVI-ARCH-05; schedule id/title/prompt summary only).
+    ScheduleTriggered,
 }
 
 impl EventKind {
@@ -178,6 +184,8 @@ impl EventKind {
             Self::ApprovalDecided => "approval_decided",
             Self::WorkspaceChange => "workspace_change",
             Self::Audit => "audit",
+            Self::AgentMessage => "agent_message",
+            Self::ScheduleTriggered => "schedule_triggered",
         }
     }
 
@@ -203,6 +211,8 @@ impl EventKind {
             "approval_decided" => Some(Self::ApprovalDecided),
             "workspace_change" => Some(Self::WorkspaceChange),
             "audit" => Some(Self::Audit),
+            "agent_message" => Some(Self::AgentMessage),
+            "schedule_triggered" => Some(Self::ScheduleTriggered),
             _ => None,
         }
     }
@@ -566,6 +576,8 @@ mod tests {
             EventKind::ApprovalDecided,
             EventKind::WorkspaceChange,
             EventKind::Audit,
+            EventKind::AgentMessage,
+            EventKind::ScheduleTriggered,
         ];
         for kind in kinds {
             assert_eq!(EventKind::from_label(kind.as_str()), Some(kind));

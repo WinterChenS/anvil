@@ -225,6 +225,13 @@ fn run_one(
     state: &SessionState,
     record: &schedule::ScheduleRecord,
 ) -> OccurrenceOutcome {
+    // ANVI-ARCH-05: Anvi workspace schedules fire into the persistent workspace
+    // event log and wake the main Anvi model; the host never opens a regular
+    // session or composes a reply for them. Every other target keeps the
+    // existing session path unchanged.
+    if crate::superbot::schedule_service::is_anvi_target(record) {
+        return run_anvi_schedule(app, state, record);
+    }
     let started = Instant::now();
     let finish =
         |state: &str, reason: String, session_id: String, run_id: String| OccurrenceOutcome {
@@ -285,6 +292,63 @@ fn run_one(
             let mut reason = error;
             deliver_outcomes(&mut state_name, &mut reason, record, None, &mut deliver);
             finish(&state_name, reason, session.id.clone(), String::new())
+        }
+    }
+}
+
+/// Fire one Anvi workspace schedule: append the bounded `schedule_triggered`
+/// workspace event and wake the main worker (model reply only). A one-shot
+/// `anvi-once` row is disabled after its single successful fire; occurrences
+/// still go through the existing claim/finish ledger.
+fn run_anvi_schedule(
+    app: &AppHandle,
+    state: &SessionState,
+    record: &schedule::ScheduleRecord,
+) -> OccurrenceOutcome {
+    let started = Instant::now();
+    let finish = |state_name: &str, reason: String, run_id: String| OccurrenceOutcome {
+        state: state_name.to_string(),
+        reason,
+        session_id: String::new(),
+        run_id,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    };
+    let Some(superbot_state) = app.try_state::<crate::superbot::host::SuperbotState>() else {
+        return finish(
+            "failed",
+            "Anvi 工作区尚未就绪，无法写入事件或唤醒主 Agent".to_string(),
+            String::new(),
+        );
+    };
+    let superbot = superbot_state.coordinator();
+    match superbot.trigger_schedule(
+        &record.id,
+        &record.name,
+        &record.prompt,
+        anvil_session::clock::unix_millis(),
+    ) {
+        Ok(result) => {
+            if crate::superbot::schedule_service::is_anvi_once(record) {
+                if let Err(error) = state.with_reader(|store| {
+                    schedule::set_enabled(store.raw(), &record.id, false)
+                        .map_err(|error| error.to_wire().to_string())
+                        .map(|_| ())
+                }) {
+                    eprintln!("anvil: scheduler: {}: 一次性触发禁用失败：{error}", record.id);
+                }
+            }
+            finish(
+                "success",
+                format!("已写入 Anvi 工作区事件（序号 {}）并唤醒主 Agent", result.event_seq),
+                format!("anvi-event-{}", result.event_seq),
+            )
+        }
+        Err(error) => {
+            let reason = crate::superbot::actions::redact_output(
+                &crate::superbot::store::clean_text(&error, 300),
+                300,
+            );
+            finish("failed", reason, String::new())
         }
     }
 }

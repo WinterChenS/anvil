@@ -785,11 +785,21 @@ fn invalid_tool_unknown_args_and_unwired_tools_become_tool_results() {
         "all invalid tool results are failures: {events:?}"
     );
     let audit = audits(&harness.data_dir);
+    // ANVI-ARCH-05: agent.*/schedule.* are now real host tools. Without an
+    // injected service they are authorized by the host session grants and
+    // fail closed with a structured "尚未接入" error (no side effects); the
+    // audit shows an allow decision rather than a deny.
     assert!(
         audit
             .iter()
-            .any(|entry| entry["decision"] == json!("deny") && entry["tool"] == json!("schedule.list")),
-        "unwired tool is denied in audit: {audit:?}"
+            .any(|entry| entry["decision"] == json!("allow") && entry["tool"] == json!("schedule.list")),
+        "schedule.list is granted-then-failed when its service is unavailable: {audit:?}"
+    );
+    assert!(
+        audit
+            .iter()
+            .any(|entry| entry["decision"] == json!("allow") && entry["tool"] == json!("agent.spawn")),
+        "agent.spawn is granted-then-failed when its service is unavailable: {audit:?}"
     );
     assert!(
         audit
@@ -798,10 +808,10 @@ fn invalid_tool_unknown_args_and_unwired_tools_become_tool_results() {
         "unknown tool is denied in audit: {audit:?}"
     );
     assert!(
-        audit
+        !audit
             .iter()
-            .any(|entry| entry["decision"] == json!("deny") && entry["tool"] == json!("agent.spawn")),
-        "unwired agent tool is denied in audit: {audit:?}"
+            .any(|entry| entry["decision"] == json!("deny") && entry["tool"] == json!("schedule.list")),
+        "granted schedule tool is no longer a manual deny: {audit:?}"
     );
     harness.cleanup();
 }
@@ -1176,5 +1186,785 @@ fn task_get_returns_public_task_record_and_missing_id_error() {
             .last()
             .is_some_and(|line| line == "任务不存在，审批由宿主管理。")
     );
+    harness.cleanup();
+}
+
+// ───────────────────── ANVI-ARCH-05 multi-agent / schedules / skills ─────────────────────
+
+use super::agent_service::{AgentDispatchOutcome, AgentTickOutcome, FakeAgentService};
+use super::schedule_service::FakeScheduleService;
+
+#[test]
+fn agent_spawn_wait_flow_uses_fake_service_events_and_shared_bus() {
+    let harness = make("agent-flow");
+    let fake = FakeAgentService::new();
+    fake.push_dispatch(Ok(AgentDispatchOutcome {
+        run_id: "run-fixed-1".into(),
+        state: "running".into(),
+        text: String::new(),
+        error: None,
+    }));
+    // First tick is still running, second delivers the real terminal result.
+    fake.push_tick(
+        "run-fixed-1",
+        AgentTickOutcome {
+            terminal: false,
+            delivered: false,
+            ok: false,
+            detail: String::new(),
+            state: None,
+        },
+    );
+    fake.push_tick(
+        "run-fixed-1",
+        AgentTickOutcome {
+            terminal: true,
+            delivered: true,
+            ok: true,
+            detail: "三个要点：A、B、C".into(),
+            state: Some("completed".into()),
+        },
+    );
+    harness.superbot.set_agent_service(fake.clone());
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": "agent.spawn",
+            "arguments": {
+                "role": "researcher",
+                "goal": "整理 workspace 资料 token=synthetic-secret-xyz",
+                "timeoutMs": 5000
+            },
+            "callId": "spawn-1"
+        }]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": "agent.wait",
+            "arguments": { "agentId": "anvi-agent-1", "timeoutMs": 2000, "afterSeq": 0 },
+            "callId": "wait-1"
+        }]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": "agent.wait",
+            "arguments": { "agentId": "anvi-agent-1", "afterSeq": 0 },
+            "callId": "wait-2"
+        }]
+    }));
+    harness
+        .reasoner
+        .push(json!({ "reply": "子代理已完成研究：三个要点。", "operations": [] }));
+
+    harness.send("启动研究子代理并等待结果");
+
+    // Real dispatch request mapping: researcher -> read-only scout.
+    let dispatches = fake.dispatched();
+    assert_eq!(dispatches.len(), 1, "{dispatches:?}");
+    let request = &dispatches[0].0;
+    assert_eq!(request.agent_id, "anvi-agent-1");
+    assert_eq!(request.role, "researcher");
+    assert_eq!(request.native_role, "scout");
+    assert_eq!(request.timeout_ms, 5000);
+    assert!(request.brief.contains("Anvi 工作区文件目录"), "{}", request.brief);
+    assert!(request.brief.contains("整理 workspace 资料"), "{}", request.brief);
+    assert!(fake.tick_call_count() >= 2, "wait polls the observer tick");
+
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 4, "{}", requests.len());
+    assert!(
+        requests[1].prompt.contains("anvi-agent-1")
+            && requests[1].prompt.contains("scout")
+            && requests[1].prompt.contains("writesEnabled\":false"),
+        "{}",
+        requests[1].prompt
+    );
+    for prompt in [&requests[1].prompt, &requests[2].prompt, &requests[3].prompt] {
+        assert!(
+            !prompt.contains("synthetic-secret-xyz"),
+            "goal secret must stay redacted in prompts: {prompt}"
+        );
+    }
+    assert!(
+        requests[2].prompt.contains("状态 completed")
+            && requests[2].prompt.contains("三个要点：A、B、C")
+            && requests[2].prompt.contains("子代理结果"),
+        "{}",
+        requests[2].prompt
+    );
+    // The repeated wait with afterSeq=0 still reads the terminal result and
+    // the bus history (cursor semantics; the terminal result is never lost).
+    assert!(
+        requests[3].prompt.contains("状态 completed")
+            && requests[3].prompt.contains("子代理结果")
+            && requests[3].prompt.contains("\"cursor\":2")
+            && requests[3].prompt.contains("\"timedOut\":false"),
+        "{}",
+        requests[3].prompt
+    );
+
+    let events = events(&harness.data_dir);
+    let agent_states: Vec<String> = events
+        .iter()
+        .filter(|event| event["kind"] == json!("task_status"))
+        .filter(|event| event["payload"]["agentId"] == json!("anvi-agent-1"))
+        .filter_map(|event| event["payload"]["state"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        agent_states,
+        vec!["starting", "running", "completed"],
+        "{events:?}"
+    );
+    let bus_kinds: Vec<String> = events
+        .iter()
+        .filter(|event| event["kind"] == json!("agent_message"))
+        .filter_map(|event| event["payload"]["kind"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(bus_kinds, vec!["notify", "reply"], "{events:?}");
+    let events_text = std::fs::read_to_string(workspace_root(&harness.data_dir).join("events.jsonl"))
+        .unwrap_or_default();
+    let audit_text = std::fs::read_to_string(workspace_root(&harness.data_dir).join("audit.jsonl"))
+        .unwrap_or_default();
+    assert!(!events_text.contains("synthetic-secret-xyz"), "{events_text}");
+    assert!(!audit_text.contains("synthetic-secret-xyz"), "{audit_text}");
+    let logs = harness.backend.logs.lock().unwrap().clone();
+    assert!(logs.iter().all(|line| !line.contains("synthetic-secret-xyz")), "{logs:?}");
+    let audit = audits(&harness.data_dir);
+    for tool in ["agent.spawn", "agent.wait"] {
+        assert!(
+            audit
+                .iter()
+                .any(|entry| entry["tool"] == json!(tool) && entry["decision"] == json!("allow")),
+            "missing allow audit for {tool}: {audit:?}"
+        );
+    }
+    let snapshot = harness.snapshot();
+    assert_eq!(snapshot["workspace"]["agents"]["count"], json!(1), "{snapshot}");
+    assert_eq!(snapshot["workspace"]["agents"]["active"], json!(0), "{snapshot}");
+    assert_eq!(
+        snapshot["workspace"]["agents"]["agents"][0]["state"],
+        json!("completed")
+    );
+    assert_eq!(
+        role_texts(&snapshot, "assistant").last().map(String::as_str),
+        Some("子代理已完成研究：三个要点。")
+    );
+    harness.cleanup();
+}
+
+#[test]
+fn agent_role_limits_concurrency_and_idempotency_are_enforced() {
+    let harness = make("agent-limits");
+    let fake = FakeAgentService::new();
+    harness.superbot.set_agent_service(fake.clone());
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "agent.spawn", "arguments": {
+                "role": "researcher", "goal": "调研资料", "idempotencyKey": "k-one"
+            }, "callId": "s1" },
+            { "name": "agent.spawn", "arguments": {
+                "role": "researcher", "goal": "调研资料", "idempotencyKey": "k-one"
+            }, "callId": "s2" },
+            { "name": "agent.spawn", "arguments": {
+                "role": "worker", "goal": "整理工作区条目", "idempotencyKey": "k-two"
+            }, "callId": "s3" },
+            { "name": "agent.spawn", "arguments": {
+                "role": "researcher", "goal": "第三个并发", "idempotencyKey": "k-three"
+            }, "callId": "s4" },
+            { "name": "agent.spawn", "arguments": {
+                "role": "browser", "goal": "打开网页"
+            }, "callId": "s5" },
+            { "name": "agent.spawn", "arguments": {
+                "role": "researcher", "goal": "写文件", "tools": ["write"]
+            }, "callId": "s6" },
+            { "name": "agent.spawn", "arguments": {
+                "role": "researcher", "goal": "太快", "timeoutMs": 500
+            }, "callId": "s7" }
+        ]
+    }));
+    harness
+        .reasoner
+        .push(json!({ "reply": "已读取角色、并发与幂等限制错误。", "operations": [] }));
+
+    harness.send("尝试各种子代理角色限制");
+
+    // Idempotency: the same idempotencyKey never starts a second dispatch.
+    let dispatches = fake.dispatched();
+    assert_eq!(dispatches.len(), 2, "{dispatches:?}");
+    assert_eq!(dispatches[0].0.agent_id, "anvi-agent-1");
+    assert_eq!(dispatches[0].0.native_role, "scout");
+    assert_eq!(dispatches[1].0.agent_id, "anvi-agent-2");
+    assert_eq!(dispatches[1].0.role, "worker");
+    assert_eq!(dispatches[1].0.native_role, "reviewer");
+
+    let prompt = &harness.requests()[1].prompt;
+    assert!(prompt.contains("幂等重放"), "{prompt}");
+    assert!(prompt.contains("anvi-agent-1"), "{prompt}");
+    assert!(prompt.contains("writesEnabled\":false"), "{prompt}");
+    assert!(prompt.contains("原生 worker 的写入工具"), "{prompt}");
+    assert!(prompt.contains("并发已达上限 2"), "{prompt}");
+    assert!(prompt.contains("不支持 browser 角色"), "{prompt}");
+    assert!(prompt.contains("不在原生角色 scout 允许的工具集"), "{prompt}");
+    assert!(prompt.contains("timeoutMs 必须在 1000..=600000"), "{prompt}");
+
+    let events = events(&harness.data_dir);
+    let results: Vec<(String, bool)> = events
+        .iter()
+        .filter(|event| event["kind"] == json!("tool_result"))
+        .filter_map(|event| {
+            Some((
+                event["payload"]["callId"].as_str()?.to_string(),
+                event["payload"]["ok"].as_bool()?,
+            ))
+        })
+        .collect();
+    let by_call = |call: &str| results.iter().rev().find(|(id, _)| id == call).map(|(_, ok)| *ok);
+    assert_eq!(by_call("s1"), Some(true));
+    assert_eq!(by_call("s2"), Some(true), "idempotent replay is a success");
+    assert_eq!(by_call("s3"), Some(true));
+    assert_eq!(by_call("s4"), Some(false));
+    assert_eq!(by_call("s5"), Some(false));
+    assert_eq!(by_call("s6"), Some(false));
+    assert_eq!(by_call("s7"), Some(false));
+
+    let starting = events
+        .iter()
+        .filter(|event| event["kind"] == json!("task_status"))
+        .filter(|event| event["payload"]["state"] == json!("starting"))
+        .count();
+    assert_eq!(starting, 2, "exactly two real starts were reserved");
+    harness.cleanup();
+}
+
+#[test]
+fn agent_send_maps_steer_to_bus_and_stop_to_real_cancel() {
+    let harness = make("agent-send-stop");
+    let fake = FakeAgentService::new();
+    harness.superbot.set_agent_service(fake.clone());
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": "agent.spawn",
+            "arguments": { "role": "researcher", "goal": "整理资料" },
+            "callId": "spawn-1"
+        }]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "agent.send", "arguments": {
+                "agentId": "anvi-agent-1", "kind": "steer", "message": "请补充数据来源"
+            }, "callId": "send-1" },
+            { "name": "agent.send", "arguments": {
+                "agentId": "anvi-agent-1", "kind": "stop", "message": "停止整理"
+            }, "callId": "send-2" },
+            { "name": "agent.stop", "arguments": {
+                "agentId": "anvi-agent-1", "reason": "不再需要"
+            }, "callId": "stop-1" },
+            { "name": "agent.wait", "arguments": {
+                "agentId": "anvi-agent-1", "afterSeq": 0
+            }, "callId": "wait-1" }
+        ]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "已发送补充要求并停止子代理。",
+        "operations": []
+    }));
+
+    harness.send("给子代理发补充后停止");
+
+    // Real cancel path: kind=stop maps to the service cancel; the later
+    // agent.stop sees a terminal record and never cancels twice.
+    let cancels = fake.cancels();
+    assert_eq!(cancels.len(), 1, "{cancels:?}");
+    assert_eq!(cancels[0].0, "anvi-agent-1");
+    assert_eq!(cancels[0].1.as_deref(), Some("run-anvi-agent-1"));
+    assert_eq!(cancels[0].2, "停止整理");
+
+    let prompt = &harness.requests()[2].prompt;
+    assert!(prompt.contains("\"delivered\":\"queued_in_bus\""), "{prompt}");
+    assert!(prompt.contains("\"appliedToRunningSubagent\":false"), "{prompt}");
+    assert!(prompt.contains("\"stopped\":true"), "{prompt}");
+    assert!(prompt.contains("停止子代理 anvi-agent-1"), "{prompt}");
+    assert!(prompt.contains("已处于终态 stopped，无需停止"), "{prompt}");
+    assert!(prompt.contains("状态 stopped"), "{prompt}");
+    assert!(prompt.contains("已停止子代理（agentId=anvi-agent-1）：停止整理"), "{prompt}");
+
+    let events = events(&harness.data_dir);
+    let steer_events: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["kind"] == json!("agent_message"))
+        .filter(|event| event["payload"]["kind"] == json!("steer"))
+        .collect();
+    assert_eq!(steer_events.len(), 1, "{events:?}");
+    assert_eq!(steer_events[0]["payload"]["from"], json!("anvi"));
+    assert_eq!(
+        steer_events[0]["payload"]["to"],
+        json!("subagent:anvi-agent-1")
+    );
+    assert!(
+        steer_events[0]["payload"]["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("请补充数据来源")
+    );
+    let audit = audits(&harness.data_dir);
+    for tool in ["agent.send", "agent.stop"] {
+        assert!(
+            audit
+                .iter()
+                .any(|entry| entry["tool"] == json!(tool) && entry["decision"] == json!("allow")),
+            "{audit:?}"
+        );
+    }
+    harness.cleanup();
+}
+
+#[test]
+fn unfinished_agents_are_marked_interrupted_on_restart_and_never_replayed() {
+    let harness = make("agent-restart");
+    let fake1 = FakeAgentService::new();
+    harness.superbot.set_agent_service(fake1.clone());
+    harness.reasoner.push(serde_json::json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": "agent.spawn",
+            "arguments": { "role": "researcher", "goal": "长时间研究" },
+            "callId": "spawn-1"
+        }]
+    }));
+    harness
+        .reasoner
+        .push(serde_json::json!({ "reply": "子代理已启动。", "operations": [] }));
+    harness.send("启动一个运行中子代理");
+    assert_eq!(fake1.dispatched().len(), 1);
+    assert_eq!(
+        harness.snapshot()["workspace"]["agents"]["active"],
+        json!(1)
+    );
+
+    let data_dir = harness.data_dir.clone();
+    let root = harness.root.clone();
+    let workspace = workspace_root(&data_dir);
+    harness.superbot.shutdown();
+    // Restart on the same isolated data dir: the unfinished agent becomes
+    // interrupted, is mirrored into events, and is never replayed.
+    let (backend_trait, _backend) = LoopBackend::new();
+    let (reasoner, requests) = ScriptedReasoner::new();
+    let reasoner_trait: Arc<dyn Reasoner> = reasoner.clone();
+    let restarted = Superbot::new(data_dir.clone(), backend_trait, reasoner_trait, START);
+    let fake2 = FakeAgentService::new();
+    restarted.set_agent_service(fake2.clone());
+
+    let agents_json = std::fs::read_to_string(workspace.join("agents.json")).expect("agents.json");
+    assert!(agents_json.contains("\"state\":\"interrupted\""), "{agents_json}");
+    assert!(agents_json.contains("interrupted by restart"), "{agents_json}");
+    let events = events(&data_dir);
+    assert!(
+        events.iter().any(|event| event["kind"] == json!("task_status")
+            && event["payload"]["agentId"] == json!("anvi-agent-1")
+            && event["payload"]["state"] == json!("interrupted")
+            && event["payload"]["source"] == json!("restart")),
+        "{events:?}"
+    );
+
+    reasoner.push(serde_json::json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": "agent.wait",
+            "arguments": { "agentId": "anvi-agent-1", "afterSeq": 0 },
+            "callId": "wait-1"
+        }]
+    }));
+    reasoner
+        .push(serde_json::json!({ "reply": "重启后该子代理已被中断。", "operations": [] }));
+    restarted
+        .command(json!({ "type": "send", "text": "查看子代理状态" }), START)
+        .expect("send");
+    wait_idle(&restarted, START);
+
+    assert_eq!(fake2.tick_call_count(), 0, "restart never ticks/replays");
+    assert_eq!(fake2.dispatched().len(), 0);
+    let prompts: Vec<String> = requests.lock().unwrap().iter().map(|r| r.prompt.clone()).collect();
+    assert!(
+        prompts[1].contains("状态 interrupted") && prompts[1].contains("interrupted by restart"),
+        "{}",
+        prompts[1]
+    );
+    let snapshot = restarted.snapshot(START).expect("snapshot");
+    assert_eq!(snapshot["workspace"]["agents"]["active"], json!(0));
+    assert_eq!(
+        snapshot["workspace"]["agents"]["items"],
+        Value::Null,
+        "agents summary stays additive and small"
+    );
+    assert_eq!(
+        snapshot["workspace"]["agents"]["agents"][0]["state"],
+        json!("interrupted")
+    );
+    restarted.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn schedule_tools_use_fake_service_and_trigger_writes_event_and_wakes_model() {
+    let harness = make("schedule-flow");
+    let fake = FakeScheduleService::new();
+    harness.superbot.set_schedule_service(fake.clone());
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "schedule.create", "arguments": {
+                "title": "每日周报汇总",
+                "cron": "0 9 * * *",
+                "prompt": "汇总 workspace 文件 token=synthetic-secret-zzz"
+            }, "callId": "create-1" },
+            { "name": "schedule.list", "arguments": {}, "callId": "list-1" }
+        ]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "schedule.cancel", "arguments": { "scheduleId": "sch-fake-1" }, "callId": "cancel-1" },
+            { "name": "schedule.list", "arguments": {}, "callId": "list-2" }
+        ]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "定时触发已创建、列出并取消。",
+        "operations": []
+    }));
+
+    harness.send("设一个定时任务再取消");
+
+    let created = fake.created();
+    assert_eq!(created.len(), 1, "{created:?}");
+    assert_eq!(created[0].title, "每日周报汇总");
+    assert_eq!(created[0].cron, "0 9 * * *");
+    assert_eq!(
+        created[0].prompt,
+        "汇总 workspace 文件 token=synthetic-secret-zzz"
+    );
+    assert!(!created[0].one_shot);
+    assert!(!created[0].next_run_at.is_empty());
+    assert_eq!(fake.cancelled(), vec!["sch-fake-1".to_string()]);
+    // promptSummary is redacted; the raw sentinel never enters the prompt.
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 3, "{}", requests.len());
+    assert!(requests[1].prompt.contains("sch-fake-1"), "{}", requests[1].prompt);
+    assert!(requests[1].prompt.contains("token=***"), "{}", requests[1].prompt);
+    assert!(!requests[1].prompt.contains("synthetic-secret-zzz"), "{}", requests[1].prompt);
+    assert!(requests[2].prompt.contains("已取消定时触发 sch-fake-1"), "{}", requests[2].prompt);
+    assert!(requests[2].prompt.contains("Anvi 工作区定时触发 0 个"), "{}", requests[2].prompt);
+    let audit = audits(&harness.data_dir);
+    for tool in ["schedule.create", "schedule.list", "schedule.cancel"] {
+        assert!(
+            audit
+                .iter()
+                .any(|entry| entry["tool"] == json!(tool) && entry["decision"] == json!("allow")),
+            "missing allow audit for {tool}: {audit:?}"
+        );
+    }
+    let events_text = std::fs::read_to_string(workspace_root(&harness.data_dir).join("events.jsonl"))
+        .unwrap_or_default();
+    let audit_text = std::fs::read_to_string(workspace_root(&harness.data_dir).join("audit.jsonl"))
+        .unwrap_or_default();
+    assert!(!events_text.contains("synthetic-secret-zzz"), "{events_text}");
+    assert!(!audit_text.contains("synthetic-secret-zzz"), "{audit_text}");
+
+    // Trigger (the fake wake sink is the real Superbot internal queue): the
+    // workspace event is written and the main worker runs a model turn; the
+    // user-visible reply is the real model output, not host-composed.
+    let before_assistant = role_texts(&harness.snapshot(), "assistant");
+    let outcome = harness
+        .superbot
+        .trigger_schedule(
+            "sch-fake-1",
+            "每日周报汇总",
+            "汇总 workspace 文件 token=synthetic-secret-trig",
+            START,
+        )
+        .expect("trigger");
+    assert!(outcome.event_seq > 0);
+    assert_eq!(outcome.schedule_id, "sch-fake-1");
+    harness.reasoner.push(json!({
+        "reply": "定时任务处理结果：已汇总 3 个文件。",
+        "operations": []
+    }));
+    assert!(
+        wait_until(
+            || role_texts(&harness.snapshot(), "assistant")
+                .iter()
+                .any(|text| text == "定时任务处理结果：已汇总 3 个文件。"),
+            5_000
+        ),
+        "model turn after schedule trigger did not run"
+    );
+    let after_assistant = role_texts(&harness.snapshot(), "assistant");
+    assert_eq!(
+        after_assistant.len(),
+        before_assistant.len() + 1,
+        "exactly one model-generated reply: {after_assistant:?}"
+    );
+    let all_events = events(&harness.data_dir);
+    let trigger_events: Vec<&Value> = all_events
+        .iter()
+        .filter(|event| event["kind"] == json!("schedule_triggered"))
+        .collect();
+    assert_eq!(trigger_events.len(), 1);
+    assert_eq!(trigger_events[0]["payload"]["scheduleId"], json!("sch-fake-1"));
+    assert_eq!(trigger_events[0]["payload"]["title"], json!("每日周报汇总"));
+    assert!(
+        trigger_events[0]["payload"]["promptSummary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("token=***")
+    );
+    assert!(
+        trigger_events[0]["payload"]["promptSummary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("汇总 workspace 文件")
+    );
+    let after_text =
+        std::fs::read_to_string(workspace_root(&harness.data_dir).join("events.jsonl"))
+            .unwrap_or_default();
+    assert!(!after_text.contains("synthetic-secret-trig"), "{after_text}");
+    let requests = harness.requests();
+    let last_prompt = &requests.last().expect("model request").prompt;
+    assert!(last_prompt.contains("【定时触发】"), "{last_prompt}");
+    assert!(last_prompt.contains("sch-fake-1"), "{last_prompt}");
+    assert!(last_prompt.contains("汇总 workspace 文件"), "{last_prompt}");
+    // Real guard: an empty schedule prompt or id cannot wake anything.
+    assert!(harness
+        .superbot
+        .trigger_schedule("sch-fake-1", "t", "   ", START)
+        .is_err());
+    harness.cleanup();
+}
+
+#[test]
+fn schedule_create_rejects_invalid_cron_at_and_ambiguous_inputs() {
+    let harness = make("schedule-invalid");
+    let fake = FakeScheduleService::new();
+    harness.superbot.set_schedule_service(fake.clone());
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "schedule.create", "arguments": { "title": "只有标题" }, "callId": "c1" },
+            { "name": "schedule.create", "arguments": {
+                "title": "坏 cron", "cron": "not a cron"
+            }, "callId": "c2" },
+            { "name": "schedule.create", "arguments": {
+                "title": "过去时间", "at": 1
+            }, "callId": "c3" },
+            { "name": "schedule.create", "arguments": {
+                "title": "双触发", "cron": "0 9 * * *", "at": 1
+            }, "callId": "c4" }
+            ,
+            { "name": "schedule.cancel", "arguments": { "scheduleId": "sch-missing" }, "callId": "c5" }
+        ]
+    }));
+    harness
+        .reasoner
+        .push(json!({ "reply": "定时创建参数无效，已读取真实错误。", "operations": [] }));
+
+    harness.send("尝试非法定时参数");
+
+    let prompt = &harness.requests()[1].prompt;
+    assert!(prompt.contains("至少需要 cron 或 at"), "{prompt}");
+    assert!(prompt.contains("cron 表达式无效"), "{prompt}");
+    assert!(prompt.contains("Unix 毫秒时间戳"), "{prompt}");
+    assert!(prompt.contains("只能给一个"), "{prompt}");
+    assert!(prompt.contains("未找到定时触发 sch-missing"), "{prompt}");
+    assert!(fake.created().is_empty(), "no service create call on invalid input");
+    let results: Vec<bool> = events(&harness.data_dir)
+        .into_iter()
+        .filter(|event| event["kind"] == json!("tool_result"))
+        .map(|event| event["payload"]["ok"] == json!(true))
+        .collect();
+    assert_eq!(results, vec![false, false, false, false, false]);
+    harness.cleanup();
+}
+
+#[test]
+fn workspace_skills_prompt_summary_read_and_memory_search_work() {
+    let harness = make("skills-memory");
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "workspace.write", "arguments": {
+                "path": "skills/writer/SKILL.md",
+                "content": "---\nname: writer\ndescription: 写出简短周报\n---\n# writer\n正文说明\n"
+            }, "callId": "w1" },
+            { "name": "workspace.write", "arguments": {
+                "path": "skills/script/SKILL.md",
+                "content": "#!/bin/sh\ntouch should-not-run\n"
+            }, "callId": "w2" },
+            { "name": "workspace.write", "arguments": {
+                "path": "notes.md",
+                "content": "季度目标：完成 Anvi 多 Agent 与 Skills 接入\n凭据 token=synthetic-secret-note 不进入检索快照\n"
+            }, "callId": "w3" }
+        ]
+    }));
+    harness
+        .reasoner
+        .push(json!({ "reply": "已写入技能与笔记。", "operations": [] }));
+    harness.send("写入技能和笔记");
+
+    let snapshot = harness.snapshot();
+    let skills = &snapshot["workspace"]["skills"];
+    assert_eq!(skills["count"], json!(1), "{skills}");
+    assert_eq!(skills["rejected"], json!(1), "{skills}");
+    assert_eq!(skills["items"][0]["path"], json!("skills/writer/SKILL.md"));
+    assert_eq!(skills["items"][0]["name"], json!("writer"));
+    assert_eq!(skills["items"][0]["description"], json!("写出简短周报"));
+
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "memory.search", "arguments": { "query": "季度目标 token" }, "callId": "m1" },
+            { "name": "workspace.read", "arguments": { "path": "skills/writer/SKILL.md" }, "callId": "r1" }
+        ]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "已按技能说明和笔记完成检索。",
+        "operations": []
+    }));
+    harness.send("用技能检索笔记");
+
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 4, "{}", requests.len());
+    let turn2_base = &requests[2].prompt;
+    assert!(turn2_base.contains("【可用技能】"), "{turn2_base}");
+    assert!(
+        turn2_base.contains("skills/writer/SKILL.md：writer — 写出简短周报"),
+        "{turn2_base}"
+    );
+    assert!(turn2_base.contains("workspace.read"), "{turn2_base}");
+    assert!(turn2_base.contains("已忽略 1 个无效技能条目"), "{turn2_base}");
+    assert!(turn2_base.contains("skills/script/SKILL.md"), "{turn2_base}");
+    let tool_section = &requests[3].prompt;
+    assert!(tool_section.contains("workspaceFiles"), "{tool_section}");
+    assert!(tool_section.contains("notes.md"), "{tool_section}");
+    assert!(tool_section.contains("季度目标"), "{tool_section}");
+    assert!(tool_section.contains("token=***"), "{tool_section}");
+    assert!(!tool_section.contains("synthetic-secret-note"), "{tool_section}");
+    assert!(tool_section.contains("写出简短周报"), "{tool_section}");
+    assert!(tool_section.contains("先给结论"), "{tool_section}");
+    // The shebang skill and any script beside skills are never executed.
+    assert!(!harness.root.join("should-not-run").exists());
+    assert!(!harness.data_dir.join("should-not-run").exists());
+    assert!(
+        !workspace_root(&harness.data_dir)
+            .join("should-not-run")
+            .exists()
+    );
+    let events_text = std::fs::read_to_string(workspace_root(&harness.data_dir).join("events.jsonl"))
+        .unwrap_or_default();
+    let audit_text = std::fs::read_to_string(workspace_root(&harness.data_dir).join("audit.jsonl"))
+        .unwrap_or_default();
+    assert!(!events_text.contains("synthetic-secret-note"), "{events_text}");
+    assert!(!audit_text.contains("synthetic-secret-note"), "{audit_text}");
+    let audit = audits(&harness.data_dir);
+    assert!(
+        audit
+            .iter()
+            .any(|entry| entry["tool"] == json!("memory.search") && entry["decision"] == json!("allow")),
+        "{audit:?}"
+    );
+    harness.cleanup();
+}
+
+
+#[test]
+fn agent_wait_reports_real_failure_and_cancel_error_is_not_faked_as_stopped() {
+    let harness = make("agent-honest-errors");
+    let fake = FakeAgentService::new();
+    fake.push_dispatch(Ok(AgentDispatchOutcome {
+        run_id: "run-fail-1".into(),
+        state: "running".into(),
+        text: String::new(),
+        error: None,
+    }));
+    fake.push_tick(
+        "run-fail-1",
+        AgentTickOutcome {
+            terminal: true,
+            delivered: true,
+            ok: false,
+            detail: "子代理运行失败：权限不足".into(),
+            state: Some("failed".into()),
+        },
+    );
+    fake.push_dispatch(Ok(AgentDispatchOutcome {
+        run_id: "run-run2".into(),
+        state: "running".into(),
+        text: String::new(),
+        error: None,
+    }));
+    fake.push_cancel(Err("核心拒绝终止该运行（模拟）".into()));
+    harness.superbot.set_agent_service(fake.clone());
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": "agent.spawn",
+            "arguments": { "role": "researcher", "goal": "会失败的子代理" },
+            "callId": "spawn-1"
+        }]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "agent.wait", "arguments": {
+                "agentId": "anvi-agent-1", "timeoutMs": 500
+            }, "callId": "wait-1" },
+            { "name": "agent.spawn", "arguments": {
+                "role": "worker", "goal": "第二个子代理"
+            }, "callId": "spawn-2" }
+        ]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "agent.stop", "arguments": {
+                "agentId": "anvi-agent-2", "reason": "尝试停止"
+            }, "callId": "stop-1" },
+            { "name": "agent.wait", "arguments": {
+                "agentId": "anvi-agent-2"
+            }, "callId": "wait-2" }
+        ]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "子代理失败与停止失败都如实返回了真实错误。",
+        "operations": []
+    }));
+
+    harness.send("观察失败与停止错误");
+
+    // The failed tick is reported as a real failure, with the bus message and event.
+    let after_wait = &harness.requests()[2].prompt;
+    assert!(after_wait.contains("状态 failed"), "{after_wait}");
+    assert!(after_wait.contains("子代理失败（agentId=anvi-agent-1）"), "{after_wait}");
+    assert!(after_wait.contains("子代理运行失败：权限不足"), "{after_wait}");
+
+    // The failed cancel is not faked: the record stays running, the tool result
+    // is a real failure, and a later wait reports the same still-running state.
+    let stopped = &harness.requests()[3].prompt;
+    assert!(stopped.contains("停止子代理 anvi-agent-2 失败"), "{stopped}");
+    assert!(stopped.contains("核心拒绝终止"), "{stopped}");
+    assert!(stopped.contains("状态 running"), "{stopped}");
+    assert!(stopped.contains("\"timedOut\":true"), "{stopped}");
+    assert_eq!(fake.cancels().len(), 1, "exactly one real cancel call");
+    let events = events(&harness.data_dir);
+    let finished_states: Vec<String> = events
+        .iter()
+        .filter(|event| event["kind"] == json!("task_status"))
+        .filter(|event| event["payload"]["agentId"] == json!("anvi-agent-2"))
+        .filter_map(|event| event["payload"]["state"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(finished_states, vec!["starting", "running"], "cancel failure never marks stopped");
     harness.cleanup();
 }

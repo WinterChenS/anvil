@@ -255,7 +255,9 @@ fn system_prompt_requires_structured_actions_and_scoped_pending() {
         "工具循环",
         "不要编造工具名、参数或执行结果",
         "approval.request",
-        "agent.* 与 schedule.* 尚未接入",
+        "agent.wait 按 afterSeq 游标轮询",
+        "agent.spawn 的 browser 角色会被拒绝",
+        "schedule.* 只管理 Anvi 工作区定时触发",
         "每回合最多 16 次模型调用、32 次工具调用",
         "同一回合不要同时给 tool_calls 和 operations",
     ] {

@@ -407,6 +407,20 @@ pub fn start(app: AppHandle) -> SuperbotState {
         superbot.set_browser_tool_backend(Arc::new(backend));
     }
 
+    // ANVI-ARCH-05: inject the host-native multi-agent service, the schedule
+    // service over the existing session ledger, and the local catalog path
+    // used only for installed-skill hints. Nothing here changes browser
+    // backend wiring or legacy operations.
+    superbot.set_agent_service(Arc::new(
+        super::agent_service::NativeAgentService::new(app.clone()),
+    ));
+    superbot.set_schedule_service(Arc::new(
+        super::schedule_service::SessionScheduleService::new(app.clone()),
+    ));
+    if let Some(state) = app.try_state::<SessionState>() {
+        superbot.set_installed_skill_catalog(Some(state.catalog_database().to_path_buf()));
+    }
+
     let stop = Arc::new((Mutex::new(false), Condvar::new()));
     let scheduler = {
         let superbot = Arc::clone(&superbot);
