@@ -1,7 +1,7 @@
 # CONTEXT HANDOFF — 2026-12-28 — Anvil / Anvi 协作式持久 Agent 架构改造
 
 > 用途：上下文压缩/交接文档。记录目标、约束、当前分支/提交、正在运行的 subagent、已完成实现与证据、未完成事项和恢复步骤。**不要丢失本文件。**
-> 当前状态：**等待唯一活跃异步任务 ANVI-INT-01 完成；用户要求该任务完成后先停下来做上下文压缩，不再自动派发后续实现任务。**
+> 当前状态：**ANVI-INT-01 已完成并合并到集成分支（`fc5081c`），已通过全工作区验证；用户要求在此暂停做上下文压缩，当前无活跃 subagent，不再自动派发后续实现任务。**
 
 ---
 
@@ -30,13 +30,15 @@
 ### 2.1 主仓库 / 集成分支
 - 工作树（主集成）：`/Volumes/work/anvil-wt/pi-superbot-integration`
 - 分支：`integration/pi-superbot-candidate`
-- 当前 HEAD：`8e62236 [ANVI-ARCH-03] Add persistent browser broker and collaborative runtime adapter`
+- 当前 HEAD：`fc5081c [ANVI-INT-01] Wire collaborative browser runtime into main agent tools and operator launch`
 - 工作树状态：clean（只有 untracked `.openidea/`，不要提交/删除它）。
 - `main`（`/Volumes/work/projects/my-agent-go`）：`bf885e9`；`origin/main` 也停在 `bf885e9`（早先唯一一次用户授权推送）。后续所有提交仅在本集成分支，**尚未推送**。
 - 旧主仓库 `/Users/winterchen/orca/workspaces/my-agent-go/超级Bot`（`1995baf`）和 `问题处理`（`6613f96`）不是当前交付工作树。
 
 ### 2.2 最近提交（集成分支，最新在上）
 ```
+fc5081c [ANVI-INT-01] Wire collaborative browser runtime into main agent tools and operator launch
+5e5c8a5 [ANVI-ARCH] Add 2026-12-28 context handoff document
 8e62236 [ANVI-ARCH-03] Add persistent browser broker and collaborative runtime adapter
 f8d234d [ANVI-ARCH-04] Add Anvi main agent tool loop and workspace tools
 232a285 [ANVI-ARCH-02] Add collaborative browser session protocol and state machine
@@ -85,19 +87,11 @@ d798e66 [SUPERBOT-INLINE-CRED] Use securely stored inline login credentials and 
 | `/Volumes/work/anvil-wt/pi-subagents-20261225` | `feature/pi-subagents` @ `1cd9de4` | PI-SUBAGENT 早期完成；`bundle-final` Pi 运行时 stage 在此 |
 | 其他 | `chat-stability-20261225`、`superbot-isolated`、`handoff-20261225` | 历史早先交付/交接 |
 
-### 2.4 当前唯一活跃 subagent（不要丢）
-- **Run ID**: `772abcf4-7f6e-4af5-8c0d-6f31265dc88d`
-- **Agent**: worker（`magpie/auto/deepseek-v4.1-flash` 环境）
-- **Worktree**: `/Volumes/work/anvil-wt/anvi-browser-wiring`（branch `feature/anvi-browser-wiring`，base `8e62236`）
-- **Brief**: `/Volumes/work/anvil-wt/anvi-browser-wiring/.tmp/anvi-browser-wiring-brief.md`
-- **任务**: ANVI-INT-01 — 把 ARCH-03 `AnviBrowserRuntime` 接入 ARCH-04 主 Agent `BrowserToolBackend` + 真实协作式 browser-operator 启动 + auth 自动注入 + policy grants。
-- **状态**: 2026-12-28 已启动，尚未收到完成通知；不要再次启动重复 worker。
-- **它完成时要做**：
-  1. 读输出 artifact / `git -C /Volumes/work/anvil-wt/anvi-browser-wiring status/log`。
-  2. review commit/diff/evidence；预期 evidence `docs/evidence/anvi-architecture/05-browser-wiring.md`。
-  3. cherry-pick 到 `/Volumes/work/anvil-wt/pi-superbot-integration`；若冲突（可能 Cargo.toml/Cargo.lock/work_tools/prompt/tests）手动合并；不要带入 unintended formatting noise。
-  4. 运行 focused tests + `CARGO_TARGET_DIR=/Volumes/work/anvil-target-integration RUSTUP_AUTO_INSTALL=0 cargo test --locked --offline --workspace`（integration 有 `frontend/dist`；注意 `dispatch_policy_source...` 在含 "browser" 的 worktree 路径下会因子串 `browser` 报错，integration 路径 `pi-superbot-integration` 应正常）。
-  5. 更新本文档 §11（记录 ANVI-INT-01 commit/结果/余留），然后**停止派发新任务**，按用户要求等待压缩后再继续。
+### 2.4 当前活跃 subagent / ANVI-INT-01 状态（已完成）
+- **Run ID**（已结束）: `772abcf4-7f6e-4af5-8c0d-6f31265dc88d`
+- **Worktree**: `/Volumes/work/anvil-wt/anvi-browser-wiring`（branch `feature/anvi-browser-wiring`，已提交 `3b8459b`）
+- **结果**: 已实现并 cherry-pick 到集成分支为 `fc5081c`；证据 `docs/evidence/anvi-architecture/05-browser-wiring.md`；integration 全工作区测试 1659 passed / 0 failed / 52 ignored（详见 §11）。
+- **当前活跃 worker**: 无。**按用户要求在此暂停，不再自动派发 ARCH-05/06/07/E2E/DMG。**
 
 ---
 
@@ -256,8 +250,8 @@ git diff --check
 
 ## 7. 尚未完成 / 后续路线（用户压缩恢复后继续）
 
-**立即（等 ANVI-INT-01 完成）**
-- ANVI-INT-01 完成后 review/merge/update doc/pause（见 §2.4）。不要提前派新任务。
+**当前状态（暂停点）**
+- ANVI-INT-01 已完成并合入 `fc5081c`；用户要求现在停止/压缩上下文，**不要自动派发新任务**，等待用户恢复后再继续 ARCH-05/06/07/E2E/DMG。
 
 **Phase 3/4 待办**
 1. **ARCH-05**: `agent.spawn/send/wait/stop` 接现有 Pi native subagents（shared workspace/消息总线/并发/预算/steer/stop）、`schedule.create/list/cancel` 接现有 schedules、Skills 目录动态注册/注入、workspace files/memory/plan 工具/UI 可读写；ARCH-04 当前 `agent.*`/`schedule.*` 返回 unavailable。
@@ -340,12 +334,25 @@ git diff --check
 
 ---
 
-## 11. 当前 ANVI-INT-01 完成后的更新（待补）
+## 11. ANVI-INT-01 完成记录（已更新，暂停点）
 
-> 收到 `772abcf4-7f6e-4af5-8c0d-6f31265dc88d` 完成通知后在此填写：
-- Commit / changed files:
-- Tests run / results:
-- Cherry-pick result into integration / conflicts:
-- Remaining bugs/limitations:
-- Follow-up commands/next steps:
-- Then: **停止派发新任务，等待用户压缩后继续**。
+- **Worker commit**: `3b8459b [ANVI-INT-01] Wire collaborative browser runtime into main agent tools and operator launch`（worktree `/Volumes/work/anvil-wt/anvi-browser-wiring`，branch `feature/anvi-browser-wiring`，base `8e62236`）。
+- **Cherry-pick**: 干净应用到 integration，成为 `fc5081c`（无冲突）。
+- **Changed files**：
+  - `src-tauri/src/anvi/tool_backend.rs`（新）：`AnviSupervisorRuntime`/`CollaborativeOperatorLauncher` seam、`AnviRuntimeBrowserToolBackend<R,L>`、`NativeCollaborativeLauncher`；`open/observe/act/operator.start/send/wait/stop` 映射到 `AnviBrowserRuntime`，bounded value-free JSON，凭证式 fill fail-closed，单飞 operator handles/control channel，wait cursor/workspace actions；
+  - `src-tauri/src/anvi/{gate,mod,operator_bridge,runtime_tests}.rs`：gate host session Write grant（click/fill/press 允许+审计，SensitiveWrite 仍显式 one-shot）、workspace 镜像所有 supervisor/auth actions、`RuntimeCollaboration` 自动处理 `InjectSavedCredential` 并调用 `perform_credential_injection`（重复请求幂等拒绝；Missing/Rejected 不自动注入/不重复弹卡）；
+  - `src-tauri/src/superbot/browser/native.rs` + `collab.rs` + `native_tests.rs`：`OperatorSessionHandle for CollaborativeOperatorSession`、`run_collaborative`/`run_collaborative_flow_with` 复用已有 session tab（不新开 tab）、复用原 Pi 生命周期/控制/审批、上报 `Done/Blocked/Failed`、所有出口 `cleanup(true)` 保留页面；
+  - `src-tauri/src/superbot/host.rs`/`mod.rs`/`tool_backend.rs`/`agent_loop.rs`/`agent_loop_tests.rs`：`host::start` 在存在 `AnviRuntimeHandle` 时注册 `AnviRuntimeBrowserToolBackend`（否则保留 Unavailable fallback）；`browser.operator.send` schema 增加 optional `requestId`/`authDecision`；`browser.act` builtin risk 改为 Write（host browser scope session grant），SensitiveWrite 仍要求 explicit one-shot；
+  - `crates/anvil-agent/src/tools.rs` + contract tests、`crates/anvil-browser-session/src/machine.rs` + tests：风险分类/显式审批语义对齐；
+  - `docs/evidence/anvi-architecture/05-browser-wiring.md`（242 行）详细记录。
+- **验证（integration worktree `fc5081c`）**：
+  - `CARGO_TARGET_DIR=/Volumes/work/anvil-target-integration RUSTUP_AUTO_INSTALL=0 cargo test --locked --offline --workspace` → exit 0，**1659 passed / 0 failed / 52 ignored**（含 `anvil` lib 858 passed/24 ignored；anvil-agent 85+5；anvil-browser-session 10+11+6+9+9；host_contract 34 等）。
+  - `cargo test --locked --offline -p anvil --lib anvi::` → **35 passed, 0 failed**。
+  - `git diff --check` clean。
+- **已知限制/风险**（worker evidence 记录，详见 05-browser-wiring.md）：
+  - 无真实 GUI/桌面/真实站点验证；协作原生 launcher 只经 fake-runtime/flow seam 验证，生产 Pi dispatch 端到端待 ARCH-07 真实桌面验收；
+  - 缺失凭证首登安全卡 / trusted UI ask_user/凭证卡/验证码接管 UI 尚未接（当前模型可见 workspace event/ask_user pending，UI 后续 ARCH-06）；
+  - operator 深度 pause/resume 仍是 bounded notices/inbox + auth wait（20s default），不是任意时刻强中断模型 turn；
+  - `agent.*`/`schedule.*` 仍为 Phase-3 unavailable；Workspace/Skills/Plan/Audit UI 未接；架构后 DMG 未重建；
+  - 旧 one-shot `operations.browser` 仍保留 legacy 路径；新主 Agent browser tools 已走 collaborative runtime，需在真实桌面 E2E 中确认 legacy/新路径一致（作为后续验收注意项）。
+- **用户要求**：现在停止实现/不派新任务，等待用户压缩上下文后再继续。下一步（用户恢复后）：ARCH-05 多 Agent/Skills/Schedules → ARCH-06 协作 UI/安全卡/审批 → ARCH-07 迁移/Policy 固化 → 真实桌面 + 真实模型全协作 E2E（合成 fixture）→ 重建 DMG 并给新 SHA。
