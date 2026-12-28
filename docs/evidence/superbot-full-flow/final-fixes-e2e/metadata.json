@@ -1,0 +1,166 @@
+{
+  "schema": 1,
+  "date": "2026-12-28",
+  "scope": "FINAL-FIXES-E2E: real isolated desktop + real local magpie model + synthetic local login/logs fixture, covering inline credential display/model separation, credential card auto-continue, native browser occlusion, timeline order, Anvi rename and window close",
+  "worktree": "/Volumes/work/anvil-wt/pi-superbot-integration",
+  "branch": "integration/pi-superbot-candidate",
+  "baseHead": "463953f",
+  "fixCommit": "8b562a8",
+  "platform": "macos arm64",
+  "build": {
+    "frontendCommand": "npm --prefix frontend run build (tsc -b && vite build)",
+    "frontendExit": 0,
+    "frontendIndexSha256": "94a3679410da4e27a100d28b449f3de3f28972e7aa44f6af74b5a9e56d026e93",
+    "appCommand": "CARGO_TARGET_DIR=/Volumes/work/anvil-target-integration RUSTUP_AUTO_INSTALL=0 cargo build --locked --offline -p anvil",
+    "appExit": 0,
+    "binarySha256BeforeFix": "3e745b8cc7f823c88441a286a30ff4d56e259cc09bd16afa303a55eae6bf2efc",
+    "binarySha256Fixed": "0df5e7a29274a15f4904bc30ffd625026c90a0b9e43ff59b0234bcc95f360ab4",
+    "tempAppWrapper": "ignored .tmp/final-fixes-e2e/AnvilFinalFixesE2E.app (bundle id app.anvil.desktop.finalfixese2e); /Applications/Anvil.app untouched"
+  },
+  "environment": {
+    "isolation": "env -i with isolated HOME/TMPDIR/ANVIL_DATA_DIR/ANVIL_WEBVIEW_DATA_DIR/workspace per flow; fresh data dir per flow",
+    "bundledPi": "pi 1.11.0, node 24.16.0, pi-subagents 0.91.0 (staged bundle-final)",
+    "nativeRuntimeMode": "native (default on verified platform; log startup assertions executionEnabled=true)",
+    "provider": "magpie",
+    "model": "auto/deepseek-v4.1-flash",
+    "localEndpoint": "http://127.0.0.1:3425/v1 (GET /v1/models HTTP 200 before run)",
+    "fixture": "local Python stdlib loopback login + /logs fixture (ephemeral 127.0.0.1 port); logs method/path/outcome counters only; never request bodies, field values or headers",
+    "dummyKeyCommitted": false,
+    "syntheticCredentialValuesCommitted": false,
+    "meetingsAudioMicTouched": false,
+    "realAppDataOrProcessTouched": false
+  },
+  "flowA": {
+    "run": "flow-a2 (fresh isolated data; preferences.json closeToBackground=false pre-set)",
+    "window": "w-57999",
+    "fixturePort": 57784,
+    "anviNaming": {
+      "webareaTitle": "Anvi · Anvil",
+      "sidebarNavLink": "Anvi (nav-superbot)",
+      "pageHeading": "Anvi",
+      "welcomeHeading": "和 Anvi 聊聊",
+      "composerLabel": "给 Anvi 的消息",
+      "settingsNavButton": "Anvi",
+      "settingsSectionHeading": "Anvi",
+      "settingsEnableSwitch": "启用 Anvi (checked)",
+      "closeToBackgroundSwitchValue": 0
+    },
+    "userDisplayPreservation": {
+      "typedLength": 136,
+      "stateUserTextEqualsTyped": true,
+      "stateUserTextContainsSyntheticValues": true,
+      "stateUserTextContainsMarker": false,
+      "stateModelTextLength": 103,
+      "stateModelTextContainsMarker": true,
+      "stateModelTextContainsSyntheticValues": false,
+      "uiBubbleLength": 136,
+      "uiBubbleContainsMarker": false
+    },
+    "messages": [
+      {"id": "msg-1", "role": "user", "at": 1798433377903, "length": 136, "modelText": true},
+      {"id": "msg-2", "role": "assistant", "at": 1798433377903, "length": 45, "modelText": false},
+      {"id": "msg-4", "role": "assistant", "at": 1798433412485, "length": 52, "modelText": false}
+    ],
+    "messageAtsNonDecreasing": true,
+    "completionMinusSendMs": 34582,
+    "task": {"id": "task-3", "kind": "browser", "status": "completed", "attachments": 0},
+    "credentialCardOrHandoff": false,
+    "fixtureCounters": {"outcomes": {"ok": 1, "invalid": 0}, "pages": {"login": 2, "logs": 1}, "note": "one login GET is the setup curl probe"},
+    "catalogRows": [{"name": "superbot-login:http://127.0.0.1:57784", "ciphertextLength": 221, "prefixHex": "D94D70093F84E3CC"}],
+    "catalogBytesPlaintextHits": 0,
+    "dataFilesScanned": 1757,
+    "rawValueHitsInAnvilLog": 0,
+    "rawValueHitFiles": ["superbot/state.json (expected user-visible display text)"],
+    "dummyKeyHitFiles": ["models.json", "pi-subagents/agent/models.json (ignored local config)"],
+    "close": {
+      "method": "agent-desktop click on the window's native Close button accessibility ref (red traffic light)",
+      "logLine": "window-options: close -> exiting",
+      "pidGoneAfterClickSeconds": 0.109,
+      "within5s": true,
+      "listWindowsAfter": "APP_NOT_FOUND"
+    }
+  },
+  "flowB": {
+    "run": "flow-b2 (fresh isolated data; no preferences.json -> default closeToBackground=true)",
+    "window": "w-58014",
+    "fixturePort": 57996,
+    "messages": [
+      {"id": "msg-1", "role": "user", "at": 1798433533173, "length": 135, "modelText": true},
+      {"id": "msg-2", "role": "assistant", "at": 1798433533173, "length": 49, "modelText": false},
+      {"id": "msg-4", "role": "assistant", "at": 1798433550998, "length": 123, "modelText": false},
+      {"id": "msg-6", "role": "assistant", "at": 1798433688309, "length": 76, "modelText": false},
+      {"id": "msg-8", "role": "assistant", "at": 1798433726926, "length": 132, "modelText": false}
+    ],
+    "messageAtsNonDecreasing": true,
+    "userMessageCount": 1,
+    "userDisplayPreservation": {
+      "stateUserTextEqualsTyped": true,
+      "stateUserTextContainsMarker": false,
+      "stateModelTextContainsMarker": true,
+      "stateModelTextContainsSyntheticValues": false,
+      "uiBubbleContainsMarker": false
+    },
+    "tasks": [
+      {"id": "task-3", "kind": "browser", "status": "handoff", "attachment": {"kind": "credential_request", "requestId": "cred-task-3", "resolvedAt": 1798433688309, "savedAt": 1798433688309, "savedFields": ["username", "password"]}},
+      {"id": "task-7", "kind": "browser", "status": "completed"}
+    ],
+    "secondCredentialRequest": false,
+    "ackAt": 1798433688309,
+    "completionMinusAckMs": 38617,
+    "completionMinusHandoffMs": 176118,
+    "axTimelineOrder": ["user", "dispatch assistant", "handoff assistant", "ack assistant", "completion assistant"],
+    "occlusion": {
+      "keptPaneBeforeModal": "browser: settled asked 788,153 392x667; view reports 788,153 392x667",
+      "parkedWithModal": "browser: settled asked -20000,-20000 1x1; view reports -20000,-20000 1x1",
+      "restoredAfterSubmit": "browser: settled asked 788,153 392x667; view reports 788,153 392x667",
+      "modalEmptyBeforeTyping": true,
+      "saveCheckboxChecked": true
+    },
+    "fixtureCounters": {"outcomes": {"ok": 1, "invalid": 1}, "pages": {"login": 3, "logs": 1}, "note": "one login GET is the setup curl probe; one browser login with the wrong inline credential, one auto-login with the saved credential"},
+    "catalogRows": [{"name": "superbot-login:http://127.0.0.1:57996", "ciphertextLength": 213, "prefixHex": "F604AFE7D09271DC"}],
+    "catalogBytesPlaintextHits": 0,
+    "dataFilesScanned": 1780,
+    "rawValueHitsInAnvilLog": 0,
+    "rawValueHitFiles": ["superbot/state.json (expected user-visible display text)"],
+    "dummyKeyHitFiles": ["models.json", "pi-subagents/agent/models.json (ignored local config)"],
+    "preFixCloseDefaultFailure": {
+      "binarySha256": "3e745b8cc7f823c88441a286a30ff4d56e259cc09bd16afa303a55eae6bf2efc",
+      "window": "w-57983",
+      "logLines": [
+        "error: tray: the main window is unavailable to hide",
+        "window-options: close -> hidden to background",
+        "error: window-options: close -> hide to background did not confirm; retrying once",
+        "error: tray: the main window is unavailable to hide",
+        "error: window-options: close -> hide to background retry failed"
+      ],
+      "windowRemainedVisible": true,
+      "processAlive": true,
+      "reproducedTwice": true
+    },
+    "fixedCloseDefault": {
+      "method": "agent-desktop click on the window's native Close button accessibility ref (red traffic light)",
+      "logLine": "window-options: close -> hidden to background",
+      "noErrorLines": true,
+      "hiddenLogDelaySeconds": 0.0,
+      "listWindowsAfterHide": "empty (no visible window)",
+      "processAliveAfterHide": true,
+      "postHideSnapshot": "ACTION_NOT_SUPPORTED (no accessible main window)",
+      "reopenViaDockOpen": {"command": "open -b app.anvil.desktop.finalfixese2e", "windowVisibleAgain": true, "windowFocusedAgain": true, "bounds": "1180x820", "processAlive": true},
+      "secondCloseHiddenAgain": true,
+      "cleanup": "own isolated PID 53709 and fixture PID 53695 terminated after hide verified; both gone"
+    }
+  },
+  "screenshots": [
+    {"file": "screenshots/01-anvi.png", "sha256": "47cececf0ea53543bed8238d08af06c3effb060cc382b12d8698fc35fcbf9821", "note": "empty Anvi page, shell nav and heading, no user content"},
+    {"file": "screenshots/02-flow-a-complete.png", "sha256": "84d9bddb63fa99ba45706341b4efd1bd09062ae73e9d2710be3b42bef30b2489", "note": "completed flow A; synthetic account and password in the user bubble covered by opaque rectangles"},
+    {"file": "screenshots/03-flow-b-modal-parked.png", "sha256": "45203b4765b1cad3dcc0b3ae275a5da6130de7ab9bcf311be59098524d538aeb", "note": "empty credential modal fully visible while kept browser pane is parked; user bubble scrolled out of view"},
+    {"file": "screenshots/04-flow-b-order.png", "sha256": "0404ad3aa83ac5060f05868debb32dcd2cd62a1aef3300a05b91b03ac8533128", "note": "saved card, handoff, ack and completion bubbles in order; user bubble scrolled out of view; fixture form fields empty"}
+  ],
+  "fix": {
+    "commit": "8b562a8",
+    "files": ["src-tauri/src/tray.rs", "src-tauri/tests/host_contract.rs"],
+    "rootCause": "Tauri Manager::get_webview_window(\"main\") -> manager.get_webview(\"main\") -> Window::is_webview_window() requires every webview of the window to share the window label; additive browser-pane tabs are child webviews, so the lookup returned None whenever a tab existed",
+    "change": "main_window(app) = app.get_window(\"main\") used by show_main_window, hide_main_window, emit_after_show visibility check and the Win32 helpers",
+    "tests": ["host_contract::tray_window_controls_use_the_window_handle_not_the_webview_window"]
+  }
+}
