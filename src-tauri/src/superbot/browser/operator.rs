@@ -47,7 +47,7 @@ use url::Url;
 
 use super::host::{AppHost, Host, TabState, preflight_step};
 use super::observation::{self, Observation};
-use super::operator_credentials::{self, PostLoginOutcome, SavedCredential, SavedCredentialFill};
+use super::operator_credentials::{self, SavedCredential, SavedCredentialFill};
 use super::operator_extension::GeneratedOperatorFiles;
 use super::operator_server::{MAX_REQUEST_BODY_BYTES, ToolHandler, ToolServer, random_token};
 use super::plan::{self, Step};
@@ -70,19 +70,28 @@ const MAX_CODE_CHARS: usize = 40;
 pub(super) const MAX_OBSERVATION_RETRIES: u32 = 2;
 /// Short grace delay between transient observation retries (500-800 ms).
 pub(super) const OBSERVATION_RETRY_DELAY_MS: u64 = 600;
-/// Bounded post-submit login result observations: the first observation is
-/// immediate, then up to this total with `POST_LOGIN_POLL_DELAY_MS` between
-/// polls (~5.5 s worst case). Exactly one submit is never retried.
-pub(super) const MAX_POST_LOGIN_POLL_OBSERVATIONS: u32 = 12;
-/// Delay between post-submit login result polls on the real host.
-pub(super) const POST_LOGIN_POLL_DELAY_MS: u64 = 500;
+/// Bounded structural settle observations after a model-chosen submit: the
+/// first observation is immediate, then up to this total with
+/// `LOGIN_SETTLE_POLL_DELAY_MS` between polls (~5.5 s worst case). The host
+/// never classifies success/failure from keywords here; it only waits for a
+/// page transition or a structural block.
+pub(super) const MAX_LOGIN_SETTLE_OBSERVATIONS: u32 = 12;
+/// Delay between bounded structural login settle polls on the real host.
+pub(super) const LOGIN_SETTLE_POLL_DELAY_MS: u64 = 500;
+/// Bounded model-chosen submit clicks/presses per login page/task.
+pub(super) const MAX_SAVED_LOGIN_SUBMIT_ATTEMPTS: u32 = 3;
 
 const FENCE_OPEN: &str = "<untrusted_page_data>\n";
 const FENCE_CLOSE: &str = "\n</untrusted_page_data>";
 
 const ALLOWED_TOP_KEYS: &[&str] = &["method", "params"];
-/// Safe host notice for a successful saved-credential login (never a value).
-pub(super) const SAVED_LOGIN_NOTICE: &str = "已使用已保存凭证登录";
+/// Safe host notice when the host has auto-filled the saved credential and
+/// hands submit planning back to the browser-operator model (never a value).
+pub(super) const SAVED_LOGIN_PREPARED_NOTICE: &str =
+    "已自动填写已保存凭证；请查看快照并选择登录提交控件（browser click 提交按钮或 browser press Enter），再观察结果决定下一步";
+/// Structural handoff reason when the bounded model submit attempts are spent.
+pub(super) const SAVED_LOGIN_SUBMIT_CAP_REASON: &str =
+    "登录提交后页面仍显示登录表单，已达到提交次数上限，需要用户接管";
 
 /// Bounded host progress for one browser task (B3 task detail source).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -525,13 +534,36 @@ fn build_text(prefix: &str, observation: Option<&Observation>) -> String {
     }
 }
 
-enum SavedLoginOutcome {
+/// Model-driven saved-login phase state. `Prepared` means the host filled the
+/// saved credential and the model chooses the submit control; `Submitted`
+/// means a model-chosen submit was accepted and the host is in its bounded
+/// structural settle wait; `Done` means the login page was left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SavedLoginPhase {
+    Prepared,
+    Submitted,
+    Done,
+}
+
+enum SavedLoginPrepOutcome {
     Unavailable,
-    Succeeded(Observation),
+    Prepared(Observation),
     Failed {
         reason: String,
         observation: Observation,
     },
+}
+
+/// Bounded still-login notice returned to the model after a model-chosen
+/// submit/settle where the page is still a login form. The model judges error,
+/// verification or handoff from the actual page content.
+fn still_login_notice(remaining: u32) -> String {
+    bounded_text(
+        &format!(
+            "提交后页面仍显示登录表单，请根据页面内容判断错误/验证/是否需要 handoff；可再次选择提交控件（剩余 {remaining} 次）或调用 structured_output handoff"
+        ),
+        180,
+    )
 }
 
 /// Verify a re-observed login page is still the same document and exact
@@ -588,8 +620,17 @@ pub(super) struct OperatorCore<H: Host> {
     /// Host catalog database used for exact-origin saved credential lookup;
     /// `None` disables reuse and preserves the existing password handoff.
     credential_database: Option<PathBuf>,
-    /// At most one saved-credential login attempt per browser task/page.
+    /// At most one saved-credential host fill attempt per browser task/page.
     saved_login_attempted: bool,
+    /// Model-driven saved-login phase (Prepared/Submitted/Done) when a saved
+    /// credential is driving this login page; `None` otherwise.
+    saved_login_phase: Option<SavedLoginPhase>,
+    /// Bounded model-chosen submit clicks/presses for this login page/task.
+    saved_login_submit_attempts: u32,
+    /// Latest observation that showed a password field; kept so a
+    /// later verification/captcha page can still attach a fresh credential
+    /// request from the real login form (never values).
+    last_login_observation: Option<Observation>,
     /// One-shot safe notice consumed by the next tool response/progress.
     saved_login_notice: Option<String>,
 }
@@ -617,6 +658,9 @@ impl<H: Host> OperatorCore<H> {
             cleaned: false,
             credential_database,
             saved_login_attempted: false,
+            saved_login_phase: None,
+            saved_login_submit_attempts: 0,
+            last_login_observation: None,
             saved_login_notice: None,
         }
     }
@@ -721,7 +765,7 @@ impl<H: Host> OperatorCore<H> {
             title,
             url,
             steps: self.steps,
-            notice: notice.map(|text| bounded_text(text, 80)),
+            notice: notice.map(|text| bounded_text(text, 160)),
         });
     }
 
@@ -839,83 +883,184 @@ impl<H: Host> OperatorCore<H> {
     }
 
     /// Accept a fresh observation: store it, derive a credential request when
-    /// the page has password fields, re-check host state and handoff rules.
-    /// On a login page with an exact-origin saved host credential, the host
-    /// itself (before a forced password handoff) fills and submits once, then
-    /// re-observes; success returns `None` so the caller answers with the new
-    /// safe observation, failure forces a handoff with a fresh request.
+    /// the page has password fields, re-check host state and structural handoff rules.
+    ///
+    /// Saved-login flow is model-planned: when an exact-origin saved host
+    /// credential exists, the host only loads/fills it once and returns the
+    /// filled observation with a bounded notice; the browser-operator model
+    /// chooses submit controls and judges the result from the page. The host
+    /// forces handoff only on structural host blocks: captcha, verification
+    /// fields, invalid URLs, a host block, or the bounded submit-attempt cap.
     fn accept_observation(
         &mut self,
         method: &str,
         observation: Observation,
     ) -> Option<(u16, Value)> {
-        if observation.has_password
-            && let Some(request) = observation.credential_request("", unix_millis())
-        {
-            self.credential_request = Some(request);
+        if observation.has_password {
+            if let Some(request) = observation.credential_request("", unix_millis()) {
+                self.credential_request = Some(request);
+            }
+            self.last_login_observation = Some(observation.clone());
         }
-        let handoff_reason = observation.requires_handoff();
+        let password_handoff = observation.requires_handoff();
         self.observation = Some(observation.clone());
         if let Some(reason) = self.host_block_reason() {
             return Some(self.force_handoff(method, &reason, None));
         }
-        if let Some(reason) = handoff_reason {
-            if observation.has_password && !self.saved_login_attempted {
-                match self.try_saved_login(&observation) {
-                    SavedLoginOutcome::Unavailable => {
-                        return Some(self.force_handoff(method, &reason, None));
-                    }
-                    SavedLoginOutcome::Succeeded(after) => {
-                        self.credential_request = None;
-                        self.observation = Some(after);
-                        if let Some(block) = self.host_block_reason() {
-                            return Some(self.force_handoff(method, &block, None));
+        let phase = self.saved_login_phase;
+        if observation.has_captcha {
+            return Some(self.force_structured_login_handoff(
+                method,
+                "页面出现验证码/人机验证，需要用户接管",
+                &observation,
+            ));
+        }
+        if observation.has_verification_field()
+            && matches!(
+                phase,
+                Some(SavedLoginPhase::Prepared | SavedLoginPhase::Submitted)
+            )
+        {
+            return Some(self.force_structured_login_handoff(
+                method,
+                "页面出现验证码/二次验证字段，需要用户接管",
+                &observation,
+            ));
+        }
+        if observation.has_password {
+            match phase {
+                Some(SavedLoginPhase::Prepared | SavedLoginPhase::Submitted) => {
+                    // The model is driving: read-only observations and its
+                    // structurally validated submit actions are allowed; no
+                    // password-field/keyword handoff here.
+                    None
+                }
+                Some(SavedLoginPhase::Done) => Some(self.force_structured_login_handoff(
+                    method,
+                    &password_handoff
+                        .unwrap_or_else(|| "页面出现密码输入框，需要用户本人登录".to_owned()),
+                    &observation,
+                )),
+                None => {
+                    if !self.saved_login_attempted {
+                        match self.prepare_saved_login(&observation) {
+                            SavedLoginPrepOutcome::Unavailable => Some(self.force_handoff(
+                                method,
+                                &password_handoff.unwrap_or_else(|| {
+                                    "页面出现密码输入框，需要用户本人登录".to_owned()
+                                }),
+                                None,
+                            )),
+                            SavedLoginPrepOutcome::Prepared(filled) => {
+                                if let Some(request) =
+                                    filled.credential_request("", unix_millis())
+                                {
+                                    self.credential_request = Some(request);
+                                }
+                                self.last_login_observation = Some(filled.clone());
+                                self.saved_login_phase = Some(SavedLoginPhase::Prepared);
+                                self.saved_login_notice =
+                                    Some(SAVED_LOGIN_PREPARED_NOTICE.to_owned());
+                                self.observation = Some(filled);
+                                None
+                            }
+                            SavedLoginPrepOutcome::Failed {
+                                reason,
+                                observation,
+                            } => Some(self.force_structured_login_handoff(
+                                method,
+                                &reason,
+                                &observation,
+                            )),
                         }
-                        self.saved_login_notice = Some(SAVED_LOGIN_NOTICE.to_string());
-                        return None;
-                    }
-                    SavedLoginOutcome::Failed { reason, observation } => {
-                        return Some(self.force_handoff_saved_login_failure(
+                    } else {
+                        Some(self.force_handoff(
                             method,
-                            &reason,
-                            &observation,
-                        ));
+                            &password_handoff.unwrap_or_else(|| {
+                                "页面出现密码输入框，需要用户本人登录".to_owned()
+                            }),
+                            None,
+                        ))
                     }
                 }
             }
-            return Some(self.force_handoff(method, &reason, None));
+        } else {
+            match phase {
+                Some(SavedLoginPhase::Prepared | SavedLoginPhase::Submitted) => {
+                    if observation::credential_site(&observation.url).is_none() {
+                        return Some(self.force_structured_login_handoff(
+                            method,
+                            "页面地址无效，无法确认登录结果，需要用户接管",
+                            &observation,
+                        ));
+                    }
+                    self.saved_login_phase = Some(SavedLoginPhase::Done);
+                    self.credential_request = None;
+                    self.last_login_observation = None;
+                    self.saved_login_notice = None;
+                    None
+                }
+                Some(SavedLoginPhase::Done) | None => match password_handoff {
+                    Some(reason) => Some(self.force_handoff(method, &reason, None)),
+                    None => None,
+                },
+            }
         }
-        None
     }
 
-    /// Host-only saved-credential login attempt. Returns `Unavailable` without
-    /// touching the host when the store is absent/unreadable, the credential
-    /// is missing/malformed/incomplete, or the page is not an eligible exact
-    /// origin login page. Once host actions begin, `saved_login_attempted` is
-    /// set so one page/task never loops or retries.
-    fn try_saved_login(&mut self, base: &Observation) -> SavedLoginOutcome {
+    /// Force a structural login handoff with a fresh host-derived unresolved
+    /// credential request from the latest login observation (never values).
+    fn force_structured_login_handoff(
+        &mut self,
+        method: &str,
+        reason: &str,
+        latest: &Observation,
+    ) -> (u16, Value) {
+        let fresh = if latest.has_password {
+            latest.credential_request("", unix_millis())
+        } else {
+            self.last_login_observation
+                .as_ref()
+                .filter(|observation| observation.has_password)
+                .and_then(|observation| observation.credential_request("", unix_millis()))
+        };
+        if let Some(request) = fresh {
+            self.credential_request = Some(request);
+        }
+        self.force_handoff(method, reason, Some(latest.clone()))
+    }
+
+    /// Host-only saved-credential fill preparation. Returns `Unavailable`
+    /// without touching the host when the store/credential is absent, invalid
+    /// or the page is not an eligible exact-origin login page. Once host fills
+    /// begin, `saved_login_attempted` is set so one page/task never fills
+    /// twice; the host never clicks/submits here and never keyword-classifies
+    /// the page. The filled (pre-submit verified) observation is returned to
+    /// the model for submit planning.
+    fn prepare_saved_login(&mut self, base: &Observation) -> SavedLoginPrepOutcome {
         let Some(saved) =
             SavedCredential::for_observation(self.credential_database.as_deref(), base)
         else {
-            return SavedLoginOutcome::Unavailable;
+            return SavedLoginPrepOutcome::Unavailable;
         };
         let fills = match saved.fill_refs_for_observation(base) {
             Ok(fills) => fills,
-            Err(_) => return SavedLoginOutcome::Unavailable,
+            Err(_) => return SavedLoginPrepOutcome::Unavailable,
         };
         if base.page_guard().is_none() || base.document_id.is_empty() {
             self.saved_login_attempted = true;
-            return SavedLoginOutcome::Failed {
+            return SavedLoginPrepOutcome::Failed {
                 reason: "登录页缺少文档/快照守卫，未自动填写，交还用户".to_string(),
                 observation: base.clone(),
             };
         }
         let base_document_id = base.document_id.clone();
         self.saved_login_attempted = true;
+        self.saved_login_submit_attempts = 0;
 
         for fill in &fills {
             if let Some(reason) = self.host_block_reason() {
-                return SavedLoginOutcome::Failed {
+                return SavedLoginPrepOutcome::Failed {
                     reason,
                     observation: base.clone(),
                 };
@@ -923,7 +1068,7 @@ impl<H: Host> OperatorCore<H> {
             let fresh = match self.observe_with_pointer() {
                 Ok(observation) => observation,
                 Err(error) => {
-                    return SavedLoginOutcome::Failed {
+                    return SavedLoginPrepOutcome::Failed {
                         reason: format!(
                             "自动填写前无法重新观察登录页（{}），已安全中止，需要用户接管",
                             bounded_text(&error, 120)
@@ -933,7 +1078,7 @@ impl<H: Host> OperatorCore<H> {
                 }
             };
             if let Some(reason) = self.host_block_reason() {
-                return SavedLoginOutcome::Failed {
+                return SavedLoginPrepOutcome::Failed {
                     reason,
                     observation: fresh,
                 };
@@ -942,7 +1087,7 @@ impl<H: Host> OperatorCore<H> {
                 match verified_login_fills(&fresh, &base_document_id, &saved, &fills) {
                     Ok(fresh_fills) => fresh_fills,
                     Err(reason) => {
-                        return SavedLoginOutcome::Failed {
+                        return SavedLoginPrepOutcome::Failed {
                             reason,
                             observation: fresh,
                         };
@@ -950,8 +1095,8 @@ impl<H: Host> OperatorCore<H> {
                 };
             let Some(fresh_fill) = fresh_fills.iter().find(|candidate| candidate.key == fill.key)
             else {
-                return SavedLoginOutcome::Failed {
-                    reason: "登录页字段已变化，已中止自动填写/提交，交还用户".to_string(),
+                return SavedLoginPrepOutcome::Failed {
+                    reason: "登录页字段已变化，已中止自动填写，交还用户".to_string(),
                     observation: fresh,
                 };
             };
@@ -962,13 +1107,13 @@ impl<H: Host> OperatorCore<H> {
             };
             let reply = self.host.execute(&step);
             if let Some(reason) = self.host_block_reason() {
-                return SavedLoginOutcome::Failed {
+                return SavedLoginPrepOutcome::Failed {
                     reason,
                     observation: fresh,
                 };
             }
             if reply.get("ok").and_then(Value::as_bool) != Some(true) {
-                return SavedLoginOutcome::Failed {
+                return SavedLoginPrepOutcome::Failed {
                     reason: "已保存凭证自动填写失败，未提交登录，不会重试，需要用户接管"
                         .to_string(),
                     observation: fresh,
@@ -976,8 +1121,11 @@ impl<H: Host> OperatorCore<H> {
             }
         }
 
+        // Existing fresh pre-submit verification: same document, exact origin,
+        // guard present, no captcha/OTP and same deterministic field slots. The
+        // fresh filled observation is returned to the model for submit planning.
         if let Some(reason) = self.host_block_reason() {
-            return SavedLoginOutcome::Failed {
+            return SavedLoginPrepOutcome::Failed {
                 reason,
                 observation: base.clone(),
             };
@@ -985,9 +1133,9 @@ impl<H: Host> OperatorCore<H> {
         let fresh = match self.observe_with_pointer() {
             Ok(observation) => observation,
             Err(error) => {
-                return SavedLoginOutcome::Failed {
+                return SavedLoginPrepOutcome::Failed {
                     reason: format!(
-                        "登录提交前无法重新观察登录页（{}），已安全中止，需要用户接管",
+                        "自动填写后无法重新观察登录页（{}），已安全中止，需要用户接管",
                         bounded_text(&error, 120)
                     ),
                     observation: base.clone(),
@@ -995,153 +1143,18 @@ impl<H: Host> OperatorCore<H> {
             }
         };
         if let Some(reason) = self.host_block_reason() {
-            return SavedLoginOutcome::Failed {
+            return SavedLoginPrepOutcome::Failed {
                 reason,
                 observation: fresh,
             };
         }
-        let fresh_fills = match verified_login_fills(&fresh, &base_document_id, &saved, &fills) {
-            Ok(fresh_fills) => fresh_fills,
-            Err(reason) => {
-                return SavedLoginOutcome::Failed {
-                    reason,
-                    observation: fresh,
-                };
-            }
-        };
-        let password_ref = fresh_fills
-            .iter()
-            .find(|fill| fill.secret && fill.field_type == "password")
-            .map(|fill| fill.ref_id.as_str());
-        let Some(submit_step) =
-            operator_credentials::choose_login_submit(&fresh, password_ref, &self.tab_id)
-        else {
-            return SavedLoginOutcome::Failed {
-                reason: "未找到唯一的登录提交控件，未提交登录，需要用户接管".to_string(),
-                observation: fresh,
-            };
-        };
-        if let Some(reason) = self.host_block_reason() {
-            return SavedLoginOutcome::Failed {
+        match verified_login_fills(&fresh, &base_document_id, &saved, &fills) {
+            Ok(_) => SavedLoginPrepOutcome::Prepared(fresh),
+            Err(reason) => SavedLoginPrepOutcome::Failed {
                 reason,
                 observation: fresh,
-            };
+            },
         }
-        let reply = self.host.execute(&submit_step);
-        if let Some(reason) = self.host_block_reason() {
-            return SavedLoginOutcome::Failed {
-                reason,
-                observation: fresh,
-            };
-        }
-        if reply.get("ok").and_then(Value::as_bool) != Some(true) {
-            return SavedLoginOutcome::Failed {
-                reason: "登录提交失败或结果未确认，不会重试，需要用户接管".to_string(),
-                observation: fresh,
-            };
-        }
-        // A real login form submits by navigating to the next page. Wait
-        // (bounded) for a navigation started by the controlled submit to
-        // commit before the single post-submit observation; otherwise the
-        // previous login document is re-observed mid-navigation and a
-        // successful login is misreported as still showing the password field.
-        if !self.host.wait_for_navigation_commit(&submit_step.method) {
-            if let Some(reason) = self.host_block_reason() {
-                return SavedLoginOutcome::Failed {
-                    reason,
-                    observation: fresh,
-                };
-            }
-            return SavedLoginOutcome::Failed {
-                reason: "登录提交后的页面导航未在限定时间内提交，未确认登录结果，不会重试，需要用户接管"
-                    .to_string(),
-                observation: fresh,
-            };
-        }
-        // Bounded post-submit result polling for async SPA login pages: the
-        // navigation-commit wait only covers document navigation, while a
-        // SPA login API or hash-route transition can settle later. The first
-        // observation is immediate; a plain still-login page is `Waiting` and
-        // re-observed after a bounded delay up to
-        // `MAX_POST_LOGIN_POLL_OBSERVATIONS` total observations. Explicit
-        // failures, captcha/OTP, risky pages, invalid URLs, host blocks and
-        // observation errors fail fast. Fill and submit are never retried.
-        let mut last = fresh;
-        let mut attempt = 1u32;
-        loop {
-            let after = match self.observe_with_pointer() {
-                Ok(observation) => observation,
-                Err(error) => {
-                    return SavedLoginOutcome::Failed {
-                        reason: format!(
-                            "登录提交后无法重新观察页面（{}），需要用户接管",
-                            bounded_text(&error, 120)
-                        ),
-                        observation: last,
-                    };
-                }
-            };
-            if let Some(reason) = self.host_block_reason() {
-                return SavedLoginOutcome::Failed {
-                    reason,
-                    observation: after,
-                };
-            }
-            match operator_credentials::classify_post_login(&after) {
-                PostLoginOutcome::Succeeded => return SavedLoginOutcome::Succeeded(after),
-                PostLoginOutcome::Failed(reason) => {
-                    return SavedLoginOutcome::Failed {
-                        reason,
-                        observation: after,
-                    };
-                }
-                PostLoginOutcome::Waiting => {
-                    last = after;
-                    if attempt >= MAX_POST_LOGIN_POLL_OBSERVATIONS {
-                        return SavedLoginOutcome::Failed {
-                            reason: operator_credentials::STILL_LOGIN_HANDOFF_REASON
-                                .to_string(),
-                            observation: last,
-                        };
-                    }
-                    self.host.wait_between_post_login_polls();
-                    if let Some(reason) = self.host_block_reason() {
-                        return SavedLoginOutcome::Failed {
-                            reason,
-                            observation: last,
-                        };
-                    }
-                    attempt += 1;
-                }
-            }
-        }
-    }
-
-    /// Force a handoff after a failed saved-login attempt with a fresh
-    /// host-derived unresolved credential request (never old values).
-    fn force_handoff_saved_login_failure(
-        &mut self,
-        method: &str,
-        reason: &str,
-        latest: &Observation,
-    ) -> (u16, Value) {
-        // `latest` always reflects the most recent host observation; when it no
-        // longer has a password field (for example an OTP/captcha page), fall
-        // back to the login observation still stored in `self.observation` for
-        // a fresh unresolved request. Never reuse the previously stored one.
-        let source_has_password = latest.has_password;
-        let fresh = if source_has_password {
-            latest.credential_request("", unix_millis())
-        } else {
-            self.observation
-                .as_ref()
-                .filter(|observation| observation.has_password)
-                .and_then(|observation| observation.credential_request("", unix_millis()))
-        };
-        if let Some(request) = fresh {
-            self.credential_request = Some(request);
-        }
-        self.force_handoff(method, reason, Some(latest.clone()))
     }
 
     fn observation_failure(&mut self, method: &str, error: &str) -> (u16, Value) {
@@ -1264,14 +1277,22 @@ impl<H: Host> OperatorCore<H> {
             Err(error) => return self.observation_failure(method, &error),
         }
         if self.saved_login_notice.is_some() {
-            // The host completed the saved-credential login while grounding
-            // this action; the child action was planned for the old login page,
-            // so return the fresh safe observation instead of executing it.
+            // The host auto-filled the saved credential while grounding this
+            // action; the child action was planned for the old login page, so
+            // return the fresh filled observation instead of executing it.
             let observation = self.observation.clone().expect("observation");
             return self.ok_response(method, &observation, true);
         }
         if let Err(error) = preflight_step(&self.tab_id, step) {
             return (400, error_response("param_error", &error));
+        }
+        let login_phase_active = matches!(
+            self.saved_login_phase,
+            Some(SavedLoginPhase::Prepared | SavedLoginPhase::Submitted)
+        );
+        if login_phase_active {
+            let observation = self.observation.clone().expect("observation");
+            return self.execute_login_phase_act(method, step, &observation);
         }
         if let Some(reason) = plan::step_handoff_reason(step, self.observation.as_ref()) {
             return self.force_handoff(method, &reason, self.observation.clone());
@@ -1326,6 +1347,149 @@ impl<H: Host> OperatorCore<H> {
                 }
             },
             Err(error) => self.observation_failure(method, &error),
+        }
+    }
+
+    /// Model-driven saved-login phase action handling. Only a structurally
+    /// valid submit click/press is executed; any other action or an invalid
+    /// target returns a normal tool error (no automatic handoff) so the model
+    /// can re-observe and replan. The generic password/keyword handoff
+    /// is bypassed only for this structurally allowed submit action.
+    fn execute_login_phase_act(
+        &mut self,
+        method: &str,
+        step: &Step,
+        observation: &Observation,
+    ) -> (u16, Value) {
+        if !matches!(method, "click" | "press") {
+            return self.tool_error(
+                method,
+                "login_action_blocked",
+                "已保存凭证登录阶段只允许只读观察、提交控件 click 或在账号/密码输入框上 press Enter；请重新观察并选择登录提交控件",
+            );
+        }
+        if let Err(reason) = operator_credentials::validate_model_login_action(step, observation) {
+            return self.tool_error(method, "login_action_blocked", &reason);
+        }
+        if self.saved_login_submit_attempts >= MAX_SAVED_LOGIN_SUBMIT_ATTEMPTS {
+            return self.force_structured_login_handoff(
+                method,
+                SAVED_LOGIN_SUBMIT_CAP_REASON,
+                observation,
+            );
+        }
+        self.saved_login_submit_attempts = self.saved_login_submit_attempts.saturating_add(1);
+        self.saved_login_phase = Some(SavedLoginPhase::Submitted);
+        let reply = self.host.execute(step);
+        self.steps = self.steps.saturating_add(1);
+        if let Some(reason) = self.host_block_reason() {
+            return self.force_handoff(method, &reason, None);
+        }
+        if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+            return match classify_bridge_failure(&reply) {
+                FailureClass::Handoff(reason) => {
+                    let latest = self.observation.clone().unwrap_or_else(|| observation.clone());
+                    self.force_structured_login_handoff(method, &reason, &latest)
+                }
+                FailureClass::ToolError { code, message } => {
+                    if self.saved_login_submit_attempts >= MAX_SAVED_LOGIN_SUBMIT_ATTEMPTS {
+                        let latest = self.observation.clone().unwrap_or_else(|| observation.clone());
+                        return self.force_structured_login_handoff(
+                            method,
+                            SAVED_LOGIN_SUBMIT_CAP_REASON,
+                            &latest,
+                        );
+                    }
+                    self.saved_login_phase = Some(SavedLoginPhase::Prepared);
+                    self.tool_error(method, &code, &message)
+                }
+            };
+        }
+        if !self.host.wait_for_navigation_commit(method) {
+            if let Some(reason) = self.host_block_reason() {
+                return self.force_handoff(method, &reason, None);
+            }
+            let latest = self.observation.clone().unwrap_or_else(|| observation.clone());
+            return self.force_structured_login_handoff(
+                method,
+                "动作后的页面导航未在限定时间内提交，未确认页面结果，需要用户接管",
+                &latest,
+            );
+        }
+        self.settle_after_login_submit(method)
+    }
+
+    /// Bounded structural settle after an allowed model submit click/press.
+    /// No keyword classification: stop on a host block, observation error,
+    /// captcha/verification field, invalid URL, page transition away from the
+    /// password field, or attempt/settle caps. A still-login page is
+    /// returned to the model with a bounded notice and the remaining attempt
+    /// count; the model decides error/verification/handoff from page content.
+    fn settle_after_login_submit(&mut self, method: &str) -> (u16, Value) {
+        let mut attempt = 1u32;
+        loop {
+            let after = match self.observe_with_pointer() {
+                Ok(observation) => observation,
+                Err(error) => return self.observation_failure(method, &error),
+            };
+            if let Some(reason) = self.host_block_reason() {
+                return self.force_handoff(method, &reason, None);
+            }
+            if after.has_captcha {
+                return self.force_structured_login_handoff(
+                    method,
+                    "页面出现验证码/人机验证，需要用户接管",
+                    &after,
+                );
+            }
+            if after.has_verification_field() {
+                return self.force_structured_login_handoff(
+                    method,
+                    "页面出现验证码/二次验证字段，需要用户接管",
+                    &after,
+                );
+            }
+            if observation::credential_site(&after.url).is_none() {
+                return self.force_structured_login_handoff(
+                    method,
+                    "页面地址无效，无法确认登录结果，需要用户接管",
+                    &after,
+                );
+            }
+            if !after.has_password {
+                self.saved_login_phase = Some(SavedLoginPhase::Done);
+                self.credential_request = None;
+                self.last_login_observation = None;
+                self.saved_login_notice = None;
+                self.observation = Some(after.clone());
+                return self.ok_response(method, &after, true);
+            }
+            // Still a login page: keep the freshest credential request from
+            // the real login form; the model judges the result.
+            if let Some(request) = after.credential_request("", unix_millis()) {
+                self.credential_request = Some(request);
+            }
+            self.last_login_observation = Some(after.clone());
+            self.observation = Some(after.clone());
+            if self.saved_login_submit_attempts >= MAX_SAVED_LOGIN_SUBMIT_ATTEMPTS {
+                return self.force_structured_login_handoff(
+                    method,
+                    SAVED_LOGIN_SUBMIT_CAP_REASON,
+                    &after,
+                );
+            }
+            if attempt >= MAX_LOGIN_SETTLE_OBSERVATIONS {
+                self.saved_login_phase = Some(SavedLoginPhase::Prepared);
+                let remaining = MAX_SAVED_LOGIN_SUBMIT_ATTEMPTS
+                    .saturating_sub(self.saved_login_submit_attempts);
+                self.saved_login_notice = Some(still_login_notice(remaining));
+                return self.ok_response(method, &after, true);
+            }
+            self.host.wait_between_login_polls();
+            if let Some(reason) = self.host_block_reason() {
+                return self.force_handoff(method, &reason, None);
+            }
+            attempt = attempt.saturating_add(1);
         }
     }
 }

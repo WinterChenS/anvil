@@ -232,8 +232,31 @@ fn system_prompt_requires_structured_actions_and_scoped_pending() {
         "不得编造进度或谎报已完成",
         "已完成或取消的目标保持可追溯",
         "任务和用户当前输入优先于旧目标",
+        "规划必须动态",
+        "不要照搬硬编码的站点流程或固定步骤模板",
+        "收到真实工具/子任务结果后再决定下一步操作",
+        "避免重复同一失败动作",
+        "由 browser-operator 根据实时页面观察自主选择控件、提交方式和下一步",
+        "不要在 goal 里硬编码站点选择器或固定点击序列",
+        "由 browser-operator 根据页面内容选择登录提交控件并判断结果",
     ] {
         assert!(prompt.contains(expected), "missing prompt phrase: {expected}");
+    }
+}
+
+#[test]
+fn task_prompt_guidance_reinforces_dynamic_planning_and_model_planned_login() {
+    let guidance = super::TASK_PROMPT_GUIDANCE;
+    for expected in [
+        "规划要动态",
+        "不要照搬硬编码站点流程或固定步骤模板",
+        "失败或结果不符合预期时重新评估并换用不同做法",
+        "避免重复同一失败动作",
+        "不编造成功",
+        "宿主自动填写已保存凭证后，由 browser-operator 根据实时页面观察选择登录提交控件并判断结果",
+        "只有真实结果返回后才向用户汇报",
+    ] {
+        assert!(guidance.contains(expected), "missing guidance phrase: {expected}");
     }
 }
 

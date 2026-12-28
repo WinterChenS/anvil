@@ -30,6 +30,7 @@ fn ref_entry(id: &str, name: &str, text: &str, kind: &str) -> RefEntry {
         checked: false,
         selected: false,
         selected_text: String::new(),
+        disabled: false,
     }
 }
 

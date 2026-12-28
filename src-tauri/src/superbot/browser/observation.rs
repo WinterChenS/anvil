@@ -47,6 +47,9 @@ pub(super) struct RefEntry {
     pub selected: bool,
     /// Current selected option label for native `<select>` refs (bounded).
     pub selected_text: String,
+    /// Native disabled state (`disabled` / `aria-disabled`) from the snapshot
+    /// row, so host structural guards can refuse disabled controls.
+    pub disabled: bool,
 }
 
 fn ref_is_checkable(entry: &RefEntry) -> bool {
@@ -89,6 +92,9 @@ fn compact_ref_json(entry: &RefEntry) -> Value {
                 "selectedOption".to_string(),
                 json!(sanitize_page_text(&entry.selected_text, 60)),
             );
+        }
+        if entry.disabled {
+            object.insert("disabled".to_string(), json!(true));
         }
     }
     value
@@ -307,6 +313,14 @@ fn credential_field_from_ref(entry: &RefEntry) -> Option<CredentialFieldDraft> {
     })
 }
 
+/// 宿主结构性判定：该引用是否是可作为登录账号/密码字段的输入控件（不含
+/// 验证码/普通备注字段），供模型驱动的 login press Enter 结构校验复用。
+pub(super) fn is_login_input_ref(entry: &RefEntry) -> bool {
+    credential_field_from_ref(entry).is_some_and(|draft| {
+        matches!(draft.kind, "password" | "email" | "tel" | "username" | "account")
+    })
+}
+
 impl Observation {
     fn set_flags(&mut self) {
         self.has_password = self.refs.iter().any(|entry| {
@@ -343,6 +357,7 @@ impl Observation {
                 checked: item.get("checked").and_then(Value::as_bool).unwrap_or(false),
                 selected: item.get("selected").and_then(Value::as_bool).unwrap_or(false),
                 selected_text: string_at(item, "selectedText", 60),
+                disabled: item.get("disabled").and_then(Value::as_bool).unwrap_or(false),
             });
         }
         self.refs = refs;
@@ -436,6 +451,7 @@ impl Observation {
             entry.checked.hash(&mut hasher);
             entry.selected.hash(&mut hasher);
             entry.selected_text.hash(&mut hasher);
+            entry.disabled.hash(&mut hasher);
         }
         self.has_password.hash(&mut hasher);
         self.has_captcha.hash(&mut hasher);
@@ -626,6 +642,7 @@ mod tests {
             checked: false,
             selected: false,
             selected_text: String::new(),
+            disabled: false,
         }
     }
 
@@ -810,7 +827,7 @@ mod tests {
                     {"ref":"@3","tag":"button","role":"switch","name":"通知","text":"开","type":"","checked":true,"selected":false,"selectedText":""},
                     {"ref":"@4","tag":"select","role":"combobox","name":"分类","text":"","type":"","checked":false,"selected":false,"selectedText":"硬件 <script>"},
                     {"ref":"@5","tag":"option","role":"option","name":"软件","text":"软件","type":"","checked":false,"selected":true,"selectedText":""},
-                    {"ref":"@6","tag":"input","role":"textbox","name":"姓名","text":"","type":"text","checked":true,"selected":false,"selectedText":""}
+                    {"ref":"@6","tag":"input","role":"textbox","name":"姓名","text":"","type":"text","checked":true,"selected":false,"selectedText":"","disabled":true}
                 ]
             }),
             &Limits::default(),
@@ -821,6 +838,8 @@ mod tests {
         assert_eq!(observation.refs[3].selected_text, "硬件 ‹script›");
         assert!(observation.refs[4].selected);
         assert!(observation.refs[5].checked, "raw snapshot metadata is preserved for host tests");
+        assert!(observation.refs[5].disabled, "raw disabled metadata is preserved for structural guards");
+        assert!(!observation.refs[0].disabled);
 
         let compact = observation.compact_json(4096);
         let parsed: Value = serde_json::from_str(&compact).expect("compact json");
@@ -837,6 +856,8 @@ mod tests {
             "plain text input must not expose checked metadata"
         );
         assert!(refs[5].get("selectedOption").is_none());
+        assert_eq!(refs[5]["disabled"], json!(true));
+        assert!(refs[0].get("disabled").is_none(), "enabled controls omit disabled metadata");
 
         // Old snapshot payloads without the new keys default safely.
         let legacy = Observation::from_reply(
@@ -845,10 +866,14 @@ mod tests {
         );
         assert!(!legacy.refs[0].checked && !legacy.refs[0].selected);
         assert!(legacy.refs[0].selected_text.is_empty());
+        assert!(!legacy.refs[0].disabled);
 
         // State metadata participates in the observation fingerprint.
         let before = observation.fingerprint();
         observation.refs[0].checked = false;
         assert_ne!(before, observation.fingerprint());
+        let before_disabled = observation.fingerprint();
+        observation.refs[0].disabled = true;
+        assert_ne!(before_disabled, observation.fingerprint());
     }
 }

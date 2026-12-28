@@ -219,7 +219,7 @@ impl SavedCredential {
             return Err(SavedCredentialRejection::OriginMismatch);
         }
         let text = observation_text(observation);
-        if observation.has_captcha || looks_like_post_login_verification(&text) {
+        if observation.has_captcha || looks_like_verification_page(&text) {
             return Err(SavedCredentialRejection::CaptchaPresent);
         }
         if observation.has_verification_field() {
@@ -320,39 +320,22 @@ impl SavedCredential {
     }
 }
 
-/// Host DOM heuristic for the single controlled login submit control: only a
-/// button / submit input / role=button whose accessible name or text names
-/// login/sign in and carries no destructive/secondary-flow/third-party keyword.
-/// Links and tab/option/checkbox/radio controls are never eligible. Matching
-/// normalizes Unicode spaces and zero-width characters first (`登 录` ->
-/// `登录`, `Sign in` -> `signin`); exact submit controls score above generic
-/// contains-login controls, and ties prefer the later control because the
-/// form's submit action sits below header/method controls. Deterministic.
-const LOGIN_SUBMIT_KEYWORDS: &[&str] = &[
-    "登录", "登陆", "登入", "sign in", "signin", "log in", "login", "logon",
+/// Bounded negative safety guard for a model-chosen login submit click. This
+/// never requires a positive login label: the model decides semantically from
+/// the observation. The host only refuses a small set of secondary/destructive
+/// flows (register, forgot/reset, sign-out, payment/order/transfer, delete,
+/// authorization/grant, send) that must not run while logging in.
+const LOGIN_ACTION_UNSAFE_LABEL_KEYWORDS: &[&str] = &[
+    "注册", "sign up", "signup", "退出", "sign out", "signout", "logout", "登出",
+    "忘记", "forgot", "重置", "reset", "取消", "cancel", "删除", "delete", "remove",
+    "支付", "付款", "pay now", "checkout", "payment", "购买", "下单", "提交订单",
+    "确认订单", "订单", "转账", "transfer", "授权", "authorize", "grant", "发送",
+    "send",
 ];
-const LOGIN_SUBMIT_EXACT: &[&str] = &[
-    "登录",
-    "登陆",
-    "登入",
-    "立即登录",
-    "马上登录",
-    "立即登陆",
-    "signin",
-    "login",
-    "logon",
-];
-const LOGIN_SUBMIT_DISQUALIFIERS: &[&str] = &[
-    "注册", "sign up", "signup", "退出", "sign out", "signout", "logout", "忘记", "forgot", "重置",
-    "reset", "取消", "cancel", "删除", "delete", "remove", "支付", "付款", "pay now", "checkout",
-    "payment", "购买", "下单", "提交订单", "授权", "authorize", "grant", "发送", "send", "钉钉",
-    "dingtalk", "ding ding", "dingding", "微信", "wechat", "weixin", "支付宝", "alipay", "扫码",
-    "二维码", "qrcode", "qr code", "scan", "一键", "one-click", "one click", "oneclick", "快捷",
-    "quick", "第三方", "third-party", "third party", "thirdparty", "其他方式", "other methods",
-    "切换", "switch",
-];
-/// Non-submit control roles/kinds/links that must never receive the click.
-const LOGIN_SUBMIT_EXCLUDED_ROLES: &[&str] = &[
+/// Structural exclusions independent of any label text: links, tabs/menus/
+/// options, checkables/switches and text inputs are never a submit click.
+const LOGIN_CLICK_EXCLUDED_TAGS: &[&str] = &["a", "option", "select"];
+const LOGIN_CLICK_EXCLUDED_ROLES: &[&str] = &[
     "link",
     "tab",
     "menuitem",
@@ -362,13 +345,20 @@ const LOGIN_SUBMIT_EXCLUDED_ROLES: &[&str] = &[
     "checkbox",
     "radio",
     "switch",
+    "textbox",
+    "searchbox",
+    "combobox",
+    "spinbutton",
+    "slider",
 ];
-const LOGIN_SUBMIT_EXCLUDED_KINDS: &[&str] = &["checkbox", "radio", "link", "hidden"];
+const LOGIN_CLICK_EXCLUDED_KINDS: &[&str] = &[
+    "checkbox", "radio", "hidden", "link", "file", "image", "reset", "range", "color",
+    "password",
+];
 
-/// Lowercase and strip Unicode spaces and zero-width/format characters so a
-/// spaced or obfuscated label compares equal to its plain keyword (`登 录` ->
-/// `登录`, `Sign in` -> `signin`).
-fn normalize_submit_label(text: &str) -> String {
+/// Lowercase and strip Unicode spaces and zero-width/format characters so the
+/// negative safety guard still sees an obfuscated unsafe label (`注 册`).
+fn normalize_action_label(text: &str) -> String {
     text.chars()
         .filter(|character| {
             !character.is_whitespace()
@@ -385,112 +375,121 @@ fn normalize_submit_label(text: &str) -> String {
         .collect()
 }
 
-fn contains_normalized(haystack: &str, phrases: &[&str]) -> bool {
-    phrases.iter().any(|phrase| {
-        let normalized = normalize_submit_label(phrase);
-        !normalized.is_empty() && haystack.contains(&normalized)
+fn unsafe_login_control_keyword(entry: &observation::RefEntry) -> Option<&'static str> {
+    let name = normalize_action_label(&entry.name);
+    let text = normalize_action_label(&entry.text);
+    LOGIN_ACTION_UNSAFE_LABEL_KEYWORDS.iter().copied().find(|keyword| {
+        let normalized = normalize_action_label(keyword);
+        !normalized.is_empty() && (name.contains(&normalized) || text.contains(&normalized))
     })
 }
 
-fn exact_normalized(label: &str, phrases: &[&str]) -> bool {
-    phrases
-        .iter()
-        .any(|phrase| normalize_submit_label(phrase) == label)
-}
-
-/// Candidate submit control with its deterministic score: exact login labels
-/// beat generic contains-login labels, explicit submit inputs/buttons beat
-/// plain role=button controls.
-fn login_submit_candidate(entry: &observation::RefEntry) -> Option<(u32, String)> {
+/// Structural submit-control check: button tag, input submit/button, or
+/// role=button; links, tabs/menus/options, checkables, switches, text inputs,
+/// disabled controls and unnamed non-submit controls are rejected. Contains no
+/// positive login-label matching.
+fn validate_login_click_structure(entry: &observation::RefEntry) -> Result<(), String> {
     let tag = entry.tag.trim().to_ascii_lowercase();
     let role = entry.role.trim().to_ascii_lowercase();
     let kind = entry.kind.trim().to_ascii_lowercase();
-    if matches!(tag.as_str(), "a" | "option" | "select")
-        || LOGIN_SUBMIT_EXCLUDED_ROLES.contains(&role.as_str())
-        || LOGIN_SUBMIT_EXCLUDED_KINDS.contains(&kind.as_str())
+    if LOGIN_CLICK_EXCLUDED_TAGS.contains(&tag.as_str())
+        || LOGIN_CLICK_EXCLUDED_ROLES.contains(&role.as_str())
+        || LOGIN_CLICK_EXCLUDED_KINDS.contains(&kind.as_str())
     {
-        return None;
+        return Err(
+            "目标控件是链接/标签页/选项/勾选或输入类控件，不能作为登录提交控件点击；请重新观察后在提交按钮上操作"
+                .to_owned(),
+        );
     }
-    let explicit_submit = (tag == "input" || tag == "button") && kind == "submit";
-    let control = explicit_submit
+    let explicit_submit_kind = kind == "submit";
+    let button_like = tag == "button"
         || (tag == "input" && matches!(kind.as_str(), "submit" | "button"))
-        || tag == "button"
         || role == "button";
-    if !control {
-        return None;
+    if !button_like {
+        return Err(
+            "目标控件不是按钮类控件（需要 button、input submit/button 或 role=button）；请重新观察并选择提交按钮"
+                .to_owned(),
+        );
     }
-    // Prefer the accessible name, otherwise visible text; matching checks
-    // both separately so a generic name never hides an explicit label.
-    let name = normalize_submit_label(&entry.name);
-    let text = normalize_submit_label(&entry.text);
-    if name.is_empty() && text.is_empty() {
-        return None;
+    if entry.disabled {
+        return Err(
+            "目标控件处于禁用状态，未执行点击；请重新观察当前可用的登录提交控件".to_owned(),
+        );
     }
-    if !contains_normalized(&name, LOGIN_SUBMIT_KEYWORDS)
-        && !contains_normalized(&text, LOGIN_SUBMIT_KEYWORDS)
-    {
-        return None;
+    if entry.name.trim().is_empty() && entry.text.trim().is_empty() && !explicit_submit_kind {
+        return Err(
+            "目标按钮缺少可访问名称且不是显式 submit 控件，无法确认是登录提交控件".to_owned(),
+        );
     }
-    if contains_normalized(&name, LOGIN_SUBMIT_DISQUALIFIERS)
-        || contains_normalized(&text, LOGIN_SUBMIT_DISQUALIFIERS)
-    {
-        return None;
-    }
-    let id = entry.id.trim();
-    if id.is_empty() {
-        return None;
-    }
-    let exact = exact_normalized(&name, LOGIN_SUBMIT_EXACT)
-        || exact_normalized(&text, LOGIN_SUBMIT_EXACT);
-    let mut score = if exact { 100 } else { 10 };
-    if explicit_submit {
-        score += 30;
-    } else if kind == "submit" {
-        score += 10;
-    }
-    if tag == "button" || role == "button" {
-        score += 5;
-    }
-    Some((score, id.to_string()))
+    Ok(())
 }
 
-/// Deterministically choose exactly one controlled login submit action on the
-/// owned tab: the best-scoring login/submit control (ties prefer the later
-/// control), otherwise one bounded Enter press on the password ref. Never
-/// clicks a link, tab, third-party login or arbitrary control.
-pub(super) fn choose_login_submit(
+/// Structural host validation for a model-chosen login submit action. The
+/// model reads the snapshot and picks the real submit control; the host only
+/// enforces structural control safety, an optional Enter/Return press on an
+/// identity or password input, and the bounded negative safety guard. Never
+/// requires a positive login label. Errors are returned as normal tool errors
+/// so the model can re-observe and replan without an automatic handoff.
+pub(super) fn validate_model_login_action(
+    step: &Step,
     observation: &Observation,
-    password_ref: Option<&str>,
-    tab_id: &str,
-) -> Option<Step> {
-    let mut best: Option<(u32, String)> = None;
-    for entry in &observation.refs {
-        let Some((score, ref_id)) = login_submit_candidate(entry) else {
-            continue;
-        };
-        if best
-            .as_ref()
-            .is_none_or(|(best_score, _)| score >= *best_score)
-        {
-            best = Some((score, ref_id));
+) -> Result<(), String> {
+    if !matches!(step.method.as_str(), "click" | "press") {
+        return Err(
+            "已保存凭证登录阶段只允许选择提交控件 click 或在账号/密码输入框上 press Enter"
+                .to_owned(),
+        );
+    }
+    let ref_id = step
+        .params
+        .get("ref")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            "登录提交动作必须用当前观察中的 ref 指定目标（不支持 selector/text）".to_owned()
+        })?;
+    let Some(entry) = observation.refs.iter().find(|entry| entry.id == ref_id) else {
+        return Err(format!(
+            "目标引用 {ref_id} 不在当前观察中，无法安全确认；请重新 snapshot 后选择登录提交控件"
+        ));
+    };
+    match step.method.as_str() {
+        "click" => {
+            validate_login_click_structure(entry)?;
+            if let Some(keyword) = unsafe_login_control_keyword(entry) {
+                return Err(format!(
+                    "目标控件可能触发「{keyword}」类次要/风险流程，未执行；登录阶段只应点击登录提交控件"
+                ));
+            }
+            Ok(())
         }
+        "press" => {
+            let key = step
+                .params
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !matches!(key, "Enter" | "Return") {
+                return Err(
+                    "登录阶段只允许在密码或账号输入框上按 Enter 或 Return".to_owned(),
+                );
+            }
+            if entry.disabled {
+                return Err(
+                    "目标输入框处于禁用状态，未执行按键；请重新观察".to_owned(),
+                );
+            }
+            if !observation::is_login_input_ref(entry) {
+                return Err(
+                    "press Enter/Return 只能作用于当前观察中的密码或账号输入框".to_owned(),
+                );
+            }
+            Ok(())
+        }
+        _ => unreachable!("method checked above"),
     }
-    if let Some((_, ref_id)) = best {
-        return Some(Step {
-            method: "click".to_string(),
-            params: serde_json::json!({ "ref": ref_id }),
-            tab_id: tab_id.to_string(),
-        });
-    }
-    let password_ref = password_ref?.trim();
-    if password_ref.is_empty() {
-        return None;
-    }
-    Some(Step {
-        method: "press".to_string(),
-        params: serde_json::json!({ "key": "Enter", "ref": password_ref }),
-        tab_id: tab_id.to_string(),
-    })
 }
 
 fn observation_text(observation: &Observation) -> String {
@@ -511,32 +510,9 @@ fn contains_any(text: &str, phrases: &[&str]) -> bool {
     phrases.iter().any(|phrase| text.contains(phrase))
 }
 
-/// Login error page / failed login text heuristic after a submit attempt.
-fn looks_like_login_error(text: &str) -> bool {
-    contains_any(
-        text,
-        &[
-            "登录失败",
-            "登陆失败",
-            "密码错误",
-            "账号或密码错误",
-            "账号或密码不正确",
-            "用户名或密码错误",
-            "用户名或密码不正确",
-            "invalid password",
-            "incorrect password",
-            "wrong password",
-            "login failed",
-            "sign in failed",
-            "sign-in failed",
-            "authentication failed",
-            "验证失败",
-        ],
-    )
-}
-
-/// OTP / 2FA / payment / risk confirmation page heuristic after submit.
-fn looks_like_post_login_verification(text: &str) -> bool {
+/// OTP / 2FA / verification text guard before host auto-fill: saved
+/// credentials are never reused on a page that asks for verification.
+fn looks_like_verification_page(text: &str) -> bool {
     contains_any(
         text,
         &[
@@ -555,8 +531,10 @@ fn looks_like_post_login_verification(text: &str) -> bool {
     )
 }
 
-/// Payment / authorization / destructive page heuristic: saved credentials
-/// are never reused on pages that mention a secondary payment or risk action.
+/// Pre-fill sensitive login page guard (login pages only): saved credentials
+/// are never reused on a page that mentions a secondary payment or risk action.
+/// This is not used to classify any post-login page; a model-driven login
+/// result is judged from the observation by the model.
 fn looks_like_sensitive_login_page(text: &str) -> bool {
     contains_any(
         text,
@@ -582,63 +560,4 @@ fn looks_like_sensitive_login_page(text: &str) -> bool {
             "grant",
         ],
     )
-}
-
-/// Post-submit login page classification. `Waiting` means the page is still a
-/// plain login page (password field present, no explicit failure/verification/
-/// sensitive/URL signal), so an async SPA login API or hash-route transition
-/// may still be settling and the caller may re-observe within its bounded poll
-/// budget. Explicit failure/verification signals and an invalid URL are
-/// immediate `Failed` and never waited on. Risk vocabulary (`权限`/`授权`/
-/// `支付`/...) only rejects a page that still shows the password field, so a
-/// logged-in dashboard whose sidebar/menus mention such words is `Succeeded`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum PostLoginOutcome {
-    Succeeded,
-    Waiting,
-    Failed(String),
-}
-
-pub(super) const STILL_LOGIN_HANDOFF_REASON: &str = "页面仍显示密码输入框，登录未确认成功，需要用户接管";
-
-/// Classify the re-observed page after one controlled saved-login submit.
-pub(super) fn classify_post_login(observation: &Observation) -> PostLoginOutcome {
-    if observation.has_captcha {
-        return PostLoginOutcome::Failed("页面出现验证码/人机验证，需要用户接管".to_string());
-    }
-    if observation.has_verification_field() {
-        return PostLoginOutcome::Failed("页面出现验证码/二次验证字段，需要用户接管".to_string());
-    }
-    if observation::credential_site(&observation.url).is_none() {
-        return PostLoginOutcome::Failed("页面地址无效，无法确认登录结果，需要用户接管".to_string());
-    }
-    let text = observation_text(observation);
-    if looks_like_login_error(&text) {
-        return PostLoginOutcome::Failed(
-            "页面提示登录失败，需要用户接管并更新已保存凭证".to_string(),
-        );
-    }
-    if looks_like_post_login_verification(&text) {
-        return PostLoginOutcome::Failed("页面出现二次验证或风险确认，需要用户接管".to_string());
-    }
-    if observation.has_password {
-        if looks_like_sensitive_login_page(&text) {
-            return PostLoginOutcome::Failed(
-                "页面出现二次验证或风险确认，需要用户接管".to_string(),
-            );
-        }
-        return PostLoginOutcome::Waiting;
-    }
-    PostLoginOutcome::Succeeded
-}
-
-/// Safe handoff reason when the re-observed page after a saved-login submit is
-/// not a clean logged-in page. `None` means the controlled login succeeded;
-/// `Waiting` maps to the existing still-password handoff reason.
-pub(super) fn post_login_handoff_reason(observation: &Observation) -> Option<String> {
-    match classify_post_login(observation) {
-        PostLoginOutcome::Succeeded => None,
-        PostLoginOutcome::Waiting => Some(STILL_LOGIN_HANDOFF_REASON.to_string()),
-        PostLoginOutcome::Failed(reason) => Some(reason),
-    }
 }

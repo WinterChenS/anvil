@@ -89,6 +89,7 @@ fn page_observation() -> Observation {
             checked: false,
             selected: false,
             selected_text: String::new(),
+            disabled: false,
         }],
         has_password: false,
         has_captcha: false,

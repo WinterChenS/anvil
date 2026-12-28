@@ -7,9 +7,10 @@ use serde_json::json;
 
 use super::observation::{Observation, RefEntry};
 use super::operator_credentials::{
-    self, MAX_SAVED_CREDENTIAL_CIPHERTEXT_BYTES, PostLoginOutcome, SavedCredential,
-    SavedCredentialRejection, choose_login_submit, classify_post_login,
+    MAX_SAVED_CREDENTIAL_CIPHERTEXT_BYTES, SavedCredential, SavedCredentialRejection,
+    validate_model_login_action,
 };
+use super::plan::Step;
 
 const SITE: &str = "https://accounts.example.test";
 const ACCOUNT_SECRET: &str = "SYNTHETIC-ACCOUNT-CRED-SENTINEL-000";
@@ -96,6 +97,7 @@ fn entry(id: &str, tag: &str, role: &str, name: &str, text: &str, kind: &str) ->
         checked: false,
         selected: false,
         selected_text: String::new(),
+        disabled: false,
     }
 }
 
@@ -603,347 +605,178 @@ fn field_slots_match_credential_request_algorithm_and_keep_deterministic_refs() 
     }
 }
 
-#[test]
-fn choose_login_submit_prefers_one_safe_button_else_bounded_enter_press() {
-    let observation = page_observation(
-        SITE,
-        vec![
-            entry("@1", "a", "link", "登录帮助", "登录帮助", ""),
-            entry("@2", "button", "button", "注册", "注册", "submit"),
-            entry("@3", "input", "textbox", "邮箱", "", "email"),
-            entry("@4", "input", "textbox", "密码", "", "password"),
-            entry("@5", "button", "button", "登录", "登录", "submit"),
-            entry("@6", "button", "button", "登录并支付", "登录并支付", "submit"),
-        ],
-    );
-    let step = choose_login_submit(&observation, Some("@4"), "t-owned").expect("control");
-    assert_eq!(step.method, "click");
-    assert_eq!(step.tab_id, "t-owned");
-    assert_eq!(step.params, json!({ "ref": "@5" }));
-    assert!(!step.params.to_string().contains("登录"));
+fn click_step(ref_id: &str) -> Step {
+    Step {
+        method: "click".to_string(),
+        params: json!({ "ref": ref_id }),
+        tab_id: "t-owned".to_string(),
+    }
+}
 
-    // Explicit submit input with sign-in text is eligible.
-    let submit_input = page_observation(
-        SITE,
-        vec![
-            entry("@1", "input", "textbox", "Password", "", "password"),
-            entry("@2", "input", "button", "Sign in", "Sign in", "submit"),
-        ],
-    );
-    let step = choose_login_submit(&submit_input, Some("@1"), "t-owned").expect("submit input");
-    assert_eq!(step.method, "click");
-    assert_eq!(step.params, json!({ "ref": "@2" }));
+fn press_step(ref_id: &str, key: &str) -> Step {
+    Step {
+        method: "press".to_string(),
+        params: json!({ "key": key, "ref": ref_id }),
+        tab_id: "t-owned".to_string(),
+    }
+}
 
-    // Only disqualified/destructive or link controls -> bounded Enter on the
-    // password ref, never a click on a link or secondary action.
-    let no_button = page_observation(
-        SITE,
-        vec![
-            entry("@1", "input", "textbox", "Password", "", "password"),
-            entry("@2", "button", "button", "登录并支付", "登录并支付", "submit"),
-            entry("@3", "a", "link", "Sign in", "Sign in", ""),
-        ],
-    );
-    let step = choose_login_submit(&no_button, Some("@1"), "t-owned").expect("enter fallback");
-    assert_eq!(step.method, "press");
-    assert_eq!(step.params, json!({ "key": "Enter", "ref": "@1" }));
-    assert_eq!(step.tab_id, "t-owned");
-    assert!(choose_login_submit(&no_button, None, "t-owned").is_none());
+fn submit_button(id: &str, tag: &str, role: &str, label: &str, kind: &str) -> RefEntry {
+    entry(id, tag, role, label, label, kind)
 }
 
 #[test]
-fn choose_login_submit_matches_spaced_or_obfuscated_labels_and_skips_method_tabs_third_party() {
-    // Real-page structure reported by the user (synthetic refs only): method
-    // tabs `账号登录` / `钉钉一键登录`, account + password inputs, remember
-    // checkbox, forgot link and the bottom submit labelled `登 录`.
+fn validate_model_login_action_accepts_button_like_submit_controls_without_label_keywords() {
+    // No positive login label matching: the model picks the control from the
+    // page; the host structurally accepts button-like submit controls whatever
+    // their label is, including spaced/custom/generic/empty explicit-submit ones.
     let observation = page_observation(
         SITE,
         vec![
-            entry("@1", "input", "textbox", "账号 / 手机号", "", "text"),
-            entry("@2", "input", "textbox", "登录密码", "", "password"),
-            entry("@3", "button", "tab", "账号登录", "账号登录", "button"),
-            entry("@4", "button", "button", "钉钉一键登录", "钉钉一键登录", "button"),
-            entry("@5", "input", "checkbox", "记住账号", "", "checkbox"),
-            entry("@6", "a", "link", "忘记密码?", "忘记密码?", ""),
-            entry("@7", "button", "button", "登 录", "登 录", "submit"),
+            entry("@1", "input", "textbox", "邮箱", "", "email"),
+            entry("@2", "input", "textbox", "密码", "", "password"),
+            submit_button("@3", "button", "button", "登 录", "submit"),
+            submit_button("@4", "button", "button", "继续", "button"),
+            submit_button("@5", "input", "button", "进入控制台", "button"),
+            submit_button("@6", "div", "button", "自定义按钮", ""),
+            submit_button("@7", "button", "button", "", "submit"),
         ],
     );
-    let step = choose_login_submit(&observation, Some("@2"), "t-owned").expect("submit");
-    assert_eq!(step.method, "click");
-    assert_eq!(step.tab_id, "t-owned");
-    assert_eq!(step.params, json!({ "ref": "@7" }));
+    for ref_id in ["@3", "@4", "@5", "@6", "@7"] {
+        let step = click_step(ref_id);
+        validate_model_login_action(&step, &observation)
+            .unwrap_or_else(|error| panic!("{ref_id}: {error}"));
+    }
 
-    // Even when the active method tab loses its role and looks like a plain
-    // button, the exact spaced submit still outscores the generic tab label.
-    let mut generic_tab = observation.clone();
-    generic_tab.refs[2].role = "button".to_string();
-    let step = choose_login_submit(&generic_tab, Some("@2"), "t-owned").expect("submit");
-    assert_eq!(
-        step.params,
-        json!({ "ref": "@7" }),
-        "exact submit beats generic account-login button"
-    );
+    // A bounded Enter/Return press on the password or identity field is allowed.
+    for (ref_id, key) in [
+        ("@1", "Enter"),
+        ("@1", "Return"),
+        ("@2", "Enter"),
+        ("@2", "Return"),
+    ] {
+        let step = press_step(ref_id, key);
+        validate_model_login_action(&step, &observation)
+            .unwrap_or_else(|error| panic!("{ref_id} {key}: {error}"));
+    }
 }
 
 #[test]
-fn choose_login_submit_normalizes_spaces_zero_width_and_english_labels() {
-    let cases = [
-        ("登\u{200b}录", "button", "button", "submit"),
-        ("登\u{3000}录", "button", "button", "button"),
-        ("Sign in", "button", "button", "submit"),
-        ("Log  in", "input", "button", "submit"),
-    ];
-    for (label, tag, role, kind) in cases {
-        let observation = page_observation(
-            SITE,
-            vec![
-                entry("@1", "input", "textbox", "Password", "", "password"),
-                entry("@2", tag, role, label, label, kind),
-            ],
+fn validate_model_login_action_rejects_links_tabs_checkables_disabled_and_text_controls() {
+    let observation = page_observation(
+        SITE,
+        vec![
+            entry("@1", "input", "textbox", "邮箱", "", "email"),
+            entry("@2", "input", "textbox", "密码", "", "password"),
+            submit_button("@3", "a", "link", "登录", ""),
+            submit_button("@4", "button", "tab", "账号登录", "button"),
+            submit_button("@5", "div", "menuitem", "登录", ""),
+            submit_button("@6", "option", "option", "登录", ""),
+            submit_button("@7", "input", "checkbox", "记住账号", "checkbox"),
+            submit_button("@8", "input", "radio", "选项", "radio"),
+            submit_button("@9", "button", "switch", "切换", "button"),
+            submit_button("@10", "input", "textbox", "登录", "text"),
+            submit_button("@11", "button", "button", "登录", "submit"),
+            submit_button("@12", "div", "", "登录", ""),
+            submit_button("@13", "button", "button", "", "button"),
+            entry("@14", "input", "textbox", "短信验证码", "", "text"),
+        ],
+    );
+    // Disabled submit controls are rejected from the raw snapshot metadata.
+    let mut disabled = observation.clone();
+    disabled.refs[10].disabled = true;
+    for ref_id in ["@3", "@4", "@5", "@6", "@7", "@8", "@9", "@10"] {
+        let error = validate_model_login_action(&click_step(ref_id), &observation)
+            .expect_err("non-submit control must be rejected");
+        assert!(
+            error.contains("目标控件") || error.contains("链接"),
+            "{ref_id}: {error}"
         );
-        let step = choose_login_submit(&observation, Some("@1"), "t-owned").expect(label);
-        assert_eq!(step.method, "click", "{label}");
-        assert_eq!(step.params, json!({ "ref": "@2" }), "{label}");
     }
+    let error = validate_model_login_action(&click_step("@11"), &disabled)
+        .expect_err("disabled submit control must be rejected");
+    assert!(error.contains("禁用"), "{error}");
+    // A non-button div with no button role is rejected structurally even with a
+    // login label; an unnamed plain button without explicit submit kind is rejected.
+    for ref_id in ["@12", "@13"] {
+        let error = validate_model_login_action(&click_step(ref_id), &observation)
+            .expect_err("structural non-submit control must be rejected");
+        assert!(
+            error.contains("按钮") || error.contains("submit"),
+            "{ref_id}: {error}"
+        );
+    }
+    // Missing ref, selector-only target and unknown ref are tool errors.
+    let missing = validate_model_login_action(
+        &Step {
+            method: "click".to_string(),
+            params: json!({ "selector": "#submit" }),
+            tab_id: "t-owned".to_string(),
+        },
+        &observation,
+    )
+    .expect_err("selector-only click must be rejected");
+    assert!(missing.contains("ref"), "{missing}");
+    let unknown = validate_model_login_action(&click_step("@99"), &observation)
+        .expect_err("unknown ref must be rejected");
+    assert!(unknown.contains("@99") && unknown.contains("观察"), "{unknown}");
 
-    // Never clicks a link, tab or third-party login control, even when its
-    // label contains login: bounded Enter on the password ref instead.
-    let no_safe_control = page_observation(
-        SITE,
-        vec![
-            entry("@1", "input", "textbox", "Password", "", "password"),
-            entry("@2", "a", "link", "Sign in", "Sign in", ""),
-            entry("@3", "button", "tab", "账号登录", "账号登录", "button"),
-            entry("@4", "button", "button", "微信登录", "微信登录", "button"),
-            entry("@5", "button", "button", "钉钉一键登录", "钉钉一键登录", "button"),
-        ],
-    );
-    let step = choose_login_submit(&no_safe_control, Some("@1"), "t-owned").expect("enter");
-    assert_eq!(step.method, "press");
-    assert_eq!(step.params, json!({ "key": "Enter", "ref": "@1" }));
-    assert!(choose_login_submit(&no_safe_control, None, "t-owned").is_none());
+    // Press only allows Enter/Return on identity or password inputs.
+    for (step, needle) in [
+        (press_step("@1", "Tab"), "Enter"),
+        (press_step("@14", "Enter"), "press"),
+        (press_step("@11", "Enter"), "press"),
+        (press_step("@99", "Enter"), "@99"),
+    ] {
+        let error = validate_model_login_action(&step, &observation)
+            .expect_err("unsupported press must be rejected");
+        assert!(error.contains(needle), "{needle}: {error}");
+    }
+    let step = Step {
+        method: "fill".to_string(),
+        params: json!({ "ref": "@2", "value": "x" }),
+        tab_id: "t-owned".to_string(),
+    };
+    assert!(validate_model_login_action(&step, &observation).is_err());
 }
 
 #[test]
-fn choose_login_submit_prefers_exact_then_generic_and_favors_the_later_tie() {
-    // Exact label placed before a generic account-login button: scoring, not
-    // observation order, decides.
+fn validate_model_login_action_negative_guard_blocks_secondary_flows_only() {
     let observation = page_observation(
         SITE,
         vec![
             entry("@1", "input", "textbox", "密码", "", "password"),
-            entry("@2", "button", "button", "登录", "登录", "submit"),
-            entry("@3", "button", "button", "账号登录", "账号登录", "button"),
+            submit_button("@2", "button", "button", "注册", "button"),
+            submit_button("@3", "button", "button", "忘记密码", "button"),
+            submit_button("@4", "button", "button", "退出登录", "button"),
+            submit_button("@5", "button", "button", "重置密码", "button"),
+            submit_button("@6", "button", "button", "确认支付", "button"),
+            submit_button("@7", "button", "button", "提交订单", "button"),
+            submit_button("@8", "button", "button", "转账", "button"),
+            submit_button("@9", "button", "button", "删除", "button"),
+            submit_button("@10", "button", "button", "授权", "button"),
+            submit_button("@11", "button", "button", "发送", "button"),
+            submit_button("@12", "button", "button", "取消", "button"),
+            // Spaced/zero-width unsafe labels are still blocked.
+            submit_button("@13", "button", "button", "注 册", "button"),
+            submit_button("@14", "button", "button", "注\u{200b}册", "button"),
+            // Login-like or custom labels remain allowed: the host never
+            // requires positive login keywords and the negative list stays bounded.
+            submit_button("@15", "button", "button", "登录", "submit"),
+            submit_button("@16", "button", "button", "账号登录", "button"),
+            submit_button("@17", "button", "button", "Sign in", "submit"),
+            submit_button("@18", "button", "button", "继续", "button"),
         ],
     );
-    let step = choose_login_submit(&observation, Some("@1"), "t-owned").expect("exact");
-    assert_eq!(step.params, json!({ "ref": "@2" }));
-
-    // Some sites label the submit itself `账号登录`/`密码登录`; when it is the
-    // only login control it stays eligible.
-    let only_generic = page_observation(
-        SITE,
-        vec![
-            entry("@1", "input", "textbox", "密码", "", "password"),
-            entry("@2", "button", "button", "账号登录", "账号登录", "button"),
-            entry("@3", "button", "button", "钉钉一键登录", "钉钉一键登录", "button"),
-        ],
-    );
-    let step = choose_login_submit(&only_generic, Some("@1"), "t-owned").expect("generic");
-    assert_eq!(step.method, "click");
-    assert_eq!(step.params, json!({ "ref": "@2" }));
-
-    // Ties prefer the later control (the form action sits below a header).
-    let tie = page_observation(
-        SITE,
-        vec![
-            entry("@1", "button", "button", "登录", "登录", "submit"),
-            entry("@2", "button", "button", "登 录", "登 录", "submit"),
-        ],
-    );
-    let step = choose_login_submit(&tie, None, "t-owned").expect("tie");
-    assert_eq!(step.params, json!({ "ref": "@2" }));
-}
-
-#[test]
-fn classify_post_login_waits_only_for_plain_still_login_and_fails_fast_otherwise() {
-    let dashboard = page_observation(
-        "https://accounts.example.test/home",
-        vec![entry("@1", "button", "button", "退出", "退出", "button")],
-    );
-    assert_eq!(classify_post_login(&dashboard), PostLoginOutcome::Succeeded);
-
-    let still_login = login_observation(SITE);
-    assert_eq!(classify_post_login(&still_login), PostLoginOutcome::Waiting);
-    assert!(
-        operator_credentials::post_login_handoff_reason(&still_login)
-            .unwrap()
-            .contains("密码")
-    );
-
-    // Explicit login error on a still-login page must fail fast, not wait.
-    let mut still_with_error = login_observation(SITE);
-    still_with_error.title = "密码错误".to_string();
-    match classify_post_login(&still_with_error) {
-        PostLoginOutcome::Failed(reason) => assert!(reason.contains("登录失败"), "{reason}"),
-        other => panic!("expected immediate failure, got {other:?}"),
+    for ref_id in ["@2", "@3", "@4", "@5", "@6", "@7", "@8", "@9", "@10", "@11", "@12", "@13", "@14"] {
+        let error = validate_model_login_action(&click_step(ref_id), &observation)
+            .expect_err("secondary flow must be rejected");
+        assert!(error.contains("次要/风险流程"), "{ref_id}: {error}");
     }
-
-    let mut captcha = login_observation(SITE);
-    captcha.has_captcha = true;
-    match classify_post_login(&captcha) {
-        PostLoginOutcome::Failed(reason) => assert!(reason.contains("验证码"), "{reason}"),
-        other => panic!("expected immediate failure, got {other:?}"),
+    for ref_id in ["@15", "@16", "@17", "@18"] {
+        validate_model_login_action(&click_step(ref_id), &observation)
+            .unwrap_or_else(|error| panic!("{ref_id}: {error}"));
     }
-
-    let otp = page_observation(
-        "https://accounts.example.test/verify",
-        vec![entry("@1", "input", "textbox", "短信验证码", "", "text")],
-    );
-    match classify_post_login(&otp) {
-        PostLoginOutcome::Failed(reason) => assert!(reason.contains("验证"), "{reason}"),
-        other => panic!("expected immediate failure, got {other:?}"),
-    }
-
-    let mut error = page_observation(
-        "https://accounts.example.test/home",
-        vec![entry("@1", "button", "button", "重试", "重试", "button")],
-    );
-    error.title = "登录失败".to_string();
-    match classify_post_login(&error) {
-        PostLoginOutcome::Failed(reason) => assert!(reason.contains("登录失败"), "{reason}"),
-        other => panic!("expected immediate failure, got {other:?}"),
-    }
-
-    let risk = page_observation(
-        "https://accounts.example.test/home",
-        vec![entry("@1", "text", "text", "二次验证", "二次验证", "")],
-    );
-    match classify_post_login(&risk) {
-        PostLoginOutcome::Failed(reason) => assert!(reason.contains("二次验证"), "{reason}"),
-        other => panic!("expected immediate failure, got {other:?}"),
-    }
-
-    let bad_url = page_observation(
-        "javascript:alert(1)",
-        vec![entry("@1", "button", "button", "下一步", "下一步", "button")],
-    );
-    assert!(matches!(classify_post_login(&bad_url), PostLoginOutcome::Failed(_)));
-}
-
-#[test]
-fn classify_post_login_accepts_dashboard_menu_vocabulary_but_rejects_sensitive_still_login() {
-    // A logged-in dashboard sidebar/menus legitimately contain 权限/授权/支付/
-    // 订单 words (for example the real `/logManagement` target); a clean page
-    // without a password field must succeed, not hand off.
-    let dashboard_menus = page_observation(
-        "https://accounts.example.test/logManagement",
-        vec![
-            entry("@1", "a", "link", "权限管理", "权限管理", ""),
-            entry("@2", "a", "link", "授权管理", "授权管理", ""),
-            entry("@3", "a", "link", "支付设置", "支付设置", ""),
-            entry("@4", "a", "link", "订单管理", "订单管理", ""),
-        ],
-    );
-    assert!(!dashboard_menus.has_password);
-    assert_eq!(
-        classify_post_login(&dashboard_menus),
-        PostLoginOutcome::Succeeded
-    );
-    assert_eq!(
-        operator_credentials::post_login_handoff_reason(&dashboard_menus),
-        None
-    );
-
-    // The same vocabulary on a page that still shows a password field
-    // (such as an OAuth permission-consent login page) fails fast.
-    let mut sensitive_login = login_observation(SITE);
-    sensitive_login.title = "OAuth 权限授权".to_string();
-    match classify_post_login(&sensitive_login) {
-        PostLoginOutcome::Failed(reason) => assert!(reason.contains("风险"), "{reason}"),
-        other => panic!("expected immediate failure, got {other:?}"),
-    }
-    assert!(
-        operator_credentials::post_login_handoff_reason(&sensitive_login)
-            .unwrap()
-            .contains("风险")
-    );
-
-    // Explicit post-login verification text still fails without a password field.
-    let mut verification_dashboard = page_observation(
-        "https://accounts.example.test/logManagement",
-        vec![entry("@1", "button", "button", "下一步", "下一步", "button")],
-    );
-    verification_dashboard.title = "请输入验证码".to_string();
-    match classify_post_login(&verification_dashboard) {
-        PostLoginOutcome::Failed(reason) => assert!(reason.contains("二次验证"), "{reason}"),
-        other => panic!("expected immediate failure, got {other:?}"),
-    }
-}
-
-#[test]
-fn post_login_handoff_detects_remaining_login_captcha_otp_error_and_risk() {
-    let dashboard = page_observation(
-        "https://accounts.example.test/home",
-        vec![entry("@1", "button", "button", "退出", "退出", "button")],
-    );
-    assert_eq!(operator_credentials::post_login_handoff_reason(&dashboard), None);
-
-    // Cross-origin redirect after successful login is accepted.
-    let redirected = page_observation(
-        "https://app.example.test/dashboard",
-        vec![entry("@1", "button", "button", "设置", "设置", "button")],
-    );
-    assert_eq!(operator_credentials::post_login_handoff_reason(&redirected), None);
-
-    let still_login = login_observation(SITE);
-    assert!(
-        operator_credentials::post_login_handoff_reason(&still_login)
-            .unwrap()
-            .contains("密码")
-    );
-    let captcha = page_observation(
-        "https://accounts.example.test/home",
-        vec![entry("@1", "img", "img", "人机验证", "", "image")],
-    );
-    assert!(
-        operator_credentials::post_login_handoff_reason(&captcha)
-            .unwrap()
-            .contains("验证码")
-    );
-    let otp = page_observation(
-        "https://accounts.example.test/verify",
-        vec![entry("@1", "input", "textbox", "短信验证码", "", "text")],
-    );
-    assert!(
-        operator_credentials::post_login_handoff_reason(&otp)
-            .unwrap()
-            .contains("验证")
-    );
-    let mut error = page_observation(
-        "https://accounts.example.test/home",
-        vec![entry("@1", "button", "button", "重试", "重试", "button")],
-    );
-    error.title = "登录失败".to_string();
-    assert!(
-        operator_credentials::post_login_handoff_reason(&error)
-            .unwrap()
-            .contains("登录失败")
-    );
-    let risk = page_observation(
-        "https://accounts.example.test/home",
-        vec![entry("@1", "text", "text", "二次验证", "二次验证", "")],
-    );
-    assert!(
-        operator_credentials::post_login_handoff_reason(&risk)
-            .unwrap()
-            .contains("二次验证")
-    );
-    let bad_url = page_observation(
-        "javascript:alert(1)",
-        vec![entry("@1", "button", "button", "下一步", "下一步", "button")],
-    );
-    assert!(operator_credentials::post_login_handoff_reason(&bad_url).is_some());
 }
 
 // Keep the synthetic constants referenced so a regression that drops one
@@ -957,14 +790,22 @@ fn sentinels_are_synthetic_and_absent_from_helper_debug_texts() {
         SITE,
         &[("email", EMAIL_SECRET), ("password", PASSWORD_SECRET), ("otp", OTP_SECRET)],
     );
-    let observation = login_observation(SITE);
+    let observation = page_observation(
+        SITE,
+        vec![
+            entry("@1", "input", "textbox", "邮箱", "", "email"),
+            entry("@2", "input", "textbox", "密码", "输入密码", "password"),
+            submit_button("@3", "button", "button", "登 录", "submit"),
+        ],
+    );
     let saved = SavedCredential::for_observation(Some(&db), &observation).expect("saved");
     let rejection = saved.fill_refs_for_observation(&observation).err();
     let debug = format!("{:?} {:?}", rejection, saved.site());
     for secret in [ACCOUNT_SECRET, EMAIL_SECRET, PASSWORD_SECRET, OTP_SECRET] {
         assert!(!debug.contains(secret), "{debug}");
     }
-    let step = choose_login_submit(&observation, Some("@2"), "t-owned").expect("press");
+    let step = click_step("@3");
+    validate_model_login_action(&step, &observation).expect("structural submit click");
     let step_debug = format!("{:?}", step);
     assert!(!step_debug.contains(EMAIL_SECRET) && !step_debug.contains(PASSWORD_SECRET));
 }
