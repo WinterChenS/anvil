@@ -1034,6 +1034,24 @@ impl<H: Host> OperatorCore<H> {
                 observation: fresh,
             };
         }
+        // A real login form submits by navigating to the next page. Wait
+        // (bounded) for a navigation started by the controlled submit to
+        // commit before the single post-submit observation; otherwise the
+        // previous login document is re-observed mid-navigation and a
+        // successful login is misreported as still showing the password field.
+        if !self.host.wait_for_navigation_commit(&submit_step.method) {
+            if let Some(reason) = self.host_block_reason() {
+                return SavedLoginOutcome::Failed {
+                    reason,
+                    observation: fresh,
+                };
+            }
+            return SavedLoginOutcome::Failed {
+                reason: "登录提交后的页面导航未在限定时间内提交，未确认登录结果，不会重试，需要用户接管"
+                    .to_string(),
+                observation: fresh,
+            };
+        }
         // Bounded single re-observation after the one controlled submit.
         let after = match self.observe_with_pointer() {
             Ok(observation) => observation,

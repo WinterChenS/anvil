@@ -2534,6 +2534,27 @@ fn saved_login_success_fills_exact_fresh_refs_submits_once_and_clears_handoff() 
         vec![OWNED.to_string(); 5],
         "initial + per-fill + pre-submit + single post-submit observe"
     );
+    let events = fake.events();
+    let submit_click = events
+        .iter()
+        .rposition(|event| event == "execute:click")
+        .expect("controlled submit click");
+    let navigation_wait = events
+        .iter()
+        .position(|event| event == "wait:navigation:click")
+        .expect("navigation commit wait after the submit");
+    assert!(submit_click < navigation_wait, "{events:?}");
+    let observes: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| *event == "observe")
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(observes.len(), 5, "{events:?}");
+    assert!(
+        navigation_wait < observes[4],
+        "post-submit observation must follow the navigation commit wait: {events:?}"
+    );
 
     let text = text_of(&response);
     assert!(text.contains("已使用已保存凭证登录"), "{text}");
@@ -3529,4 +3550,55 @@ fn saved_account_credential_reuses_observed_email_login_fixture() {
     core.close_owned(true);
     assert_eq!(fake.cleanups(), vec![(OWNED.to_string(), true)]);
     assert_pointer_disabled_before_cleanup(&fake, true);
+}
+
+#[test]
+fn saved_login_waits_for_submit_navigation_and_handoffs_when_commit_times_out() {
+    let scratch = scratch_dir("saved-nav-timeout");
+    let db = seed_saved_credential(
+        &scratch,
+        SAVED_SITE,
+        &[
+            ("email", SAVED_EMAIL_SENTINEL),
+            ("password", SAVED_PASSWORD_SENTINEL),
+        ],
+    );
+    let fake = FakeHost::new();
+    fake.set_observation(saved_login_base());
+    fake.set_navigation_wait_result(false);
+    let mut core = saved_core(&fake, &db);
+    let response = call(&mut core, "snapshot", json!({}));
+    assert!(is_handoff(&response), "{:?}", response.1);
+    assert!(
+        reason_of(&response).contains("导航"),
+        "unexpected reason: {}",
+        reason_of(&response)
+    );
+    assert_eq!(fake.executed().len(), 3, "two fills + one controlled submit");
+    assert_eq!(
+        fake.observed_tabs().len(),
+        4,
+        "initial + per-fill + pre-submit observe; no post-submit observe after a failed commit wait"
+    );
+    let events = fake.events();
+    let submit_click = events
+        .iter()
+        .rposition(|event| event == "execute:click")
+        .expect("controlled submit click");
+    let navigation_wait = events
+        .iter()
+        .position(|event| event == "wait:navigation:click")
+        .expect("navigation commit wait after the submit");
+    assert!(submit_click < navigation_wait, "{events:?}");
+    assert!(
+        events[navigation_wait + 1..]
+            .iter()
+            .all(|event| event != "observe"),
+        "no post-submit observation may run after a failed navigation commit wait: {events:?}"
+    );
+    let credential = core.credential_request().expect("fresh request");
+    assert_eq!(credential["resolvedAt"], Value::Null);
+    assert_eq!(credential["site"], json!(SAVED_SITE));
+    assert_eq!(credential["fields"].as_array().expect("fields").len(), 2);
+    assert_no_sentinels("navigation timeout handoff", &format!("{}", response.1));
 }
