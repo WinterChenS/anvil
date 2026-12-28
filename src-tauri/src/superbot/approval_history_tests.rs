@@ -375,6 +375,7 @@ fn history_is_deduplicated_by_id_and_bounded_to_100_oldest_trimmed() {
         preview: "写入预览".to_string(),
         expires_at: 100,
         prepared: json!({ "token": "never-persisted" }),
+        tool_approval: None,
     };
     record_approval_history(&mut inner, &record("ap-0"), "approved", 1);
     record_approval_history(&mut inner, &record("ap-0"), "rejected", 2);
@@ -397,4 +398,215 @@ fn history_is_deduplicated_by_id_and_bounded_to_100_oldest_trimmed() {
     let mut reloaded: Persisted = serde_json::from_str(&encoded).unwrap();
     reloaded.bound();
     assert_eq!(reloaded.approval_history.len(), store::MAX_APPROVAL_HISTORY);
+}
+
+#[test]
+fn tool_loop_approval_coexists_with_legacy_prepared_approval() {
+    use super::agent_loop::{
+        TEST_SENSITIVE_TOOL, WORKSPACE_ID, agent_lock, ensure_agent_runtime,
+    };
+    use anvil_agent::WorkspaceStore;
+
+    let dir = scratch("coexist");
+    let now = 1_700_000_000_000;
+    let (sb, inspect, reasoner) = make(&dir, None, now);
+    sb.command(json!({ "type": "configure", "enabled": true }), now)
+        .expect("enable");
+
+    // 1. Legacy prepared-action approval card (real task + prepared job).
+    save_action(&reasoner);
+    sb.command(json!({ "type": "send", "text": "发送通知" }), now)
+        .expect("send legacy");
+    wait_idle(&sb, now);
+    let legacy_snapshot = snap(&sb, now);
+    let legacy_card = &legacy_snapshot["approvals"][0];
+    let legacy_id = legacy_card["id"].as_str().expect("legacy id").to_string();
+    let legacy_task = legacy_snapshot["tasks"][0]["id"]
+        .as_str()
+        .expect("legacy task id")
+        .to_string();
+
+    // 2. Same coordinator gets one pending tool-loop sensitive approval card.
+    ensure_agent_runtime(&sb);
+    {
+        let mut guard = agent_lock(&sb);
+        let runtime = guard.as_mut().expect("agent runtime");
+        let schema = json!({
+            "type": "object",
+            "properties": { "note": { "type": "string", "maxLength": 200 } },
+            "required": ["note"],
+            "additionalProperties": false
+        });
+        let spec = anvil_agent::tools::ToolSpec::new(
+            TEST_SENSITIVE_TOOL,
+            "Synthetic sensitive write for approval coexistence test only.",
+            schema,
+            anvil_agent::policy::RiskClass::SensitiveWrite,
+            "tool",
+            "host",
+        )
+        .expect("spec");
+        runtime.registry.register(spec).expect("register");
+    }
+    reasoner.replies.lock().unwrap().push_back(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": TEST_SENSITIVE_TOOL,
+            "arguments": { "note": "coexist" },
+            "callId": "coexist-1"
+        }]
+    }));
+    reasoner.replies.lock().unwrap().push_back(json!({
+        "reply": "敏感写入审批已处理。",
+        "operations": []
+    }));
+    // Reply consumed by the legacy executor's accepted host event wake-up.
+    reasoner.replies.lock().unwrap().push_back(json!({
+        "reply": "发送任务已完成。",
+        "operations": []
+    }));
+    sb.command(json!({ "type": "send", "text": "执行敏感写入" }), now + 1_000)
+        .expect("send tool");
+    assert!(
+        wait_until(
+            || snap(&sb, now + 1_000)["approvals"]
+                .as_array()
+                .map(|items| items.len() == 2)
+                .unwrap_or(false),
+            3_000
+        ),
+        "expected both legacy and tool-loop approval cards"
+    );
+    let both = snap(&sb, now + 1_000);
+    let tool_id = both["approvals"]
+        .as_array()
+        .expect("approvals")
+        .iter()
+        .find(|approval| {
+            approval["title"]
+                .as_str()
+                .is_some_and(|title| title.contains(TEST_SENSITIVE_TOOL))
+        })
+        .and_then(|approval| approval["id"].as_str())
+        .expect("tool approval card id")
+        .to_string();
+    assert_ne!(legacy_id, tool_id, "legacy and tool approval ids never collide");
+
+    // Decide the legacy card first while the tool-loop worker is waiting on
+    // its own card: command_decide must not block on the worker or the tool card.
+    sb.command(
+        json!({ "type": "decide", "id": legacy_id, "approve": true }),
+        now + 2_000,
+    )
+    .expect("approve legacy");
+    assert!(
+        wait_until(|| inspect.execute_calls.lock().unwrap().len() == 1, 3_000),
+        "legacy prepared job executed"
+    );
+    let after_legacy = snap(&sb, now + 2_000);
+    assert!(
+        after_legacy["approvals"]
+            .as_array()
+            .expect("approvals")
+            .iter()
+            .any(|approval| approval["id"] == json!(tool_id)),
+        "legacy decision must not remove the tool-loop card: {after_legacy}"
+    );
+
+    // Decide the tool-loop card: it runs through policy Once, never through a
+    // legacy job, and the task list is not given a fabricated task.
+    sb.command(
+        json!({ "type": "decide", "id": tool_id, "approve": true }),
+        now + 3_000,
+    )
+    .expect("approve tool");
+    wait_idle(&sb, now + 3_000);
+    assert_eq!(
+        inspect.execute_calls.lock().unwrap().len(),
+        1,
+        "tool-loop approval must not execute a legacy prepared job"
+    );
+    let workspace = WorkspaceStore::open(&dir.join("data"), WORKSPACE_ID).expect("workspace");
+    assert_eq!(
+        workspace
+            .read_file("test-sensitive-executions.txt")
+            .expect("execution counter"),
+        "1"
+    );
+
+    let final_snapshot = snap(&sb, now + 3_000);
+    assert!(
+        final_snapshot["approvals"]
+            .as_array()
+            .expect("approvals")
+            .is_empty(),
+        "{final_snapshot}"
+    );
+    let history = final_snapshot["approvalHistory"]
+        .as_array()
+        .expect("history");
+    assert_eq!(history.len(), 2, "{final_snapshot}");
+    let legacy_history = history
+        .iter()
+        .find(|entry| entry["id"] == json!(legacy_id))
+        .expect("legacy history");
+    let tool_history = history
+        .iter()
+        .find(|entry| entry["id"] == json!(tool_id))
+        .expect("tool history");
+    assert_eq!(legacy_history["taskId"], json!(legacy_task));
+    assert_eq!(legacy_history["decision"], json!("approved"));
+    assert_eq!(tool_history["taskId"], json!(""));
+    assert_eq!(tool_history["decision"], json!("approved"));
+    assert!(
+        !tool_history["preview"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("sk-secret-approval-preview")
+    );
+    // Only the legacy task exists: the tool-loop approval created no fake task.
+    assert_eq!(
+        final_snapshot["tasks"].as_array().expect("tasks").len(),
+        1,
+        "{final_snapshot}"
+    );
+    assert_eq!(
+        host_task_status(&final_snapshot, &legacy_task),
+        Some("completed")
+    );
+
+    // Re-deciding either resolved id is refused without new history or jobs.
+    assert!(
+        sb.command(
+            json!({ "type": "decide", "id": legacy_id, "approve": true }),
+            now + 4_000
+        )
+        .is_err()
+    );
+    assert!(
+        sb.command(
+            json!({ "type": "decide", "id": tool_id, "approve": true }),
+            now + 4_000
+        )
+        .is_err()
+    );
+    assert_eq!(inspect.execute_calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        snap(&sb, now + 4_000)["approvalHistory"]
+            .as_array()
+            .expect("history")
+            .len(),
+        2
+    );
+    sb.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn host_task_status<'a>(snapshot: &'a Value, task_id: &str) -> Option<&'a str> {
+    snapshot["tasks"]
+        .as_array()?
+        .iter()
+        .find(|task| task["id"] == json!(task_id))?
+        .get("status")?
+        .as_str()
 }

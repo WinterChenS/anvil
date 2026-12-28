@@ -1073,6 +1073,7 @@ fn proactive_prompt_is_bounded_redacted_and_uses_related_memory() {
             preview: "预览 Authorization: Bearer demo-approval-value-999".into(),
             expires_at: now + 300_000,
             prepared: json!({}),
+            tool_approval: None,
         });
         inner.approvals.push(ApprovalRecord {
             id: "ap-stale".into(),
@@ -1083,6 +1084,7 @@ fn proactive_prompt_is_bounded_redacted_and_uses_related_memory() {
             preview: "过期预览".into(),
             expires_at: now - 1,
             prepared: json!({}),
+            tool_approval: None,
         });
     }
     let prompt = superbot.build_proactive_prompt(now, 480);

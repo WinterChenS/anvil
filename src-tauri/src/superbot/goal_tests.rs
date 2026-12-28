@@ -1764,6 +1764,7 @@ fn proactive_prompt_with_max_content_and_many_goals_stays_within_budget() {
             preview: "预".repeat(1_000),
             expires_at: now + 300_000,
             prepared: json!({}),
+            tool_approval: None,
         });
         for index in 0..12 {
             inner.goals.push(Goal {

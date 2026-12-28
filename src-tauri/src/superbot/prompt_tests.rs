@@ -381,6 +381,7 @@ fn prompt_includes_bounded_active_tasks_approvals_and_pending_options() {
             preview: format!("写入内容：Authorization: Bearer {approval_value}"),
             expires_at: now + 300_000,
             prepared: json!({}),
+            tool_approval: None,
         });
         inner.approvals.push(ApprovalRecord {
             id: "ap-stale".to_string(),
@@ -391,6 +392,7 @@ fn prompt_includes_bounded_active_tasks_approvals_and_pending_options() {
             preview: "不应出现".to_string(),
             expires_at: now - 1,
             prepared: json!({}),
+            tool_approval: None,
         });
         let long_background = format!("背景说明{}", "很长的背景".repeat(120));
         inner.pending.push(Pending {

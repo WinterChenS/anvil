@@ -1592,7 +1592,7 @@ fn tool_backend_services_browser_and_operator_tools_against_real_runtime() {
         .expect("stop");
     assert_eq!(stopped["ok"], serde_json::json!(true));
     assert_eq!(stopped["stopped"], serde_json::json!(true));
-    for _ in 0..20 {
+    for _ in 0..80 {
         if runtime.activation_status(&session()).unwrap().is_none() {
             break;
         }
@@ -1626,22 +1626,50 @@ fn tool_backend_operator_send_maps_auth_decision_and_missing_auth_is_visible() {
         }))
         .expect("operator start");
     assert_eq!(started["tabId"], serde_json::json!("t1"));
-    let wait = backend
-        .operator_wait(&serde_json::json!({ "afterSeq": 0, "timeoutMs": 1_000 }))
-        .expect("wait auth");
-    let events = wait["events"].as_array().expect("events");
-    let auth_event = events
-        .iter()
-        .find(|event| event["kind"] == serde_json::json!("auth_required"))
-        .expect("auth_required event");
+    // `operator_wait` is availability-bounded and returns on the first new
+    // machine or mirrored workspace event. The fake launcher emits its
+    // progress first and the auth event asynchronously, so advance the cursor
+    // in a bounded loop until both `auth_required` and the mirrored
+    // `ask_user_for_credentials` action have been observed; assertions are
+    // identical to a single-event wait.
+    let mut cursor = 0u64;
+    let mut auth_event: Option<serde_json::Value> = None;
+    let mut saw_ask_user = false;
+    let mut last_wait = serde_json::Value::Null;
+    for _ in 0..50 {
+        let wait = backend
+            .operator_wait(&serde_json::json!({ "afterSeq": cursor, "timeoutMs": 200 }))
+            .expect("wait auth");
+        cursor = wait["cursor"].as_u64().unwrap_or(cursor);
+        if let Some(events) = wait["events"].as_array()
+            && let Some(event) = events
+                .iter()
+                .find(|event| event["kind"] == serde_json::json!("auth_required"))
+        {
+            auth_event = Some(event.clone());
+        }
+        if wait["workspaceEvents"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|event| event["payload"]["action"] == serde_json::json!("ask_user_for_credentials"))
+        }) {
+            saw_ask_user = true;
+        }
+        last_wait = wait;
+        if auth_event.is_some()
+            && saw_ask_user
+            && last_wait["activationStatus"] == serde_json::json!("waiting_user")
+        {
+            break;
+        }
+    }
+    let auth_event = auth_event.expect("auth_required event");
     assert_eq!(auth_event["payload"]["requestId"], serde_json::json!("auth-1"));
     assert_eq!(
-        wait["activationStatus"],
+        last_wait["activationStatus"],
         serde_json::json!("waiting_user")
     );
-    assert!(wait["workspaceEvents"].as_array().is_some_and(|items| items.iter().any(|event| {
-        event["payload"]["action"] == serde_json::json!("ask_user_for_credentials")
-    })));
+    assert!(saw_ask_user, "ask_user_for_credentials action must be visible");
     assert!(broker.credential_requests().is_empty());
 
     let decided = backend

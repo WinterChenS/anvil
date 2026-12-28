@@ -277,6 +277,12 @@ struct ApprovalRecord {
     preview: String,
     expires_at: i64,
     prepared: Value,
+    /// Tool-loop capability approval wait state (ARCH-07). `None` marks a
+    /// legacy prepared-action approval with a real coordinator task/prepared
+    /// job; `Some` marks a tool-loop approval card whose waiter is woken by
+    /// `command_decide`/expiry/stop without creating or running any legacy
+    /// job. Memory-only like every pending approval; never persisted.
+    tool_approval: Option<Arc<tool_backend::ToolApprovalState>>,
 }
 
 struct Inner {
@@ -527,6 +533,12 @@ impl Superbot {
             browser_threads: Mutex::new(Vec::new()),
             subagent_threads: Mutex::new(Vec::new()),
         });
+        // Production default: tool-loop `RequireApproval` tickets become real
+        // trusted-UI approval cards waited on with a bounded Condvar; tests may
+        // still override the seam with ScriptedApprovalGate.
+        superbot.set_host_approval_gate(Arc::new(tool_backend::SuperbotUiApprovalGate::new(
+            Arc::downgrade(&superbot),
+        )));
         if interrupted {
             let inner = superbot.lock();
             superbot.persist(&inner);
@@ -601,9 +613,8 @@ impl Superbot {
         )
     }
 
-    /// Register the trusted host approval gate (ARCH-07 adapter seam). The
-    /// default never approves on its own and leaves tickets pending.
-    #[allow(dead_code)]
+    /// Register the trusted host approval gate. Production installs the
+    /// trusted-UI card gate in `Superbot::new`; tests may still inject a fake.
     pub(crate) fn set_host_approval_gate(&self, gate: Arc<dyn tool_backend::HostApprovalGate>) {
         *self
             .approval_gate
@@ -617,6 +628,135 @@ impl Superbot {
                 .approval_gate
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    /// True once a host shutdown or global user stop invalidated pending
+    /// tool-loop approvals. Reads atomics only so a waiting approval gate can
+    /// observe cancellation without contending on the coordinator mutex.
+    pub(crate) fn approval_cancelled(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst) || self.agent_cancel.load(Ordering::SeqCst)
+    }
+
+    /// Open one real trusted-UI approval card for a tool-loop
+    /// `RequireApproval` policy ticket. The card uses the policy approval id,
+    /// bounded/redacted title+preview and the policy ticket TTL; it is
+    /// memory-only (a restart drops all pending cards and never executes
+    /// them). Returns the shared decision state the gate waits on; `None`
+    /// when the host is already disabled/stopped or the id is invalid.
+    pub(crate) fn open_tool_approval(
+        &self,
+        request: &anvil_agent::policy::PolicyRequest,
+        approval_id: &str,
+        ttl_ms: i64,
+    ) -> Option<Arc<tool_backend::ToolApprovalState>> {
+        let id = approval_id.trim();
+        if id.is_empty()
+            || id.len() > 128
+            || id.chars().any(char::is_control)
+            || self.approval_cancelled()
+        {
+            return None;
+        }
+        let now = i64::try_from(anvil_agent::clock::unix_ms()).unwrap_or(i64::MAX);
+        let ttl_ms = ttl_ms.max(1);
+        let tool = store::clean_text(&request.tool, 64);
+        let title = bounded_prompt_text(&format!("确认动作：{tool}"), 200);
+        let preview = bounded_prompt_text(
+            &format!(
+                "工具 {tool}（风险 {}，范围 {}）需要显式一次性审批；参数摘要：{}",
+                request.risk.as_str(),
+                store::clean_text(&request.scope_key, 200),
+                request.args_summary_redacted
+            ),
+            400,
+        );
+        let mut inner = self.lock();
+        if !inner.config.enabled {
+            return None;
+        }
+        if let Some(existing) = inner
+            .approvals
+            .iter()
+            .find(|approval| approval.id == id && approval.tool_approval.is_some())
+        {
+            return existing.tool_approval.clone();
+        }
+        let state = Arc::new(tool_backend::ToolApprovalState::new());
+        inner.approvals.push(ApprovalRecord {
+            id: id.to_string(),
+            task_id: String::new(),
+            anchor_message_id: None,
+            created_at: now,
+            title,
+            preview,
+            expires_at: now.saturating_add(ttl_ms),
+            prepared: Value::Null,
+            tool_approval: Some(Arc::clone(&state)),
+        });
+        inner.bound();
+        drop(inner);
+        self.emit();
+        Some(state)
+    }
+
+    /// Remove/resolve one pending tool-loop approval card. A tool card never
+    /// creates a legacy task/job; `history_decision` (`Some("expired")`) also
+    /// persists one approval-history row for expiry, while cancellation
+    /// (stop/disable/shutdown) drops the card like a cancelled legacy card.
+    fn resolve_tool_approval_card(
+        &self,
+        approval_id: &str,
+        history_decision: Option<&str>,
+        status: tool_backend::ToolApprovalStatus,
+    ) -> bool {
+        let now = i64::try_from(anvil_agent::clock::unix_ms()).unwrap_or(i64::MAX);
+        let changed = {
+            let mut inner = self.lock();
+            let Some(position) = inner
+                .approvals
+                .iter()
+                .position(|approval| approval.id == approval_id && approval.tool_approval.is_some())
+            else {
+                return false;
+            };
+            let record = inner.approvals.remove(position);
+            if let Some(decision) = history_decision {
+                inner.resolved_approvals.push(record.id.clone());
+                record_approval_history(&mut inner, &record, decision, now);
+            }
+            if let Some(state) = &record.tool_approval {
+                let _ = state.resolve(status);
+            }
+            inner.bound();
+            if history_decision.is_some() {
+                self.persist(&inner);
+            }
+            true
+        };
+        if changed {
+            self.emit();
+        }
+        changed
+    }
+
+    /// Gate timeout path: drop the card, record one `expired` history row and
+    /// wake the waiting tool-loop worker with an explicit expiry outcome.
+    pub(crate) fn expire_tool_approval(&self, approval_id: &str) -> bool {
+        self.resolve_tool_approval_card(
+            approval_id,
+            Some("expired"),
+            tool_backend::ToolApprovalStatus::Expired,
+        )
+    }
+
+    /// Stop/disable/shutdown path: drop the card without executing anything
+    /// and wake the waiting worker with a cancellation outcome.
+    pub(crate) fn cancel_tool_approval(&self, approval_id: &str) -> bool {
+        self.resolve_tool_approval_card(
+            approval_id,
+            None,
+            tool_backend::ToolApprovalStatus::Cancelled,
         )
     }
 
@@ -1571,12 +1711,15 @@ impl Superbot {
             }
             Some(_) => return Err("superbot: stop 的 taskId 必须是字符串".to_string()),
         };
-        self.stop_task(task_id.as_deref())?;
         if task_id.is_none() {
             // A global user stop also cancels an in-flight main-agent tool loop
             // at its next step boundary (never interrupts a live host process).
+            // Set the flag before waking a pending approval card so the worker
+            // observes a consistent cancellation instead of racing into the
+            // next model call.
             self.agent_cancel.store(true, Ordering::SeqCst);
         }
+        self.stop_task(task_id.as_deref())?;
         self.snapshot(now)
     }
 
@@ -1605,16 +1748,22 @@ impl Superbot {
             };
             let record = inner.approvals.remove(position);
             inner.resolved_approvals.push(record.id.clone());
-            let task_status = inner
-                .tasks
-                .iter()
-                .find(|task| task.id == record.task_id)
-                .map(|task| task.status.clone());
+            let is_tool_approval = record.tool_approval.is_some();
+            let task_status = if is_tool_approval {
+                None
+            } else {
+                inner
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == record.task_id)
+                    .map(|task| task.status.clone())
+            };
             let safe_title = bounded_prompt_text(&record.title, MAX_PROMPT_APPROVAL_TITLE_CHARS);
             let safe_preview = bounded_prompt_text(&record.preview, MAX_PROMPT_APPROVAL_PREVIEW_CHARS);
             let history_decision;
             if now >= record.expires_at {
-                if let Some(status) = task_status.as_deref()
+                if !is_tool_approval
+                    && let Some(status) = task_status.as_deref()
                     && status == "awaiting_approval"
                     && let Some(task) =
                         inner.tasks.iter_mut().find(|task| task.id == record.task_id)
@@ -1622,44 +1771,57 @@ impl Superbot {
                     task.status = "stopped".to_string();
                     task.detail = "审批已过期".to_string();
                 }
+                if let Some(state) = &record.tool_approval {
+                    let _ = state.resolve(tool_backend::ToolApprovalStatus::Expired);
+                }
                 history_decision = "expired";
                 outcome = Err("superbot: 审批已过期".to_string());
-            } else if task_status.as_deref() == Some("stopped") {
+            } else if !is_tool_approval && task_status.as_deref() == Some("stopped") {
                 history_decision = "expired";
                 outcome = Err("superbot: 任务已停止，审批失效".to_string());
             } else if !approve {
-                if let Some(task) = inner.tasks.iter_mut().find(|task| task.id == record.task_id) {
-                    if task.status == "awaiting_approval" {
-                        task.status = "stopped".to_string();
-                        task.detail = "用户拒绝".to_string();
+                if !is_tool_approval {
+                    if let Some(task) = inner.tasks.iter_mut().find(|task| task.id == record.task_id) {
+                        if task.status == "awaiting_approval" {
+                            task.status = "stopped".to_string();
+                            task.detail = "用户拒绝".to_string();
+                        }
                     }
+                    rejection_event = Some(store::truncate_chars(
+                        &format!(
+                            "【宿主事件】用户拒绝了审批 {id}（{safe_title}），任务 {} 未执行。请简短确认并根据需要询问下一步或给出替代方案；不要执行被拒动作。",
+                            record.task_id
+                        ),
+                        MAX_HOST_EVENT_CHARS,
+                    ));
+                } else if let Some(state) = &record.tool_approval {
+                    let _ = state.resolve(tool_backend::ToolApprovalStatus::Denied(
+                        "用户拒绝".to_string(),
+                    ));
                 }
                 history_decision = "rejected";
-                rejection_event = Some(store::truncate_chars(
-                    &format!(
-                        "【宿主事件】用户拒绝了审批 {id}（{safe_title}），任务 {} 未执行。请简短确认并根据需要询问下一步或给出替代方案；不要执行被拒动作。",
-                        record.task_id
-                    ),
-                    MAX_HOST_EVENT_CHARS,
-                ));
             } else {
-                if let Some(task) = inner.tasks.iter_mut().find(|task| task.id == record.task_id) {
-                    task.status = "running".to_string();
-                    task.detail = "执行中".to_string();
+                if !is_tool_approval {
+                    if let Some(task) = inner.tasks.iter_mut().find(|task| task.id == record.task_id) {
+                        task.status = "running".to_string();
+                        task.detail = "执行中".to_string();
+                    }
+                    inner.executions_in_flight = inner.executions_in_flight.saturating_add(1);
+                    approval_event = Some(store::truncate_chars(
+                        &format!(
+                            "【宿主事件】用户已批准审批 {id}（{safe_title}：{safe_preview}），动作任务 {} 已获授权并开始执行。请根据真实状态用自然语言简短告知用户已安排执行/正在处理；不要重复发起或声称已完成。",
+                            record.task_id
+                        ),
+                        MAX_HOST_EVENT_CHARS,
+                    ));
+                    job = Some(ExecuteJob {
+                        task_id: record.task_id.clone(),
+                        prepared: record.prepared.clone(),
+                    });
+                } else if let Some(state) = &record.tool_approval {
+                    let _ = state.resolve(tool_backend::ToolApprovalStatus::Approved);
                 }
-                inner.executions_in_flight = inner.executions_in_flight.saturating_add(1);
                 history_decision = "approved";
-                approval_event = Some(store::truncate_chars(
-                    &format!(
-                        "【宿主事件】用户已批准审批 {id}（{safe_title}：{safe_preview}），动作任务 {} 已获授权并开始执行。请根据真实状态用自然语言简短告知用户已安排执行/正在处理；不要重复发起或声称已完成。",
-                        record.task_id
-                    ),
-                    MAX_HOST_EVENT_CHARS,
-                ));
-                job = Some(ExecuteJob {
-                    task_id: record.task_id.clone(),
-                    prepared: record.prepared.clone(),
-                });
             }
             record_approval_history(&mut inner, &record, history_decision, now);
             inner.bound();
@@ -2864,6 +3026,7 @@ impl Superbot {
                     preview,
                     expires_at: Self::approval_expiry(&prepared, at),
                     prepared,
+                    tool_approval: None,
                 });
                 inner.bound();
                 self.persist(&inner);
@@ -3447,6 +3610,11 @@ impl Superbot {
                     if kind == "subagent" {
                         subagent_cancels.push((id.to_string(), run_id));
                     }
+                    for approval in inner.approvals.iter().filter(|approval| approval.task_id == id) {
+                        if let Some(state) = &approval.tool_approval {
+                            let _ = state.resolve(tool_backend::ToolApprovalStatus::Cancelled);
+                        }
+                    }
                     inner.approvals.retain(|approval| approval.task_id != id);
                     inner.bound();
                     self.persist(&inner);
@@ -3484,12 +3652,28 @@ impl Superbot {
                             let _ = sender.send(json!({ "type": "stop" }));
                         }
                     }
-                    if !stopped_ids.is_empty() {
-                        inner
-                            .approvals
-                            .retain(|approval| !stopped_ids.contains(&approval.task_id));
+                    // A global stop also cancels every pending tool-loop
+                    // approval card (they have no legacy task) and wakes its
+                    // waiting worker with a cancellation outcome.
+                    let mut cancelled_approval = false;
+                    for approval in &inner.approvals {
+                        if approval.tool_approval.is_some()
+                            || stopped_ids.contains(&approval.task_id)
+                        {
+                            if let Some(state) = &approval.tool_approval {
+                                let _ = state.resolve(tool_backend::ToolApprovalStatus::Cancelled);
+                            }
+                            cancelled_approval = true;
+                        }
+                    }
+                    if !stopped_ids.is_empty() || cancelled_approval {
+                        inner.approvals.retain(|approval| {
+                            approval.tool_approval.is_none()
+                                && !stopped_ids.contains(&approval.task_id)
+                        });
                         inner.bound();
                         self.persist(&inner);
+                        changed = true;
                     }
                 }
             }
@@ -3853,6 +4037,11 @@ fn cancel_all_work(inner: &mut Inner) -> bool {
         }
     }
     if !inner.approvals.is_empty() {
+        for approval in &inner.approvals {
+            if let Some(state) = &approval.tool_approval {
+                let _ = state.resolve(tool_backend::ToolApprovalStatus::Cancelled);
+            }
+        }
         inner.approvals.clear();
         changed = true;
     }
@@ -3908,11 +4097,16 @@ fn expire_approvals(inner: &mut Inner, now: i64) -> bool {
         return false;
     }
     for record in &expired {
-        if let Some(task) = inner.tasks.iter_mut().find(|task| task.id == record.task_id) {
-            if task.status == "awaiting_approval" {
-                task.status = "stopped".to_string();
-                task.detail = "审批已过期".to_string();
+        if record.tool_approval.is_none() {
+            if let Some(task) = inner.tasks.iter_mut().find(|task| task.id == record.task_id) {
+                if task.status == "awaiting_approval" {
+                    task.status = "stopped".to_string();
+                    task.detail = "审批已过期".to_string();
+                }
             }
+        }
+        if let Some(state) = &record.tool_approval {
+            let _ = state.resolve(tool_backend::ToolApprovalStatus::Expired);
         }
         record_approval_history(inner, record, "expired", now);
     }

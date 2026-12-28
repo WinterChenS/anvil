@@ -51,6 +51,11 @@ pub(crate) const MAX_TOOL_RESULT_OUTPUT_CHARS: usize = 3_000;
 pub(crate) const TOOL_CALL_TIMEOUT_MS: u64 = 65_000;
 const MAX_AUDIT_ARGS_CHARS: usize = 1_024;
 
+/// Test-only synthetic SensitiveWrite tool registered by approval hardening
+/// tests. It is never part of the production builtin catalog.
+#[cfg(test)]
+pub(crate) const TEST_SENSITIVE_TOOL: &str = "test.sensitive_write";
+
 /// Runtime state for the main agent tool loop: persistent workspace and tool
 /// registry. A workspace open failure is logged and leaves workspace tools
 /// with a structured error while legacy operations keep working.
@@ -373,6 +378,20 @@ pub(crate) fn run_turn(
             }
             entries.push(format_tool_entry(&call, &outcome));
         }
+        // A disable/shutdown/global user stop that arrived while a tool call
+        // was waiting (for example on an approval card) ends the turn before
+        // another model request or side effect.
+        if shutdown_or_disabled(superbot) {
+            return;
+        }
+        if superbot.agent_cancel.load(Ordering::SeqCst) {
+            superbot.append_message(
+                "system",
+                "superbot: 用户已停止本轮工具循环".to_string(),
+                at,
+            );
+            return;
+        }
         if iteration >= MAX_AGENT_ITERATIONS {
             superbot.append_message(
                 "system",
@@ -664,6 +683,20 @@ fn execute_tool_call(
                         }
                     }
                 }
+                super::tool_backend::ApprovalOutcome::Expired => {
+                    let message = "审批已过期".to_string();
+                    let _ = policy.engine.deny(&approval_id, "host-approval", &message);
+                    let result = ToolResult::failure(&call_id, &message);
+                    let mut guard = agent_lock(superbot);
+                    if let Some(runtime) = guard.as_mut() {
+                        append_approval_decided(runtime, call, &approval_id, "expired", None);
+                        append_tool_result_event(runtime, call, &result, false);
+                    }
+                    return ToolOutcome {
+                        result,
+                        untrusted: false,
+                    };
+                }
                 super::tool_backend::ApprovalOutcome::Deny(reason) => {
                     let message = format!("审批被拒绝：{reason}");
                     let _ = policy
@@ -825,8 +858,45 @@ fn run_handler(
         name @ ("schedule.create" | "schedule.list" | "schedule.cancel") => {
             super::schedule_service::handle_schedule_tool(superbot, name, arguments, at)
         }
+        #[cfg(test)]
+        name if name == TEST_SENSITIVE_TOOL => run_test_sensitive_tool(superbot, arguments),
         other => Err(format!("工具 {other} 没有宿主处理器")),
     }
+}
+
+/// Test-only handler for the synthetic SensitiveWrite tool: increments a
+/// workspace counter file so tests can prove exactly-once execution after
+/// trusted-UI approval. Never compiled into production builds.
+#[cfg(test)]
+fn run_test_sensitive_tool(
+    superbot: &Arc<Superbot>,
+    arguments: &Value,
+) -> Result<HandlerOutput, String> {
+    let _ = arguments;
+    let mut guard = agent_lock(superbot);
+    let Some(runtime) = guard.as_mut() else {
+        return Err("Anvi 工具运行时不可用".to_string());
+    };
+    let Some(workspace) = runtime.workspace.as_mut() else {
+        return Err(workspace_unavailable(runtime));
+    };
+    let path = "test-sensitive-executions.txt".to_string();
+    let previous = workspace
+        .read_file(&path)
+        .ok()
+        .and_then(|text| text.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let next = previous.saturating_add(1);
+    workspace
+        .write_file(&path, &next.to_string())
+        .map_err(|error| format!("{}: {}", error.code(), error.detail()))?;
+    Ok(HandlerOutput::trusted(
+        format!("测试敏感写入第 {next} 次执行"),
+        Some(super::work_tools::bounded_json(
+            &json!({ "executions": next }),
+            200,
+        )),
+    ))
 }
 
 fn workspace_unavailable(runtime: &AgentRuntime) -> String {

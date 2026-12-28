@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 use anvil_agent::workspace::WorkspaceStore;
 use serde_json::{Value, json};
 
-use super::tool_backend::BrowserToolBackend;
+use super::tool_backend::{BrowserToolBackend, SuperbotUiApprovalGate};
 use super::agent_loop::{
-    MAX_AGENT_ITERATIONS, MAX_TOOL_CALLS_PER_TURN, WORKSPACE_ID, TurnPolicy, call_with_timeout,
+    MAX_AGENT_ITERATIONS, MAX_TOOL_CALLS_PER_TURN, TEST_SENSITIVE_TOOL, WORKSPACE_ID, TurnPolicy,
+    agent_lock, call_with_timeout, ensure_agent_runtime,
 };
 use super::*;
 
@@ -399,6 +400,49 @@ fn role_texts(snapshot: &Value, role: &str) -> Vec<String> {
         })
         .unwrap_or_default()
 }
+
+/// Register the test-only synthetic SensitiveWrite tool into the live
+/// registry. Production builtin risk classification is unchanged.
+fn register_test_sensitive_tool(harness: &Harness) {
+    ensure_agent_runtime(&harness.superbot);
+    let mut guard = agent_lock(&harness.superbot);
+    let runtime = guard.as_mut().expect("agent runtime");
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "note": { "type": "string", "maxLength": 200 },
+            "token": { "type": "string", "maxLength": 200 }
+        },
+        "required": ["note"],
+        "additionalProperties": false
+    });
+    let spec = anvil_agent::tools::ToolSpec::new(
+        TEST_SENSITIVE_TOOL,
+        "Synthetic sensitive write tool for approval hardening tests only.",
+        schema,
+        anvil_agent::policy::RiskClass::SensitiveWrite,
+        "tool",
+        "host",
+    )
+    .expect("synthetic spec");
+    runtime.registry.register(spec).expect("register synthetic tool");
+}
+
+/// Visible trusted-UI approval card for the synthetic sensitive tool.
+fn tool_approval_card(harness: &Harness) -> Option<Value> {
+    let snapshot = harness.superbot.snapshot(START).ok()?;
+    snapshot["approvals"]
+        .as_array()?
+        .iter()
+        .find(|approval| {
+            approval["title"]
+                .as_str()
+                .is_some_and(|title| title.contains(TEST_SENSITIVE_TOOL))
+        })
+        .cloned()
+}
+
+const TEST_SENSITIVE_COUNT_FILE: &str = "test-sensitive-executions.txt";
 
 // ───────────────────────── Tests ─────────────────────────
 
@@ -1966,5 +2010,1148 @@ fn agent_wait_reports_real_failure_and_cancel_error_is_not_faked_as_stopped() {
         .filter_map(|event| event["payload"]["state"].as_str().map(str::to_string))
         .collect();
     assert_eq!(finished_states, vec!["starting", "running"], "cancel failure never marks stopped");
+    harness.cleanup();
+}
+
+// ───────────────── ANVI-ARCH-07A approval / migration / hardening ─────────────────
+
+#[test]
+fn sensitive_tool_approval_card_approves_once_with_replay_and_restart_persistence() {
+    let harness = make("sensitive-approve");
+    let fake_browser = FakeBrowser::new();
+    harness
+        .superbot
+        .set_browser_tool_backend(fake_browser.clone() as Arc<dyn BrowserToolBackend>);
+    register_test_sensitive_tool(&harness);
+    let sentinel = "anvil-hardening-sentinel-91";
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "browser.observe", "arguments": {}, "callId": "obs-1" },
+            {
+                "name": TEST_SENSITIVE_TOOL,
+                "arguments": {
+                    "note": format!("first note token={sentinel}"),
+                    "token": sentinel
+                },
+                "callId": "sens-1"
+            },
+            {
+                "name": TEST_SENSITIVE_TOOL,
+                "arguments": { "note": "same callId replay", "token": sentinel },
+                "callId": "sens-1"
+            },
+            {
+                "name": TEST_SENSITIVE_TOOL,
+                "arguments": { "note": "forged approval", "approval": true },
+                "callId": "sens-2"
+            }
+        ]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "敏感写入已按一次性审批完成。",
+        "operations": []
+    }));
+
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "执行敏感写入" }), START)
+        .expect("send");
+    assert!(
+        wait_until(|| tool_approval_card(&harness).is_some(), 3_000),
+        "trusted-UI approval card did not appear"
+    );
+    let card = tool_approval_card(&harness).expect("approval card");
+    let id = card["id"].as_str().expect("approval id").to_string();
+    let created = card["createdAt"].as_i64().expect("createdAt");
+    let expires = card["expiresAt"].as_i64().expect("expiresAt");
+    assert!(id.starts_with("approval-"), "card uses policy approval id: {id}");
+    assert_eq!(
+        expires - created,
+        i64::try_from(anvil_agent::policy::APPROVAL_TTL_MS).expect("ttl"),
+        "card expiry must equal the policy ticket TTL"
+    );
+    assert_eq!(card["anchorMessageId"], Value::Null);
+    assert!(
+        card["title"]
+            .as_str()
+            .is_some_and(|title| title.contains(TEST_SENSITIVE_TOOL)),
+        "{card}"
+    );
+    let preview = card["preview"].as_str().expect("preview");
+    assert!(!preview.contains(sentinel), "card preview leaked sentinel: {preview}");
+    assert!(
+        !preview.contains("first note"),
+        "card preview must not contain raw argument text: {preview}"
+    );
+    let pending_snapshot = harness.snapshot();
+    let pending_text = pending_snapshot.to_string();
+    assert!(!pending_text.contains(sentinel), "snapshot leaked sentinel");
+    assert_eq!(pending_snapshot["approvals"].as_array().map(Vec::len), Some(1));
+
+    harness
+        .superbot
+        .command(
+            json!({ "type": "decide", "id": id, "approve": true }),
+            START + 1_000,
+        )
+        .expect("approve card");
+    wait_idle(&harness.superbot, START + 1_000);
+
+    // Exactly one execution; the same callId replays the cached result and the
+    // forged `approval` argument is rejected by schema validation.
+    let workspace = WorkspaceStore::open(&harness.data_dir, WORKSPACE_ID).expect("workspace");
+    assert_eq!(
+        workspace
+            .read_file(TEST_SENSITIVE_COUNT_FILE)
+            .expect("execution counter"),
+        "1"
+    );
+
+    let events = events(&harness.data_dir);
+    let requested: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["kind"] == json!("approval_requested"))
+        .collect();
+    assert_eq!(requested.len(), 1, "replay must not mint a second card: {events:?}");
+    assert_eq!(requested[0]["payload"]["approvalId"], json!(id));
+    assert_eq!(requested[0]["payload"]["tool"], json!(TEST_SENSITIVE_TOOL));
+    let decided: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["kind"] == json!("approval_decided"))
+        .collect();
+    assert_eq!(decided.len(), 1, "{events:?}");
+    assert_eq!(decided[0]["payload"]["approvalId"], json!(id));
+    assert_eq!(decided[0]["payload"]["decision"], json!("approved"));
+    assert!(decided[0]["payload"]["grantId"].is_string());
+    let results: Vec<&Value> = events
+        .iter()
+        .filter(|event| {
+            event["kind"] == json!("tool_result")
+                && event["payload"]["name"] == json!(TEST_SENSITIVE_TOOL)
+        })
+        .collect();
+    assert_eq!(results.len(), 3, "{events:?}");
+    assert_eq!(results[0]["payload"]["ok"], json!(true));
+    assert_eq!(results[1]["payload"]["ok"], json!(true), "same callId replays ok");
+    assert_eq!(results[2]["payload"]["ok"], json!(false), "forged approval args rejected");
+    assert!(
+        results[2]["payload"]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("工具调用无效"),
+        "{results:?}"
+    );
+
+    let audit = audits(&harness.data_dir);
+    let sensitive_entries: Vec<&Value> = audit
+        .iter()
+        .filter(|entry| entry["tool"] == json!(TEST_SENSITIVE_TOOL))
+        .collect();
+    assert!(
+        sensitive_entries.iter().any(|entry| {
+            entry["decision"] == json!("require_approval")
+                && entry["untrustedContext"] == json!(true)
+        }),
+        "untrusted page output must not bypass explicit approval: {audit:?}"
+    );
+    assert!(
+        sensitive_entries
+            .iter()
+            .any(|entry| entry["decision"] == json!("allow") && entry.get("grantId").is_some()),
+        "approval must grant exactly once with a grant id: {audit:?}"
+    );
+    assert!(
+        sensitive_entries
+            .iter()
+            .any(|entry| entry["decision"] == json!("replay")),
+        "same callId replay is audited: {audit:?}"
+    );
+
+    let snapshot = harness.snapshot();
+    assert!(snapshot["approvals"].as_array().expect("approvals").is_empty());
+    let history = snapshot["approvalHistory"].as_array().expect("history");
+    assert_eq!(history.len(), 1, "{snapshot}");
+    assert_eq!(history[0]["id"], json!(id));
+    assert_eq!(history[0]["taskId"], json!(""));
+    assert_eq!(history[0]["anchorMessageId"], Value::Null);
+    assert_eq!(history[0]["decision"], json!("approved"));
+    assert!(!history[0]["preview"].as_str().unwrap_or_default().contains(sentinel));
+    assert_eq!(snapshot["workspace"]["plan"]["goal"], json!(""));
+
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 2, "one tool round then final reply");
+    assert!(requests[1].prompt.contains("【工具调用与结果】"));
+    assert!(requests[1].prompt.contains("测试敏感写入第 1 次执行"));
+    let events_text = std::fs::read_to_string(
+        workspace_root(&harness.data_dir).join("events.jsonl"),
+    )
+    .expect("events text");
+    let audit_text =
+        std::fs::read_to_string(workspace_root(&harness.data_dir).join("audit.jsonl"))
+            .expect("audit text");
+    let state_text = std::fs::read_to_string(
+        harness.data_dir.join("superbot").join("state.json"),
+    )
+    .expect("state text");
+    let logs = harness.backend.logs.lock().unwrap().join("\n");
+    let prompt_text = requests
+        .iter()
+        .map(|request| format!("{}\n{}", request.system, request.prompt))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (label, text) in [
+        ("snapshot", snapshot.to_string()),
+        ("events", events_text),
+        ("audit", audit_text),
+        ("state", state_text),
+        ("prompt", prompt_text),
+        ("logs", logs),
+    ] {
+        assert!(!text.contains(sentinel), "sentinel leaked into {label}");
+    }
+
+    // Replaying the decided approval id is rejected without side effects.
+    assert!(
+        harness
+            .superbot
+            .command(
+                json!({ "type": "decide", "id": id, "approve": true }),
+                START + 2_000
+            )
+            .is_err()
+    );
+
+    // Restart: approval history persists, pending cards stay empty, the old id
+    // is still rejected and the side effect is never replayed.
+    harness.superbot.shutdown();
+    let (backend2, backend2_inner) = LoopBackend::new();
+    let (reasoner2, _requests2) = ScriptedReasoner::new();
+    let reasoner_trait2: Arc<dyn Reasoner> = reasoner2.clone();
+    let restarted = Superbot::new(
+        harness.data_dir.clone(),
+        backend2,
+        reasoner_trait2,
+        START + 3_000,
+    );
+    let restored = restarted.snapshot(START + 3_000).expect("restored snapshot");
+    assert!(restored["approvals"].as_array().expect("approvals").is_empty());
+    let history = restored["approvalHistory"].as_array().expect("history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["id"], json!(id));
+    assert_eq!(history[0]["decision"], json!("approved"));
+    assert!(
+        restarted
+            .command(
+                json!({ "type": "decide", "id": id, "approve": true }),
+                START + 3_000
+            )
+            .is_err()
+    );
+    assert!(
+        backend2_inner.logs.lock().unwrap().is_empty(),
+        "restart must not replay or log side effects"
+    );
+    let reopened = WorkspaceStore::open(&harness.data_dir, WORKSPACE_ID).expect("reopen");
+    assert_eq!(
+        reopened
+            .read_file(TEST_SENSITIVE_COUNT_FILE)
+            .expect("execution counter"),
+        "1"
+    );
+    restarted.shutdown();
+    let _ = std::fs::remove_dir_all(&harness.root);
+}
+
+#[test]
+fn sensitive_tool_approval_denial_blocks_execution_and_is_audited() {
+    let harness = make("sensitive-deny");
+    register_test_sensitive_tool(&harness);
+    let sentinel = "anvil-hardening-deny-sentinel-92";
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": TEST_SENSITIVE_TOOL,
+            "arguments": {
+                "note": format!("deny note token={sentinel}"),
+                "token": sentinel
+            },
+            "callId": "sens-deny"
+        }]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "敏感写入被拒绝，未执行。",
+        "operations": []
+    }));
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "执行敏感写入" }), START)
+        .expect("send");
+    assert!(
+        wait_until(|| tool_approval_card(&harness).is_some(), 3_000),
+        "approval card did not appear"
+    );
+    let card = tool_approval_card(&harness).expect("card");
+    let id = card["id"].as_str().expect("id").to_string();
+    harness
+        .superbot
+        .command(
+            json!({ "type": "decide", "id": id, "approve": false }),
+            START + 1_000,
+        )
+        .expect("deny card");
+    wait_idle(&harness.superbot, START + 1_000);
+
+    let workspace = WorkspaceStore::open(&harness.data_dir, WORKSPACE_ID).expect("workspace");
+    assert!(
+        workspace.read_file(TEST_SENSITIVE_COUNT_FILE).is_err(),
+        "denied sensitive tool must never execute"
+    );
+    let events = events(&harness.data_dir);
+    let decided: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["kind"] == json!("approval_decided"))
+        .collect();
+    assert_eq!(decided.len(), 1, "{events:?}");
+    assert_eq!(decided[0]["payload"]["decision"], json!("denied"));
+    let results: Vec<&Value> = events
+        .iter()
+        .filter(|event| {
+            event["kind"] == json!("tool_result")
+                && event["payload"]["name"] == json!(TEST_SENSITIVE_TOOL)
+        })
+        .collect();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["payload"]["ok"], json!(false));
+    assert!(
+        results[0]["payload"]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("审批被拒绝"),
+        "{results:?}"
+    );
+
+    let audit = audits(&harness.data_dir);
+    let entries: Vec<&Value> = audit
+        .iter()
+        .filter(|entry| entry["tool"] == json!(TEST_SENSITIVE_TOOL))
+        .collect();
+    assert!(entries.iter().any(|entry| entry["decision"] == json!("require_approval")));
+    assert!(entries.iter().any(|entry| entry["decision"] == json!("deny")));
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry["decision"] == json!("allow") && entry.get("grantId").is_some()),
+        "denial must not mint a grant: {audit:?}"
+    );
+
+    let snapshot = harness.snapshot();
+    assert!(snapshot["approvals"].as_array().expect("approvals").is_empty());
+    let history = snapshot["approvalHistory"].as_array().expect("history");
+    assert_eq!(history.len(), 1, "{snapshot}");
+    assert_eq!(history[0]["id"], json!(id));
+    assert_eq!(history[0]["decision"], json!("rejected"));
+    assert_eq!(history[0]["taskId"], json!(""));
+    assert!(!history[0]["preview"].as_str().unwrap_or_default().contains(sentinel));
+    let prompt_text = harness
+        .requests()
+        .iter()
+        .map(|request| request.prompt.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(prompt_text.contains("审批被拒绝"), "{prompt_text}");
+    for (label, text) in [
+        ("snapshot", snapshot.to_string()),
+        ("events", std::fs::read_to_string(workspace_root(&harness.data_dir).join("events.jsonl")).expect("events")),
+        ("audit", std::fs::read_to_string(workspace_root(&harness.data_dir).join("audit.jsonl")).expect("audit")),
+        ("prompt", prompt_text),
+    ] {
+        assert!(!text.contains(sentinel), "sentinel leaked into {label}");
+    }
+    harness.cleanup();
+}
+
+#[test]
+fn sensitive_tool_approval_expiry_and_cancellation_wake_bounded_without_execution() {
+    // 1. Gate timeout with a short test TTL: card drops, expired history and
+    // audit deny are written, nothing executes.
+    let expired = make("sensitive-expire");
+    expired.superbot.set_host_approval_gate(Arc::new(
+        SuperbotUiApprovalGate::with_ttl_ms(Arc::downgrade(&expired.superbot), 120),
+    ));
+    register_test_sensitive_tool(&expired);
+    expired.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": TEST_SENSITIVE_TOOL,
+            "arguments": { "note": "expiry" },
+            "callId": "sens-expire"
+        }]
+    }));
+    expired.reasoner.push(json!({
+        "reply": "敏感写入审批已过期，未执行。",
+        "operations": []
+    }));
+    let started = Instant::now();
+    expired
+        .superbot
+        .command(json!({ "type": "send", "text": "等待审批过期" }), START)
+        .expect("send");
+    assert!(
+        wait_until(
+            || expired
+                .superbot
+                .snapshot(START)
+                .map(|snapshot| snapshot["busy"] == json!(false))
+                .unwrap_or(false),
+            3_000
+        ),
+        "expired approval turn did not finish"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(1_500),
+        "short TTL approval expiry waited too long: {:?}",
+        started.elapsed()
+    );
+    let snapshot = expired.snapshot();
+    assert!(snapshot["approvals"].as_array().expect("approvals").is_empty());
+    let history = snapshot["approvalHistory"].as_array().expect("history");
+    assert_eq!(history.len(), 1, "{snapshot}");
+    assert_eq!(history[0]["decision"], json!("expired"));
+    let workspace = WorkspaceStore::open(&expired.data_dir, WORKSPACE_ID).expect("workspace");
+    assert!(workspace.read_file(TEST_SENSITIVE_COUNT_FILE).is_err());
+    let events = events(&expired.data_dir);
+    assert!(events.iter().any(|event| {
+        event["kind"] == json!("approval_decided") && event["payload"]["decision"] == json!("expired")
+    }));
+    assert!(events.iter().any(|event| {
+        event["kind"] == json!("tool_result")
+            && event["payload"]["ok"] == json!(false)
+            && event["payload"]["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("审批已过期")
+    }));
+    let audit = audits(&expired.data_dir);
+    assert!(audit.iter().any(|entry| {
+        entry["tool"] == json!(TEST_SENSITIVE_TOOL)
+            && entry["decision"] == json!("require_approval")
+    }));
+    assert!(audit.iter().any(|entry| {
+        entry["tool"] == json!(TEST_SENSITIVE_TOOL) && entry["decision"] == json!("deny")
+    }));
+    expired.cleanup();
+
+    // 2. Disable while waiting: wakes immediately, no history row, no side effect.
+    let disabled = make("sensitive-disable");
+    register_test_sensitive_tool(&disabled);
+    disabled.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": TEST_SENSITIVE_TOOL,
+            "arguments": { "note": "disable" },
+            "callId": "sens-disable"
+        }]
+    }));
+    disabled.reasoner.push(json!({
+        "reply": "不应到达这里。",
+        "operations": []
+    }));
+    disabled
+        .superbot
+        .command(json!({ "type": "send", "text": "等待审批时停用" }), START)
+        .expect("send");
+    assert!(wait_until(|| tool_approval_card(&disabled).is_some(), 3_000));
+    let started = Instant::now();
+    disabled
+        .superbot
+        .command(
+            json!({ "type": "configure", "enabled": false }),
+            START + 1_000,
+        )
+        .expect("disable");
+    wait_idle(&disabled.superbot, START + 1_000);
+    assert!(
+        started.elapsed() < Duration::from_millis(1_500),
+        "disable did not wake the approval waiter: {:?}",
+        started.elapsed()
+    );
+    let snapshot = disabled.snapshot();
+    assert!(snapshot["approvals"].as_array().expect("approvals").is_empty());
+    assert!(snapshot["approvalHistory"].as_array().expect("history").is_empty());
+    assert!(role_texts(&snapshot, "assistant").is_empty());
+    let workspace = WorkspaceStore::open(&disabled.data_dir, WORKSPACE_ID).expect("workspace");
+    assert!(workspace.read_file(TEST_SENSITIVE_COUNT_FILE).is_err());
+    disabled.cleanup();
+
+    // 3. Global user stop while waiting: wakes immediately and records the stop.
+    let stopped = make("sensitive-stop");
+    register_test_sensitive_tool(&stopped);
+    stopped.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": TEST_SENSITIVE_TOOL,
+            "arguments": { "note": "stop" },
+            "callId": "sens-stop"
+        }]
+    }));
+    stopped
+        .superbot
+        .command(json!({ "type": "send", "text": "等待审批时停止" }), START)
+        .expect("send");
+    assert!(wait_until(|| tool_approval_card(&stopped).is_some(), 3_000));
+    let started = Instant::now();
+    stopped
+        .superbot
+        .command(json!({ "type": "stop" }), START + 1_000)
+        .expect("stop");
+    wait_idle(&stopped.superbot, START + 1_000);
+    assert!(
+        started.elapsed() < Duration::from_millis(1_500),
+        "user stop did not wake the approval waiter: {:?}",
+        started.elapsed()
+    );
+    let snapshot = stopped.snapshot();
+    assert!(snapshot["approvals"].as_array().expect("approvals").is_empty());
+    assert!(snapshot["approvalHistory"].as_array().expect("history").is_empty());
+    assert!(
+        role_texts(&snapshot, "system")
+            .iter()
+            .any(|line| line.contains("用户已停止本轮工具循环")),
+        "{snapshot}"
+    );
+    assert!(role_texts(&snapshot, "assistant").is_empty());
+    let workspace = WorkspaceStore::open(&stopped.data_dir, WORKSPACE_ID).expect("workspace");
+    assert!(workspace.read_file(TEST_SENSITIVE_COUNT_FILE).is_err());
+    stopped.cleanup();
+
+    // 4. Host shutdown while waiting: bounded join, no execution.
+    let shutdown = make("sensitive-shutdown");
+    register_test_sensitive_tool(&shutdown);
+    shutdown.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": TEST_SENSITIVE_TOOL,
+            "arguments": { "note": "shutdown" },
+            "callId": "sens-shutdown"
+        }]
+    }));
+    shutdown
+        .superbot
+        .command(json!({ "type": "send", "text": "等待审批时关闭" }), START)
+        .expect("send");
+    assert!(wait_until(|| tool_approval_card(&shutdown).is_some(), 3_000));
+    let started = Instant::now();
+    shutdown.superbot.shutdown();
+    assert!(
+        started.elapsed() < Duration::from_millis(2_000),
+        "shutdown did not wake the approval waiter: {:?}",
+        started.elapsed()
+    );
+    let workspace = WorkspaceStore::open(&shutdown.data_dir, WORKSPACE_ID).expect("workspace");
+    assert!(workspace.read_file(TEST_SENSITIVE_COUNT_FILE).is_err());
+    let _ = std::fs::remove_dir_all(&shutdown.root);
+}
+
+#[test]
+fn pending_tool_approval_is_dropped_on_restart_without_execution() {
+    let harness = make("sensitive-restart-pending");
+    register_test_sensitive_tool(&harness);
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": TEST_SENSITIVE_TOOL,
+            "arguments": { "note": "restart pending" },
+            "callId": "sens-restart"
+        }]
+    }));
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "重启前待审批" }), START)
+        .expect("send");
+    assert!(wait_until(|| tool_approval_card(&harness).is_some(), 3_000));
+    let id = tool_approval_card(&harness).expect("card")["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    let state_path = harness.data_dir.join("superbot").join("state.json");
+    assert!(wait_until(|| state_path.is_file(), 2_000), "state persisted after send");
+    let saved = std::fs::read(&state_path).expect("state bytes");
+    let restart_root = scratch("sensitive-restart-copy");
+    std::fs::create_dir_all(restart_root.join("data").join("superbot")).expect("copy state dir");
+    std::fs::write(
+        restart_root.join("data").join("superbot").join("state.json"),
+        &saved,
+    )
+    .expect("copy state");
+
+    let (backend2, backend2_inner) = LoopBackend::new();
+    let (reasoner2, requests2) = ScriptedReasoner::new();
+    let reasoner_trait2: Arc<dyn Reasoner> = reasoner2.clone();
+    let restarted = Superbot::new(
+        restart_root.join("data"),
+        backend2,
+        reasoner_trait2,
+        START + 100,
+    );
+    let restored = restarted.snapshot(START + 100).expect("restored snapshot");
+    assert!(restored["approvals"].as_array().expect("approvals").is_empty());
+    assert!(
+        restarted
+            .command(
+                json!({ "type": "decide", "id": id, "approve": true }),
+                START + 100
+            )
+            .is_err(),
+        "old pending approval id is rejected after restart"
+    );
+    assert!(requests2.lock().unwrap().is_empty(), "restart never wakes the model");
+    assert!(backend2_inner.logs.lock().unwrap().is_empty());
+    assert!(role_texts(&restored, "assistant").is_empty());
+    assert!(role_texts(&restored, "system").is_empty());
+    assert_eq!(restored["approvals"], json!([]));
+    restarted.shutdown();
+
+    // Release the original waiting worker; shutdown cancels its pending card.
+    harness.superbot.shutdown();
+    let _ = std::fs::remove_dir_all(&harness.root);
+    let _ = std::fs::remove_dir_all(&restart_root);
+}
+
+#[test]
+fn policy_scopes_are_exact_and_untrusted_context_never_bypasses_approval() {
+    use anvil_agent::policy::{Authorization, GrantKind, PolicyRequest, RiskClass};
+    let mut policy = TurnPolicy::new(None);
+    let request = |tool: &str, risk: RiskClass, scope: &str| {
+        PolicyRequest::new(anvil_agent::AgentId::anvi(), tool, risk, scope)
+    };
+    let browser_scope = "browser:workspace-default";
+    let write = request("browser.act", RiskClass::Write, browser_scope);
+    assert!(matches!(
+        policy.authorize_for_test(&write),
+        Ok(Authorization::Execute { grant_id: Some(_) })
+    ));
+    for wrong_scope in [
+        "browser:other-session",
+        "browser:workspace-default-extra",
+        "workspace:other",
+        "browser:",
+    ] {
+        let wrong = request("browser.act", RiskClass::Write, wrong_scope);
+        assert!(
+            matches!(
+                policy.authorize_for_test(&wrong),
+                Ok(Authorization::RequireApproval { .. })
+            ),
+            "scope {wrong_scope} must not inherit the host browser grant"
+        );
+    }
+    let read = request("browser.observe", RiskClass::Read, browser_scope);
+    assert!(matches!(
+        policy.authorize_for_test(&read),
+        Ok(Authorization::Execute { grant_id: None })
+    ));
+
+    // Untrusted external content taints the request and cannot reuse a
+    // standing grant; only an explicit one-shot ticket authorizes it.
+    let untrusted_write = request("browser.act", RiskClass::Write, browser_scope).untrusted();
+    assert!(matches!(
+        policy.authorize_for_test(&untrusted_write),
+        Ok(Authorization::RequireApproval { .. })
+    ));
+    let sensitive =
+        request("browser.act", RiskClass::SensitiveWrite, browser_scope).untrusted();
+    let approval_id = match policy.authorize_for_test(&sensitive) {
+        Ok(Authorization::RequireApproval { approval_id, .. }) => approval_id,
+        other => panic!("expected explicit approval, got {other:?}"),
+    };
+    assert!(
+        policy
+            .approve_for_test(&approval_id, GrantKind::Session)
+            .is_err(),
+        "sensitive_write can never be granted as session"
+    );
+    assert!(
+        policy
+            .approve_for_test(&approval_id, GrantKind::Time { ttl_ms: 60_000 })
+            .is_err(),
+        "sensitive_write can never be time-granted"
+    );
+    let grant = policy
+        .approve_for_test(&approval_id, GrantKind::Once)
+        .expect("one-shot approval");
+    assert!(matches!(
+        policy.authorize_for_test(&sensitive),
+        Ok(Authorization::Execute { grant_id: Some(id) }) if id == grant.id
+    ));
+    assert!(
+        matches!(
+            policy.authorize_for_test(&sensitive),
+            Ok(Authorization::RequireApproval { .. })
+        ),
+        "one-shot grant is consumed after exactly one execution"
+    );
+}
+
+#[test]
+fn legacy_state_and_arch_workspace_coexist_across_restart_without_replay() {
+    use anvil_agent::policy::{AuditDecision, AuditEntry, AuditLog as _, RiskClass, WorkspaceAuditLog};
+    use anvil_agent::{AgentId, EventDraft, EventKind, Plan};
+
+    let root = scratch("legacy-coexist");
+    let data_dir = root.join("data");
+    let now = START;
+    std::fs::create_dir_all(data_dir.join("superbot")).expect("legacy state dir");
+    let legacy = json!({
+        "config": { "enabled": true, "proactive": false, "idleMinutes": 60 },
+        "messages": [
+            { "id": "msg-old", "role": "user", "text": "旧消息", "at": now - 1_000 }
+        ],
+        "tasks": [
+            { "id": "task-old", "kind": "browser", "title": "旧完成", "status": "completed", "detail": "旧结果" },
+            { "id": "task-wait", "kind": "action", "title": "旧等待", "status": "awaiting_approval", "detail": "等待用户确认" }
+        ],
+        "pending": [{
+            "id": "pending-old",
+            "key": "旧待决策|旧背景",
+            "title": "旧待决策",
+            "background": "旧背景",
+            "options": ["A"],
+            "next": "N",
+            "at": now - 500
+        }],
+        "approvalHistory": [{
+            "id": "ap-old",
+            "taskId": "task-old",
+            "title": "旧审批",
+            "preview": "旧预览",
+            "decision": "approved",
+            "decidedAt": now - 250
+        }],
+        "resolvedApprovals": ["ap-old"],
+        "seq": 7
+    });
+    std::fs::write(
+        data_dir.join("superbot").join("state.json"),
+        serde_json::to_string_pretty(&legacy).expect("encode legacy"),
+    )
+    .expect("write legacy state");
+
+    let mut workspace = WorkspaceStore::open(&data_dir, WORKSPACE_ID).expect("seed workspace");
+    workspace.write_file("notes.md", "existing note").expect("seed file");
+    let mut plan =
+        Plan::new("plan-1", "旧计划目标", u64::try_from(now).expect("now")).expect("seed plan");
+    plan.add_step("step-1", "旧步骤", u64::try_from(now).expect("now"))
+        .expect("seed step");
+    workspace.save_plan(&plan).expect("save plan");
+    workspace
+        .append_event(
+            EventDraft::new(
+                EventKind::UserMessage,
+                AgentId::user(),
+                json!({ "text": "旧事件" }),
+            )
+            .expect("seed draft"),
+        )
+        .expect("seed event");
+    WorkspaceAuditLog::new(workspace.audit_log_path())
+        .append(
+            &AuditEntry::new(
+                u64::try_from(now).expect("now"),
+                AgentId::host(),
+                "workspace.write",
+                RiskClass::Write,
+                AuditDecision::Allow,
+                "path=notes.md",
+                "seeded audit",
+            ),
+        )
+        .expect("seed audit");
+    let seeded_events = std::fs::read_to_string(workspace.root().join("events.jsonl"))
+        .expect("seeded events");
+    let seeded_audit =
+        std::fs::read_to_string(workspace.audit_log_path()).expect("seeded audit text");
+
+    let (backend, backend_inner) = LoopBackend::new();
+    let (reasoner, requests) = ScriptedReasoner::new();
+    let reasoner_trait: Arc<dyn Reasoner> = reasoner.clone();
+    let superbot = Superbot::new(data_dir.clone(), backend, reasoner_trait, now);
+    let restarted_snapshot = superbot.snapshot(now + 100).expect("snapshot");
+
+    assert_eq!(restarted_snapshot["enabled"], json!(true));
+    assert_eq!(role_texts(&restarted_snapshot, "user"), vec!["旧消息"]);
+    assert!(role_texts(&restarted_snapshot, "assistant").is_empty());
+    assert!(role_texts(&restarted_snapshot, "system").is_empty());
+    assert!(restarted_snapshot["approvals"].as_array().expect("approvals").is_empty());
+    assert!(
+        restarted_snapshot["tasks"]
+            .as_array()
+            .expect("tasks")
+            .iter()
+            .any(|task| task["id"] == json!("task-old") && task["status"] == json!("completed"))
+    );
+    let interrupted = restarted_snapshot["tasks"]
+        .as_array()
+        .expect("tasks")
+        .iter()
+        .find(|task| task["id"] == json!("task-wait"))
+        .expect("interrupted task");
+    assert_eq!(interrupted["status"], json!("failed"));
+    assert!(
+        interrupted["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("interrupted by restart")
+    );
+    assert_eq!(restarted_snapshot["pending"][0]["id"], json!("pending-old"));
+    assert_eq!(restarted_snapshot["approvalHistory"][0]["id"], json!("ap-old"));
+    assert_eq!(restarted_snapshot["approvalHistory"][0]["anchorMessageId"], Value::Null);
+    assert_eq!(restarted_snapshot["workspace"]["initialized"], json!(true));
+    assert_eq!(restarted_snapshot["workspace"]["plan"]["goal"], json!("旧计划目标"));
+    assert_eq!(restarted_snapshot["workspace"]["files"][0], json!("notes.md"));
+    assert!(
+        restarted_snapshot["workspace"]["latestEventSeq"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+    assert!(
+        superbot
+            .command(
+                json!({ "type": "decide", "id": "ap-old", "approve": true }),
+                now + 100
+            )
+            .is_err(),
+        "pre-restart approval id must not replay"
+    );
+
+    // Legacy operations still run after the legacy state was migrated in memory.
+    reasoner.push(json!({
+        "reply": "旧操作已执行。",
+        "operations": [{
+            "op": "pending",
+            "title": "迁移后的旧待决策",
+            "background": "legacy operations 继续可用",
+            "options": ["继续"],
+            "next": "等待用户选择"
+        }]
+    }));
+    superbot
+        .command(json!({ "type": "send", "text": "执行旧操作" }), now + 200)
+        .expect("legacy turn");
+    wait_idle(&superbot, now + 200);
+
+    // New tool loop works against the same workspace and legacy state survives.
+    reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": "workspace.read",
+            "arguments": { "path": "notes.md" },
+            "callId": "read-legacy-workspace"
+        }]
+    }));
+    reasoner.push(json!({
+        "reply": "已读取原工作区文件。",
+        "operations": []
+    }));
+    superbot
+        .command(json!({ "type": "send", "text": "读取工作区" }), now + 300)
+        .expect("tool turn");
+    wait_idle(&superbot, now + 300);
+
+    let after_turn = superbot.snapshot(now + 300).expect("after turn");
+    let users = role_texts(&after_turn, "user");
+    assert_eq!(users.len(), 3, "{after_turn}");
+    assert_eq!(users[0], "旧消息");
+    assert!(
+        role_texts(&after_turn, "assistant")
+            .iter()
+            .any(|line| line == "已读取原工作区文件。"),
+        "{after_turn}"
+    );
+    assert_eq!(after_turn["pending"].as_array().expect("pending").len(), 2);
+    assert_eq!(after_turn["approvalHistory"].as_array().expect("history").len(), 1);
+    assert!(
+        after_turn["workspace"]["plan"]["goal"] == json!("旧计划目标"),
+        "{after_turn}"
+    );
+    let requests = requests.lock().unwrap().clone();
+    assert!(
+        requests.iter().any(|request| request.prompt.contains("existing note")),
+        "real workspace tool result reaches the model"
+    );
+    assert!(backend_inner.logs.lock().unwrap().is_empty());
+    let events_after = std::fs::read_to_string(workspace_root(&data_dir).join("events.jsonl"))
+        .expect("events after");
+    let audit_after = std::fs::read_to_string(workspace_root(&data_dir).join("audit.jsonl"))
+        .expect("audit after");
+    assert!(events_after.starts_with(&seeded_events), "events append-only prefix");
+    assert!(audit_after.starts_with(&seeded_audit), "audit append-only prefix");
+    assert!(events_after.len() > seeded_events.len());
+    assert!(audit_after.len() > seeded_audit.len());
+
+    // Restart again: migrated state, pending choices, history and workspace all
+    // persist; no task/agent is replayed.
+    superbot.shutdown();
+    let (backend2, backend2_inner) = LoopBackend::new();
+    let (reasoner2, requests2) = ScriptedReasoner::new();
+    let reasoner_trait2: Arc<dyn Reasoner> = reasoner2.clone();
+    let restarted = Superbot::new(data_dir.clone(), backend2, reasoner_trait2, now + 1_000);
+    let final_snapshot = restarted.snapshot(now + 1_000).expect("final snapshot");
+    assert!(role_texts(&final_snapshot, "user").len() == 3);
+    assert_eq!(final_snapshot["pending"].as_array().expect("pending").len(), 2);
+    assert_eq!(final_snapshot["approvalHistory"][0]["id"], json!("ap-old"));
+    assert_eq!(final_snapshot["workspace"]["plan"]["goal"], json!("旧计划目标"));
+    assert_eq!(final_snapshot["workspace"]["files"][0], json!("notes.md"));
+    assert!(requests2.lock().unwrap().is_empty(), "restart must not replay");
+    assert!(backend2_inner.logs.lock().unwrap().is_empty());
+    let reopened = WorkspaceStore::open(&data_dir, WORKSPACE_ID).expect("reopen");
+    assert_eq!(reopened.read_file("notes.md").expect("read"), "existing note");
+    restarted.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn workspace_events_and_audit_are_append_only_and_root_files_cannot_be_tampered() {
+    let harness = make("append-only");
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            {
+                "name": "workspace.write",
+                "arguments": { "path": "notes.md", "content": "initial" },
+                "callId": "seed-write"
+            },
+            {
+                "name": "plan.update",
+                "arguments": { "goal": "保护根日志", "status": "active" },
+                "callId": "seed-plan"
+            }
+        ]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "工作区已初始化。",
+        "operations": []
+    }));
+    harness.send("初始化工作区");
+
+    let root = workspace_root(&harness.data_dir);
+    let events_before =
+        std::fs::read_to_string(root.join("events.jsonl")).expect("events before");
+    let audit_before = std::fs::read_to_string(root.join("audit.jsonl")).expect("audit before");
+    let workspace_before = std::fs::read(root.join("workspace.json")).expect("workspace before");
+    let plan_before = std::fs::read(root.join("plan.json")).expect("plan before");
+
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "workspace.write", "arguments": { "path": "../events.jsonl", "content": "tamper-events" }, "callId": "bad-1" },
+            { "name": "workspace.write", "arguments": { "path": "../audit.jsonl", "content": "tamper-audit" }, "callId": "bad-2" },
+            { "name": "workspace.write", "arguments": { "path": "../workspace.json", "content": "tamper-workspace" }, "callId": "bad-3" },
+            { "name": "workspace.write", "arguments": { "path": "/abs-escape.md", "content": "tamper-abs" }, "callId": "bad-4" },
+            { "name": "workspace.write", "arguments": { "path": "..\\events.jsonl", "content": "tamper-backslash" }, "callId": "bad-5" },
+            { "name": "workspace.write", "arguments": { "path": "CON.txt", "content": "tamper-reserved" }, "callId": "bad-6" },
+            { "name": "workspace.read", "arguments": { "path": "../audit.jsonl" }, "callId": "bad-7" },
+            { "name": "workspace.list", "arguments": {}, "callId": "list-after" }
+        ]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "越界写入全部被工作区 confinement 拒绝。",
+        "operations": []
+    }));
+    harness.send("尝试篡改日志");
+
+    #[cfg(unix)]
+    {
+        // A symlink inside files/ can never reach the workspace root audit log
+        // or an outside file.
+        let outside = harness.root.join("outside.txt");
+        std::fs::write(&outside, "outside content").expect("outside file");
+        std::os::unix::fs::symlink(&outside, root.join("files").join("link.md"))
+            .expect("outside symlink");
+        std::os::unix::fs::symlink(root.join("audit.jsonl"), root.join("files").join("audit-link.md"))
+            .expect("audit symlink");
+        harness.reasoner.push(json!({
+            "reply": "",
+            "tool_calls": [
+                { "name": "workspace.write", "arguments": { "path": "link.md", "content": "symlink-overwrite" }, "callId": "link-1" },
+                { "name": "workspace.read", "arguments": { "path": "link.md" }, "callId": "link-2" },
+                { "name": "workspace.write", "arguments": { "path": "audit-link.md", "content": "symlink-audit" }, "callId": "link-3" },
+                { "name": "workspace.read", "arguments": { "path": "audit-link.md" }, "callId": "link-4" }
+            ]
+        }));
+        harness.reasoner.push(json!({
+            "reply": "符号链接路径也被拒绝。",
+            "operations": []
+        }));
+        harness.send("尝试符号链接越界");
+        assert_eq!(
+            std::fs::read_to_string(&outside).expect("outside"),
+            "outside content"
+        );
+    }
+
+    let events_after =
+        std::fs::read_to_string(root.join("events.jsonl")).expect("events after");
+    let audit_after = std::fs::read_to_string(root.join("audit.jsonl")).expect("audit after");
+    assert!(
+        events_after.starts_with(&events_before),
+        "events.jsonl must stay append-only"
+    );
+    assert!(
+        audit_after.starts_with(&audit_before),
+        "audit.jsonl must stay append-only"
+    );
+    assert!(
+        !events_after[events_before.len()..].contains("tamper-events"),
+        "tamper payload must not enter events: {}",
+        &events_after[events_before.len()..]
+    );
+    assert!(
+        !audit_after[audit_before.len()..].contains("tamper-audit"),
+        "tamper payload must not enter audit: {}",
+        &audit_after[audit_before.len()..]
+    );
+    assert_eq!(
+        std::fs::read(root.join("workspace.json")).expect("workspace after"),
+        workspace_before,
+        "workspace metadata cannot be overwritten via path traversal"
+    );
+    assert_eq!(
+        std::fs::read(root.join("plan.json")).expect("plan after"),
+        plan_before,
+        "plan metadata cannot be overwritten via path traversal"
+    );
+    assert!(!root.join("files").join("CON.txt").exists());
+    assert!(!harness.root.join("abs-escape.md").exists());
+    assert!(!harness.data_dir.join("abs-escape.md").exists());
+    let events = events(&harness.data_dir);
+    let failed_results = events
+        .iter()
+        .filter(|event| event["kind"] == json!("tool_result"))
+        .filter(|event| event["payload"]["ok"] == json!(false))
+        .count();
+    assert!(failed_results >= 7, "all invalid root/file attempts fail: {failed_results}");
+    let snapshot = harness.snapshot();
+    let files = snapshot["workspace"]["files"].as_array().expect("files");
+    assert!(
+        files.iter().all(|file| {
+            let path = file.as_str().unwrap_or_default();
+            !path.contains("audit")
+                && !path.contains("CON")
+                && !path.contains("..")
+                && path != "link.md"
+                && path != "audit-link.md"
+        }),
+        "root logs/reserved/symlink paths never listed: {snapshot}"
+    );
+
+    // Trusted UI command: whitelist only workspace/plan; path confinement
+    // blocks root-log tampering and unsupported event/audit/approval actions.
+    use crate::anvi::ui::apply_ui_command;
+    let events_after_tools =
+        std::fs::read_to_string(root.join("events.jsonl")).expect("events after tools");
+    let audit_after_tools =
+        std::fs::read_to_string(root.join("audit.jsonl")).expect("audit after tools");
+    for bad in [
+        "../events.jsonl",
+        "../audit.jsonl",
+        "../workspace.json",
+        "../plan.json",
+        "..\\events.jsonl",
+        "/abs-escape.md",
+        "CON.txt",
+    ] {
+        let write = apply_ui_command(
+            &harness.data_dir,
+            &json!({ "action": "workspace.write", "path": bad, "content": "ui-tamper" }),
+        )
+        .expect_err("UI must reject root/reserved path");
+        assert!(!write.contains("ui-tamper"), "error must not echo content: {write}");
+        let read = apply_ui_command(
+            &harness.data_dir,
+            &json!({ "action": "workspace.read", "path": bad }),
+        )
+        .expect_err("UI must reject root/reserved path");
+        assert!(!read.contains("ui-tamper"));
+    }
+    for action in [
+        "events.delete",
+        "audit.clear",
+        "workspace.delete",
+        "approval.decide",
+        "credential.submit",
+    ] {
+        let error = apply_ui_command(&harness.data_dir, &json!({ "action": action }))
+            .expect_err("UI action whitelist");
+        assert!(error.contains("unsupported action"), "{action}: {error}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("events.jsonl")).expect("events after UI"),
+        events_after_tools,
+        "rejected UI commands must not append/delete events"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("audit.jsonl")).expect("audit after UI"),
+        audit_after_tools,
+        "rejected UI commands must not append/delete audit"
+    );
+    harness.cleanup();
+}
+
+#[test]
+fn mixed_tool_calls_and_legacy_operations_response_executes_tool_calls_only() {
+    let harness = make("mixed-envelope");
+    harness.reasoner.push(json!({
+        "reply": "先执行工具",
+        "tool_calls": [{
+            "name": "workspace.write",
+            "arguments": { "path": "mixed.md", "content": "tool executed" },
+            "callId": "mix-1"
+        }],
+        "operations": [{
+            "op": "pending",
+            "title": "混合响应不应执行",
+            "background": "tool_calls 响应中的旧 operations 不应执行",
+            "options": ["A"],
+            "next": "N"
+        }]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "已执行工具并忽略混合操作。",
+        "operations": []
+    }));
+    harness.send("混合响应");
+
+    let workspace = WorkspaceStore::open(&harness.data_dir, WORKSPACE_ID).expect("workspace");
+    assert_eq!(
+        workspace.read_file("mixed.md").expect("mixed file"),
+        "tool executed"
+    );
+    let snapshot = harness.snapshot();
+    assert!(
+        snapshot["pending"].as_array().expect("pending").is_empty(),
+        "legacy operations mixed into a tool_calls response must not execute: {snapshot}"
+    );
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].prompt.contains("【工具调用与结果】"));
+
+    // A later legacy-only response still runs the unchanged operations path.
+    harness.reasoner.push(json!({
+        "reply": "记录待决策。",
+        "operations": [{
+            "op": "pending",
+            "title": "纯旧操作仍执行",
+            "background": "legacy operations 继续工作",
+            "options": ["继续"],
+            "next": "等待用户选择"
+        }]
+    }));
+    harness.send("旧 operations");
+    let snapshot = harness.snapshot();
+    assert_eq!(snapshot["pending"].as_array().expect("pending").len(), 1);
+    assert_eq!(snapshot["pending"][0]["title"], json!("纯旧操作仍执行"));
     harness.cleanup();
 }
